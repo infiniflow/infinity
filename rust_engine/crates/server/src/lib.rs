@@ -1626,6 +1626,7 @@ async fn dispatch_write(
             // parser rather than being a value.
             if resp.error_code == OK {
                 let mut i = 0usize;
+                let mut completed = 0usize;
                 while resp.error_code == OK && i < req.rows.len() {
                     let cols = req.rows[i].0.clone();
                     let mut rows_lit: Vec<Vec<parser::Literal>> = Vec::new();
@@ -1653,16 +1654,24 @@ async fn dispatch_write(
                             .insert_literals_retrying(&table, cols_owned.as_deref(), rows_lit)
                             .await
                         {
-                            Ok(_) => CommonResponse {
-                                error_code: OK,
-                                error_msg: "OK".into(),
-                                session_id: sid,
-                            },
-                            Err(e) => CommonResponse {
-                                error_code: e.status_code(),
-                                error_msg: e.to_string(),
-                                session_id: sid,
-                            },
+                            Ok(result) => {
+                                if let QueryResult::Inserted { count } = result {
+                                    completed += count;
+                                }
+                                CommonResponse {
+                                    error_code: OK,
+                                    error_msg: "OK".into(),
+                                    session_id: sid,
+                                }
+                            }
+                            Err(e) => {
+                                let error = e.with_write_progress(completed, req.rows.len());
+                                CommonResponse {
+                                    error_code: error.status_code(),
+                                    error_msg: error.to_string(),
+                                    session_id: sid,
+                                }
+                            }
                         },
                         None => CommonResponse {
                             error_code: 1,
@@ -8997,6 +9006,121 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn thrift_insert_group_failure_reports_request_progress() {
+        let scratch = std::path::Path::new(".scratch/thrift-write-progress");
+        std::fs::create_dir_all(scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE t (id INT, doc JSON);")
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut bytes, true);
+            o.write_struct_begin(&TStructIdentifier::new("Insert_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("InsertRequest"))
+                .unwrap();
+            for (id, value) in [(1i16, "default_db"), (2, "t")] {
+                o.write_field_begin(&TFieldIdentifier::new("name", TType::String, id))
+                    .unwrap();
+                o.write_string(value).unwrap();
+                o.write_field_end().unwrap();
+            }
+            o.write_field_begin(&TFieldIdentifier::new("rows", TType::List, 3i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, 2))
+                .unwrap();
+            for column in ["id", "doc"] {
+                o.write_struct_begin(&TStructIdentifier::new("Field"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("columns", TType::List, 1i16))
+                    .unwrap();
+                o.write_list_begin(&TListIdentifier::new(TType::String, 1))
+                    .unwrap();
+                o.write_string(column).unwrap();
+                o.write_list_end().unwrap();
+                o.write_field_end().unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("values", TType::List, 2i16))
+                    .unwrap();
+                o.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                    .unwrap();
+                o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                    .unwrap();
+                o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("constant", TType::Struct, 1i16))
+                    .unwrap();
+                o.write_struct_begin(&TStructIdentifier::new("ConstantExpr"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("literal_type", TType::I32, 1i16))
+                    .unwrap();
+                o.write_i32(if column == "id" { 3 } else { 2 }).unwrap();
+                o.write_field_end().unwrap();
+                if column == "id" {
+                    o.write_field_begin(&TFieldIdentifier::new("integer", TType::I64, 3i16))
+                        .unwrap();
+                    o.write_i64(7).unwrap();
+                } else {
+                    o.write_field_begin(&TFieldIdentifier::new("string", TType::String, 5i16))
+                        .unwrap();
+                    o.write_string("18446744073709551615").unwrap();
+                }
+                o.write_field_end().unwrap();
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+                o.write_field_end().unwrap();
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+                o.write_field_end().unwrap();
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+                o.write_list_end().unwrap();
+                o.write_field_end().unwrap();
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+            }
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        let response = dispatch_write("Insert", &bytes, Some(engine.clone()))
+            .await
+            .unwrap();
+        let ArmResponse::Common(response) = response else {
+            panic!("expected common response")
+        };
+        assert_eq!(response.error_code, 3014);
+        assert!(response.error_msg.contains("typed WAL encoder"));
+        assert!(
+            response
+                .error_msg
+                .contains("1 of 2 request rows completed successfully"),
+            "{}",
+            response.error_msg
+        );
+        assert!(response
+            .error_msg
+            .contains("reconcile the request before retrying"));
+        assert!(!response.error_msg.contains("resubmit from row"));
+        assert_eq!(engine.row_count("t").unwrap(), 1);
+    }
 
     #[tokio::test]
     async fn an_unknown_rpc_name_is_rejected() {

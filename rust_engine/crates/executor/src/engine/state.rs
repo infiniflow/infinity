@@ -499,20 +499,36 @@ pub(crate) fn fulltext_index_call(p: &Predicate) -> Option<(String, String, Stri
         _ => None,
     };
     let column = s(0)?;
-    let (col, hint) = match column.split_once('@') {
-        Some((c, i)) => (c.to_string(), Some(i.to_string())),
-        None => (column, None),
+    let query = s(1)?;
+    let options = s(2)?;
+    let field = column.trim();
+    // Multi-field lists, boosts and `index=` compile to per-field nodes; this
+    // fast path only handles one plain `col` / `col@index`.
+    if field.is_empty()
+        || field.contains(',')
+        || field.contains('^')
+        || planner::fulltext_index_option(&options).is_some()
+    {
+        return None;
+    }
+    let (col, hint) = match field.split_once('@') {
+        Some((c, i)) => (c.trim().to_string(), Some(i.trim().to_string())),
+        None => (field.to_string(), None),
     };
+    if col.is_empty() {
+        return None;
+    }
     Some((
         col,
-        s(1)?,
-        format!("{}\u{1}{}", s(2)?, hint.unwrap_or_default()),
+        query,
+        format!("{}\u{1}{}", options, hint.unwrap_or_default()),
     ))
 }
 
 pub(crate) fn literal_to_block_value(
     lit: &Literal,
     lt: &::common::LogicalType,
+    declared: &storage::wal::ddl_def::DataType,
 ) -> Option<storage::data_block::BlockValue> {
     use ::common::LogicalType as LT;
     use storage::data_block::BlockValue;
@@ -553,6 +569,29 @@ pub(crate) fn literal_to_block_value(
                 .map(|x| x.trim().parse::<f32>().ok())
                 .collect::<Option<Vec<_>>>()?,
         ),
+        // An UPDATE rewrites a stored row: the stored text of an EMBEDDING
+        // cell comes back as `Value::Str` and therefore `Literal::Str`.
+        // Only EMBEDDING(FLOAT) is represented losslessly by
+        // `BlockValue::Embedding(Vec<f32>)`; other declared element types
+        // (DOUBLE, Float16, integers, …) return `None` rather than silently
+        // rounding to f32.
+        (LT::Embedding(_), Literal::Str(s)) => match declared.type_info {
+            storage::wal::ddl_def::TypeInfo::Embedding {
+                element_type: storage::wal::ddl_def::EmbeddingDataType::Float,
+                ..
+            } => {
+                let mut values = Vec::new();
+                for token in s.split(['[', ']', ',']) {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    values.push(token.parse::<f32>().ok()?);
+                }
+                BlockValue::Embedding(values)
+            }
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -608,7 +647,10 @@ pub(crate) fn typed_append_block(
         for row in rows {
             for (slot, &i) in port_indexes.iter().enumerate() {
                 block
-                    .append_value(slot, literal_to_block_value(&row[i], &logical_types[slot])?)
+                    .append_value(
+                        slot,
+                        literal_to_block_value(&row[i], &logical_types[slot], &port_types[slot])?,
+                    )
                     .ok()?;
             }
         }
@@ -1038,6 +1080,171 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
         return !is_bit_type(ty) && !declared_elem_is_int(ty);
     }
     true
+}
+
+/// The stored value one INSERT cell becomes, applying the declaration's
+/// conversion exactly as the append path already does before it enters the
+/// Block buffer. Shared by the bottom-half publish and the typed-WAL input so
+/// both see the same canonical value (and the same VARCHAR NULL / 'null'
+/// distinction).
+pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&String>) -> Value {
+    if let Some(t) = ty {
+        // JSON cells are stored and rendered as compact JSON text. Running
+        // them through `parse_value` would turn `123` into an integer and
+        // `null` into SQL NULL; only a real NULL literal is SQL NULL.
+        if is_json_type(t) {
+            return match lit {
+                Literal::Null => Value::Null,
+                _ => Value::Str(encode_cell_stored(lit, Some(t))),
+            };
+        }
+        // Integer columns truncate to i64 first; narrow columns then wrap
+        // to their declared width. BIGINT keeps the i64 unchanged. Normalize
+        // before both storage and WAL so neither retains a fractional value.
+        let integer_cast: Option<fn(i64) -> i64> = match crate::blocks::engine::coercion_of(t) {
+            crate::blocks::engine::Coercion::Narrow(narrow) => Some(narrow),
+            _ if t.trim().eq_ignore_ascii_case("BIGINT")
+                || t.trim().eq_ignore_ascii_case("INT64") =>
+            {
+                Some(|v| v)
+            }
+            _ => None,
+        };
+        if let Some(integer_cast) = integer_cast {
+            let parsed = match lit {
+                Literal::Null => return Value::Null,
+                Literal::Int(v) => Some(*v),
+                Literal::Float(v) => Some(*v as i64),
+                Literal::Str(s) => {
+                    let s = s.trim();
+                    s.parse::<i64>()
+                        .ok()
+                        .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
+                }
+                Literal::Array(_) | Literal::Vector(_) => None,
+            };
+            if let Some(v) = parsed {
+                return Value::Int(integer_cast(v));
+            }
+        }
+    }
+    let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
+    match lit {
+        Literal::Null => Value::Null,
+        Literal::Int(v) => {
+            if keeps_text {
+                Value::Str(ren_str.to_string())
+            } else if ty.is_some_and(|t| is_float_type(t)) {
+                Value::Float(*v as f64)
+            } else {
+                Value::Int(*v)
+            }
+        }
+        Literal::Float(v) => {
+            if keeps_text {
+                Value::Str(ren_str.to_string())
+            } else {
+                Value::Float(*v)
+            }
+        }
+        Literal::Str(s) => {
+            if keeps_text {
+                Value::Str(s.clone())
+            } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
+                parse_value(&encode_cell_stored(lit, ty))
+            } else if ty
+                .is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t))
+            {
+                // Scalar validation trims numeric/boolean text; storage must
+                // trim it too or `' 7 '` stays a string the typed WAL rejects.
+                parse_value(s.trim())
+            } else {
+                parse_value(s)
+            }
+        }
+        Literal::Array(_) | Literal::Vector(_) => {
+            if ty.is_some_and(|t| !stored_text_is_display(t)) {
+                Value::Str(encode_cell_stored(lit, ty))
+            } else {
+                Value::Str(ren_str.to_string())
+            }
+        }
+    }
+}
+
+/// Converts aligned INSERT literals to the same canonical `Value` rows that
+/// `publish_literal_rows_with` places into the append buffer, including the
+/// trailing defaults.
+pub(crate) fn literal_rows_to_values(
+    rows: &[Vec<Literal>],
+    rendered: &[Vec<String>],
+    types: &[String],
+    defaults: &[Option<String>],
+) -> Vec<Vec<Value>> {
+    rows.iter()
+        .enumerate()
+        .map(|(k, row)| {
+            let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
+            let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
+            for (i, lit) in row.iter().enumerate() {
+                let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
+                values.push(literal_cell_value(lit, ren_str, types.get(i)));
+            }
+            while values.len() < defaults.len() {
+                let i = values.len();
+                values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
+                    Some(d) => Value::from_literal(&default_literal(d)),
+                    None => Value::Null,
+                });
+            }
+            values
+        })
+        .collect()
+}
+
+/// One UPDATE/INSERT value through the same declaration conversion: used for
+/// assigned UPDATE values (which arrive as runtime `Value`s) before the
+/// rewritten row is fed to the Block buffer, indexes and typed WAL.
+pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Value {
+    let lit = value_to_literal(value.clone());
+    let rendered = lit.to_slt_string();
+    literal_cell_value(&lit, &rendered, ty)
+}
+
+/// Whether every declared column is inside the scalar/JSON/EMBEDDING(FLOAT)
+/// set whose canonical value can always be represented by the typed WAL
+/// encoder. Other column sets keep their existing path untouched.
+pub(crate) fn typed_wal_canonical_types(types: &[String]) -> bool {
+    use storage::wal::ddl_def::{EmbeddingDataType, LogicalType as T, TypeInfo};
+    !types.is_empty()
+        && types.iter().all(|text| {
+            let Some(dt) = crate::wal_bridge::data_type_of_text(text) else {
+                return false;
+            };
+            match dt.logical_type {
+                T::Boolean
+                | T::TinyInt
+                | T::SmallInt
+                | T::Integer
+                | T::BigInt
+                | T::Float
+                | T::Double
+                | T::Varchar
+                | T::Date
+                | T::Time
+                | T::DateTime
+                | T::Timestamp
+                | T::Json => true,
+                T::Embedding => matches!(
+                    dt.type_info,
+                    TypeInfo::Embedding {
+                        element_type: EmbeddingDataType::Float,
+                        ..
+                    }
+                ),
+                _ => false,
+            }
+        })
 }
 
 /// The reference's CSV cell parser for integer columns:
@@ -4207,6 +4414,30 @@ pub(crate) fn plaid_memory_budget() -> usize {
     })
 }
 
+/// Heap an SMVE (projection matrix + encoded documents + BMP) may occupy.
+/// Over budget the in-memory SMVE falls back to the exact scan instead of
+/// growing without bound.
+pub(crate) fn smve_memory_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("INFINITY_SMVE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000_000)
+    })
+}
+
+/// Effective SMVE heap cap: never more than a quarter of the cgroup memory
+/// ceiling when the container declares one, in addition to the explicit cap.
+pub(crate) fn effective_smve_budget() -> usize {
+    let base = smve_memory_budget();
+    let Some(limit) = crate::memory::cgroup_memory_limit_bytes() else {
+        return base;
+    };
+    let cap = usize::try_from(limit / 4).unwrap_or(usize::MAX);
+    base.min(cap)
+}
+
 pub(crate) fn multivector_doc_bytes(doc: &[Vec<f32>]) -> usize {
     doc.iter().map(|t| t.len() * 4 + 4).sum()
 }
@@ -4350,14 +4581,30 @@ impl MultiVectorIndex {
             }
         }
         // `SMVEIndexInMem::BuildFromColumn` runs per inserted block; the BMP
-        // accepts one document at a time.
+        // accepts one document at a time, incrementally (no per-row rebuild).
+        // A row id already present in `smve_seqs` (a same-id re-add/update that
+        // bypassed `tail`) would name two documents for one row; drop the
+        // in-memory SMVE and let the exact scan answer rather than return a
+        // duplicate row id.
+        let smve_duplicate_or_out_of_order = self.smve_seqs.last().is_some_and(|last| seq <= *last);
         if let Some(index) = self.smve.as_mut() {
             let label = index.row_count() as u32;
-            if replacing || index.add_document(label, &doc).is_err() {
+            if replacing
+                || smve_duplicate_or_out_of_order
+                || index.add_document(label, &doc).is_err()
+            {
                 self.smve = None;
                 self.smve_seqs.clear();
             } else {
                 self.smve_seqs.push(seq);
+                // Check the memory budget at power-of-two growth points so
+                // `heap_bytes` is amortised over the writes, not paid per row.
+                if index.row_count().is_power_of_two()
+                    && index.heap_bytes() > effective_smve_budget()
+                {
+                    self.smve = None;
+                    self.smve_seqs.clear();
+                }
             }
         }
         if let Some(old) = self.tail.remove(&seq) {
@@ -4592,6 +4839,13 @@ impl MultiVectorIndex {
     }
 
     /// C++: `SMVEIndexInMem::BuildFromColumn` over the buffered documents.
+    ///
+    /// Only a full build over every row is valid. Once rows have been sealed,
+    /// `tail` holds just the rows written since that dump; building over it
+    /// would replace the whole-column SMVE index with a partial one and drop
+    /// every earlier row from the indexed answers. Append-only writes after a
+    /// build already update `self.smve` in place, so an existing index is kept
+    /// as is.
     pub(crate) fn build_smve(&mut self) {
         if std::env::var_os("INFINITY_DEBUG_PLAN").is_some() {
             eprintln!(
@@ -4600,20 +4854,48 @@ impl MultiVectorIndex {
                 self.tail.len()
             );
         }
+        if self.smve.is_some() || !self.sealed.is_empty() {
+            return;
+        }
         let Some(cfg) = self.smve_config else {
             return;
         };
-        let mut docs: Vec<(u32, Vec<Vec<f32>>)> = Vec::with_capacity(self.tail.len());
+        let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
         let mut seqs = Vec::with_capacity(self.tail.len());
         for (i, (seq, doc)) in self.tail.iter().enumerate() {
             seqs.push(*seq);
-            docs.push((i as u32, doc.clone()));
+            docs.push((i as u32, doc.as_slice()));
         }
         if docs.is_empty() {
             return;
         }
+        // Pre-flight bound: a worst-case code has `min(width, tokens * topk)`
+        // distinct terms per document, and each entry ends up in the docs
+        // copy plus forward/inverted tables. Refuse before allocating when the
+        // estimate already exceeds the SMVE budget instead of peaking past it
+        // and dropping the result afterwards.
+        let entries_bound: usize = docs
+            .iter()
+            .map(|(_, tokens)| {
+                tokens
+                    .len()
+                    .saturating_mul(cfg.topk as usize)
+                    .min(cfg.width as usize)
+            })
+            .fold(0usize, usize::saturating_add);
+        let estimated = self
+            .dims
+            .saturating_mul(cfg.width as usize)
+            .saturating_mul(4)
+            .saturating_add(docs.len().saturating_mul(64))
+            .saturating_add(entries_bound.saturating_mul(28));
+        if estimated > effective_smve_budget() {
+            return;
+        }
         let mut index = index::smve::SmveIndex::new(cfg.width, cfg.topk, self.dims as u32);
-        if index.build_from_column(&docs).is_ok() {
+        if index.build_from_column_refs(&docs).is_ok()
+            && index.heap_bytes() <= effective_smve_budget()
+        {
             self.smve = Some(index);
             self.smve_seqs = seqs;
         }
@@ -4866,14 +5148,22 @@ impl MultiVectorIndex {
         // `exact` callback supplies that score here.
         if let Some(index) = &self.smve {
             if index.row_count() == self.smve_seqs.len() {
-                materialization::reserve_elements::<bool>(self.smve_seqs.len())?;
-                materialization::reserve(index.search_workspace_bytes(query.len(), topn, 5))?;
-                let permitted: Vec<bool> = self
-                    .smve_seqs
-                    .iter()
-                    .map(|seq| !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq)))
-                    .collect();
-                let (scores, docs) = index.search(query, k.max(1), 5, Some(&permitted));
+                let filter_active = !dead.is_empty() || allowed.is_some();
+                let candidate_k = k.max(1).saturating_mul(5);
+                materialization::reserve(index.search_workspace_bytes(
+                    query.len(),
+                    candidate_k,
+                    1,
+                ))?;
+                let (scores, docs) = if filter_active {
+                    index.search_candidates_filtered(query, candidate_k, |label| {
+                        self.smve_seqs.get(label as usize).is_some_and(|seq| {
+                            !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq))
+                        })
+                    })
+                } else {
+                    index.search_candidates(query, candidate_k, None)
+                };
                 materialization::reserve_elements::<(u64, f32)>(docs.len())?;
                 let mut hits: Vec<(u64, f32)> = docs
                     .iter()
@@ -4883,8 +5173,8 @@ impl MultiVectorIndex {
                     })
                     .filter(|(seq, _)| !dead.contains(*seq))
                     .collect();
-                // The BMP ranks candidates; the score the caller sees is the
-                // exact one, read from the column.
+                // All over-fetched candidates are exact re-ranked; truncating
+                // to `k` before this step made `overfetch` pure cost.
                 if let Some(rank) = exact.as_mut() {
                     rerank_tensor_hits(&mut hits, *rank)?;
                 }
@@ -5157,7 +5447,7 @@ pub(crate) struct SparseIndex {
     /// Bumped on every tail mutation; the in-memory BMP index below is rebuilt
     /// when it lags (the reference's `BMPAlg` held by the mem index).
     pub(crate) tail_generation: u64,
-    pub(crate) tail_index: std::sync::Mutex<Option<SparseTailBmp>>,
+    pub(crate) tail_index: std::sync::Mutex<Option<std::sync::Arc<SparseTailBmp>>>,
     /// Rows this index has *seen*, whether or not they contributed postings.
     ///
     /// A NULL (or unparseable) sparse cell writes no term, so `doc_count` is
@@ -5167,6 +5457,10 @@ pub(crate) struct SparseIndex {
     /// the rows it scanned (NULL included) and the write hook bumps it per row
     /// it is handed, so it can only run ahead of the truth, never behind it.
     pub(crate) scanned_rows: usize,
+    /// Set when the tail saw a replacement/out-of-order insert or a removal:
+    /// the cached `tail_index` can only be extended by appending new keys in
+    /// order, so such a change requires a full rebuild on the next search.
+    pub(crate) tail_rebuild_needed: std::sync::atomic::AtomicBool,
 }
 
 /// The in-memory `BMPAlg` over the sparse tail, plus the `ROW_ID` of each
@@ -5175,6 +5469,7 @@ pub(crate) struct SparseIndex {
 /// (`BMPHandler::SaveToPtr`), its first document and its document count.
 pub(crate) type PendingSparseChunk = (u64, Vec<u8>, u32, usize);
 
+#[derive(Clone)]
 pub(crate) struct SparseTailBmp {
     pub(crate) generation: u64,
     pub(crate) alg: index::sparse::BmpAlg,
@@ -5246,6 +5541,7 @@ impl SparseIndex {
             tail_generation: 0,
             tail_index: std::sync::Mutex::new(None),
             scanned_rows: 0,
+            tail_rebuild_needed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -5265,6 +5561,13 @@ impl SparseIndex {
     }
 
     pub(crate) fn insert(&mut self, seq: u64, doc: Vec<(i32, f32)>) {
+        use std::sync::atomic::Ordering;
+        let replaced = self.tail.contains_key(&seq);
+        let out_of_order =
+            !replaced && self.tail.keys().next_back().is_some_and(|last| seq < *last);
+        if replaced || out_of_order {
+            self.tail_rebuild_needed.store(true, Ordering::Relaxed);
+        }
         if let Some(old) = self.tail.remove(&seq) {
             self.tail_bytes = self.tail_bytes.saturating_sub(sparse_doc_bytes(&old));
         }
@@ -5274,9 +5577,50 @@ impl SparseIndex {
     }
 
     pub(crate) fn remove(&mut self, seq: u64) {
+        use std::sync::atomic::Ordering;
         if let Some(old) = self.tail.remove(&seq) {
+            self.tail_rebuild_needed.store(true, Ordering::Relaxed);
             self.tail_bytes = self.tail_bytes.saturating_sub(sparse_doc_bytes(&old));
             self.tail_generation += 1;
+        }
+    }
+
+    /// Resident bytes of this sparse index that the engine can reclaim by
+    /// dumping: raw tail rows + the tail's `BmpAlg` + any unpublished chunk
+    /// images. Sealed readers are mapped (page cache, not heap); a reader
+    /// materialized under a bounded scope is covered by that scope's budget.
+    /// Returns `None` when the tail index is busy so a ledged probe does not
+    /// mistake "locked" for "empty".
+    pub(crate) fn memory_bytes_try(&self) -> Option<usize> {
+        let mut total = self.tail_bytes;
+        total = total.saturating_add(self.pending.iter().map(|p| p.1.capacity()).sum::<usize>());
+        match self.tail_index.try_lock() {
+            Ok(guard) => {
+                if let Some(tail) = guard.as_ref() {
+                    total = total.saturating_add(tail.alg.heap_bytes());
+                }
+            }
+            Err(_) => return None,
+        }
+        Some(total)
+    }
+
+    /// After a dump publishes the chunk images, swap the flat reader created
+    /// from `pending` bytes for a mapped reader over the published file. The
+    /// flat copy otherwise stayed resident for the life of the engine.
+    /// Installs one newly mapped reader over an already sealed flat reader
+    /// for the same segment/first row. A failed open leaves the flat reader in
+    /// place so queries never lose their current snapshot.
+    pub(crate) fn install_mapped_reader(
+        &mut self,
+        segment: u64,
+        first: u32,
+        reader: Arc<storage::bmp::BmpReader>,
+    ) {
+        if let Some(pos) = self.sealed.iter().rposition(|(seg, existing)| {
+            *seg == segment && existing.first_doc() == first && !existing.is_mapped()
+        }) {
+            self.sealed[pos].1 = reader;
         }
     }
 
@@ -5310,39 +5654,46 @@ impl SparseIndex {
     pub(crate) fn load_sealed(
         &mut self,
         chunks: &[(u64, std::path::PathBuf, u64, u64)],
-    ) -> Result<std::collections::HashMap<u64, std::collections::BTreeSet<u64>>> {
-        let mut covered: std::collections::HashMap<u64, std::collections::BTreeSet<u64>> =
-            Default::default();
+    ) -> Result<(std::collections::HashMap<u64, Vec<u64>>, bool)> {
+        // Sorted deduplicated row ids per segment: a BTreeSet node took ~40
+        // bytes per document while this is 8, which matters for a large
+        // reopened sparse index.
+        let mut covered: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+        let mut all_loaded = true;
         for (segment, path, base_row_id, row_count) in chunks {
             let reader = if materialization::active() {
                 let Ok(map) = storage::chunk_store::chunk_store().open(path) else {
                     continue;
                 };
-                // The reader builds owned forward and inverted tables from
-                // the mapped file. Allow for their descriptors and the
-                // temporary decode arrays as well as the encoded entries.
-                materialization::reserve(map.len().saturating_mul(8))?;
+                // The reader builds flat owned tables from the mapped file
+                // (roughly the encoded size plus allocator slack).
+                materialization::reserve(map.len().saturating_mul(2))?;
                 storage::bmp::BmpReader::from_bytes(&map, self.width)
             } else {
                 storage::bmp::BmpReader::open(path, self.width)
             };
             let Ok(reader) = reader else {
+                all_loaded = false;
                 continue;
             };
             materialization::reserve_elements::<(u64, storage::bmp::BmpReader)>(1)?;
             materialization::reserve_elements::<[u64; 4]>(reader.doc_count().max(1))?;
             let ids = covered.entry(*segment).or_default();
-            ids.extend(reader.doc_ids().iter().map(|id| u64::from(*id)));
+            reader.for_each_doc_id(|id| ids.push(u64::from(id)));
             // A chunk whose image reports no document still covers the first
             // row its record names: the record is the minimum the reference
             // publishes, and treating it as empty would re-index that row.
             let first = base_row_id & 0xffff_ffff;
             self.sealed.push((*segment, Arc::new(reader)));
             if ids.is_empty() && *row_count > 0 {
-                ids.insert(first);
+                ids.push(first);
             }
         }
-        Ok(covered)
+        for ids in covered.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        Ok((covered, all_loaded))
     }
 
     /// Dumps the memory tail into one BMP file per `ROW_ID` segment per seal.
@@ -5370,6 +5721,12 @@ impl SparseIndex {
                 .push((seq & 0xffff_ffff, doc));
         }
         self.tail_bytes = 0;
+        // Drop the tail's in-memory BmpAlg together with the tail itself: it
+        // otherwise stayed resident until the next query noticed the stale
+        // generation.
+        *self.tail_index.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.tail_rebuild_needed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.tail_generation += 1;
         for (segment, mut docs) in by_segment {
             docs.sort_by_key(|(row, _)| *row);
@@ -5419,50 +5776,105 @@ impl SparseIndex {
         allowed: Option<&common::RowMask>,
     ) -> Result<Vec<(u64, f32)>> {
         let mut hits: Vec<(u64, f32)> = Vec::new();
+        let filtered = !dead.is_empty() || allowed.is_some();
         for (segment, reader) in &self.sealed {
             materialization::reserve(reader.search_workspace_bytes(query.len(), k))?;
             materialization::reserve_elements::<(u64, f32)>(k.min(reader.doc_count()))?;
-            // Filter tombstones and `allowed` inside the BMP search so
-            // excluded rows never occupy top-k slots or skew `alpha` early
-            // stopping.
-            for (row, score) in reader.search_filtered(query, k, options, |row| {
-                let seq = (segment << 32) | u64::from(row as u32);
-                !dead.contains(seq) && allowed.is_none_or(|mask| mask.contains(seq))
-            }) {
+            let rows: Vec<(usize, f32)> = if filtered {
+                // Filter tombstones and `allowed` inside the BMP search so
+                // excluded rows never occupy top-k slots or skew `alpha`
+                // early stopping.
+                reader.search_filtered(query, k, options, |row| {
+                    let seq = (segment << 32) | u64::from(row as u32);
+                    !dead.contains(seq) && allowed.is_none_or(|mask| mask.contains(seq))
+                })
+            } else {
+                reader.search(query, k, options)
+            };
+            for (row, score) in rows {
                 let seq = (segment << 32) | u64::from(row as u32);
                 hits.push((seq, score));
             }
         }
-        // The memory segment is the reference's in-memory `BMPAlg`: rebuild it
-        // when the tail changed since the last query.
+        // The memory segment is the reference's in-memory `BMPAlg`. It is
+        // extended in place for ordinary appends; only replacements/removals
+        // (which cannot be applied to block maxima incrementally) rebuild it.
         materialization::reserve_elements::<(u32, f32)>(query.len())?;
         let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
-        let mut guard = self.tail_index.lock().unwrap();
-        if guard
-            .as_ref()
-            .map(|t| t.generation != self.tail_generation)
-            .unwrap_or(true)
-        {
-            // Each nonzero can have its own postings and forward group in
-            // addition to copies of the document. Empty documents still
-            // have sequence ids and vector headers.
-            materialization::reserve(self.tail_bytes.saturating_mul(64))?;
-            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
-            let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
-            let mut seqs = Vec::with_capacity(self.tail.len());
-            for (seq, doc) in &self.tail {
-                let doc32: Vec<(u32, f32)> = doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
-                alg.add_doc(&doc32);
-                seqs.push(*seq);
+        let tail_snapshot = {
+            let mut guard = self.tail_index.lock().unwrap();
+            if guard
+                .as_ref()
+                .map(|t| t.generation != self.tail_generation)
+                .unwrap_or(true)
+            {
+                let mut incremental_ok = false;
+                if !self
+                    .tail_rebuild_needed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    if let Some(tail_arc) = guard.as_mut() {
+                        // Only this query holds the lock; `make_mut` avoids a
+                        // clone while a previous query is still searching the
+                        // snapshot, and clones safely if one is.
+                        let tail = std::sync::Arc::make_mut(tail_arc);
+                        let added = self.tail.len().saturating_sub(tail.seqs.len());
+                        if added > 0 {
+                            materialization::reserve(added.saturating_mul(64))?;
+                            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(added)?;
+                        }
+                        let last = tail.seqs.last().copied();
+                        let add = |tail: &mut SparseTailBmp, seq: u64, doc: &Vec<(i32, f32)>| {
+                            let doc32: Vec<(u32, f32)> =
+                                doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+                            tail.alg.add_doc(&doc32);
+                            tail.seqs.push(seq);
+                        };
+                        if let Some(last) = last {
+                            for (seq, doc) in self.tail.range((
+                                std::ops::Bound::Excluded(last),
+                                std::ops::Bound::Unbounded,
+                            )) {
+                                add(tail, *seq, doc);
+                            }
+                        } else {
+                            for (seq, doc) in &self.tail {
+                                add(tail, *seq, doc);
+                            }
+                        }
+                        incremental_ok = tail.seqs.len() == self.tail.len();
+                        if incremental_ok {
+                            tail.generation = self.tail_generation;
+                        }
+                    }
+                }
+                if !incremental_ok {
+                    // Each nonzero can have its own postings and forward group in
+                    // addition to copies of the document. Empty documents still
+                    // have sequence ids and vector headers.
+                    materialization::reserve(self.tail_bytes.saturating_mul(64))?;
+                    materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
+                    let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
+                    let mut seqs = Vec::with_capacity(self.tail.len());
+                    for (seq, doc) in &self.tail {
+                        let doc32: Vec<(u32, f32)> =
+                            doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+                        alg.add_doc(&doc32);
+                        seqs.push(*seq);
+                    }
+                    alg.build();
+                    *guard = Some(std::sync::Arc::new(SparseTailBmp {
+                        generation: self.tail_generation,
+                        alg,
+                        seqs,
+                    }));
+                    self.tail_rebuild_needed
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-            alg.build();
-            *guard = Some(SparseTailBmp {
-                generation: self.tail_generation,
-                alg,
-                seqs,
-            });
-        }
-        if let Some(tail) = guard.as_ref() {
+            guard.clone()
+        };
+        if let Some(tail) = tail_snapshot.as_ref() {
             materialization::reserve(index::sparse::search_workspace_bytes(
                 query.len(),
                 k,
@@ -5495,7 +5907,6 @@ impl SparseIndex {
                 }
             }
         }
-        drop(guard);
         hits.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -5756,6 +6167,20 @@ pub(crate) struct SecondaryIndexes {
     pub(crate) chunk_meta: HashMap<u64, Vec<(u64, usize)>>,
     /// Indexes whose memory map is a tail backed by on-disk chunks.
     pub(crate) disk_backed: std::collections::HashSet<u64>,
+    /// Index ids whose sealed chunks/tail may hold a stale posting (an
+    /// in-place update changed a low-cardinality column a secondary index
+    /// reads). Lookups skip a stale index and fall back to decoding rows; a
+    /// full rebuild clears the mark. Persisted next to the index's chunks
+    /// (`idx_{id}/stale_postings`) so a restart does not trust the old chunks.
+    pub(crate) stale: std::collections::HashSet<u64>,
+    /// Bumped whenever a stale mark is written or a patch commit lands. A
+    /// rebuild that started at an older epoch must not clear a mark that a
+    /// concurrent (or still-uncommitted) patch added after its read began.
+    pub(crate) patch_mark_epoch: u64,
+    /// In-flight patch updates that have marked this table's indexes stale but
+    /// have not finished publishing their commit yet. A rebuild must not clear
+    /// the mark while any of them is still in flight.
+    pub(crate) pending_patch_marks: usize,
     /// Functional indexes of this table, keyed by the expression the catalog
     /// stores as the index's column (`lower(name)`).
     pub(crate) functional: HashMap<String, FunctionalIndex>,
@@ -5828,6 +6253,7 @@ impl Default for TableEntry {
             mirror_dirty: false,
             mirror_epoch: 0,
             mirror_rows: None,
+            patches: Default::default(),
         }
     }
 }
@@ -5977,15 +6403,23 @@ impl TableEntry {
     /// the write path, where walking a million rows would cost more than the
     /// memory it reports. Approximate by design - it is a quota input, not a
     /// byte-exact report.
+    #[allow(dead_code)]
     pub(crate) fn unsealed_bytes(&self) -> usize {
-        // The buffer is columnar, so the structure's own overhead is a small
-        // fixed amount per column - and **nothing** when no row is buffered:
-        // an empty table must report zero, or every quota check counts the
-        // columns of every table it has ever seen.
+        // Kept for the quota tests; the production ledger callers combine
+        // `pending_unsealed_bytes()` with the journal bytes outside `tables`
+        // so no patch lock is ever taken while `tables` is held.
+        self.pending_unsealed_bytes()
+    }
+
+    /// The append-buffer part of the unsealed ledger, readable while the table
+    /// registry lock is held without taking the journal lock.
+    pub(crate) fn pending_unsealed_bytes(&self) -> usize {
         if self.pending_rows.is_empty() {
-            return 0;
+            0
+        } else {
+            self.pending_bytes
+                + self.pending_rows.column_count() * std::mem::size_of::<Vec<Value>>()
         }
-        self.pending_bytes + self.pending_rows.column_count() * std::mem::size_of::<Vec<Value>>()
     }
 
     /// Records that this table's rows changed.
@@ -6412,6 +6846,10 @@ pub(crate) struct TableEntry {
     /// count is what tells "everything else is already on disk" apart from
     /// "another transaction reserved ids that are not".
     pub(crate) mirror_rows: Option<u64>,
+    /// In-place `UPDATE` cells committed since the blocks were written, shared
+    /// behind an `Arc` so a decode fan-out can read the overlay without the
+    /// table registry lock. See `blocks/patch.rs`.
+    pub(crate) patches: crate::blocks::PatchHandle,
 }
 
 /// One segment of a table: its id and the highest row offset ever allocated.
@@ -7018,6 +7456,56 @@ thread_local! {
     static POOL_READ_TS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
+/// Registers one active read at `ts` in its engine's registry until dropped.
+///
+/// The checkpoint's patch fold needs the oldest timestamp any reader of the
+/// same engine may still use: a `read_ts` below a committed patch's `ts` must
+/// keep seeing the block's old cell, so that patch may not be folded into the
+/// block file yet. The registry lives on [`EngineInner::active_reads`].
+pub(crate) struct ActiveReadGuard {
+    reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+    ts: u64,
+}
+
+impl ActiveReadGuard {
+    pub(crate) fn enter(
+        reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+        ts: u64,
+    ) -> Self {
+        if ts != u64::MAX {
+            if let Ok(mut map) = reads.lock() {
+                *map.entry(ts).or_insert(0) += 1;
+            }
+        }
+        Self { reads, ts }
+    }
+
+    /// Wraps a read timestamp whose entry was already inserted while the
+    /// caller held the registry lock (see `Engine::begin_read_snapshot`).
+    pub(crate) fn from_registered(
+        reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+        ts: u64,
+    ) -> Self {
+        Self { reads, ts }
+    }
+}
+
+impl Drop for ActiveReadGuard {
+    fn drop(&mut self) {
+        if self.ts == u64::MAX {
+            return;
+        }
+        if let Ok(mut map) = self.reads.lock() {
+            if let Some(count) = map.get_mut(&self.ts) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(&self.ts);
+                }
+            }
+        }
+    }
+}
+
 /// The timestamp the current statement reads at (`u64::MAX` outside one).
 pub(crate) fn read_ts() -> u64 {
     // A span that has to see rows its own statement just wrote (the import's
@@ -7530,6 +8018,22 @@ pub struct EngineInner {
     /// are only replayed into the buffer at open, and stay there until the next
     /// mirror writes them (`TxnManager::drop_sealed_wal_up_to`).
     pub(crate) mirrored_ts: std::sync::atomic::AtomicU64,
+    /// The `read_ts` every live statement of this engine is reading at, one
+    /// reference count per timestamp. The checkpoint's patch fold caps at the
+    /// oldest one: a reader below a committed patch's `ts` must still see the
+    /// block's old cell, so that patch may not be folded into the file yet.
+    pub(crate) active_reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+    /// Per-table replay-floor cap persisted when a checkpoint left patch
+    /// cells unfolded: WAL patch frames above this floor must stay replayable.
+    pub(crate) patch_replay_floors: Mutex<HashMap<String, u64>>,
+    /// Per-table newest patch revision per row id, persisted beside the table
+    /// blocks so PostgreSQL `xmin` keeps distinguishing a pre-patch locator
+    /// after the journal cell has been folded into the block file.
+    pub(crate) patch_row_revisions: Mutex<HashMap<String, HashMap<u64, u64>>>,
+    /// Per-table lock serialising tiny patch sidecar/marker file operations
+    /// outside the global `tables` mutex (so object-store I/O never stalls
+    /// unrelated tables or query decoding).
+    pub(crate) patch_io_locks: Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`
@@ -7647,6 +8151,12 @@ pub struct EngineInner {
     /// whichever request ran first, which was usually another test's.
     #[cfg(feature = "testing")]
     pub(crate) armed_panic: std::sync::atomic::AtomicBool,
+    /// Test-only: force the next canonical typed-WAL encode to fail, to verify
+    /// pre-commit rejection leaves updated rows intact.
+    #[cfg(test)]
+    pub(crate) force_typed_wal_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_insert_after_publish: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for EngineInner {
@@ -9792,16 +10302,35 @@ pub(crate) struct RowFulltextProvider<'a> {
     /// index is keyed by it, so a posting can only select a row the scan
     /// actually materialised (a stale posting must not admit a foreign row).
     pub(crate) row_ids: Option<&'a [usize]>,
-    /// Inverted index and tokeniser per expression full-text column.
-    pub(crate) indexes: &'a std::collections::BTreeMap<usize, (SharedTextIndex, TextTokenizer)>,
-    /// A sparse-gram index matches a literal run contiguously; a term index
-    /// matches whole tokens.
+    /// Inverted index and tokenizer per `(column, named index)`.
+    pub(crate) indexes:
+        &'a std::collections::BTreeMap<(usize, Option<String>), (SharedTextIndex, TextTokenizer)>,
+    /// Fallback sparse-gram flag when no per-index tokenizer is available.
     pub(crate) substring: bool,
+    /// Read guards already held on `indexes`, used by `score` without locking.
+    pub(crate) locked:
+        Option<&'a std::collections::BTreeMap<(usize, Option<String>), &'a TextIndex>>,
 }
 
 impl RowFulltextProvider<'_> {
-    fn index_for(&self, column: usize) -> Option<&(SharedTextIndex, TextTokenizer)> {
-        self.indexes.get(&column)
+    fn index_for(
+        &self,
+        column: usize,
+        index: Option<&str>,
+    ) -> Option<&(SharedTextIndex, TextTokenizer)> {
+        self.indexes.get(&(column, index.map(str::to_owned)))
+    }
+
+    /// Whether `column`/`index` matches literal runs contiguously (sparse-gram)
+    /// rather than by analyzed token.
+    fn is_substring(&self, column: usize, index: Option<&str>) -> bool {
+        match self.index_for(column, index) {
+            Some((_, tokenizer)) => tokenizer
+                .analyzer
+                .as_deref()
+                .is_some_and(|analyzer| analyzer.to_ascii_lowercase().starts_with("sparsegram")),
+            None => self.substring,
+        }
     }
 
     fn row_position(&self, column: usize) -> usize {
@@ -9820,14 +10349,19 @@ impl RowFulltextProvider<'_> {
     /// both. The analyzer emits a word *and* its stem at one offset; the query
     /// keeps one term per offset (see [`fold_to_shorter_per_offset`]) and the
     /// caller's boolean tree decides the rest.
-    pub(crate) fn query_terms(&self, column: usize, term: &str) -> Vec<String> {
+    pub(crate) fn query_terms(
+        &self,
+        column: usize,
+        index: Option<&str>,
+        term: &str,
+    ) -> Vec<String> {
         let needle = term.to_lowercase();
         // A sparse-gram index is a literal-run test over the text, not a term
         // lookup: its analyzer emits grams, which would never match `needle`.
-        if self.substring {
+        if self.is_substring(column, index) {
             return vec![needle];
         }
-        let Some((_, tokenizer)) = self.index_for(column) else {
+        let Some((_, tokenizer)) = self.index_for(column, index) else {
             return vec![needle];
         };
         // The reference builds the filter's query tree with the same
@@ -9850,8 +10384,13 @@ impl RowFulltextProvider<'_> {
 
     /// C++ `ColumnIndexReader::Lookup(term, false)`: the row ids whose documents
     /// contain `term`, with stale copies of re-indexed rows removed.
-    pub(crate) fn index_postings(&self, column: usize, term: &str) -> TermPostings {
-        let Some((index, tokenizer)) = self.index_for(column) else {
+    pub(crate) fn index_postings(
+        &self,
+        column: usize,
+        index_name: Option<&str>,
+        term: &str,
+    ) -> TermPostings {
+        let Some((index, tokenizer)) = self.index_for(column, index_name) else {
             return TermPostings::Unusable;
         };
         if self.row_ids.is_none() {
@@ -9877,10 +10416,10 @@ impl RowFulltextProvider<'_> {
     }
 
     /// [`Self::index_postings`] over every form the analyzer emitted.
-    fn analyzed_postings(&self, column: usize, term: &str) -> TermPostings {
+    fn analyzed_postings(&self, column: usize, index: Option<&str>, term: &str) -> TermPostings {
         let mut out: std::collections::HashSet<usize> = Default::default();
-        for analyzed in self.query_terms(column, term) {
-            match self.index_postings(column, &analyzed) {
+        for analyzed in self.query_terms(column, index, term) {
+            match self.index_postings(column, index, &analyzed) {
                 TermPostings::Hits(hits) => out.extend(hits),
                 // A property of the column (`Unusable`) or of this moment
                 // (`Busy`): one probe is enough, the answer does not change.
@@ -9898,16 +10437,23 @@ impl RowFulltextProvider<'_> {
     /// that admits everything is not a filter - and there is no residual
     /// predicate to correct it afterwards. The text and the column's analyzer are
     /// both in hand, so the term is matched the way the index would have.
-    fn local_hit(&self, column: usize, row: &[Value], terms: &[String], needle: &str) -> bool {
+    fn local_hit(
+        &self,
+        column: usize,
+        index: Option<&str>,
+        row: &[Value],
+        terms: &[String],
+        needle: &str,
+    ) -> bool {
         let text = match row.get(self.row_position(column)) {
             Some(Value::Str(s)) => s.as_str(),
             Some(other) => return other.to_slt_string().to_lowercase().contains(needle),
             None => return false,
         };
-        if self.substring {
+        if self.is_substring(column, index) {
             return text.to_lowercase().contains(needle);
         }
-        let Some((_, tokenizer)) = self.index_for(column) else {
+        let Some((_, tokenizer)) = self.index_for(column, index) else {
             // No analyzer to apply: the row text is all there is, and a
             // substring test is the only answer that cannot hide a hit.
             return text.to_lowercase().contains(needle);
@@ -9934,33 +10480,37 @@ pub(crate) enum TermPostings {
 }
 
 impl planner::index_scan::FulltextIndex for RowFulltextProvider<'_> {
-    fn postings(&self, column: usize, term: &str) -> Vec<u32> {
+    fn postings(&self, column: usize, index: Option<&str>, term: &str) -> Vec<u32> {
         let needle = term.to_lowercase();
-        // The term index answers from the postings; a sparse-gram index
-        // (seeded by `RegexIndexRewrite`, or named with `col@index`) is a
-        // literal-run test over the text.
-        let terms = self.query_terms(column, &needle);
-        let postings = self.analyzed_postings(column, &needle);
+        // A sparse-gram index stores grams, not the literal run a regex
+        // rewrite asks for. Its dictionary lookup for that run is empty, so
+        // answer the literal-run test from the row text instead.
+        let substring = self.is_substring(column, index);
+        let terms = self.query_terms(column, index, &needle);
+        let postings = if substring {
+            None
+        } else {
+            Some(self.analyzed_postings(column, index, &needle))
+        };
         let mut out = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
-            let hit = match (&postings, self.row_ids) {
-                (TermPostings::Hits(postings), Some(ids)) => {
-                    ids.get(i).is_some_and(|id| postings.contains(id))
+            let hit = if let Some(postings) = postings.as_ref() {
+                match (postings, self.row_ids) {
+                    (TermPostings::Hits(postings), Some(ids)) => {
+                        ids.get(i).is_some_and(|id| postings.contains(id))
+                    }
+                    // The index is the right one but a writer holds it: the row's
+                    // own text decides. `true` here (the previous fallback) made the
+                    // filter admit any row it was handed, which is how
+                    // `filter_text` came to match a whole table while an `INSERT`
+                    // was running.
+                    (TermPostings::Busy, _) => self.local_hit(column, index, row, &terms, &needle),
+                    // No usable index for this filter: keep the row and let the
+                    // residual predicate decide rather than dropping it.
+                    _ => true,
                 }
-                // The index is the right one but a writer holds it: the row's
-                // own text decides. `true` here (the previous fallback) made the
-                // filter admit any row it was handed, which is how
-                // `filter_text` came to match a whole table while an `INSERT`
-                // was running.
-                (TermPostings::Busy, _) => self.local_hit(column, row, &terms, &needle),
-                // A sparse-gram index matches a literal run, which the text can
-                // be tested for directly.
-                (TermPostings::Unusable, _) if self.substring => {
-                    self.local_hit(column, row, &terms, &needle)
-                }
-                // No usable index for this filter: keep the row and let the
-                // residual predicate decide rather than dropping it.
-                _ => true,
+            } else {
+                self.local_hit(column, index, row, &terms, &needle)
             };
             if hit {
                 out.push(i as u32);
@@ -9968,6 +10518,61 @@ impl planner::index_scan::FulltextIndex for RowFulltextProvider<'_> {
         }
         out
     }
+
+    fn score(&self, column: usize, index: Option<&str>, doc: u32, terms: &[String]) -> f32 {
+        if terms.is_empty() {
+            return 0.0;
+        }
+        // `doc` indexes `rows`; inverted postings hold table row ids.
+        let Some(doc_id) = self
+            .row_ids
+            .and_then(|ids| ids.get(doc as usize))
+            .map(|id| *id as u64)
+        else {
+            return 0.0;
+        };
+        let key = (column, index.map(str::to_owned));
+        if let Some(view) = self.locked.and_then(|locked| locked.get(&key)) {
+            return bm25_score(view, doc_id, terms);
+        }
+        let Some((shared, _)) = self.index_for(column, index) else {
+            return 0.0;
+        };
+        match shared.try_read() {
+            Ok(guard) => bm25_score(&guard, doc_id, terms),
+            // Synchronous path cannot block for a writer; score 0 and let the
+            // residual predicate decide.
+            Err(_) => 0.0,
+        }
+    }
+}
+
+/// BM25 score of one row over analyzed `terms`, matching the reference
+/// `TermDocIterator` (`k1 = 1.2`, `b = 0.75`, `delta = 0`).
+fn bm25_score(index: &TextIndex, doc_id: u64, terms: &[String]) -> f32 {
+    let n_docs = index.total_docs().max(1) as f32;
+    let avgdl = ((index.corpus_len() as f64 / n_docs as f64) as f32).max(1e-9);
+    let dl = index.doc_len_opt(doc_id).unwrap_or(0) as f32;
+    let ranker = crate::wand::Bm25Ranker::new(0.0);
+    let mut total = 0.0f32;
+    for term in terms {
+        let mut stream = index.term_stream(term);
+        let df = stream.df() as f32;
+        if df <= 0.0 {
+            continue;
+        }
+        stream.advance(doc_id);
+        if stream.doc() != Some(doc_id) {
+            continue;
+        }
+        let tf = stream.tf() as f32;
+        if tf <= 0.0 {
+            continue;
+        }
+        let idf = ranker.idf(n_docs, df);
+        total += ranker.score_with(tf, dl, avgdl, idf, 1.0, 0.0);
+    }
+    total
 }
 
 /// The options text of the first `filter_fulltext` expression in `expr`.
@@ -9990,12 +10595,15 @@ pub(crate) fn fulltext_column(expr: &Expr) -> Option<usize> {
     }
 }
 
-/// Every column read by a `filter_fulltext` in `expr`, sorted.
-pub(crate) fn fulltext_columns(expr: &Expr) -> Vec<usize> {
-    fn collect(expr: &Expr, out: &mut std::collections::BTreeSet<usize>) {
+/// Every `(column, named index)` pair read by a `filter_fulltext` in `expr`, sorted.
+pub(crate) fn fulltext_columns_with_index(expr: &Expr) -> Vec<(usize, Option<String>)> {
+    fn collect(expr: &Expr, out: &mut std::collections::BTreeSet<(usize, Option<String>)>) {
         match expr {
-            Expr::FullText(i, _, _) => {
-                out.insert(*i);
+            Expr::FullText(i, _, options) => {
+                out.insert((
+                    *i,
+                    planner::fulltext_index_option(options).map(str::to_owned),
+                ));
             }
             Expr::And(a, b) | Expr::Or(a, b) => {
                 collect(a, out);
@@ -10016,7 +10624,11 @@ pub(crate) fn fulltext_columns(expr: &Expr) -> Vec<usize> {
 pub(crate) fn apply_index_filter(
     rows: Vec<Vec<Value>>,
     row_ids: Option<&[usize]>,
-    fulltext_indexes: &std::collections::BTreeMap<usize, (SharedTextIndex, TextTokenizer)>,
+    fulltext_indexes: &std::collections::BTreeMap<
+        (usize, Option<String>),
+        (SharedTextIndex, TextTokenizer),
+    >,
+    locked_fulltext: Option<&std::collections::BTreeMap<(usize, Option<String>), &TextIndex>>,
     candidate: &planner::index_scan::IndexScanCandidate,
     positions: &[usize],
     fulltext_substring: bool,
@@ -10060,6 +10672,7 @@ pub(crate) fn apply_index_filter(
         row_ids,
         indexes: fulltext_indexes,
         substring: fulltext_substring,
+        locked: locked_fulltext,
     };
     ctx = ctx.with_fulltext(&fulltext);
     let mask = candidate.evaluator.evaluate(&ctx)?;

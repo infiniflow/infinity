@@ -323,21 +323,24 @@ pub fn set_allocator_trim(trim: fn()) {
 
 #[allow(unsafe_code)]
 pub fn trim_allocator() {
-    if let Some(trim) = TRIM.get() {
-        trim();
-        return;
-    }
-    // No allocator crate registered (a library-only build, or a test binary
-    // that links none). glibc's own trim is the only thing left, and on Linux
-    // it is a real no-op when the allocator is one we did not register.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: glibc's `malloc_trim` only returns already-free heap pages.
-        unsafe {
-            malloc_trim(0);
+    match TRIM.get() {
+        Some(trim) => trim(),
+        None => {
+            // No allocator crate registered (a library-only build, or a test
+            // binary that links none). glibc's own trim is the only thing
+            // left, and on Linux it is a real no-op when the allocator is one
+            // we did not register.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // SAFETY: glibc's `malloc_trim` only returns already-free heap
+                // pages.
+                unsafe {
+                    malloc_trim(0);
+                }
+            }
         }
     }
 }

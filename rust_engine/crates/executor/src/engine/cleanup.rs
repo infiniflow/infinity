@@ -215,6 +215,9 @@ impl Engine {
         }
         // A missing frame cannot establish that a column drop is durable.
         // Keep the same checkpoint/reader horizon across every marker page.
+        // Patch cells of a segment no longer live are stale too: the rows
+        // were renumbered into a new segment whose blocks hold the cells.
+        self.prune_retired_patch_cells();
         self.reclaim_dropped_block_columns(checkpoint.min(horizon))
             .await
     }

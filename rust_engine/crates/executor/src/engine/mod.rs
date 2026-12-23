@@ -73,6 +73,10 @@ mod index_gap_ut;
 
 #[cfg(test)]
 mod integer_key_order_ut;
+#[cfg(test)]
+mod patch_scale_ut;
+#[cfg(test)]
+mod patch_ut;
 pub mod pg_compat;
 pub(crate) mod statements;
 #[cfg(test)]

@@ -54,7 +54,7 @@
 //! through the chunk chain (`storage::knn_index::spann::ChunkChain`), not a
 //! range.
 
-use crate::vector::l2_sq;
+use crate::vector::{dot, l2_sq, Metric};
 use common::RowMask;
 
 use super::partition::{metric_score, Partition};
@@ -252,6 +252,11 @@ pub struct IncIndex {
     next_key: u64,
     splits: u64,
     merges: u64,
+    /// Refuse fixups that would have to fall back to a dequantized code.
+    /// The executor's live tail enables this so a split never replaces a row's
+    /// true vector with a lossy estimate whose RaBitQ error bound no longer
+    /// covers the stored row (a self-query could otherwise be pruned by it).
+    require_raw_source: bool,
     /// Nodes whose **page** no longer matches what is on disk: a leaf that took
     /// rows, a node whose children changed, a node that did not exist yet. This
     /// is the set `to_spann_dirty` publishes and nothing else.
@@ -284,10 +289,17 @@ impl IncIndex {
             next_key: ROOT_KEY + 1,
             splits: 0,
             merges: 0,
+            require_raw_source: false,
             dirty: std::collections::HashSet::new(),
             fixups: Vec::new(),
             queued: std::collections::HashSet::new(),
         })
+    }
+
+    /// Require every fixup to read rows from the raw vector source; abort a
+    /// split/merge instead of re-encoding dequantized estimates.
+    pub fn set_require_raw_source(&mut self, require: bool) {
+        self.require_raw_source = require;
     }
 
     /// A key no node uses yet. Always larger than every existing key.
@@ -551,6 +563,12 @@ impl IncIndex {
                 actual: vector.len(),
             });
         }
+        let prepared = if self.opts.metric == Metric::Cos {
+            crate::vector::cosine_unit(vector)
+        } else {
+            std::borrow::Cow::Borrowed(vector)
+        };
+        let vector = prepared.as_ref();
         if self.parts.is_empty() {
             let mut part = IncPartition::new_leaf(
                 ROOT_KEY,
@@ -709,12 +727,16 @@ impl IncIndex {
         sample: Vec<Vec<f32>>,
     ) -> Result<Self, SpannError> {
         let mut index = Self::new(dim, opts.clone())?;
-        for row in &sample {
+        let mut sample = sample;
+        for row in &mut sample {
             if row.len() != dim {
                 return Err(SpannError::DimensionMismatch {
                     expected: dim,
                     actual: row.len(),
                 });
+            }
+            if opts.metric == Metric::Cos {
+                crate::vector::normalize_in_place(row);
             }
         }
         if sample.len() < BOOTSTRAP_ROWS_PER_CHILD * 2 || est_rows <= opts.max_partition_size {
@@ -882,7 +904,13 @@ impl IncIndex {
             return Ok(());
         }
 
-        let (vectors, ids, slacks) = self.gather_rows(idx, source);
+        let (vectors, ids, slacks, missed_source) = self.gather_rows(idx, source);
+        if self.require_raw_source && missed_source {
+            // Re-encoding a dequantized estimate would widen the member's true
+            // distance past its stored error bound; keep the leaf unchanged
+            // until the raw column is available.
+            return Ok(());
+        }
         debug_assert_eq!(
             vectors.len(),
             len,
@@ -998,8 +1026,11 @@ impl IncIndex {
         let part = &self.parts[idx];
         let depth = part.depth;
         let key = part.key;
-        let (vectors, ids, slacks) = self.gather_rows(idx, source);
+        let (vectors, ids, slacks, missed_source) = self.gather_rows(idx, source);
         if vectors.len() < 2 {
+            return Ok(());
+        }
+        if self.require_raw_source && missed_source {
             return Ok(());
         }
         let slack_of: std::collections::HashMap<u64, f32> =
@@ -1138,32 +1169,54 @@ impl IncIndex {
         &self,
         idx: usize,
         source: Option<RowSource<'_>>,
-    ) -> (Vec<Vec<f32>>, Vec<u64>, Vec<f32>) {
+    ) -> (Vec<Vec<f32>>, Vec<u64>, Vec<f32>, bool) {
         let part = &self.parts[idx];
         let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(part.len());
         let mut ids: Vec<u64> = Vec::with_capacity(part.len());
         let mut slacks: Vec<f32> = Vec::with_capacity(part.len());
+        let mut missed_source = false;
+        let metric = self.opts.metric;
+        let unit = |mut v: Vec<f32>| -> Vec<f32> {
+            if metric == Metric::Cos {
+                crate::vector::normalize_in_place(&mut v);
+            }
+            v
+        };
         if let Some(raw) = part.raw.as_ref() {
             for (i, chunk) in raw.chunks_exact(self.dim).enumerate() {
-                vectors.push(chunk.to_vec());
+                vectors.push(unit(chunk.to_vec()));
                 ids.push(part.raw_ids.get(i).copied().unwrap_or(0));
                 slacks.push(0.0);
             }
-            return (vectors, ids, slacks);
+            return (vectors, ids, slacks, false);
         }
         for m in part.members.iter().chain(part.pending.iter()) {
+            let raw_slack = quantize::direction_slack(&m.code);
             let (row, slack) = match source.and_then(|fetch| fetch(m.id)) {
-                Some(v) if v.len() == self.dim => (v, 0.0),
-                _ => (
-                    dequantize_member(&self.rot, part.rot_centroid(&self.rot), m),
-                    quantize::direction_slack(&m.code),
-                ),
+                Some(v) if v.len() == self.dim => (unit(v), 0.0),
+                _ => {
+                    missed_source = true;
+                    (
+                        unit(dequantize_member(
+                            &self.rot,
+                            part.rot_centroid(&self.rot),
+                            m,
+                        )),
+                        // Re-normalizing a dequantized estimate can move it by up
+                        // to twice the direction slack; cosine radii carry that.
+                        if metric == Metric::Cos {
+                            2.0 * raw_slack
+                        } else {
+                            raw_slack
+                        },
+                    )
+                }
             };
             vectors.push(row);
             ids.push(m.id);
             slacks.push(slack);
         }
-        (vectors, ids, slacks)
+        (vectors, ids, slacks, missed_source)
     }
 
     /// The parent retains its routing centroid. Fit both child centers to the
@@ -1226,8 +1279,8 @@ impl IncIndex {
             return Ok(());
         }
 
-        let (vectors, ids, slacks) = self.gather_rows(idx, source);
-        if vectors.len() < 2 {
+        let (vectors, ids, slacks, missed_source) = self.gather_rows(idx, source);
+        if vectors.len() < 2 || (self.require_raw_source && missed_source) {
             return Ok(());
         }
         let slack_of: std::collections::HashMap<u64, f32> =
@@ -1357,9 +1410,41 @@ impl IncIndex {
         beam: usize,
         allowed: Option<&RowMask>,
     ) -> Vec<(u64, f32)> {
-        if self.parts.is_empty() || query.len() != self.dim {
-            return Vec::new();
+        self.run_search(query, k, beam, allowed).into_sorted()
+    }
+
+    pub fn search_intervals(&self, query: &[f32], k: usize, beam: usize) -> Vec<(u64, f32, f32)> {
+        self.run_search(query, k, beam, None).into_intervals()
+    }
+
+    pub fn search_masked_intervals(
+        &self,
+        query: &[f32],
+        k: usize,
+        beam: usize,
+        allowed: Option<&RowMask>,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(query, k, beam, allowed).into_intervals()
+    }
+
+    fn run_search(
+        &self,
+        query: &[f32],
+        k: usize,
+        beam: usize,
+        allowed: Option<&RowMask>,
+    ) -> SearchSet {
+        if k == 0 || self.parts.is_empty() || query.len() != self.dim {
+            return SearchSet::new(1, 0);
         }
+        let metric = self.opts.metric;
+        let prepared = if metric == Metric::Cos {
+            crate::vector::cosine_unit(query)
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        let query = prepared.as_ref();
+        let q_norm = super::search::query_metric_norm(query, metric);
         // Best-first walk with a single budget for the number of leaves scanned.
         // A per-level width loses to the tree's depth - `IncIndex` grows by
         // 2-way splits, so at 100k x 1536d it is 9 levels and the width reaches
@@ -1370,16 +1455,14 @@ impl IncIndex {
             std::collections::BinaryHeap::new();
         queue.push(super::search::Candidate {
             bound: 0.0,
-            lower: 0.0,
+            lower: f32::NEG_INFINITY,
             key: 0,
         });
         let mut scanned = 0usize;
         while let Some(node) = queue.pop() {
-            if self.opts.metric.is_l2() {
-                if let Some(kth) = out.kth_upper() {
-                    if !super::search::l2_can_beat(node.lower, kth) {
-                        continue;
-                    }
+            if let Some(kth) = out.kth_upper() {
+                if !super::search::score_can_beat(node.lower, kth) {
+                    continue;
                 }
             }
             let Some(idx) = self.find(node.key) else {
@@ -1396,21 +1479,23 @@ impl IncIndex {
             for child in &self.parts[idx].children {
                 if let Some(child_idx) = self.find(*child) {
                     let part = &self.parts[child_idx];
-                    let distance = l2_sq(query, &part.centroid).max(0.0).sqrt();
-                    // A parent centroid can be far from its nearest child. Expand
-                    // promising subtrees by their lower bound, but spend the leaf
-                    // budget in centroid order even when many radii overlap.
-                    let lower =
-                        super::search::radius_lower(distance, part.radius, self.opts.metric);
+                    let priority = super::search::partition_priority(query, &part.centroid, metric);
+                    let lower = super::search::partition_score_lower(
+                        query,
+                        q_norm,
+                        &part.centroid,
+                        part.radius,
+                        metric,
+                    );
                     queue.push(super::search::Candidate {
-                        bound: if part.is_leaf() { distance } else { lower },
+                        bound: priority,
                         lower,
                         key: *child,
                     });
                 }
             }
         }
-        out.into_sorted()
+        out
     }
 
     fn scan_leaf(&self, idx: usize, query: &[f32], out: &mut SearchSet, allowed: Option<&RowMask>) {
@@ -1421,7 +1506,7 @@ impl IncIndex {
             // `Partition::search` does the same for a partition it has raw rows
             // for (`raw_member`), and Cockroach's root partition is the one the
             // store encodes with `UnQuantizer`.
-            let query_norm = l2_sq(query, query);
+            let query_norm = dot(query, query);
             for (at, chunk) in raw.chunks_exact(self.dim).enumerate() {
                 let Some(id) = part.raw_ids.get(at) else {
                     continue;
@@ -1437,7 +1522,7 @@ impl IncIndex {
                     squared,
                     0.0,
                     query_norm,
-                    l2_sq(chunk, chunk),
+                    dot(chunk, chunk),
                 );
                 out.add(score, bound, *id);
             }
@@ -2910,5 +2995,74 @@ mod tests {
             (12, 12),
             "each heap's rows follow their own centroid"
         );
+    }
+
+    /// A strict tail refuses to split from dequantized codes: re-encoding a
+    /// lossy estimate invalidates the member's stored error bound (self-query
+    /// intervals no longer contain 0). Once the raw source is supplied, the
+    /// split runs and every row's interval again contains its true score.
+    #[test]
+    fn strict_raw_source_never_reencodes_a_dequantized_code() {
+        let dim = 8;
+        let opts = Options {
+            max_partition_size: 4,
+            min_partition_size: 2,
+            kmeans_iterations: 4,
+            ..Options::default()
+        };
+        let mut idx = IncIndex::new(dim, opts).unwrap();
+        let vector = |id: u64| -> Vec<f32> {
+            (0..dim)
+                .map(|d| (id as f32 * 0.7 + d as f32 * 0.31).sin())
+                .collect()
+        };
+        let mut rows: Vec<(u64, Vec<f32>)> = Vec::new();
+        for id in 0..8u64 {
+            let v = vector(id);
+            idx.insert(id, &v).unwrap();
+            rows.push((id, v));
+        }
+        // The first split comes from the raw mutable root and produces coded
+        // leaves; later splits have only codes to read.
+        idx.run_fixups_budgeted(None, usize::MAX);
+        let splits_before = idx.splits();
+        assert!(splits_before > 0);
+        idx.set_require_raw_source(true);
+        for id in 8..40u64 {
+            let v = vector(id);
+            idx.insert(id, &v).unwrap();
+            rows.push((id, v));
+        }
+        assert!(idx.pending_fixups() > 0);
+        let parts_before = idx.parts().len();
+        idx.run_fixups_budgeted(None, usize::MAX);
+        assert_eq!(
+            idx.splits(),
+            splits_before,
+            "a fixup without raw rows must be refused, not re-encode a dequantized code"
+        );
+        assert_eq!(idx.parts().len(), parts_before);
+
+        // Queue again with one more insert, then provide every raw row.
+        let v = vector(40);
+        idx.insert(40, &v).unwrap();
+        rows.push((40, v));
+        let source: std::collections::HashMap<u64, Vec<f32>> = rows.into_iter().collect();
+        let fetch = |id: u64| source.get(&id).cloned();
+        idx.run_fixups_budgeted(Some(&fetch), usize::MAX);
+        assert!(idx.splits() > splits_before, "raw-source splits must run");
+        assert_eq!(idx.len(), source.len());
+        for (id, v) in &source {
+            let hits = idx.search_intervals(v, source.len(), usize::MAX);
+            let (_, lower, upper) = hits
+                .iter()
+                .copied()
+                .find(|(got, _, _)| got == id)
+                .unwrap_or_else(|| panic!("row {id} missing from its own query"));
+            assert!(
+                lower <= 0.0 && upper >= 0.0,
+                "row {id} interval [{lower}, {upper}] must contain true distance 0"
+            );
+        }
     }
 }

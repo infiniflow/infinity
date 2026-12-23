@@ -120,9 +120,11 @@ pub(crate) struct BlockCursor<'a> {
     /// block the snapshot is missing.
     pub(crate) index: Option<Arc<std::sync::Mutex<storage::block_index::BlockIndex>>>,
     pub(crate) root: PathBuf,
-    /// The block last decoded, with the `version` that says which of its slots
-    /// are live.
-    pub(crate) block: Option<(BlockId, Arc<MappedBlock>)>,
+    /// The block last decoded, with the rewrite generation and the `version`
+    /// that says which of its slots are live. A later generation means the
+    /// files were rewritten (for example by a checkpoint folding patches), so
+    /// the cached mapping must be resolved again.
+    pub(crate) block: Option<(BlockId, u64, Arc<MappedBlock>)>,
     /// Rows deleted since the last checkpoint, shared with the engine's
     /// journal bitmap rather than copied: `row` asks once per row, and the
     /// per-cursor copy of a `HashSet` was `O(deleted rows)` on every query.
@@ -135,6 +137,8 @@ pub(crate) type VectorBlockSink<'a> = dyn FnMut(&[(u64, Vec<f32>)]) -> bool + 'a
 /// Receives one block's mapped `f32` array, its base row id and the slots to
 /// score; returns whether to keep walking.
 pub(crate) type F32BlockSink<'a> = dyn FnMut(usize, &[f32], &[usize]) -> bool + 'a;
+
+type CheckedVectors = (Vec<(usize, Vec<f32>)>, bool);
 
 impl<'a> BlockCursor<'a> {
     pub(crate) fn new(engine: &'a Engine, table: &str) -> Result<Self> {
@@ -227,6 +231,34 @@ impl<'a> BlockCursor<'a> {
     /// [`Self::refresh_visible`]): a writer that mirrored the rows between this
     /// cursor's snapshot and this call leaves them in a block the snapshot does
     /// not name, and the buffered copy is already retired.
+    /// Returns the cached block for `id`, re-resolving it when the block's
+    /// rewrite generation moved (a patch fold or any other rewrite replaced
+    /// the files under the cached mapping).
+    fn ensure_block(&mut self, id: BlockId) -> Option<Arc<MappedBlock>> {
+        for _ in 0..8 {
+            let generation = self.engine.block_generation(id);
+            if let Some((cached, seen, block)) = &self.block {
+                if *cached == id && *seen == generation {
+                    return Some(Arc::clone(block));
+                }
+            }
+            let block = self.engine.block_map(&self.table, &self.root, id).ok()?;
+            let after = self.engine.block_generation(id);
+            if after != generation {
+                // A rewrite landed while mapping: do not cache an old mapping
+                // under the new generation; retry against the fresh generation.
+                continue;
+            }
+            self.block = Some((id, after, Arc::clone(&block)));
+            return Some(block);
+        }
+        // Continuous rewrites: return an uncached mapping rather than risking
+        // a stale mapping cached under a generation it did not observe.
+        let block = self.engine.block_map(&self.table, &self.root, id).ok()?;
+        self.block = None;
+        Some(block)
+    }
+
     pub(crate) fn rows(&mut self, ids: &[u64]) -> Result<Vec<(usize, Vec<Value>)>> {
         self.rows_wanted_cols(ids, None)
     }
@@ -307,19 +339,16 @@ impl<'a> BlockCursor<'a> {
                 segment_id: segment,
                 block_id: block_no,
             };
-            if self
-                .block
-                .as_ref()
-                .map(|(cached, _)| *cached != id)
-                .unwrap_or(true)
-            {
-                let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                    *complete = false;
-                    continue;
-                };
-                self.block = Some((id, block));
-            }
-            let (_, block) = self.block.as_ref().unwrap();
+            // Match the checkpoint's fold lock order: take the patch read
+            // guard before resolving the block mapping, so a fold cannot
+            // replace the mapping and remove the overlaid cells between them.
+            let read_ts = crate::read_ts();
+            let patch_handle = self.engine.patch_handle(&self.table);
+            let patch_guard = patch_handle.read().unwrap();
+            let Some(block) = self.ensure_block(id) else {
+                *complete = false;
+                continue;
+            };
             let version = block.version();
             // A slot the version marks deleted has no row to return.
             wanted.retain(|seq| {
@@ -329,6 +358,7 @@ impl<'a> BlockCursor<'a> {
             if wanted.is_empty() {
                 continue;
             }
+            let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
             let Some(rows) = Engine::decode_rows_of_values(
                 &self.meta.ids,
                 &self.meta.types,
@@ -339,6 +369,7 @@ impl<'a> BlockCursor<'a> {
                 wanted_cols,
                 None,
                 Some(&wanted),
+                patch,
             ) else {
                 crate::engine::pg_compat::materialization::check_active()?;
                 *complete = false;
@@ -365,12 +396,28 @@ impl<'a> BlockCursor<'a> {
         element_type: i32,
         ids: &[u64],
     ) -> Result<Vec<(usize, Vec<f32>)>> {
+        self.vectors_checked(col, dim, element_type, ids)
+            .map(|(out, _)| out)
+    }
+
+    /// [`Self::vectors`] plus whether every requested live non-NULL vector was
+    /// actually read. `Ok(None)` NULL slots are valid skips; a missing block,
+    /// a decode failure or a malformed buffered cell leaves `complete == false`
+    /// so a publisher can refuse to advance its covered prefix.
+    pub(crate) fn vectors_checked(
+        &mut self,
+        col: usize,
+        dim: usize,
+        element_type: i32,
+        ids: &[u64],
+    ) -> Result<CheckedVectors> {
         let mut complete = true;
         let mut out = self.vectors_of(col, dim, element_type, ids, &mut complete)?;
         if !complete && self.refresh_visible() {
+            complete = true;
             out = self.vectors_of(col, dim, element_type, ids, &mut complete)?;
         }
-        Ok(out)
+        Ok((out, complete))
     }
 
     /// The exact dense scan's zero-allocation walk: every visible `f32` row of
@@ -416,23 +463,21 @@ impl<'a> BlockCursor<'a> {
             }
             None => Vec::new(),
         };
-        let column = crate::blocks::engine::EmbeddingColumn {
-            declared: &self.meta.types,
-            storage: &self.types,
-            col,
-            dim,
-            element_type,
-        };
         let has_dead = !self.dead.is_empty();
         for id in blocks {
             if !self.visible.contains(&(id.segment_id, id.block_id)) {
                 continue;
             }
-            let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
+            let Some(block) = self.ensure_block(id) else {
                 break;
             };
-            self.block = Some((id, block));
-            let (_, block) = self.block.as_ref().unwrap();
+            let column = crate::blocks::engine::EmbeddingColumn {
+                declared: &self.meta.types,
+                storage: &self.types,
+                col,
+                dim,
+                element_type,
+            };
             let version = block.version();
             let base =
                 ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
@@ -826,10 +871,12 @@ impl<'a> BlockCursor<'a> {
                 .pending_vector_cells(&self.table, col, Some(&wanted))?;
             for (seq, cell) in pending {
                 wanted.remove(&seq);
-                if let Some(vector) = cell.into_vector(element_type == 0) {
-                    if vector.len() == dim {
-                        out.push((seq, vector));
-                    }
+                match cell.into_vector_checked(element_type == 0) {
+                    Ok(Some(vector)) if vector.len() == dim => out.push((seq, vector)),
+                    // A NULL slot is valid and contributes no vector; an
+                    // unreadable/wrong-width value is a read failure.
+                    Ok(None) => {}
+                    _ => *complete = false,
                 }
             }
             if wanted.is_empty() {
@@ -845,19 +892,10 @@ impl<'a> BlockCursor<'a> {
                 segment_id: segment,
                 block_id: block_no,
             };
-            if self
-                .block
-                .as_ref()
-                .map(|(cached, _)| *cached != id)
-                .unwrap_or(true)
-            {
-                let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                    *complete = false;
-                    continue;
-                };
-                self.block = Some((id, block));
-            }
-            let (_, block) = self.block.as_ref().unwrap();
+            let Some(block) = self.ensure_block(id) else {
+                *complete = false;
+                continue;
+            };
             let version = block.version();
             wanted.retain(|seq| {
                 let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
@@ -868,7 +906,8 @@ impl<'a> BlockCursor<'a> {
             }
             let mut wanted_vec: Vec<usize> = wanted.iter().copied().collect();
             wanted_vec.sort_unstable();
-            let Some(rows) = Engine::decode_vectors_of_block(
+            let mut decode_failed = false;
+            let Some(rows) = Engine::decode_vectors_of_block_checked(
                 &self.meta.ids,
                 crate::blocks::engine::EmbeddingColumn {
                     declared: &self.meta.types,
@@ -881,11 +920,12 @@ impl<'a> BlockCursor<'a> {
                 version,
                 block.as_ref(),
                 Some(&wanted_vec),
+                &mut decode_failed,
             ) else {
                 *complete = false;
                 continue;
             };
-            if rows.len() < wanted_vec.len() {
+            if decode_failed {
                 *complete = false;
             }
             out.extend(rows);
@@ -935,18 +975,12 @@ impl<'a> BlockCursor<'a> {
             segment_id: segment,
             block_id: block,
         };
-        if self
-            .block
-            .as_ref()
-            .map(|(cached, _)| *cached != id)
-            .unwrap_or(true)
-        {
-            let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                return Ok(None);
-            };
-            self.block = Some((id, block));
-        }
-        let (_, block) = self.block.as_ref().unwrap();
+        let read_ts = crate::read_ts();
+        let patch_handle = self.engine.patch_handle(&self.table);
+        let patch_guard = patch_handle.read().unwrap();
+        let Some(block) = self.ensure_block(id) else {
+            return Ok(None);
+        };
         let version = block.version();
         if version.deleted.stamp(slot) != 0 {
             return Ok(None);
@@ -955,6 +989,7 @@ impl<'a> BlockCursor<'a> {
         // used to do materialised 8192 rows (text column included) to return a
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
+        let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
         let Some(rows) = Engine::decode_rows_of_values(
             &self.meta.ids,
             &self.meta.types,
@@ -965,6 +1000,7 @@ impl<'a> BlockCursor<'a> {
             None,
             None,
             Some(&wanted),
+            patch,
         ) else {
             return Ok(None);
         };

@@ -112,6 +112,41 @@ impl VectorSource for Memory {
     }
 }
 
+/// A [`VectorSource`] that normalizes every vector to unit length, for cosine
+/// trees: routing, centroid means and RaBitQ codes all live on the sphere.
+pub(crate) struct NormalizedSource<'a> {
+    inner: &'a dyn VectorSource,
+}
+
+impl<'a> NormalizedSource<'a> {
+    pub(crate) fn new(inner: &'a dyn VectorSource) -> Self {
+        Self { inner }
+    }
+}
+
+impl VectorSource for NormalizedSource<'_> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn id(&self, index: usize) -> u64 {
+        self.inner.id(index)
+    }
+
+    fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {
+        match self.inner.vector(index) {
+            std::borrow::Cow::Borrowed(v) => match crate::vector::cosine_unit(v) {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(v),
+                std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(owned),
+            },
+            std::borrow::Cow::Owned(mut v) => {
+                crate::vector::normalize_in_place(&mut v);
+                std::borrow::Cow::Owned(v)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

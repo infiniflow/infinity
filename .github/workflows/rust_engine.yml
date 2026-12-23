@@ -2,9 +2,8 @@ name: rust_engine
 
 # CI for the Rust rewrite (RUST_REWRITE_PLAN.md M0/M6).
 #
-# This workflow tests the rewrite alone: the reference engine, the
-# cross-engine format gate and the C++ suites belong to the reference's own
-# workflows (tests.yml / slow_tests.yml), so nothing here builds C++.
+# This workflow tests the rewrite. The nightly slow lane builds the C++
+# reference for the Gate C cross-engine suites; the other lanes build no C++.
 #
 # Each suite is written once and run per architecture; every trigger covers
 # both amd64 and arm64. `macos` builds the workspace on Apple Silicon, and the
@@ -202,9 +201,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           # The Ubuntu archive does not carry clang-format-20 on every image;
-          # apt.llvm.org publishes it. When neither works the C++ job is
-          # skipped (code_static_check still runs clang-format-20 in the
-          # builder container).
+          # apt.llvm.org publishes it. When neither works, C++ formatting is
+          # skipped.
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang-format-20 || true
           if ! command -v clang-format-20 >/dev/null 2>&1; then
@@ -279,7 +277,7 @@ jobs:
           mkdir -p .scratch/tlaplus .scratch/tla/tmp .scratch/tla/TxnCommit \
             .scratch/tla/CheckpointSchema .scratch/tla/WalRecovery \
             .scratch/tla/MvccConflict .scratch/tla/RowAllocator \
-            .scratch/tla/MemIndexLifecycle
+            .scratch/tla/MemIndexLifecycle .scratch/tla/ColumnPatch
       - name: Cache tla2tools.jar
         uses: actions/cache@v4
         with:
@@ -393,6 +391,17 @@ jobs:
             -config rust_engine/tla/RowAllocator/RowAllocatorCompact.cfg \
             -metadir .scratch/tla/RowAllocator/state-compact -workers 4 \
             rust_engine/tla/RowAllocator/RowAllocator.tla
+      - name: ColumnPatch
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \
+            -cleanup -teSpecOutDir .scratch/tla/ColumnPatch \
+            -config rust_engine/tla/ColumnPatch/ColumnPatch.cfg \
+            -metadir .scratch/tla/ColumnPatch/state -workers 4 \
+            rust_engine/tla/ColumnPatch/ColumnPatch.tla 2>&1 | tee .scratch/tla/ColumnPatch/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/ColumnPatch/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/ColumnPatch/tlc.log
       - name: MemIndexLifecycle
         timeout-minutes: 8
         run: |
@@ -1174,10 +1183,9 @@ jobs:
           retention-days: 7
 
   slow:
-    # slow_tests.yml runs, nightly, what a pull request never pays for:
-    # SLOW_-marked gtests, repeated kill -9 loops, sanitizer builds, MinIO,
-    # the cross-engine byte suites (they need the C++ binary) and Gate E.
-    # The port's equivalents live here.
+    # Nightly/manual slow lane: ignored/slow Rust cases, repeated kill -9
+    # loops, sanitizer builds, MinIO, Gate E and the cross-engine suites
+    # (C++ reference built below).
     #
     # The sanitizer surface is deliberately narrow: nine crates are
     # #![forbid(unsafe_code)], there is no `unsafe impl`, and the only unsafe
@@ -1190,9 +1198,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # `gh run download` below fetches the reference binary from the tests
-      # workflow's artifact.
-      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1281,9 +1286,8 @@ jobs:
           RUSTFLAGS="-Zsanitizer=address" cargo test --target x86_64-unknown-linux-gnu \
             -p storage --lib
       - name: Ignored tests (every ignored case, reported)
-        # These mirror the reference's DISABLED_/SLOW_ gtests, which
-        # slow_tests.yml runs nightly, plus the cases the unit lane drops for its
-        # wall time: the ColBERT-SaR training ports and the `rabitq::tests::diag_*`
+        # These cover the cases the unit lane drops for its wall time: the
+        # ColBERT-SaR training ports and the `rabitq::tests::diag_*`
         # diagnostics. Each `#[ignore]` carries a category prefix, and the test's
         # own body names the reference case it mirrors:
         #
@@ -1354,27 +1358,41 @@ jobs:
         # the script falls back to comparing the engine against itself, which
         # cannot detect a regression.
         run: rust_engine/scripts/run_gate_e.sh rust_engine/golden/cpp_0.7.4_bench.txt
-      - name: Cross-engine bytes and interop (Gate C)
-        # The byte and hand-over suites open the same directory with the C++
-        # engine, so they need the reference binary. The tests workflow
-        # publishes it as an artifact for every main build; take the newest one.
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Free disk space for the C++ reference build
         run: |
-          run_id=$(gh run list --workflow tests --branch main --status success \
-                     --limit 1 --json databaseId --jq '.[0].databaseId' || true)
-          if [ -z "${run_id}" ]; then
-            echo "no successful tests run on main; skipping the cross-engine suites"
-            exit 0
-          fi
-          # tests.yml keeps that artifact for one day; a nightly that lands
-          # after it expired skips the suite rather than failing on a missing
-          # download.
-          if ! gh run download "${run_id}" --name debug-build-amd64 --dir .cpp-bin; then
-            echo "reference artifact expired; skipping the cross-engine suites"
-            exit 0
-          fi
-          export INFINITY_CPP_BIN="${PWD}/.cpp-bin/cmake-build-debug/src/infinity"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Restore C++ sccache cache
+        uses: actions/cache@v4
+        with:
+          path: .cpp-sccache
+          key: cpp-sccache-debug-amd64-${{ github.sha }}
+          restore-keys: |
+            cpp-sccache-debug-amd64-
+      - name: Build the C++ reference (Gate C)
+        # The cross-engine suites need the C++ reference; build the debug
+        # `infinity` target with the x64 builder image.
+        run: |
+          mkdir -p .cpp-sccache
+          docker run -d --name infinity_builder \
+            -v "${PWD}:/infinity" \
+            -v "${PWD}/resource:/usr/share/infinity/resource" \
+            -v "${PWD}/.cpp-sccache:/sccache-cache" \
+            infiniflow/infinity-x64-x64-v2-builder:latest
+          docker cp "$(command -v sccache)" infinity_builder:/usr/local/bin/sccache
+          docker exec infinity_builder chmod +x /usr/local/bin/sccache
+          docker exec infinity_builder bash -c "cp /infinity/.github/workflows/x64-x64-libstdc++.modules.json /x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json"
+          docker exec -e SCCACHE_DIR=/sccache-cache infinity_builder bash -c "git config --global safe.directory \"*\" && cd /infinity && rm -rf cmake-build-debug && mkdir -p cmake-build-debug && SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/ GCC_TOOLCHAIN=/x86_64-linux-gnu cmake -G Ninja -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_TOOLCHAIN_FILE=\$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=\$PWD/cmake/toolchains/x86_64-linux-v2.cmake -DVCPKG_OVERLAY_TRIPLETS=\$PWD/cmake/triplets -DVCPKG_TARGET_TRIPLET=x64-linux-v2 -DCMAKE_CXX_STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json -DCMAKE_BUILD_TYPE=Debug -S /infinity -B /infinity/cmake-build-debug && cmake --build /infinity/cmake-build-debug -j --target infinity"
+      - name: Stop the C++ builder container
+        if: always()
+        run: |
+          docker rm -f infinity_builder >/dev/null 2>&1 || true
+          sudo chown "$(id -u):$(id -g)" cmake-build-debug/src/infinity 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" .cpp-sccache 2>/dev/null || true
+      - name: Cross-engine bytes and interop (Gate C)
+        # Byte and hand-over suites open the same directory with both engines.
+        run: |
+          export INFINITY_CPP_BIN="${PWD}/cmake-build-debug/src/infinity"
           export INFINITY_SERVER_BIN="${PWD}/rust_engine/target/release/infinity"
           chmod +x "${INFINITY_CPP_BIN}" "${INFINITY_SERVER_BIN}"
           work="$(mktemp -d)"
@@ -1395,10 +1413,10 @@ jobs:
                 --infinity_path=rust_engine/scripts/infinity_rust_shim.sh \
                 --test_case test_insert.py --loop 3
       - name: Slow restart cases (long imports, repeated kills)
-        # The reference runs these nightly (slow_tests.yml); they include the
-        # heavy 5.toml import profile, which is the case the port has never
-        # closed on a developer machine (GAPS.md / RUST_REWRITE_PLAN section 8).
-        # Report first: a lane that is red from the start gets ignored.
+        # These include the heavy 5.toml import profile, which is the case the
+        # port has never closed on a developer machine (GAPS.md /
+        # RUST_REWRITE_PLAN section 8). Report first: a lane that is red from the
+        # start gets ignored.
         continue-on-error: true
         run: |
           export INFINITY_SERVER_BIN="${PWD}/rust_engine/target/release/infinity"
@@ -1410,14 +1428,8 @@ jobs:
                 --tb=short
 
   # The single check Mergify gates the queue on (`check-success=tests`).
-  #
-  # It lives in the workflow that actually validates this port: the C++
-  # reference's own matrix (`tests.yml`, which builds `infinity` and `test_main`
-  # with cmake) skips itself on a branch that touches no C++, so an aggregate
-  # there could only ever pass by ignoring what it needs - or fail by demanding
-  # a reference build this change does not produce. A `check-success` condition
-  # matches a check-run **name**, which GitHub derives from the job's `name:`,
-  # so this job publishes `tests` and no other workflow does.
+  # A `check-success` condition matches a check-run name, which GitHub derives
+  # from the job's `name:`, so this job publishes `tests`.
   tests:
     name: tests
     needs:

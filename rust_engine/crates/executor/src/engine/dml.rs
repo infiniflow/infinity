@@ -151,6 +151,38 @@ struct TextIndexJob<'a> {
     prepared: Option<&'a PreparedText>,
 }
 
+/// Rows handed to the index pass: canonical values when the table is
+/// canonicalized, or the original literals otherwise. Legacy rows stay
+/// literals until an index actually reads the indexed column.
+pub(crate) enum IndexRows {
+    Values(Arc<Vec<Vec<Value>>>),
+    Literals(Arc<Vec<Vec<Literal>>>),
+}
+
+impl IndexRows {
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Values(rows) => rows.len(),
+            Self::Literals(rows) => rows.len(),
+        }
+    }
+
+    fn with_value<T>(&self, row: usize, pos: usize, f: impl FnOnce(&Value) -> T) -> Option<T> {
+        match self {
+            Self::Values(rows) => rows.get(row)?.get(pos).map(f),
+            Self::Literals(rows) => {
+                let lit = rows.get(row)?.get(pos)?;
+                let value = Value::from_literal(lit);
+                Some(f(&value))
+            }
+        }
+    }
+}
+
 impl Engine {
     /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
@@ -231,22 +263,31 @@ impl Engine {
                 segment_id: segment as u32,
                 chunks: vec![record.clone()],
             };
-            if self
+            // Open the file **before** publishing the catalog record: the
+            // catalog is the source of truth for readers (`catalog_index_files`),
+            // so a record whose file cannot be opened would make a later reload
+            // drop the segment's rows. A failed append after a successful open
+            // leaves at most an orphan chunk file (the id is consumed and never
+            // reused), which is inert.
+            let Ok(reader) =
+                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
+            else {
+                continue;
+            };
+            if let Err(error) = self
                 .storage
                 .catalog
                 .append_index_chunk(&set, &index, &record)
-                .is_err()
             {
+                common::log_error!(
+                    "secondary pgm dump: {table} index {index_id} segment {segment}: {error}"
+                );
                 continue;
             }
-            if let Ok(reader) =
-                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
-            {
-                // The chunk's offsets are already segment-relative, so the base
-                // is the segment alone; its `ChunkIndexMetaInfo` covers every
-                // row the segment holds.
-                readers.push((segment << 32, Arc::new(reader)));
-            }
+            // The chunk's offsets are already segment-relative, so the base
+            // is the segment alone; its `ChunkIndexMetaInfo` covers every
+            // row the segment holds.
+            readers.push((segment << 32, Arc::new(reader)));
         }
         readers
     }
@@ -612,17 +653,7 @@ impl Engine {
                 let result =
                     match Box::pin(self.insert_literals_retrying(table, columns, batch)).await {
                         Ok(result) => result,
-                        // A refusal after some batches committed has to say so:
-                        // the committed prefix is durable, and a caller that
-                        // resubmitted the whole request would duplicate it.
-                        Err(error) if inserted > 0 && Self::is_admission_refusal(&error) => {
-                            return Err(Error::Invalid(format!(
-                                "{error}; {inserted} of {total} rows are committed - resubmit \
-                                 from row {}",
-                                inserted + 1
-                            )));
-                        }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(Self::batched_error(error, inserted, total)),
                     };
                 match result {
                     QueryResult::Inserted { count } => inserted += count,
@@ -660,6 +691,12 @@ impl Engine {
             "the insert kept conflicting for {RETRY_LIMIT} attempts (last: {last}; {})",
             self.txn.conflict_give_up_context()
         )))
+    }
+
+    /// Report only the batches that returned success. A failing batch can
+    /// already be visible when its durability error is returned.
+    fn batched_error(error: Error, inserted: usize, total: usize) -> Error {
+        error.with_write_progress(inserted, total)
     }
 
     /// Inserts literal rows into `table`. Every front end calls this directly -
@@ -714,18 +751,7 @@ impl Engine {
             match result {
                 Ok(QueryResult::Inserted { count }) => inserted += count,
                 Ok(other) => return Ok(other),
-                // The memory governor refuses per batch, so the batches before
-                // this one are durable: a plain refusal here would leave the
-                // caller unable to tell that from "nothing was written", and a
-                // retry of the whole request would duplicate them.
-                Err(error) if inserted > 0 && Self::is_admission_refusal(&error) => {
-                    return Err(Error::Invalid(format!(
-                        "{error}; {inserted} of {total} rows are committed - resubmit \
-                         from row {}",
-                        inserted + 1
-                    )));
-                }
-                Err(error) => return Err(error),
+                Err(error) => return Err(Self::batched_error(error, inserted, total)),
             }
         }
         Ok(QueryResult::Inserted { count: inserted })
@@ -904,6 +930,22 @@ impl Engine {
                 }
             }
         }
+        // Canonicalize rows once for the declaration-covered column set, before
+        // the commit: the typed WAL and the append buffer must see the same
+        // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
+        // legacy literal path unchanged.
+        let canonical_values: Option<Arc<Vec<Vec<Value>>>> =
+            if crate::engine::state::typed_wal_canonical_types(&types) {
+                Some(Arc::new(crate::engine::state::literal_rows_to_values(
+                    &rows,
+                    &cells,
+                    &types,
+                    &meta.defaults,
+                )))
+            } else {
+                None
+            };
+        let row_count = rows.len();
         // A commit changes visible rows, so cached `SELECT` results and
         // timestamp-keyed `plan_cache` entries must not accumulate stale rows.
         self.result_cache.lock().unwrap().clear();
@@ -916,8 +958,12 @@ impl Engine {
         // `COPY` keeps the bounded shape (it tokenises a chunk at a time inside
         // the gate).
         let cells = Arc::new(cells);
-        let rows = Arc::new(rows);
-        let mut prepared_text = if rows.len() <= Self::TEXT_BATCH_ROWS {
+        let legacy_rows: Option<Arc<Vec<Vec<Literal>>>> = if canonical_values.is_none() {
+            Some(Arc::new(rows))
+        } else {
+            None
+        };
+        let mut prepared_text = if row_count <= Self::TEXT_BATCH_ROWS {
             self.prepare_text_terms(&table, &cells).await
         } else {
             None
@@ -945,23 +991,66 @@ impl Engine {
         // A block that does not carry one row per row range makes an `Append`
         // command replay cannot decode (`append_rows` needs row *n*); fall back
         // to the text record in that case rather than write such a frame.
-        let typed = if rows.len() >= 16 {
-            let rows_bg = Arc::clone(&rows);
-            let types_bg = types.clone();
-            // `typed_append_block` is a pure-CPU leaf: it reads only the rows
-            // and the declared types, so it needs neither the session nor
-            // `read_ts` that `scheduler().spawn_blocking` would carry over.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
-            )]
-            let handle =
-                tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
-            handle
-                .await
-                .unwrap_or_else(|_| typed_append_block(&rows, &types))
+        let typed = if let Some(values) = canonical_values.as_ref() {
+            let literals: Vec<Vec<Literal>> = values
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|v| crate::engine::state::value_to_literal(v.clone()))
+                        .collect()
+                })
+                .collect();
+            let block = if literals.len() >= 16 {
+                let literals_bg = Arc::new(literals);
+                let literals_b = Arc::clone(&literals_bg);
+                let types_bg = types.clone();
+                // `typed_append_block` is a pure-CPU leaf: it reads only the rows
+                // and the declared types, so it needs neither the session nor
+                // `read_ts` that `scheduler().spawn_blocking` would carry over.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+                )]
+                let handle =
+                    tokio::task::spawn_blocking(move || typed_append_block(&literals_b, &types_bg));
+                handle
+                    .await
+                    .unwrap_or_else(|_| typed_append_block(&literals_bg, &types))
+            } else {
+                typed_append_block(&literals, &types)
+            };
+            #[cfg(test)]
+            let block = if self
+                .force_typed_wal_failure
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                None
+            } else {
+                block
+            };
+            if block.is_none() {
+                return Err(Error::Invalid(format!(
+                    "typed WAL encoder cannot encode row(s) for table '{table}'"
+                )));
+            }
+            block
         } else {
-            typed_append_block(&rows, &types)
+            let rows = legacy_rows.as_ref().expect("legacy rows");
+            if row_count >= 16 {
+                let rows_bg = Arc::clone(rows);
+                let types_bg = types.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+                )]
+                let handle =
+                    tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
+                handle
+                    .await
+                    .unwrap_or_else(|_| typed_append_block(rows, &types))
+            } else {
+                typed_append_block(rows, &types)
+            }
         };
         // `GetWriteCommitTS` -> `SubmitForAllocation`: the range is allocated
         // inside the commit, after the conflict check, so the ids follow
@@ -977,7 +1066,7 @@ impl Engine {
         let allocated = std::sync::Mutex::new(RowRange::single(0));
         let alloc_table = table.to_string();
         let alloc_table_id = meta.id.to_string();
-        let alloc_rows = rows.len();
+        let alloc_rows = row_count;
         // Even an exhausted cooperative budget must let the first poll reach
         // the mutex. This future only acquires one lock.
         let mut batch_turn = std::pin::pin!(tokio::task::unconstrained(gate.lock()));
@@ -1011,7 +1100,7 @@ impl Engine {
                 Ok(())
             })
             .await?;
-        self.note_index_insert(&table, rows.len());
+        self.note_index_insert(&table, row_count);
         let committed = phase.elapsed();
         let bottom_started = std::time::Instant::now();
         let range = *allocated.lock().unwrap();
@@ -1037,15 +1126,16 @@ impl Engine {
         // jump at the seam. Everything below states a row by its position in
         // this batch, so this is the one place the seam is handled.
         let range_seq = move |k: usize| range.seq_at(k);
-        let row_count = rows.len();
-        let bottom_row_count = rows.len();
+        let bottom_row_count = row_count;
         // The index pass runs **after** the bottom half, with no gate held, so
-        // it needs its own copy of what the hooks read: the raw rows (secondary,
-        // multi-vector, sparse, vector) and the rendered cells (full text).
-        // Cloned once here rather than re-read from the mirror afterwards: the
-        // cells are already rendered, and a block read would decode them again.
+        // it needs its own copy of what the hooks read: canonical values for
+        // the secondary/vector hooks (or legacy Value::from_literal rows for
+        // schemas outside the canonical set) and the rendered cells (full text).
         let index_cells = cells.clone();
-        let index_rows = rows.clone();
+        let index_rows = match canonical_values.as_ref() {
+            Some(values) => IndexRows::Values(Arc::clone(values)),
+            None => IndexRows::Literals(Arc::clone(legacy_rows.as_ref().expect("legacy rows"))),
+        };
         // The row ids as the index hooks number them; `range` itself moves into
         // the closure below, so the mapping is copied out first.
         let allocated_seq = {
@@ -1055,8 +1145,9 @@ impl Engine {
         // `prepared` belongs to the index pass now (it is only read there), so
         // the closure no longer captures it.
         let mut index_prepared = prepared_text.take();
-        let bottom_rows = rows;
+        let bottom_rows = legacy_rows;
         let bottom_cells = cells;
+        let bottom_values = canonical_values;
         let gate_wait = std::time::Instant::now();
         let batch = match acquired {
             Some(guard) => guard,
@@ -1093,15 +1184,26 @@ impl Engine {
                 // them back from.
                 // The decoded-row cache rides on this publish: convert directly
                 // from `Literal` + rendered cells without encoding/re-parsing.
-                engine.publish_literal_rows_with(
-                    &bottom_table,
-                    &bottom_rows,
-                    &bottom_cells,
-                    range_seq,
-                    // Nothing to keep in step: rows are read back from the
-                    // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
-                    |_, _| Ok(()),
-                )?;
+                if let Some(values) = bottom_values {
+                    engine.publish_values_with(
+                        &bottom_table,
+                        &values,
+                        range_seq,
+                        // Nothing to keep in step: rows are read back from the
+                        // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                        |_, _| Ok(()),
+                    )?;
+                } else {
+                    engine.publish_literal_rows_with(
+                        &bottom_table,
+                        bottom_rows.as_ref().expect("legacy rows"),
+                        &bottom_cells,
+                        range_seq,
+                        // Nothing to keep in step: rows are read back from the
+                        // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                        |_, _| Ok(()),
+                    )?;
+                }
                 // The rows are readable now (`AppendInBlock`), so the record may
                 // carry this transaction's ts (`BlockVersion::Append(commit_ts, …)`).
                 engine.settle_append_at(&bottom_table, append_record, ts);
@@ -1177,6 +1279,15 @@ impl Engine {
         drop(batch);
         drop(visible);
         self.txn.wait_visible(ts).await;
+        #[cfg(test)]
+        if self.fail_insert_after_publish.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        ) == Ok(1)
+        {
+            return Err(Error::Txn("injected post-publication failure".into()));
+        }
         durability?;
         Ok(QueryResult::Inserted { count: row_count })
     }
@@ -1614,6 +1725,301 @@ impl Engine {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether in-place `UPDATE` of columns no index reads is enabled
+    /// (`SET CONFIG patch_update on`). Off by default: the existing delete +
+    /// append semantics (the rewritten row moves to the segment tail under a
+    /// fresh row id) stay the default until the patch path is validated.
+    pub(crate) fn patch_update_enabled(&self) -> bool {
+        self.context
+            .config
+            .lock()
+            .unwrap()
+            .get("patch_update")
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("on")
+                    || value.eq_ignore_ascii_case("true")
+                    || value == "1"
+            })
+    }
+
+    /// Per-table patch-journal memory budget in bytes (`SET CONFIG
+    /// patch_memory_budget <bytes>`). Crossing it asks the memory governor to
+    /// run a reclaim pass, whose block dump folds the journal's foldable cells.
+    /// Defaults to 64 MiB; a malformed value keeps the default.
+    pub(crate) fn patch_memory_budget(&self) -> usize {
+        const DEFAULT: usize = 64 * 1024 * 1024;
+        self.context
+            .config
+            .lock()
+            .unwrap()
+            .get("patch_memory_budget")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT)
+    }
+
+    /// Hard per-table journal cap (`SET CONFIG patch_memory_limit <bytes>`).
+    /// Unlike the soft budget, crossing this cap makes new UPDATEs fall back
+    /// to `delete + append` until checkpoints reclaim journal memory, so a
+    /// pinned reader can never grow the journal without bound. Defaults to
+    /// 256 MiB; a malformed/non-positive value keeps the default.
+    pub(crate) fn patch_memory_limit(&self) -> usize {
+        const DEFAULT: usize = 256 * 1024 * 1024;
+        self.context
+            .config
+            .lock()
+            .unwrap()
+            .get("patch_memory_limit")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT)
+    }
+
+    /// The changed columns an `UPDATE` may apply in place, as
+    /// `(schema position, column id)`, or `None` to take the delete + append
+    /// path.
+    ///
+    /// Every changed column must be a column-level patchable type (a fixed
+    /// scalar, varchar, json; not an embedding/tensor/sparse/array/multivector
+    /// cell that lives in the outline) and:
+    ///
+    /// * read by no index -> patchable; or
+    /// * read only by low-cardinality secondary indexes -> patchable; those
+    ///   indexes are marked stale (durably, per index) before the commit, so
+    ///   every lookup on that column skips its chunks/tail and decodes the
+    ///   row instead. A full rebuild (compaction, CREATE INDEX) clears the
+    ///   mark once its postings are exact again.
+    ///
+    /// Every other index kind (fulltext, HNSW, IVF, BMP/sparse, multi-vector)
+    /// and any functional / name-only index opts the whole table out, and every
+    /// target row must already be mirrored in a block (a row in the append
+    /// buffer is read from the buffer, which the patch overlay never touches).
+    pub(crate) fn patch_update_columns(
+        &self,
+        table: &str,
+        schema: &[String],
+        types: &[String],
+        changed: &[usize],
+        rows: &[usize],
+    ) -> Option<Vec<(usize, u64)>> {
+        if !self.patch_update_enabled() || rows.is_empty() {
+            return None;
+        }
+        // A row still in the append buffer is read from the buffer, which the
+        // patch overlay never touches: it must take the delete+append path.
+        let patch_handle = {
+            let tkey = self.table_key(table);
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&tkey)?;
+            if !entry.pending_rows.is_empty() {
+                let pending: std::collections::HashSet<usize> = (0..entry.pending_rows.len())
+                    .map(|k| entry.pending_rows.row_id(k))
+                    .collect();
+                if rows.iter().any(|seq| pending.contains(seq)) {
+                    return None;
+                }
+            }
+            std::sync::Arc::clone(&entry.patches)
+        };
+        // Hard memory backpressure: after the journal reaches its limit, new
+        // updates fall back to delete+append until a checkpoint folds cells.
+        // Read the journal bytes after releasing the table registry lock.
+        let journal_bytes = patch_handle
+            .read()
+            .map(|journal| journal.bytes())
+            .unwrap_or(0);
+        if journal_bytes >= self.patch_memory_limit() {
+            return None;
+        }
+        self.patchable_columns_static(table, schema, types, changed)
+    }
+
+    /// The static part of the patch decision (no target-row check): every
+    /// changed column's type is patchable and every index on it is a
+    /// low-cardinality secondary index, and the table has no functional /
+    /// name-only index. Shared by the UPDATE path and `EXPLAIN UPDATE`.
+    pub(crate) fn patchable_columns_static(
+        &self,
+        table: &str,
+        schema: &[String],
+        types: &[String],
+        changed: &[usize],
+    ) -> Option<Vec<(usize, u64)>> {
+        if changed.is_empty() {
+            return None;
+        }
+        let meta = self.storage.catalog.get_table_by_name(table).ok()??;
+        // A functional / expression index names no real column and can read
+        // any column, so the table opts out.
+        let indexes = self.storage.catalog.indexes_of_table(table).ok()?;
+        let column_names: std::collections::HashSet<&str> =
+            schema.iter().map(String::as_str).collect();
+        if indexes
+            .iter()
+            .any(|im| !column_names.contains(im.column.as_str()))
+        {
+            return None;
+        }
+        let mut plan = Vec::with_capacity(changed.len());
+        for &pos in changed {
+            let column = schema.get(pos)?;
+            let declared = types.get(pos)?;
+            let column_type = crate::blocks::column_type_of(declared)?;
+            crate::blocks::layout_of(declared, column_type)?;
+            if crate::blocks::embedding_shape(declared).is_some()
+                || crate::blocks::outline_kind(declared) != crate::blocks::OutlineKind::None
+            {
+                return None;
+            }
+            let up = declared.trim().to_ascii_uppercase();
+            let base_low = up.starts_with("BOOL") || up.starts_with("JSON");
+            for im in indexes.iter().filter(|im| im.column == *column) {
+                if !is_secondary_kind(&im.index_type) {
+                    return None;
+                }
+                let low = base_low
+                    || im.options.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("cardinality") && v.eq_ignore_ascii_case("low")
+                    });
+                if !low {
+                    return None;
+                }
+            }
+            let column_id = meta.ids.get(pos).copied().unwrap_or(pos as u64);
+            plan.push((pos, column_id));
+        }
+        Some(plan)
+    }
+
+    /// The Rust-extension `WalCmdPatchV2` for an in-place update: the rewritten
+    /// rows' ids, the changed column ids (in `block`'s column order) and the
+    /// typed block of only those changed columns.
+    pub(crate) fn patch_command(
+        &self,
+        table: &str,
+        table_id: &str,
+        rows: &[usize],
+        columns: &[u64],
+        block: Vec<storage::wal::block::BlockColumn>,
+    ) -> storage::WalCmd {
+        let (db_name, table_name) = split_table_name(table);
+        storage::WalCmd::Patch {
+            db_id: self.database_id(&db_name).to_string(),
+            db_name,
+            table_name,
+            table_id: table_id.to_string(),
+            row_ids: rows
+                .iter()
+                .map(|seq| storage::wal_entry::WalRowId::from_u64(*seq as u64))
+                .collect(),
+            columns: columns.to_vec(),
+            block,
+        }
+    }
+
+    /// Commits an in-place update: `cells` (row id, column id, new value;
+    /// changed columns only) go into the patch journal and the block carries
+    /// only those changed columns. `changed_names` marks any secondary index
+    /// reading them stale. No row is appended or deleted and no row id
+    /// changes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_patched_rows(
+        &self,
+        table: &str,
+        rows: &[usize],
+        cells: Vec<(u64, u64, Value)>,
+        column_ids: &[u64],
+        changed_names: &[String],
+        block: Vec<storage::wal::block::BlockColumn>,
+        txn: Txn,
+    ) -> Result<TxnTimeStamp> {
+        let table = table.to_string();
+        let rows = rows.to_vec();
+        let column_ids = column_ids.to_vec();
+        let changed_names = changed_names.to_vec();
+        self.run_admitted(move |engine| {
+            Box::pin(engine.commit_patched_rows_owned(
+                table,
+                rows,
+                cells,
+                column_ids,
+                changed_names,
+                block,
+                txn,
+            ))
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_patched_rows_owned(
+        &self,
+        table: String,
+        rows: Vec<usize>,
+        cells: Vec<(u64, u64, Value)>,
+        column_ids: Vec<u64>,
+        changed_names: Vec<String>,
+        block: Vec<storage::wal::block::BlockColumn>,
+        mut txn: Txn,
+    ) -> Result<TxnTimeStamp> {
+        self.result_cache.lock().unwrap().clear();
+        self.plan_cache.clear();
+        // `NewTxn::Update`: table level against another update, row level
+        // against a delete, segment level against a memory-index dump.
+        let mut segments: Vec<u32> = rows.iter().map(|seq| (*seq >> 32) as u32).collect();
+        segments.sort_unstable();
+        segments.dedup();
+        txn.set_op(TxnOp::Update {
+            table: table.clone(),
+            rows: rows.iter().map(|seq| *seq as u64).collect(),
+            segments,
+        });
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let table_id = meta.id.to_string();
+        // A secondary index on a changed column cannot see a key removal in
+        // place: keep its published postings out of lookups until a full
+        // rebuild replaces it, both now and across a restart (the mark is
+        // written next to the index's chunks before the WAL frame). Hold the
+        // pending token until the commit publishes, so a rebuild racing this
+        // update cannot clear the mark before our rows are visible.
+        let _pending_stale = self.begin_pending_stale_mark(&table);
+        self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
+        let import = self.import_gate(&table);
+        let _append = import.read().await;
+        let turn = self.txn.begin_write();
+        let commit_ts = turn.ts();
+        let wal_table = table.clone();
+        let wal_rows = rows.clone();
+        let wal_block = block;
+        let (ts, durability) = self
+            .txn
+            .commit_at_deferred_with(txn, commit_ts, async |txn| {
+                let cmd =
+                    self.patch_command(&wal_table, &table_id, &wal_rows, &column_ids, wal_block);
+                txn.set_typed_commands(vec![cmd]);
+                Ok(())
+            })
+            .await?;
+        let visible = BottomGuard::new(&self.txn, ts);
+        let bottom_table = table.clone();
+        self.run_commit_bottom(&table, move |engine| {
+            let bottom_table = bottom_table.clone();
+            let cells = cells.clone();
+            Box::pin(async move {
+                engine.note_patched_cells(&bottom_table, &cells, ts)?;
+                Ok(())
+            })
+        })
+        .await?;
+        drop(visible);
+        self.txn.wait_visible(ts).await;
+        durability?;
+        Ok(ts)
+    }
+
     /// Feeds a whole batch of rows into every secondary index of `table`.
     ///
     /// The per-row form resolved the table key (a formatted, lowercased
@@ -1633,7 +2039,7 @@ impl Engine {
     pub(crate) fn update_secondary_indexes_batch_rows(
         &self,
         table: &str,
-        rows: &[Vec<Literal>],
+        rows: &IndexRows,
         schema: &[String],
         seq_of: impl Fn(usize) -> usize,
     ) {
@@ -1644,31 +2050,33 @@ impl Engine {
         if targets.is_empty() {
             return;
         }
-        for (k, row) in rows.iter().enumerate() {
+        for k in 0..rows.len() {
             // The id of the k-th row: `base + k` only while the allocation is
             // one contiguous range (a segment boundary splits it).
             let seq = seq_of(k) as u64;
             for target in &targets {
-                let Some(literal) = row.get(target.pos) else {
-                    continue;
-                };
                 // `NULL` stays `Value::Null` (`value_to_tail_keys` skips it)
-                // and a float keeps its exact digits - both of which a text
-                // round-trip would change.
-                let value = Value::from_literal(literal);
-                let keys = match &target.func {
-                    None => value_to_tail_keys(&target.declared, &value),
+                // and a float keeps its exact digits; the row already carries
+                // the declaration-converted value shared with the block/WAL.
+                // Legacy literal rows convert only this indexed column, not the
+                // whole row (a vector column would otherwise be rendered as
+                // text for every row even when unindexed).
+                let keys = rows.with_value(k, target.pos, |value| match &target.func {
+                    None => value_to_tail_keys(&target.declared, value),
                     Some(func) => {
                         // A functional index reads one column
                         // (`functional_parts` rejects anything else), so only
                         // that position needs a value.
                         let mut row = vec![Value::Null; target.pos + 1];
-                        row[target.pos] = value;
+                        row[target.pos] = value.clone();
                         match functional_value(func, target.pos, &row) {
                             Some(value) => value_to_key(&target.declared, &value),
                             None => Vec::new(),
                         }
                     }
+                });
+                let Some(keys) = keys else {
+                    continue;
                 };
                 if keys.is_empty() {
                     target.index.note_unindexed(seq);
@@ -2529,7 +2937,7 @@ impl Engine {
     async fn apply_index_batch(
         &self,
         table: &str,
-        rows: &[Vec<Literal>],
+        rows: &IndexRows,
         cells: &[Vec<String>],
         batch_len: usize,
         range_seq: &impl Fn(usize) -> usize,

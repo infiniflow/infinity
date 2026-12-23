@@ -64,6 +64,8 @@ impl Engine {
 
     /// Called under the table DDL lock after the catalog drop has applied.
     pub(crate) fn forget_dropped_table(&self, name: &str, table_id: u64) {
+        self.forget_table_patch_floor(name);
+        self.forget_table_row_revisions(name);
         let key = self.table_key(name);
         // Take this table's charge out of the engine-wide total instead of
         // walking every table: a run of `DROP TABLE`s is otherwise quadratic.
@@ -327,6 +329,7 @@ impl Engine {
                 entry.secondary.chunk_meta.remove(id);
                 entry.secondary.disk_backed.remove(id);
                 entry.secondary.declared_types.remove(id);
+                entry.secondary.stale.remove(id);
             }
             let sparse_ids = pick(&sparse, entry.sparse.keys().copied().collect());
             for id in &sparse_ids {

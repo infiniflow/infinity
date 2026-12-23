@@ -295,8 +295,14 @@ impl SpannIndex {
             }
         }
         let rotation = Rotation::new(dim, opts.seed);
+        let normalized = crate::source::NormalizedSource::new(src);
+        let source: &dyn VectorSource = if opts.metric == crate::vector::Metric::Cos {
+            &normalized
+        } else {
+            src
+        };
         let tree = build::collapse_top(
-            build_tree(src, dim, &opts, &rotation),
+            build_tree(source, dim, &opts, &rotation),
             dim,
             &opts,
             &rotation,
@@ -410,7 +416,7 @@ impl SpannIndex {
     /// disables the beam truncation (only the radius bound prunes), which is the
     /// `encode = none` exactness check.
     pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, beam, None)
+        self.run_search(q, k, beam, None).into_sorted()
     }
 
     /// [`Self::search`] restricted to the rows `allowed` admits, with the mask
@@ -422,7 +428,7 @@ impl SpannIndex {
         beam: Option<usize>,
         allowed: &RowMask,
     ) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, beam, Some(allowed))
+        self.run_search(q, k, beam, Some(allowed)).into_sorted()
     }
 
     /// [`Self::search_filtered`] with the beam disabled: every leaf that holds
@@ -433,22 +439,63 @@ impl SpannIndex {
     /// selective filter must fall back to the whole tree rather than answer
     /// fewer than `k` rows while admitted rows exist.
     pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, Some(usize::MAX), Some(allowed))
+        self.run_search(q, k, Some(usize::MAX), Some(allowed))
+            .into_sorted()
     }
 
-    fn search_masked(
+    /// The surviving candidates with their `(id, lower, upper)` score
+    /// intervals. Dynamic rescoring (`choose_rescore`) picks the subset that
+    /// must be scored exactly from these bounds.
+    pub fn search_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, beam, None).into_intervals()
+    }
+
+    pub fn search_filtered_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+        allowed: &RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, beam, Some(allowed)).into_intervals()
+    }
+
+    pub fn search_admitted_exact_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        allowed: &RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, Some(usize::MAX), Some(allowed))
+            .into_intervals()
+    }
+
+    fn run_search(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
         allowed: Option<&RowMask>,
-    ) -> Vec<(u64, f32)> {
+    ) -> SearchSet {
         if k == 0 || q.len() != self.dim {
-            return Vec::new();
+            return SearchSet::new(1, 0);
         }
         let Some(root) = self.store.partition(self.store.root()) else {
-            return Vec::new();
+            return SearchSet::new(1, 0);
         };
+        let metric = self.opts.metric;
+        let prepared = if metric == Metric::Cos {
+            crate::vector::cosine_unit(q)
+        } else {
+            std::borrow::Cow::Borrowed(q)
+        };
+        let q = prepared.as_ref();
+        let q_norm = search::query_metric_norm(q, metric);
         // `beam` is the leaf-scan budget (`cspann`'s `beamSize`): how many
         // partitions a query may probe, *not* how wide each level is. A tree that
         // grows by 2-way splits ends up ~log2(rows/CAP) levels deep - height 9 at
@@ -461,20 +508,17 @@ impl SpannIndex {
             std::collections::BinaryHeap::new();
         queue.push(search::Candidate {
             bound: 0.0,
-            lower: 0.0,
+            lower: f32::NEG_INFINITY,
             key: root.key as u64,
         });
         let mut scanned = 0usize;
         while let Some(node) = queue.pop() {
-            // Radius pruning skips a subtree whose *every* row is farther than
-            // the incumbent k-th result (§8.3's bound only holds for L2). It
-            // cannot break the walk: the queue is ordered by centroid distance,
-            // and a later node may have a smaller radius-adjusted bound.
-            if self.opts.metric.is_l2() {
-                if let Some(kth) = set.kth_upper() {
-                    if !search::l2_can_beat(node.lower, kth) {
-                        continue;
-                    }
+            // Radius pruning skips a subtree whose *every* row is worse than
+            // the incumbent k-th upper bound. `node.lower` is already a valid
+            // lower bound in the pending metric's score units.
+            if let Some(kth) = set.kth_upper() {
+                if !search::score_can_beat(node.lower, kth) {
+                    continue;
                 }
             }
             let Some(part) = self.store.partition(node.key as PartitionKey) else {
@@ -499,24 +543,26 @@ impl SpannIndex {
                     break;
                 }
                 let query = part.make_query(&self.rotation, q);
-                let admitted = part.search_into(&query, q, self.opts.metric, &mut set, allowed);
+                let admitted = part.search_into(&query, q, metric, &mut set, allowed);
                 if admitted > 0 || allowed.is_none() {
                     scanned += 1;
                 }
             } else {
                 for child in &part.children {
                     if let Some(c) = self.store.partition(*child) {
-                        let distance = c.centroid_distance(q, self.opts.metric);
+                        let priority = search::partition_priority(q, &c.centroid, metric);
+                        let lower =
+                            search::partition_score_lower(q, q_norm, &c.centroid, c.radius, metric);
                         queue.push(search::Candidate {
-                            bound: distance,
-                            lower: search::radius_lower(distance, c.radius, self.opts.metric),
+                            bound: priority,
+                            lower,
                             key: *child as u64,
                         });
                     }
                 }
             }
         }
-        set.into_sorted()
+        set
     }
 
     /// The statement path: `ef` is the candidate budget the executor asks for.
@@ -891,5 +937,74 @@ mod tests {
             differing > 0,
             "beam=1 must not scan every leaf; it returned the full-tree answer"
         );
+    }
+
+    /// Cosine trees normalize rows and queries inside the index and rank by
+    /// `-cosine`; large norm differences must not change the exact answer.
+    #[test]
+    fn cosine_normalizes_norm_varying_vectors() {
+        let mut o = opts(16, Encode::None);
+        o.metric = crate::vector::Metric::Cos;
+        // Directions spread over the sphere, norms varying by 10^4.
+        let mut rows: Vec<(u64, Vec<f32>)> = Vec::new();
+        for i in 0..240usize {
+            let s = i as f32;
+            let base = [
+                (s * 0.73).sin() + 0.5,
+                (s * 1.37).cos() - 0.2,
+                (s * 0.41).sin() + 0.1,
+                (s * 0.93).cos() + 0.3,
+            ];
+            let norm = 0.01 * 10f32.powf((i % 5) as f32);
+            rows.push((i as u64, base.iter().map(|x| x * norm).collect()));
+        }
+        let index = SpannIndex::build(rows.clone(), o.clone()).unwrap();
+        let q = [2.0f32, -1.0, 0.5, 1.5];
+        let qn = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut exact: Vec<(f32, u64)> = rows
+            .iter()
+            .map(|(id, v)| {
+                let vn = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let dot: f32 = v.iter().zip(&q).map(|(a, b)| a * b).sum();
+                (-dot / (vn * qn), *id)
+            })
+            .collect();
+        exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let got = index.search(&q, 8, Some(usize::MAX));
+        let got_ids: Vec<u64> = got.iter().map(|(id, _)| *id).collect();
+        let exact_ids: Vec<u64> = exact.iter().take(8).map(|(_, id)| *id).collect();
+        assert_eq!(got_ids, exact_ids, "cosine top-8 must match brute force");
+    }
+
+    /// Inner-product trees score by `-q·o` (norm-preserving) and match brute
+    /// force on norm-varying rows.
+    #[test]
+    fn inner_product_preserves_norm_and_scores() {
+        let mut o = opts(16, Encode::None);
+        o.metric = crate::vector::Metric::Ip;
+        let rows: Vec<(u64, Vec<f32>)> = (0..240usize)
+            .map(|i| {
+                let d = i as f32 * 0.17;
+                let norm = 0.5 + (i % 7) as f32 * 1.5;
+                (
+                    i as u64,
+                    vec![d.cos() * norm, d.sin() * norm, (d * 0.5).cos() * norm, 0.3],
+                )
+            })
+            .collect();
+        let index = SpannIndex::build(rows.clone(), o).unwrap();
+        let q = [1.3f32, -2.1, 0.7, 1.1];
+        let mut exact: Vec<(f32, u64)> = rows
+            .iter()
+            .map(|(id, v)| {
+                let dot: f32 = v.iter().zip(&q).map(|(a, b)| a * b).sum();
+                (-dot, *id)
+            })
+            .collect();
+        exact.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let got = index.search(&q, 8, Some(usize::MAX));
+        let got_ids: Vec<u64> = got.iter().map(|(id, _)| *id).collect();
+        let exact_ids: Vec<u64> = exact.iter().take(8).map(|(_, id)| *id).collect();
+        assert_eq!(got_ids, exact_ids, "IP top-8 must match brute force");
     }
 }

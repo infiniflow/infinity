@@ -129,6 +129,8 @@ pub struct FulltextTerms {
     pub text: String,
     /// The analyzer's terms, in order.
     pub terms: Vec<String>,
+    /// `FULLTEXT` index these terms were analyzed with (`None` = default).
+    pub index: Option<String>,
 }
 
 /// A functional index: the base column it reads, and the kind of value it
@@ -1224,9 +1226,9 @@ pub trait SecondaryIndexProvider {
 
 /// A full-text index queried by term in `column`'s inverted index.
 pub trait FulltextIndex {
-    fn postings(&self, column: usize, term: &str) -> Vec<u32>;
+    fn postings(&self, column: usize, index: Option<&str>, term: &str) -> Vec<u32>;
     /// BM25 score for `doc` over the query's terms in `column`.
-    fn score(&self, _column: usize, _doc: u32, _terms: &[String]) -> f32 {
+    fn score(&self, _column: usize, _index: Option<&str>, _doc: u32, _terms: &[String]) -> f32 {
         0.0
     }
 }
@@ -1332,9 +1334,17 @@ pub struct IndexFilterEvaluatorFulltext {
     pub src_expr: Expr,
     /// Column whose inverted index answers this evaluator.
     pub column: usize,
+    /// Named `FULLTEXT` index on `column`; `None` is the column's default.
+    pub index: Option<String>,
     pub query_tree: FulltextQuery,
     pub minimum_should_match: usize,
     pub score_threshold: f32,
+    /// Field weight from `field^weight`; multiplied into the index score
+    /// before threshold comparison.
+    pub boost: f32,
+    /// Identifies leaves produced by one multi-field `filter_fulltext`
+    /// expansion so their scores are summed before applying the threshold.
+    pub threshold_group: Option<u64>,
     pub similarity: FulltextSimilarity,
     pub optimized: bool,
 }
@@ -1345,9 +1355,12 @@ impl IndexFilterEvaluatorFulltext {
         Self {
             src_expr,
             column,
+            index: None,
             query_tree,
             minimum_should_match: 0,
             score_threshold: 0.0,
+            boost: 1.0,
+            threshold_group: None,
             similarity: FulltextSimilarity::Bm25,
             optimized: false,
         }
@@ -1394,7 +1407,10 @@ impl IndexFilterEvaluatorFulltext {
     ) -> Result<Bitmask> {
         let set_for = |child: &FulltextQuery| -> Result<BTreeSet<u32>> {
             if let FulltextQuery::Term(term) = child {
-                let rows = index.postings(self.column, term);
+                if term.is_empty() {
+                    return Ok(BTreeSet::new());
+                }
+                let rows = index.postings(self.column, self.index.as_deref(), term);
                 reserve_fulltext_rows(reserve, rows.len())?;
                 Ok(rows.into_iter().collect())
             } else {
@@ -1404,7 +1420,8 @@ impl IndexFilterEvaluatorFulltext {
             }
         };
         let docs = match query {
-            FulltextQuery::Term(t) => index.postings(self.column, t),
+            FulltextQuery::Term(t) if t.is_empty() => Vec::new(),
+            FulltextQuery::Term(t) => index.postings(self.column, self.index.as_deref(), t),
             FulltextQuery::And(children) => {
                 let mut acc: Option<BTreeSet<u32>> = None;
                 for child in children {
@@ -1451,10 +1468,10 @@ impl IndexFilterEvaluatorFulltext {
             if doc >= row_count {
                 continue;
             }
-            if terms
-                .as_ref()
-                .is_some_and(|terms| index.score(self.column, doc, terms) < self.score_threshold)
-            {
+            if terms.as_ref().is_some_and(|terms| {
+                index.score(self.column, self.index.as_deref(), doc, terms) * self.boost
+                    < self.score_threshold
+            }) {
                 continue;
             }
             mask.set_true(doc);
@@ -1467,6 +1484,53 @@ fn reserve_fulltext_rows(reserve: &impl Fn(usize) -> Result<()>, rows: usize) ->
     // Includes tree node and bitmap-container overhead as well as the row
     // keys. An empty set needs no row storage.
     reserve(rows.saturating_mul(size_of::<[usize; 4]>()))
+}
+
+/// One scoring boundary for the fields of a multi-field `filter_fulltext`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexFilterEvaluatorFulltextGroup {
+    pub fields: Vec<IndexFilterEvaluatorFulltext>,
+    pub score_threshold: f32,
+    pub threshold_group: Option<u64>,
+}
+
+impl IndexFilterEvaluatorFulltextGroup {
+    /// Evaluate each field without thresholding, sum the field scores for every
+    /// matched row, then apply the threshold once to the combined score.
+    pub fn evaluate_with_budget(
+        &self,
+        ctx: &IndexEvalContext<'_>,
+        reserve: impl Fn(usize) -> Result<()>,
+    ) -> Result<Bitmask> {
+        let index = ctx
+            .fulltext
+            .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
+        reserve((ctx.row_count as usize).saturating_mul(size_of::<f32>()))?;
+        let mut scores = vec![0.0_f32; ctx.row_count as usize];
+        let mut candidates = Bitmask::all_false(ctx.row_count);
+        for field in &self.fields {
+            let mask = field.evaluate_with_budget(ctx, &reserve)?;
+            if mask.count_true() == 0 {
+                continue;
+            }
+            let terms = field.query_tree.terms();
+            for doc in 0..ctx.row_count {
+                if mask.is_true(doc) {
+                    candidates.set_true(doc);
+                    scores[doc as usize] +=
+                        index.score(field.column, field.index.as_deref(), doc, &terms)
+                            * field.boost;
+                }
+            }
+        }
+        let mut result = Bitmask::all_false(ctx.row_count);
+        for doc in 0..ctx.row_count {
+            if candidates.is_true(doc) && scores[doc as usize] >= self.score_threshold {
+                result.set_true(doc);
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// C++ `IndexFilterEvaluatorSecondary` (the typed `...T` instantiation).
@@ -1673,19 +1737,74 @@ pub enum IndexFilterEvaluator {
     AllFalse,
     Secondary(IndexFilterEvaluatorSecondary),
     Fulltext(Box<IndexFilterEvaluatorFulltext>),
+    FulltextGroup(Box<IndexFilterEvaluatorFulltextGroup>),
     And(IndexFilterEvaluatorLogicalChildren),
     Or(IndexFilterEvaluatorLogicalChildren),
 }
 
 impl IndexFilterEvaluator {
+    /// Every `(column, effective FULLTEXT index)` pair this evaluator queries.
+    ///
+    /// This is the selection a full-text evaluator will actually use, which can
+    /// differ from the expression's `index=` hint: when the named index's
+    /// analyzer produces no term for the query text, planning falls back to the
+    /// column's default index and records `None`.
+    pub fn fulltext_selections(&self) -> Vec<(usize, Option<String>)> {
+        fn collect(evaluator: &IndexFilterEvaluator, out: &mut BTreeSet<(usize, Option<String>)>) {
+            match evaluator {
+                IndexFilterEvaluator::Fulltext(fulltext) => {
+                    out.insert((fulltext.column, fulltext.index.clone()));
+                }
+                IndexFilterEvaluator::FulltextGroup(group) => {
+                    for field in &group.fields {
+                        out.insert((field.column, field.index.clone()));
+                    }
+                }
+                IndexFilterEvaluator::And(children) | IndexFilterEvaluator::Or(children) => {
+                    if let Some(fulltext) = &children.fulltext {
+                        out.insert((fulltext.column, fulltext.index.clone()));
+                    }
+                    for child in &children.other {
+                        collect(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = BTreeSet::new();
+        collect(self, &mut out);
+        out.into_iter().collect()
+    }
+
     pub fn kind(&self) -> EvaluatorType {
         match self {
             IndexFilterEvaluator::AllTrue => EvaluatorType::AllTrue,
             IndexFilterEvaluator::AllFalse => EvaluatorType::AllFalse,
             IndexFilterEvaluator::Secondary(_) => EvaluatorType::SecondaryIndex,
-            IndexFilterEvaluator::Fulltext(_) => EvaluatorType::FulltextIndex,
+            IndexFilterEvaluator::Fulltext(_) | IndexFilterEvaluator::FulltextGroup(_) => {
+                EvaluatorType::FulltextIndex
+            }
             IndexFilterEvaluator::And(_) => EvaluatorType::And,
             IndexFilterEvaluator::Or(_) => EvaluatorType::Or,
+        }
+    }
+
+    /// Whether this filter needs BM25 scores (`threshold= > 0`) from a full-text index.
+    pub fn fulltext_needs_score(&self) -> bool {
+        match self {
+            IndexFilterEvaluator::Fulltext(f) => f.score_threshold > 0.0,
+            IndexFilterEvaluator::FulltextGroup(group) => group.score_threshold > 0.0,
+            IndexFilterEvaluator::And(children) | IndexFilterEvaluator::Or(children) => {
+                children
+                    .fulltext
+                    .as_ref()
+                    .is_some_and(|f| f.score_threshold > 0.0)
+                    || children
+                        .other
+                        .iter()
+                        .any(IndexFilterEvaluator::fulltext_needs_score)
+            }
+            _ => false,
         }
     }
 
@@ -1696,6 +1815,9 @@ impl IndexFilterEvaluator {
             IndexFilterEvaluator::AllFalse => Ok(Bitmask::all_false(ctx.row_count)),
             IndexFilterEvaluator::Secondary(s) => s.evaluate(ctx),
             IndexFilterEvaluator::Fulltext(f) => f.evaluate(ctx),
+            IndexFilterEvaluator::FulltextGroup(group) => {
+                group.evaluate_with_budget(ctx, |_| Ok(()))
+            }
             IndexFilterEvaluator::And(children) => children.evaluate_and(ctx),
             IndexFilterEvaluator::Or(children) => children.evaluate_or(ctx),
         }
@@ -1706,6 +1828,13 @@ impl IndexFilterEvaluator {
             IndexFilterEvaluator::Fulltext(f) => {
                 if !f.optimized {
                     f.optimize_query_tree();
+                }
+            }
+            IndexFilterEvaluator::FulltextGroup(group) => {
+                for field in &mut group.fields {
+                    if !field.optimized {
+                        field.optimize_query_tree();
+                    }
                 }
             }
             IndexFilterEvaluator::And(c) | IndexFilterEvaluator::Or(c) => {
@@ -1778,6 +1907,7 @@ fn merge_fulltext(
         return;
     };
     let mergeable = current.column == input.column
+        && current.index == input.index
         && !current.have_minimum_should_match_option()
         && !input.have_minimum_should_match_option()
         && current.score_threshold <= 0.0
@@ -1876,6 +2006,19 @@ pub fn index_filter_evaluator_build_from_and(
     })
 }
 
+fn add_fulltext_group_fields(
+    groups: &mut BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)>,
+    id: u64,
+    score_threshold: f32,
+    fields: impl IntoIterator<Item = IndexFilterEvaluatorFulltext>,
+) {
+    let (threshold, grouped_fields) = groups
+        .entry(id)
+        .or_insert_with(|| (score_threshold, Vec::new()));
+    *threshold = (*threshold).max(score_threshold);
+    grouped_fields.extend(fields);
+}
+
 /// C++ `IndexFilterEvaluatorBuildFromOr`.
 pub fn index_filter_evaluator_build_from_or(
     candidates: Vec<IndexFilterEvaluator>,
@@ -1884,6 +2027,7 @@ pub fn index_filter_evaluator_build_from_or(
     let mut secondary = Vec::new();
     let mut fulltext = None;
     let mut other = Vec::new();
+    let mut groups: BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)> = BTreeMap::new();
     let mut candidates = candidates;
     if candidates
         .iter()
@@ -1895,18 +2039,67 @@ pub fn index_filter_evaluator_build_from_or(
     for child in candidates {
         match child {
             IndexFilterEvaluator::Secondary(s) => secondary.push(s),
+            IndexFilterEvaluator::Fulltext(f) if f.threshold_group.is_some() => {
+                let id = f.threshold_group.unwrap();
+                let score_threshold = f.score_threshold;
+                add_fulltext_group_fields(&mut groups, id, score_threshold, std::iter::once(*f));
+            }
             IndexFilterEvaluator::Fulltext(f) => {
                 merge_fulltext(&mut fulltext, &mut other, f, combine)
+            }
+            IndexFilterEvaluator::FulltextGroup(g) => {
+                if let Some(id) = g.threshold_group {
+                    let score_threshold = g.score_threshold;
+                    add_fulltext_group_fields(&mut groups, id, score_threshold, g.fields);
+                } else {
+                    other.push(IndexFilterEvaluator::FulltextGroup(g));
+                }
             }
             IndexFilterEvaluator::Or(c) => {
                 secondary.extend(c.secondary);
                 if let Some(f) = c.fulltext {
-                    merge_fulltext(&mut fulltext, &mut other, f, combine);
+                    if let Some(id) = f.threshold_group {
+                        let score_threshold = f.score_threshold;
+                        add_fulltext_group_fields(
+                            &mut groups,
+                            id,
+                            score_threshold,
+                            std::iter::once(*f),
+                        );
+                    } else {
+                        merge_fulltext(&mut fulltext, &mut other, f, combine);
+                    }
                 }
-                other.extend(c.other);
+                for nested in c.other {
+                    if let IndexFilterEvaluator::FulltextGroup(g) = nested {
+                        if let Some(id) = g.threshold_group {
+                            let score_threshold = g.score_threshold;
+                            add_fulltext_group_fields(&mut groups, id, score_threshold, g.fields);
+                            continue;
+                        }
+                        other.push(IndexFilterEvaluator::FulltextGroup(g));
+                    } else {
+                        other.push(nested);
+                    }
+                }
             }
             other_child => other.push(other_child),
         }
+    }
+    for (id, (score_threshold, fields)) in groups {
+        let mut normalized = Vec::with_capacity(fields.len());
+        for mut field in fields {
+            field.score_threshold = 0.0;
+            field.threshold_group = None;
+            normalized.push(field);
+        }
+        other.push(IndexFilterEvaluator::FulltextGroup(Box::new(
+            IndexFilterEvaluatorFulltextGroup {
+                fields: normalized,
+                score_threshold,
+                threshold_group: Some(id),
+            },
+        )));
     }
     if !simplify_secondary(&mut secondary, combine) {
         return IndexFilterEvaluator::AllTrue;
@@ -2071,7 +2264,7 @@ fn parse_fulltext_query(
     text: &str,
     options: &str,
     catalog: &IndexCatalog,
-) -> FulltextQuery {
+) -> (FulltextQuery, Option<String>) {
     // C++ `SearchDriver::ParseSingleWithFields` builds a boolean expression
     // when the text has the query syntax (`a AND b`, `a OR b`), and an
     // `OrQueryNode` over the analyzed terms otherwise; only `operator=and`
@@ -2080,30 +2273,57 @@ fn parse_fulltext_query(
     let and = options
         .split(';')
         .any(|p| p.trim().eq_ignore_ascii_case("operator=and"));
+    let wanted_index = crate::fulltext_index_option(options);
     let analyzed = catalog
         .fulltext_terms
         .iter()
-        .find(|ft| Some(ft.column.as_str()) == column && ft.text == text)
-        .map(|ft| ft.terms.as_slice());
-    let terms: Vec<String> = match analyzed {
-        Some(terms) => terms.to_vec(),
-        None => text
-            .split_whitespace()
+        .find(|ft| {
+            Some(ft.column.as_str()) == column
+                && ft.text == text
+                && ft.index.as_deref() == wanted_index
+        })
+        .or_else(|| {
+            // An explicit named index must not adopt the unnamed analysis:
+            // that entry describes a different analyzer and a different index.
+            if wanted_index.is_some() {
+                return None;
+            }
+            catalog.fulltext_terms.iter().find(|ft| {
+                Some(ft.column.as_str()) == column && ft.text == text && ft.index.is_none()
+            })
+        });
+    let effective_index = match analyzed {
+        Some(ft) => ft.index.clone(),
+        None => wanted_index.map(str::to_owned),
+    };
+    let literal_terms = || -> Vec<String> {
+        text.split_whitespace()
             .map(|t| {
                 t.trim_matches(|c| c == '"' || c == '\'' || c == '(' || c == ')')
                     .to_ascii_lowercase()
             })
             .filter(|t| !t.is_empty() && t != "or" && t != "and" && t != "not")
-            .collect(),
+            .collect()
+    };
+    let terms: Vec<String> = match analyzed.map(|ft| ft.terms.as_slice()) {
+        Some(terms) if !terms.is_empty() => terms.to_vec(),
+        // A named sparse-gram index emits no gram for a run shorter than its
+        // minimum: keep that index, but let the provider test the literal run
+        // against the row instead of turning the empty analysis into a
+        // predicate that matches nothing.
+        Some(_) if effective_index.is_some() => literal_terms(),
+        Some(_) => Vec::new(),
+        None => literal_terms(),
     };
     let queries: Vec<FulltextQuery> = terms.into_iter().map(FulltextQuery::Term).collect();
-    if queries.is_empty() {
+    let query = if queries.is_empty() {
         FulltextQuery::Term(String::new())
     } else if and {
         FulltextQuery::And(queries)
     } else {
         FulltextQuery::Or(queries)
-    }
+    };
+    (query, effective_index)
 }
 
 fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilterEvaluatorFulltext> {
@@ -2114,10 +2334,9 @@ fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilter
     // does (`SearchDriver` + `column2analyzer`): a plain tokenizer here would
     // disagree with the index's byte table and `/` unite rules.
     let name = catalog.column_names.get(*column).map(String::as_str);
-    let mut evaluator = IndexFilterEvaluatorFulltext::new(
-        expr.clone(),
-        parse_fulltext_query(name, text, options, catalog),
-    );
+    let (query_tree, index) = parse_fulltext_query(name, text, options, catalog);
+    let mut evaluator = IndexFilterEvaluatorFulltext::new(expr.clone(), query_tree);
+    evaluator.index = index;
     // The clause count `minimum_should_match` is a share of: the children of the
     // boolean node the query built (C++ `GetMinimumShouldMatchParameter(option,
     // leaf_count)`, `index_filter_evaluators_impl.cpp:571`).
@@ -2136,6 +2355,8 @@ fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilter
                     expression::minimum_should_match(value.trim(), clauses)
             }
             "threshold" => evaluator.score_threshold = value.trim().parse::<f32>().unwrap_or(0.0),
+            "boost" => evaluator.boost = value.trim().parse::<f32>().unwrap_or(1.0),
+            "__threshold_group" => evaluator.threshold_group = value.trim().parse::<u64>().ok(),
             "similarity" if value.trim().eq_ignore_ascii_case("boolean") => {
                 evaluator.similarity = FulltextSimilarity::Boolean
             }
@@ -2387,6 +2608,19 @@ fn json_function_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Result<IndexF
     Ok(IndexFilterEvaluator::Secondary(evaluator))
 }
 
+fn collect_or_leaves<'a>(
+    tree: &'a ExpressionInfoTree<IndexScanInfo>,
+    out: &mut Vec<&'a ExpressionInfoTree<IndexScanInfo>>,
+) {
+    if matches!(tree.info, IndexScanInfo::OrExpr) {
+        for child in &tree.children {
+            collect_or_leaves(child, out);
+        }
+    } else {
+        out.push(tree);
+    }
+}
+
 fn build_evaluator(
     tree: &ExpressionInfoTree<IndexScanInfo>,
     catalog: &IndexCatalog,
@@ -2472,8 +2706,10 @@ fn build_evaluator(
             })
         }
         IndexScanInfo::OrExpr => {
+            let mut leaves = Vec::new();
+            collect_or_leaves(tree, &mut leaves);
             let mut candidates = Vec::new();
-            for child in &tree.children {
+            for child in leaves {
                 let evaluator = build_evaluator(child, catalog)?;
                 match evaluator {
                     IndexFilterEvaluator::AllTrue => return Ok(IndexFilterEvaluator::AllTrue),
@@ -2484,13 +2720,7 @@ fn build_evaluator(
             Ok(match candidates.len() {
                 0 => IndexFilterEvaluator::AllFalse,
                 1 => candidates.pop().unwrap(),
-                _ => {
-                    let mut acc = candidates.remove(0);
-                    for next in candidates {
-                        acc = index_filter_evaluator_build_from_or(vec![acc, next]);
-                    }
-                    acc
-                }
+                _ => index_filter_evaluator_build_from_or(candidates),
             })
         }
         _ => Ok(IndexFilterEvaluator::AllTrue),
@@ -3525,7 +3755,7 @@ mod tests {
     }
 
     impl FulltextIndex for TestFulltext {
-        fn postings(&self, _column: usize, term: &str) -> Vec<u32> {
+        fn postings(&self, _column: usize, _index: Option<&str>, term: &str) -> Vec<u32> {
             self.docs
                 .iter()
                 .find(|(t, _)| *t == term)
@@ -3613,6 +3843,38 @@ mod tests {
                 );
             }
             other => panic!("expected one merged fulltext evaluator, got {other:?}"),
+        }
+    }
+
+    /// Regrouping an existing threshold group under an OR must keep its
+    /// threshold, both as a direct child and when nested inside an OR node.
+    #[test]
+    fn or_regrouping_preserves_fulltext_group_threshold() {
+        let field = |column| {
+            IndexFilterEvaluatorFulltext::new(
+                Expr::FullText(column, "x".into(), String::new()),
+                FulltextQuery::Term("x".into()),
+            )
+        };
+        let group = |id| {
+            IndexFilterEvaluator::FulltextGroup(Box::new(IndexFilterEvaluatorFulltextGroup {
+                fields: vec![field(0)],
+                score_threshold: 2.0,
+                threshold_group: Some(id),
+            }))
+        };
+        match index_filter_evaluator_build_from_or(vec![group(7)]) {
+            IndexFilterEvaluator::FulltextGroup(g) => assert_eq!(g.score_threshold, 2.0),
+            other => panic!("expected direct group, got {other:?}"),
+        }
+        let nested = IndexFilterEvaluator::Or(IndexFilterEvaluatorLogicalChildren {
+            secondary: vec![],
+            fulltext: None,
+            other: vec![group(9)],
+        });
+        match index_filter_evaluator_build_from_or(vec![nested]) {
+            IndexFilterEvaluator::FulltextGroup(g) => assert_eq!(g.score_threshold, 2.0),
+            other => panic!("expected nested group, got {other:?}"),
         }
     }
 

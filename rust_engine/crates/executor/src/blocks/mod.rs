@@ -32,6 +32,7 @@ use txn::{OptimizeEntry, TxnOp};
 pub(crate) struct ChunkRewrite {
     pub segment: u32,
     pub chunk_id: u32,
+    pub base_row_id: u64,
     pub row_count: u32,
     pub deprecate_ids: Vec<u32>,
 }
@@ -82,6 +83,7 @@ pub(crate) mod column;
 pub(crate) mod engine;
 pub(crate) mod index_chunk;
 pub(crate) mod misc;
+pub(crate) mod patch;
 pub(crate) mod value_shape;
 pub(crate) mod vector_column;
 
@@ -91,4 +93,5 @@ pub(crate) use column::*;
 pub(crate) use engine::{RowCells, StagedImportBlock};
 pub(crate) use index_chunk::*;
 pub(crate) use misc::*;
+pub(crate) use patch::{PatchHandle, PatchRead};
 pub(crate) use value_shape::*;

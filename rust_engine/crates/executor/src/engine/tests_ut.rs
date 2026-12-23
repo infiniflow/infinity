@@ -81,9 +81,11 @@ mod tests {
         assert_eq!(index.doc_count(), 0);
 
         let memory = Arc::new(std::sync::Mutex::new(Materialization::new(1024 * 1024)));
-        let loaded = materialization::scope(memory, async { index.load_sealed(&chunks) })
-            .await
-            .unwrap();
+        let (loaded, all_loaded) =
+            materialization::scope(memory, async { index.load_sealed(&chunks) })
+                .await
+                .unwrap();
+        assert!(all_loaded);
         assert!(loaded[&0].contains(&2));
         assert_eq!(index.doc_count(), 1);
     }
@@ -5836,6 +5838,1017 @@ mod tests {
         assert!(none.is_empty());
     }
 
+    /// `threshold=` filters by index score and still applies the residual predicate.
+    #[tokio::test]
+    async fn fulltext_threshold_filter_with_residual_predicate() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ftr (id INT, doc VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ftr VALUES (1,'alpha'), (2,'alpha beta'), (3,'gamma');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ftr_idx ON ftr (doc) USING FULLTEXT;")
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(
+                &e,
+                "ftr",
+                "id > 0 AND filter_fulltext('doc','alpha','threshold=0.0001')"
+            )
+            .await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "ftr",
+                "id > 1 AND filter_fulltext('doc','alpha','threshold=0.0001')"
+            )
+            .await,
+            vec![2]
+        );
+        assert!(ids_of(
+            &e,
+            "ftr",
+            "id > 0 AND filter_fulltext('doc','alpha','threshold=999')"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// Field boosts in `filter_fulltext` multiply the index score before the
+    /// threshold is applied.
+    #[tokio::test]
+    async fn fulltext_threshold_applies_field_boost_before_score_filter() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fboost (id INT, title VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fboost VALUES (1,'rare alpha'), (2,'beta gamma'), \
+             (3,'delta epsilon'), (4,'zeta eta');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fboost_idx ON fboost (title) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Four equal-length documents with 'rare' in one: BM25 is ~1.204.
+        // With title^2 the weighted score is ~2.408, so thresholds between
+        // 1.204 and 2.408 must distinguish the boosted query from the plain one.
+        assert_eq!(
+            ids_of(
+                &e,
+                "fboost",
+                "filter_fulltext('title^2','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "fboost",
+                "filter_fulltext('title^2','rare','threshold=2.4')"
+            )
+            .await,
+            vec![1]
+        );
+        assert!(ids_of(
+            &e,
+            "fboost",
+            "filter_fulltext('title^2','rare','threshold=2.5')"
+        )
+        .await
+        .is_empty());
+        assert!(ids_of(
+            &e,
+            "fboost",
+            "filter_fulltext('title','rare','threshold=2')"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// A multi-field `filter_fulltext` applies `threshold=` once to the sum of
+    /// the field scores, not separately to each field.
+    #[tokio::test]
+    async fn fulltext_threshold_combines_field_scores_before_filtering() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fcomb (id INT, title VARCHAR, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fcomb VALUES \
+             (1,'rare alpha','rare beta'), \
+             (2,'gamma delta','epsilon zeta'), \
+             (3,'eta theta','iota kappa'), \
+             (4,'lambda mu','nu xi');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fcomb_title ON fcomb (title) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fcomb_body ON fcomb (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Each field scores 'rare' at ~1.204; the combined score is ~2.408.
+        // Thresholding each field separately would reject both masks.
+        assert_eq!(
+            ids_of(
+                &e,
+                "fcomb",
+                "id > 0 AND filter_fulltext('title,body','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        assert!(ids_of(
+            &e,
+            "fcomb",
+            "id > 0 AND filter_fulltext('title,body','rare','threshold=2.5')"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// Regrouping an existing threshold group under an outer OR must preserve
+    /// the group's threshold instead of rebuilding it with threshold zero.
+    #[tokio::test]
+    async fn fulltext_threshold_survives_regrouping_under_or() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE freg (id INT, a VARCHAR, b VARCHAR, c VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO freg VALUES (1,'x','q','none'), (2,'q','q','z');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_id ON freg (id);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_a ON freg (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_b ON freg (b) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_c ON freg (c) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Row 1 scores below 2 on a+b and must stay excluded even though the
+        // inner AND drops the always-true cast comparison before regrouping.
+        assert_eq!(
+            ids_of(
+                &e,
+                "freg",
+                "(filter_fulltext('a,b','x','threshold=2') AND CAST(id AS BIGINT) > -2147483649) OR filter_fulltext('c','z')"
+            )
+            .await,
+            vec![2]
+        );
+    }
+
+    /// An explicitly named index keeps empty analysis bound to that index
+    /// instead of falling back to the column's default index.
+    #[tokio::test]
+    async fn fulltext_named_empty_analysis_stays_on_named_index() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ffg (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ffg VALUES (1,'ab'), (2,'ab cd'), (3,'cd');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ffg_std ON ffg (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE INDEX ffg_grams ON ffg (body) USING FULLTEXT WITH (analyzer='sparsegram-3-3');",
+        )
+        .await
+        .unwrap();
+        assert!(ids_of(
+            &e,
+            "ffg",
+            "filter_fulltext('body@ffg_grams','ab','threshold=0.0001') AND id > 0"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// A named index whose analyzer emits no terms must not fall back to the
+    /// column's unnamed analysis: doing so can query the wrong index key and
+    /// admit unrelated rows.
+    #[tokio::test]
+    async fn filter_fulltext_named_empty_analysis_does_not_admit_unrelated_rows() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fgz (id INT, title VARCHAR, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fgz VALUES (1,'xx','xx'), (2,'ab','ab');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fgz_title ON fgz (title) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fgz_body ON fgz (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX z_ng ON fgz (body) USING FULLTEXT WITH (analyzer='ngram-3');")
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(
+                &e,
+                "fgz",
+                "id > 0 AND filter_fulltext('title,body@z_ng','ab')"
+            )
+            .await,
+            vec![2]
+        );
+    }
+
+    /// SEARCH must answer a multi-field `filter_fulltext` with the same
+    /// thresholded score semantics as a table scan.
+    #[tokio::test]
+    async fn search_multi_field_fulltext_filter_honors_threshold() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvs (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO rvs VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX rvs_title ON rvs (title) USING FULLTEXT;",
+            "CREATE INDEX rvs_body ON rvs (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(
+                &e,
+                "rvs",
+                "filter_fulltext('title,body','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rvs SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title,body','rare','threshold=2');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![1]);
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM rvs SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title,body','rare','threshold=999');"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// SEARCH must apply a named analyzer to its full-text filter instead of
+    /// falling back to raw whitespace/punctuation tokens.
+    #[tokio::test]
+    async fn search_named_fulltext_filter_honors_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvn (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO rvn VALUES (1,'rare,alpha','rare beta'), (2,'rare gamma','rare delta'), (3,'ordinary','ordinary');",
+            "CREATE INDEX rvn_title_kw ON rvn (title) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX rvn_body ON rvn (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(&e, "rvn", "filter_fulltext('title@rvn_title_kw','rare')").await,
+            vec![2]
+        );
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rvn SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title@rvn_title_kw','rare');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![2]);
+    }
+
+    /// A literal shorter than a sparse-gram's grams must be checked against
+    /// row text in SEARCH, not reported as an error by the mask builder.
+    #[tokio::test]
+    async fn search_short_sparsegram_literal_uses_exact_literal_run() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rv2 (id INT, body VARCHAR);",
+            "INSERT INTO rv2 VALUES (1,'ab'), (2,'ab cd'), (3,'cd');",
+            "CREATE INDEX rv2_std ON rv2 (body) USING FULLTEXT;",
+            "CREATE INDEX rv2_grams ON rv2 (body) USING FULLTEXT WITH (analyzer='sparsegram-3-3');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(&e, "rv2", "filter_fulltext('body@rv2_grams','ab')").await,
+            vec![1, 2]
+        );
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rv2 SEARCH MATCH TEXT('body','ab','topn=10') \
+             WHERE filter_fulltext('body@rv2_grams','ab');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![1, 2]);
+    }
+
+    /// A user-supplied internal threshold-group marker must be ignored rather
+    /// than letting two independent thresholded predicates merge scores.
+    #[tokio::test]
+    async fn user_threshold_group_option_does_not_merge_predicates() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvg (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO rvg VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX rvg_title ON rvg (title) USING FULLTEXT;",
+            "CREATE INDEX rvg_body ON rvg (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(
+                &e,
+                "rvg",
+                "filter_fulltext('title,body','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        assert!(ids_of(
+            &e,
+            "rvg",
+            "filter_fulltext('title','rare','threshold=2;__threshold_group=7') \
+             OR filter_fulltext('body','rare','threshold=2;__threshold_group=7')"
+        )
+        .await
+        .is_empty());
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM rvg SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title','rare','threshold=2;__threshold_group=7') \
+             OR filter_fulltext('body','rare','threshold=2;__threshold_group=7');"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// Vector SEARCH also has to apply threshold and named-analyzer semantics
+    /// to full-text filters instead of evaluating a raw tokenizer fallback.
+    #[tokio::test]
+    async fn vector_search_fulltext_filter_honors_threshold_and_named_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvv (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO rvv VALUES (1,'rare,alpha',[1.0,0.0]), (2,'rare gamma',[0.0,1.0]), (3,'other',[0.5,0.5]);",
+            "CREATE INDEX rvv_kw ON rvv (doc) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX rvv_std ON rvv (doc) USING FULLTEXT;",
+            "CREATE INDEX rvv_v ON rvv (v) USING HNSW WITH (metric = l2);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM rvv SEARCH MATCH VECTOR (v, [1.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@rvv_std'', ''rare'', ''threshold=999'')');"
+        )
+        .await
+        .is_empty());
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rvv SEARCH MATCH VECTOR (v, [1.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@rvv_kw'', ''rare'')');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![2]);
+    }
+
+    /// Field-group syntax (`MATCH TEXT('', 'field:term', ...)`) must validate
+    /// and apply the same exact full-text filter semantics in both its BM25
+    /// and boolean evaluators.
+    #[tokio::test]
+    async fn search_field_group_fulltext_filter_honors_threshold() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fgt (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO fgt VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX fgt_title ON fgt (title) USING FULLTEXT;",
+            "CREATE INDEX fgt_body ON fgt (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for params in ["topn=10", "topn=10;similarity=boolean"] {
+            let mut search_ids = int_ids(
+                &e,
+                &format!(
+                    "SELECT id FROM fgt SEARCH MATCH TEXT('', 'title:rare', '{params}') \
+                     WHERE filter_fulltext('title,body','rare','threshold=2');"
+                ),
+            )
+            .await;
+            search_ids.sort_unstable();
+            assert_eq!(search_ids, vec![1], "params={params}");
+            assert!(
+                int_ids(
+                    &e,
+                    &format!(
+                        "SELECT id FROM fgt SEARCH MATCH TEXT('', 'title:rare', '{params}') \
+                     WHERE filter_fulltext('title,body','rare','threshold=999');"
+                    ),
+                )
+                .await
+                .is_empty(),
+                "params={params}"
+            );
+        }
+    }
+
+    /// Field-group syntax must route a named-index full-text filter through
+    /// the index's analyzer and reject an unknown named index.
+    #[tokio::test]
+    async fn search_field_group_fulltext_filter_honors_named_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fga (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO fga VALUES (1,'rare,alpha','rare beta'), (2,'rare gamma','rare delta'), (3,'ordinary','ordinary');",
+            "CREATE INDEX fga_title_kw ON fga (title) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX fga_body ON fga (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for params in ["topn=10", "topn=10;similarity=boolean"] {
+            let mut search_ids = int_ids(
+                &e,
+                &format!(
+                    "SELECT id FROM fga SEARCH MATCH TEXT('', 'body:rare', '{params}') \
+                     WHERE filter_fulltext('title@fga_title_kw','rare');"
+                ),
+            )
+            .await;
+            search_ids.sort_unstable();
+            assert_eq!(search_ids, vec![2], "params={params}");
+        }
+        let err = e
+            .execute(
+                "SELECT id FROM fga SEARCH MATCH TEXT('', 'body:rare', 'topn=10') \
+                 WHERE filter_fulltext('body@missing','rare');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("FULLTEXT index 'missing' doesn't exist"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A residual predicate outside the columnar evaluator must not discard
+    /// the exact full-text mask and fall back to raw `eval_predicate`.
+    #[tokio::test]
+    async fn search_fulltext_filter_keeps_exact_mask_with_residual_predicates() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fqr (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO fqr VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX fqr_title ON fqr (title) USING FULLTEXT;",
+            "CREATE INDEX fqr_body ON fqr (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for residual in ["id IN (1,2)", "title LIKE 'rare%'"] {
+            assert!(
+                int_ids(
+                    &e,
+                    &format!(
+                        "SELECT id FROM fqr SEARCH MATCH TEXT('title','rare','topn=10') \
+                         WHERE filter_fulltext('title,body','rare','threshold=999') AND {residual};"
+                    ),
+                )
+                .await
+                .is_empty(),
+                "residual={residual}"
+            );
+            let mut search_ids = int_ids(
+                &e,
+                &format!(
+                    "SELECT id FROM fqr SEARCH MATCH TEXT('title','rare','topn=10') \
+                     WHERE filter_fulltext('title,body','rare','threshold=2') AND {residual};"
+                ),
+            )
+            .await;
+            search_ids.sort_unstable();
+            assert_eq!(search_ids, vec![1], "residual={residual}");
+        }
+    }
+
+    /// A full-text filter combined with a disjunction or negation must keep its
+    /// exact threshold semantics instead of falling back to raw evaluation.
+    #[tokio::test]
+    async fn search_fulltext_filter_honors_threshold_under_disjunction_and_negation() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fds (id INT, title VARCHAR);",
+            "INSERT INTO fds VALUES (10,'rare alpha'), (20,'rare beta'), (30,'other');",
+            "CREATE INDEX fds_ft ON fds (title) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM fds SEARCH MATCH TEXT('title','rare','topn=10') \
+                 WHERE filter_fulltext('title','rare','threshold=999') OR id IN (20);",
+            )
+            .await,
+            vec![20]
+        );
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM fds SEARCH MATCH TEXT('title','rare','topn=10') \
+                 WHERE filter_fulltext('title','rare','threshold=999') OR title LIKE 'rare beta%';",
+            )
+            .await,
+            vec![20]
+        );
+        let mut negated = int_ids(
+            &e,
+            "SELECT id FROM fds SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE NOT filter_fulltext('title','rare','threshold=999');",
+        )
+        .await;
+        negated.sort_unstable();
+        assert_eq!(negated, vec![10, 20]);
+    }
+
+    /// The bare sparse-gram fast path must not bypass a positive threshold.
+    #[tokio::test]
+    async fn bare_sparsegram_fulltext_filter_honors_threshold() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE bsg (id INT, body VARCHAR);",
+            "INSERT INTO bsg VALUES (1,'ab'), (2,'ab cd'), (3,'cd');",
+            "CREATE INDEX bsg_std ON bsg (body) USING FULLTEXT;",
+            "CREATE INDEX bsg_grams ON bsg (body) USING FULLTEXT WITH (analyzer='sparsegram-3-3');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert!(ids_of(
+            &e,
+            "bsg",
+            "filter_fulltext('body@bsg_grams','ab','threshold=0.0001')",
+        )
+        .await
+        .is_empty());
+        assert!(ids_of(
+            &e,
+            "bsg",
+            "filter_fulltext('body@bsg_grams','ab','threshold=0.0001') AND id > 0",
+        )
+        .await
+        .is_empty());
+        let mut substring = ids_of(&e, "bsg", "filter_fulltext('body@bsg_grams','ab')").await;
+        substring.sort_unstable();
+        assert_eq!(substring, vec![1, 2]);
+    }
+
+    /// A table-scan `col@index` threshold query must validate the named index
+    /// and use its analyzer instead of the column default.
+    #[tokio::test]
+    async fn table_scan_named_fulltext_index_threshold_validates_and_uses_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fni (id INT, a VARCHAR, b VARCHAR);",
+            "INSERT INTO fni VALUES (1,'rare,alpha','rare'), (2,'rare gamma','other');",
+            "CREATE INDEX fni_b ON fni (b) USING FULLTEXT;",
+            "CREATE INDEX fni_std ON fni (a) USING FULLTEXT;",
+            "CREATE INDEX fni_kw ON fni (a) USING FULLTEXT WITH (analyzer='keyword');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        let missing = e
+            .execute(
+                "SELECT id FROM fni \
+                 WHERE filter_fulltext('a@fni_missing','rare','threshold=0.0001');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("FULLTEXT index 'fni_missing' doesn't exist on column 'a'"),
+            "unexpected error: {missing}"
+        );
+        let wrong_column = e
+            .execute(
+                "SELECT id FROM fni \
+                 WHERE filter_fulltext('a@fni_b','rare','threshold=0.0001');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            wrong_column
+                .to_string()
+                .contains("FULLTEXT index 'fni_b' doesn't exist on column 'a'"),
+            "unexpected error: {wrong_column}"
+        );
+        let mut standard = ids_of(
+            &e,
+            "fni",
+            "filter_fulltext('a@fni_std','rare','threshold=0.0001')",
+        )
+        .await;
+        standard.sort_unstable();
+        assert_eq!(standard, vec![1, 2]);
+        assert_eq!(
+            ids_of(
+                &e,
+                "fni",
+                "filter_fulltext('a@fni_kw','rare','threshold=0.0001')"
+            )
+            .await,
+            vec![2]
+        );
+    }
+
+    /// Multi-field threshold groups must stay grouped when combined with a
+    /// non-columnar residual in SEARCH text and vector filters.
+    #[tokio::test]
+    async fn search_multi_field_threshold_group_under_non_fulltext_residual() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE gtg (id INT, a VARCHAR, b VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO gtg VALUES (1,'x','x',[1.0,0.0]), (2,'y','y',[0.0,1.0]);",
+            "CREATE INDEX gtg_a ON gtg (a) USING FULLTEXT;",
+            "CREATE INDEX gtg_b ON gtg (b) USING FULLTEXT;",
+            "CREATE INDEX gtg_v ON gtg (v) USING HNSW WITH (metric = l2);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM gtg SEARCH MATCH TEXT('a','x','topn=10') \
+                 WHERE filter_fulltext('a,b','x','threshold=1.2') OR id IN (99);",
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM gtg SEARCH MATCH TEXT('a','x','topn=10') \
+                 WHERE filter_fulltext('a,b','x','threshold=1.2') OR a LIKE 'zzz%';",
+            )
+            .await,
+            vec![1]
+        );
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM gtg SEARCH MATCH TEXT('a','x','topn=10') \
+             WHERE NOT filter_fulltext('a,b','x','threshold=1.2');",
+        )
+        .await
+        .is_empty());
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM gtg SEARCH MATCH VECTOR (v, [1.0, 0.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''a,b'', ''x'', ''threshold=1.2'') OR id IN (99)');",
+            )
+            .await,
+            vec![1]
+        );
+    }
+
+    /// IVF rows inserted after index creation live in the memory tail; that
+    /// candidate path must honor the allowed mask from a full-text filter.
+    #[tokio::test]
+    async fn vector_search_ivf_memory_tail_honors_fulltext_filter() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE ivi (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO ivi VALUES (1,'rare,alpha',[1.0,0.0]);",
+            "CREATE INDEX ivi_kw ON ivi (doc) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX ivi_std ON ivi (doc) USING FULLTEXT;",
+            "CREATE INDEX ivi_v ON ivi (v) USING IVF WITH (metric = l2);",
+            "INSERT INTO ivi VALUES (2,'rare,beta',[0.0,0.0]), (3,'rare gamma',[0.0,0.0]);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_std'', ''rare'', ''threshold=999'')');",
+        )
+        .await
+        .is_empty());
+        let mut disjunction = int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_std'', ''rare'', ''threshold=999'') OR id IN (2)');",
+        )
+        .await;
+        disjunction.sort_unstable();
+        assert_eq!(disjunction, vec![2]);
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_kw'', ''rare'')');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![3]);
+    }
+
+    /// A `filter_fulltext` naming an unknown column is a planning error.
+    #[tokio::test]
+    async fn filter_fulltext_unknown_field_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fu (id INT, doc VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fu VALUES (1,'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fu_idx ON fu (doc) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let err = e
+            .execute("SELECT id FROM fu WHERE filter_fulltext('doc,missing','alpha');")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("missing doesn't exist"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Mixed sparse-gram/standard fields keep per-field semantics regardless of order.
+    #[tokio::test]
+    async fn filter_fulltext_mixed_analyzers_are_per_field_and_order_independent() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mx (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mx VALUES \
+             (1,'harmful chemical reaction','none'), \
+             (2,'other','chemical processes are harmful'), \
+             (3,'other','harmful chemical reaction');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX mx_sg ON mx (a) USING FULLTEXT WITH (analyzer='sparsegram-3-12');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX mx_std ON mx (b) USING FULLTEXT WITH (analyzer='standard');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        // `a` is sparse-gram; `b` is standard.
+        assert_eq!(
+            ids_of(
+                &e,
+                "mx",
+                "filter_fulltext('a@mx_sg','harmful chemical','operator=and')"
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "mx",
+                "filter_fulltext('b@mx_std','harmful chemical','operator=and')"
+            )
+            .await,
+            vec![2, 3]
+        );
+        for fields in ["a@mx_sg,b@mx_std", "b@mx_std,a@mx_sg"] {
+            assert_eq!(
+                ids_of(
+                    &e,
+                    "mx",
+                    &format!("filter_fulltext('{fields}','harmful chemical','operator=and')")
+                )
+                .await,
+                vec![1, 2, 3],
+                "field list {fields}"
+            );
+        }
+    }
+
+    /// `col@index` must name a `FULLTEXT` index on that column.
+    #[tokio::test]
+    async fn filter_fulltext_unknown_named_index_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fi (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fi VALUES (1,'alpha','alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fi_a ON fi (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fi_b ON fi (b) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let missing = e
+            .execute("SELECT id FROM fi WHERE filter_fulltext('a@nope','alpha');")
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("FULLTEXT index 'nope' doesn't exist on column 'a'"),
+            "unexpected error: {missing}"
+        );
+        let wrong_column = e
+            .execute("SELECT id FROM fi WHERE filter_fulltext('a@fi_b','alpha');")
+            .await
+            .unwrap_err();
+        assert!(
+            wrong_column
+                .to_string()
+                .contains("FULLTEXT index 'fi_b' doesn't exist on column 'a'"),
+            "unexpected error: {wrong_column}"
+        );
+        for sql in [
+            "SELECT id FROM fi WHERE filter_fulltext('a@nope','alpha') OR id = 99;",
+            "SELECT id FROM fi WHERE NOT filter_fulltext('a@nope','alpha');",
+            "SELECT id FROM fi WHERE filter_fulltext('a','alpha','index=nope');",
+            "SELECT id FROM fi WHERE filter_fulltext('a','alpha','index = nope');",
+        ] {
+            assert!(e.execute(sql).await.is_err(), "{sql} should error");
+        }
+        assert_eq!(
+            ids_of(&e, "fi", "filter_fulltext('a','alpha','index=fi_a')").await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(&e, "fi", "filter_fulltext('a','alpha','index = fi_a')").await,
+            vec![1]
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_search_filter_fulltext_unknown_named_index_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fv (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO fv VALUES (1, 'Running Families', [1.0, 0.0]), (2, 'run away', [0.0, 1.0]);",
+            "CREATE INDEX fv_kw ON fv (doc) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX fv_v ON fv (v) USING HNSW WITH (metric = l2);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        let missing = e
+            .execute(
+                "SELECT id FROM fv SEARCH MATCH VECTOR (v, [0.0, 1.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''doc@nope'', ''run'')');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("FULLTEXT index 'nope' doesn't exist on column 'doc'"),
+            "unexpected error: {missing}"
+        );
+        let good = e
+            .execute(
+                "SELECT id FROM fv SEARCH MATCH VECTOR (v, [0.0, 1.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''doc@fv_kw'', ''run'')');",
+            )
+            .await
+            .unwrap();
+        let _ = good;
+    }
+
+    /// Invalid named index hints must also fail in `MATCH TEXT` filters.
+    #[tokio::test]
+    async fn text_search_filter_fulltext_unknown_named_index_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE ftx (id INT, doc VARCHAR);",
+            "INSERT INTO ftx VALUES (1, 'alpha beta'), (2, 'gamma');",
+            "CREATE INDEX ftx_idx ON ftx (doc) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for sql in [
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10', \
+             WHERE filter_fulltext('doc@nope','alpha'));",
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10', \
+             WHERE filter_fulltext('doc@nope','alpha') OR id = 99);",
+            "SELECT id FROM ftx WHERE filter_fulltext('doc@nope','alpha') OR id = 99;",
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10') \
+             WHERE filter_fulltext('doc@nope','alpha') OR id = 99;",
+        ] {
+            let err = e.execute(sql).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("FULLTEXT index 'nope' doesn't exist on column 'doc'"),
+                "{sql}: unexpected error: {err}"
+            );
+        }
+        let good = rows(
+            &e,
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10', \
+             WHERE filter_fulltext('doc@ftx_idx','alpha'));",
+        )
+        .await;
+        assert_eq!(good, vec![vec!["1".to_string()]]);
+    }
+
     #[tokio::test]
     async fn a_gram_index_filter_requires_the_query_contiguously() {
         let dir = tempdir().unwrap();
@@ -5998,6 +7011,60 @@ mod tests {
             )
             .await,
             vec![3]
+        );
+    }
+
+    /// A `filter_fulltext` field list (`col@index^weight`, comma separated) must
+    /// query every listed field.
+    #[tokio::test]
+    async fn filter_fulltext_multi_field_syntax_queries_every_field() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mf (id INT, docnm VARCHAR, content VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mf VALUES \
+             (1, 'alpha doc', 'noise'), \
+             (2, 'other', 'alpha body'), \
+             (3, 'none', 'other');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX mf_doc ON mf (docnm) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX mf_content ON mf (content) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        // Union of both fields.
+        assert_eq!(
+            ids_of(
+                &e,
+                "mf",
+                "filter_fulltext('docnm@mf_doc^2,content@mf_content','alpha')"
+            )
+            .await,
+            vec![1, 2]
+        );
+        // Only the later field matches.
+        assert_eq!(
+            ids_of(
+                &e,
+                "mf",
+                "filter_fulltext('docnm@mf_doc^2,content@mf_content','body')"
+            )
+            .await,
+            vec![2]
+        );
+        // A single named field still uses that field's index.
+        assert_eq!(
+            ids_of(&e, "mf", "filter_fulltext('docnm@mf_doc^2','alpha')").await,
+            vec![1]
         );
     }
 
@@ -6168,11 +7235,11 @@ mod tests {
         }
     }
 
-    /// A `filter_fulltext` with a positive `threshold` must not take the mask
-    /// path: it needs a BM25 score, and the mask's provider supplies none, so
-    /// every candidate would be rejected and the filter would answer nothing.
+    /// A `filter_fulltext` with a positive `threshold` needs a BM25 score; the
+    /// mask evaluator falls back to the exact row provider, whose score agrees
+    /// with the indexed scan instead of rejecting every candidate.
     #[tokio::test]
-    async fn threshold_fulltext_filter_declines_the_mask() {
+    async fn threshold_fulltext_filter_uses_exact_scores() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -6191,10 +7258,11 @@ mod tests {
         let schema = e.table_schema("th").unwrap();
         let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
         let scored = Expr::FullText(pos("body"), "alpha".into(), "threshold=0.5".into());
-        assert!(
-            e.fulltext_filter_rows("th", &scored).await.is_err(),
-            "a threshold filter has no index answer and must say so"
-        );
+        let rows = e
+            .fulltext_filter_rows("th", &scored)
+            .await
+            .expect("threshold filter evaluates against row scores");
+        assert_eq!(rows.len(), 1, "only the row containing 'alpha' passes");
 
         // The query still answers the matching row.
         let got = ids_of(&e, "th", "filter_fulltext('body','alpha','threshold=0.5')").await;
@@ -6228,30 +7296,32 @@ mod tests {
         let index = (index, tokenizer.clone());
         let positions = [0usize];
         let mut indexes = std::collections::BTreeMap::new();
-        indexes.insert(0usize, index.clone());
+        indexes.insert((0usize, None), index.clone());
         let provider = RowFulltextProvider {
             rows: &rows,
             positions: &positions,
             row_ids: Some(&ids),
             indexes: &indexes,
             substring: false,
+            locked: None,
         };
-        assert_eq!(provider.postings(0, "alpha"), vec![0]);
-        assert_eq!(provider.postings(0, "gamma"), vec![1]);
-        assert!(provider.postings(0, "absent").is_empty());
+        assert_eq!(provider.postings(0, None, "alpha"), vec![0]);
+        assert_eq!(provider.postings(0, None, "gamma"), vec![1]);
+        assert!(provider.postings(0, None, "absent").is_empty());
         // An index built with another analyzer cannot answer this filter, so the
         // rows stay and the residual predicate decides.
         let other = TextTokenizer::new(Some(Vec::new()), None);
         let mut mismatched = std::collections::BTreeMap::new();
-        mismatched.insert(0usize, (index.0.clone(), other));
+        mismatched.insert((0usize, None), (index.0.clone(), other));
         let provider = RowFulltextProvider {
             rows: &rows,
             positions: &positions,
             row_ids: Some(&ids),
             indexes: &mismatched,
             substring: false,
+            locked: None,
         };
-        assert_eq!(provider.postings(0, "alpha"), vec![0, 1]);
+        assert_eq!(provider.postings(0, None, "alpha"), vec![0, 1]);
         // Without an index (or ids) the term cannot be resolved either.
         let indexes = std::collections::BTreeMap::new();
         let blind = RowFulltextProvider {
@@ -6260,8 +7330,9 @@ mod tests {
             row_ids: None,
             indexes: &indexes,
             substring: false,
+            locked: None,
         };
-        assert_eq!(blind.postings(0, "alpha"), vec![0, 1]);
+        assert_eq!(blind.postings(0, None, "alpha"), vec![0, 1]);
     }
 
     #[test]
@@ -9801,6 +10872,58 @@ mod tests {
         }
     }
 
+    /// `OPTIMIZE` folds multiple BMP chunks of a segment into one chunk and a
+    /// cold reopen answers from the merged image.
+    #[tokio::test]
+    async fn sparse_optimize_merges_bmp_chunks() {
+        let dir = tempdir().unwrap();
+        let q = "SELECT id FROM spm SEARCH MATCH SPARSE (v, [0:1.0], 'ip', 3);";
+        let query_rows;
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE spm (id INT, v SPARSE(FLOAT, 16));")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX idx ON spm (v) USING BMP;")
+                .await
+                .unwrap();
+            for batch in 0..3 {
+                for i in 0..8 {
+                    e.execute(&format!(
+                        "INSERT INTO spm VALUES ({}, [0:1.0, {}:1.0]);",
+                        batch * 8 + i,
+                        batch + 1
+                    ))
+                    .await
+                    .unwrap();
+                }
+                e.dump_index_transaction("spm", "idx").await.unwrap();
+            }
+            let index_id = e
+                .storage
+                .catalog
+                .list_indexes()
+                .unwrap()
+                .into_iter()
+                .find(|im| im.name == "idx")
+                .map(|im| im.id)
+                .unwrap();
+            let before = e.catalog_index_files("spm", index_id).len();
+            assert!(before >= 2, "expected multiple BMP chunks, got {before}");
+            e.optimize_indexes().await.unwrap();
+            let after = e.catalog_index_files("spm", index_id);
+            assert_eq!(after.len(), 1, "optimize must fold BMP chunks: {after:?}");
+            query_rows = rows(&e, q).await;
+            assert!(!query_rows.is_empty());
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, q).await, query_rows);
+    }
+
     /// Two `CREATE INDEX … USING PLAID` on one column are two multi-vector
     /// indexes, each with its own chunk directory.
     #[tokio::test]
@@ -10404,6 +11527,138 @@ mod tests {
         assert_eq!(indexed[0], baseline[0]);
     }
 
+    /// APPEND + dump must not replace the whole-column SMVE index with one
+    /// built only over the new tail rows.
+    #[tokio::test]
+    async fn smve_incremental_rows_survive_a_dump() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE smv (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut values = vec!["(0, [[1.0,0.0,0.0,0.0]])".to_string()];
+        for i in 1..24 {
+            values.push(format!("({i}, [[0.0,1.0,0.5,0.0]])"));
+        }
+        e.execute(&format!("INSERT INTO smv VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX smv_t ON smv (t) USING SMVE WITH (width = 64, topk = 8);")
+            .await
+            .unwrap();
+        let q = "SELECT id FROM smv SEARCH MATCH TENSOR \
+                 (t, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=1');";
+        let before = rows(&e, q).await;
+        assert_eq!(before, vec![vec!["0".to_string()]]);
+
+        e.execute("INSERT INTO smv VALUES (99, [[0.0,0.0,0.0,0.0]]);")
+            .await
+            .unwrap();
+        // The append is served from the updated in-memory SMVE index.
+        assert_eq!(rows(&e, q).await, before);
+        e.dump_all_memory_indexes().await;
+        // After the dump the earlier rows must still answer through the index.
+        assert_eq!(rows(&e, q).await, before);
+        // A second append with no intervening reset publishes an incremental
+        // delta chunk instead of rewriting the first full snapshot.
+        e.execute("INSERT INTO smv VALUES (100, [[0.0,0.0,0.0,0.0]]);")
+            .await
+            .unwrap();
+        e.dump_all_memory_indexes().await;
+        assert_eq!(rows(&e, q).await, before);
+        let index_id = e
+            .storage
+            .catalog
+            .list_indexes()
+            .unwrap()
+            .into_iter()
+            .find(|im| im.name == "smv_t")
+            .map(|im| im.id)
+            .unwrap();
+        assert_eq!(
+            e.catalog_index_files("smv", index_id).len(),
+            2,
+            "second dump should append one SMVE delta chunk"
+        );
+        drop(e);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&reopened, q).await, before);
+    }
+
+    /// A cold reopen restores SMVE from the chunk's BMP + projection matrix
+    /// instead of re-projecting the tensor column.
+    #[tokio::test]
+    async fn smve_reopen_restores_from_chunk() {
+        let dir = tempdir().unwrap();
+        let q = "SELECT id FROM smvr SEARCH MATCH TENSOR \
+                 (t, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=1');";
+        let before = {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE smvr (id INT, t TENSOR(FLOAT,4));")
+                .await
+                .unwrap();
+            let mut values = Vec::new();
+            for i in 0..40 {
+                let t = if i == 0 {
+                    "1.0,0.0,0.0,0.0".to_string()
+                } else {
+                    format!("{},1.0,0.5,0.0", (i % 5) as f32 * 0.1)
+                };
+                values.push(format!("({i}, [[{t}]])"));
+            }
+            e.execute(&format!("INSERT INTO smvr VALUES {};", values.join(",")))
+                .await
+                .unwrap();
+            e.flush().await.unwrap();
+            e.execute("CREATE INDEX smvr_t ON smvr (t) USING SMVE WITH (width = 64, topk = 8);")
+                .await
+                .unwrap();
+            e.dump_all_memory_indexes().await;
+            let hit = rows(&e, q).await;
+            assert_eq!(hit, vec![vec!["0".to_string()]]);
+            let index_id = e
+                .storage
+                .catalog
+                .list_indexes()
+                .unwrap()
+                .into_iter()
+                .find(|im| im.name == "smvr_t")
+                .map(|im| im.id)
+                .unwrap();
+            assert!(
+                !e.catalog_index_files("smvr", index_id).is_empty(),
+                "the dump published an SMVE chunk"
+            );
+            hit
+        };
+        let loads_before =
+            crate::engine::statements::SMVE_CHUNK_LOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&reopened, q).await, before);
+        let smve_present = {
+            let tables = reopened.tables.lock().unwrap();
+            tables
+                .values()
+                .find_map(|entry| entry.mv.values().next())
+                .map(|shared| shared.read().unwrap().smve.is_some())
+                .unwrap_or(false)
+        };
+        assert!(smve_present);
+        assert!(
+            crate::engine::statements::SMVE_CHUNK_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+                > loads_before,
+            "the reopened SMVE index must come from the published chunk"
+        );
+    }
+
     /// The multi-vector index is built once (first use), appended at write time,
     /// and dumped by `flush()`; queries never rebuild it.
     #[tokio::test]
@@ -10999,6 +12254,195 @@ mod tests {
             rows(&e, q).await,
             vec![vec!["1".to_string()], vec!["3".to_string()]]
         );
+    }
+
+    /// A COPY rebuilds only the segment it wrote. Installing that restricted
+    /// build must not evict the low-cardinality readers of earlier segments.
+    #[tokio::test]
+    async fn copy_into_next_segment_keeps_earlier_low_card_readers() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("lc_first.csv");
+        let second = dir.path().join("lc_second.csv");
+        std::fs::write(&first, "1,7\n2,8\n").unwrap();
+        std::fs::write(&second, "3,7\n4,9\n").unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lcc (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX lcc_v ON lcc (v) WITH (cardinality='low');")
+            .await
+            .unwrap();
+        let copy = |path: &std::path::Path| {
+            format!(
+                "COPY lcc FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                path.display()
+            )
+        };
+        e.execute(&copy(&first)).await.unwrap();
+        e.execute(&copy(&second)).await.unwrap();
+
+        let q = "SELECT id FROM lcc WHERE v = 7;";
+        assert_eq!(
+            rows(&e, q).await,
+            vec![vec!["1".to_string()], vec!["3".to_string()]]
+        );
+        {
+            let tables = e.tables.lock().unwrap();
+            let low = tables
+                .values()
+                .find_map(|t| t.secondary.low.get(&e.test_secondary_id("lcc", "v")))
+                .expect("a low-cardinality index has bitmap readers");
+            let bases: Vec<u64> = low.iter().map(|(base, _)| *base).collect();
+            assert!(
+                bases.contains(&0),
+                "segment 0's readers were dropped: {bases:?}"
+            );
+            assert!(
+                bases.contains(&(1u64 << 32)),
+                "segment 1's readers are missing: {bases:?}"
+            );
+            let meta = tables
+                .values()
+                .find_map(|t| t.secondary.chunk_meta.get(&e.test_secondary_id("lcc", "v")))
+                .expect("a low-cardinality index has chunk metadata");
+            let segments: Vec<u64> = meta.iter().map(|(base, _)| *base >> 32).collect();
+            assert!(
+                segments.contains(&0),
+                "segment 0's chunk metadata was dropped: {segments:?}"
+            );
+            assert!(
+                segments.contains(&1),
+                "segment 1's chunk metadata is missing: {segments:?}"
+            );
+        }
+    }
+
+    /// Recovery can register a legacy PGM chunk for a low-declared index. A
+    /// restricted COPY must keep that non-target reader answerable.
+    #[tokio::test]
+    async fn restricted_low_build_keeps_recovered_pgm_readers() {
+        use storage::secondary_segment::Key;
+
+        let dir = tempdir().unwrap();
+        let second = dir.path().join("lc_pgm_second.csv");
+        std::fs::write(&second, "3,7\n").unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lcp (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX lcp_v ON lcp (v) WITH (cardinality='low');")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO lcp VALUES (1, 7);").await.unwrap();
+
+        let table = "default_db.lcp";
+        let id = e.test_secondary_id("lcp", "v");
+        let spans = std::collections::BTreeMap::from([(0u64, (0u32, 0u32))]);
+        let by_segment = std::collections::HashMap::from([(0u64, vec![(Key::I32(7), 0u32)])]);
+        let readers = e.write_secondary_pgm_chunks(
+            table,
+            id,
+            storage::secondary_segment::KeyKind::I32,
+            by_segment,
+            &spans,
+        );
+        assert!(!readers.is_empty(), "the legacy PGM chunk was not written");
+        {
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.entry(e.table_key(table)).or_default();
+            // Simulate recovery: segment 0's only chunk is the legacy PGM one,
+            // so its low reader and tail are both empty.
+            entry.secondary.low.insert(id, Vec::new());
+            entry.secondary.disk.insert(id, readers);
+            entry.secondary.chunk_meta.insert(id, vec![(0, 1)]);
+            entry
+                .secondary
+                .indexes
+                .insert(id, std::sync::Arc::new(index::SecondaryIndex::default()));
+        }
+        assert_eq!(
+            e.index_lookup("lcp", "v", &Literal::Int(7)).unwrap(),
+            vec![0],
+            "the recovered PGM reader must answer before the restricted build"
+        );
+
+        e.execute(&format!(
+            "COPY lcp FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            second.display()
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows(&e, "SELECT id FROM lcp WHERE v = 7;").await,
+            vec![vec!["1".to_string()], vec!["3".to_string()]]
+        );
+        {
+            let tables = e.tables.lock().unwrap();
+            let disk = tables
+                .values()
+                .find_map(|t| t.secondary.disk.get(&id))
+                .expect("a recovered PGM reader is registered");
+            assert!(
+                disk.iter().any(|(base, _)| *base == 0),
+                "segment 0's PGM reader was dropped"
+            );
+        }
+    }
+
+    /// APPEND rows still in the live tail of an older segment are not rebuilt
+    /// by a later COPY into a new segment. The restricted build must carry them
+    /// into the replacement tail.
+    #[tokio::test]
+    async fn restricted_low_build_keeps_other_segments_live_tail() {
+        let dir = tempdir().unwrap();
+        let second = dir.path().join("lc_tail_second.csv");
+        std::fs::write(&second, "3,7\n").unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lct (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX lct_v ON lct (v) WITH (cardinality='low');")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO lct VALUES (1, 7);").await.unwrap();
+        assert_eq!(
+            e.index_lookup("lct", "v", &Literal::Int(7)).unwrap(),
+            vec![0],
+            "the appended row is live in the tail before COPY"
+        );
+
+        e.execute(&format!(
+            "COPY lct FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            second.display()
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows(&e, "SELECT id FROM lct WHERE v = 7;").await,
+            vec![vec!["1".to_string()], vec!["3".to_string()]]
+        );
+        {
+            let tables = e.tables.lock().unwrap();
+            let id = e.test_secondary_id("lct", "v");
+            let tail = tables
+                .values()
+                .find_map(|t| t.secondary.indexes.get(&id))
+                .expect("a live secondary tail is registered");
+            let key = storage::secondary_segment::Key::I32(7).ordered_bytes();
+            assert_eq!(
+                tail.lookup(&key),
+                vec![0],
+                "segment 0's live tail entry was dropped"
+            );
+        }
     }
 
     /// Concurrent inserts, dumps and index reads on one secondary index must
@@ -20083,6 +21527,347 @@ mod tests {
         );
     }
 
+    /// Empty scalar/full-text filters must return no rows without scanning the
+    /// table, and the index probe must return an answered empty result, not `None`.
+    #[tokio::test]
+    async fn empty_filter_short_circuits_vector_search() {
+        let n = 64usize;
+        let vector = |i: usize| -> String { format!("[{i}.0,{}.0,{}.0,0.0]", i + 1, i + 2) };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ev (id INT, tag INT, body VARCHAR, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO ev VALUES ");
+        for i in 0..n {
+            sql.push_str(&format!(
+                "({i}, {}, 'alpha document {i}', {})",
+                i % 8,
+                vector(i)
+            ));
+            if i + 1 < n {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute("CREATE INDEX ev_ft ON ev (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ev_i ON ev (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) WHERE tag = 999;",
+            vector(10)
+        );
+        assert!(rows(&e, &q).await.is_empty());
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) \
+             WHERE filter_fulltext('body','zzzzzz');",
+            vector(10)
+        );
+        assert!(rows(&e, &q).await.is_empty());
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) \
+             WHERE filter_fulltext('body','alpha');",
+            vector(10)
+        );
+        assert_eq!(rows(&e, &q).await.len(), 3);
+
+        let index_id = e.test_index_id("default_db.ev", "v", "HNSW");
+        assert_ne!(index_id, 0, "the HNSW index is registered");
+        let qv: Vec<f32> = vec![10.0, 11.0, 12.0, 0.0];
+        let empty = common::RowMask::none();
+        let probe = e
+            .knn_candidates(&crate::knn_scan::KnnCandidateScan {
+                table: "ev",
+                index_id: Some(index_id),
+                query: &qv,
+                rows: &[],
+                live_rows: None,
+                live_count: Some(n),
+                topn: 3,
+                metric: "l2",
+                options: &Default::default(),
+                allowed: Some(&empty),
+                beam: None,
+                elem_is_f32: true,
+            })
+            .await
+            .expect("an empty allowed mask is a complete answer");
+        assert!(probe.candidates.is_empty());
+        assert!(probe.uncovered.is_empty());
+        assert!(probe.scored.as_ref().is_none_or(Vec::is_empty));
+    }
+
+    /// An indexed INT column must not turn a numeric-string literal the
+    /// predicate matches into an empty, complete index answer. Both the exact
+    /// scan (no ANN index) and the filtered HNSW probe must keep the row
+    /// instead of short-circuiting on the false empty mask.
+    #[tokio::test]
+    async fn numeric_string_filter_keeps_matching_row_with_and_without_ann_index() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE ns (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO ns VALUES \
+                 (1, 1, [0.0,1.0,2.0,3.0]), (2, 2, [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX ns_tag ON ns (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX ns_v ON ns (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            let q = "SELECT id FROM ns SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '1.0';";
+            assert_eq!(
+                rows(&e, q).await,
+                vec![vec!["1".to_string()]],
+                "the numeric string filter must keep the matching row (ann={with_ann})"
+            );
+
+            // The same predicate against the memory tail after the dump.
+            e.execute("INSERT INTO ns VALUES (3, 1, [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(&e, q)
+                .await
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the numeric string filter must keep the matching tail row (ann={with_ann})"
+            );
+        }
+    }
+
+    /// BIGINT equality/range lookups at or above 2^53 and hashed VARCHAR
+    /// lookups against numeric literals must fall back to predicate evaluation
+    /// instead of reporting a complete empty mask from the secondary index.
+    #[tokio::test]
+    async fn numeric_coercion_filter_keeps_matching_bigint_and_varchar_rows() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE nb (id INT, tag BIGINT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO nb VALUES \
+                 (1, 9007199254740992, [0.0,1.0,2.0,3.0]), \
+                 (2, 1, [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nb_tag ON nb (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nb_v ON nb (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for q in [
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 9007199254740993;",
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '9007199254740993';",
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) \
+                 WHERE tag >= 9007199254740993 AND tag <= 9007199254740993;",
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) \
+                 WHERE tag >= 9007199254740993 AND tag <= 9007199254740994;",
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec!["1".to_string()]],
+                    "the BIGINT filter must keep the matching row (ann={with_ann}): {q}"
+                );
+            }
+            assert_eq!(
+                rows(&e, "SELECT id FROM nb WHERE tag = 9007199254740993;").await,
+                vec![vec!["1".to_string()]],
+                "the plain BIGINT equality must keep the matching row (ann={with_ann})"
+            );
+            assert_eq!(
+                rows(
+                    &e,
+                    "SELECT id FROM nb WHERE tag >= 9007199254740993 AND tag <= 9007199254740994;",
+                )
+                .await,
+                vec![vec!["1".to_string()]],
+                "the plain BIGINT range must keep the matching row (ann={with_ann})"
+            );
+
+            // The same predicate against the memory tail after the dump.
+            e.execute("INSERT INTO nb VALUES (3, 9007199254740992, [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(
+                &e,
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 9007199254740993;",
+            )
+            .await
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the BIGINT filter must keep the matching tail row (ann={with_ann})"
+            );
+
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE nv (id INT, tag VARCHAR, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO nv VALUES \
+                 (1, '1.0', [0.0,1.0,2.0,3.0]), \
+                 (2, '2.0', [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nv_tag ON nv (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nv_v ON nv (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for q in [
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 1;",
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 1.0;",
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) \
+                 WHERE tag >= 1 AND tag <= 1;",
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec!["1".to_string()]],
+                    "the VARCHAR filter must keep the matching row (ann={with_ann}): {q}"
+                );
+            }
+            assert_eq!(
+                rows(&e, "SELECT id FROM nv WHERE tag = 1;").await,
+                vec![vec!["1".to_string()]],
+                "the plain VARCHAR equality must keep the matching row (ann={with_ann})"
+            );
+
+            e.execute("INSERT INTO nv VALUES (3, '1.0', [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(
+                &e,
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 1;",
+            )
+            .await
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the VARCHAR filter must keep the matching tail row (ann={with_ann})"
+            );
+        }
+    }
+
+    /// Quoted integer literals on TINYINT/SMALLINT columns must probe the
+    /// narrow integer key kind, not fall through to a hashed text key.
+    #[tokio::test]
+    async fn quoted_integer_equality_keeps_sealed_narrow_integer_rows() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE nn (id INT, tag TINYINT, small SMALLINT, v EMBEDDING(FLOAT,4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO nn VALUES \
+                 (1, 1, 1, [0.0,1.0,2.0,3.0]), \
+                 (2, -1, -1, [1.0,2.0,3.0,4.0]), \
+                 (3, 2, 2, [2.0,3.0,4.0,5.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nn_tag ON nn (tag);").await.unwrap();
+            e.execute("CREATE INDEX nn_small ON nn (small);")
+                .await
+                .unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nn_v ON nn (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for (q, want) in [
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '1';",
+                    "1",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '-1';",
+                    "2",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE small = '1';",
+                    "1",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE small = '-1';",
+                    "2",
+                ),
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec![want.to_string()]],
+                    "the quoted integer filter must keep the sealed row (ann={with_ann}): {q}"
+                );
+            }
+        }
+    }
+
     /// A row the index does not hold is scored exactly while the rest of the
     /// table keeps answering from the graph. Before §9.7 any mismatch between
     /// the labels and the live rows reverted to a full table scan - and a delete
@@ -26115,6 +27900,633 @@ mod tests {
             got.iter()
                 .any(|row| row.iter().any(|v| v == "ddl_cancel_db")),
             "cancelled CREATE DATABASE was not committed: {got:?}"
+        );
+    }
+
+    /// A checkpoint after new inserts appends a **delta layer** to the
+    /// segment's chain instead of rebuilding its tree, and the chain restores
+    /// with the combined coverage after a restart.
+    #[tokio::test]
+    async fn spann_delta_checkpoint_appends_a_layer_and_survives_restart() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 37, (i * 3) % 41, (i * 7) % 43)
+        };
+        let query = format!(
+            "SELECT id FROM sd SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 5);",
+            vector(93)
+        );
+        let dir = tempdir().unwrap();
+        let expected = {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE sd (id INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            let mut sql = String::from("INSERT INTO sd VALUES ");
+            for i in 0..80 {
+                sql.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 80 {
+                    sql.push(',');
+                }
+            }
+            sql.push(';');
+            e.execute(&sql).await.unwrap();
+            e.execute(
+                "CREATE INDEX sd_i ON sd (v) USING SPANN WITH \
+                 (min_rows = 1, metric = 'l2', max_partition_size = 16, num_centroids = 8);",
+            )
+            .await
+            .unwrap();
+            e.flush().await.unwrap();
+            // Rows after the base chunk land in the tail; the next checkpoint
+            // publishes them as a delta over the base tree.
+            let mut more = String::from("INSERT INTO sd VALUES ");
+            for i in 80..100 {
+                more.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 100 {
+                    more.push(',');
+                }
+            }
+            more.push(';');
+            e.execute(&more).await.unwrap();
+            e.flush().await.unwrap();
+
+            let key = e.table_key("default_db.sd");
+            let handle = {
+                let tables = e.tables.lock().unwrap();
+                let entry = tables.get(&key).unwrap();
+                entry.spann.values().next().unwrap().clone()
+            };
+            match handle.as_ref() {
+                crate::spann_mem::SpannHandle::File(chains) => {
+                    assert_eq!(chains.len(), 1, "one chain for the one segment");
+                    assert_eq!(
+                        chains[0].chain.layers(),
+                        2,
+                        "base chunk plus the delta layer"
+                    );
+                    assert_eq!(chains[0].covered, 100, "coverage spans all rows");
+                }
+                other => panic!("a checkpoint must install the file handle: {}", other.dim()),
+            }
+            let got = rows(&e, &query).await;
+            assert_eq!(got.len(), 5);
+            assert_eq!(
+                got.first().map(|r| r[0].as_str()),
+                Some("93"),
+                "the delta row must win its self-query: {got:?}"
+            );
+            got
+        };
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, &query).await;
+        assert_eq!(got, expected, "the two-layer chain must reload intact");
+        let key = reopened.table_key("default_db.sd");
+        let loaded = {
+            let tables = reopened.tables.lock().unwrap();
+            tables
+                .get(&key)
+                .and_then(|entry| entry.spann.values().next())
+                .cloned()
+        };
+        match loaded.as_deref() {
+            Some(crate::spann_mem::SpannHandle::File(chains)) => {
+                assert_eq!(chains.len(), 1);
+                assert_eq!(chains[0].chain.layers(), 2);
+                assert_eq!(chains[0].covered, 100);
+            }
+            _ => panic!("the first query after restart must load the chain"),
+        }
+    }
+
+    /// An incomplete chunk chain is refused as a whole: deleting the base layer
+    /// under a delta must not leave a tree whose pages silently lost their
+    /// ancestors. The rows fall back to the exact scan and are still answered.
+    #[tokio::test]
+    async fn a_missing_spann_chain_layer_falls_back_to_the_exact_scan() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 29, (i * 5) % 31, (i * 11) % 37)
+        };
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE sc (id INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            let mut sql = String::from("INSERT INTO sc VALUES ");
+            for i in 0..60 {
+                sql.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 60 {
+                    sql.push(',');
+                }
+            }
+            sql.push(';');
+            e.execute(&sql).await.unwrap();
+            e.execute(
+                "CREATE INDEX sc_i ON sc (v) USING SPANN WITH \
+                 (min_rows = 1, metric = 'l2', max_partition_size = 16, num_centroids = 8);",
+            )
+            .await
+            .unwrap();
+            e.flush().await.unwrap();
+            let mut more = String::from("INSERT INTO sc VALUES ");
+            for i in 60..80 {
+                more.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 80 {
+                    more.push(',');
+                }
+            }
+            more.push(';');
+            e.execute(&more).await.unwrap();
+            e.flush().await.unwrap();
+
+            let key = e.table_key("default_db.sc");
+            let index_id = {
+                let tables = e.tables.lock().unwrap();
+                *tables.get(&key).unwrap().spann.keys().next().unwrap()
+            };
+            let files = e.catalog_index_files("sc", index_id);
+            assert_eq!(files.len(), 2, "base and delta chunks are recorded");
+            let (_, base_id, base_path) = files
+                .iter()
+                .min_by_key(|(_, id, _)| *id)
+                .expect("a base chunk")
+                .clone();
+            assert!(base_path.is_file(), "base chunk {base_id} exists");
+            std::fs::remove_file(&base_path).unwrap();
+        }
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for row in [7usize, 70] {
+            let q = format!(
+                "SELECT id FROM sc SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 1);",
+                vector(row)
+            );
+            let got = rows(&reopened, &q).await;
+            assert_eq!(
+                got.first().map(|r| r[0].as_str()),
+                Some(row.to_string().as_str()),
+                "a missing base layer must fall back to scoring row {row} exactly: {got:?}"
+            );
+        }
+    }
+
+    /// A delete in a published SPANN chunk does not make the query walk the
+    /// tree's row ids: coverage comes from the catalog prefix, so the deleted
+    /// row is dropped by the mask while the remaining rows and the tail are
+    /// answered from the index and match the exact scan.
+    #[tokio::test]
+    async fn a_delete_in_a_sealed_spann_chunk_leaves_the_rest_searchable() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 41, (i * 3) % 43, (i * 5) % 47)
+        };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dd (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO dd VALUES ");
+        for i in 0..120 {
+            sql.push_str(&format!("({i}, {}, {})", i % 5, vector(i)));
+            if i + 1 < 120 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX dd_i ON dd (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 16, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("DELETE FROM dd WHERE id < 30;").await.unwrap();
+        // A row after the delete lands in the tail and is the nearest to its
+        // own query: both the sealed remainder and the tail must answer.
+        let needle = "[100000,100001,100002,1.0]";
+        e.execute(&format!("INSERT INTO dd VALUES (500, 3, {needle});"))
+            .await
+            .unwrap();
+
+        let q1 = format!(
+            "SELECT id FROM dd SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 5);",
+            vector(95)
+        );
+        let q2 = format!("SELECT id FROM dd SEARCH MATCH VECTOR (v, {needle}, 'float', 'l2', 3);");
+        let got1 = rows(&e, &q1).await;
+        let got2 = rows(&e, &q2).await;
+        assert_eq!(got2.first().map(|r| r[0].as_str()), Some("500"));
+        assert_eq!(got1.len(), 5, "deleted rows must not crowd out live rows");
+        assert!(
+            got1.iter()
+                .all(|r| r[0].parse::<i64>().unwrap() >= 30 || r[0] == "500"),
+            "a deleted row was answered: {got1:?}"
+        );
+        e.execute("DROP INDEX dd_i;").await.unwrap();
+        assert_eq!(rows(&e, &q1).await, got1);
+        assert_eq!(rows(&e, &q2).await, got2);
+    }
+
+    /// A filter that admits a tiny fraction of the table is answered by exact
+    /// scoring of its admitted rows rather than by walking every leaf of the
+    /// tree.
+    #[tokio::test]
+    async fn a_very_selective_spann_filter_scores_its_admitted_rows_exactly() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 53, (i * 3) % 59, (i * 5) % 61)
+        };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE vf (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO vf VALUES ");
+        for i in 0..3000 {
+            sql.push_str(&format!("({i}, {}, {})", i % 100, vector(i)));
+            if i + 1 < 3000 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX vf_i ON vf (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let query = format!(
+            "SELECT id FROM vf SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 5) WHERE tag = 7;",
+            vector(1907)
+        );
+        let got = rows(&e, &query).await;
+        assert_eq!(got.len(), 5, "the filter admits 30 rows");
+        assert!(got.iter().all(|r| r[0].parse::<i64>().unwrap() % 100 == 7));
+        // The dimension-aware cost model sends this 4-d, 1.5% filter to the
+        // admitted-row exact path: telemetry records only the 30 admitted rows
+        // fetched/rescored, not the whole table or the tree pool.
+        let stats = e
+            .spann_stats(e.test_index_id("default_db.vf", "v", "SPANN"))
+            .snapshot();
+        assert_eq!(stats.candidates_per_query, 30.0);
+        assert_eq!(stats.rerank_rows_per_query, 30.0);
+        e.execute("DROP INDEX vf_i;").await.unwrap();
+        assert_eq!(rows(&e, &query).await, got);
+    }
+
+    #[test]
+    fn spann_filter_cost_model_is_dimension_aware() {
+        // 1536d: slot record 212 B vs vector 6144 B => ~3.5% threshold.
+        let live = 100_000usize;
+        let budget = 128usize;
+        assert!(Engine::exact_admitted_cheaper(
+            3_000,
+            Some(live),
+            budget,
+            1536
+        ));
+        assert!(!Engine::exact_admitted_cheaper(
+            4_000,
+            Some(live),
+            budget,
+            1536
+        ));
+        // 128d: slot 36 B vs vector 512 B => ~7%.
+        assert!(Engine::exact_admitted_cheaper(
+            6_000,
+            Some(live),
+            budget,
+            128
+        ));
+        assert!(!Engine::exact_admitted_cheaper(
+            8_000,
+            Some(live),
+            budget,
+            128
+        ));
+        // 4d: slot 21 B vs vector 16 B => exact admitted scan wins about half.
+        assert!(Engine::exact_admitted_cheaper(
+            40_000,
+            Some(live),
+            budget,
+            4
+        ));
+        // Admitted == live is always a table scan; the tree should answer.
+        assert!(!Engine::exact_admitted_cheaper(
+            live,
+            Some(live),
+            budget,
+            1536
+        ));
+    }
+
+    #[test]
+    fn spann_optimize_decides_per_segment() {
+        use crate::engine::admin::spann_segment_needs_rebuild;
+        // Fully covered, 5% dead: untouched.
+        assert!(!spann_segment_needs_rebuild(1000, Some(1000), 1, 50, 8, 20));
+        // 25% dead in one segment: rebuild that segment.
+        assert!(spann_segment_needs_rebuild(1000, Some(1000), 1, 200, 8, 20));
+        // Gap in coverage, or layer cap: rebuild.
+        assert!(spann_segment_needs_rebuild(1000, Some(900), 1, 0, 8, 20));
+        assert!(spann_segment_needs_rebuild(1000, None, 1, 0, 8, 20));
+        assert!(spann_segment_needs_rebuild(1000, Some(1000), 9, 0, 8, 20));
+    }
+
+    /// End-to-end cosine with large norm differences: the index normalizes
+    /// rows and queries internally and matches the exact cosine scan.
+    #[tokio::test]
+    async fn spann_cosine_handles_varying_norms() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cv (id INT, v EMBEDDING(FLOAT,8));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO cv VALUES ");
+        for i in 0..300usize {
+            let d = i as f32 * 0.37;
+            let norm = 0.01 * 10f32.powf((i % 5) as f32);
+            let vec: Vec<String> = [
+                1.0 + (d * 0.3).sin(),
+                (d * 0.5).cos(),
+                (d * 0.7).sin() + 0.2,
+                (d * 0.2).cos() - 0.1,
+                (d * 1.1).sin() * 0.5,
+                (d * 0.9).cos() * 0.4,
+                0.3,
+                -0.2,
+            ]
+            .iter()
+            .map(|x| format!("{:.6}", x * norm))
+            .collect();
+            sql.push_str(&format!("({i}, [{}])", vec.join(",")));
+            if i + 1 < 300 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX cv_i ON cv (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'cosine', max_partition_size = 16, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let q = "[2.0, -1.0, 0.5, 1.5, -0.7, 0.3, 1.1, 0.4]";
+        let query =
+            format!("SELECT id FROM cv SEARCH MATCH VECTOR (v, {q}, 'float', 'cosine', 5);");
+        let got = rows(&e, &query).await;
+        assert_eq!(got.len(), 5);
+        e.execute("DROP INDEX cv_i;").await.unwrap();
+        assert_eq!(
+            rows(&e, &query).await,
+            got,
+            "SPANN cosine disagrees with exact"
+        );
+    }
+
+    /// Dynamic rescoring must rescore fewer than the fetched interval entries
+    /// and still answer the top-k, verified through SpannStats telemetry.
+    #[tokio::test]
+    async fn spann_dynamic_rescoring_shrinks_the_exact_set() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dr (id INT, v EMBEDDING(FLOAT,64));")
+            .await
+            .unwrap();
+        let vec = |i: usize| -> String {
+            let cluster = (i % 30) as f32;
+            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
+            let body: Vec<String> = (0..64usize)
+                .map(|d| {
+                    let center = ((cluster * 13.0 + d as f32 * 7.0) * 0.37).sin() * 2.0;
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    let noise = (((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32
+                        / 16_777_216.0)
+                        * 2.0
+                        - 1.0)
+                        * 0.05;
+                    format!("{:.4}", center + noise)
+                })
+                .collect();
+            format!("[{}]", body.join(","))
+        };
+        let mut sql = String::from("INSERT INTO dr VALUES ");
+        for i in 0..3000 {
+            sql.push_str(&format!("({i}, {})", vec(i)));
+            if i + 1 < 3000 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX dr_i ON dr (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let index_id = e.test_index_id("default_db.dr", "v", "SPANN");
+        for _ in 0..3 {
+            let got = rows(
+                &e,
+                &format!(
+                    "SELECT id FROM dr SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 10);",
+                    vec(77)
+                ),
+            )
+            .await;
+            assert_eq!(got.len(), 10);
+            assert_eq!(got.first().map(|r| r[0].as_str()), Some("77"));
+        }
+        let stats = e.spann_stats(index_id).snapshot();
+        eprintln!(
+            "dynamic rescore: fetched={:.1} rows/query, rerank={:.1} rows/query",
+            stats.candidates_per_query, stats.rerank_rows_per_query
+        );
+        assert!(
+            stats.candidates_per_query > 0.0 && stats.rerank_rows_per_query > 0.0,
+            "stats must record both fetched and rescored rows: {stats:?}"
+        );
+        assert!(
+            stats.rerank_rows_per_query < stats.candidates_per_query,
+            "dynamic interval selection should rescore fewer rows: fetched {:.1}, rescored {:.1}",
+            stats.candidates_per_query,
+            stats.rerank_rows_per_query
+        );
+        // The old fixed pool for this query is 812 rows; clustered data must
+        // actually shrink exact rescoring well below that.
+        assert!(
+            stats.rerank_rows_per_query < 400.0,
+            "dynamic rescoring should beat the fixed 812-row pool: got {:.1}",
+            stats.rerank_rows_per_query
+        );
+    }
+
+    /// Medium-selectivity (50%) high-dimensional filter must take the masked
+    /// tree + interval path and still agree with the exact scan; it must not
+    /// fall back to the admitted-row exact scan at this dimension/selectivity.
+    #[tokio::test]
+    async fn spann_medium_selective_filter_uses_tree_intervals() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mf (id INT, tag INT, v EMBEDDING(FLOAT,64));")
+            .await
+            .unwrap();
+        let vec = |i: usize| -> String {
+            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xabcd_0123;
+            let body: Vec<String> = (0..64)
+                .map(|_| {
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    let v = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / 16_777_216.0)
+                        * 2.0
+                        - 1.0;
+                    format!("{:.4}", v)
+                })
+                .collect();
+            format!("[{}]", body.join(","))
+        };
+        let mut sql = String::from("INSERT INTO mf VALUES ");
+        for i in 0..4000 {
+            sql.push_str(&format!("({i}, {}, {})", i % 2, vec(i)));
+            if i + 1 < 4000 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX mf_i ON mf (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let query = format!(
+            "SELECT id FROM mf SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 10) \
+             WITH (nprobe = 256) WHERE tag = 0;",
+            vec(77)
+        );
+        let got = rows(&e, &query).await;
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|r| r[0].parse::<i64>().unwrap() % 2 == 0));
+        let stats = e
+            .spann_stats(e.test_index_id("default_db.mf", "v", "SPANN"))
+            .snapshot();
+        assert!(
+            stats.candidates_per_query > 0.0
+                && stats.rerank_rows_per_query > 0.0
+                && stats.rerank_rows_per_query <= stats.candidates_per_query,
+            "masked tree path must record interval candidates: {stats:?}"
+        );
+        assert!(
+            stats.rerank_rows_per_query < 2000.0,
+            "50% filter at 64d must use the tree interval path, not rescore all 2000 admitted rows: {stats:?}"
+        );
+        e.execute("DROP INDEX mf_i;").await.unwrap();
+        assert_eq!(rows(&e, &query).await, got);
+    }
+
+    /// A rebuild's chunk record must claim only the contiguous rows its source
+    /// snapshot read, not the allocator's reserved high-water mark (concurrent
+    /// inserts reserve ids before they become visible; claiming them covered
+    /// made a query trust a tree that never held the in-flight rows).
+    #[tokio::test]
+    async fn spann_chunk_coverage_is_the_snapshot_prefix_not_the_allocator_extent() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cov (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cov VALUES (0, [0,0,0,1]), (1, [1,0,0,1]), (2, [2,0,0,1]);")
+            .await
+            .unwrap();
+        // Simulate two rows reserved by an in-flight writer: the allocator
+        // extent is 5 while only rows 0..3 are committed/visible.
+        {
+            let key = e.table_key("default_db.cov");
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.entry(key).or_default();
+            entry
+                .segments
+                .entry(0)
+                .or_insert(crate::engine::state::SegmentEntry { id: 0, rows: 5 })
+                .rows = 5;
+        }
+        let options = vec![
+            ("min_rows".to_string(), "1".to_string()),
+            ("max_partition_size".to_string(), "16".to_string()),
+        ];
+        let path = dir.path().join("cov_chunk.idx");
+        let (size, covered) = e
+            .spann_chunk("cov", "v", &options, 0, &path)
+            .expect("the snapshot builds and writes");
+        assert!(size > 0);
+        assert_eq!(
+            covered, 3,
+            "coverage must stop at the visible contiguous prefix, not extent 5"
+        );
+    }
+
+    /// The SPANN uncovered-range probe must not trigger `segment_row_counts`'
+    /// row-decoding fallback when the allocator map is absent; block metadata
+    /// plus the append buffer's extents are enough.
+    #[tokio::test]
+    async fn spann_probe_extents_fall_back_to_blocks_and_buffer_without_row_decode() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pe (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO pe VALUES (0, [0,0,0,1]), (1, [1,0,0,1]), \
+             (2, [2,0,0,1]), (3, [3,0,0,1]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("INSERT INTO pe VALUES (4, [4,0,0,1]), (5, [5,0,0,1]);")
+            .await
+            .unwrap();
+        // Simulate a directory opened without allocator history.
+        {
+            let key = e.table_key("default_db.pe");
+            let mut tables = e.tables.lock().unwrap();
+            tables.get_mut(&key).unwrap().segments.clear();
+        }
+        assert_eq!(
+            e.spann_probe_segment_extents("pe"),
+            vec![(0, 6)],
+            "block metadata (4) plus buffered extent (6) must describe the segment"
         );
     }
 }

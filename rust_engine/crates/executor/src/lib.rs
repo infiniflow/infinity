@@ -126,6 +126,8 @@ mod replay_txn_ut;
 #[cfg(test)]
 mod request_ut;
 mod scheduler;
+#[cfg(test)]
+mod secondary_cardinality_ut;
 pub use scheduler::{block_on, scheduler, set_worker_limit, sleep, TaskScheduler};
 #[cfg(test)]
 mod select_ddl_ut;
@@ -148,6 +150,8 @@ mod update_import_ut;
 mod upload_meta_to_s3_ut;
 mod variables;
 mod wal_bridge;
+#[cfg(test)]
+mod wal_normalize_ut;
 #[cfg(test)]
 mod wal_replay_ut;
 #[cfg(test)]

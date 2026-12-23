@@ -15,6 +15,12 @@
 use super::*;
 use crate::engine::pg_compat::materialization;
 
+/// Test probe: number of SMVE indexes successfully restored from a persisted
+/// chunk instead of being rebuilt from the column.
+#[cfg(test)]
+pub(crate) static SMVE_CHUNK_LOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -882,6 +888,10 @@ impl Engine {
                 persistence,
                 index_epoch: std::sync::atomic::AtomicU64::new(0),
                 mirrored_ts: std::sync::atomic::AtomicU64::new(0),
+                active_reads: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+                patch_replay_floors: Mutex::new(HashMap::new()),
+                patch_row_revisions: Mutex::new(HashMap::new()),
+                patch_io_locks: Mutex::new(HashMap::new()),
                 result_cache: Mutex::new(HashMap::new()),
                 plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
                 current_db: Mutex::new("default_db".to_string()),
@@ -906,6 +916,10 @@ impl Engine {
                 profile_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "testing")]
                 armed_panic: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                force_typed_wal_failure: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_insert_after_publish: std::sync::atomic::AtomicUsize::new(0),
             }),
             self_weak: Arc::new(Mutex::new(std::sync::Weak::new())),
         };
@@ -979,7 +993,8 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors = engine.replay_block_floors(|id, ts| stamps.mirrored(id, ts))?;
+        let (floors, floor_ids) =
+            engine.replay_block_floors_with_ids(|id, ts| stamps.mirrored(id, ts))?;
         drop(stamps);
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
@@ -992,18 +1007,21 @@ impl Engine {
         if wal_enabled {
             let mut replayed_appends = Vec::new();
             let mut replayed_deletes = Vec::new();
+            let mut replayed_patches = Vec::new();
             engine
                 .txn
-                .recover_into_floors(
+                .recover_into_floors_with_ids(
                     applied,
                     &floors,
+                    &floor_ids,
                     &mut replayed_appends,
                     &mut replayed_deletes,
+                    &mut replayed_patches,
                 )
                 .await?;
             restored_rows = replayed_appends.iter().map(|a| a.rows.len()).sum();
             restored_deletes = replayed_deletes.iter().map(|d| d.row_ids.len()).sum();
-            engine.apply_replayed_rows(replayed_appends, replayed_deletes)?;
+            engine.apply_replayed_rows(replayed_appends, replayed_deletes, replayed_patches)?;
         }
         mark("recover_into");
         // The floor map carries one entry per table plus the `""` global, which
@@ -3124,43 +3142,7 @@ impl Engine {
             for (i, lit) in row.iter().enumerate() {
                 let ty = types.get(i);
                 let ren_str = ren.get(i).map(|s| s.as_str()).unwrap_or("");
-                let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
-                let val = match lit {
-                    Literal::Null => Value::Null,
-                    Literal::Int(v) => {
-                        if keeps_text {
-                            Value::Str(ren_str.to_string())
-                        } else if ty.is_some_and(|t| is_float_type(t)) {
-                            Value::Float(*v as f64)
-                        } else {
-                            Value::Int(*v)
-                        }
-                    }
-                    Literal::Float(v) => {
-                        if keeps_text {
-                            Value::Str(ren_str.to_string())
-                        } else {
-                            Value::Float(*v)
-                        }
-                    }
-                    Literal::Str(s) => {
-                        if keeps_text {
-                            Value::Str(s.clone())
-                        } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                            parse_value(&encode_cell_stored(lit, ty))
-                        } else {
-                            parse_value(s)
-                        }
-                    }
-                    Literal::Array(_) | Literal::Vector(_) => {
-                        if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                            Value::Str(encode_cell_stored(lit, ty))
-                        } else {
-                            Value::Str(ren_str.to_string())
-                        }
-                    }
-                };
-                values.push(val);
+                values.push(crate::engine::state::literal_cell_value(lit, ren_str, ty));
             }
             while values.len() < defaults.len() {
                 let i = values.len();
@@ -3170,6 +3152,41 @@ impl Engine {
                 });
             }
             published.push((seq_at(k), values));
+            if published.len() >= CHUNK {
+                also(table, &published)?;
+                self.refresh_block_mirror_extra(table, &published)?;
+                published.clear();
+            }
+        }
+        if !published.is_empty() {
+            also(table, &published)?;
+            self.refresh_block_mirror_extra(table, &published)?;
+        }
+        Ok(())
+    }
+
+    /// Publishes already-converted canonical row values into the append buffer.
+    ///
+    /// The INSERT path converts each row once before the commit so the typed WAL
+    /// and the block mirror see the same values; this only chunks and forwards
+    /// them, matching `publish_literal_rows_with`'s chunked publish.
+    pub(crate) fn publish_values_with<F>(
+        &self,
+        table: &str,
+        rows: &[Vec<Value>],
+        seq_at: impl Fn(usize) -> usize,
+        mut also: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
+    {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        const CHUNK: usize = 8192;
+        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
+        for (k, row) in rows.iter().enumerate() {
+            published.push((seq_at(k), row.clone()));
             if published.len() >= CHUNK {
                 also(table, &published)?;
                 self.refresh_block_mirror_extra(table, &published)?;
@@ -4114,6 +4131,34 @@ impl Engine {
                             .any(|o| o.trim().to_ascii_lowercase().starts_with("threshold="));
                         if !sparsegram && !has_threshold {
                             override_rows = None;
+                        } else if !hint.is_empty() && has_threshold {
+                            // A positive threshold needs the index-aware BM25
+                            // score, and a named `col@index` must validate and
+                            // use that record's analyzer instead of falling back
+                            // to the column default. Use the exact provider so
+                            // the bare named form agrees with the indexed-scan
+                            // path.
+                            let schema = self.table_schema(t)?;
+                            let expr = planner::predicate_expr(p, &schema)?;
+                            let mut ids: Vec<u64> = self
+                                .fulltext_filter_rows(t, &expr)
+                                .await?
+                                .into_iter()
+                                .collect();
+                            ids.sort_unstable();
+                            let wanted = if dependent.is_none() {
+                                plan_wanted_schema_cols(&schema, &plan, None)
+                            } else {
+                                None
+                            };
+                            let mut out =
+                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
+                            if rowid_col {
+                                for (r, id) in out.iter_mut().zip(ids.iter()) {
+                                    r.push(Value::Int(*id as i64));
+                                }
+                            }
+                            override_rows = Some(out);
                         } else if sparsegram {
                             let schema = self.table_schema(t)?;
                             let needle = query.trim().trim_matches('"').to_lowercase();
@@ -4267,12 +4312,14 @@ impl Engine {
                         plan = index_optimizer.optimize(plan)?;
                         rough_filter_done = true;
                         if let Some(pushed) = plan_index_candidate(&plan) {
-                            // A sparse-gram index answers a literal run by
-                            // substring; a term index answers by token.
-                            fulltext_substring = fulltext_options(&pushed.index_filter)
-                                .is_some_and(|opts| opts.to_ascii_lowercase().contains("index="))
-                                && fulltext_column(&pushed.index_filter)
-                                    .is_some_and(|i| regex.columns.contains_key(&i));
+                            // A sparse-gram leaf needs the whole-scan cache bypass;
+                            // per-leaf matching still follows each index's tokenizer.
+                            fulltext_substring = fulltext_has_sparsegram(
+                                self,
+                                t,
+                                scan_columns,
+                                &pushed.index_filter,
+                            );
                             candidate = Some((*pushed).clone());
                         }
                     }
@@ -6015,15 +6062,17 @@ impl Engine {
                 handle.dim()
             ));
             if let SpannHandle::File(chains) = handle.as_ref() {
-                for (at, chain) in chains.iter().enumerate() {
+                for (at, entry) in chains.iter().enumerate() {
+                    let chain = &entry.chain;
                     let cov = chain.coverage();
                     out.push_str(&format!(
-                        "\n  chain{at} len={} leaves={} slot_rows={} duplicates={} dangling={}",
+                        "\n  chain{at} len={} leaves={} slot_rows={} duplicates={} dangling={} covered={}",
                         chain.len(),
                         chain.tree_meta().len(),
                         cov.rows,
                         cov.duplicates.len(),
-                        cov.dangling.len()
+                        cov.dangling.len(),
+                        entry.covered
                     ));
                     let Some(query) = query else { continue };
                     // Which leaf holds the probe row, and does the descent's
@@ -6915,6 +6964,187 @@ impl Engine {
             .await
     }
 
+    /// Loads a persisted SMVE index from its chunk instead of re-projecting
+    /// the tensor column. Only a whole-column chunk matching the live row count
+    /// with no tombstones is used; anything else returns `None` and falls back
+    /// to the rebuild path.
+    #[allow(clippy::too_many_arguments)]
+    async fn load_smve_chunk_index(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+        ci: usize,
+        reserved: usize,
+    ) -> Option<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+        if reserved == 0 || !self.deleted_set(table).is_empty() {
+            return None;
+        }
+        let cfg = self.mv_smve_config(table, index_name)?;
+        let chunks = self.catalog_index_files(table, index_id);
+        if chunks.is_empty() {
+            return None;
+        }
+        let width = cfg.width;
+        let topk = cfg.topk;
+        let paths: Vec<std::path::PathBuf> = chunks.into_iter().map(|(_, _, p)| p).collect();
+        let selected = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                let mut files: Vec<(storage::mapped::MappedFile, usize, usize)> = Vec::new();
+                let mut first_projection: Option<Vec<u8>> = None;
+                let mut projection: Vec<f32> = Vec::new();
+                let mut total_count = 0usize;
+                let mut total_bytes = 0usize;
+                for path in paths {
+                    let Ok(map) = storage::chunk_store::chunk_store().open(&path) else {
+                        continue;
+                    };
+                    let bytes: &[u8] = &map;
+                    if bytes.len() < 20 {
+                        continue;
+                    }
+                    let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                    let stored_projection_len =
+                        u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+                    if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
+                        continue;
+                    }
+                    let Some(projection_bytes) = (w as usize)
+                        .checked_mul(embedding_dim as usize)
+                        .and_then(|n| n.checked_mul(4))
+                    else {
+                        continue;
+                    };
+                    if stored_projection_len != 0 && stored_projection_len != projection_bytes {
+                        continue;
+                    }
+                    let Some(bmp_offset) = 20usize.checked_add(stored_projection_len) else {
+                        continue;
+                    };
+                    if bmp_offset >= bytes.len() {
+                        continue;
+                    }
+                    if stored_projection_len != 0 {
+                        let raw_projection = &bytes[20..20 + stored_projection_len];
+                        match &first_projection {
+                            Some(first) if first.as_slice() != raw_projection => continue,
+                            Some(_) => {}
+                            None => {
+                                projection = raw_projection
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|b| f32::from_le_bytes(*b))
+                                    .collect();
+                                first_projection = Some(raw_projection.to_vec());
+                            }
+                        }
+                    }
+                    total_count = total_count.saturating_add(count);
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    files.push((map, bmp_offset, count));
+                }
+                if files.is_empty() || total_count != reserved || first_projection.is_none() {
+                    return None;
+                }
+                if total_bytes.saturating_mul(4) > crate::engine::state::effective_smve_budget() {
+                    return None;
+                }
+                Some((files, projection))
+            })
+            .await?;
+        let (files, projection) = selected;
+        let smve = crate::scheduler::scheduler()
+            .spawn_blocking(move || -> Option<index::smve::SmveIndex> {
+                type SmveDoc = (u32, Vec<(u32, f32)>);
+                let mut chunk_docs: Vec<Vec<SmveDoc>> = Vec::with_capacity(files.len());
+                for (map, bmp_offset, count) in files {
+                    let reader = storage::bmp::BmpReader::open_mapped_at(
+                        map,
+                        bmp_offset,
+                        storage::bmp::IdxWidth::I32,
+                    )
+                    .ok()?;
+                    if reader.doc_count() != count {
+                        return None;
+                    }
+                    let mut local: Vec<SmveDoc> = Vec::with_capacity(count);
+                    let mut prev_row: Option<u32> = None;
+                    for (row_id, entries) in reader.decode_sparse_docs() {
+                        if row_id >= reserved as u64 {
+                            return None;
+                        }
+                        let row = row_id as u32;
+                        if prev_row.is_some_and(|prev| row <= prev) {
+                            return None;
+                        }
+                        prev_row = Some(row);
+                        let entries = entries
+                            .into_iter()
+                            .filter(|(term, value)| *term >= 0 && *value != 0.0)
+                            .map(|(term, value)| (term as u32, value))
+                            .collect();
+                        local.push((row, entries));
+                    }
+                    if local.is_empty() {
+                        return None;
+                    }
+                    chunk_docs.push(local);
+                }
+                chunk_docs.sort_unstable_by_key(|chunk| chunk[0].0);
+                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(reserved);
+                for chunk in chunk_docs {
+                    for (row, entries) in chunk {
+                        if row != docs.len() as u32 {
+                            return None;
+                        }
+                        docs.push((row, entries));
+                    }
+                }
+                if docs.len() != reserved {
+                    return None;
+                }
+                let smve = index::smve::SmveIndex::from_encoded_docs(
+                    width,
+                    topk,
+                    dims as u32,
+                    projection,
+                    docs,
+                )
+                .ok()?;
+                if smve.heap_bytes() > crate::engine::state::effective_smve_budget() {
+                    return None;
+                }
+                Some(smve)
+            })
+            .await?;
+        let seqs = self.tensor_row_ids(table, ci)?;
+        if seqs.len() != reserved {
+            return None;
+        }
+        let mut index = MultiVectorIndex::new(
+            dir.to_path_buf(),
+            dims,
+            self.mv_plaid_config(table, index_name),
+            self.mv_smve_config(table, index_name),
+            self.mv_emvb_config(table, index_name),
+        );
+        index.scanned_rows = reserved;
+        index.smve = Some(smve);
+        // Restored SMVE covers every row through sealed; the fallback exact
+        // path scores from sealed row IDs when the BMP candidate set is short.
+        index.sealed.push((Arc::new(seqs.clone()), None));
+        index.smve_seqs = seqs;
+        #[cfg(test)]
+        SMVE_CHUNK_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(std::sync::RwLock::new(index)))
+    }
+
     /// [`Self::multivector_index_for`] for one specific catalog record.
     ///
     /// The registry is keyed by the catalog index id: a column may carry
@@ -6984,6 +7214,29 @@ impl Engine {
             .find(|im| im.id == index_id)
             .ok_or_else(|| Error::NotFound(format!("index {index_id} on '{column}'")))?;
         let index_name = record.name.clone();
+        if cached.is_none() && record.index_type.eq_ignore_ascii_case("SMVE") {
+            if let Some(shared) = self
+                .load_smve_chunk_index(
+                    table,
+                    index_id,
+                    &index_name,
+                    &dir,
+                    dims,
+                    ci,
+                    reserved as usize,
+                )
+                .await
+            {
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .entry(tkey)
+                    .or_default()
+                    .mv
+                    .insert(index_id, shared.clone());
+                return Ok(shared);
+            }
+        }
         // A previous dump wrote the index out as C++ PLAID chunks; loading them
         // costs O(chunks), while the rebuild below retrains the centroids and
         // re-adds every embedding. The chunk's document order is the row order,
@@ -7337,6 +7590,41 @@ impl Engine {
         Ok(out)
     }
 
+    /// Exact row set for predicates that mix `filter_fulltext` groups with
+    /// shapes the columnar evaluator cannot answer (`IN`, `LIKE`, a negated
+    /// full-text predicate, ...). Maximal all-fulltext subexpressions are
+    /// resolved together so multi-field `__threshold_group` scores are not
+    /// split across leaves; the rest of the boolean tree is evaluated per row.
+    async fn fulltext_aware_filter_rows(
+        &self,
+        table: &str,
+        filters: &[&Expr],
+    ) -> Result<std::collections::HashSet<u64>> {
+        let mut subexpressions: Vec<&Expr> = Vec::new();
+        for filter in filters {
+            collect_fulltext_subexpressions(filter, &mut subexpressions);
+        }
+        let mut resolved: Vec<(&Expr, std::collections::HashSet<u64>)> =
+            Vec::with_capacity(subexpressions.len());
+        for subexpression in subexpressions {
+            let rows = self.fulltext_filter_rows(table, subexpression).await?;
+            resolved.push((subexpression, rows));
+        }
+        let mut out = std::collections::HashSet::new();
+        for (seq, row) in self.fetch_rows_with_ids(table).await? {
+            let seq = seq as u64;
+            if filters.iter().all(|filter| {
+                matches!(
+                    eval_filter_with_fulltext(filter, &row, seq, &resolved),
+                    Value::Bool(true)
+                )
+            }) {
+                out.insert(seq);
+            }
+        }
+        Ok(out)
+    }
+
     /// The rows `filters` admit, as a row-id set, or `None` when their shapes
     /// are not columnar-evaluable.
     ///
@@ -7376,6 +7664,18 @@ impl Engine {
         if let Some(rows) = self.indexed_filter_rows(table, filters) {
             return Ok(Some(common::RowMask::from_rows(rows.into_iter().collect())));
         }
+        let residual_mask = |admitted: &std::collections::HashSet<u64>,
+                             filters: &[&Expr]|
+         -> Result<common::RowMask> {
+            materialization::reserve_elements::<u64>(admitted.len())?;
+            let ids: Vec<u64> = admitted.iter().copied().collect();
+            let mut matched = self.fetch_some_rows_with_ids(table, &ids)?;
+            matched.retain(|(_, row)| filters.iter().all(|filter| filter.eval_predicate(row)));
+            materialization::reserve_elements::<u64>(matched.len())?;
+            Ok(common::RowMask::from_rows(
+                matched.into_iter().map(|(seq, _)| seq as u64).collect(),
+            ))
+        };
         // A `filter_fulltext` conjunct is answered by the column's inverted
         // index, never by decoding the text column and matching terms per row.
         // Left to the columnar mask, its `Expr::FullText` shape returned `None`
@@ -7391,6 +7691,7 @@ impl Engine {
         // a shape the mask does not cover.
         let mut fulltext_filters: Vec<&Expr> = Vec::new();
         let mut other_filters: Vec<&Expr> = Vec::new();
+        let mut admitted: Option<std::collections::HashSet<u64>> = None;
         let mut conjuncts: Vec<&Expr> = Vec::new();
         for filter in filters {
             flatten_and(filter, &mut conjuncts);
@@ -7408,12 +7709,23 @@ impl Engine {
             if pure_fulltext(conjunct) {
                 fulltext_filters.push(conjunct);
             } else if crate::engine::state::fulltext_column(conjunct).is_some() {
-                return Ok(None);
+                let set = if matches!(conjunct, Expr::Or(..)) {
+                    self.disjunct_rows(table, conjunct).await?
+                } else {
+                    None
+                };
+                let set = match set {
+                    Some(set) => set,
+                    None => self.fulltext_aware_filter_rows(table, &[conjunct]).await?,
+                };
+                admitted = Some(match admitted {
+                    None => set,
+                    Some(prev) => prev.intersection(&set).copied().collect(),
+                });
             } else {
                 other_filters.push(conjunct);
             }
         }
-        let mut admitted: Option<std::collections::HashSet<u64>> = None;
         for filter in &fulltext_filters {
             let set = self.fulltext_filter_rows(table, filter).await?;
             admitted = Some(match admitted {
@@ -7456,17 +7768,26 @@ impl Engine {
         let types = self.column_types(table).unwrap_or_default();
         for pos in &wanted {
             let Some(decl) = types.get(*pos) else {
-                return Ok(None);
+                return match admitted {
+                    Some(admitted) => residual_mask(&admitted, &other_filters).map(Some),
+                    None => Ok(None),
+                };
             };
             if is_embedding_type(decl) || is_tensor_type(decl) || is_sparse_type(decl) {
-                return Ok(None);
+                return match admitted {
+                    Some(admitted) => residual_mask(&admitted, &other_filters).map(Some),
+                    None => Ok(None),
+                };
             }
         }
         let Ok(rows) = self
             .fetch_rows_with_ids_projected_some(table, &wanted)
             .await
         else {
-            return Ok(None);
+            return match admitted {
+                Some(admitted) => residual_mask(&admitted, &other_filters).map(Some),
+                None => Ok(None),
+            };
         };
         let seqs: Vec<usize> = rows.iter().map(|(seq, _)| *seq).collect();
         let batch =
@@ -7476,7 +7797,17 @@ impl Engine {
         let mut keep: Option<Vec<bool>> = None;
         for filter in &other_filters {
             let Some(mask) = crate::columnar_filter::predicate_mask(filter, &batch, &column) else {
-                return Ok(None);
+                // A residual outside the columnar evaluator (`IN`, `LIKE`, a
+                // scalar function, ...) must not discard the exact full-text
+                // set we already have: fall back to row evaluation for that
+                // residual, restricted to the full-text admitted rows.
+                let Some(admitted) = &admitted else {
+                    return Ok(None);
+                };
+                if admitted.is_empty() {
+                    return Ok(Some(common::RowMask::from_rows(Default::default())));
+                }
+                return residual_mask(admitted, &other_filters).map(Some);
             };
             let kept = crate::columnar_filter::matches(&mask);
             keep = Some(match keep {
@@ -7624,6 +7955,139 @@ impl Engine {
         Some(ids)
     }
 
+    /// Exact row-set answer for fulltext shapes the postings-only mask cannot
+    /// answer: multi-field/disjunctive predicates, positive thresholds, and
+    /// sparse-gram literals shorter than a gram. It evaluates the same push-down
+    /// the indexed scan uses against the real rows through
+    /// [`crate::engine::state::RowFulltextProvider`], so named indexes,
+    /// analyzers, BM25 scores and literal-run checks keep their scan semantics.
+    async fn fulltext_filter_rows_exact(
+        &self,
+        table: &str,
+        filter: &Expr,
+    ) -> Result<std::collections::HashSet<u64>> {
+        use planner::index_scan::{FilterExpressionPushDown, IndexFilterEvaluator};
+
+        let columns = self.table_schema(table)?;
+        let mut catalog = self.index_catalog(table, &columns);
+        catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter)?;
+        let pushed = FilterExpressionPushDown::push_down_to_index_scan(filter, &catalog)?;
+        if pushed
+            .leftover_filter
+            .as_ref()
+            .is_some_and(|leftover| crate::engine::state::fulltext_column(leftover).is_some())
+        {
+            return Err(Error::Invalid(
+                "fulltext filter could not be pushed down to an index".into(),
+            ));
+        }
+
+        let mut fulltext_indexes = std::collections::BTreeMap::new();
+        for (column_id, index_name) in crate::engine::state::fulltext_columns_with_index(filter) {
+            let Some(column) = columns.get(column_id).cloned() else {
+                return Err(Error::Invalid(
+                    "fulltext filter names no column of the table".into(),
+                ));
+            };
+            let (index, tokenizer) = match index_name.as_deref() {
+                Some(name) => {
+                    let options = format!("index={name}");
+                    let Some((id, tokenizer)) =
+                        self.fulltext_filter_record(table, &column, &options)?
+                    else {
+                        return Err(Error::Invalid(format!(
+                            "fulltext index '{name}' on '{table}.{column}' does not exist"
+                        )));
+                    };
+                    self.text_index_with_tokenizer_of_id(table, id, &column, tokenizer)
+                        .await?
+                }
+                None => {
+                    let tokenizer = self.index_tokenizer(table, &column);
+                    self.text_index_with_tokenizer(table, &column, tokenizer)
+                        .await?
+                }
+            };
+            fulltext_indexes.insert((column_id, index_name), (index, tokenizer));
+        }
+
+        let fetched = self.fetch_rows_with_ids(table).await?;
+        if fetched.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(fetched.len());
+        let mut row_ids: Vec<usize> = Vec::with_capacity(fetched.len());
+        for (row_id, row) in fetched {
+            row_ids.push(row_id);
+            rows.push(row);
+        }
+        let row_count = u32::try_from(row_ids.len())
+            .map_err(|_| Error::ResourceLimit("full-text filter has too many rows".into()))?;
+        let positions: Vec<usize> = (0..columns.len()).collect();
+        let row_positions: std::collections::HashMap<usize, u32> = row_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect();
+        let locked = if pushed.index_filter_evaluator.fulltext_needs_score()
+            && !fulltext_indexes.is_empty()
+        {
+            Some(
+                crate::engine::text_query::LockedTextIndexes::read(
+                    fulltext_indexes.values().map(|(index, _)| index),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let locked_views: Option<
+            std::collections::BTreeMap<(usize, Option<String>), &crate::TextIndex>,
+        > = locked.as_ref().map(|locked| {
+            fulltext_indexes
+                .iter()
+                .map(|(key, (index, _))| (key.clone(), locked.get(index)))
+                .collect()
+        });
+        let functional = match &pushed.index_filter_evaluator {
+            IndexFilterEvaluator::Secondary(secondary) => {
+                self.functional_expression_for(table, &secondary.src_expr, &columns)
+            }
+            _ => None,
+        };
+        let secondary = crate::engine::state::RowSecondaryProvider {
+            rows: &rows,
+            positions: &positions,
+            columns: Some(&columns),
+            functional,
+            engine: Some(self),
+            table,
+            row_positions: Some(&row_positions),
+        };
+        let fulltext = crate::engine::state::RowFulltextProvider {
+            rows: &rows,
+            positions: &positions,
+            row_ids: Some(&row_ids),
+            indexes: &fulltext_indexes,
+            substring: false,
+            locked: locked_views.as_ref(),
+        };
+        let ctx = planner::index_scan::IndexEvalContext::new(row_count)
+            .with_secondary(&secondary)
+            .with_fulltext(&fulltext);
+        let mask = pushed.index_filter_evaluator.evaluate(&ctx)?;
+        if mask.count_true() == 0 {
+            return Ok(Default::default());
+        }
+        materialization::reserve_elements::<u64>(mask.count_true() as usize)?;
+        let leftover = pushed.leftover_filter.as_ref();
+        Ok((0..row_count)
+            .filter(|i| mask.is_true(*i))
+            .filter(|i| leftover.is_none_or(|expr| expr.eval_predicate(&rows[*i as usize])))
+            .map(|i| row_ids[i as usize] as u64)
+            .collect())
+    }
+
     /// The rows a `filter_fulltext` predicate admits, from the column's
     /// inverted index.
     ///
@@ -7651,29 +8115,14 @@ impl Engine {
                 "fulltext filter names no column of the table".into(),
             ));
         };
-        // The analyzer is what the index stores, so the query tree has to hold
-        // its analyzed terms: a standard analyzer stores the stem `famili` for
-        // `families`, and a lookup for the raw `family` finds neither. The
-        // indexed-scan path does this at its own push-down; skipping it here
-        // made the mask answer fewer rows than the scan and the row evaluator.
-        // The analyzed form of the query, as the indexed scan builds it: the
-        // evaluator's query tree must hold the terms the index itself stores,
-        // not the words as written.
-        //
-        // An `index=<name>` option names the record to read, and its terms are
-        // that record's: `fulltext_query_terms` analyzes with the column's
-        // tokenizer, which the scan pairs with the column's index.
-        // A text the named record makes no term of, such as one shorter than
-        // a sparse-gram index's grams, is answered from the column's index, as
-        // before; the `regex()` rewrite never sends one.
+        // Query terms must be analyzed with the index tokenizer. `named` keeps
+        // a named index's record so the mask reads the same index as the scan;
+        // empty analysis stays bound to that index instead of falling back to
+        // the column's default index.
         let named = crate::engine::state::fulltext_options(filter)
-            .and_then(|options| self.fulltext_filter_record(table, &column, options))
-            .filter(|(_, tokenizer)| match filter {
-                Expr::FullText(_, text, _) => {
-                    !crate::engine::state::tokenize_text(text, tokenizer).is_empty()
-                }
-                _ => false,
-            });
+            .map(|options| self.fulltext_filter_record(table, &column, options))
+            .transpose()?
+            .flatten();
         let mut catalog = self.index_catalog(table, &columns);
         catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter)?;
         if let (Some((_, tokenizer)), Expr::FullText(_, text, _)) = (&named, filter) {
@@ -7687,20 +8136,15 @@ impl Engine {
             filter, &catalog,
         )?;
         let IndexFilterEvaluator::Fulltext(evaluator) = pushed.index_filter_evaluator else {
-            return Err(Error::Invalid(
-                "fulltext filter could not be pushed down to an index".into(),
-            ));
+            return self.fulltext_filter_rows_exact(table, filter).await;
         };
         // A positive `threshold=` needs a BM25 score, and `LockedFulltext`
         // supplies none (`FulltextIndex::score` defaults to 0.0), so every
         // candidate would fail `score < threshold` and the mask would answer
-        // "nothing" with confidence. This one **is** left to the exact scan:
-        // answering it from the index would be wrong, and the rows are the only
-        // place the score exists.
+        // "nothing" with confidence. Use the exact row provider, which computes
+        // the real score for the same evaluator.
         if evaluator.score_threshold > 0.0 {
-            return Err(Error::Invalid(
-                "a thresholded fulltext filter needs the exact scan".into(),
-            ));
+            return self.fulltext_filter_rows_exact(table, filter).await;
         }
         // The column's index and the tokenizer its postings were written with:
         // a column carrying two `FULLTEXT` records tokenizes each one its own
@@ -7735,6 +8179,18 @@ impl Engine {
                     .await?
             }
         };
+        // A sparse-gram index stores grams, so a literal run shorter than its
+        // minimum has no postings to read. Leave that filter to the exact scan,
+        // where `RowFulltextProvider` tests the literal against the row.
+        if tokenizer_is_sparsegram(&tokenizer)
+            && evaluator
+                .query_tree
+                .terms()
+                .iter()
+                .any(|term| crate::engine::state::tokenize_text(term, &tokenizer).is_empty())
+        {
+            return self.fulltext_filter_rows_exact(table, filter).await;
+        }
         // A writer holding the column invalidates this whole answer, and the
         // `FulltextIndex` trait cannot report it: `postings` returns positions
         // only. `RowFulltextProvider` falls back to `local_hit` on a busy index,
@@ -8238,7 +8694,7 @@ impl Engine {
                 catalog_chunks.push((u64::from(segment), path, info.base_row_id, info.row_count));
             }
         }
-        let covered = index.load_sealed(&catalog_chunks)?;
+        let (covered, all_loaded) = index.load_sealed(&catalog_chunks)?;
         // Every row is sealed already: the gap this rebuild exists for is empty,
         // and the scan below would only rediscover that by decoding the whole
         // column again - which is what made a reopen of a fully dumped table
@@ -8262,7 +8718,7 @@ impl Engine {
             .map(|(_, rows)| *rows)
             .sum();
         let holeless = slot_rows == live_rows;
-        if holeless && live_rows > 0 && covered_rows >= live_rows {
+        if all_loaded && holeless && live_rows > 0 && covered_rows >= live_rows {
             index.scanned_rows = reserved;
             let shared = Arc::new(std::sync::RwLock::new(index));
             self.tables
@@ -8285,7 +8741,7 @@ impl Engine {
             let offset = seq as u64 & 0xffff_ffff;
             if covered
                 .get(&segment)
-                .is_some_and(|ids| ids.contains(&offset))
+                .is_some_and(|ids| ids.binary_search(&offset).is_ok())
             {
                 continue;
             }
@@ -8382,7 +8838,6 @@ impl Engine {
         if idxs.is_empty() {
             return Ok(Vec::new());
         }
-        let types = self.column_types(table).unwrap_or_default();
         let width = idxs.iter().copied().max().map(|i| i + 1).unwrap_or(0);
         let project = |cells: &[Value]| -> Vec<Value> {
             let mut out = vec![Value::Null; width];
@@ -8394,18 +8849,14 @@ impl Engine {
             out
         };
         if !self.mirror_dirty(table) {
-            if let Ok((_, rows)) = self.read_blocks_pruned(table, idxs, &[]).await {
-                let mut out = Vec::with_capacity(rows.len());
-                for (seq, cells) in rows {
-                    let mut row = vec![Value::Null; width];
-                    for &i in idxs {
-                        if let Some(cell) = cells.get(i) {
-                            row[i] = self.decode_cell(table, &types, i, cell)?;
-                        }
-                    }
-                    out.push((seq, row));
-                }
-                return Ok(out);
+            // Read values, not text: the block's null bitmap is what separates
+            // SQL NULL from a stored text "null" (a JSON null scalar or a
+            // VARCHAR value); decoding the rendered text collapses both.
+            if let Ok((_, rows)) = self.read_blocks_pruned_values(table, idxs, &[]).await {
+                return Ok(rows
+                    .into_iter()
+                    .map(|(seq, cells)| (seq, project(&cells)))
+                    .collect());
             }
         }
         Ok(self
@@ -9793,6 +10244,30 @@ impl Engine {
         // before parsing, which turned the very common trailing English word
         // "and"/"or" into an error - 35 of 1000 enwiki queries - where the
         // reference returned rows.
+        let in_filter = match m.filter.as_ref() {
+            Some(p) => Some(planner::predicate_expr(p, &schema)?),
+            None => None,
+        };
+        // `filter=…` in the MATCH TEXT options narrows the candidates.
+        let opt_filter = match params
+            .split(';')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("filter"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(f) => Some(planner::predicate_expr(
+                &parse_filter_predicate(&f)?,
+                &schema,
+            )?),
+            None => None,
+        };
+        for filter in [pred, in_filter.as_ref(), opt_filter.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.validate_fulltext_filter_indexes(table, filter)?;
+        }
         let cols: Vec<usize> = match_columns(&m.column)
             .iter()
             .filter_map(|c| schema.iter().position(|s| s == c))
@@ -9801,7 +10276,17 @@ impl Engine {
             // A column-less clause may still name fields inside the query.
             if let Some(groups) = parse_field_query(&query) {
                 return self
-                    .search_field_query(table, &groups, &query, pred, &params, hidden, columns)
+                    .search_field_query(
+                        table,
+                        &groups,
+                        &query,
+                        pred,
+                        in_filter.as_ref(),
+                        opt_filter.as_ref(),
+                        &params,
+                        hidden,
+                        columns,
+                    )
                     .await;
             }
             // ...and otherwise falls back to `default_field=<col>`, which is
@@ -9847,24 +10332,6 @@ impl Engine {
                     "block_max option must be empty, auto, heap_bmw, bmw, true, batch, false, or compare, got '{other}'"
                 )))
             }
-        };
-        let in_filter = match m.filter.as_ref() {
-            Some(p) => Some(planner::predicate_expr(p, &schema)?),
-            None => None,
-        };
-        // `filter=…` in the MATCH TEXT options narrows the candidates.
-        let opt_filter = match params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("filter"))
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            Some(f) => Some(planner::predicate_expr(
-                &parse_filter_predicate(&f)?,
-                &schema,
-            )?),
-            None => None,
         };
         let boolean = params.split(';').any(|p| {
             p.split_once('=')
@@ -10851,6 +11318,8 @@ impl Engine {
         groups: &[(f64, Vec<(String, String)>)],
         query: &str,
         pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
         params: &str,
         hidden: &[String],
         columns: &[String],
@@ -10865,7 +11334,9 @@ impl Engine {
         });
         if !boolean {
             return self
-                .search_field_query_bm25(table, query, pred, params, hidden, columns)
+                .search_field_query_bm25(
+                    table, query, pred, in_filter, opt_filter, params, hidden, columns,
+                )
                 .await;
         }
         let schema = self.table_schema(table)?;
@@ -10892,6 +11363,10 @@ impl Engine {
             .map(|(_, v)| minimum_should_match(v.trim(), units_total))
             .unwrap_or(1);
         let topn = parse_topn_param(params).unwrap_or(10);
+        let dead = self.tombstone_set(table)?;
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
         // The index decides which documents can hold one of the group's terms;
         // only those rows are read and tokenised. This syntax has no negation
         // (`parse_field_query` keeps a `-term` as a literal term), so the union
@@ -10921,10 +11396,11 @@ impl Engine {
         // One cursor over the blocks: a candidate the index still lists but the
         // table no longer shows (a tombstoned row) simply has no text.
         for (seq, row) in self.fetch_some_rows_with_ids(table, &candidate_ids)? {
-            if let Some(p) = pred {
-                if !p.eval_predicate(&row) {
-                    continue;
-                }
+            if allowed
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(seq as u64))
+            {
+                continue;
             }
             #[cfg(test)]
             MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
@@ -11030,11 +11506,14 @@ impl Engine {
     /// counts, per-term document frequency) and per-document term frequency
     /// and length, `k1 = 1.2`, `b = 0.75`, and the leaf's `^boost` weight.
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn search_field_query_bm25(
         &self,
         table: &str,
         query: &str,
         pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
         params: &str,
         hidden: &[String],
         columns: &[String],
@@ -11159,6 +11638,10 @@ impl Engine {
             .map(|(_, v)| minimum_should_match(v.trim(), total_terms))
             .unwrap_or(0);
         let topn = parse_topn_param(params).unwrap_or(10);
+        let dead = self.tombstone_set(table)?;
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
         // Corpus statistics above still include tombstoned postings. Only
         // live rows need decoding and scoring. Keep one row's token positions
         // at a time, including when negation requires an unrestricted scan.
@@ -11172,7 +11655,10 @@ impl Engine {
         };
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for (seq, row) in scan {
-            if pred.is_some_and(|p| !p.eval_predicate(&row)) {
+            if allowed
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(seq as u64))
+            {
                 continue;
             }
             #[cfg(test)]
@@ -12333,6 +12819,12 @@ impl Engine {
                 "cannot have both a filter option and a where clause".into(),
             ));
         }
+        for filter in [pred, in_filter.as_ref(), search_filter.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.validate_fulltext_filter_indexes(table, filter)?;
+        }
         // Multi-vector: answer from the write-time index (sealed chunks + the
         // memory tail) when no predicate needs the other columns. The index
         // covers every live row, so this path does not scan the table.
@@ -12453,7 +12945,19 @@ impl Engine {
                             .and_then(|e| e.mv.get(&id))
                             .cloned()
                     });
-                    if let Some(index) = index {
+                    let usable = index
+                        .as_ref()
+                        .and_then(|index| {
+                            index.read().ok().map(|guard| {
+                                guard.plaid.is_some()
+                                    || !guard.plaid_chunks.is_empty()
+                                    || !guard.tail.is_empty()
+                                    || !guard.sealed.is_empty()
+                                    || guard.smve.is_some()
+                            })
+                        })
+                        .unwrap_or(false);
+                    if let Some(index) = index.filter(|_| usable) {
                         let dead = self.tombstone_set(table)?;
                         // The index names the candidates; their score is the
                         // column's. One batch per query, so the blocks are
@@ -12502,7 +13006,7 @@ impl Engine {
         // The predicates a scored row must pass. Defined here rather than next
         // to the scan because the streamed rerank below scores one batch at a
         // time, before that scan exists.
-        let keep = |row: &[Value]| {
+        let raw_keep = |row: &[Value]| {
             pred.is_none_or(|p| p.eval_predicate(row))
                 && in_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
                 && search_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
@@ -12567,6 +13071,28 @@ impl Engine {
                 Some(common::RowMask::all_true().with_excluded(Some((**dead).clone())))
             }
             (false, _) => None,
+        };
+        // An empty filter can match no row; return before index probing or the
+        // exact scan decodes every row only to reject it.
+        if allowed.as_ref().is_some_and(|mask| mask.is_empty()) {
+            return Ok((Vec::new(), hidden));
+        }
+        // When `allowed` exists, every row path below prefilters its rows by
+        // the mask, which already carries the index-aware full-text semantics
+        // (thresholds, named analyzers, literal runs). Keep then must not
+        // re-evaluate `filter_fulltext` through the raw tokenizer fallback.
+        let keep = |row: &[Value]| {
+            if has_filter && allowed.is_some() {
+                return true;
+            }
+            raw_keep(row)
+        };
+        let filter_allowed_rows = |rows: &mut Vec<(usize, Vec<Value>)>| {
+            if has_filter {
+                if let Some(mask) = &allowed {
+                    rows.retain(|(seq, _)| mask.contains(*seq as u64));
+                }
+            }
         };
         // Sparse: answer from the write-time BMP index when there is no
         // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
@@ -12730,13 +13256,22 @@ impl Engine {
                 // sampling - that is what `SHOW INDEX`'s recall estimate needs -
                 // but the width stays the index's own. Index types that have no
                 // such option keep the monitor's width.
-                let adaptive = !meta.as_ref().is_some_and(|im| {
-                    im.index_type.eq_ignore_ascii_case("SPANN")
-                        && im.options.iter().any(|(key, value)| {
+                // SPANN defaults to the shape-derived width (`leaf_share`)
+                // below; `adaptive_beam = true` explicitly lets the recall
+                // monitor widen it further (the `Options` default is false,
+                // and a `WITH (beam = …)` override skips both). Other index
+                // kinds keep the monitor's width as their beam.
+                let is_spann = meta
+                    .as_ref()
+                    .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
+                let spann_adaptive = is_spann
+                    && meta.as_ref().is_some_and(|im| {
+                        im.options.iter().any(|(key, value)| {
                             key.eq_ignore_ascii_case("adaptive_beam")
-                                && value.trim().eq_ignore_ascii_case("false")
+                                && value.trim().eq_ignore_ascii_case("true")
                         })
-                });
+                    });
+                let adaptive = !is_spann || spann_adaptive;
                 // The width also has to follow the tree's shape.
                 //
                 // CockroachDB's C-SPANN keeps `BaseBeamSize` an absolute count of
@@ -12768,10 +13303,11 @@ impl Engine {
                     .div_ceil(100)
                     .clamp(base, crate::spann_mem::LEAF_SHARE_CAP.max(base));
                 width_override.unwrap_or_else(|| {
+                    let shape_width = if is_spann { leaf_share } else { base };
                     if adaptive {
-                        monitor.beam().max(leaf_share)
+                        monitor.beam().max(shape_width)
                     } else {
-                        base
+                        shape_width
                     }
                 })
             });
@@ -12917,7 +13453,11 @@ impl Engine {
                             crate::blocks::embedding_shape(&column_decl).expect("guard checked it");
                         materialization::reserve_elements::<u64>(cands.len())?;
                         materialization::reserve_elements::<(usize, f64, f64)>(cands.len())?;
-                        let mut ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
+                        let mut ids: Vec<u64> = cands
+                            .iter()
+                            .map(|seq| *seq as u64)
+                            .filter(|seq| allowed.as_ref().is_none_or(|mask| mask.contains(*seq)))
+                            .collect();
                         ids.sort_unstable();
                         let mut merged: Vec<(usize, f64, f64)> = Vec::with_capacity(ids.len());
                         let mut cursor = self.block_cursor(table)?;
@@ -12944,6 +13484,7 @@ impl Engine {
                         let mut merged: Vec<(usize, f64, f64)> = Vec::new();
                         for chunk in ids.chunks(RERANK_BATCH) {
                             let mut got = self.fetch_some_rows_with_ids(table, chunk)?;
+                            filter_allowed_rows(&mut got);
                             if !has_filter {
                                 for (_, row) in got.iter_mut() {
                                     let value = row.get(col_idx).cloned().unwrap_or(Value::Null);
@@ -12986,6 +13527,7 @@ impl Engine {
                         materialization::reserve_elements::<u64>(cands.len())?;
                         let ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
                         let mut got = self.fetch_some_rows_with_ids(table, &ids)?;
+                        filter_allowed_rows(&mut got);
                         if !has_filter {
                             for (_, row) in got.iter_mut() {
                                 let value = row.get(col_idx).cloned().unwrap_or(Value::Null);
@@ -13094,6 +13636,7 @@ impl Engine {
                             // too.
                             for chunk in ids.chunks(RERANK_BATCH) {
                                 let mut got = self.fetch_some_rows_with_ids(table, chunk)?;
+                                filter_allowed_rows(&mut got);
                                 if !has_filter {
                                     for (_, row) in got.iter_mut() {
                                         let value =
@@ -13134,7 +13677,11 @@ impl Engine {
                         streamed = Some(merged);
                         Vec::new()
                     }
-                    None => self.fetch_rows_with_ids(table).await?,
+                    None => {
+                        let mut fetched = self.fetch_rows_with_ids(table).await?;
+                        filter_allowed_rows(&mut fetched);
+                        fetched
+                    }
                 }
             };
         }
@@ -13701,6 +14248,17 @@ impl Engine {
                 };
                 if self.live_chunk_files(&im.table, &im.name, 0, &dir).len() > 1 {
                     return true;
+                }
+                continue;
+            }
+            if im.index_type.eq_ignore_ascii_case("BMP") {
+                let mut per_segment: std::collections::HashMap<u32, usize> = Default::default();
+                for (segment, _, _) in self.catalog_index_files(&im.table, im.id) {
+                    let count = per_segment.entry(segment).or_default();
+                    *count += 1;
+                    if *count > 1 {
+                        return true;
+                    }
                 }
                 continue;
             }
@@ -14341,7 +14899,14 @@ impl Engine {
         // had already answered from (`Engine::mirrored_ts`).
         if let Ok(applied) = self.txn.applied_ts().await {
             let mirrored = self.mirrored_ts.load(std::sync::atomic::Ordering::Relaxed);
-            let _ = self.txn.drop_sealed_wal_up_to(applied.min(mirrored)).await;
+            // A persisted/in-memory patch replay floor also caps the prune:
+            // sealed segments may hold a Patch frame not yet folded into the
+            // block files, and deleting it would lose the update on restart.
+            let patch_floor = self.min_table_patch_floor().unwrap_or(u64::MAX);
+            let _ = self
+                .txn
+                .drop_sealed_wal_up_to(applied.min(mirrored).min(patch_floor))
+                .await;
         }
         // The newest `Checkpoint { max_commit_ts }` in the WAL: how far a reopen
         // can trust the store, and therefore the only bound under which a
@@ -14533,7 +15098,7 @@ struct LockedFulltext<'a> {
 }
 
 impl planner::index_scan::FulltextIndex for LockedFulltext<'_> {
-    fn postings(&self, _column: usize, term: &str) -> Vec<u32> {
+    fn postings(&self, _column: usize, _index: Option<&str>, term: &str) -> Vec<u32> {
         let mut cursor = self.guard.term_cursor(term);
         let mut positions = Vec::new();
         while let Some(doc) = cursor.doc() {
@@ -14590,7 +15155,102 @@ type DisjunctFuture<'a> = std::pin::Pin<
 fn pure_fulltext(expr: &Expr) -> bool {
     match expr {
         Expr::FullText(..) => true,
-        Expr::And(a, b) => pure_fulltext(a) && pure_fulltext(b),
+        Expr::And(a, b) | Expr::Or(a, b) => pure_fulltext(a) && pure_fulltext(b),
+        _ => false,
+    }
+}
+
+fn collect_fulltext_subexpressions<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if pure_fulltext(expr) {
+        out.push(expr);
+        return;
+    }
+    match expr {
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            collect_fulltext_subexpressions(a, out);
+            collect_fulltext_subexpressions(b, out);
+        }
+        Expr::Not(a) => collect_fulltext_subexpressions(a, out),
+        _ => {}
+    }
+}
+
+/// `Expr::eval` with each resolved full-text subexpression answered by its
+/// exact index row set, preserving three-valued boolean logic for the remaining
+/// tree.
+fn eval_filter_with_fulltext(
+    expr: &Expr,
+    row: &[Value],
+    row_id: u64,
+    resolved: &[(&Expr, std::collections::HashSet<u64>)],
+) -> Value {
+    if let Some((_, rows)) = resolved
+        .iter()
+        .find(|(resolved_expr, _)| std::ptr::eq(*resolved_expr, expr))
+    {
+        return Value::Bool(rows.contains(&row_id));
+    }
+    match expr {
+        Expr::And(a, b) => {
+            let (x, y) = (
+                eval_filter_with_fulltext(a, row, row_id, resolved),
+                eval_filter_with_fulltext(b, row, row_id, resolved),
+            );
+            match (x, y) {
+                (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+                _ => Value::Null,
+            }
+        }
+        Expr::Or(a, b) => {
+            let (x, y) = (
+                eval_filter_with_fulltext(a, row, row_id, resolved),
+                eval_filter_with_fulltext(b, row, row_id, resolved),
+            );
+            match (x, y) {
+                (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+                _ => Value::Null,
+            }
+        }
+        Expr::Not(a) => match eval_filter_with_fulltext(a, row, row_id, resolved) {
+            Value::Bool(b) => Value::Bool(!b),
+            _ => Value::Null,
+        },
+        _ => expr.eval(row),
+    }
+}
+
+fn tokenizer_is_sparsegram(tokenizer: &TextTokenizer) -> bool {
+    tokenizer
+        .analyzer
+        .as_deref()
+        .is_some_and(|analyzer| analyzer.to_ascii_lowercase().starts_with("sparsegram"))
+}
+
+/// Whether any `Expr::FullText` leaf in `expr` resolves to a sparse-gram index.
+/// Only decides the whole-scan cache bypass; per-leaf matching uses its tokenizer.
+fn fulltext_has_sparsegram(engine: &Engine, table: &str, columns: &[String], expr: &Expr) -> bool {
+    match expr {
+        Expr::FullText(column, _, options) => {
+            let Some(name) = columns.get(*column) else {
+                return false;
+            };
+            if let Some(index_name) = planner::fulltext_index_option(options) {
+                let options = format!("index={index_name}");
+                match engine.fulltext_filter_record(table, name, &options) {
+                    Ok(Some((_, tokenizer))) => tokenizer_is_sparsegram(&tokenizer),
+                    _ => false,
+                }
+            } else {
+                tokenizer_is_sparsegram(&engine.index_tokenizer(table, name))
+            }
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            fulltext_has_sparsegram(engine, table, columns, a)
+                || fulltext_has_sparsegram(engine, table, columns, b)
+        }
+        Expr::Not(a) => fulltext_has_sparsegram(engine, table, columns, a),
         _ => false,
     }
 }

@@ -67,7 +67,12 @@ def process_test(
     print(f"data_dir path is {data_dir}")
 
     test_cnt = 0
-    skipped_files = {}
+    skipped_files = {
+        # Rust-engine column patch feature: `SET CONFIG patch_update` is not
+        # implemented by the C++ engine, which reuses this suite. The Rust
+        # engine runs it through Gate A's `cli conformance` step.
+        "update_patches.slt": "Rust-only column patch feature",
+    }
     for i in range(loop):
         print(f"Start running test loop: {i + 1}")
         for dirpath, dirnames, filenames in os.walk(slt_dir):

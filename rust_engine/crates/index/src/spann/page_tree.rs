@@ -303,6 +303,12 @@ impl<'a> PageTree<'a> {
                 actual: vector.len(),
             }));
         }
+        let prepared = if self.opts.metric == crate::vector::Metric::Cos {
+            crate::vector::cosine_unit(vector)
+        } else {
+            std::borrow::Cow::Borrowed(vector)
+        };
+        let vector = prepared.as_ref();
         // Checked **before** the page is touched, and with one member's worth of
         // slack: the caller puts a refused row back in the tail, so a row this
         // method accepted must not also be refused later in the same call.
@@ -636,10 +642,36 @@ impl<'a> PageTree<'a> {
         // leaf), not the leaf's own level - a leaf is always 1, so testing that
         // would let the tree grow without bound.
         let height = self.height();
-        if height < MAX_DEPTH {
+        let depth = self.leaf_depth(key);
+        if height < MAX_DEPTH && depth < MAX_DEPTH - 1 {
             self.split(key, source)
         } else {
             self.split_sideways(key, source)
+        }
+    }
+
+    /// Edge depth of `key` by walking the known parent links to the root.
+    ///
+    /// The incremental delta path writes a split page as `level = 2` without
+    /// rewriting every ancestor page's `level`, so the root's stale `level` is
+    /// not a reliable depth once a deep published tree has received deltas.
+    /// A parent chain built by the descent (`leaf_for`) is always complete for
+    /// a fixup key; when it is not (a page loaded directly from the source),
+    /// fall back to the published root level minus one, which is conservative
+    /// for the max-depth decision.
+    fn leaf_depth(&self, mut key: u64) -> u32 {
+        let mut depth = 0u32;
+        while let Some(&parent) = self.parents.get(&key) {
+            depth = depth.saturating_add(1);
+            key = parent;
+            if depth > MAX_DEPTH + 1 {
+                return MAX_DEPTH.saturating_sub(1);
+            }
+        }
+        if key == self.root {
+            depth
+        } else {
+            self.height().saturating_sub(1)
         }
     }
 
@@ -665,12 +697,24 @@ impl<'a> PageTree<'a> {
         // (`quantize::direction_slack`), or the row it cannot quite reach is
         // pruned out of every query.
         let mut slacks = Vec::with_capacity(page.members.len());
+        let metric = self.opts.metric;
+        let unit = |mut v: Vec<f32>| -> Vec<f32> {
+            if metric == crate::vector::Metric::Cos {
+                crate::vector::normalize_in_place(&mut v);
+            }
+            v
+        };
         for member in &page.members {
+            let raw_slack = quantize::direction_slack(&member.code);
             let (vector, slack) = match source.and_then(|fetch| fetch(member.id)) {
-                Some(vector) if vector.len() == self.dim => (vector, 0.0),
+                Some(vector) if vector.len() == self.dim => (unit(vector), 0.0),
                 _ => (
-                    quantize::dequantize(&self.rot, &rot_centroid, &member.code),
-                    quantize::direction_slack(&member.code),
+                    unit(quantize::dequantize(&self.rot, &rot_centroid, &member.code)),
+                    if metric == crate::vector::Metric::Cos {
+                        2.0 * raw_slack
+                    } else {
+                        raw_slack
+                    },
                 ),
             };
             vectors.push(vector);
@@ -1475,5 +1519,84 @@ mod tests {
         let mut want: Vec<u64> = (0..8).chain(appended.iter().copied()).collect();
         want.sort_unstable();
         assert_eq!(ids, want, "every row stayed, none was dropped");
+    }
+
+    /// A deep tree whose root `level` is stale (delta splits wrote leaves as
+    /// `level=2` without updating ancestors): the max-depth decision must use
+    /// the real parent-chain depth, so the split is sideways rather than
+    /// adding a level beyond `MAX_DEPTH`.
+    #[test]
+    fn a_stale_root_level_cannot_hide_the_real_depth_cap() {
+        let opts = Options {
+            max_partition_size: 16,
+            min_partition_size: 4,
+            ..Options::default()
+        };
+        let rot = Rotation::new(DIM, opts.seed);
+        let mut pages = HashMap::new();
+        let mut slots = HashMap::new();
+        let leaf_key = (MAX_DEPTH - 1) as u64; // depth 8 from root 0
+        for key in 0..leaf_key {
+            let children = vec![key + 1];
+            pages.insert(
+                key,
+                PageMeta {
+                    key,
+                    // Deliberately stale: looks like a two-level tree.
+                    level: 2,
+                    centroid: vec![0.0; DIM],
+                    radius: 0.0,
+                    children,
+                    count: 0,
+                },
+            );
+        }
+        let centroid: Vec<f32> = (0..DIM).map(|d| if d == 0 { 100.0 } else { 0.0 }).collect();
+        let rot_centroid = rot.apply(&centroid);
+        let members: Vec<Member> = (0..8u64)
+            .map(|i| Member {
+                id: 100 + i,
+                code: quantize::encode(&rot, &rot_centroid, &centroid),
+            })
+            .collect();
+        pages.insert(
+            leaf_key,
+            PageMeta {
+                key: leaf_key,
+                level: 1,
+                centroid,
+                radius: 1.0,
+                children: Vec::new(),
+                count: members.len(),
+            },
+        );
+        slots.insert(leaf_key, members);
+        let src = MemPages { pages, slots };
+        let mut tree = PageTree::new(DIM, opts.clone(), rot, &src, 0, 10_000, 1 << 20, 1 << 20)
+            .expect("the deep fixture opens");
+        assert_eq!(tree.height(), 2, "the root level is stale");
+        for i in 0..12u64 {
+            let mut vector = vec![0.0f32; DIM];
+            vector[0] = 100.0 + if i % 2 == 0 { -6.0 } else { 6.0 };
+            vector[1] = i as f32 * 0.5;
+            tree.insert(5_000 + i, &vector).expect("row accepted");
+        }
+        assert_eq!(
+            tree.leaf_depth(leaf_key),
+            MAX_DEPTH - 1,
+            "the parent chain still measures the real depth"
+        );
+        tree.run_fixups(None, usize::MAX);
+        let parent = tree.pages.get(&(leaf_key - 1)).expect("parent loaded");
+        assert_eq!(
+            parent.children.len(),
+            2,
+            "sideways split added a sibling to the real parent"
+        );
+        let leaf = tree.pages.get(&leaf_key).expect("kept leaf loaded");
+        assert!(
+            leaf.children.is_empty(),
+            "the overflowing leaf must stay a leaf, not add a level"
+        );
     }
 }

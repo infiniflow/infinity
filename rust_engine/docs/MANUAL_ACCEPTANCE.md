@@ -100,7 +100,7 @@ cd ..
 ls -l cmake-build-reldeb/src/infinity
 ```
 
-参考版如果不存在，用 CI builder 镜像重编（`.github/workflows/tests.yml` 的 `reldeb_amd64_benchmark_build`），
+参考版如果不存在，用 release builder 镜像按 `scripts/ymake.sh rd infinity` 重编，
 不要拿 debug 版和 release 版比。两端的构建类型必须写进记录：参考 `RelWithDebInfo`，重写版 `--release`。
 
 ### 2.3 依赖
@@ -206,7 +206,7 @@ mkdir -p .scratch/manual/{ft,ft33,knn,bytes,bin}
 （`bmw_long_query_ut` 的 8 个在其中）不通过就是行为差异。`#[ignore]` 的理由串是分类依据，写法见
 [`TEST_AUDIT.md`](TEST_AUDIT.md) 开头。
 
-`.github/workflows/tests.yml` 的 `reldeb_amd64_benchmark` 是参考版自己的 SIFT 黄金基线：
+`reldeb_amd64_benchmark` 是参考版自己的 SIFT 黄金基线（原 CI workflow 已删除，需要本地复现）：
 `knn_import_benchmark` + `knn_query_benchmark`，1 线程和 8 线程。`tools/perf_sift.py` 把同一组语句
 改成走 SQL/PG 协议，因此同一台机上可以同时跑 C++ 和 Rust，而不是拿两套客户端比。
 
@@ -273,7 +273,7 @@ mark() { echo "MARK $1 $(date +%s.%N)" >> "${RSS:?set RSS first}"; }
 | `test_cross_engine_bytes_30_segments.py` | 多段、压缩、cleanup、15 万行一次 COPY | 8.39M/16.7M HUGE、33M 的段布局 sanity |
 | `test_cross_engine_bytes_40_wal.py` / `_50_mutations.py` | WAL 帧、删除/更新/崩溃后恢复 | 33M 导入/建索引中途 kill -9（§9） |
 | `test_multiple_index_types_import.py`（5.toml） | 9,999 行 × 25 轮、8 列 6 索引，长导入 | 33M 全文的长时间导入/内存曲线 |
-| `tools/perf_sift.py` + CI `reldeb_amd64_benchmark` | C++ SIFT 1M 黄金、SQL 口径 | SIFT/GIST 1M、LSP-HNSW/暴力、峰值内存、互读 |
+| `tools/perf_sift.py` + `reldeb_amd64_benchmark`（本地复现） | C++ SIFT 1M 黄金、SQL 口径 | SIFT/GIST 1M、LSP-HNSW/暴力、峰值内存、互读 |
 | `tools/run_index_bench.sh`（`index-types`／`secondary-*`） | 2 万–20 万行的各索引 build/query | 不在本文放大；只作为小规模交叉核对 |
 
 ## 4 通用测量方法

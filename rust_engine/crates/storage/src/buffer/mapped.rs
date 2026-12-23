@@ -604,6 +604,30 @@ pub fn mapped_bytes() -> usize {
     MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Bytes currently mapped for the file at `path`, keyed by file identity.
+///
+/// Like [`test_guard`], this is debug-only test support. Other tests mapping
+/// their own files do not perturb the answer the way the process-wide
+/// [`mapped_bytes`] counter does.
+#[cfg(debug_assertions)]
+pub fn mapped_file_bytes(path: impl AsRef<Path>) -> usize {
+    let path = path.as_ref();
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    if meta.len() == 0 {
+        return 0;
+    }
+    let key = object_key(&file, path);
+    let Ok(registry) = REGISTRY.lock() else {
+        return 0;
+    };
+    registry.entries.get(&key).map_or(0, |entry| entry.bytes)
+}
+
 /// How many mapped bytes have had their resident pages dropped.
 pub fn pages_released_bytes() -> usize {
     PAGES_RELEASED.load(Ordering::Relaxed)

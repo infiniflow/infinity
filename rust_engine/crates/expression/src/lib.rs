@@ -1075,10 +1075,10 @@ fn eval_numeric_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> 
                 Value::Float(f) => f as i64,
                 _ => 0,
             };
-            let m = 10f64.powi(n as i32);
-            let t = (xf * m).trunc() / m;
-            // TRUNC renders exactly `n` decimal places.
-            Value::Str(format!("{t:.prec$}", prec = n.max(0) as usize))
+            // Match the reference's `snprintf("%.*f", n, value)`: format the
+            // stored float directly instead of `trunc(x*10^n)/10^n`, which
+            // turns a binary32 value like 2.1 (2.0999999…) into 2.09.
+            Value::Str(format!("{xf:.prec$}", prec = n.max(0) as usize))
         }
         // 1-based position of a substring, or 0 when absent
         _ => return None,
@@ -1571,6 +1571,19 @@ mod tests {
             )
             .eval(&r),
             Value::Str("-2.50".into())
+        );
+        // A binary32 FLOAT column value widened to f64 formats like the
+        // reference's `snprintf("%.2f", 2.1f)` -> "2.10", not "2.09".
+        assert_eq!(
+            f(
+                "TRUNC",
+                vec![
+                    Expr::Literal(Value::Float((2.1f32) as f64)),
+                    Expr::Literal(Value::Int(2))
+                ]
+            )
+            .eval(&r),
+            Value::Str("2.10".into())
         );
     }
 
