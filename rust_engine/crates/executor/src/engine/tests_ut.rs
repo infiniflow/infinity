@@ -10417,6 +10417,102 @@ mod tests {
         assert_eq!(rows(&e, query).await.len(), 3);
     }
 
+    #[tokio::test]
+    async fn plaid_gather_option_scores_from_column_and_honours_filters() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pgt (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut values = Vec::new();
+        let mut docs = Vec::new();
+        for i in 0..400 {
+            let a = ((i * 37) % 101) as f32 * 0.013 - 0.4;
+            let b = ((i * 53) % 97) as f32 * 0.017 + 0.2;
+            let c = ((i * 29) % 89) as f32 * 0.011 - 0.3;
+            let d = ((i * 71) % 83) as f32 * 0.019 + 0.1;
+            docs.push(vec![
+                [a, b, c, d],
+                [a * 0.5 + 0.1, b - 0.2, c + 0.3, d - 0.1],
+            ]);
+            let toks: Vec<String> = docs[i]
+                .iter()
+                .map(|t| format!("[{},{},{},{}]", t[0], t[1], t[2], t[3]))
+                .collect();
+            values.push(format!("({i}, [{}])", toks.join(",")));
+        }
+        e.execute(&format!("INSERT INTO pgt VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX pgt_p ON pgt (t) USING PLAID WITH (n_centroids = 8, nbits = 4);")
+            .await
+            .unwrap();
+
+        let qv = [0.21f32, -0.17, 0.33, 0.09];
+        let mut exact_all: Vec<(usize, f32)> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, doc)| {
+                let best = doc
+                    .iter()
+                    .map(|t| qv.iter().zip(t.iter()).map(|(a, b)| a * b).sum::<f32>())
+                    .fold(f32::MIN, f32::max);
+                (i, best)
+            })
+            .collect();
+        exact_all.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let out = rows(
+            &e,
+            "SELECT id, ROUND(SCORE(), 4) FROM pgt SEARCH MATCH TENSOR \
+             (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', \
+              'topn=10;plaid_gather=true;plaid_n_ivf_probe=64;plaid_gather_pool=500');",
+        )
+        .await;
+        assert_eq!(out.len(), 10);
+        let want: Vec<String> = exact_all[..10].iter().map(|x| x.0.to_string()).collect();
+        let got: Vec<String> = out.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            got, want,
+            "full-probe Gather + pool ExactScorer must match brute-force MaxSim"
+        );
+
+        // Filter bitmask is applied inside Gather's posting walk.
+        let filtered = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR \
+             (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', \
+              'topn=10;plaid_gather=true;plaid_n_ivf_probe=64;plaid_gather_pool=500;filter=id < 100');",
+        )
+        .await;
+        let want_f: Vec<String> = exact_all
+            .iter()
+            .filter(|x| x.0 < 100)
+            .take(10)
+            .map(|x| x.0.to_string())
+            .collect();
+        assert_eq!(
+            filtered.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+            want_f
+        );
+
+        // Default pool formula (no plaid_gather_pool) and classic PLAID both answer 10 rows.
+        let g_def = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', 'topn=10;plaid_gather=true');",
+        )
+        .await;
+        assert_eq!(g_def.len(), 10);
+        let classic = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', 'topn=10');",
+        )
+        .await;
+        assert_eq!(classic.len(), 10);
+    }
+
     /// A chunk written after a delete covers only the live rows. The restored
     /// row list has to be that same live population, or the document count
     /// never matches `doc_num()` and every reopen retrains the index.
@@ -10537,6 +10633,31 @@ mod tests {
         );
         assert_eq!(rejected.n_doc_to_score, 500);
         assert_eq!(rejected.n_full_scores, 50);
+
+        // Gather defaults are off, and when enabled pick Gather-tuned nprobe/pool
+        // unless the caller overrides them explicitly.
+        let default_opts = crate::engine::state::plaid_search_options(|_| None, 10);
+        assert!(!default_opts.gather);
+        assert_eq!(default_opts.n_ivf_probe, 8);
+        let gather_on = crate::engine::state::plaid_search_options(
+            |k| (k == "plaid_gather").then(|| "true".to_string()),
+            10,
+        );
+        assert!(gather_on.gather);
+        assert_eq!(gather_on.n_ivf_probe, 32);
+        let gather_custom = crate::engine::state::plaid_search_options(
+            |k| match k {
+                "plaid_gather" => Some("true".to_string()),
+                "plaid_n_ivf_probe" => Some("20".to_string()),
+                "plaid_gather_pool" => Some("300".to_string()),
+                "plaid_gather_alpha" => Some("0.1".to_string()),
+                _ => None,
+            },
+            10,
+        );
+        assert_eq!(gather_custom.n_ivf_probe, 20);
+        assert_eq!(gather_custom.gather_pool, 300);
+        assert!((gather_custom.gather_alpha - 0.1).abs() < 1e-6);
     }
 
     /// A row whose tensor is NULL must not make the multi-vector index look

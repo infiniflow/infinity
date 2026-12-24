@@ -12911,6 +12911,10 @@ impl Engine {
                         | "plaid_centroid_score_threshold"
                         | "plaid_n_doc_to_score"
                         | "plaid_n_full_scores"
+                        // rust_engine-only PLAID Gather coarse-scoring options (C++ planner does not accept them).
+                        | "plaid_gather"
+                        | "plaid_gather_pool"
+                        | "plaid_gather_alpha"
                 );
                 if !known {
                     return Err(Error::Invalid(format!(

@@ -821,6 +821,81 @@ fn run_plaid_native(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_prod_gather(
+    c: &Corpus,
+    truth: &[Truth],
+    tmap: &HashMap<String, u32>,
+    s: &Storage,
+    nprobe: usize,
+    pool: usize,
+    alpha: f32,
+) -> String {
+    use index::plaid::PlaidGatherConfig;
+    let mask = Bitmask::new_all_true(c.docs.len());
+    let cfg = PlaidGatherConfig {
+        n_ivf_probe: nprobe,
+        top_n: pool,
+        alpha,
+        alpha_k: 10,
+        residual_rerank: false,
+        n_full_scores: pool,
+    };
+    let mut totals = Vec::with_capacity(c.queries.len());
+    let mut recall = 0.0;
+    let mut mrr = 0.0;
+    let mut hit = 0.0;
+    for qi in 0..c.queries.len() {
+        let q = &c.queries[qi];
+        let query = c.qslice(q);
+        let t0 = Instant::now();
+        let r = s.plaid.search_gather(query, q.nq, &mask, cfg);
+        let mut scored: Vec<(f32, u32)> = r
+            .ids
+            .iter()
+            .map(|&id| {
+                let doc = &c.docs[id as usize];
+                (
+                    exact_score(
+                        query,
+                        q.nq,
+                        c.dim,
+                        &c.tokens[doc.off * c.dim..(doc.off + doc.len) * c.dim],
+                    ),
+                    id,
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let ids: Vec<u32> = scored.into_iter().take(10).map(|x| x.1).collect();
+        totals.push(t0.elapsed().as_secs_f64() * 1000.0);
+        recall += ids.iter().filter(|id| truth[qi].top.contains(id)).count() as f64 / 10.0;
+        if let Some(&tid) = tmap.get(&format!(
+            "{}
+{}",
+            q.path, q.name
+        )) {
+            if let Some(pos) = ids.iter().position(|&id| id == tid) {
+                mrr += 1.0 / (pos as f64 + 1.0);
+                hit += 1.0;
+            }
+        }
+    }
+    totals.sort_by(|a, b| a.total_cmp(b));
+    let n = c.queries.len() as f64;
+    let p50 = totals[totals.len() / 2];
+    let p95 = totals[(totals.len() as f64 * 0.95) as usize];
+    let bytes_tok = s.plaid.calc_size() as f64 / (c.tokens.len() / c.dim) as f64;
+    let label = format!("{}_pool{}", s.name, pool);
+    format!(
+        "{}	prod_gather	{}	{}	{:.2}	{:.3}	{:.2}	-	-	{:.4}	{:.4}	{:.4}	-	-	-	-	{:.3}	{:.3}	{:.2}	{:.3}",
+        label, nprobe, pool, alpha,
+        s.plaid.calc_size() as f64 / 1e6, bytes_tok,
+        recall / n, mrr / n, hit / n, p50, p95,
+        s.build_ms / 1000.0, s.plaid.calc_size() as f64 / 1e6
+    )
+}
+
 fn main() {
     let dir = std::env::args().nth(1).expect("data dir arg");
     let t0 = Instant::now();
@@ -984,6 +1059,21 @@ fn main() {
         ];
         for p in configs {
             println!("{}", summarize_tach(&c, &truth, &tmap, s, p, 10));
+        }
+        if s.name.starts_with("plaid_k1024") {
+            for (nprobe, pool, alpha) in [
+                (8usize, 200usize, 0.0f32),
+                (20, 200, 0.0),
+                (20, 500, 0.0),
+                (32, 500, 0.0),
+                (20, 500, 0.15),
+                (20, 1000, 0.0),
+            ] {
+                println!(
+                    "{}",
+                    run_prod_gather(&c, &truth, &tmap, s, nprobe, pool, alpha)
+                );
+            }
         }
     }
 }
