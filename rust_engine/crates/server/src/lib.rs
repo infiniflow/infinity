@@ -3188,9 +3188,6 @@ fn classify_column(declared: &str, rows: &[Vec<Value>], ci: usize) -> ColKind {
         "DATE" => ColKind::Scalar(16),                   // ColumnDate
         "TIME" => ColKind::Scalar(17),                   // ColumnTime
         "DATETIME" | "TIMESTAMP" => ColKind::Scalar(18), // ColumnDateTime
-        // A declared scalar type wins over inference: the rendered value
-        // (`1.500000`) would otherwise be announced as Float64 even for a
-        // `FLOAT` column.
         // An untyped projection of an embedding column (its alias matches no
         // table column) still carries its own shape.
         "" => {
@@ -3216,6 +3213,9 @@ fn classify_column(declared: &str, rows: &[Vec<Value>], ci: usize) -> ColKind {
                 _ => ColKind::Scalar(infer_column_type(rows, ci)),
             }
         }
+        // A declared scalar type wins over inference: the rendered value
+        // (`1.500000`) would otherwise be announced as Float64 even for a
+        // `FLOAT` column.
         _ => ColKind::Scalar(named_type(declared).1),
     }
 }
@@ -3852,14 +3852,15 @@ pub fn rows_to_column_fields_typed(
                 let value = r.get(ci).filter(|v| !matches!(v, Value::Null));
                 match value {
                     Some(Value::Embedding {
+                        dimension,
                         element_type,
                         bytes,
-                        ..
-                    }) if *element_type == elem => {
+                    }) if *element_type == elem
+                        && *dimension == dim as usize
+                        && bytes.len() == row_bytes =>
+                    {
                         masks.push(true);
-                        let copy = bytes.len().min(row_bytes);
-                        chunk.extend_from_slice(&bytes[..copy]);
-                        chunk.resize(chunk.len() + row_bytes - copy, 0);
+                        chunk.extend_from_slice(bytes);
                     }
                     _ => {
                         masks.push(false);
@@ -10357,9 +10358,12 @@ mod tests {
         assert_eq!(fields[0].bitmasks, vec![false]);
     }
 
+    /// A mismatched embedding dimension is neither padded nor truncated into
+    /// another vector: the Value fallback marks the cell NULL instead.
     #[test]
     fn mismatched_embedding_batch_uses_the_value_fallback() {
         let cols = vec!["e".to_string()];
+        // Declared dim 3, cell dim 2: used to be padded to [1,2,0].
         let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
         let batch = Batch::from_rows(vec![vec![Value::Embedding {
             dimension: 2,
@@ -10370,11 +10374,69 @@ mod tests {
         let rows = batch.rows();
         let fields = rows_to_column_fields_typed(&cols, &types, &rows);
         assert_eq!(fields[0].column_type, 10);
-        let expected: Vec<u8> = [1.0f32, 2.0, 0.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        assert_eq!(fields[0].column_vectors[0], expected);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 12]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+        // Declared dim 2, cell dim 3: used to be truncated to 8 bytes.
+        let types = vec!["EMBEDDING(FLOAT,2)".to_string()];
+        let batch = Batch::from_rows(vec![vec![Value::Embedding {
+            dimension: 3,
+            element_type: 6,
+            bytes: [1.0f32, 2.0, 3.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        }]]);
+        assert!(!batch_is_directly_packable(&cols, &types, &batch));
+        let rows = batch.rows();
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 8]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+        // A matching cell keeps its raw bytes.
+        let types = vec!["EMBEDDING(FLOAT,2)".to_string()];
+        let bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let rows = vec![vec![Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: bytes.clone(),
+        }]];
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_vectors[0], bytes);
+        assert!(fields[0].bitmasks.is_empty() || fields[0].bitmasks == vec![true]);
+    }
+
+    /// `SELECT e2 AS e3` / `e3 AS e2` (embedding aliases of other dimensions)
+    /// through the Thrift `Select` entry point answer NULL cells.
+    #[tokio::test]
+    async fn select_embedding_alias_with_other_dimension_marks_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE td (id INT, e2 EMBEDDING(FLOAT,2), e3 EMBEDDING(FLOAT,3));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO td VALUES (1, [1.0, 2.0], [4.0, 5.0, 6.0]);")
+            .await
+            .unwrap();
+        for (col, alias, row_bytes) in [("e2", "e3", 12), ("e3", "e2", 8)] {
+            let bytes = select_args_bytes("td", &[(col, Some(alias))]);
+            let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+                .await
+                .unwrap();
+            let ArmResponse::Select(response) = response else {
+                panic!("expected a select response");
+            };
+            assert_eq!(response.error_code, 0, "{}", response.error_msg);
+            let fields = &response.column_fields;
+            assert_eq!(fields[0].column_type, 10);
+            assert_eq!(fields[0].column_vectors[0], vec![0u8; row_bytes]);
+            assert_eq!(fields[0].bitmasks, vec![false]);
+        }
     }
 
     /// Date/Time/Datetime/Json columns are packed the way the SDK's
