@@ -1050,8 +1050,17 @@ impl Engine {
                     }
                     order.sort_by(|a, b| {
                         for (k, (_, asc)) in keys.iter().enumerate() {
-                            let Some(ord) = values[k][*a].partial_cmp_value(&values[k][*b]) else {
-                                continue;
+                            let x = &values[k][*a];
+                            let y = &values[k][*b];
+                            // Row-path rule: NULL before non-NULL; incomparable
+                            // pairs compare as text.
+                            let ord = match (x, y) {
+                                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                                (Value::Null, _) => std::cmp::Ordering::Less,
+                                (_, Value::Null) => std::cmp::Ordering::Greater,
+                                _ => x.partial_cmp_value(y).unwrap_or_else(|| {
+                                    x.to_slt_string().cmp(&y.to_slt_string())
+                                }),
                             };
                             if ord != std::cmp::Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };

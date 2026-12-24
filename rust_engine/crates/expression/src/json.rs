@@ -107,20 +107,23 @@ fn json_matches(a: &Json, target: &Value) -> bool {
             _ => false,
         },
         Value::Bool(b) => matches!(a, Json::Bool(j) if j == b),
-        Value::Str(s) => {
-            // The target is JSON when it parses as such (`"1"` is the string
-            // "1", not the number), and a bare string otherwise (`b`).
-            match parse(s) {
-                Some(t) => a == &t,
-                None => match a {
-                    Json::Str(v) => v == s,
-                    Json::Null => s == "null",
-                    other => other.compact() == *s,
-                },
-            }
-        }
+        Value::Str(s) => json_matches_str(a, s),
         Value::Null => matches!(a, Json::Null),
-        Value::Embedding { .. } => false,
+        // Embeddings compare as their rendered `[a,b,c]` text.
+        Value::Embedding { .. } => json_matches_str(a, &target.to_slt_string()),
+    }
+}
+
+fn json_matches_str(a: &Json, s: &str) -> bool {
+    // The target is JSON when it parses as such (`"1"` is the string
+    // "1", not the number), and a bare string otherwise (`b`).
+    match parse(s) {
+        Some(t) => a == &t,
+        None => match a {
+            Json::Str(v) => v == s,
+            Json::Null => s == "null",
+            other => other.compact() == *s,
+        },
     }
 }
 

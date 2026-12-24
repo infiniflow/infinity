@@ -290,12 +290,31 @@ pub(crate) fn brace_array_elems(cell: &str) -> Option<Vec<String>> {
     if inner.trim().is_empty() {
         return Some(Vec::new());
     }
-    Some(
-        split_top_level(inner)
-            .iter()
-            .map(|s| s.trim().to_string())
-            .collect(),
-    )
+    // Nested arrays (`{{1,2},{3,4}}`) only split at depth 0; an unmatched
+    // closing brace is literal text, not a depth change.
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in inner.chars() {
+        match c {
+            '{' | '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            '}' | ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                cur.push(c);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    Some(out.iter().map(|s| s.trim().to_string()).collect())
 }
 
 /// The innermost numeric groups of an array literal, in order, each as its list
@@ -1263,16 +1282,92 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
     true
 }
 
+/// Validates an embedding literal's text (`[a,b,c]` or BIT `[10110001]`):
+/// every token must parse and the count must equal the declared dimension.
+/// Unlike `encode_value_with_shape`, malformed input is rejected, not padded.
+pub(crate) fn validate_embedding_literal_text(type_text: &str, text: &str) -> Result<()> {
+    let Some((dim, elem)) = crate::blocks::embedding_shape(type_text) else {
+        return Ok(());
+    };
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("null") {
+        return Ok(());
+    }
+    let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else {
+        return Err(Error::Invalid(format!(
+            "not supported: column type '{}' requires an array value",
+            type_text.trim()
+        )));
+    };
+    let inner = inner.trim();
+    let count = if elem == 0 && !inner.contains(',') {
+        if inner.chars().any(|c| c != '0' && c != '1') {
+            return Err(Error::Invalid(format!(
+                "invalid embedding element in '{t}' for column type '{}'",
+                type_text.trim()
+            )));
+        }
+        inner.chars().count()
+    } else if inner.is_empty() {
+        0
+    } else {
+        let mut n = 0usize;
+        for token in inner.split(',') {
+            let token = token.trim();
+            if token.is_empty() || token.parse::<f64>().is_err() {
+                return Err(Error::Invalid(format!(
+                    "invalid embedding element '{token}' for column type '{}'",
+                    type_text.trim()
+                )));
+            }
+            n += 1;
+        }
+        n
+    };
+    if dim > 0 && count != dim {
+        return Err(Error::Invalid(format!(
+            "embedding dimension mismatch: expected {dim}, got {count}"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses one embedding element (`[a,b,c]` or an array cell's `{a,b,c}`) into
+/// its typed `Value`; `None` when it does not match the declaration.
+pub(crate) fn embedding_value_from_text(declared: &str, text: &str) -> Option<Value> {
+    let (dim, elem) = crate::blocks::embedding_shape(declared)?;
+    let t = text.trim();
+    let normalized = if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
+        format!("[{}]", &t[1..t.len() - 1])
+    } else {
+        t.to_string()
+    };
+    validate_embedding_literal_text(declared, &normalized).ok()?;
+    let stored = encode_cell_stored(&Literal::Str(normalized), Some(declared));
+    let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
+    match crate::blocks::encode_value_with_shape(declared, Some((dim, elem)), column_type, &stored)
+    {
+        Ok(Some(bytes)) => Some(Value::Embedding {
+            dimension: dim,
+            element_type: elem,
+            bytes,
+        }),
+        _ => None,
+    }
+}
+
 /// One embedding literal as its typed raw bytes.
 ///
 /// `Literal::Vector` is the normal Thrift/REST form and is encoded straight
 /// from the numbers; text/array literals are normalised once and parsed into
 /// bytes. PendingRows stores these bytes so query reads and checkpoints never
 /// have to parse `[a,b,...]` text again.
-fn literal_embedding_value(declared: &str, lit: &Literal) -> Option<Value> {
-    let (dimension, element_type) = crate::blocks::embedding_shape(declared)?;
+fn literal_embedding_value(declared: &str, lit: &Literal) -> Result<Value> {
+    let (dimension, element_type) = crate::blocks::embedding_shape(declared).ok_or_else(|| {
+        Error::Invalid(format!("column type '{declared}' has no embedding shape"))
+    })?;
     if matches!(lit, Literal::Null) {
-        return Some(Value::Null);
+        return Ok(Value::Null);
     }
     if let Literal::Vector(values) = lit {
         let width = storage::definition::format::embedding_size(element_type, dimension);
@@ -1283,7 +1378,7 @@ fn literal_embedding_value(declared: &str, lit: &Literal) -> Option<Value> {
                     bytes[k / 8] |= 1 << (k % 8);
                 }
             }
-            return Some(Value::Embedding {
+            return Ok(Value::Embedding {
                 dimension,
                 element_type,
                 bytes,
@@ -1299,12 +1394,17 @@ fn literal_embedding_value(declared: &str, lit: &Literal) -> Option<Value> {
             }
             storage::definition::format::push_embedding_element(&mut bytes, element_type, value);
         }
-        return Some(Value::Embedding {
+        return Ok(Value::Embedding {
             dimension,
             element_type,
             bytes,
         });
     }
+    let rendered = match lit {
+        Literal::Str(s) => s.clone(),
+        other => other.to_slt_string(),
+    };
+    validate_embedding_literal_text(declared, &rendered)?;
     let stored = encode_cell_stored(lit, Some(declared));
     let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
     match crate::blocks::encode_value_with_shape(
@@ -1312,18 +1412,13 @@ fn literal_embedding_value(declared: &str, lit: &Literal) -> Option<Value> {
         Some((dimension, element_type)),
         column_type,
         &stored,
-    ) {
-        Ok(Some(bytes)) => Some(Value::Embedding {
+    )? {
+        Some(bytes) => Ok(Value::Embedding {
             dimension,
             element_type,
             bytes,
         }),
-        Ok(None) => Some(Value::Null),
-        Err(_) => Some(Value::Embedding {
-            dimension,
-            element_type,
-            bytes: vec![0u8; storage::definition::format::embedding_size(element_type, dimension,)],
-        }),
+        None => Ok(Value::Null),
     }
 }
 
@@ -1332,21 +1427,23 @@ fn literal_embedding_value(declared: &str, lit: &Literal) -> Option<Value> {
 /// Block buffer. Shared by the bottom-half publish and the typed-WAL input so
 /// both see the same canonical value (and the same VARCHAR NULL / 'null'
 /// distinction).
-pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&String>) -> Value {
+pub(crate) fn literal_cell_value(
+    lit: &Literal,
+    ren_str: &str,
+    ty: Option<&String>,
+) -> Result<Value> {
     if let Some(t) = ty {
         // JSON cells are stored and rendered as compact JSON text. Running
         // them through `parse_value` would turn `123` into an integer and
         // `null` into SQL NULL; only a real NULL literal is SQL NULL.
         if is_json_type(t) {
-            return match lit {
+            return Ok(match lit {
                 Literal::Null => Value::Null,
                 _ => Value::Str(encode_cell_stored(lit, Some(t.as_str()))),
-            };
+            });
         }
         if is_embedding_type(t) {
-            if let Some(value) = literal_embedding_value(t, lit) {
-                return value;
-            }
+            return literal_embedding_value(t, lit);
         }
         // Integer columns truncate to i64 first; narrow columns then wrap
         // to their declared width. BIGINT keeps the i64 unchanged. Normalize
@@ -1362,7 +1459,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
         };
         if let Some(integer_cast) = integer_cast {
             let parsed = match lit {
-                Literal::Null => return Value::Null,
+                Literal::Null => return Ok(Value::Null),
                 Literal::Int(v) => Some(*v),
                 Literal::Float(v) => Some(*v as i64),
                 Literal::Str(s) => {
@@ -1374,12 +1471,12 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
                 Literal::Array(_) | Literal::Vector(_) => None,
             };
             if let Some(v) = parsed {
-                return Value::Int(integer_cast(v));
+                return Ok(Value::Int(integer_cast(v)));
             }
         }
     }
     let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
-    match lit {
+    Ok(match lit {
         Literal::Null => Value::Null,
         Literal::Int(v) => {
             if keeps_text {
@@ -1419,7 +1516,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
                 Value::Str(ren_str.to_string())
             }
         }
-    }
+    })
 }
 
 /// Converts aligned INSERT literals to the same canonical `Value` rows that
@@ -1430,26 +1527,25 @@ pub(crate) fn literal_rows_to_values(
     rendered: &[Vec<String>],
     types: &[String],
     defaults: &[Option<String>],
-) -> Vec<Vec<Value>> {
-    rows.iter()
-        .enumerate()
-        .map(|(k, row)| {
-            let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
-            let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
-            for (i, lit) in row.iter().enumerate() {
-                let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
-                values.push(literal_cell_value(lit, ren_str, types.get(i)));
-            }
-            while values.len() < defaults.len() {
-                let i = values.len();
-                values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                    Some(d) => Value::from_literal(&default_literal(d)),
-                    None => Value::Null,
-                });
-            }
-            values
-        })
-        .collect()
+) -> Result<Vec<Vec<Value>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (k, row) in rows.iter().enumerate() {
+        let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
+        let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
+        for (i, lit) in row.iter().enumerate() {
+            let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
+            values.push(literal_cell_value(lit, ren_str, types.get(i))?);
+        }
+        while values.len() < defaults.len() {
+            let i = values.len();
+            values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
+                Some(d) => Value::from_literal(&default_literal(d)),
+                None => Value::Null,
+            });
+        }
+        out.push(values);
+    }
+    Ok(out)
 }
 
 /// One UPDATE/INSERT value through the same declaration conversion: used for
@@ -1463,7 +1559,7 @@ pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> 
     }
     let lit = value_to_literal(value.clone());
     let rendered = lit.to_slt_string();
-    Ok(literal_cell_value(&lit, &rendered, ty))
+    literal_cell_value(&lit, &rendered, ty)
 }
 
 /// Casts a typed embedding cell to the destination declaration; rejects
@@ -2183,7 +2279,10 @@ pub(crate) fn validate_search_pseudo_columns(s: &SearchClause, items: &[SelectIt
 pub(crate) fn validate_insert_embedding_literal(type_text: &str, lit: &Literal) -> Result<()> {
     match lit {
         Literal::Null => Ok(()),
-        Literal::Str(s) => validate_insert_value(type_text, s.trim()),
+        Literal::Str(s) => {
+            validate_insert_value(type_text, s.trim())?;
+            validate_embedding_literal_text(type_text, s.trim())
+        }
         Literal::Vector(values) => {
             let dim = type_dim(type_text).unwrap_or(0);
             if dim > 0 && !values.is_empty() && values.len() != dim {
@@ -2196,7 +2295,8 @@ pub(crate) fn validate_insert_embedding_literal(type_text: &str, lit: &Literal) 
         }
         other => {
             let rendered = other.to_slt_string();
-            validate_insert_value(type_text, rendered.trim())
+            validate_insert_value(type_text, rendered.trim())?;
+            validate_embedding_literal_text(type_text, rendered.trim())
         }
     }
 }

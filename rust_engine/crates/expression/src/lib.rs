@@ -629,12 +629,12 @@ fn cast_value(v: &Value, ty: &str) -> Value {
             _ => Value::Null,
         },
         // JSON: re-serialise compactly with sorted keys.
-        "JSON" => match v {
-            Value::Str(s) => match crate::json::parse(s) {
+        "JSON" => match v.text_cow() {
+            Some(s) => match crate::json::parse(&s) {
                 Some(j) => Value::Str(j.compact()),
-                None => Value::Str(s.clone()),
+                None => Value::Str(s.into_owned()),
             },
-            other => other.clone(),
+            None => v.clone(),
         },
         // VARCHAR / TEXT / STRING and anything else: render as text.
         _ => Value::Str(v.to_slt_string()),
@@ -1234,9 +1234,11 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
         | "JSON_EXTRACT_BOOL"
         | "JSON_EXTRACT_ISNULL"
         | "JSON_EXISTS_PATH" => {
-            let doc = match a0() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
+            // `text_cow` keeps embeddings readable as their `[a,b,c]` text.
+            let doc_value = a0();
+            let doc = match doc_value.text_cow() {
+                Some(s) => s,
+                None => return Some(Value::Null),
             };
             let path = match a1() {
                 Value::Str(s) => s,
@@ -1245,9 +1247,10 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
             json::extract_typed(&doc, &path, &name.to_ascii_lowercase())
         }
         "JSON_CONTAINS" => {
-            let doc = match a0() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
+            let doc_value = a0();
+            let doc = match doc_value.text_cow() {
+                Some(s) => s,
+                None => return Some(Value::Null),
             };
             if args.len() == 2 {
                 return Some(json::contains_value(&doc, &a1()));
@@ -1259,12 +1262,12 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
             let target = args.get(2).map(|e| e.eval(row)).unwrap_or(Value::Null);
             json::contains(&doc, &path, &target)
         }
-        "PARSE_JSON" => match a0() {
-            Value::Str(s) => match json::parse(&s) {
+        "PARSE_JSON" => match a0().text_cow() {
+            Some(s) => match json::parse(&s) {
                 Some(v) => Value::Str(v.compact()),
                 None => Value::Null,
             },
-            _ => Value::Null,
+            None => Value::Null,
         },
         _ => return None,
     })
@@ -1822,6 +1825,57 @@ mod tests {
             extract_typed(doc, "$.tags", "json_extract"),
             Value::Str("[\"x\",\"y\"]".into())
         );
+    }
+
+    /// JSON functions see an embedding as its rendered `[a,b,c]` text.
+    #[test]
+    fn json_functions_read_embedding_values_as_rendered_text() {
+        let emb = Value::Embedding {
+            dimension: 3,
+            element_type: 6,
+            bytes: [1.0f32, 2.0, 3.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        };
+        assert_eq!(emb.to_slt_string(), "[1,2,3]");
+        let row = vec![emb.clone()];
+        let extract_int = Expr::Func {
+            name: "JSON_EXTRACT_INT".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[1]".into()))],
+        };
+        assert_eq!(extract_int.eval(&row), Value::Int(2));
+        let extract = Expr::Func {
+            name: "JSON_EXTRACT".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[2]".into()))],
+        };
+        assert_eq!(extract.eval(&row), Value::Int(3));
+        let exists = Expr::Func {
+            name: "JSON_EXISTS_PATH".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[0]".into()))],
+        };
+        assert_eq!(exists.eval(&row), Value::Bool(true));
+        let contains = Expr::Func {
+            name: "JSON_CONTAINS".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("2".into()))],
+        };
+        assert_eq!(contains.eval(&row), Value::Bool(true));
+        // An embedding target compares as the JSON array `[1,2,3]`.
+        let contains_target = Expr::Func {
+            name: "JSON_CONTAINS".into(),
+            args: vec![
+                Expr::Literal(Value::Str("[[1,2,3]]".into())),
+                Expr::Column(0),
+            ],
+        };
+        assert_eq!(contains_target.eval(&row), Value::Bool(true));
+        let parse = Expr::Func {
+            name: "PARSE_JSON".into(),
+            args: vec![Expr::Column(0)],
+        };
+        assert_eq!(parse.eval(&row), Value::Str("[1,2,3]".into()));
+        assert_eq!(cast_value(&emb, "JSON"), Value::Str("[1,2,3]".into()));
+        assert_eq!(cast_value(&emb, "VARCHAR"), Value::Str("[1,2,3]".into()));
     }
 
     /// C++ `DEFAULT_VECTOR_SIZE`.

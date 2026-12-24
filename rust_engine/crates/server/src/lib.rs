@@ -6573,7 +6573,8 @@ pub fn declared_types(engine: &Engine, table: &str, columns: &[String]) -> Vec<S
                 if let Some(t) = map.get(&inner.to_ascii_lowercase()) {
                     let up = t.to_ascii_uppercase();
                     if let Some(rest) = up.strip_prefix("ARRAY(") {
-                        return rest.trim_end_matches(')').to_string();
+                        // Strip only the array's own `)`.
+                        return rest.strip_suffix(')').unwrap_or(rest).to_string();
                     }
                 }
             }
@@ -9928,6 +9929,134 @@ mod tests {
         want.extend_from_slice(&expected);
         want.extend_from_slice(&[0u8; 12]);
         assert_eq!(fields[0].column_vectors[0], want);
+    }
+
+    /// `UNNEST` over `ARRAY(EMBEDDING(...))` returns packed embedding bytes
+    /// through the Thrift `Select` entry point.
+    #[tokio::test]
+    async fn unnest_array_of_embeddings_packs_raw_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE uenn (id INT, c ARRAY(EMBEDDING(FLOAT, 2)));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO uenn VALUES (1, [[1.0, 2.0], [3.0, 4.0]]);")
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut bytes, true);
+            o.write_struct_begin(&TStructIdentifier::new("Select_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("SelectRequest"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))
+                .unwrap();
+            o.write_i64(1).unwrap();
+            o.write_field_end().unwrap();
+            for (id, value) in [(2i16, "default_db"), (3, "uenn")] {
+                o.write_field_begin(&TFieldIdentifier::new("name", TType::String, id))
+                    .unwrap();
+                o.write_string(value).unwrap();
+                o.write_field_end().unwrap();
+            }
+            // select_list = [ ParsedExpr(FunctionExpr("unnest", [column("c")])) ]
+            o.write_field_begin(&TFieldIdentifier::new("select_list", TType::List, 4i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("function_expr", TType::Struct, 3i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("FunctionExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("function_name", TType::String, 1i16))
+                .unwrap();
+            o.write_string("unnest").unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("arguments", TType::List, 2i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("column_expr", TType::Struct, 2i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ColumnExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("column_names", TType::List, 1i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::String, 1))
+                .unwrap();
+            o.write_string("c").unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+            .await
+            .unwrap();
+        let ArmResponse::Select(response) = response else {
+            panic!("expected a select response");
+        };
+        assert_eq!(response.error_code, 0, "{}", response.error_msg);
+        let fields = &response.column_fields;
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column_type, 10);
+        let mut want: Vec<u8> = Vec::new();
+        for v in [[1.0f32, 2.0], [3.0, 4.0]] {
+            for x in v {
+                want.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        assert_eq!(fields[0].column_vectors[0], want);
+        assert!(
+            fields[0].bitmasks.is_empty() || fields[0].bitmasks == vec![true, true],
+            "embedding cells must not be marked NULL: {:?}",
+            fields[0].bitmasks
+        );
     }
 
     #[test]

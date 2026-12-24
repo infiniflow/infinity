@@ -959,7 +959,7 @@ impl Engine {
                     &cells,
                     &types,
                     &meta.defaults,
-                )))
+                )?))
             } else {
                 None
             };
