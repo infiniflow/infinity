@@ -1058,9 +1058,9 @@ impl Engine {
                                 (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
                                 (Value::Null, _) => std::cmp::Ordering::Less,
                                 (_, Value::Null) => std::cmp::Ordering::Greater,
-                                _ => x.partial_cmp_value(y).unwrap_or_else(|| {
-                                    x.to_slt_string().cmp(&y.to_slt_string())
-                                }),
+                                _ => x
+                                    .partial_cmp_value(y)
+                                    .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
                             };
                             if ord != std::cmp::Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };

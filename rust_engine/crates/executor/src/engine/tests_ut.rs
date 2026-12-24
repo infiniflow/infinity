@@ -8464,11 +8464,9 @@ mod tests {
         e.execute("CREATE TABLE ordemb (id INT, v EMBEDDING(FLOAT, 2));")
             .await
             .unwrap();
-        e.execute(
-            "INSERT INTO ordemb VALUES (1, [1.0, 2.0]), (2, NULL), (3, [0.5, 0.5]);",
-        )
-        .await
-        .unwrap();
+        e.execute("INSERT INTO ordemb VALUES (1, [1.0, 2.0]), (2, NULL), (3, [0.5, 0.5]);")
+            .await
+            .unwrap();
         assert_eq!(
             rows(&e, "SELECT id FROM ordemb ORDER BY v;").await,
             vec![
