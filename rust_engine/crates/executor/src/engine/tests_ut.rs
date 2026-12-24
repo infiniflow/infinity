@@ -5588,6 +5588,165 @@ mod tests {
         );
     }
 
+    #[test]
+    fn budget_rerank_select_stops_early_and_prunes_by_alpha() {
+        use crate::statements::budget_rerank_select;
+        use std::cell::RefCell;
+        // Coarse scores descend from 200 to 1. Rerank score equals coarse score,
+        // so budgeted rerank must return the exact same top-5 while touching far
+        // fewer candidates.
+        let coarse: Vec<(i64, f64)> = (1..=200).rev().map(|v| (v, v as f64)).collect();
+        let exact_calls = RefCell::new(0usize);
+        let exact = budget_rerank_select(coarse.clone(), 5, 0.0, 0, |ids| {
+            *exact_calls.borrow_mut() += ids.len();
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(exact.len(), 5);
+        assert_eq!(*exact_calls.borrow(), 200);
+
+        let budget_calls = RefCell::new(0usize);
+        let budget = budget_rerank_select(coarse, 5, 0.2, 10, |ids| {
+            *budget_calls.borrow_mut() += ids.len();
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(budget, exact);
+        assert!(
+            *budget_calls.borrow() < 40,
+            "budget rerank touched {} of 200 candidates",
+            *budget_calls.borrow()
+        );
+
+        // Alpha pruning: topn=2 reference score is 10, alpha=0.1 -> threshold 9.0.
+        let seen = RefCell::new(Vec::new());
+        let cands = vec![(1, 10.0), (2, 10.0), (3, 9.5), (4, 8.9)];
+        let out = budget_rerank_select(cands, 2, 0.1, 0, |ids| {
+            seen.borrow_mut().extend_from_slice(ids);
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(seen.into_inner(), vec![1, 2, 3]);
+        assert_eq!(out, vec![(3, 3.0), (2, 2.0)]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_chain_runs_every_stage() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fc (title VARCHAR, t TENSOR(FLOAT,2), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fc_ft ON fc (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fc VALUES ('r1', [[10,0]], 'off'), ('r2', [[0,1]], 'off'), ('r3', [[20,0]], 'other');")
+            .await
+            .unwrap();
+        // Stage 1: BM25 finds r1 and r2. FUSION('rrf', 'topn=1') must cut the
+        // candidate set to ONE row before stage 2's match_tensor sees it.
+        let rows = rows(
+            &e,
+            "SELECT title FROM fc SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('rrf', 'topn=1'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[0.0, 1.0]];tensor_data_type=float;match_method=MaxSim;topn=5');",
+        )
+        .await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "chained match_tensor must only see the previous stage's topn=1 output, got {rows:?}"
+        );
+
+        // Non-first fusion with a method other than match_tensor is rejected (C++ parity).
+        let bad_chain = e.execute(
+            "SELECT title FROM fc SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];match_method=MaxSim;topn=2'), \
+             FUSION('rrf', 'topn=2');",
+        )
+        .await;
+        assert!(bad_chain.is_err());
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_budget_param_matches_exact_on_index_scores() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fb (id INT, t TENSOR(FLOAT,2), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fb_ft ON fb (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fb_p ON fb (t) USING PLAID;")
+            .await
+            .unwrap();
+        let mut vals = Vec::new();
+        for i in 0..64 {
+            vals.push(format!("({i}, [[{i}, 1]], 'off')"));
+        }
+        e.execute(&format!("INSERT INTO fb VALUES {};", vals.join(",")))
+            .await
+            .unwrap();
+
+        let exact = rows(
+            &e,
+            "SELECT id, SCORE() FROM fb SEARCH MATCH TENSOR (t, [[1.0, 0.0]], 'float', 'maxsim', 'topn=64'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=5');",
+        )
+        .await;
+        let budget = rows(
+            &e,
+            "SELECT id, SCORE() FROM fb SEARCH MATCH TENSOR (t, [[1.0, 0.0]], 'float', 'maxsim', 'topn=64'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=5;budget_rerank=true;alpha=0.2;beta=10');",
+        )
+        .await;
+        assert_eq!(budget, exact);
+
+        // Invalid match_method and invalid boolean are rejected.
+        for params in [
+            "column_name=t;search_tensor=[[1.0,0.0]];match_method=dot;topn=2",
+            "column_name=t;search_tensor=[[1.0,0.0]];match_method=MaxSim;topn=2;budget_rerank=maybe",
+        ] {
+            let sql = format!(
+                "SELECT id FROM fb SEARCH MATCH TENSOR (t, [[1.0,0.0]], 'float', 'maxsim', 'topn=4'), \
+                 FUSION('match_tensor', '{params}');"
+            );
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "expected error for {params}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_tensorarray_uses_fallback() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fta (title VARCHAR, t TENSORARRAY(BIT, 4), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fta_ft ON fta (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fta VALUES ('a', [[[1,0,0,0],[1,0,0,0]]], 'off'), ('b', [[[0,1,0,0]]], 'off');")
+            .await
+            .unwrap();
+        let rows = rows(
+            &e,
+            "SELECT title FROM fta SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0, 0.0, 0.0, 0.0]];tensor_data_type=float;match_method=MaxSim;topn=1');",
+        )
+        .await;
+        assert_eq!(rows, vec![vec!["a".to_string()]]);
+    }
+
     /// `filter_fulltext` and `MATCH TEXT` must answer the same rows.
     ///
     /// They are two front ends onto one index, and the reference makes them
