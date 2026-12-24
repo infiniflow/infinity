@@ -893,6 +893,7 @@ impl Engine {
                 patch_row_revisions: Mutex::new(HashMap::new()),
                 patch_io_locks: Mutex::new(HashMap::new()),
                 multivector_codebooks: Mutex::new(HashMap::new()),
+                multivector_codebook_locks: Mutex::new(HashMap::new()),
                 result_cache: Mutex::new(HashMap::new()),
                 plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
                 current_db: Mutex::new("default_db".to_string()),
@@ -4449,35 +4450,41 @@ impl Engine {
         rows: &mut Option<Vec<Vec<Value>>>,
         block: &mut Option<Batch>,
         source_columns: Option<&Vec<String>>,
-    ) -> Option<(Vec<String>, Batch)> {
+    ) -> Result<Option<(Vec<String>, Batch)>> {
         // `SELECT *` (every column, in order, no expression) reaches the
         // executor as a bare scan: the columns the scan names are the result, so
         // the block reader is the whole plan.
         if let LogicalPlan::Scan { table, columns } = plan {
             if block.is_some() || rows.is_some() {
-                return None;
+                return Ok(None);
             }
             // Only the `SELECT *` shape: the scan names the table's leading
             // columns in schema order. A reordered or widened list is a
             // projection the operators must apply.
-            let schema = self.table_schema(table).ok()?;
+            let Ok(schema) = self.table_schema(table) else {
+                return Ok(None);
+            };
             if !columns
                 .iter()
                 .enumerate()
                 .all(|(i, name)| schema.get(i) == Some(name))
             {
-                return None;
+                return Ok(None);
             }
-            let pos: Vec<usize> = match source_columns {
+            let Some(pos): Option<Vec<usize>> = (match source_columns {
                 Some(full) => columns
                     .iter()
                     .map(|name| full.iter().position(|c| c == name))
-                    .collect::<Option<Vec<_>>>()?,
-                None => (0..columns.len()).collect(),
+                    .collect::<Option<Vec<_>>>(),
+                None => Some((0..columns.len()).collect()),
+            }) else {
+                return Ok(None);
             };
-            let mut batch = self.read_columns_batch(table, &pos, None)?;
+            let Some(mut batch) = self.read_columns_batch(table, &pos, None)? else {
+                return Ok(None);
+            };
             batch.columns = columns.clone();
-            return Some((columns.clone(), batch));
+            return Ok(Some((columns.clone(), batch)));
         }
         let LogicalPlan::Projection {
             input,
@@ -4485,13 +4492,13 @@ impl Engine {
             names,
         } = plan
         else {
-            return None;
+            return Ok(None);
         };
         let mut indices = Vec::with_capacity(exprs.len());
         for expr in exprs {
             match expr {
                 Expr::Column(i) => indices.push(*i),
-                _ => return None,
+                _ => return Ok(None),
             }
         }
         // The indices are positions in the scan's column list. When the scan
@@ -4507,9 +4514,11 @@ impl Engine {
             },
             _ => None,
         };
-        let scan_columns = scan_columns?;
+        let Some(scan_columns) = scan_columns else {
+            return Ok(None);
+        };
         if indices.iter().any(|i| *i >= scan_columns.len()) {
-            return None;
+            return Ok(None);
         }
         // The rows are laid out as `source_columns`; the plan's indices are
         // positions in `scan_columns` (the lowerer prunes the ones the query
@@ -4531,16 +4540,16 @@ impl Engine {
             LogicalPlan::Scan { table, columns } => (table, columns, None),
             LogicalPlan::Filter { input, predicate } => match &**input {
                 LogicalPlan::Scan { table, columns } => (table, columns, Some(predicate)),
-                _ => return None,
+                _ => return Ok(None),
             },
-            _ => return None,
+            _ => return Ok(None),
         };
         // The block mirror already answered this projection: it holds exactly
         // the output columns, so the plan's projection is an identity over it.
         if let Some(mut projected) = block.take() {
             if projected.width() == indices.len() {
                 projected.columns = names.clone();
-                return Some((names.clone(), projected));
+                return Ok(Some((names.clone(), projected)));
             }
             *block = Some(projected);
         }
@@ -4554,10 +4563,10 @@ impl Engine {
                 .filter_map(|i| pos.get(*i).copied())
                 .collect();
             if wanted.len() == indices.len() {
-                if let Some(mut batch) = self.read_columns_batch(table, &wanted, None) {
+                if let Some(mut batch) = self.read_columns_batch(table, &wanted, None)? {
                     if batch.data.len() == wanted.len() {
                         batch.columns = names.clone();
-                        return Some((names.clone(), batch));
+                        return Ok(Some((names.clone(), batch)));
                     }
                 }
             }
@@ -4628,10 +4637,14 @@ impl Engine {
                             .map(|(_, cells)| cells)
                             .collect()
                     }
-                    None => self
+                    None => match self
                         .fetch_rows_pruned_wanted(table, &prune, Some(&needed))
                         .await
-                        .ok()?,
+                        .ok()
+                    {
+                        Some(rows) => rows,
+                        None => return Ok(None),
+                    },
                 }
             }
         };
@@ -4668,7 +4681,7 @@ impl Engine {
         };
         let mut batch = Batch::from_rows(out);
         batch.columns = names.clone();
-        Some((names.clone(), batch))
+        Ok(Some((names.clone(), batch)))
     }
 
     pub(crate) async fn fetch_rows(&self, table: &str) -> Result<Vec<Vec<Value>>> {
@@ -5165,7 +5178,7 @@ impl Engine {
         // selected columns and hand the block over. The reader applies the
         // tombstones and the append buffer itself, so nothing here rebuilds a
         // row.
-        let Some(batch) = self.read_columns_batch(table, &wanted, None) else {
+        let Some(batch) = self.read_columns_batch(table, &wanted, None)? else {
             return Ok(None);
         };
         // The files alone hold `snapshot.len()` rows; the append buffer adds
@@ -5475,7 +5488,7 @@ impl Engine {
             // A column whose declaration carries no dimension (a `TENSOR`
             // family the vector path does not cover) keeps the text route.
             let mut pending: Vec<(u64, Vec<f32>)> = Vec::new();
-            for (seq, text) in self.read_block_column_including_deleted(table, ci) {
+            for (seq, text) in self.read_block_column_including_deleted(table, ci)? {
                 pending.push((seq as u64, parse_vec_f32(&text)));
                 if pending.len() >= Self::COPY_BATCH_ROWS {
                     let segment = (pending[0].0 >> 32) as u32;

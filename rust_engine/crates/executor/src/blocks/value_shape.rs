@@ -422,6 +422,32 @@ pub(crate) fn encode_tensor_slot(
     ))
 }
 
+/// The token count in a tensor/multivector slot word
+/// (`{count:16; offset:48}`), or 0 when the slot bytes are missing.
+pub(crate) fn tensor_slot_count(slot: &[u8]) -> usize {
+    let Ok(word) = <[u8; 8]>::try_from(slot) else {
+        return 0;
+    };
+    (u64::from_le_bytes(word) & 0xffff) as usize
+}
+
+/// A non-empty `PQ`/`IVFPQ` tensor row cannot be decoded or scored without the
+/// column's trained codebook. A NULL cell and an empty tensor (`count == 0`)
+/// need no codebook and stay valid.
+pub(crate) fn check_multivector_codebook(
+    column_type: &str,
+    codec: Option<storage::definition::multivector::MultiVectorCodec>,
+    count: usize,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+) -> Result<()> {
+    if count > 0 && codebook.is_none() && codec.is_some_and(|c| c.is_pq()) {
+        return Err(Error::Invalid(format!(
+            "multivector column '{column_type}' has non-empty PQ/IVFPQ rows but no trained codebook"
+        )));
+    }
+    Ok(())
+}
+
 /// Decodes one tensor slot, reading its body out of the outline.
 ///
 /// A `MULTIVECTOR` column with a compact storage codec is decoded back to
@@ -435,6 +461,9 @@ pub(crate) fn decode_tensor_value(
     codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
 ) -> Option<String> {
     let (column_type, dim, elem) = tensor_shape(type_text)?;
+    if dim == 0 {
+        return None;
+    }
     let word = u64::from_le_bytes(slot.try_into().ok()?);
     let count = (word & 0xffff) as usize;
     let offset = (word >> 16) as usize;
@@ -481,6 +510,11 @@ pub(crate) fn tensor_doc_rows<'a>(
     codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
 ) -> Option<TensorDocRows<'a>> {
     let (column_type, _, elem) = tensor_shape(type_text)?;
+    // A zero-dimension column renders no tokens; refusing it here also keeps
+    // the `chunks_exact(dim)` callers from panicking on a zero chunk size.
+    if dim == 0 {
+        return None;
+    }
     let codec = if column_type == 14 {
         storage::definition::multivector::codec_of_type_text(type_text).ok()?
     } else {

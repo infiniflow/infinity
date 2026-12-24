@@ -355,11 +355,13 @@ impl<'a> BlockCursor<'a> {
                 continue;
             }
             let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-            let codebooks = self
-                .engine
-                .resolve_column_codebooks(id.db_id, id.table_id, &self.meta.ids, &self.meta.types)
-                .unwrap_or_default();
-            let Some(rows) = Engine::decode_rows_of_values(
+            let codebooks = self.engine.resolve_column_codebooks(
+                id.db_id,
+                id.table_id,
+                &self.meta.ids,
+                &self.meta.types,
+            )?;
+            let rows = match Engine::decode_rows_of_values(
                 &self.meta.ids,
                 &self.meta.types,
                 &self.types,
@@ -371,10 +373,14 @@ impl<'a> BlockCursor<'a> {
                 None,
                 Some(&wanted),
                 patch,
-            ) else {
-                crate::engine::pg_compat::materialization::check_active()?;
-                *complete = false;
-                continue;
+            ) {
+                Ok(rows) => rows,
+                Err(crate::blocks::engine::DecodeFailure::Undecodable) => {
+                    crate::engine::pg_compat::materialization::check_active()?;
+                    *complete = false;
+                    continue;
+                }
+                Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),
             };
             if rows.len() < wanted.len() {
                 *complete = false;
@@ -575,9 +581,7 @@ impl<'a> BlockCursor<'a> {
             storage::definition::multivector::codec_of_type_text(declared).unwrap_or_default();
         let codebook = self
             .engine
-            .column_codebook(&self.meta, db_id, col, declared)
-            .ok()
-            .flatten();
+            .column_codebook(&self.meta, db_id, col, declared)?;
         let mut scratch: Vec<f32> = Vec::new();
         let mut answered: std::collections::HashSet<u64> =
             std::collections::HashSet::with_capacity(ids.len());
@@ -618,9 +622,18 @@ impl<'a> BlockCursor<'a> {
                 if count == 0 {
                     continue;
                 }
+                check_multivector_codebook(declared, Some(codec), count, codebook.as_deref())?;
                 materialization::reserve_elements::<&[f32]>(count)?;
                 if !codec.is_raw() || elem != 6 {
-                    materialization::reserve_elements::<f32>(count.saturating_mul(dim))?;
+                    let needed = count.saturating_mul(dim);
+                    if needed > scratch.capacity() {
+                        // `score_row` clears and reuses `scratch`, so only the
+                        // capacity growth beyond the current buffer is a new
+                        // allocation to charge - not every decoded row.
+                        let growth = needed - scratch.capacity();
+                        materialization::reserve_elements::<f32>(growth)?;
+                        scratch.reserve(needed - scratch.len());
+                    }
                 }
                 let Some(score) = storage::definition::multivector::score_row(
                     query,
@@ -1004,11 +1017,13 @@ impl<'a> BlockCursor<'a> {
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
         let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-        let codebooks = self
-            .engine
-            .resolve_column_codebooks(id.db_id, id.table_id, &self.meta.ids, &self.meta.types)
-            .unwrap_or_default();
-        let Some(rows) = Engine::decode_rows_of_values(
+        let codebooks = self.engine.resolve_column_codebooks(
+            id.db_id,
+            id.table_id,
+            &self.meta.ids,
+            &self.meta.types,
+        )?;
+        let rows = match Engine::decode_rows_of_values(
             &self.meta.ids,
             &self.meta.types,
             &self.types,
@@ -1020,8 +1035,10 @@ impl<'a> BlockCursor<'a> {
             None,
             Some(&wanted),
             patch,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(rows) => rows,
+            Err(crate::blocks::engine::DecodeFailure::Undecodable) => return Ok(None),
+            Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),
         };
         let Some((_, cell_values)) = rows.first() else {
             return Ok(None);

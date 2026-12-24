@@ -3645,7 +3645,7 @@ impl Engine {
                 continue;
             }
             let first = block_base - base + done;
-            let rows: Vec<(usize, crate::blocks::RowCells<'_>)> = (0..capacity)
+            let rows: Vec<(usize, crate::blocks::RowCells<'static>)> = (0..capacity)
                 .filter_map(|slot| {
                     let seq = block_base + slot;
                     let slot_bytes = slots.get(first + slot)?.clone()?;
@@ -3669,7 +3669,7 @@ impl Engine {
                     }
                 }
             }
-            self.write_import_block(table, root, segment, block, &rows)
+            self.write_import_block(table, root, segment, block, rows)
                 .await?;
             let mut tables = self.tables.lock().unwrap();
             tables
@@ -3696,7 +3696,7 @@ impl Engine {
     pub(crate) async fn stage_import_blocks(
         &self,
         table: &str,
-        rows: &[(usize, Vec<Value>)],
+        rows: Vec<(usize, Vec<Value>)>,
         root: &std::path::Path,
     ) -> Result<()> {
         if rows.is_empty() {
@@ -3705,13 +3705,13 @@ impl Engine {
         // The COPY reader hands us block-aligned batches. The statement's
         // final batch can fill a prefix of its last block.
         type BlockKey = (u32, u16);
-        type BlockRows<'a> = Vec<(usize, &'a Vec<Value>)>;
-        let mut by_block: std::collections::BTreeMap<BlockKey, BlockRows<'_>> = Default::default();
+        let mut by_block: std::collections::BTreeMap<BlockKey, Vec<(usize, Vec<Value>)>> =
+            Default::default();
         for (seq, values) in rows {
             by_block
-                .entry(crate::blocks::block_of(*seq))
+                .entry(crate::blocks::block_of(seq))
                 .or_default()
-                .push((*seq, values));
+                .push((seq, values));
         }
         let capacity = storage::definition::format::DEFAULT_BLOCK_CAPACITY;
         let types = self.column_types(table)?;
@@ -3734,17 +3734,14 @@ impl Engine {
             for (_, values) in &chunk {
                 filter.add_row(values);
             }
-            self.write_import_block(
-                table,
-                root,
-                segment,
-                block,
-                &chunk
-                    .iter()
-                    .map(|(seq, values)| (*seq, crate::blocks::RowCells::Borrowed(values)))
-                    .collect::<Vec<_>>(),
-            )
-            .await?;
+            let row_ids: Vec<usize> = chunk.iter().map(|(seq, _)| *seq).collect();
+            let row_count = chunk.len();
+            let staged_rows: Vec<(usize, crate::blocks::RowCells<'static>)> = chunk
+                .into_iter()
+                .map(|(seq, values)| (seq, crate::blocks::RowCells::Owned(values)))
+                .collect();
+            self.write_import_block(table, root, segment, block, staged_rows)
+                .await?;
             let mut tables = self.tables.lock().unwrap();
             tables
                 .entry(self.table_key(table))
@@ -3753,11 +3750,11 @@ impl Engine {
                 .insert(
                     (segment, block),
                     crate::blocks::StagedImportBlock {
-                        rows: chunk.len(),
+                        rows: row_count,
                         filter,
                     },
                 );
-            written.extend(chunk.iter().map(|(seq, _)| *seq));
+            written.extend(row_ids);
         }
         if !written.is_empty() {
             self.discard_buffered_rows(table, &written);

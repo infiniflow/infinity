@@ -1004,7 +1004,7 @@ impl Engine {
             // would have taken is skipped. `slots` is indexed by batch position
             // while `published` is keyed by row id, and a run can span a segment
             // boundary, hence the `seq - base` hop.
-            self.stage_import_blocks(table, &published, &staging.root)
+            self.stage_import_blocks(table, published, &staging.root)
                 .await?;
             // Both hooks take a lock and allocate per row; on a table with no
             // secondary index or no text/vector index they find nothing eight

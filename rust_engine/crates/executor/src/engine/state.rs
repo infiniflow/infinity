@@ -8472,6 +8472,10 @@ impl EngineRef {
     }
 }
 
+/// `(db_id, table_id, column_id)`: the key of a column's codebook and its
+/// initialization exclusion.
+pub(crate) type CodebookKey = (u64, u64, u64);
+
 #[doc(hidden)]
 pub struct EngineInner {
     /// Physical IDs withheld from reads, allocation and cleanup until the
@@ -8525,6 +8529,15 @@ pub struct EngineInner {
     /// is a read-through cache shared by every block encode/decode path.
     pub(crate) multivector_codebooks:
         Mutex<HashMap<(u64, u64, u64), Arc<storage::definition::multivector::MultiVectorCodebook>>>,
+    /// One exclusion per `(db_id, table_id, column_id)` held across a trained
+    /// codebook's lookup, training and sidecar save.
+    ///
+    /// The whole initialization runs inside a blocking-pool job (block writes
+    /// and import staging encode there), so a contended wait parks a pool
+    /// thread, never a runtime worker. A `std::sync::Mutex` is used because the
+    /// encoder that owns the section is synchronous; the guard is never held
+    /// across an `.await`.
+    pub(crate) multivector_codebook_locks: Mutex<HashMap<CodebookKey, Arc<std::sync::Mutex<()>>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

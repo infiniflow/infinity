@@ -17960,6 +17960,115 @@ mod tests {
         );
     }
 
+    /// Review #3: `ALTER TABLE ADD COLUMN` must reject the same zero-dimension
+    /// declaration `CREATE TABLE` refuses, before the column is committed.
+    #[tokio::test]
+    async fn alter_table_rejects_a_zero_dimension_multivector_column() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE zd (id INT);").await.unwrap();
+        let refused = e
+            .execute("ALTER TABLE zd ADD COLUMN v MULTIVECTOR(FLOAT,0) WITH (STORAGE=F16);")
+            .await;
+        assert!(refused.is_err(), "zero-dimension ALTER must be rejected");
+        e.execute("INSERT INTO zd VALUES (1);").await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT * FROM zd;").await,
+            vec![vec!["1".to_string()]],
+            "the refused column must not be committed"
+        );
+        assert_eq!(e.column_types("default_db.zd").unwrap().len(), 1);
+    }
+
+    /// Review #1: a non-empty PQ/IVFPQ row whose column has no codebook is an
+    /// error on every read path (not a silent NULL), while NULL cells and empty
+    /// tensors stay readable without a codebook.
+    #[tokio::test]
+    async fn a_missing_pq_codebook_errors_for_nonempty_rows_and_keeps_nulls_readable() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE pqq (id INT, v MULTIVECTOR(FLOAT,8) WITH (STORAGE='PQ', SUBSPACES=4, BITS=8, TRAIN_TOKENS=256));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO pqq VALUES (1, [[1,0,0,0,1,0,0,0]]);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        fn remove_codebooks(dir: &std::path::Path) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    remove_codebooks(&path);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".codebook"))
+                {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        remove_codebooks(dir.path());
+        drop(e);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "SELECT id, v FROM pqq;",
+            "SELECT v FROM pqq;",
+            "SELECT * FROM pqq;",
+        ] {
+            assert!(
+                e.execute(sql).await.is_err(),
+                "a non-empty PQ row without a codebook must fail: {sql}"
+            );
+        }
+        assert!(
+            e.try_projection("pqq", &[SelectItem::Column("v".to_string())])
+                .is_err(),
+            "the projection path must propagate the missing-codebook error"
+        );
+
+        // A PQ column whose rows are all NULL or empty tensors never trains a
+        // codebook, and those rows remain valid without one.
+        e.execute(
+            "CREATE TABLE pempty (id INT, v MULTIVECTOR(FLOAT,8) WITH (STORAGE='PQ', SUBSPACES=4, BITS=8, TRAIN_TOKENS=256));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO pempty VALUES (1, NULL), (2, []);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM pempty ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "null".to_string()],
+                vec!["2".to_string(), "[]".to_string()],
+            ]
+        );
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM pempty ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "null".to_string()],
+                vec!["2".to_string(), "[]".to_string()],
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_compact_multivector_ddl_and_rows_survive_a_crash_reopen() {
         let dir = tempdir().unwrap();
