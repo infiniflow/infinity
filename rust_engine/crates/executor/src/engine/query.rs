@@ -1726,6 +1726,12 @@ impl Engine {
         else {
             unreachable!("stmt_create_table is only called for CreateTable");
         };
+        // `MULTIVECTOR(… ) WITH (STORAGE=…)` options are validated at DDL
+        // time: a bad codec or an element type it cannot store is rejected
+        // here, not at the first block write.
+        for c in columns {
+            let _ = multivector_storage_codec(&c.type_text)?;
+        }
         // A sparse column written as `SPARSE(elem, dim)` may declare 0
         // (an unknown bound); a negative one is invalid.
         for c in columns {
@@ -2086,6 +2092,7 @@ impl Engine {
             if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
                 return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
             }
+            let _ = multivector_storage_codec(&c.type_text)?;
             seen.push(c.name.clone());
         }
         // `ADD COLUMN … NOT NULL` requires a default for existing rows.

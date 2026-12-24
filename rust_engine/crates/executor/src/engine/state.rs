@@ -5159,7 +5159,11 @@ impl MultiVectorIndex {
         let cap = self
             .plaid_memory_room(avg_tokens, cfg.nbits)
             .saturating_mul(avg_tokens);
-        let mut flat = Vec::with_capacity(self.tail.len() * avg_tokens * self.dims);
+        // Do not reserve for the whole tail when the memory ceiling only lets
+        // `cap` tokens in: the estimate is an average, so a long-document tail
+        // could reserve gigabytes it then never fills.
+        let estimated_tokens = self.tail.len().saturating_mul(avg_tokens).min(cap);
+        let mut flat = Vec::with_capacity(estimated_tokens.saturating_mul(self.dims.max(1)));
         let mut lens = Vec::new();
         let mut seqs = Vec::new();
         for (seq, doc) in &self.tail {

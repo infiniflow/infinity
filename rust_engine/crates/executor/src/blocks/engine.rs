@@ -11330,11 +11330,14 @@ impl Engine {
             let dead = self.deleted_set(&table);
             let root = self.blocks_root();
             let wanted = [col];
-            // The element type decides the path: a `FLOAT` tensor borrows its
-            // tokens out of the outline, anything else (a `BIT` tensor) still has
-            // to be rendered.
-            let elem = tensor_shape(meta.types.get(col).map(String::as_str).unwrap_or(""))
-                .map(|(_, _, elem)| elem);
+            // A `MULTIVECTOR` column (any storage codec) and a raw `FLOAT`
+            // tensor borrow or decode their tokens straight out of the outline.
+            // Anything else (a `BIT`/integer tensor) still renders to text.
+            let column_type_text = meta.types.get(col).map(String::as_str).unwrap_or("");
+            let tensor_info = tensor_shape(column_type_text);
+            let elem = tensor_info.map(|(_, _, elem)| elem);
+            let direct_rows =
+                tensor_info.is_some_and(|(column_type, _, _)| column_type == 14) || elem == Some(6);
             // Rows per block, read once from the block metas. The watermark is a
             // **document** offset, so a block that ends before it contributes nothing
             // and must not be decoded: parsing every mirrored row on every dump is
@@ -11383,7 +11386,7 @@ impl Engine {
                         }
                     }
                 }
-                if elem == Some(6) {
+                if direct_rows {
                     // The one blocking call in the walk: opening and mapping a
                     // block file. Awaited here, before anything borrows the bytes,
                     // so the wait does not hold the worker.
@@ -11427,21 +11430,14 @@ impl Engine {
                         let word = u64::from_le_bytes(word);
                         let count = (word & 0xffff) as usize;
                         let offset = (word >> 16) as usize;
-                        let owned: Vec<Vec<f32>>;
-                        let rows: Vec<&[f32]> = if let Some(rows) =
-                            storage::definition::fixed_f32::tensor_rows_f32(
-                                outline, offset, count, dims,
-                            ) {
-                            rows
-                        } else {
-                            // A misaligned outline: decode instead of borrowing.
-                            owned = match storage::definition::fixed_f32::copy_tensor_rows(
-                                outline, offset, count, dims,
-                            ) {
-                                Some(rows) => rows,
-                                None => continue,
-                            };
-                            owned.iter().map(Vec::as_slice).collect()
+                        let Some(decoded) =
+                            tensor_doc_rows(column_type_text, outline, offset, count, dims)
+                        else {
+                            continue;
+                        };
+                        let rows: Vec<&[f32]> = match &decoded {
+                            TensorDocRows::Borrowed(rows) => rows.clone(),
+                            TensorDocRows::Flat(flat) => flat.chunks_exact(dims).collect(),
                         };
                         seen += 1;
                         match each(seq, &rows) {

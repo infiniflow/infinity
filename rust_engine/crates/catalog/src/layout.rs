@@ -138,6 +138,28 @@ pub fn data_type_of_text(type_text: &str) -> Option<Json> {
 
 /// [`data_type_of_text`] with an explicit sparse storage hint.
 pub fn data_type_of_text_with_store(type_text: &str, store: Option<SparseStore>) -> Option<Json> {
+    // A `MULTIVECTOR` type may carry a trailing `WITH (STORAGE=…)` codec
+    // suffix. Split it off before the type is uppercased and parsed.
+    let (type_text, multivector_codec) = if type_text
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("MULTIVECTOR")
+    {
+        let (bare, options) = storage::definition::multivector::split_type_options(type_text);
+        match options {
+            Some(inner) => (
+                bare,
+                Some(storage::definition::multivector::parse_type_options(inner).ok()?),
+            ),
+            None => (type_text, None),
+        }
+    } else {
+        (type_text, None)
+    };
+    let (type_text, store) = match split_sparse_store_suffix(type_text) {
+        (bare, Some(hint)) => (bare, store.or(Some(hint))),
+        (bare, None) => (bare, store),
+    };
     let up = type_text.trim().to_ascii_uppercase();
     let up = expand_declaration(&up);
     let up = up.as_str();
@@ -189,10 +211,13 @@ pub fn data_type_of_text_with_store(type_text: &str, store: Option<SparseStore>)
                 Some(dim) => (first, dim.trim().parse::<i64>().ok()?),
                 None => ("FLOAT".to_string(), first.parse::<i64>().ok()?),
             };
-            Some(data_type_json(
-                lt,
-                Some(embedding_type_info(element_code(&elem)?, dim)),
-            ))
+            let info = match (lt, multivector_codec) {
+                (logical::MULTIVECTOR, Some(codec)) => {
+                    value_format::multivector_type_info(element_code(&elem)?, dim, codec)
+                }
+                _ => embedding_type_info(element_code(&elem)?, dim),
+            };
+            Some(data_type_json(lt, Some(info)))
         }
         "ARRAY" => {
             let inner = up
@@ -424,6 +449,21 @@ pub fn type_text_of(column_type: &expression::json::Json) -> Option<String> {
                     == Some(SparseStore::Sorted.as_i64())
             {
                 return Some(format!("{text} WITH (SORTED)"));
+            }
+            if code == value_format::logical::MULTIVECTOR {
+                if let Some(storage_name) = value_format::type_info_str(column_type, "storage") {
+                    let storage =
+                        storage::definition::multivector::MultiVectorStorage::parse(storage_name)?;
+                    let min =
+                        value_format::type_info_float(column_type, "min").unwrap_or(-1.0) as f32;
+                    let max =
+                        value_format::type_info_float(column_type, "max").unwrap_or(1.0) as f32;
+                    let codec =
+                        storage::definition::multivector::MultiVectorCodec { storage, min, max };
+                    return Some(storage::definition::multivector::append_type_suffix(
+                        &text, codec,
+                    ));
+                }
             }
             Some(text)
         }
@@ -4130,6 +4170,14 @@ mod tests {
             ("ARRAY(INTEGER)", "ARRAY(INTEGER)"),
             ("DECIMAL(18,2)", "DECIMAL(18,2)"),
             ("SPARSE(FLOAT32,100)", "SPARSE(float,int8,100)"),
+            (
+                "MULTIVECTOR(FLOAT,8) WITH (STORAGE=F16)",
+                "MULTIVECTOR(float,8) WITH (STORAGE=F16)",
+            ),
+            (
+                "MULTIVECTOR(FLOAT,8) WITH (STORAGE=SCALAR_U8, MIN=-2, MAX=2)",
+                "MULTIVECTOR(float,8) WITH (STORAGE=SCALAR_U8, MIN=-2, MAX=2)",
+            ),
             ("SPARSE(DOUBLE,30000)", "SPARSE(double,int16,30000)"),
         ] {
             let j = data_type_of_text(text).unwrap();

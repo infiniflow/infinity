@@ -70,6 +70,30 @@ pub fn maxsim_f32(query: &[Vec<f32>], doc: &[Vec<f32>]) -> f32 {
 
 /// [`maxsim_f32`] over tokens the caller only borrows — a column's `&[f32]`
 /// rows straight out of the map, with no `Vec` per token.
+/// [`maxsim_f32_rows`] over tokens packed contiguously as `dim` values each.
+pub fn maxsim_f32_flat(query: &[Vec<f32>], tokens: &[f32], dim: usize) -> f32 {
+    if dim == 0 {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    for q in query {
+        let mut best = f32::NEG_INFINITY;
+        for token in tokens.chunks_exact(dim) {
+            if token.len() != q.len() {
+                continue;
+            }
+            let score = dot_f32(q, token);
+            if score > best {
+                best = score;
+            }
+        }
+        if best != f32::NEG_INFINITY {
+            total += best;
+        }
+    }
+    total
+}
+
 pub fn maxsim_f32_rows(query: &[Vec<f32>], doc: &[&[f32]]) -> f32 {
     let mut total = 0.0f32;
     for q in query {

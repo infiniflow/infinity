@@ -17766,6 +17766,111 @@ mod tests {
         );
     }
 
+    /// A `MULTIVECTOR` column declared with a compact storage codec keeps its
+    /// type option across a reopen, answers `SELECT` from the compact outline,
+    /// and scores `MATCH TENSOR` from the same decoding path.
+    #[tokio::test]
+    async fn a_compact_multivector_codec_survives_a_reopen_and_scores() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mvc (id INT, v MULTIVECTOR(FLOAT,4) WITH (STORAGE = 'F16'));")
+            .await
+            .unwrap();
+        assert_eq!(
+            e.column_types("default_db.mvc").unwrap(),
+            vec![
+                "INTEGER".to_string(),
+                "MULTIVECTOR(float,4) WITH (STORAGE=F16)".to_string()
+            ]
+        );
+        e.execute(
+            "INSERT INTO mvc VALUES \
+             (1, [[1,0,0,0],[0,1,0,0]]), (2, [[0,0,1,0]]);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT v FROM mvc WHERE id = 1;").await,
+            vec![vec!["[[1,0,0,0],[0,1,0,0]]".to_string()]]
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM mvc SEARCH MATCH TENSOR \
+             (v, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        e.flush().await.unwrap();
+        drop(e);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            e.column_types("default_db.mvc").unwrap()[1],
+            "MULTIVECTOR(float,4) WITH (STORAGE=F16)"
+        );
+        assert_eq!(
+            rows(&e, "SELECT v FROM mvc WHERE id = 2;").await,
+            vec![vec!["[[0,0,1,0]]".to_string()]]
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM mvc SEARCH MATCH TENSOR \
+             (v, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        // Unknown codecs and non-floating elements are rejected at DDL time.
+        assert!(e
+            .execute("CREATE TABLE bad_mv (v MULTIVECTOR(FLOAT,4) WITH (STORAGE = 'PQ'));")
+            .await
+            .is_err());
+        assert!(e
+            .execute("CREATE TABLE bad_bit (v MULTIVECTOR(BIT,4) WITH (STORAGE = 'F16'));")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_compact_multivector_ddl_and_rows_survive_a_crash_reopen() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE mvc2 (id INT, v MULTIVECTOR(FLOAT,2) WITH (STORAGE = 'SCALAR_U8', MIN = -1, MAX = 1));",
+            )
+            .await
+            .unwrap();
+            e.execute("INSERT INTO mvc2 VALUES (1, [[1,1],[0,0]]);")
+                .await
+                .unwrap();
+            // No explicit checkpoint: a reopen must recover the DDL and rows
+            // from the catalog/WAL and still apply the declared codec.
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let types = e.column_types("default_db.mvc2").unwrap();
+        assert!(
+            types[1].contains("STORAGE=SCALAR_U8"),
+            "codec lost on reopen: {types:?}"
+        );
+        assert_eq!(e.row_count("mvc2").unwrap(), 1);
+        let selected = rows(&e, "SELECT id FROM mvc2;").await;
+        assert_eq!(selected, vec![vec!["1".to_string()]]);
+    }
+
     #[tokio::test]
     async fn wide_vectors_stay_inline_and_survive_a_reopen() {
         let dir = tempdir().unwrap();

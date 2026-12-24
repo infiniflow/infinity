@@ -135,6 +135,33 @@ pub fn embedding_type_info(embedding_type: i64, dimension: i64) -> Json {
     ])
 }
 
+/// The `type_info` of a `MULTIVECTOR` column. The reference keys are the same
+/// as [`embedding_type_info`]; a non-raw storage codec adds `storage`, and a
+/// scalar codec its affine `min`/`max`. The reference's simdjson reader takes
+/// only the two known keys, so the extra fields are ignored by it and are
+/// read back by `catalog::layout::type_text_of`.
+pub fn multivector_type_info(
+    embedding_type: i64,
+    dimension: i64,
+    codec: storage::definition::multivector::MultiVectorCodec,
+) -> Json {
+    let mut entries = vec![
+        ("dimension".to_string(), Json::Int(dimension)),
+        ("embedding_type".to_string(), Json::Int(embedding_type)),
+    ];
+    if !codec.is_raw() {
+        entries.push((
+            "storage".to_string(),
+            Json::Str(codec.storage.name().to_string()),
+        ));
+        if codec.storage.is_scalar() {
+            entries.push(("min".to_string(), Json::Float(f64::from(codec.min))));
+            entries.push(("max".to_string(), Json::Float(f64::from(codec.max))));
+        }
+    }
+    obj(entries)
+}
+
 /// The `type_info` of a decimal column: `{"precision": <int>, "scale": <int>}`.
 pub fn decimal_type_info(precision: i64, scale: i64) -> Json {
     obj(vec![
@@ -692,6 +719,23 @@ pub fn data_type_code(column_type: &Json) -> Option<i64> {
 /// (`embedding_type`/`dimension`/…).
 pub fn type_info_int(column_type: &Json, key: &str) -> Option<i64> {
     as_int(field(field(column_type, "type_info")?, key)?)
+}
+
+/// A string field of a column's `type_info` object.
+pub fn type_info_str<'a>(column_type: &'a Json, key: &str) -> Option<&'a str> {
+    match field(field(column_type, "type_info")?, key)? {
+        Json::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// A numeric field of a column's `type_info` object, as `f64`.
+pub fn type_info_float(column_type: &Json, key: &str) -> Option<f64> {
+    match field(field(column_type, "type_info")?, key)? {
+        Json::Float(f) => Some(*f),
+        Json::Int(i) => Some(*i as f64),
+        _ => None,
+    }
 }
 
 /// `StringToMetricType` mapped straight to the `MetricType` ordinal.

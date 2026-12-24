@@ -1624,7 +1624,32 @@ fn type_text(column: &Json) -> Result<String> {
                 .and_then(|i| json_get(i, "dimension"))
                 .map(json_int)
                 .unwrap_or(0);
-            return Ok(format!("{kind}({},{dim})", element_text(elem)));
+            let mut text = format!("{kind}({},{dim})", element_text(elem));
+            if code == 34 {
+                if let Some(info) = info.as_ref() {
+                    if let Some(Json::Str(storage_name)) = json_get(info, "storage") {
+                        let storage = storage::definition::multivector::MultiVectorStorage::parse(
+                            storage_name,
+                        )
+                        .ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "snapshot column has unknown multivector storage '{storage_name}'"
+                            ))
+                        })?;
+                        let min = json_get(info, "min").map(json_float).unwrap_or(-1.0) as f32;
+                        let max = json_get(info, "max").map(json_float).unwrap_or(1.0) as f32;
+                        text = storage::definition::multivector::append_type_suffix(
+                            &text,
+                            storage::definition::multivector::MultiVectorCodec {
+                                storage,
+                                min,
+                                max,
+                            },
+                        );
+                    }
+                }
+            }
+            return Ok(text);
         }
         30 => {
             let elem = info
@@ -1746,6 +1771,15 @@ fn json_int(json: &Json) -> i64 {
         Json::Float(v) => *v as i64,
         Json::Str(s) => s.parse().unwrap_or(0),
         _ => 0,
+    }
+}
+
+fn json_float(json: &Json) -> f64 {
+    match json {
+        Json::Int(v) => *v as f64,
+        Json::Float(v) => *v,
+        Json::Str(s) => s.parse().unwrap_or(0.0),
+        _ => 0.0,
     }
 }
 
