@@ -1624,7 +1624,7 @@ impl PlaidIndex {
             probed_per_token.push(top.into_iter().map(|(s, id)| (id, s)).collect());
         }
 
-        // Inverted-list score accumulation (TACHIOM Gather): per query token keep the
+        // Gather coarse scoring (inverted-list accumulation): per query token keep the
         // best similarity among only that token's probed centroids, then sum per doc.
         let n_docs = self.n_docs as usize;
         for _ in 0..4 {

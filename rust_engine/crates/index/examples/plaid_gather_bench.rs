@@ -1,6 +1,6 @@
-//! TACHIOM components evaluated on PLAID storage / PLAID index in `rust_engine`.
+//! PLAID Gather coarse-scoring benchmark on PLAID storage in `rust_engine`.
 //! Build & run (release):
-//!   cargo run --release -p index --example tachiom_plaid_bench -- <data_dir>
+//!   cargo run --release -p index --example plaid_gather_bench -- <data_dir>
 //! where <data_dir> holds docs.bin and queries.bin exported from rgrep.
 
 use std::collections::HashMap;
@@ -453,7 +453,7 @@ fn build_fine_plaid_storage(
 }
 
 #[derive(Clone, Copy)]
-struct TachParams {
+struct GatherParams {
     k_centroids: usize,
     ef_search: usize, // 0 -> scan all centroids; >0 -> HNSW routing with this ef
     k_docs_to_score: usize,
@@ -484,13 +484,13 @@ impl GatherScratch {
     }
 }
 
-fn run_tach_query(
+fn run_gather_query(
     c: &Corpus,
     s: &Storage,
     sc: &mut GatherScratch,
     qi: usize,
     topn: usize,
-    p: TachParams,
+    p: GatherParams,
 ) -> (Vec<u32>, [f64; 4], usize, usize) {
     let t0 = Instant::now();
     let q = &c.queries[qi];
@@ -530,7 +530,7 @@ fn run_tach_query(
     }
     let t_route = t0.elapsed();
 
-    // TACHIOM Gather: posting-list score accumulation (tachiom.rs:663-699).
+    // Gather coarse scoring: inverted-list score accumulation.
     let t1 = Instant::now();
     let mut query_docs: Vec<u32> = Vec::new();
     sc.q_counter = sc.q_counter.wrapping_add(1).max(1);
@@ -563,7 +563,7 @@ fn run_tach_query(
     }
     let t_gather = t1.elapsed();
 
-    // Candidate selection: cap + alpha relative pruning (tachiom.rs:701-729).
+    // Candidate selection: hard cap + relative alpha pruning.
     let t2 = Instant::now();
     let mut cands: Vec<(f32, u32)> = query_docs
         .iter()
@@ -658,17 +658,17 @@ fn run_tach_query(
     )
 }
 
-fn summarize_tach(
+fn summarize_gather(
     c: &Corpus,
     truth: &[Truth],
     tmap: &HashMap<String, u32>,
     s: &Storage,
-    p: TachParams,
+    p: GatherParams,
     topn: usize,
 ) -> String {
     let mut sc = GatherScratch::new(c.docs.len());
     for qi in 0..10.min(c.queries.len()) {
-        let _ = run_tach_query(c, s, &mut sc, qi, topn, p);
+        let _ = run_gather_query(c, s, &mut sc, qi, topn, p);
     }
     let mut recall = 0.0;
     let mut mrr = 0.0;
@@ -682,7 +682,7 @@ fn summarize_tach(
     let mut totals = Vec::with_capacity(c.queries.len());
     for qi in 0..c.queries.len() {
         let t0 = Instant::now();
-        let (ids, st, nc, nr) = run_tach_query(c, s, &mut sc, qi, topn, p);
+        let (ids, st, nc, nr) = run_gather_query(c, s, &mut sc, qi, topn, p);
         let tot = t0.elapsed().as_secs_f64() * 1000.0;
         totals.push(tot);
         route_sum += st[0];
@@ -960,7 +960,7 @@ fn main() {
             )
         );
         let configs = [
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 0,
                 k_docs_to_score: 500,
@@ -968,7 +968,7 @@ fn main() {
                 beta: 0,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 0,
                 k_docs_to_score: 250,
@@ -976,7 +976,7 @@ fn main() {
                 beta: 0,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 30,
                 ef_search: 0,
                 k_docs_to_score: 500,
@@ -984,7 +984,7 @@ fn main() {
                 beta: 0,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 30,
                 k_docs_to_score: 250,
@@ -992,7 +992,7 @@ fn main() {
                 beta: 0,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 30,
                 ef_search: 45,
                 k_docs_to_score: 250,
@@ -1000,7 +1000,7 @@ fn main() {
                 beta: 0,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 40,
                 ef_search: 60,
                 k_docs_to_score: 500,
@@ -1008,7 +1008,7 @@ fn main() {
                 beta: 0,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 0,
                 k_docs_to_score: 500,
@@ -1016,7 +1016,7 @@ fn main() {
                 beta: 64,
                 raw_refine: false,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 0,
                 k_docs_to_score: 500,
@@ -1024,7 +1024,7 @@ fn main() {
                 beta: 0,
                 raw_refine: true,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 30,
                 k_docs_to_score: 500,
@@ -1032,7 +1032,7 @@ fn main() {
                 beta: 0,
                 raw_refine: true,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 30,
                 ef_search: 45,
                 k_docs_to_score: 500,
@@ -1040,7 +1040,7 @@ fn main() {
                 beta: 0,
                 raw_refine: true,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 30,
                 ef_search: 45,
                 k_docs_to_score: 500,
@@ -1048,7 +1048,7 @@ fn main() {
                 beta: 0,
                 raw_refine: true,
             },
-            TachParams {
+            GatherParams {
                 k_centroids: 20,
                 ef_search: 0,
                 k_docs_to_score: 500,
@@ -1058,7 +1058,7 @@ fn main() {
             },
         ];
         for p in configs {
-            println!("{}", summarize_tach(&c, &truth, &tmap, s, p, 10));
+            println!("{}", summarize_gather(&c, &truth, &tmap, s, p, 10));
         }
         if s.name.starts_with("plaid_k1024") {
             for (nprobe, pool, alpha) in [
