@@ -551,25 +551,52 @@ pub(crate) fn tensor_row_text(outline: &[u8], at: usize, dim: usize, elem: i32) 
     Some(format!("[{}]", elems.join(",")))
 }
 
-/// Renders one embedding element the way the reference's `ToString` does:
-/// integers exactly, floats with `std::format("{}")` (which switches to an
-/// exponent for small magnitudes; Rust's `Display` does not).
-pub(crate) fn embedding_element_text(bytes: &[u8], element_type: i32) -> Option<String> {
-    Some(match element_type {
-        1 => bytes.first().copied()?.to_string(),
-        2 => (bytes.first().copied()? as i8).to_string(),
-        3 => i16::from_le_bytes(bytes.try_into().ok()?).to_string(),
-        4 => i32::from_le_bytes(bytes.try_into().ok()?).to_string(),
-        5 => i64::from_le_bytes(bytes.try_into().ok()?).to_string(),
-        6 => crate::engine::state::fmt_f32_cpp(f32::from_le_bytes(bytes.try_into().ok()?)),
-        7 => crate::engine::state::fmt_f64_cpp(f64::from_le_bytes(bytes.try_into().ok()?)),
-        // `float16_t` / `bfloat16_t` are printed through their `f32` value.
-        8 | 9 => crate::engine::state::fmt_f32_cpp(
-            storage::definition::format::read_embedding_element(bytes, element_type)? as f32,
-        ),
-        _ => return None,
-    })
+/// Decodes a raw embedding `Value` into its elements as `f64`, matching the
+/// values the text route parsed; `None` when the value is not an embedding.
+pub(crate) fn embedding_value_f64(value: &Value) -> Option<Vec<f64>> {
+    let Value::Embedding {
+        dimension,
+        element_type,
+        bytes,
+    } = value
+    else {
+        return None;
+    };
+    if *element_type == 0 {
+        let mut out = Vec::with_capacity(*dimension);
+        for k in 0..*dimension {
+            let byte = bytes.get(k / 8)?;
+            out.push(f64::from(u8::from(byte & (1 << (k % 8)) != 0)));
+        }
+        return Some(out);
+    }
+    let width = match *element_type {
+        1 | 2 => 1,
+        3 | 8 | 9 => 2,
+        4 | 6 => 4,
+        5 | 7 => 8,
+        _ => 4,
+    };
+    let mut out = Vec::with_capacity(*dimension);
+    for k in 0..*dimension {
+        let at = k * width;
+        let slot = bytes.get(at..at + width)?;
+        out.push(storage::definition::format::read_embedding_element(
+            slot,
+            *element_type,
+        )?);
+    }
+    Some(out)
 }
+
+/// [`embedding_value_f64`] narrowed to `f32` for vector scoring/build paths.
+pub(crate) fn embedding_value_f32(value: &Value) -> Option<Vec<f32>> {
+    embedding_value_f64(value).map(|values| values.into_iter().map(|v| v as f32).collect())
+}
+
+/// One implementation lives in `expression`; keep this path for callers in
+/// `executor::blocks`.
+pub(crate) use expression::embedding_element_text;
 
 /// One dense embedding slot as `f32`, straight from the block's bytes.
 ///

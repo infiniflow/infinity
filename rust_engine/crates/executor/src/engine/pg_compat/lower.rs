@@ -738,6 +738,7 @@ fn lower_value(value: Value) -> ExprAst {
         Value::Int(value) => Literal::Int(value),
         Value::Float(value) => Literal::Float(value),
         Value::Str(value) => Literal::Str(value),
+        value @ Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Bool(value) => {
             return ExprAst::Cmp(
                 Box::new(ExprAst::Literal(Literal::Int(i64::from(value)))),

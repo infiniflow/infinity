@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+mod embedding;
+pub use embedding::embedding_element_text;
 pub mod fde;
 pub mod json;
 pub mod md5;
@@ -37,6 +39,14 @@ pub enum Value {
     Str(String),
     Bool(bool),
     Null,
+    /// A stored embedding cell kept as its raw typed bytes instead of rendered
+    /// decimal text. The wire/Thrift path packs these bytes straight like the
+    /// C++ `ColumnVector`; only display paths render it to text.
+    Embedding {
+        dimension: usize,
+        element_type: i32,
+        bytes: Vec<u8>,
+    },
 }
 
 impl Value {
@@ -63,6 +73,11 @@ impl Value {
             Value::Str(s) => s.clone(),
             Value::Bool(b) => b.to_string(),
             Value::Null => "null".to_string(),
+            Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            } => embedding::render_embedding(*dimension, *element_type, bytes),
         }
     }
 
@@ -84,6 +99,16 @@ impl Value {
         }
     }
 
+    /// Text-facing view used by the string functions: a raw embedding renders
+    /// lazily to its old `[a,b,c]` form, while numbers/booleans stay `None`.
+    fn text_cow(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Value::Str(s) => Some(std::borrow::Cow::Borrowed(s)),
+            Value::Embedding { .. } => Some(std::borrow::Cow::Owned(self.to_slt_string())),
+            _ => None,
+        }
+    }
+
     /// Total-ish comparison: numeric vs numeric, string vs string; else `None`.
     pub fn partial_cmp_value(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
@@ -96,6 +121,19 @@ impl Value {
                     // booleans compare against their textual form too
                     (Value::Bool(b), Value::Str(s2)) => Some(b.to_string().cmp(s2)),
                     (Value::Str(s2), Value::Bool(b)) => Some(s2.cmp(&b.to_string())),
+                    // Embeddings keep their old text-facing comparison
+                    // behaviour rather than becoming universally incomparable.
+                    (Value::Embedding { .. }, Value::Embedding { .. }) => {
+                        Some(self.to_slt_string().cmp(&other.to_slt_string()))
+                    }
+                    (Value::Embedding { .. }, Value::Str(b)) => Some(self.to_slt_string().cmp(b)),
+                    (Value::Str(a), Value::Embedding { .. }) => Some(a.cmp(&other.to_slt_string())),
+                    (Value::Embedding { .. }, Value::Bool(b)) => {
+                        Some(self.to_slt_string().cmp(&b.to_string()))
+                    }
+                    (Value::Bool(b), Value::Embedding { .. }) => {
+                        Some(b.to_string().cmp(&other.to_slt_string()))
+                    }
                     // implicit numeric coercion: number vs numeric string
                     (Value::Str(a), other2) => match (a.trim().parse::<f64>(), other2.as_f64()) {
                         (Ok(f), Some(g)) => f.partial_cmp(&g),
@@ -537,7 +575,7 @@ fn cast_value(v: &Value, ty: &str) -> Value {
                 .parse::<i64>()
                 .ok()
                 .or_else(|| leading_number(s).and_then(|p| p.parse::<i64>().ok())),
-            Value::Null => None,
+            Value::Null | Value::Embedding { .. } => None,
         }
     };
     // C++ casts a floating value to a 32/64-bit integer with `std::nearbyint`
@@ -558,7 +596,7 @@ fn cast_value(v: &Value, ty: &str) -> Value {
                 .parse::<f64>()
                 .ok()
                 .or_else(|| leading_number(s).and_then(|p| p.parse::<f64>().ok())),
-            Value::Null => None,
+            Value::Null | Value::Embedding { .. } => None,
         }
     };
     match ty {
@@ -591,12 +629,12 @@ fn cast_value(v: &Value, ty: &str) -> Value {
             _ => Value::Null,
         },
         // JSON: re-serialise compactly with sorted keys.
-        "JSON" => match v {
-            Value::Str(s) => match crate::json::parse(s) {
+        "JSON" => match v.text_cow() {
+            Some(s) => match crate::json::parse(&s) {
                 Some(j) => Value::Str(j.compact()),
-                None => Value::Str(s.clone()),
+                None => Value::Str(s.into_owned()),
             },
-            other => other.clone(),
+            None => v.clone(),
         },
         // VARCHAR / TEXT / STRING and anything else: render as text.
         _ => Value::Str(v.to_slt_string()),
@@ -1090,43 +1128,43 @@ fn eval_string_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
     let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
     let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
     Some(match name {
-        "CHAR_POSITION" | "STRPOS" | "INSTR" => match (a0(), a1()) {
-            (Value::Str(hay), Value::Str(needle)) => match hay.find(&needle) {
+        "CHAR_POSITION" | "STRPOS" | "INSTR" => match (a0().text_cow(), a1().text_cow()) {
+            (Some(hay), Some(needle)) => match hay.find(needle.as_ref()) {
                 Some(i) => Value::Int(hay[..i].chars().count() as i64 + 1),
                 None => Value::Int(0),
             },
             _ => Value::Null,
         },
-        "UPPER" => match a0() {
-            Value::Str(s) => Value::Str(s.to_uppercase()),
-            _ => Value::Null,
+        "UPPER" => match a0().text_cow() {
+            Some(s) => Value::Str(s.to_uppercase()),
+            None => Value::Null,
         },
-        "LOWER" => match a0() {
-            Value::Str(s) => Value::Str(s.to_lowercase()),
-            _ => Value::Null,
+        "LOWER" => match a0().text_cow() {
+            Some(s) => Value::Str(s.to_lowercase()),
+            None => Value::Null,
         },
-        "LENGTH" | "CHAR_LENGTH" | "LEN" => match a0() {
-            Value::Str(s) => Value::Int(s.chars().count() as i64),
-            _ => Value::Null,
+        "LENGTH" | "CHAR_LENGTH" | "LEN" => match a0().text_cow() {
+            Some(s) => Value::Int(s.chars().count() as i64),
+            None => Value::Null,
         },
-        "REVERSE" => match a0() {
-            Value::Str(s) => Value::Str(s.chars().rev().collect()),
-            _ => Value::Null,
+        "REVERSE" => match a0().text_cow() {
+            Some(s) => Value::Str(s.chars().rev().collect()),
+            None => Value::Null,
         },
-        "TRIM" => match a0() {
-            Value::Str(s) => Value::Str(s.trim().to_string()),
-            _ => Value::Null,
+        "TRIM" => match a0().text_cow() {
+            Some(s) => Value::Str(s.trim().to_string()),
+            None => Value::Null,
         },
-        "LTRIM" => match a0() {
-            Value::Str(s) => Value::Str(s.trim_start().to_string()),
-            _ => Value::Null,
+        "LTRIM" => match a0().text_cow() {
+            Some(s) => Value::Str(s.trim_start().to_string()),
+            None => Value::Null,
         },
-        "RTRIM" => match a0() {
-            Value::Str(s) => Value::Str(s.trim_end().to_string()),
-            _ => Value::Null,
+        "RTRIM" => match a0().text_cow() {
+            Some(s) => Value::Str(s.trim_end().to_string()),
+            None => Value::Null,
         },
-        "SUBSTRING" | "SUBSTR" => match a0() {
-            Value::Str(s) => {
+        "SUBSTRING" | "SUBSTR" => match a0().text_cow() {
+            Some(s) => {
                 let chars: Vec<char> = s.chars().collect();
                 let start = match a1() {
                     Value::Int(i) if i >= 0 => i as usize,
@@ -1196,9 +1234,11 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
         | "JSON_EXTRACT_BOOL"
         | "JSON_EXTRACT_ISNULL"
         | "JSON_EXISTS_PATH" => {
-            let doc = match a0() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
+            // `text_cow` keeps embeddings readable as their `[a,b,c]` text.
+            let doc_value = a0();
+            let doc = match doc_value.text_cow() {
+                Some(s) => s,
+                None => return Some(Value::Null),
             };
             let path = match a1() {
                 Value::Str(s) => s,
@@ -1207,9 +1247,10 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
             json::extract_typed(&doc, &path, &name.to_ascii_lowercase())
         }
         "JSON_CONTAINS" => {
-            let doc = match a0() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
+            let doc_value = a0();
+            let doc = match doc_value.text_cow() {
+                Some(s) => s,
+                None => return Some(Value::Null),
             };
             if args.len() == 2 {
                 return Some(json::contains_value(&doc, &a1()));
@@ -1221,12 +1262,12 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
             let target = args.get(2).map(|e| e.eval(row)).unwrap_or(Value::Null);
             json::contains(&doc, &path, &target)
         }
-        "PARSE_JSON" => match a0() {
-            Value::Str(s) => match json::parse(&s) {
+        "PARSE_JSON" => match a0().text_cow() {
+            Some(s) => match json::parse(&s) {
                 Some(v) => Value::Str(v.compact()),
                 None => Value::Null,
             },
-            _ => Value::Null,
+            None => Value::Null,
         },
         _ => return None,
     })
@@ -1784,6 +1825,57 @@ mod tests {
             extract_typed(doc, "$.tags", "json_extract"),
             Value::Str("[\"x\",\"y\"]".into())
         );
+    }
+
+    /// JSON functions see an embedding as its rendered `[a,b,c]` text.
+    #[test]
+    fn json_functions_read_embedding_values_as_rendered_text() {
+        let emb = Value::Embedding {
+            dimension: 3,
+            element_type: 6,
+            bytes: [1.0f32, 2.0, 3.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        };
+        assert_eq!(emb.to_slt_string(), "[1,2,3]");
+        let row = vec![emb.clone()];
+        let extract_int = Expr::Func {
+            name: "JSON_EXTRACT_INT".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[1]".into()))],
+        };
+        assert_eq!(extract_int.eval(&row), Value::Int(2));
+        let extract = Expr::Func {
+            name: "JSON_EXTRACT".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[2]".into()))],
+        };
+        assert_eq!(extract.eval(&row), Value::Int(3));
+        let exists = Expr::Func {
+            name: "JSON_EXISTS_PATH".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[0]".into()))],
+        };
+        assert_eq!(exists.eval(&row), Value::Bool(true));
+        let contains = Expr::Func {
+            name: "JSON_CONTAINS".into(),
+            args: vec![Expr::Column(0), Expr::Literal(Value::Str("2".into()))],
+        };
+        assert_eq!(contains.eval(&row), Value::Bool(true));
+        // An embedding target compares as the JSON array `[1,2,3]`.
+        let contains_target = Expr::Func {
+            name: "JSON_CONTAINS".into(),
+            args: vec![
+                Expr::Literal(Value::Str("[[1,2,3]]".into())),
+                Expr::Column(0),
+            ],
+        };
+        assert_eq!(contains_target.eval(&row), Value::Bool(true));
+        let parse = Expr::Func {
+            name: "PARSE_JSON".into(),
+            args: vec![Expr::Column(0)],
+        };
+        assert_eq!(parse.eval(&row), Value::Str("[1,2,3]".into()));
+        assert_eq!(cast_value(&emb, "JSON"), Value::Str("[1,2,3]".into()));
+        assert_eq!(cast_value(&emb, "VARCHAR"), Value::Str("[1,2,3]".into()));
     }
 
     /// C++ `DEFAULT_VECTOR_SIZE`.

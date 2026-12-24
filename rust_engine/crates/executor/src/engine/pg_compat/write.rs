@@ -597,6 +597,7 @@ fn write_literal(value: Value) -> Literal {
         Value::Float(value) => Literal::Float(value),
         Value::Str(value) => Literal::Str(value),
         Value::Bool(value) => Literal::Str(value.to_string()),
+        value @ Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
     }
 }
 

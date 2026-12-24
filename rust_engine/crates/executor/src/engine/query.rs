@@ -1050,8 +1050,17 @@ impl Engine {
                     }
                     order.sort_by(|a, b| {
                         for (k, (_, asc)) in keys.iter().enumerate() {
-                            let Some(ord) = values[k][*a].partial_cmp_value(&values[k][*b]) else {
-                                continue;
+                            let x = &values[k][*a];
+                            let y = &values[k][*b];
+                            // Row-path rule: NULL before non-NULL; incomparable
+                            // pairs compare as text.
+                            let ord = match (x, y) {
+                                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                                (Value::Null, _) => std::cmp::Ordering::Less,
+                                (_, Value::Null) => std::cmp::Ordering::Greater,
+                                _ => x
+                                    .partial_cmp_value(y)
+                                    .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
                             };
                             if ord != std::cmp::Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };
@@ -3394,7 +3403,7 @@ impl Engine {
                         let normalized = crate::engine::state::normalize_value_for_column(
                             &value,
                             types.get(pos),
-                        );
+                        )?;
                         let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
                         cells.push((*seq as u64, column_id, coerced.clone()));
                         row_literals.push(value_to_literal(coerced));
@@ -3428,8 +3437,9 @@ impl Engine {
                                 Some(value) => value?,
                                 None => expr.eval(&row),
                             };
-                        nr[*idx] = if canonical_wal {
-                            crate::engine::state::normalize_value_for_column(&raw, types.get(*idx))
+                        let ty = types.get(*idx);
+                        nr[*idx] = if canonical_wal || ty.is_some_and(|t| is_embedding_type(t)) {
+                            crate::engine::state::normalize_value_for_column(&raw, ty)?
                         } else {
                             raw
                         };
@@ -3446,13 +3456,17 @@ impl Engine {
             // then `Append`). The port's `build_commands` would order
             // them the other way round and encode the rewritten rows as
             // text, so both commands are supplied here.
-            let literals: Vec<Vec<Literal>> = new_rows
-                .iter()
-                .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
-                .collect();
             let delete_ids = to_del.clone();
-            let types = types.clone();
-            let block = typed_append_block(&literals, &types);
+            // Older builds decode typed embedding columns through `f32` on
+            // replay; per-column text keeps the exact values and NULL bitmap.
+            let uses_text_wal = types
+                .iter()
+                .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
+            let block = if uses_text_wal {
+                crate::engine::state::text_columns_wal_block(&new_rows, &types)
+            } else {
+                typed_append_block_values(&new_rows, &types)
+            };
             #[cfg(test)]
             let block = if self
                 .force_typed_wal_failure
@@ -3462,7 +3476,7 @@ impl Engine {
             } else {
                 block
             };
-            if canonical_wal && block.is_none() {
+            if (canonical_wal || uses_text_wal) && block.is_none() {
                 return Err(Error::Invalid(format!(
                     "typed WAL encoder cannot encode rewritten row(s) for table '{table}'"
                 )));

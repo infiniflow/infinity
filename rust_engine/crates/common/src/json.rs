@@ -393,29 +393,6 @@ fn read_u64(data: &[u8], offset: usize) -> u64 {
     ])
 }
 
-/// IEEE binary16 bits -> `f32`, matching `static_cast<float>(Float16T)`.
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = ((bits >> 10) & 0x1f) as i32;
-    let fraction = (bits & 0x03ff) as f32 / 1024.0;
-    match exponent {
-        0 => sign * 2f32.powi(-14) * fraction,
-        0x1f => {
-            if fraction == 0.0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        _ => sign * 2f32.powi(exponent - 15) * (1.0 + fraction),
-    }
-}
-
-/// bfloat16 bits -> `f32` (the top 16 bits of an IEEE binary32).
-fn bf16_bits_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
-}
-
 fn scalar_to_json(data: &[u8], offset: usize, dtype: EmbeddingDataType) -> crate::Result<Json> {
     Ok(match dtype {
         EmbeddingDataType::UInt8 => Json::Int(data[offset] as i64),
@@ -425,8 +402,12 @@ fn scalar_to_json(data: &[u8], offset: usize, dtype: EmbeddingDataType) -> crate
         EmbeddingDataType::Int64 => Json::Int(read_u64(data, offset) as i64),
         EmbeddingDataType::Float => Json::Float(f32::from_bits(read_u32(data, offset)) as f64),
         EmbeddingDataType::Double => Json::Float(f64::from_bits(read_u64(data, offset))),
-        EmbeddingDataType::Float16 => Json::Float(f16_bits_to_f32(read_u16(data, offset)) as f64),
-        EmbeddingDataType::BFloat16 => Json::Float(bf16_bits_to_f32(read_u16(data, offset)) as f64),
+        EmbeddingDataType::Float16 => {
+            Json::Float(crate::fp16::f16_bits_to_f32(read_u16(data, offset)) as f64)
+        }
+        EmbeddingDataType::BFloat16 => {
+            Json::Float(crate::fp16::bf16_bits_to_f32(read_u16(data, offset)) as f64)
+        }
         EmbeddingDataType::Bit => {
             return Err(crate::Error::Invalid(
                 "bit is not a scalar sparse element type".to_string(),

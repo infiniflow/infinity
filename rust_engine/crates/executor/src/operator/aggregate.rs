@@ -275,6 +275,7 @@ pub(crate) fn group_key(values: &[Value]) -> Vec<String> {
                 Value::Str(_) => "s",
                 Value::Bool(_) => "b",
                 Value::Null => "n",
+                Value::Embedding { .. } => "e",
             };
             // A float key uses its exact bits, not the six-decimal rendering:
             // that rendering collapsed `1.0000001` and `1.0000002` into one

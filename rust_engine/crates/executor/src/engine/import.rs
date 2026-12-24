@@ -1054,7 +1054,8 @@ impl Engine {
                     .iter()
                     .map(|(seq, cells)| (*seq, cells.as_slice()))
                     .collect();
-                self.note_hnsw_insert_batch(table, &vector_batch).await;
+                self.note_hnsw_insert_batch(table, &vector_batch, None)
+                    .await;
                 for (seq, texts) in &texts_by_row {
                     self.note_ivf_insert(table, *seq as u64, texts);
                 }

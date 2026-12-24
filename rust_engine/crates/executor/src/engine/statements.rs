@@ -3142,7 +3142,7 @@ impl Engine {
             for (i, lit) in row.iter().enumerate() {
                 let ty = types.get(i);
                 let ren_str = ren.get(i).map(|s| s.as_str()).unwrap_or("");
-                values.push(crate::engine::state::literal_cell_value(lit, ren_str, ty));
+                values.push(crate::engine::state::literal_cell_value(lit, ren_str, ty)?);
             }
             while values.len() < defaults.len() {
                 let i = values.len();
@@ -3769,6 +3769,15 @@ impl Engine {
                         let col_ty = self.column_types(t)?.get(ci).cloned().unwrap_or_default();
                         let float_elems = array_elem_is_float(&col_ty);
                         let is_json_col = is_json_type(&col_ty);
+                        // Elements must be typed embeddings: the result
+                        // serializer marks a text cell NULL and writes zeros.
+                        let elem_embedding = col_ty
+                            .trim()
+                            .to_ascii_uppercase()
+                            .strip_prefix("ARRAY(")
+                            .and_then(|r| r.strip_suffix(')'))
+                            .map(|inner| inner.trim().to_string())
+                            .filter(|inner| crate::engine::types::is_embedding_type(inner));
                         let new_name = alias.unwrap_or_else(|| format!("__unnest_{col}"));
                         let mut out: Vec<Vec<Value>> = Vec::new();
                         for (_seq, row) in self.fetch_rows_with_ids(t).await? {
@@ -3784,6 +3793,15 @@ impl Engine {
                                 if !is_json_col {
                                     if let Some(elems) = brace_array_elems(&cell) {
                                         for e in elems {
+                                            if let Some(elem_ty) = elem_embedding.as_deref() {
+                                                match crate::engine::state::embedding_value_from_text(
+                                                    elem_ty, &e,
+                                                ) {
+                                                    Some(value) => elements.push(value),
+                                                    None => elements.push(parse_value(&e)),
+                                                }
+                                                continue;
+                                            }
                                             let text = if float_elems { fmt_float6(&e) } else { e };
                                             elements.push(parse_value(&text));
                                         }
@@ -5211,11 +5229,32 @@ impl Engine {
         col: usize,
         cell: &str,
     ) -> Result<Value> {
-        if types
-            .get(col)
-            .map(|t| crate::blocks::keeps_cell_text(t))
-            .unwrap_or(false)
-        {
+        let declared = types.get(col).map(String::as_str).unwrap_or("");
+        if let Some((dimension, element_type)) = crate::blocks::embedding_shape(declared) {
+            if cell.eq_ignore_ascii_case("null") {
+                return Ok(Value::Null);
+            }
+            let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
+            return match crate::blocks::encode_value_with_shape(
+                declared,
+                Some((dimension, element_type)),
+                column_type,
+                cell,
+            ) {
+                Ok(Some(bytes)) => Ok(Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes,
+                }),
+                Ok(None) => Ok(Value::Null),
+                Err(_) => Ok(Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes: vec![0u8; crate::columnar::embedding_row_width(dimension, element_type)],
+                }),
+            };
+        }
+        if crate::blocks::keeps_cell_text(declared) {
             return Ok(decode_owned_cell(true, cell.to_string()));
         }
         Ok(parse_value(cell))

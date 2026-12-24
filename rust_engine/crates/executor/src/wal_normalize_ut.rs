@@ -508,7 +508,8 @@ async fn json_scalar_text_is_preserved_across_memory_block_and_wal() {
             &parser::Literal::Str("123".into()),
             "123",
             Some(&json),
-        ),
+        )
+        .unwrap(),
         Value::Str("123".into())
     );
     assert_eq!(
@@ -516,11 +517,13 @@ async fn json_scalar_text_is_preserved_across_memory_block_and_wal() {
             &parser::Literal::Str("null".into()),
             "null",
             Some(&json),
-        ),
+        )
+        .unwrap(),
         Value::Str("null".into())
     );
     assert_eq!(
-        crate::engine::state::literal_cell_value(&parser::Literal::Null, "null", Some(&json)),
+        crate::engine::state::literal_cell_value(&parser::Literal::Null, "null", Some(&json))
+            .unwrap(),
         Value::Null
     );
 

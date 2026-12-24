@@ -8050,6 +8050,473 @@ mod tests {
         }
     }
 
+    /// UPDATE converts copied embeddings to the destination type across WAL replay and checkpoint.
+    #[tokio::test]
+    async fn update_embedding_converts_to_destination_declaration() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE ut (id INT, f EMBEDDING(FLOAT, 4), \
+                 i EMBEDDING(INT, 4), d EMBEDDING(DOUBLE, 4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO ut VALUES \
+                 (1, [1.0, 2.0, 3.0, 4.0], NULL, NULL), \
+                 (2, NULL, [5, 6, 7, 8], NULL);",
+            )
+            .await
+            .unwrap();
+            e.execute("UPDATE ut SET i = f WHERE id = 1;")
+                .await
+                .unwrap();
+            e.execute("UPDATE ut SET f = i WHERE id = 2;")
+                .await
+                .unwrap();
+            e.execute("UPDATE ut SET d = f WHERE id = 1;")
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(&e, "SELECT i, d FROM ut WHERE id = 1;").await,
+                vec![vec!["[1,2,3,4]".to_string(), "[1,2,3,4]".to_string()]]
+            );
+            assert_eq!(
+                rows(&e, "SELECT f FROM ut WHERE id = 2;").await,
+                vec![vec!["[5,6,7,8]".to_string()]]
+            );
+            e.flush().await.unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT i, d FROM ut WHERE id = 1;").await,
+            vec![vec!["[1,2,3,4]".to_string(), "[1,2,3,4]".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT f FROM ut WHERE id = 2;").await,
+            vec![vec!["[5,6,7,8]".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_embedding_conversion_survives_wal_replay() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE utw (id INT, f EMBEDDING(FLOAT, 4), \
+                 i EMBEDDING(INT, 4), n EMBEDDING(TINYINT, 4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO utw VALUES \
+                 (1, [3.0, 4.0, 5.0, 6.0], NULL, NULL), \
+                 (2, [7.0, 8.0, 9.0, 10.0], NULL, NULL);",
+            )
+            .await
+            .unwrap();
+            e.execute("UPDATE utw SET i = f, n = f WHERE id = 1;")
+                .await
+                .unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT i, n FROM utw WHERE id = 1;").await,
+            vec![vec!["[3,4,5,6]".to_string(), "[3,4,5,6]".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_replay_preserves_non_float_embedding_precision() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE utp (id INT, note VARCHAR, \
+             d EMBEDDING(DOUBLE, 4), i EMBEDDING(INT, 2));",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO utp VALUES \
+             (1, 'a', [0.1, 0.123456789012345, 1.23456789012345, 3.25], \
+             [16777217, 123456789]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let before = rows(&e, "SELECT d, i FROM utp WHERE id = 1;").await;
+        e.execute("UPDATE utp SET note = 'b' WHERE id = 1;")
+            .await
+            .unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM utp WHERE id = 1;").await, before);
+    }
+
+    #[tokio::test]
+    async fn wal_replay_keeps_varchar_null_distinct_from_literal_null() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE utn (id INT, note VARCHAR, d EMBEDDING(DOUBLE, 4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO utn VALUES \
+             (1, 'null', [0.1, 0.123456789012345, 1.23456789012345, 3.25]), \
+             (2, NULL, [0.2, 0.2, 0.2, 0.2]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("UPDATE utn SET id = 7 WHERE id = 1;")
+            .await
+            .unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note = 'null';").await,
+            vec![vec!["7".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note = 'null';").await,
+            vec![vec!["7".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_replay_preserves_non_float_embedding_insert_precision() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE uti (id INT, note VARCHAR, \
+             d EMBEDDING(DOUBLE, 4), i EMBEDDING(INT, 2));",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO uti VALUES \
+             (1, 'null', [0.1, 0.123456789012345, 1.23456789012345, 3.25], \
+             [16777217, 123456789]), \
+             (2, NULL, [0.2, 0.2, 0.2, 0.2], [1, 2]);",
+        )
+        .await
+        .unwrap();
+        let before = rows(&e, "SELECT d, i FROM uti ORDER BY id;").await;
+        assert_eq!(
+            before,
+            vec![
+                vec![
+                    "[0.1,0.123456789012345,1.23456789012345,3.25]".to_string(),
+                    "[16777217,123456789]".to_string(),
+                ],
+                vec!["[0.2,0.2,0.2,0.2]".to_string(), "[1,2]".to_string(),],
+            ]
+        );
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM uti ORDER BY id;").await, before);
+        assert_eq!(
+            rows(&e, "SELECT id FROM uti WHERE note = 'null';").await,
+            vec![vec!["1".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM uti WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM uti ORDER BY id;").await, before);
+    }
+
+    #[tokio::test]
+    async fn update_embedding_dimension_mismatch_is_rejected() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE utm (id INT, src EMBEDDING(FLOAT, 4), \
+             dst EMBEDDING(INT, 8));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO utm VALUES (1, [1.0, 2.0, 3.0, 4.0], NULL);")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("UPDATE utm SET dst = src WHERE id = 1;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT dst FROM utm WHERE id = 1;").await,
+            vec![vec!["null".to_string()]]
+        );
+    }
+
+    /// Embedding text/array literals are parsed strictly: a malformed token or
+    /// a width that does not match the declaration is rejected on INSERT and
+    /// on UPDATE instead of being zero-padded/truncated into another vector.
+    #[tokio::test]
+    async fn embedding_literals_must_parse_and_match_dimension() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE emblit (id INT, v EMBEDDING(FLOAT, 3));")
+            .await
+            .unwrap();
+        for bad in ["'[1,nope,3]'", "'[1,2]'", "'[1,2,3,4]'"] {
+            let sql = format!("INSERT INTO emblit VALUES (1, {bad});");
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "INSERT {bad} must be rejected"
+            );
+        }
+        e.execute("INSERT INTO emblit VALUES (1, '[1,2,3]'), (2, '[4,5,6]');")
+            .await
+            .unwrap();
+        for bad in ["'[1,2,3,4]'", "'[1,nope,3]'", "'[1,2]'"] {
+            let sql = format!("UPDATE emblit SET v = {bad} WHERE id = 1;");
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "UPDATE {bad} must be rejected"
+            );
+        }
+        // The rejected statements left the stored vectors untouched.
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM emblit ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "[1,2,3]".to_string()],
+                vec!["2".to_string(), "[4,5,6]".to_string()],
+            ]
+        );
+        e.execute("UPDATE emblit SET v = '[7,8,9]' WHERE id = 1;")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT v FROM emblit WHERE id = 1;").await,
+            vec![vec!["[7,8,9]".to_string()]]
+        );
+        // A multi-row INSERT with one bad row is rejected as a whole.
+        assert!(e
+            .execute("INSERT INTO emblit VALUES (3, '[1,2,3]'), (4, '[1,2]');")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT COUNT(*) FROM emblit;").await,
+            vec![vec!["2".to_string()]]
+        );
+        // The reported single-column table forms.
+        e.execute("CREATE TABLE emb1 (e EMBEDDING(FLOAT, 3));")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("INSERT INTO emb1 VALUES ('[1,nope,3]');")
+            .await
+            .is_err());
+        assert!(e
+            .execute("INSERT INTO emb1 (e) VALUES ('[1,2]');")
+            .await
+            .is_err());
+        e.execute("INSERT INTO emb1 VALUES ('[1,2,3]');")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT e FROM emb1;").await,
+            vec![vec!["[1,2,3]".to_string()]]
+        );
+        e.execute("CREATE TABLE emb2 (id INT, e EMBEDDING(FLOAT, 2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO emb2 VALUES (1, '[1,2]');")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("UPDATE emb2 SET e = '[1,2,3]' WHERE id = 1;")
+            .await
+            .is_err());
+        assert!(e
+            .execute("UPDATE emb2 SET e = '[1,nope]' WHERE id = 1;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT e FROM emb2;").await,
+            vec![vec!["[1,2]".to_string()]]
+        );
+    }
+
+    /// JSON functions and `CAST(... AS JSON)` still see an embedding's
+    /// `[a,b,c]` text through SQL, not NULL.
+    #[tokio::test]
+    async fn json_functions_read_embedding_columns() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE jv (id INT, v EMBEDDING(FLOAT, 3));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO jv VALUES (1, [1.0, 2.0, 3.0]);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT JSON_EXTRACT_INT(v, '$[1]') FROM jv;").await,
+            vec![vec!["2".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT JSON_EXISTS_PATH(v, '$[2]') FROM jv;").await,
+            vec![vec!["true".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT JSON_CONTAINS(v, '2') FROM jv;").await,
+            vec![vec!["true".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT CAST(v AS JSON) FROM jv;").await,
+            vec![vec!["[1,2,3]".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT PARSE_JSON(v) FROM jv;").await,
+            vec![vec!["[1,2,3]".to_string()]]
+        );
+    }
+
+    /// ORDER BY an expression key (which takes the row-materialised fallback)
+    /// keeps NULLS FIRST ascending and NULLS LAST descending.
+    #[tokio::test]
+    async fn order_by_expression_key_keeps_null_ordering() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ordex (id INT, x INT);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ordex VALUES (1, 10), (2, NULL), (3, 5);")
+            .await
+            .unwrap();
+        // `ORDER BY <alias>` over an expression is the fallback path: the key
+        // is materialised as `Value`s rather than read from a column buffer.
+        assert_eq!(
+            rows(&e, "SELECT id, x + 0 AS y FROM ordex ORDER BY y;").await,
+            vec![
+                vec!["2".to_string(), "null".to_string()],
+                vec!["3".to_string(), "5".to_string()],
+                vec!["1".to_string(), "10".to_string()],
+            ]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id, x + 0 AS y FROM ordex ORDER BY y DESC;").await,
+            vec![
+                vec!["1".to_string(), "10".to_string()],
+                vec!["3".to_string(), "5".to_string()],
+                vec!["2".to_string(), "null".to_string()],
+            ]
+        );
+    }
+
+    /// ORDER BY an embedding column keeps the row path's NULL rules:
+    /// NULLS FIRST ascending, NULLS LAST descending.
+    #[tokio::test]
+    async fn order_by_nullable_embedding_keeps_null_ordering() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ordemb (id INT, v EMBEDDING(FLOAT, 2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ordemb VALUES (1, [1.0, 2.0]), (2, NULL), (3, [0.5, 0.5]);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM ordemb ORDER BY v;").await,
+            vec![
+                vec!["2".to_string()],
+                vec!["3".to_string()],
+                vec!["1".to_string()],
+            ]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM ordemb ORDER BY v DESC;").await,
+            vec![
+                vec!["1".to_string()],
+                vec!["3".to_string()],
+                vec!["2".to_string()],
+            ]
+        );
+    }
+
+    /// UNNEST over `ARRAY(EMBEDDING(...))` yields typed embedding elements,
+    /// not the rendered text (the serializer would mark text cells NULL).
+    #[tokio::test]
+    async fn unnest_array_of_embeddings_yields_typed_embedding_values() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE unnemb (id INT, c ARRAY(EMBEDDING(FLOAT, 2)));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO unnemb VALUES (1, [[1.0, 2.0], [3.0, 4.0]]);")
+            .await
+            .unwrap();
+        let results = e.execute("SELECT UNNEST(c) FROM unnemb;").await.unwrap();
+        let mut checked = 0;
+        for r in &results {
+            if let QueryResult::Rows { rows, .. } = r {
+                for row in rows.rows() {
+                    assert_eq!(row.len(), 1);
+                    assert!(
+                        matches!(row[0], Value::Embedding { .. }),
+                        "expected a typed embedding, got {:?}",
+                        row[0]
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2);
+    }
+
     #[tokio::test]
     async fn multi_row_insert() {
         let dir = tempdir().unwrap();
@@ -8084,6 +8551,71 @@ mod tests {
             QueryResult::Rows { rows, .. } => assert_eq!(rows.len(), 4),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// CSV export quotes embeddings so `COPY FROM` does not split `[a,b,c]`.
+    #[tokio::test]
+    async fn copy_to_csv_quotes_embedding_for_reimport() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ex_vec (c1 INT, c2 EMBEDDING(INT, 3));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ex_vec VALUES (1, [2,3,4]), (5, [6,7,8]);")
+            .await
+            .unwrap();
+        let csv = dir.path().join("export.csv");
+        e.execute(&format!(
+            "COPY ex_vec TO '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("\"[2,3,4]\""), "{text}");
+
+        e.execute("CREATE TABLE ex_vec2 (c1 INT, c2 EMBEDDING(INT, 3));")
+            .await
+            .unwrap();
+        let reimported = e
+            .execute(&format!(
+                "COPY ex_vec2 FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                csv.display()
+            ))
+            .await;
+        assert!(reimported.is_ok(), "{reimported:?}");
+        assert_eq!(e.row_count("ex_vec2").unwrap(), 2);
+    }
+
+    /// Reference type switch: dim-1 vector still quoted, JSON quotes
+    /// doubled, plain VARCHAR raw.
+    #[tokio::test]
+    async fn copy_to_csv_quotes_by_column_type() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE ex_types (c1 INT, c2 EMBEDDING(INT, 1), \
+             c3 VARCHAR, c4 JSON);",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO ex_types VALUES (1, [2], 'a,b', '{\"a\":\"b\"}');")
+            .await
+            .unwrap();
+        let csv = dir.path().join("types.csv");
+        e.execute(&format!(
+            "COPY ex_types TO '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.trim_end(), r#"1,"[2]",a,b,"{""a"":""b""}""#, "{text}");
     }
 
     #[tokio::test]

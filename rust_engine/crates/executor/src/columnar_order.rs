@@ -65,6 +65,12 @@ pub(crate) enum SortKey<'a> {
         text: &'a Utf8Column,
         valid: &'a Bitmap,
     },
+    /// Rendered text per row: the row path compares embeddings by
+    /// `to_slt_string`, and pre-rendering avoids re-formatting per comparison.
+    Embedding {
+        rendered: Vec<String>,
+        valid: &'a Bitmap,
+    },
 }
 
 impl SortKey<'_> {
@@ -99,6 +105,7 @@ impl SortKey<'_> {
                 .unwrap_or_else(|| values[a].to_string().cmp(&values[b].to_string())),
             SortKey::Bool { values, .. } => values[a].cmp(&values[b]),
             SortKey::Utf8 { text, .. } => text.get(a).cmp(text.get(b)),
+            SortKey::Embedding { rendered, .. } => rendered[a].cmp(&rendered[b]),
         }
     }
 
@@ -109,7 +116,8 @@ impl SortKey<'_> {
             | SortKey::Int64 { valid, .. }
             | SortKey::Float64 { valid, .. }
             | SortKey::Bool { valid, .. }
-            | SortKey::Utf8 { valid, .. } => valid.get(i),
+            | SortKey::Utf8 { valid, .. }
+            | SortKey::Embedding { valid, .. } => valid.get(i),
         }
     }
 }
@@ -130,6 +138,32 @@ pub(crate) fn sort_key<'a>(
         ColumnData::Float64 { values, valid } => Some(SortKey::Float64 { values, valid }),
         ColumnData::Bool { values, valid } => Some(SortKey::Bool { values, valid }),
         ColumnData::Utf8 { text, valid } => Some(SortKey::Utf8 { text, valid }),
+        ColumnData::Embedding {
+            dimension,
+            element_type,
+            data,
+            valid,
+        } => {
+            let width = crate::columnar::embedding_row_width(*dimension, *element_type);
+            let rows = valid.len().max(data.len().checked_div(width).unwrap_or(0));
+            let mut rendered = Vec::with_capacity(rows);
+            for i in 0..rows {
+                let at = i.saturating_mul(width);
+                if width == 0 || at + width > data.len() {
+                    rendered.push(String::new());
+                } else {
+                    rendered.push(
+                        expression::Value::Embedding {
+                            dimension: *dimension,
+                            element_type: *element_type,
+                            bytes: data[at..at + width].to_vec(),
+                        }
+                        .to_slt_string(),
+                    );
+                }
+            }
+            Some(SortKey::Embedding { rendered, valid })
+        }
         // No type yet, so no key: the caller's row path decides (it will answer
         // "everything is NULL").
         ColumnData::Empty { .. } => None,
@@ -254,6 +288,30 @@ mod tests {
         assert_eq!(order, vec![1, 2, 0, 3, 4]);
         let equal = rows[3][0].partial_cmp_value(&rows[4][0]);
         assert_eq!(equal, Some(Ordering::Equal), "the row path ties them");
+    }
+
+    /// Embedding keys order like the row path, including NULL placement.
+    #[test]
+    fn embedding_key_orders_nulls_like_the_row_path() {
+        let emb = |v: [f32; 2]| Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        let rows = vec![
+            vec![Value::Int(1), emb([1.0, 2.0])],
+            vec![Value::Int(2), Value::Null],
+            vec![Value::Int(3), emb([0.5, 0.5])],
+        ];
+        for keys in [vec![(1usize, true)], vec![(1, false)]] {
+            assert_eq!(
+                columnar_order(&rows, &keys),
+                row_path_order(&rows, &keys),
+                "keys {keys:?}"
+            );
+        }
+        assert_eq!(columnar_order(&rows, &[(1, true)]), vec![1, 2, 0]);
+        assert_eq!(columnar_order(&rows, &[(1, false)]), vec![0, 2, 1]);
     }
 
     /// An expression key is not read here: the caller keeps the row path.
