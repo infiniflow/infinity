@@ -5747,6 +5747,130 @@ mod tests {
         assert_eq!(rows, vec![vec!["a".to_string()]]);
     }
 
+    #[tokio::test]
+    async fn match_tensor_fusion_budget_handles_l2_distance_children() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dl (id INT, v VECTOR(FLOAT,2), t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dl VALUES (1, [0.0,0.0], [[1.0,0.0]]), (2, [10.0,0.0], [[2.0,0.0]]), (3, [100.0,0.0], [[100.0,0.0]]);")
+            .await
+            .unwrap();
+
+        // Distance 0 row is closest to the L2 query. With budget_rerank=true and
+        // default alpha, coarse scores become -d = [-0, -100, -900...]: alpha keeps
+        // only s >= 0 (the d=0 row). Old code sorted raw distances descending,
+        // putting the farthest row first.
+        let default_alpha = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1;budget_rerank=true')",
+        )
+        .await;
+        assert_eq!(
+            default_alpha,
+            vec![vec!["1".to_string()]],
+            "got {default_alpha:?}"
+        );
+
+        // k_candidates=1 must keep the nearest L2 row, not the farthest (row 3).
+        let capped_one = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1;budget_rerank=true;k_candidates=1')",
+        )
+        .await;
+        assert_eq!(
+            capped_one,
+            vec![vec!["1".to_string()]],
+            "got {capped_one:?}"
+        );
+
+        // Exact budget_rerank=false still ignores coarse distance and picks highest MaxSim (row 3).
+        let exact = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1')",
+        )
+        .await;
+        assert_eq!(exact, vec![vec!["3".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_fallback_scores_respect_materialization_budget() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fbud (title VARCHAR, t TENSORARRAY(BIT, 8));")
+            .await
+            .unwrap();
+        let vals: Vec<String> = (0..60)
+            .map(|i| format!("('r{i}', [[[1,0,0,0,0,0,0,0]],[[0,0,0,0,0,0,0,1]]])"))
+            .collect();
+        e.execute(&format!("INSERT INTO fbud VALUES {};", vals.join(",")))
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let row_ids: Vec<i64> = e
+            .fetch_rows_with_ids("fbud")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _)| seq as i64)
+            .collect();
+        let candidates: Vec<(i64, f64, Vec<Value>)> = row_ids
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    1.0,
+                    vec![Value::Str("t".into()), Value::Float(0.0), Value::Int(id)],
+                )
+            })
+            .collect();
+        let columns = vec![
+            "title".to_string(),
+            "#_score".to_string(),
+            "#_row_id".to_string(),
+        ];
+        let opt = |key: &str| -> Option<String> {
+            match key {
+                "column_name" => Some("t".into()),
+                "search_tensor" => Some("[[1.0,0,0,0,0,0,0,0]]".into()),
+                "tensor_data_type" => Some("float".into()),
+                "topn" => Some("10".to_string()),
+                _ => None,
+            }
+        };
+
+        let ok_budget = Arc::new(std::sync::Mutex::new(Materialization::new(
+            16 * 1024 * 1024,
+        )));
+        let ok = materialization::scope(ok_budget, async {
+            e.run_match_tensor_stage("fbud", &opt, candidates.clone(), &columns)
+        })
+        .await;
+        assert!(
+            ok.is_ok() && ok.unwrap().len() == 10,
+            "generous budget must succeed"
+        );
+
+        let tight_budget = Arc::new(std::sync::Mutex::new(Materialization::new(4 * 1024)));
+        let tight = materialization::scope(tight_budget, async {
+            e.run_match_tensor_stage("fbud", &opt, candidates, &columns)
+        })
+        .await;
+        assert!(
+            matches!(tight, Err(Error::ResourceLimit(_))),
+            "fallback per-candidate parsing must charge the request budget, got {tight:?}"
+        );
+    }
+
     /// `filter_fulltext` and `MATCH TEXT` must answer the same rows.
     ///
     /// They are two front ends onto one index, and the reference makes them

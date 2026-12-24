@@ -12055,11 +12055,24 @@ impl Engine {
                         if seen.contains_key(id) {
                             continue;
                         }
-                        let sc = row_score(r);
-                        let values =
-                            Self::fusion_make_values(r, &out_positions, columns, *id, sc, sc, -sc);
+                        // `match_is_min_heap` is true for similarities and false for
+                        // distances (L2/Hamming). Budget selection sorts and applies
+                        // alpha on maximize scores, so convert distance `d` to `-d`:
+                        // descending `-d` is nearest-first and `s_k - |s_k|*alpha`
+                        // becomes `d <= d_k * (1 + alpha)` for non-negative distances.
+                        let raw = row_score(r);
+                        let coarse = if min_heap[0] { raw } else { -raw };
+                        let values = Self::fusion_make_values(
+                            r,
+                            &out_positions,
+                            columns,
+                            *id,
+                            raw,
+                            raw,
+                            -raw,
+                        );
                         seen.insert(*id, candidates.len());
-                        candidates.push((*id, sc, values));
+                        candidates.push((*id, coarse, values));
                     }
                 } else {
                     // Multi-branch first stage: scores have different scales (BM25 vs IP).
@@ -12282,7 +12295,7 @@ impl Engine {
     ///   `beta` consecutive candidates fail to enter the top-`topn` heap; `0` disables early exit.
     /// - `k_candidates` (usize, default 0 = uncapped beyond upstream): hard cap on the
     ///   coarse-ordered candidate pool before `alpha`/rerank.
-    fn run_match_tensor_stage(
+    pub(crate) fn run_match_tensor_stage(
         &self,
         table: &str,
         opt: &impl Fn(&str) -> Option<String>,
@@ -12428,6 +12441,7 @@ impl Engine {
                 let pairs = self.fetch_some_rows_with_ids_wanted(table, &seqs, Some(&[col_idx]))?;
                 let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
                 let mut out = HashMap::with_capacity(ids.len());
+                let query_values: usize = q_f64.iter().map(Vec::len).sum();
                 for &id in ids {
                     if let Some(row) = by_id.remove(&(id as usize)) {
                         if let Some(cell_val) = row.get(col_idx) {
@@ -12435,6 +12449,18 @@ impl Engine {
                                 Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
                                 v => std::borrow::Cow::Owned(v.to_slt_string()),
                             };
+                            if materialization::active() {
+                                let values = cell.split([',', '[', ']', ' ', '\t', '\n']).count();
+                                materialization::reserve_elements::<(f64, [f32; 2])>(values)?;
+                                let groups =
+                                    cell.bytes().filter(|byte| *byte == b']').count().max(1);
+                                materialization::reserve_elements::<(Vec<f64>, Vec<f32>, String)>(
+                                    groups,
+                                )?;
+                                materialization::reserve_elements::<[f32; 2]>(query_values)?;
+                                materialization::reserve_elements::<Vec<f32>>(q_f64.len())?;
+                                materialization::reserve_elements::<u8>(cell.len())?;
+                            }
                             out.insert(
                                 id,
                                 tensor_score(&q_f64, &cell, col_elem, qry_elem, tensor_array),
