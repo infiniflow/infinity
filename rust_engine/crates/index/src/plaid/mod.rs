@@ -24,7 +24,7 @@ pub mod merger;
 pub mod quantizer;
 
 pub use centroids::PlaidGlobalCentroids;
-pub use index::{Bitmask, PlaidIndex, PlaidQueryResult};
+pub use index::{Bitmask, PlaidGatherConfig, PlaidIndex, PlaidQueryResult};
 pub use merger::{
     MergeProgress, PlaidIndexDiskMerger, PlaidMergeManifest, PlaidMergeManifestChunk,
     PlaidMergeSizeInfo,

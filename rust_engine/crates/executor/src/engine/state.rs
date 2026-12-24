@@ -198,16 +198,6 @@ pub(crate) fn rank_features_bonus(cell: &str, tags: &[(String, f64)]) -> f64 {
     sum
 }
 
-/// Overwrites a search-result row's hidden `#_score` column.
-///
-/// `#_row_id` is the last hidden column (`column_cnt_ - 1` in the reference's
-/// `BindingRemapper`), so the score is the one before it.
-pub(crate) fn set_score(row: &mut [Value], score: f64) {
-    if let Some(score_cell) = row.iter_mut().rev().nth(1) {
-        *score_cell = Value::Float(score);
-    }
-}
-
 /// Reads a search-result row's hidden `#_score` column, one before the row id.
 pub(crate) fn row_score(row: &[Value]) -> f64 {
     match row.iter().rev().nth(1) {
@@ -4750,6 +4740,13 @@ pub(crate) struct PlaidSearchOptions {
     pub(crate) centroid_score_threshold: f32,
     pub(crate) n_doc_to_score: usize,
     pub(crate) n_full_scores: usize,
+    /// rust_engine extension (`plaid_gather=true`): Gather posting-list coarse scoring
+    /// instead of `approximate_score`. Off by default so default SQL stays C++-identical.
+    pub(crate) gather: bool,
+    /// `plaid_gather_pool` (`0` = auto): Gather shortlist size passed to `ExactScorer`.
+    pub(crate) gather_pool: usize,
+    /// `plaid_gather_alpha` (`0` = off): relative Gather coarse-score threshold.
+    pub(crate) gather_alpha: f32,
 }
 
 impl PlaidSearchOptions {
@@ -4766,6 +4763,9 @@ impl PlaidSearchOptions {
             centroid_score_threshold: -0.1,
             n_doc_to_score: topn.max(1) * 100,
             n_full_scores: topn.max(1) * 10,
+            gather: false,
+            gather_pool: 0,
+            gather_alpha: 0.0,
         }
     }
 }
@@ -4804,6 +4804,26 @@ pub(crate) fn plaid_search_options(
         .filter(|v| *v >= topn && *v <= options.n_doc_to_score)
     {
         options.n_full_scores = v;
+    }
+    if let Some(v) = lookup("plaid_gather") {
+        options.gather = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+    }
+    // Gather probes per query token (unlike PLAID's shared probe set), so its sweet
+    // spot for n_ivf_probe is wider than PLAID's 8; keep an explicit override.
+    if options.gather && lookup("plaid_n_ivf_probe").is_none() {
+        options.n_ivf_probe = 32;
+    }
+    if let Some(v) = lookup("plaid_gather_pool")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+    {
+        options.gather_pool = v;
+    }
+    if let Some(v) = lookup("plaid_gather_alpha")
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| *v >= 0.0)
+    {
+        options.gather_alpha = v;
     }
     options
 }
@@ -5485,7 +5505,44 @@ impl MultiVectorIndex {
         let topn = k.max(1);
         let n_doc = plaid.n_doc_to_score.max(topn);
         let n_full = plaid.n_full_scores.clamp(topn, n_doc);
+        let has_exact = exact.is_some();
         let search_plaid = |index: &index::plaid::PlaidIndex, mask: &index::plaid::Bitmask| {
+            if plaid.gather {
+                // Gather mode returns a coarse-ranked pool to the column's `ExactScorer`
+                // (which runs below on all collected hits) instead of narrowing to `topn`
+                // with PLAID's residual codes first. Without an `ExactScorer` (index-only
+                // callers), fall back to PLAID's residual rerank over the Gather scores.
+                let pool = if has_exact {
+                    if plaid.gather_pool > 0 {
+                        plaid.gather_pool.max(topn)
+                    } else {
+                        topn.saturating_mul(25)
+                            .clamp(500, 2000)
+                            .min(n_doc)
+                            .max(topn)
+                    }
+                } else {
+                    topn
+                };
+                let cfg = index::plaid::PlaidGatherConfig {
+                    n_ivf_probe: plaid.n_ivf_probe,
+                    top_n: pool,
+                    alpha: plaid.gather_alpha,
+                    alpha_k: topn,
+                    residual_rerank: !has_exact,
+                    n_full_scores: n_full,
+                };
+                if materialization::active() {
+                    return index.search_gather_bounded(
+                        &flat,
+                        query.len(),
+                        mask,
+                        cfg,
+                        materialization::reserve,
+                    );
+                }
+                return Ok(index.search_gather(&flat, query.len(), mask, cfg));
+            }
             if materialization::active() {
                 index.search_with_bitmask_bounded(
                     &flat,

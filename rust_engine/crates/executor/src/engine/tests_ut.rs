@@ -5588,6 +5588,289 @@ mod tests {
         );
     }
 
+    #[test]
+    fn budget_rerank_select_stops_early_and_prunes_by_alpha() {
+        use crate::statements::budget_rerank_select;
+        use std::cell::RefCell;
+        // Coarse scores descend from 200 to 1. Rerank score equals coarse score,
+        // so budgeted rerank must return the exact same top-5 while touching far
+        // fewer candidates.
+        let coarse: Vec<(i64, f64)> = (1..=200).rev().map(|v| (v, v as f64)).collect();
+        let exact_calls = RefCell::new(0usize);
+        let exact = budget_rerank_select(coarse.clone(), 5, 0.0, 0, |ids| {
+            *exact_calls.borrow_mut() += ids.len();
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(exact.len(), 5);
+        assert_eq!(*exact_calls.borrow(), 200);
+
+        let budget_calls = RefCell::new(0usize);
+        let budget = budget_rerank_select(coarse, 5, 0.2, 10, |ids| {
+            *budget_calls.borrow_mut() += ids.len();
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(budget, exact);
+        assert!(
+            *budget_calls.borrow() < 40,
+            "budget rerank touched {} of 200 candidates",
+            *budget_calls.borrow()
+        );
+
+        // Alpha pruning: topn=2 reference score is 10, alpha=0.1 -> threshold 9.0.
+        let seen = RefCell::new(Vec::new());
+        let cands = vec![(1, 10.0), (2, 10.0), (3, 9.5), (4, 8.9)];
+        let out = budget_rerank_select(cands, 2, 0.1, 0, |ids| {
+            seen.borrow_mut().extend_from_slice(ids);
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(seen.into_inner(), vec![1, 2, 3]);
+        assert_eq!(out, vec![(3, 3.0), (2, 2.0)]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_chain_runs_every_stage() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fc (title VARCHAR, t TENSOR(FLOAT,2), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fc_ft ON fc (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fc VALUES ('r1', [[10,0]], 'off'), ('r2', [[0,1]], 'off'), ('r3', [[20,0]], 'other');")
+            .await
+            .unwrap();
+        // Stage 1: BM25 finds r1 and r2. FUSION('rrf', 'topn=1') must cut the
+        // candidate set to ONE row before stage 2's match_tensor sees it.
+        let rows = rows(
+            &e,
+            "SELECT title FROM fc SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('rrf', 'topn=1'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[0.0, 1.0]];tensor_data_type=float;match_method=MaxSim;topn=5');",
+        )
+        .await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "chained match_tensor must only see the previous stage's topn=1 output, got {rows:?}"
+        );
+
+        // Non-first fusion with a method other than match_tensor is rejected (C++ parity).
+        let bad_chain = e.execute(
+            "SELECT title FROM fc SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];match_method=MaxSim;topn=2'), \
+             FUSION('rrf', 'topn=2');",
+        )
+        .await;
+        assert!(bad_chain.is_err());
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_budget_param_matches_exact_on_index_scores() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fb (id INT, t TENSOR(FLOAT,2), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fb_ft ON fb (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fb_p ON fb (t) USING PLAID;")
+            .await
+            .unwrap();
+        let mut vals = Vec::new();
+        for i in 0..64 {
+            vals.push(format!("({i}, [[{i}, 1]], 'off')"));
+        }
+        e.execute(&format!("INSERT INTO fb VALUES {};", vals.join(",")))
+            .await
+            .unwrap();
+
+        let exact = rows(
+            &e,
+            "SELECT id, SCORE() FROM fb SEARCH MATCH TENSOR (t, [[1.0, 0.0]], 'float', 'maxsim', 'topn=64'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=5');",
+        )
+        .await;
+        let budget = rows(
+            &e,
+            "SELECT id, SCORE() FROM fb SEARCH MATCH TENSOR (t, [[1.0, 0.0]], 'float', 'maxsim', 'topn=64'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=5;budget_rerank=true;alpha=0.2;beta=10');",
+        )
+        .await;
+        assert_eq!(budget, exact);
+
+        // Invalid match_method and invalid boolean are rejected.
+        for params in [
+            "column_name=t;search_tensor=[[1.0,0.0]];match_method=dot;topn=2",
+            "column_name=t;search_tensor=[[1.0,0.0]];match_method=MaxSim;topn=2;budget_rerank=maybe",
+        ] {
+            let sql = format!(
+                "SELECT id FROM fb SEARCH MATCH TENSOR (t, [[1.0,0.0]], 'float', 'maxsim', 'topn=4'), \
+                 FUSION('match_tensor', '{params}');"
+            );
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "expected error for {params}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_tensorarray_uses_fallback() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fta (title VARCHAR, t TENSORARRAY(BIT, 4), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fta_ft ON fta (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fta VALUES ('a', [[[1,0,0,0],[1,0,0,0]]], 'off'), ('b', [[[0,1,0,0]]], 'off');")
+            .await
+            .unwrap();
+        let rows = rows(
+            &e,
+            "SELECT title FROM fta SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0, 0.0, 0.0, 0.0]];tensor_data_type=float;match_method=MaxSim;topn=1');",
+        )
+        .await;
+        assert_eq!(rows, vec![vec!["a".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_budget_handles_l2_distance_children() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dl (id INT, v VECTOR(FLOAT,2), t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dl VALUES (1, [0.0,0.0], [[1.0,0.0]]), (2, [10.0,0.0], [[2.0,0.0]]), (3, [100.0,0.0], [[100.0,0.0]]);")
+            .await
+            .unwrap();
+
+        // Distance 0 row is closest to the L2 query. With budget_rerank=true and
+        // default alpha, coarse scores become -d = [-0, -100, -900...]: alpha keeps
+        // only s >= 0 (the d=0 row). Old code sorted raw distances descending,
+        // putting the farthest row first.
+        let default_alpha = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1;budget_rerank=true')",
+        )
+        .await;
+        assert_eq!(
+            default_alpha,
+            vec![vec!["1".to_string()]],
+            "got {default_alpha:?}"
+        );
+
+        // k_candidates=1 must keep the nearest L2 row, not the farthest (row 3).
+        let capped_one = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1;budget_rerank=true;k_candidates=1')",
+        )
+        .await;
+        assert_eq!(
+            capped_one,
+            vec![vec!["1".to_string()]],
+            "got {capped_one:?}"
+        );
+
+        // Exact budget_rerank=false still ignores coarse distance and picks highest MaxSim (row 3).
+        let exact = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1')",
+        )
+        .await;
+        assert_eq!(exact, vec![vec!["3".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_fallback_scores_respect_materialization_budget() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fbud (title VARCHAR, t TENSORARRAY(BIT, 8));")
+            .await
+            .unwrap();
+        let vals: Vec<String> = (0..60)
+            .map(|i| format!("('r{i}', [[[1,0,0,0,0,0,0,0]],[[0,0,0,0,0,0,0,1]]])"))
+            .collect();
+        e.execute(&format!("INSERT INTO fbud VALUES {};", vals.join(",")))
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let row_ids: Vec<i64> = e
+            .fetch_rows_with_ids("fbud")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _)| seq as i64)
+            .collect();
+        let candidates: Vec<(i64, f64, Vec<Value>)> = row_ids
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    1.0,
+                    vec![Value::Str("t".into()), Value::Float(0.0), Value::Int(id)],
+                )
+            })
+            .collect();
+        let columns = vec![
+            "title".to_string(),
+            "#_score".to_string(),
+            "#_row_id".to_string(),
+        ];
+        let opt = |key: &str| -> Option<String> {
+            match key {
+                "column_name" => Some("t".into()),
+                "search_tensor" => Some("[[1.0,0,0,0,0,0,0,0]]".into()),
+                "tensor_data_type" => Some("float".into()),
+                "topn" => Some("10".to_string()),
+                _ => None,
+            }
+        };
+
+        let ok_budget = Arc::new(std::sync::Mutex::new(Materialization::new(
+            16 * 1024 * 1024,
+        )));
+        let ok = materialization::scope(ok_budget, async {
+            e.run_match_tensor_stage("fbud", &opt, candidates.clone(), &columns)
+        })
+        .await;
+        assert!(
+            ok.is_ok() && ok.unwrap().len() == 10,
+            "generous budget must succeed"
+        );
+
+        let tight_budget = Arc::new(std::sync::Mutex::new(Materialization::new(4 * 1024)));
+        let tight = materialization::scope(tight_budget, async {
+            e.run_match_tensor_stage("fbud", &opt, candidates, &columns)
+        })
+        .await;
+        assert!(
+            matches!(tight, Err(Error::ResourceLimit(_))),
+            "fallback per-candidate parsing must charge the request budget, got {tight:?}"
+        );
+    }
+
     /// `filter_fulltext` and `MATCH TEXT` must answer the same rows.
     ///
     /// They are two front ends onto one index, and the reference makes them
@@ -10790,6 +11073,102 @@ mod tests {
         assert_eq!(rows(&e, query).await.len(), 3);
     }
 
+    #[tokio::test]
+    async fn plaid_gather_option_scores_from_column_and_honours_filters() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pgt (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut values = Vec::new();
+        let mut docs = Vec::new();
+        for i in 0..400 {
+            let a = ((i * 37) % 101) as f32 * 0.013 - 0.4;
+            let b = ((i * 53) % 97) as f32 * 0.017 + 0.2;
+            let c = ((i * 29) % 89) as f32 * 0.011 - 0.3;
+            let d = ((i * 71) % 83) as f32 * 0.019 + 0.1;
+            docs.push(vec![
+                [a, b, c, d],
+                [a * 0.5 + 0.1, b - 0.2, c + 0.3, d - 0.1],
+            ]);
+            let toks: Vec<String> = docs[i]
+                .iter()
+                .map(|t| format!("[{},{},{},{}]", t[0], t[1], t[2], t[3]))
+                .collect();
+            values.push(format!("({i}, [{}])", toks.join(",")));
+        }
+        e.execute(&format!("INSERT INTO pgt VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX pgt_p ON pgt (t) USING PLAID WITH (n_centroids = 8, nbits = 4);")
+            .await
+            .unwrap();
+
+        let qv = [0.21f32, -0.17, 0.33, 0.09];
+        let mut exact_all: Vec<(usize, f32)> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, doc)| {
+                let best = doc
+                    .iter()
+                    .map(|t| qv.iter().zip(t.iter()).map(|(a, b)| a * b).sum::<f32>())
+                    .fold(f32::MIN, f32::max);
+                (i, best)
+            })
+            .collect();
+        exact_all.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let out = rows(
+            &e,
+            "SELECT id, ROUND(SCORE(), 4) FROM pgt SEARCH MATCH TENSOR \
+             (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', \
+              'topn=10;plaid_gather=true;plaid_n_ivf_probe=64;plaid_gather_pool=500');",
+        )
+        .await;
+        assert_eq!(out.len(), 10);
+        let want: Vec<String> = exact_all[..10].iter().map(|x| x.0.to_string()).collect();
+        let got: Vec<String> = out.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            got, want,
+            "full-probe Gather + pool ExactScorer must match brute-force MaxSim"
+        );
+
+        // Filter bitmask is applied inside Gather's posting walk.
+        let filtered = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR \
+             (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', \
+              'topn=10;plaid_gather=true;plaid_n_ivf_probe=64;plaid_gather_pool=500;filter=id < 100');",
+        )
+        .await;
+        let want_f: Vec<String> = exact_all
+            .iter()
+            .filter(|x| x.0 < 100)
+            .take(10)
+            .map(|x| x.0.to_string())
+            .collect();
+        assert_eq!(
+            filtered.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+            want_f
+        );
+
+        // Default pool formula (no plaid_gather_pool) and classic PLAID both answer 10 rows.
+        let g_def = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', 'topn=10;plaid_gather=true');",
+        )
+        .await;
+        assert_eq!(g_def.len(), 10);
+        let classic = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', 'topn=10');",
+        )
+        .await;
+        assert_eq!(classic.len(), 10);
+    }
+
     /// A chunk written after a delete covers only the live rows. The restored
     /// row list has to be that same live population, or the document count
     /// never matches `doc_num()` and every reopen retrains the index.
@@ -10910,6 +11289,31 @@ mod tests {
         );
         assert_eq!(rejected.n_doc_to_score, 500);
         assert_eq!(rejected.n_full_scores, 50);
+
+        // Gather defaults are off, and when enabled pick Gather-tuned nprobe/pool
+        // unless the caller overrides them explicitly.
+        let default_opts = crate::engine::state::plaid_search_options(|_| None, 10);
+        assert!(!default_opts.gather);
+        assert_eq!(default_opts.n_ivf_probe, 8);
+        let gather_on = crate::engine::state::plaid_search_options(
+            |k| (k == "plaid_gather").then(|| "true".to_string()),
+            10,
+        );
+        assert!(gather_on.gather);
+        assert_eq!(gather_on.n_ivf_probe, 32);
+        let gather_custom = crate::engine::state::plaid_search_options(
+            |k| match k {
+                "plaid_gather" => Some("true".to_string()),
+                "plaid_n_ivf_probe" => Some("20".to_string()),
+                "plaid_gather_pool" => Some("300".to_string()),
+                "plaid_gather_alpha" => Some("0.1".to_string()),
+                _ => None,
+            },
+            10,
+        );
+        assert_eq!(gather_custom.n_ivf_probe, 20);
+        assert_eq!(gather_custom.gather_pool, 300);
+        assert!((gather_custom.gather_alpha - 0.1).abs() < 1e-6);
     }
 
     /// A row whose tensor is NULL must not make the multi-vector index look

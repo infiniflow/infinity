@@ -11988,49 +11988,78 @@ impl Engine {
         hidden: Vec<String>,
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        let method = s
-            .fusion
-            .clone()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let params = s.fusion_params.clone().unwrap_or_default();
-        let opt = |key: &str| -> Option<String> {
-            params
-                .split(';')
-                .filter_map(|p| p.split_once('='))
-                .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-                .map(|(_, v)| v.trim().to_string())
+        let chain: Vec<(String, String)> = if !s.fusions.is_empty() {
+            s.fusions.clone()
+        } else if let Some(name) = &s.fusion {
+            vec![(name.clone(), s.fusion_params.clone().unwrap_or_default())]
+        } else {
+            vec![(String::new(), String::new())]
         };
+        let first_method = chain[0].0.trim().to_ascii_lowercase();
+        // Mirrors C++ PhysicalFusion::ExecuteNotFirstOp: after a fusion only
+        // `match_tensor` is accepted, and it consumes the previous fusion's output.
+        for (m, _) in chain.iter().skip(1) {
+            if !m.trim().eq_ignore_ascii_case("match_tensor") {
+                return Err(Error::Invalid(format!(
+                    "FUSION('{m}') cannot follow another FUSION; only FUSION('match_tensor', ...) is supported after a fusion"
+                )));
+            }
+        }
+
+        let first_params = chain[0].1.as_str();
+        // A Float32 TENSOR/MULTIVECTOR column is scored straight from the block
+        // outlines by `self.tensor_scores` (block-grouped + SIMD f32), so child
+        // searches must not materialise its values as text. Only fallback types
+        // (TENSORARRAY / non-Float32 elements) need the cell in child rows.
+        let need_tensor_cell = if first_method == "match_tensor" {
+            let column = fusion_param(first_params, "column_name").unwrap_or_default();
+            let schema = self.table_schema(table)?;
+            let types = self.column_types(table)?;
+            let idx = schema
+                .iter()
+                .position(|c| *c == column)
+                .ok_or_else(|| Error::Invalid(format!("no column '{column}' for match_tensor")))?;
+            let type_text = types.get(idx).map(String::as_str).unwrap_or("");
+            let tensor_array = type_text.to_ascii_uppercase().starts_with("TENSORARRAY");
+            tensor_array || tensor_elem_type(type_text) != ElemType::Float32
+        } else {
+            false
+        };
+
+        let mut child_columns = columns.to_vec();
+        if first_method == "match_tensor" && need_tensor_cell {
+            if let Some(col) = fusion_param(first_params, "column_name") {
+                if !col.is_empty() && !child_columns.contains(&col) {
+                    child_columns.push(col);
+                }
+            }
+        }
+        for extra in ["#_score", "#_row_id"] {
+            if !child_columns.iter().any(|c| c == extra) {
+                child_columns.push(extra.to_string());
+            }
+        }
+        materialization::reserve_elements::<String>(child_columns.len())?;
+        let child_table_columns: Vec<String> = child_columns
+            .iter()
+            .filter(|c| !crate::is_search_hidden(c))
+            .cloned()
+            .collect();
+        let out_positions: Vec<usize> = columns
+            .iter()
+            .filter(|c| !crate::is_search_hidden(c))
+            .map(|col| {
+                child_table_columns
+                    .iter()
+                    .position(|cc| cc == col)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("fusion column '{col}' missing from child"))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let num_children = s.matches.len();
         materialization::reserve_elements::<(Vec<Vec<Value>>, bool)>(num_children)?;
-        // `match_tensor` reranks by a tensor column that the projection need not
-        // name: the sub-searches have to carry it, so their rows are read in
-        // `columns` plus that column and cut back afterwards.
-        let tensor_column = (method == "match_tensor")
-            .then(|| opt("column_name"))
-            .flatten()
-            .filter(|c| !columns.iter().any(|x| x == c));
-        // Fusion writes its combined score into `#_score` and dedups on
-        // `#_row_id`, so the children always carry both, even when the
-        // projection reads neither. `match_tensor` also needs its scoring
-        // column. The result is cut back to `columns` before it is returned.
-        let child_columns: Vec<String> = {
-            let mut cols: Vec<String> = columns.to_vec();
-            if let Some(column) = &tensor_column {
-                if !cols.contains(column) {
-                    cols.push(column.clone());
-                }
-            }
-            for extra in ["#_score", "#_row_id"] {
-                if !cols.iter().any(|c| c == extra) {
-                    cols.push(extra.to_string());
-                }
-            }
-            cols
-        };
-        // Run each sub-search (best-first) and note whether its score is a
-        // similarity (higher is better) or a distance (lower is better).
         let mut children: Vec<Vec<Vec<Value>>> = Vec::with_capacity(num_children);
         let mut min_heap: Vec<bool> = Vec::with_capacity(num_children);
         for m in &s.matches {
@@ -12046,245 +12075,315 @@ impl Engine {
             min_heap.push(match_is_min_heap(m));
             children.push(rows);
         }
-        // `match_tensor` ignores the children's scores entirely: it reranks the
-        // union of the rows by a tensor similarity.
-        if method == "match_tensor" {
-            // The children's rows are in `child_columns` order; the rerank reads
-            // the tensor column by name out of that list.
-            return self.fuse_match_tensor(table, &opt, children, hidden, columns, &child_columns);
-        }
-        // Per-document child scores, in first-seen order (fragment 0 first, then
-        // each document in rank order).
-        struct Doc {
-            scores: Vec<f64>,
-            mask: Vec<bool>,
-            row: Vec<Value>,
-        }
-        let mut docs: Vec<Doc> = Vec::new();
-        let mut index: HashMap<i64, usize> = HashMap::new();
-        for (ci, rows) in children.into_iter().enumerate() {
-            for (rank, row) in rows.into_iter().enumerate() {
-                let id = match row.last() {
-                    Some(Value::Int(i)) => *i,
-                    _ => continue,
-                };
-                let score = match row.iter().rev().nth(1) {
-                    Some(Value::Float(f)) => *f,
-                    Some(Value::Int(i)) => *i as f64,
-                    _ => 0.0,
-                };
-                let di = match index.get(&id) {
-                    Some(&existing) => existing,
-                    None => {
-                        materialization::reserve_elements::<(i64, usize, Doc)>(1)?;
-                        materialization::reserve_elements::<(f64, bool)>(num_children)?;
-                        // The result takes ownership of the first child's row.
-                        // Later children contribute scores without copying it.
-                        let slot = docs.len();
-                        docs.push(Doc {
-                            scores: vec![0.0; num_children],
-                            mask: vec![false; num_children],
-                            row,
-                        });
-                        index.insert(id, slot);
-                        slot
-                    }
-                };
-                docs[di].mask[ci] = true;
-                docs[di].scores[ci] = if method == "rrf" {
-                    (rank + 1) as f64
-                } else {
-                    score
-                };
-            }
-        }
-        let topn: usize = opt("topn")
-            .or_else(|| opt("window_size"))
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or(100);
-        if method == "rrf" {
-            let rank_constant: f64 = opt("rank_constant")
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|n| *n >= 1.0)
-                .unwrap_or(60.0);
-            for doc in &mut docs {
-                let mut score = 0.0;
-                for (ci, rank) in doc.scores.iter().enumerate() {
-                    if doc.mask[ci] && *rank >= 1.0 {
-                        score += 1.0 / (rank_constant + rank);
-                    }
-                }
-                set_score(&mut doc.row, score);
-            }
-        } else {
-            // `weights` (default 1.0 each) and `normalize` (default `minmax`).
-            let supplied = opt("weights");
-            let weight_count = supplied.as_ref().map_or(0, |w| w.split(',').count());
-            materialization::reserve_elements::<f64>(
-                weight_count
-                    .max(num_children)
-                    .saturating_add(num_children.saturating_mul(3)),
-            )?;
-            let mut weights: Vec<f64> = supplied
-                .map(|w| {
-                    w.split(',')
-                        .filter_map(|x| x.trim().parse::<f64>().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            weights.resize(num_children, 1.0);
-            let normalize = opt("normalize")
-                .map(|v| v.to_ascii_lowercase())
-                .unwrap_or_else(|| "minmax".into());
-            let mut min_scores = vec![f64::INFINITY; num_children];
-            let mut max_scores = vec![f64::NEG_INFINITY; num_children];
-            let mut l2_sums = vec![0.0f64; num_children];
-            for doc in &docs {
-                for ci in 0..num_children {
-                    if !doc.mask[ci] {
-                        continue;
-                    }
-                    let score = doc.scores[ci];
-                    match normalize.as_str() {
-                        "minmax" => {
-                            min_scores[ci] = min_scores[ci].min(score);
-                            max_scores[ci] = max_scores[ci].max(score);
-                        }
-                        "l2" | "l2_norm" => l2_sums[ci] += score * score,
-                        _ => {}
-                    }
-                }
-            }
-            for doc in &mut docs {
-                let mut fusion = if method == "max" {
-                    f64::NEG_INFINITY
-                } else {
-                    0.0
-                };
-                for ci in 0..num_children {
-                    if !doc.mask[ci] {
-                        continue;
-                    }
-                    let mut score = doc.scores[ci];
-                    match normalize.as_str() {
-                        "atan" => score = score.atan() / std::f64::consts::PI + 0.5,
-                        "minmax" => {
-                            score = if max_scores[ci] != min_scores[ci] {
-                                (score - min_scores[ci]) / (max_scores[ci] - min_scores[ci])
-                            } else {
-                                0.0
-                            }
-                        }
-                        "l2" | "l2_norm" => {
-                            let norm = l2_sums[ci].sqrt();
-                            if norm > 0.0 {
-                                score /= norm;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !min_heap[ci] {
-                        if normalize == "none" {
-                            score = -score;
-                        } else {
-                            score = 1.0 - score;
-                        }
-                    }
-                    if method == "max" {
-                        fusion = fusion.max(score);
-                    } else {
-                        fusion += weights[ci] * score;
-                    }
-                }
-                set_score(&mut doc.row, fusion);
-            }
-        }
-        let mut docs: Vec<Doc> = docs;
-        docs.sort_by(|a, b| {
-            let x = row_score(&a.row);
-            let y = row_score(&b.row);
-            y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        docs.truncate(topn);
-        // The children's rows are in `child_columns` order; the result has the
-        // shape the scan declared.
-        materialization::reserve_elements::<Vec<Value>>(docs.len())?;
-        let rows = docs
-            .into_iter()
-            .map(|doc| Self::reshape_fusion_row(&doc.row, columns, &child_columns))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((rows, hidden))
-    }
 
-    /// Cuts a fusion row back to the scan's column list.
-    ///
-    /// The children were read in `child_columns` (which carries the score and
-    /// row id the fusion itself needs); a row is laid out table columns first,
-    /// then the hidden ones, and both lists name their table columns in the
-    /// same order.
-    fn reshape_fusion_row(
-        row: &[Value],
-        columns: &[String],
-        child_columns: &[String],
-    ) -> Result<Vec<Value>> {
-        let child_table: Vec<&String> = child_columns
-            .iter()
-            .filter(|c| !crate::is_search_hidden(c))
-            .collect();
-        let child_hidden: Vec<&String> = child_columns
-            .iter()
-            .filter(|c| crate::is_search_hidden(c))
-            .collect();
-        let projected = columns.iter().map(|column| {
-            if crate::is_search_hidden(column) {
-                child_hidden
-                    .iter()
-                    .position(|c| *c == column)
-                    .and_then(|i| row.get(child_table.len() + i))
+        let mut previous: Vec<(i64, f64, Vec<Value>)> = Vec::new();
+        for (stage_idx, (method_raw, params)) in chain.iter().enumerate() {
+            let method = method_raw.trim().to_ascii_lowercase();
+            let opt = |key: &str| fusion_param(params, key);
+            if method == "match_tensor" {
+                let mut candidates: Vec<(i64, f64, Vec<Value>)> = Vec::new();
+                let mut seen: HashMap<i64, usize> = HashMap::new();
+                if stage_idx > 0 {
+                    // Previous stage's output is already unique and ordered by its score.
+                    candidates = previous;
+                } else if children.len() == 1 {
+                    for r in &children[0] {
+                        let Some(Value::Int(id)) = r.last() else {
+                            continue;
+                        };
+                        if seen.contains_key(id) {
+                            continue;
+                        }
+                        // `match_is_min_heap` is true for similarities and false for
+                        // distances (L2/Hamming). Budget selection sorts and applies
+                        // alpha on maximize scores, so convert distance `d` to `-d`:
+                        // descending `-d` is nearest-first and `s_k - |s_k|*alpha`
+                        // becomes `d <= d_k * (1 + alpha)` for non-negative distances.
+                        let raw = row_score(r);
+                        let coarse = if min_heap[0] { raw } else { -raw };
+                        let values = Self::fusion_make_values(
+                            r,
+                            &out_positions,
+                            columns,
+                            *id,
+                            raw,
+                            raw,
+                            -raw,
+                        );
+                        seen.insert(*id, candidates.len());
+                        candidates.push((*id, coarse, values));
+                    }
+                } else {
+                    // Multi-branch first stage: scores have different scales (BM25 vs IP).
+                    // Plain mode ignores coarse scores; budget mode ranks candidates by RRF.
+                    let rank_constant: f64 = opt("rank_constant")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| *v >= 1.0)
+                        .unwrap_or(60.0);
+                    let mut coarse: HashMap<i64, f64> = HashMap::new();
+                    for rows in &children {
+                        for (rank, r) in rows.iter().enumerate() {
+                            let Some(Value::Int(id)) = r.last() else {
+                                continue;
+                            };
+                            let contribution = 1.0 / (rank_constant + (rank as f64) + 1.0);
+                            *coarse.entry(*id).or_insert(0.0) += contribution;
+                            if !seen.contains_key(id) {
+                                let values = Self::fusion_make_values(
+                                    r,
+                                    &out_positions,
+                                    columns,
+                                    *id,
+                                    contribution,
+                                    contribution,
+                                    -contribution,
+                                );
+                                seen.insert(*id, candidates.len());
+                                candidates.push((*id, 0.0, values));
+                            }
+                        }
+                    }
+                    for c in &mut candidates {
+                        c.1 = coarse.get(&c.0).copied().unwrap_or(0.0);
+                    }
+                }
+                previous = self.run_match_tensor_stage(table, &opt, candidates, columns)?;
             } else {
-                child_table
-                    .iter()
-                    .position(|c| *c == column)
-                    .and_then(|i| row.get(i))
+                // Score-based fusions (`rrf` / `weighted_sum` / `max`), stage 0 only.
+                let doc_count_hint: usize = children.iter().map(|rows| rows.len()).sum();
+                materialization::reserve_elements::<(i64, Vec<f64>)>(doc_count_hint)?;
+                let mut scores: HashMap<i64, Vec<f64>> = HashMap::new();
+                let mut masks: HashMap<i64, Vec<bool>> = HashMap::new();
+                let mut values_map: HashMap<i64, Vec<Value>> = HashMap::new();
+                let mut order: Vec<i64> = Vec::new();
+                for (ci, rows) in children.iter().enumerate() {
+                    for (rank, row) in rows.iter().enumerate() {
+                        let Some(Value::Int(id)) = row.last() else {
+                            continue;
+                        };
+                        if !scores.contains_key(id) {
+                            scores.insert(*id, vec![0.0; num_children]);
+                            masks.insert(*id, vec![false; num_children]);
+                            let values = Self::fusion_make_values(
+                                row,
+                                &out_positions,
+                                columns,
+                                *id,
+                                row_score(row),
+                                row_score(row),
+                                -row_score(row),
+                            );
+                            values_map.insert(*id, values);
+                            order.push(*id);
+                        }
+                        scores.get_mut(id).unwrap()[ci] = if method == "rrf" {
+                            (rank + 1) as f64
+                        } else {
+                            row_score(row)
+                        };
+                        masks.get_mut(id).unwrap()[ci] = true;
+                    }
+                }
+                let topn: usize = opt("topn")
+                    .or_else(|| opt("window_size"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                    .unwrap_or(100);
+                let mut fused: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(order.len());
+                if method == "rrf" {
+                    let rank_constant: f64 = opt("rank_constant")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|n| *n >= 1.0)
+                        .unwrap_or(60.0);
+                    for id in &order {
+                        let s = scores
+                            .get(id)
+                            .map(|sc| {
+                                sc.iter()
+                                    .enumerate()
+                                    .filter(|(ci, r)| {
+                                        masks.get(id).is_some_and(|m| m[*ci]) && **r >= 1.0
+                                    })
+                                    .map(|(_, r)| 1.0 / (rank_constant + *r))
+                                    .sum::<f64>()
+                            })
+                            .unwrap_or(0.0);
+                        let mut values = values_map.get(id).cloned().unwrap_or_default();
+                        set_fusion_score(&mut values, columns, s, s, -s);
+                        fused.push((*id, s, values));
+                    }
+                } else {
+                    let supplied = opt("weights");
+                    let mut weights: Vec<f64> = supplied
+                        .as_ref()
+                        .map(|w| {
+                            w.split(',')
+                                .filter_map(|x| x.trim().parse::<f64>().ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    weights.resize(num_children, 1.0);
+                    let normalize = opt("normalize")
+                        .map(|v| v.to_ascii_lowercase())
+                        .unwrap_or_else(|| "minmax".into());
+                    let mut min_scores = vec![f64::INFINITY; num_children];
+                    let mut max_scores = vec![f64::NEG_INFINITY; num_children];
+                    let mut l2_sums = vec![0.0f64; num_children];
+                    for (ci, rows) in children.iter().enumerate() {
+                        for row in rows {
+                            let s = row_score(row);
+                            min_scores[ci] = min_scores[ci].min(s);
+                            max_scores[ci] = max_scores[ci].max(s);
+                            l2_sums[ci] += s * s;
+                        }
+                    }
+                    for id in &order {
+                        let mut fusion = if method == "max" {
+                            f64::NEG_INFINITY
+                        } else {
+                            0.0
+                        };
+                        if let (Some(sc), Some(mk)) = (scores.get(id), masks.get(id)) {
+                            for ci in 0..num_children {
+                                if !mk[ci] {
+                                    continue;
+                                }
+                                let mut s = sc[ci];
+                                match normalize.as_str() {
+                                    "atan" => s = s.atan() / std::f64::consts::PI + 0.5,
+                                    "minmax" => {
+                                        s = if max_scores[ci] != min_scores[ci] {
+                                            (s - min_scores[ci]) / (max_scores[ci] - min_scores[ci])
+                                        } else {
+                                            0.0
+                                        }
+                                    }
+                                    "l2" | "l2_norm" => {
+                                        let norm = l2_sums[ci].sqrt();
+                                        if norm > 0.0 {
+                                            s /= norm;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if !min_heap[ci] {
+                                    if normalize == "none" {
+                                        s = -s;
+                                    } else {
+                                        s = 1.0 - s;
+                                    }
+                                }
+                                if method == "max" {
+                                    fusion = fusion.max(s);
+                                } else {
+                                    fusion += weights[ci] * s;
+                                }
+                            }
+                        }
+                        let mut values = values_map.get(id).cloned().unwrap_or_default();
+                        set_fusion_score(&mut values, columns, fusion, fusion, -fusion);
+                        fused.push((*id, fusion, values));
+                    }
+                }
+                fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                fused.truncate(topn);
+                previous = fused;
             }
-        });
-        materialization::reserve_values(projected.clone().flatten())?;
-        materialization::reserve_elements::<Value>(columns.len())?;
-        Ok(projected
-            .map(|value| value.cloned().unwrap_or(Value::Null))
-            .collect())
+        }
+
+        let out: Vec<Vec<Value>> = previous.into_iter().map(|(_, _, v)| v).collect();
+        Ok((out, hidden))
     }
 
-    /// `FUSION('match_tensor', …)`: reranks the **union** of the sub-search rows
-    /// by the `search_tensor` option's similarity against `column_name`,
-    /// reproducing `PhysicalFusion::ExecuteMatchTensor`. The children's own
-    /// scores are not used — only the row set they produced.
-    pub(crate) fn fuse_match_tensor(
+    fn fusion_make_values(
+        row: &[Value],
+        out_positions: &[usize],
+        columns: &[String],
+        id: i64,
+        score: f64,
+        sim: f64,
+        dist: f64,
+    ) -> Vec<Value> {
+        let mut out: Vec<Value> = Vec::with_capacity(columns.len());
+        for &pos in out_positions {
+            out.push(row.get(pos).cloned().unwrap_or(Value::Null));
+        }
+        for c in columns.iter().filter(|c| crate::is_search_hidden(c)) {
+            out.push(match c.as_str() {
+                "#_similarity" => Value::Float(sim),
+                "#_distance" => Value::Float(dist),
+                "#_score" => Value::Float(score),
+                "#_row_id" => Value::Int(id),
+                _ => Value::Null,
+            });
+        }
+        out
+    }
+
+    /// One `FUSION('match_tensor', ...)` stage over `(id, coarse_score, values)`.
+    ///
+    /// Options (in the params string):
+    /// - `column_name`, `search_tensor`, `tensor_data_type`, `match_method` (optional here:
+    ///   `MaxSim` / `max_sim` when given; omitted means `MaxSim` for HTTP/PG callers),
+    ///   `topn` (default 10).
+    /// - `budget_rerank` (bool, default `false`): when `true`, enables budgeted reranking
+    ///   inspired by kANNolo's `RerankIndex` instead of scoring every candidate exactly.
+    /// - `alpha` (float, default `0.2` when `budget_rerank=true`): relative coarse-score
+    ///   threshold against the k-th candidate (`score >= s_k - |s_k| * alpha`); `<= 0` disables.
+    /// - `beta` (usize, default `max(topn, 32)` when `budget_rerank=true`): stop reranking after
+    ///   `beta` consecutive candidates fail to enter the top-`topn` heap; `0` disables early exit.
+    /// - `k_candidates` (usize, default 0 = uncapped beyond upstream): hard cap on the
+    ///   coarse-ordered candidate pool before `alpha`/rerank.
+    pub(crate) fn run_match_tensor_stage(
         &self,
         table: &str,
         opt: &impl Fn(&str) -> Option<String>,
-        children: Vec<Vec<Vec<Value>>>,
-        hidden: Vec<String>,
+        candidates: Vec<(i64, f64, Vec<Value>)>,
         columns: &[String],
-        child_columns: &[String],
-    ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
+    ) -> Result<Vec<(i64, f64, Vec<Value>)>> {
+        // Thrift/SQL spell `match_method=MaxSim`; HTTP/PG callers omit it and get MaxSim.
+        // Reject explicit unsupported values rather than silently running MaxSim.
+        if let Some(raw_method) = opt("match_method") {
+            let method = raw_method.trim().to_ascii_lowercase();
+            if !method.is_empty() && method != "maxsim" && method != "max_sim" {
+                return Err(Error::Invalid(
+                    "Fusion MatchTensor match_method option is invalid.".into(),
+                ));
+            }
+        }
         let column = opt("column_name").unwrap_or_default();
         let search_tensor = opt("search_tensor").unwrap_or_default();
         let data_type = opt("tensor_data_type").unwrap_or_else(|| "float".into());
-        let topn = opt("topn")
+        let topn: usize = opt("topn")
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(10);
+        let budget_rerank = match opt("budget_rerank") {
+            None => false,
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "invalid budget_rerank value '{other}', expected true or false"
+                    )));
+                }
+            },
+        };
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
         let col_idx = schema
             .iter()
             .position(|c| *c == column)
             .ok_or_else(|| Error::Invalid(format!("no column '{column}' for match_tensor")))?;
-        // Mirror the `MATCH TENSOR` query path: reshape by the declared
-        // dimension before parsing into per-tensor leaves.
-        let dims = type_dim(&types[col_idx]);
+        let type_text = types.get(col_idx).map(String::as_str).unwrap_or("");
+        let type_up = type_text.to_ascii_uppercase();
+        if !type_up.starts_with("TENSOR") && !type_up.starts_with("MULTIVECTOR") {
+            return Err(Error::Invalid(format!(
+                "Fusion MatchTensor column_name {column} is not a Tensor or TensorArray column. column type is : {type_text}."
+            )));
+        }
+        let dims = type_dim(type_text);
         if materialization::active() {
             let text = search_tensor.trim();
             let values = text
@@ -12293,9 +12392,6 @@ impl Engine {
                 .count();
             materialization::reserve_elements::<(f64, Vec<f64>)>(values)?;
             if dims.is_some_and(|dim| dim > 0) && text.starts_with('[') && !text.starts_with("[[") {
-                // Reshaping flat input renders each f64 in decimal. Measure
-                // the rendered size before building the strings so short
-                // scientific notation also accounts for its expanded form.
                 struct TextLength(usize);
                 impl std::fmt::Write for TextLength {
                     fn write_str(&mut self, part: &str) -> std::fmt::Result {
@@ -12310,9 +12406,6 @@ impl Engine {
                     .split(',')
                     .filter_map(|value| value.trim().parse::<f64>().ok())
                 {
-                    // Include a separator and the brackets for a one-value
-                    // group. The integer formatting branch of fmt_num is no
-                    // wider than this Display form.
                     write!(rendered, "[{value}],").expect("counting a string cannot fail");
                 }
                 materialization::reserve(rendered.0.saturating_mul(4))?;
@@ -12325,97 +12418,150 @@ impl Engine {
             Some(d) => reshape_tensor(&search_tensor, d),
             None => search_tensor.clone(),
         };
-        let q = parse_tensor_leaves(&qtext);
-        let col_elem = tensor_elem_type(types.get(col_idx).map(String::as_str).unwrap_or(""));
+        let q_f64 = parse_tensor_leaves(&qtext);
+        let col_elem = tensor_elem_type(type_text);
         let qry_elem = elem_type_of(&data_type);
-
-        // Deduplicate the union by row id, keeping the first occurrence's row.
-        let mut seen: std::collections::HashSet<i64> = Default::default();
-        // The children's rows are laid out as the scan's pruned column list, not
-        // the table's: the tensor column is wherever that list puts it (and it
-        // may be absent - then this rerank has nothing to score).
-        // A row is laid out table columns first, then the hidden ones, so the
-        // tensor column's index is its position among the **table** columns the
-        // children read (not its position in `child_columns`, which interleaves
-        // the hidden ones).
-        let child_table_columns: Vec<&String> = child_columns
-            .iter()
-            .filter(|c| !crate::is_search_hidden(c))
-            .collect();
-        let cell_index = child_table_columns
-            .iter()
-            .position(|c| **c == column)
-            .unwrap_or(col_idx);
-        let mut scored: Vec<(i64, f64, Vec<Value>)> = Vec::new();
-        let tensor_array = types[col_idx]
-            .to_ascii_uppercase()
-            .starts_with("TENSORARRAY");
-        let bounded = materialization::active();
-        let query_values = if bounded {
-            q.iter().map(Vec::len).sum::<usize>()
-        } else {
-            0
-        };
-        for row in children.into_iter().flatten() {
-            let Some(Value::Int(id)) = row.last() else {
-                continue;
-            };
-            let id = *id;
-            if seen.contains(&id) {
-                continue;
+        let tensor_array = type_up.starts_with("TENSORARRAY");
+        if let Some(width) = dims {
+            if width > 0 && q_f64.iter().any(|v| v.len() != width) {
+                return Err(Error::Invalid(
+                    "Dimension of column and query tensor mismatch!".into(),
+                ));
             }
-            materialization::reserve_elements::<i64>(1)?;
-            seen.insert(id);
-            let cell = match row.get(cell_index) {
-                Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
-                Some(v) => std::borrow::Cow::Owned(v.to_slt_string()),
-                None => continue,
-            };
-            if bounded {
-                let values = if col_elem == ElemType::Bit {
-                    cell.len()
-                } else {
-                    cell.split([',', '[', ']', ' ', '\t', '\n']).count()
-                };
-                materialization::reserve_elements::<(f64, [f32; 2])>(values)?;
-                let groups = cell.bytes().filter(|byte| *byte == b']').count().max(1);
-                materialization::reserve_elements::<(Vec<f64>, Vec<f32>, String)>(groups)?;
-                materialization::reserve_elements::<[f32; 2]>(query_values)?;
-                materialization::reserve_elements::<Vec<f32>>(q.len())?;
-                materialization::reserve_elements::<u8>(cell.len())?;
-            }
-            materialization::reserve_elements::<(i64, f64, Vec<Value>)>(1)?;
-            let score = tensor_score(&q, &cell, col_elem, qry_elem, tensor_array);
-            scored.push((id, score, row));
         }
-        scored.sort_by(|a, b| {
+
+        // Deduplicate by row id, keeping the first occurrence's values and coarse score.
+        let mut seen: std::collections::HashSet<i64> = Default::default();
+        let mut uniq: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(candidates.len());
+        materialization::reserve_elements::<(i64, f64, Vec<Value>)>(candidates.len())?;
+        for item in candidates {
+            if seen.insert(item.0) {
+                uniq.push(item);
+            }
+        }
+
+        let use_fast =
+            !tensor_array && col_elem == ElemType::Float32 && dims.is_some_and(|d| d > 0);
+        let q_f32: Vec<Vec<f32>> = q_f64
+            .iter()
+            .map(|v| v.iter().map(|x| quantize_elem(*x, qry_elem)).collect())
+            .collect();
+        let mut fast_cursor = if use_fast {
+            crate::blocks::BlockCursor::new(self, table).ok()
+        } else {
+            None
+        };
+        let mut fast_scratch: Vec<(u64, f32)> = Vec::new();
+        let mut score_many = |ids: &[i64]| -> Result<HashMap<i64, f64>> {
+            if ids.is_empty() {
+                return Ok(HashMap::new());
+            }
+            if use_fast {
+                if fast_cursor.is_none() {
+                    fast_cursor = Some(crate::blocks::BlockCursor::new(self, table)?);
+                }
+                let seqs: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+                materialization::reserve_elements::<(u64, f32)>(seqs.len())?;
+                fast_scratch.clear();
+                fast_cursor.as_mut().unwrap().tensor_scores(
+                    col_idx,
+                    dims.unwrap_or(0),
+                    &q_f32,
+                    &seqs,
+                    &mut fast_scratch,
+                )?;
+                let mut out = HashMap::with_capacity(fast_scratch.len());
+                for &(id, s) in &fast_scratch {
+                    out.insert(id as i64, f64::from(s));
+                }
+                Ok(out)
+            } else {
+                let seqs: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+                let pairs = self.fetch_some_rows_with_ids_wanted(table, &seqs, Some(&[col_idx]))?;
+                let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
+                let mut out = HashMap::with_capacity(ids.len());
+                let query_values: usize = q_f64.iter().map(Vec::len).sum();
+                for &id in ids {
+                    if let Some(row) = by_id.remove(&(id as usize)) {
+                        if let Some(cell_val) = row.get(col_idx) {
+                            let cell = match cell_val {
+                                Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                                v => std::borrow::Cow::Owned(v.to_slt_string()),
+                            };
+                            if materialization::active() {
+                                let values = cell.split([',', '[', ']', ' ', '\t', '\n']).count();
+                                materialization::reserve_elements::<(f64, [f32; 2])>(values)?;
+                                let groups =
+                                    cell.bytes().filter(|byte| *byte == b']').count().max(1);
+                                materialization::reserve_elements::<(Vec<f64>, Vec<f32>, String)>(
+                                    groups,
+                                )?;
+                                materialization::reserve_elements::<[f32; 2]>(query_values)?;
+                                materialization::reserve_elements::<Vec<f32>>(q_f64.len())?;
+                                materialization::reserve_elements::<u8>(cell.len())?;
+                            }
+                            out.insert(
+                                id,
+                                tensor_score(&q_f64, &cell, col_elem, qry_elem, tensor_array),
+                            );
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        };
+
+        let mut values_by_id: HashMap<i64, Vec<Value>> = HashMap::with_capacity(uniq.len());
+        for (id, _, values) in &uniq {
+            values_by_id.insert(*id, values.clone());
+        }
+        let build_out = |scored: Vec<(i64, f64)>,
+                         values_by_id: &HashMap<i64, Vec<Value>>|
+         -> Vec<(i64, f64, Vec<Value>)> {
+            let mut out = Vec::with_capacity(scored.len());
+            for (id, sc) in scored {
+                if let Some(mut values) = values_by_id.get(&id).cloned() {
+                    set_fusion_score(&mut values, columns, sc, sc, -sc);
+                    out.push((id, sc, values));
+                }
+            }
+            out
+        };
+
+        if !budget_rerank {
+            // Exact path: score every deduplicated candidate from the tensor column.
+            let ids: Vec<i64> = uniq.iter().map(|x| x.0).collect();
+            let mut scored: Vec<(i64, f64)> = score_many(&ids)?.into_iter().collect();
+            scored.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+            scored.truncate(topn);
+            return Ok(build_out(scored, &values_by_id));
+        }
+
+        // Budgeted path: coarse-score order + optional hard cap + alpha relative
+        // pruning + beta consecutive non-improving early exit.
+        let mut coarse: Vec<(i64, f64)> = uniq.iter().map(|x| (x.0, x.1)).collect();
+        coarse.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
-        scored.truncate(topn);
-        // The result carries the shape the scan declared: the table columns the
-        // projection kept, then the hidden ones. The extra scoring column the
-        // children needed is dropped here.
-        let table_columns: Vec<usize> = columns
-            .iter()
-            .filter(|c| !crate::is_search_hidden(c))
-            .filter_map(|c| schema.iter().position(|s| s == c))
-            .collect();
-        let is_sim = true;
-        materialization::reserve_elements::<Vec<Value>>(scored.len())?;
-        let mut rows = Vec::new();
-        for (id, score, row) in scored {
-            materialization::reserve_values(table_columns.iter().filter_map(|i| row.get(*i)))?;
-            materialization::reserve_elements::<Value>(columns.len())?;
-            let mut out: Vec<Value> = table_columns
-                .iter()
-                .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
-                .collect();
-            Self::layout_search_row(&mut out, columns, id as usize, score, -score, is_sim);
-            rows.push(out);
+        if let Some(n) = opt("k_candidates").and_then(|v| v.parse::<usize>().ok()) {
+            if n > 0 {
+                coarse.truncate(n);
+            }
         }
-        Ok((rows, hidden))
+        let alpha: f64 = opt("alpha")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.2);
+        let beta: usize = opt("beta")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| topn.max(32));
+        let scored = budget_rerank_select(coarse, topn, alpha, beta, score_many)?;
+        Ok(build_out(scored, &values_by_id))
     }
 
     /// Runs a single `MATCH` clause by brute force, returning the matching rows
@@ -12830,6 +12976,10 @@ impl Engine {
                         | "plaid_centroid_score_threshold"
                         | "plaid_n_doc_to_score"
                         | "plaid_n_full_scores"
+                        // rust_engine-only PLAID Gather coarse-scoring options (C++ planner does not accept them).
+                        | "plaid_gather"
+                        | "plaid_gather_pool"
+                        | "plaid_gather_alpha"
                 );
                 if !known {
                     return Err(Error::Invalid(format!(
@@ -15426,4 +15576,122 @@ fn collect_columns(expr: &Expr, out: &mut Vec<usize>) {
             }
         }
     }
+}
+
+/// Relative coarse-score pruning (`alpha`) + coarse-order early exit (`beta`),
+/// mirroring kANNolo's `RerankIndex` with `residuals = false`.
+///
+/// `candidates` must be in coarse-score order (best first) and deduplicated.
+/// Scoring is done in small batches so a batch-read column scorer keeps block
+/// locality; early exit is checked after each candidate inside an already-fetched
+/// batch. Returns `(row_id, rerank_score)` best-first.
+pub(crate) fn budget_rerank_select(
+    candidates: Vec<(i64, f64)>,
+    topn: usize,
+    alpha: f64,
+    beta: usize,
+    mut score_many: impl FnMut(&[i64]) -> Result<HashMap<i64, f64>>,
+) -> Result<Vec<(i64, f64)>> {
+    if candidates.is_empty() || topn == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cands = candidates;
+    if alpha > 0.0 {
+        let kth = topn.min(cands.len()) - 1;
+        let reference = cands[kth].1;
+        let threshold = reference - reference.abs() * alpha;
+        cands.retain(|&(_, s)| s >= threshold);
+    }
+    if cands.is_empty() {
+        return Ok(Vec::new());
+    }
+    if beta == 0 || cands.len() <= topn {
+        let ids: Vec<i64> = cands.iter().map(|x| x.0).collect();
+        let mut scored: Vec<(i64, f64)> = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(256) {
+            let map = score_many(chunk)?;
+            for &id in chunk {
+                if let Some(&s) = map.get(&id) {
+                    scored.push((id, s));
+                }
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        scored.truncate(topn);
+        return Ok(scored);
+    }
+
+    let mut top: Vec<(i64, f64)> = Vec::with_capacity(topn);
+    let batch_size = topn.saturating_add(beta).clamp(16, 128);
+    let mut stalls = 0usize;
+    'outer: for batch in cands.chunks(batch_size) {
+        let ids: Vec<i64> = batch.iter().map(|x| x.0).collect();
+        let map = score_many(&ids)?;
+        for &(id, _) in batch {
+            let Some(&sc) = map.get(&id) else {
+                continue;
+            };
+            if top.len() < topn {
+                top.push((id, sc));
+                top.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.0.cmp(&b.0))
+                });
+                continue;
+            }
+            let worst = top.last().map(|x| x.1).unwrap_or(f64::NEG_INFINITY);
+            if sc > worst {
+                top.push((id, sc));
+                top.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.0.cmp(&b.0))
+                });
+                top.truncate(topn);
+                stalls = 0;
+            } else {
+                stalls += 1;
+                if stalls >= beta {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    top.truncate(topn);
+    Ok(top)
+}
+
+fn set_fusion_score(values: &mut [Value], columns: &[String], score: f64, sim: f64, dist: f64) {
+    let table_count = columns
+        .iter()
+        .filter(|c| !crate::is_search_hidden(c))
+        .count();
+    for (hi, c) in columns
+        .iter()
+        .filter(|c| crate::is_search_hidden(c))
+        .enumerate()
+    {
+        if table_count + hi >= values.len() {
+            break;
+        }
+        values[table_count + hi] = match c.as_str() {
+            "#_similarity" => Value::Float(sim),
+            "#_distance" => Value::Float(dist),
+            "#_score" => Value::Float(score),
+            _ => values[table_count + hi].clone(),
+        };
+    }
+}
+
+fn fusion_param(params: &str, key: &str) -> Option<String> {
+    params
+        .split(';')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim().to_string())
 }
