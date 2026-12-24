@@ -8520,6 +8520,11 @@ pub struct EngineInner {
     /// outside the global `tables` mutex (so object-store I/O never stalls
     /// unrelated tables or query decoding).
     pub(crate) patch_io_locks: Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    /// Trained `PQ`/`IVFPQ` multivector codebooks, keyed by
+    /// `(db_id, table_id, column_id)`. The sidecar file is authoritative; this
+    /// is a read-through cache shared by every block encode/decode path.
+    pub(crate) multivector_codebooks:
+        Mutex<HashMap<(u64, u64, u64), Arc<storage::definition::multivector::MultiVectorCodebook>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

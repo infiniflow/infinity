@@ -17831,13 +17831,133 @@ mod tests {
         );
         // Unknown codecs and non-floating elements are rejected at DDL time.
         assert!(e
-            .execute("CREATE TABLE bad_mv (v MULTIVECTOR(FLOAT,4) WITH (STORAGE = 'PQ'));")
+            .execute("CREATE TABLE bad_mv (v MULTIVECTOR(FLOAT,4) WITH (STORAGE = 'ZLIB'));")
             .await
             .is_err());
         assert!(e
             .execute("CREATE TABLE bad_bit (v MULTIVECTOR(BIT,4) WITH (STORAGE = 'F16'));")
             .await
             .is_err());
+        assert!(e
+            .execute(
+                "CREATE TABLE bad_pq (v MULTIVECTOR(FLOAT,6) WITH (STORAGE = 'PQ', SUBSPACES = 4));"
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn trained_pq_and_ivfpq_codecs_survive_reopen_and_score() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE pqm (
+                id INT,
+                a MULTIVECTOR(FLOAT,8) WITH (STORAGE='PQ', SUBSPACES=4, BITS=8, TRAIN_TOKENS=256),
+                b MULTIVECTOR(FLOAT,8) WITH (
+                    STORAGE='IVFPQ', SUBSPACES=4, BITS=8, COARSE_CENTROIDS=4,
+                    NORMS=TRUE, TRAIN_TOKENS=256
+                )
+            );",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            e.column_types("default_db.pqm").unwrap(),
+            vec![
+                "INTEGER".to_string(),
+                "MULTIVECTOR(float,8) WITH (STORAGE=PQ, SUBSPACES=4, BITS=8, \
+                 TRAIN_TOKENS=256)"
+                    .to_string(),
+                "MULTIVECTOR(float,8) WITH (STORAGE=IVFPQ, SUBSPACES=4, BITS=8, \
+                 COARSE_CENTROIDS=4, NORMS=TRUE, TRAIN_TOKENS=256)"
+                    .to_string(),
+            ]
+        );
+        e.execute(
+            "INSERT INTO pqm VALUES \
+             (1, [[1,0,1,0,1,0,1,0],[0,1,0,1,0,1,0,1]], [[3,0,0,0,0,1,0,0],[0,3,0,0,1,0,0,0]]), \
+             (2, [[0,0,0,1,1,1,1,0]], [[0,0,0,3,0,0,1,0]]);",
+        )
+        .await
+        .unwrap();
+        let selected = rows(&e, "SELECT id FROM pqm ORDER BY id;").await;
+        assert_eq!(selected.len(), 2);
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (a, [[1.0,0.0,1.0,0.0,1.0,0.0,1.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (b, [[3.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        e.flush().await.unwrap();
+        // The trained codebooks are sidecars under the table directory.
+        fn collect_codebooks(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_codebooks(&path, out);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".codebook"))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut codebooks = Vec::new();
+        collect_codebooks(dir.path(), &mut codebooks);
+        assert_eq!(codebooks.len(), 2, "expected two codebook sidecars");
+        drop(e);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let types = e.column_types("default_db.pqm").unwrap();
+        assert!(types[1].contains("STORAGE=PQ"), "{types:?}");
+        assert!(types[2].contains("STORAGE=IVFPQ"), "{types:?}");
+        assert!(types[2].contains("NORMS=TRUE"), "{types:?}");
+        let selected = rows(&e, "SELECT a FROM pqm WHERE id = 1;").await;
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0][0].starts_with("[["), "{selected:?}");
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (a, [[1.0,0.0,1.0,0.0,1.0,0.0,1.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (b, [[3.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
     }
 
     #[tokio::test]

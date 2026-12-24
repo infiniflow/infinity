@@ -158,6 +158,24 @@ pub fn multivector_type_info(
             entries.push(("min".to_string(), Json::Float(f64::from(codec.min))));
             entries.push(("max".to_string(), Json::Float(f64::from(codec.max))));
         }
+        if codec.is_pq() {
+            entries.push((
+                "subspaces".to_string(),
+                Json::Int(i64::from(codec.subspaces)),
+            ));
+            entries.push(("bits".to_string(), Json::Int(i64::from(codec.bits))));
+            if codec.storage == storage::definition::multivector::MultiVectorStorage::IvfPq {
+                entries.push((
+                    "coarse_centroids".to_string(),
+                    Json::Int(i64::from(codec.coarse_centroids)),
+                ));
+            }
+            entries.push(("norms".to_string(), Json::Bool(codec.norms)));
+            entries.push((
+                "train_tokens".to_string(),
+                Json::Int(i64::from(codec.train_tokens)),
+            ));
+        }
     }
     obj(entries)
 }
@@ -725,6 +743,15 @@ pub fn type_info_int(column_type: &Json, key: &str) -> Option<i64> {
 pub fn type_info_str<'a>(column_type: &'a Json, key: &str) -> Option<&'a str> {
     match field(field(column_type, "type_info")?, key)? {
         Json::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// A boolean field of a column's `type_info` object.
+pub fn type_info_bool(column_type: &Json, key: &str) -> Option<bool> {
+    match field(field(column_type, "type_info")?, key)? {
+        Json::Bool(b) => Some(*b),
+        Json::Int(i) => Some(*i != 0),
         _ => None,
     }
 }

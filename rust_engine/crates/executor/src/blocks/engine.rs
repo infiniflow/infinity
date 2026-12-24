@@ -418,6 +418,196 @@ impl Engine {
         }
     }
 
+    /// Where a column's trained `PQ`/`IVFPQ` codebook lives.
+    pub(crate) fn multivector_codebook_path(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+    ) -> PathBuf {
+        self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{table_id}/multivector_col_{column_id}.codebook"
+        ))
+    }
+
+    /// Reads a trained multivector codebook, through the per-engine cache.
+    ///
+    /// `Ok(None)` means the sidecar has not been written yet (the column has
+    /// never been checkpointed); a present file whose header disagrees with the
+    /// column type is an error rather than a silent fallback.
+    pub(crate) fn load_multivector_codebook(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+        codec: storage::definition::multivector::MultiVectorCodec,
+        dim: usize,
+    ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
+        if !codec.is_pq() {
+            return Ok(None);
+        }
+        let key = (db_id, table_id, column_id);
+        if let Some(cached) = self
+            .multivector_codebooks
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|cached| cached.matches(codec, dim))
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+        let path = self.multivector_codebook_path(db_id, table_id, column_id);
+        let bytes = match storage::chunk_store::read_file(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        let codebook = storage::definition::multivector::MultiVectorCodebook::from_codebook_bytes(
+            &bytes, codec, dim,
+        )?;
+        let codebook = Arc::new(codebook);
+        self.multivector_codebooks
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&codebook));
+        Ok(Some(codebook))
+    }
+
+    fn save_multivector_codebook(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+        codebook: Arc<storage::definition::multivector::MultiVectorCodebook>,
+    ) -> Result<()> {
+        let path = self.multivector_codebook_path(db_id, table_id, column_id);
+        if let Some(parent) = path.parent() {
+            storage::definition::format::create_dir_all_synced(parent)
+                .map_err(|e| Error::io(parent, e))?;
+        }
+        let bytes = codebook.codebook_bytes(codebook.dim as usize)?;
+        storage::chunk_store::write_file(&path, &bytes).map_err(|e| Error::io(&path, e))?;
+        self.multivector_codebooks
+            .lock()
+            .unwrap()
+            .insert((db_id, table_id, column_id), codebook);
+        Ok(())
+    }
+
+    /// Loads every column's trained codebook for a block encode/decode pass.
+    pub(crate) fn resolve_column_codebooks(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        ids: &[u64],
+        types: &[String],
+    ) -> Result<Vec<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>>> {
+        let mut out = Vec::with_capacity(types.len());
+        for (col, type_text) in types.iter().enumerate() {
+            if !type_text
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("MULTIVECTOR")
+            {
+                out.push(None);
+                continue;
+            }
+            let codec = storage::definition::multivector::codec_of_type_text(type_text)?;
+            if !codec.is_pq() {
+                out.push(None);
+                continue;
+            }
+            let dim = tensor_shape(type_text).map(|(_, dim, _)| dim).unwrap_or(0);
+            codec.validate_for_dim(dim)?;
+            let column_id = ids.get(col).copied().unwrap_or(col as u64);
+            out.push(self.load_multivector_codebook(db_id, table_id, column_id, codec, dim)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the cached codebook for one column, if the column is a trained
+    /// multivector column. Used by the single-column fast paths.
+    pub(crate) fn column_codebook(
+        &self,
+        meta: &catalog::TableMeta,
+        db_id: u64,
+        col: usize,
+        type_text: &str,
+    ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
+        if !type_text
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("MULTIVECTOR")
+        {
+            return Ok(None);
+        }
+        let codec = storage::definition::multivector::codec_of_type_text(type_text)?;
+        if !codec.is_pq() {
+            return Ok(None);
+        }
+        let dim = tensor_shape(type_text).map(|(_, dim, _)| dim).unwrap_or(0);
+        codec.validate_for_dim(dim)?;
+        let column_id = meta.ids.get(col).copied().unwrap_or(col as u64);
+        self.load_multivector_codebook(db_id, meta.id, column_id, codec, dim)
+    }
+
+    /// Loads a column's codebook, or trains and persists one from the rows
+    /// being encoded when this is the column's first block.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_column_codebook<S: CellSource>(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+        col: usize,
+        codec: storage::definition::multivector::MultiVectorCodec,
+        dim: usize,
+        rows: &S,
+        row_count: usize,
+    ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
+        if !codec.is_pq() {
+            return Ok(None);
+        }
+        if let Some(codebook) =
+            self.load_multivector_codebook(db_id, table_id, column_id, codec, dim)?
+        {
+            return Ok(Some(codebook));
+        }
+        let limit = codec.training_sample_limit(dim);
+        let mut samples: Vec<Vec<f32>> = Vec::new();
+        for row in 0..row_count {
+            if samples.len() >= limit {
+                break;
+            }
+            if rows.slot(row, col).is_some() {
+                continue;
+            }
+            let text = rows.cell(row, col);
+            if text.eq_ignore_ascii_case("null") {
+                continue;
+            }
+            for vector in storage::definition::format::parse_nested_f64(text.as_ref()) {
+                if samples.len() >= limit {
+                    break;
+                }
+                let mut token = Vec::with_capacity(dim);
+                for k in 0..dim {
+                    token.push(vector.get(k).copied().unwrap_or(0.0) as f32);
+                }
+                samples.push(token);
+            }
+        }
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        let codebook = Arc::new(
+            storage::definition::multivector::MultiVectorCodebook::train(codec, dim, &samples)?,
+        );
+        self.save_multivector_codebook(db_id, table_id, column_id, Arc::clone(&codebook))?;
+        Ok(Some(codebook))
+    }
+
     /// The rows a mirror rewrite should write, in row-id order.
     ///
     /// The block files are the authoritative copy of every row the current
@@ -503,10 +693,14 @@ impl Engine {
                     // holds up to `fold_ts`: the cell is written into the file
                     // so the journal entry can be dropped. Cells newer than the
                     // watermark stay in the journal and are overlaid by readers.
+                    let codebooks = self
+                        .resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)
+                        .unwrap_or_default();
                     let decoded = Self::decode_rows_of_values(
                         &meta.ids,
                         &meta.types,
                         types,
+                        &codebooks,
                         id,
                         block.version(),
                         block.as_ref(),
@@ -850,7 +1044,10 @@ impl Engine {
             .collect::<Result<_>>()?;
         // An import block's bitmap covers exactly its rows, as the reference's
         // imported `DataBlock` does (`ColumnBody::build_with`'s import rule).
+        let db_id = self.database_id_of(&table);
         let columns = self.encode_block_columns_rows(
+            db_id,
+            meta.id,
             &meta.types,
             &meta.ids,
             &types,
@@ -859,7 +1056,7 @@ impl Engine {
             Some(rows.len()),
         )?;
         let id = BlockId {
-            db_id: self.database_id_of(&table),
+            db_id,
             table_id: meta.id,
             segment_id,
             block_id,
@@ -925,10 +1122,14 @@ impl Engine {
         let patch_guard = patch_handle.read().unwrap();
         let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
         let block = self.block_map(table, &root, id).ok()?;
+        let codebooks = self
+            .resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)
+            .unwrap_or_default();
         let rows = Self::decode_rows_of_values(
             &meta.ids,
             &meta.types,
             types,
+            &codebooks,
             id,
             block.version(),
             block.as_ref(),
@@ -1580,6 +1781,8 @@ impl Engine {
                 // of 2048-dim vectors, held next to the decode and the packed
                 // columns at the peak of every checkpoint.
                 let block_columns = self.encode_block_columns_rows(
+                    db_id,
+                    encode_meta.id,
                     &encode_meta.types,
                     &encode_meta.ids,
                     &types,
@@ -2012,6 +2215,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_block_columns(
         &self,
+        db_id: u64,
+        table_id: u64,
         declared: &[String],
         column_ids: &[u64],
         types: &[i32],
@@ -2020,6 +2225,8 @@ impl Engine {
         bitmap_bits: Option<usize>,
     ) -> Result<Vec<BlockColumn>> {
         self.encode_block_columns_with(
+            db_id,
+            table_id,
             declared,
             column_ids,
             types,
@@ -2038,6 +2245,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_block_columns_rows(
         &self,
+        db_id: u64,
+        table_id: u64,
         declared: &[String],
         column_ids: &[u64],
         types: &[i32],
@@ -2046,6 +2255,8 @@ impl Engine {
         bitmap_bits: Option<usize>,
     ) -> Result<Vec<BlockColumn>> {
         self.encode_block_columns_with(
+            db_id,
+            table_id,
             declared,
             column_ids,
             types,
@@ -2060,6 +2271,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn encode_block_columns_with<S: CellSource>(
         &self,
+        db_id: u64,
+        table_id: u64,
         declared: &[String],
         column_ids: &[u64],
         types: &[i32],
@@ -2075,6 +2288,22 @@ impl Engine {
             // upper-cases the type string, so the per-cell call allocated
             // 16.7 M `String`s on an 8 M-row `COPY`.
             let shape = embedding_shape(&declared[col]);
+            let tensor = tensor_shape(&declared[col]);
+            let codec = if *column_type == 14 {
+                storage::definition::multivector::codec_of_type_text(&declared[col])?
+            } else {
+                storage::definition::multivector::MultiVectorCodec::raw()
+            };
+            let codebook = if codec.is_pq() {
+                let dim = tensor.map(|(_, dim, _)| dim).unwrap_or(0);
+                codec.validate_for_dim(dim)?;
+                let column_id = column_ids.get(col).copied().unwrap_or(col as u64);
+                self.ensure_column_codebook(
+                    db_id, table_id, column_id, col, codec, dim, &rows, row_count,
+                )?
+            } else {
+                None
+            };
             let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(row_count);
             // Self-outlining columns build their own outline; the generic
             // packer produces one for varchar/json.
@@ -2085,6 +2314,12 @@ impl Engine {
                 // packer copies, and re-deriving them from text would round
                 // the value through a `String` for nothing.
                 if let Some(slot) = rows.slot(row, col) {
+                    if codec.is_pq() && codebook.is_none() {
+                        return Err(Error::Invalid(format!(
+                            "multivector column '{}' has stored slots but no trained codebook",
+                            declared[col]
+                        )));
+                    }
                     slots.push(Some(slot.to_vec()));
                     continue;
                 }
@@ -2114,9 +2349,12 @@ impl Engine {
                 let text = rows.cell(row, col);
                 let text = text.as_ref();
                 match kind {
-                    OutlineKind::Tensor => {
-                        slots.push(encode_tensor_slot(&declared[col], text, &mut self_outline)?)
-                    }
+                    OutlineKind::Tensor => slots.push(encode_tensor_slot(
+                        &declared[col],
+                        text,
+                        codebook.as_deref(),
+                        &mut self_outline,
+                    )?),
                     OutlineKind::TensorArray => slots.push(encode_tensorarray_slot(
                         &declared[col],
                         text,
@@ -4756,6 +4994,8 @@ impl Engine {
             .collect::<Result<_>>()?;
         let defaults = &meta.defaults;
         let columns = self.encode_block_columns(
+            id.db_id,
+            id.table_id,
             &missing
                 .iter()
                 .map(|i| meta.types[*i].clone())
@@ -4937,6 +5177,8 @@ impl Engine {
                     let chunk: Vec<Vec<String>> =
                         (0..*rows).map(|_| vec![cells[k].clone()]).collect();
                     let columns = self.encode_block_columns(
+                        db_id,
+                        meta.id,
                         &meta.types[i..i + 1],
                         &meta.ids[i..i + 1],
                         &types[i..i + 1],
@@ -6080,10 +6322,14 @@ impl Engine {
         let patch =
             (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, crate::read_ts()));
         let block = self.block_map(table, root, id).ok()?;
+        let codebooks = self
+            .resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)
+            .unwrap_or_default();
         Self::decode_rows_of(
             &meta.ids,
             &meta.types,
             types,
+            &codebooks,
             id,
             block.version(),
             block.as_ref(),
@@ -6118,9 +6364,13 @@ impl Engine {
         let Ok(block) = self.block_map(table, root, id) else {
             return BlockDecode::OpenFailed;
         };
+        let codebooks = self
+            .resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)
+            .unwrap_or_default();
         Self::decode_block_visible_mapped(
             meta,
             types,
+            &codebooks,
             id,
             &block,
             wanted,
@@ -6143,6 +6393,7 @@ impl Engine {
     fn decode_block_visible_mapped(
         meta: &catalog::TableMeta,
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         id: BlockId,
         block: &storage::buffer::mapped_block::MappedBlock,
         wanted: Option<&[usize]>,
@@ -6156,6 +6407,7 @@ impl Engine {
             &meta.ids,
             &meta.types,
             types,
+            codebooks,
             id,
             version,
             block,
@@ -6199,6 +6451,7 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         id: BlockId,
         version: &storage::definition::format::BlockVersionFile,
         columns: &dyn BlockColumns,
@@ -6206,7 +6459,7 @@ impl Engine {
         patch: Option<PatchRead<'_>>,
     ) -> Option<Vec<(usize, Vec<String>)>> {
         let rows = Self::decode_rows_of_values(
-            ids, type_text, types, id, version, columns, wanted, None, None, patch,
+            ids, type_text, types, codebooks, id, version, columns, wanted, None, None, patch,
         )?;
         Some(
             rows.into_iter()
@@ -6228,6 +6481,7 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         id: BlockId,
         version: &storage::definition::format::BlockVersionFile,
         columns: &dyn BlockColumns,
@@ -6545,6 +6799,7 @@ impl Engine {
                                     &type_text[col],
                                     body_data.get(at..at + 8).unwrap_or(&[]),
                                     outline,
+                                    codebooks.get(col).and_then(|c| c.as_deref()),
                                 )
                             }
                             OutlineKind::TensorArray => {
@@ -7468,6 +7723,10 @@ impl Engine {
         let blocks = self.visible_block_ids(&table);
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
         let patch_handle = self.patch_handle(&table);
+        let db_id = self.database_id_of(&table);
+        let codebooks = self
+            .resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
+            .unwrap_or_default();
         let page_full = |rows| page.is_some_and(|page| rows >= page.end);
         let predicate = page.and_then(|page| {
             page.predicate
@@ -7546,6 +7805,7 @@ impl Engine {
                                 &meta.ids,
                                 &meta.types,
                                 &types,
+                                &codebooks,
                                 block.as_ref(),
                                 pos,
                                 &[slot],
@@ -7578,6 +7838,7 @@ impl Engine {
                     &meta.ids,
                     &meta.types,
                     &types,
+                    &codebooks,
                     block.as_ref(),
                     *pos,
                     &shown_slots,
@@ -7789,6 +8050,10 @@ impl Engine {
         };
         let blocks = self.visible_block_ids(&table);
         let patch_handle = self.patch_handle(&table);
+        let db_id = self.database_id_of(&table);
+        let codebooks = self
+            .resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
+            .unwrap_or_default();
 
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|i| rows[*i]);
@@ -7856,6 +8121,7 @@ impl Engine {
                             &meta.ids,
                             &meta.types,
                             &types,
+                            &codebooks,
                             block.as_ref(),
                             *pos,
                             &shown,
@@ -7938,6 +8204,7 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         columns: &dyn BlockColumns,
         pos: usize,
         // The block's slots to emit, ascending: every visible slot for a scan,
@@ -7949,7 +8216,7 @@ impl Engine {
         patch: Option<PatchRead<'_>>,
     ) -> Option<()> {
         Self::decode_block_column_limited(
-            ids, type_text, types, columns, pos, slots, out, None, true, seq_base, patch,
+            ids, type_text, types, codebooks, columns, pos, slots, out, None, true, seq_base, patch,
         )
     }
 
@@ -7958,6 +8225,7 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         columns: &dyn BlockColumns,
         pos: usize,
         slots: &[usize],
@@ -8116,6 +8384,7 @@ impl Engine {
                             &type_text[pos],
                             data.get(at..at + 8).unwrap_or(&[]),
                             raw_outline,
+                            codebooks.get(pos).and_then(|c| c.as_deref()),
                         )
                     }
                     OutlineKind::TensorArray => {
@@ -8421,6 +8690,9 @@ impl Engine {
                 let types_owned = types.clone();
                 let wanted_owned = wanted.map(|w| w.to_vec());
                 let rows_owned = rows_wanted.cloned();
+                let codebooks = self
+                    .resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
+                    .unwrap_or_default();
                 let patch_handle = self.patch_handle(&table);
                 let decoded =
                     crate::fanout::map_cpu_bound(mapped, workers, move |(at, id, block)| {
@@ -8433,6 +8705,7 @@ impl Engine {
                                 Self::decode_block_visible_mapped(
                                     &meta_owned,
                                     &types_owned,
+                                    &codebooks,
                                     id,
                                     block,
                                     wanted_owned.as_deref(),
@@ -11338,6 +11611,20 @@ impl Engine {
             let elem = tensor_info.map(|(_, _, elem)| elem);
             let direct_rows =
                 tensor_info.is_some_and(|(column_type, _, _)| column_type == 14) || elem == Some(6);
+            let db_id = self.database_id_of(&table);
+            let codebook = {
+                let engine = self.clone_owned();
+                let meta_owned = meta.clone();
+                let type_text = column_type_text.to_string();
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || {
+                        engine
+                            .column_codebook(&meta_owned, db_id, col, &type_text)
+                            .ok()
+                            .flatten()
+                    })
+                    .await
+            };
             // Rows per block, read once from the block metas. The watermark is a
             // **document** offset, so a block that ends before it contributes nothing
             // and must not be decoded: parsing every mirrored row on every dump is
@@ -11430,9 +11717,14 @@ impl Engine {
                         let word = u64::from_le_bytes(word);
                         let count = (word & 0xffff) as usize;
                         let offset = (word >> 16) as usize;
-                        let Some(decoded) =
-                            tensor_doc_rows(column_type_text, outline, offset, count, dims)
-                        else {
+                        let Some(decoded) = tensor_doc_rows(
+                            column_type_text,
+                            outline,
+                            offset,
+                            count,
+                            dims,
+                            codebook.as_deref(),
+                        ) else {
                             continue;
                         };
                         let rows: Vec<&[f32]> = match &decoded {

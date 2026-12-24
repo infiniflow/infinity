@@ -458,8 +458,35 @@ pub fn type_text_of(column_type: &expression::json::Json) -> Option<String> {
                         value_format::type_info_float(column_type, "min").unwrap_or(-1.0) as f32;
                     let max =
                         value_format::type_info_float(column_type, "max").unwrap_or(1.0) as f32;
-                    let codec =
-                        storage::definition::multivector::MultiVectorCodec { storage, min, max };
+                    let codec = storage::definition::multivector::MultiVectorCodec {
+                        storage,
+                        min,
+                        max,
+                        subspaces: value_format::type_info_int(column_type, "subspaces")
+                            .and_then(|n| u16::try_from(n).ok())
+                            .unwrap_or(8),
+                        bits: value_format::type_info_int(column_type, "bits")
+                            .and_then(|bits| u8::try_from(bits).ok())
+                            .unwrap_or(8),
+                        coarse_centroids: value_format::type_info_int(
+                            column_type,
+                            "coarse_centroids",
+                        )
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or_else(|| {
+                            if storage
+                                == storage::definition::multivector::MultiVectorStorage::IvfPq
+                            {
+                                64
+                            } else {
+                                0
+                            }
+                        }),
+                        norms: value_format::type_info_bool(column_type, "norms").unwrap_or(false),
+                        train_tokens: value_format::type_info_int(column_type, "train_tokens")
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(65536),
+                    };
                     return Some(storage::definition::multivector::append_type_suffix(
                         &text, codec,
                     ));

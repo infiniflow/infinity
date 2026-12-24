@@ -391,6 +391,7 @@ pub(crate) fn decode_array_value(type_text: &str, slot: &[u8], outline: &[u8]) -
 pub(crate) fn encode_tensor_slot(
     type_text: &str,
     value: &str,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
     outline: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
     if value.eq_ignore_ascii_case("null") {
@@ -407,8 +408,9 @@ pub(crate) fn encode_tensor_slot(
     if column_type == 14 {
         let codec = storage::definition::multivector::codec_of_type_text(type_text)
             .map_err(|e| Error::Invalid(format!("column type '{type_text}': {e}")))?;
-        let slot =
-            storage::definition::multivector::encode_body(&vectors, dim, elem, codec, outline)?;
+        let slot = storage::definition::multivector::encode_body(
+            &vectors, dim, elem, codec, codebook, outline,
+        )?;
         return Ok(Some(slot.to_vec()));
     }
     let offset = outline.len() as u64;
@@ -426,7 +428,12 @@ pub(crate) fn encode_tensor_slot(
 /// `f32` and rendered by the same element formatter the raw path uses, so
 /// every caller that only knows the type text (`SELECT`, `COPY TO`, index
 /// builds) sees the reference text for the value the codec stores.
-pub(crate) fn decode_tensor_value(type_text: &str, slot: &[u8], outline: &[u8]) -> Option<String> {
+pub(crate) fn decode_tensor_value(
+    type_text: &str,
+    slot: &[u8],
+    outline: &[u8],
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+) -> Option<String> {
     let (column_type, dim, elem) = tensor_shape(type_text)?;
     let word = u64::from_le_bytes(slot.try_into().ok()?);
     let count = (word & 0xffff) as usize;
@@ -436,7 +443,7 @@ pub(crate) fn decode_tensor_value(type_text: &str, slot: &[u8], outline: &[u8]) 
         if !codec.is_raw() {
             let mut flat = Vec::new();
             storage::definition::multivector::decode_row_f32(
-                outline, offset, count, dim, elem, codec, &mut flat,
+                outline, offset, count, dim, elem, codec, codebook, &mut flat,
             )?;
             let mut parts = Vec::with_capacity(count);
             for token in flat.chunks_exact(dim) {
@@ -471,6 +478,7 @@ pub(crate) fn tensor_doc_rows<'a>(
     offset: usize,
     count: usize,
     dim: usize,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
 ) -> Option<TensorDocRows<'a>> {
     let (column_type, _, elem) = tensor_shape(type_text)?;
     let codec = if column_type == 14 {
@@ -489,7 +497,7 @@ pub(crate) fn tensor_doc_rows<'a>(
     // into an owned contiguous `f32` buffer.
     let mut flat = Vec::new();
     storage::definition::multivector::decode_row_f32(
-        outline, offset, count, dim, elem, codec, &mut flat,
+        outline, offset, count, dim, elem, codec, codebook, &mut flat,
     )?;
     Some(TensorDocRows::Flat(flat))
 }

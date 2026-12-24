@@ -380,7 +380,20 @@ pub(crate) fn declares_dimension(type_text: &str) -> bool {
 }
 
 pub(crate) fn is_bit_type(type_text: &str) -> bool {
-    type_text.to_ascii_uppercase().contains("BIT")
+    let bare = storage::definition::multivector::bare_type_text(type_text);
+    let t = bare.trim().to_ascii_uppercase();
+    match t.split('(').nth(1) {
+        Some(inner) => {
+            inner
+                .trim_end_matches(')')
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                == "BIT"
+        }
+        None => t == "BIT",
+    }
 }
 
 /// Whether the type text is a character column, whose `COPY` cell the reference
@@ -857,6 +870,13 @@ pub(crate) fn multivector_storage_codec(
             "invalid multivector column type '{type_text}': {e}"
         ))
     })?;
+    if let Some(dim) = type_dim(type_text) {
+        codec.validate_for_dim(dim).map_err(|e| {
+            Error::Invalid(format!(
+                "invalid multivector column type '{type_text}': {e}"
+            ))
+        })?;
+    }
     if !codec.is_raw() {
         let elem = tensor_elem_type(type_text);
         let ok = matches!(

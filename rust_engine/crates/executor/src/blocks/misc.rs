@@ -355,10 +355,15 @@ impl<'a> BlockCursor<'a> {
                 continue;
             }
             let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+            let codebooks = self
+                .engine
+                .resolve_column_codebooks(id.db_id, id.table_id, &self.meta.ids, &self.meta.types)
+                .unwrap_or_default();
             let Some(rows) = Engine::decode_rows_of_values(
                 &self.meta.ids,
                 &self.meta.types,
                 &self.types,
+                &codebooks,
                 id,
                 version,
                 block.as_ref(),
@@ -568,6 +573,11 @@ impl<'a> BlockCursor<'a> {
         let (_, _, elem) = tensor_shape(declared).unwrap_or((14, dim, 6));
         let codec =
             storage::definition::multivector::codec_of_type_text(declared).unwrap_or_default();
+        let codebook = self
+            .engine
+            .column_codebook(&self.meta, db_id, col, declared)
+            .ok()
+            .flatten();
         let mut scratch: Vec<f32> = Vec::new();
         let mut answered: std::collections::HashSet<u64> =
             std::collections::HashSet::with_capacity(ids.len());
@@ -620,6 +630,7 @@ impl<'a> BlockCursor<'a> {
                     dim,
                     elem,
                     codec,
+                    codebook.as_deref(),
                     &mut scratch,
                 ) else {
                     continue;
@@ -993,10 +1004,15 @@ impl<'a> BlockCursor<'a> {
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
         let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+        let codebooks = self
+            .engine
+            .resolve_column_codebooks(id.db_id, id.table_id, &self.meta.ids, &self.meta.types)
+            .unwrap_or_default();
         let Some(rows) = Engine::decode_rows_of_values(
             &self.meta.ids,
             &self.meta.types,
             &self.types,
+            &codebooks,
             id,
             version,
             block.as_ref(),
