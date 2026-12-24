@@ -5159,7 +5159,11 @@ impl MultiVectorIndex {
         let cap = self
             .plaid_memory_room(avg_tokens, cfg.nbits)
             .saturating_mul(avg_tokens);
-        let mut flat = Vec::with_capacity(self.tail.len() * avg_tokens * self.dims);
+        // Do not reserve for the whole tail when the memory ceiling only lets
+        // `cap` tokens in: the estimate is an average, so a long-document tail
+        // could reserve gigabytes it then never fills.
+        let estimated_tokens = self.tail.len().saturating_mul(avg_tokens).min(cap);
+        let mut flat = Vec::with_capacity(estimated_tokens.saturating_mul(self.dims.max(1)));
         let mut lens = Vec::new();
         let mut seqs = Vec::new();
         for (seq, doc) in &self.tail {
@@ -8468,6 +8472,10 @@ impl EngineRef {
     }
 }
 
+/// `(db_id, table_id, column_id)`: the key of a column's codebook and its
+/// initialization exclusion.
+pub(crate) type CodebookKey = (u64, u64, u64);
+
 #[doc(hidden)]
 pub struct EngineInner {
     /// Physical IDs withheld from reads, allocation and cleanup until the
@@ -8516,6 +8524,20 @@ pub struct EngineInner {
     /// outside the global `tables` mutex (so object-store I/O never stalls
     /// unrelated tables or query decoding).
     pub(crate) patch_io_locks: Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    /// Trained `PQ`/`IVFPQ` multivector codebooks, keyed by
+    /// `(db_id, table_id, column_id)`. The sidecar file is authoritative; this
+    /// is a read-through cache shared by every block encode/decode path.
+    pub(crate) multivector_codebooks:
+        Mutex<HashMap<(u64, u64, u64), Arc<storage::definition::multivector::MultiVectorCodebook>>>,
+    /// One exclusion per `(db_id, table_id, column_id)` held across a trained
+    /// codebook's lookup, training and sidecar save.
+    ///
+    /// The whole initialization runs inside a blocking-pool job (block writes
+    /// and import staging encode there), so a contended wait parks a pool
+    /// thread, never a runtime worker. A `std::sync::Mutex` is used because the
+    /// encoder that owns the section is synchronous; the guard is never held
+    /// across an `.await`.
+    pub(crate) multivector_codebook_locks: Mutex<HashMap<CodebookKey, Arc<std::sync::Mutex<()>>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

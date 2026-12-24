@@ -43,6 +43,11 @@ use expression::Expr;
 use parser::{CmpOp, Literal};
 use storage::definition::format::*;
 
+/// Per-column trained multivector codebooks, aligned with a block's column
+/// list (`None` for every non-PQ column).
+pub(crate) type ColumnCodebooks =
+    Vec<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>>;
+
 pub(crate) use self::engine::BoundedPage;
 pub(crate) use crate::engine::Engine;
 pub(crate) use crate::{ColumnData, Value};

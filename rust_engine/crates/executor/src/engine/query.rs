@@ -946,10 +946,11 @@ impl Engine {
                 limit,
                 page.as_ref(),
             ),
-            (None, Some(ids)) => Ok(self
-                .read_columns_batch_for_rows(&table, &needed, ids)
-                .or_else(|| self.read_columns_batch(&table, &needed, scan_bounds.as_ref()))),
-            (None, None) => Ok(self.read_columns_batch(&table, &needed, scan_bounds.as_ref())),
+            (None, Some(ids)) => match self.read_columns_batch_for_rows(&table, &needed, ids)? {
+                Some(batch) => Ok(Some(batch)),
+                None => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
+            },
+            (None, None) => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
         };
         self.txn.end_statement();
         let Some(mut batch) = batch? else {
@@ -1715,6 +1716,29 @@ impl Engine {
         }
     }
 
+    /// Rejects a declared vector-like dimension the engine cannot store: a zero
+    /// dimension and an embedding wider than 16384. A sparse column may declare
+    /// zero and fail at search time instead.
+    fn validate_declared_dimension(name: &str, type_text: &str) -> Result<()> {
+        if !declares_dimension(type_text) {
+            return Ok(());
+        }
+        let Some(d) = type_dim_deep(type_text) else {
+            return Ok(());
+        };
+        let up = type_text.to_ascii_uppercase();
+        if up.starts_with("SPARSE(") {
+            return Ok(());
+        }
+        let embedding = up.contains("EMBEDDING") || up.contains("VECTOR");
+        if d == 0 || (embedding && d > 16384) {
+            return Err(Error::Invalid(format!(
+                "invalid embedding dimension {d} for column '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// `Statement::CreateTable`; split out of `execute_stmt_inner`.
     async fn stmt_create_table(&self, stmt: &Statement) -> Result<QueryResult> {
         let Statement::CreateTable {
@@ -1726,6 +1750,12 @@ impl Engine {
         else {
             unreachable!("stmt_create_table is only called for CreateTable");
         };
+        // `MULTIVECTOR(… ) WITH (STORAGE=…)` options are validated at DDL
+        // time: a bad codec or an element type it cannot store is rejected
+        // here, not at the first block write.
+        for c in columns {
+            let _ = multivector_storage_codec(&c.type_text)?;
+        }
         // A sparse column written as `SPARSE(elem, dim)` may declare 0
         // (an unknown bound); a negative one is invalid.
         for c in columns {
@@ -1778,24 +1808,7 @@ impl Engine {
         }
         // A vector-like column's declared dimension must be positive.
         for c in columns {
-            if !declares_dimension(&c.type_text) {
-                continue;
-            }
-            if let Some(d) = type_dim_deep(&c.type_text) {
-                let up = c.type_text.to_ascii_uppercase();
-                // A sparse column may declare a zero bound and fail at
-                // search time instead.
-                if up.starts_with("SPARSE(") {
-                    continue;
-                }
-                let embedding = up.contains("EMBEDDING") || up.contains("VECTOR");
-                if d == 0 || (embedding && d > 16384) {
-                    return Err(Error::Invalid(format!(
-                        "invalid embedding dimension {d} for column '{}'",
-                        c.name
-                    )));
-                }
-            }
+            Self::validate_declared_dimension(&c.name, &c.type_text)?;
         }
         let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         let defaults: Vec<Option<String>> = columns
@@ -2086,6 +2099,8 @@ impl Engine {
             if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
                 return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
             }
+            Self::validate_declared_dimension(&c.name, &c.type_text)?;
+            let _ = multivector_storage_codec(&c.type_text)?;
             seen.push(c.name.clone());
         }
         // `ADD COLUMN … NOT NULL` requires a default for existing rows.
@@ -3719,7 +3734,7 @@ impl Engine {
             let mut block = override_block;
             if let Some(out) = self
                 .direct_projection(&plan, &mut rows, &mut block, source_columns.as_ref())
-                .await
+                .await?
             {
                 return Ok(out);
             }

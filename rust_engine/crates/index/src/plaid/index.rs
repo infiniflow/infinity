@@ -1093,13 +1093,18 @@ impl PlaidIndex {
         }
 
         self.centroid_ids.to_mut().extend_from_slice(&assignments);
+        // A document's tokens may land in one centroid list non-contiguously;
+        // a per-centroid marker keeps the doc id in each list once, rather
+        // than relying on the previous token having picked a different list.
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         let mut offset = 0usize;
         for (doc_idx, &len) in doc_lens.iter().enumerate() {
             let doc_id = old_docs + doc_idx as u32;
             for &cid in &assignments[offset..offset + len as usize] {
-                let list = &mut self.ivf_lists[cid as usize];
-                if list.last() != Some(&doc_id) {
-                    list.push(doc_id);
+                let slot = &mut seen[cid as usize];
+                if *slot != doc_id {
+                    *slot = doc_id;
+                    self.ivf_lists[cid as usize].push(doc_id);
                 }
             }
             offset += len as usize;
@@ -1162,6 +1167,7 @@ impl PlaidIndex {
             self.packed_mut().extend_from_slice(&packed[..need]);
         }
 
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         let mut offset = 0usize;
         for (doc_idx, &len) in doc_lens.iter().enumerate() {
             let doc_id = old_docs + doc_idx as u32;
@@ -1172,9 +1178,10 @@ impl PlaidIndex {
                         self.n_centroids
                     )));
                 }
-                let list = &mut self.ivf_lists[cid as usize];
-                if list.last() != Some(&doc_id) {
-                    list.push(doc_id);
+                let slot = &mut seen[cid as usize];
+                if *slot != doc_id {
+                    *slot = doc_id;
+                    self.ivf_lists[cid as usize].push(doc_id);
                 }
             }
             offset += len as usize;
@@ -1398,20 +1405,56 @@ impl PlaidIndex {
             return Ok(Vec::new());
         }
         let dim = self.embedding_dimension as usize;
-        reserve_elements::<usize>(reserve, candidates.len())?;
         reserve_elements::<f32>(reserve, candidates.len())?;
-        let mut doc_starts = Vec::with_capacity(candidates.len());
-        let mut total_tokens = 0usize;
-        for &did in candidates {
-            doc_starts.push(total_tokens);
-            total_tokens += self.doc_lens[did as usize] as usize;
-        }
-        if total_tokens == 0 {
+        let max_doc = candidates
+            .iter()
+            .map(|&did| self.doc_lens[did as usize] as usize)
+            .max()
+            .unwrap_or(0);
+        if max_doc == 0 {
             return Ok(vec![0.0; candidates.len()]);
         }
-        reserve_elements::<f32>(reserve, total_tokens.saturating_mul(dim))?;
-        let rows = self.reconstruct_rows(candidates, &doc_starts, total_tokens);
-        Ok(self.maxsim_rows(query, n_query_tokens, candidates, &doc_starts, &rows, dim))
+        // Reconstruct **one document at a time** into a reused buffer sized by
+        // the longest candidate, not all candidates at once. A 1000-token
+        // candidate at dim 2560 is a 10 MiB row buffer; the old batch buffer
+        // multiplied that by the whole rerank pool.
+        reserve_elements::<f32>(reserve, max_doc.saturating_mul(dim))?;
+        let packed_dim = self.packed_dim() as usize;
+        let centroids = self.centroids_data();
+        let packed = self.packed();
+        let quantizer = self.quantizer.as_ref().expect("PLAID mode has a quantizer");
+        let mut buf = vec![0f32; max_doc * dim];
+        let mut out = Vec::with_capacity(candidates.len());
+        for &did in candidates {
+            let doc_len = self.doc_lens[did as usize] as usize;
+            if doc_len == 0 {
+                out.push(0.0);
+                continue;
+            }
+            let doc_start = self.doc_offsets[did as usize] as usize;
+            let rows = &mut buf[..doc_len * dim];
+            for d in 0..doc_len {
+                let emb = doc_start + d;
+                let cid = self.centroid_ids[emb] as usize;
+                quantizer.unpack_row_add_centroid(
+                    &packed[emb * packed_dim..(emb + 1) * packed_dim],
+                    &centroids[cid * dim..(cid + 1) * dim],
+                    &mut rows[d * dim..(d + 1) * dim],
+                );
+            }
+            let mut total = 0f32;
+            for token in query.chunks_exact(dim).take(n_query_tokens) {
+                let mut best = f32::MIN;
+                for d in 0..doc_len {
+                    best = best.max(crate::simd::ip(token, &rows[d * dim..(d + 1) * dim]));
+                }
+                if best > f32::MIN {
+                    total += best;
+                }
+            }
+            out.push(total);
+        }
+        Ok(out)
     }
 
     /// C++: `PlaidIndex::BatchedIVFProbe`.
@@ -2038,13 +2081,16 @@ impl PlaidIndex {
             embedding_offset += chunk.total_embedding_num();
         }
         let mut ivf = vec![Vec::new(); self.n_centroids as usize];
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         for doc_id in 0..total_docs {
             let start = doc_offsets[doc_id] as usize;
             let len = doc_lens[doc_id] as usize;
+            let id = doc_id as u32;
             for &cid in &centroid_ids[start..start + len] {
-                let list = &mut ivf[cid as usize];
-                if list.last() != Some(&(doc_id as u32)) {
-                    list.push(doc_id as u32);
+                let slot = &mut seen[cid as usize];
+                if *slot != id {
+                    *slot = id;
+                    ivf[cid as usize].push(id);
                 }
             }
         }
@@ -2095,6 +2141,7 @@ impl PlaidIndex {
             self.packed_mut()
                 .extend_from_slice(chunk.packed_residuals());
         }
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         for i in 0..chunk_docs {
             let global_doc_id = doc_offset + i as u32;
             let doc_len = chunk.doc_lens()[i] as usize;
@@ -2104,9 +2151,10 @@ impl PlaidIndex {
                 if cid >= self.n_centroids {
                     continue;
                 }
-                let list = &mut self.ivf_lists[cid as usize];
-                if list.last() != Some(&global_doc_id) {
-                    list.push(global_doc_id);
+                let slot = &mut seen[cid as usize];
+                if *slot != global_doc_id {
+                    *slot = global_doc_id;
+                    self.ivf_lists[cid as usize].push(global_doc_id);
                 }
             }
         }

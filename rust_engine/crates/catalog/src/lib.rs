@@ -3248,6 +3248,33 @@ mod tests {
     }
 
     #[test]
+    fn multivector_storage_codec_survives_reopen() {
+        let dir = tempdir().unwrap();
+        {
+            let c = Catalog::open(dir.path()).unwrap();
+            c.create_table_typed(
+                "mv",
+                &cols(&["id", "v"]),
+                &[None, None],
+                &[false, false],
+                &[
+                    "INTEGER".to_string(),
+                    "MULTIVECTOR(FLOAT,8) WITH (STORAGE=SCALAR_U8, MIN=-2, MAX=2)".to_string(),
+                ],
+                &[None, None],
+            )
+            .unwrap();
+            c.flush().unwrap();
+        }
+        let c = Catalog::open(dir.path()).unwrap();
+        let t = c.get_table_by_name("mv").unwrap().unwrap();
+        assert_eq!(
+            t.types[1],
+            "MULTIVECTOR(float,8) WITH (STORAGE=SCALAR_U8, MIN=-2, MAX=2)"
+        );
+    }
+
+    #[test]
     fn sparse_store_suffix_in_type_text_is_split_out() {
         let dir = tempdir().unwrap();
         let c = Catalog::open(dir.path()).unwrap();

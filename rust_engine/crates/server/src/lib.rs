@@ -2980,7 +2980,20 @@ enum ColKind {
 /// Parses `TENSORARRAY(<elem>,<dim>)` / `TENSOR(<elem>,<dim>)` /
 /// `MULTIVECTOR(<elem>,<dim>)` into `(ColumnType, dimension, element_type)`.
 fn tensor_info(type_text: &str) -> Option<(i32, i32, i32)> {
-    let up = type_text.trim().to_ascii_uppercase();
+    // A `MULTIVECTOR` type text may carry a trailing `WITH (STORAGE=…)`
+    // storage codec; it is not part of the `(elem, dim)` shape.
+    let trimmed = type_text.trim();
+    let up_full = trimmed.to_ascii_uppercase();
+    let type_text = match up_full.rfind("WITH") {
+        Some(pos)
+            if up_full[pos + 4..].trim_start().starts_with('(')
+                && up_full.trim_end().ends_with(')') =>
+        {
+            trimmed[..pos].trim_end()
+        }
+        _ => trimmed,
+    };
+    let up = type_text.to_ascii_uppercase();
     // Order matters: `TENSORARRAY(` must be tried before `TENSOR(`.
     let (column_type, rest) = if let Some(r) = up.strip_prefix("TENSORARRAY(") {
         (12, r)
