@@ -257,10 +257,14 @@ fn str_arg(e: &ExprAst) -> Option<&str> {
     }
 }
 
-fn arr_arg(e: &ExprAst) -> Option<&[String]> {
+fn arr_arg(e: &ExprAst) -> Vec<String> {
     match e {
-        ExprAst::Literal(Literal::Array(items)) => Some(items),
-        _ => None,
+        ExprAst::Literal(Literal::Array(items)) => items.clone(),
+        ExprAst::Literal(Literal::Vector(items)) => items
+            .iter()
+            .map(|x| crate::engine::state::fmt_float_literal(*x))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -455,7 +459,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     // A multi-segment table wraps the MatchTensorScan in a `MERGE MatchTensor`.
     if p.multi && kind == "TENSOR" {
         let col = m.column.clone();
-        let vals = m.args.first().and_then(arr_arg).unwrap_or_default();
+        let vals = m.args.first().map(arr_arg).unwrap_or_default();
         let opts = m.args.get(3).and_then(str_arg).unwrap_or_default();
         let dim = p
             .schema
@@ -464,7 +468,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
             .and_then(|i| p.types.get(i))
             .and_then(|t| crate::type_dim_deep(t))
             .unwrap_or(vals.len());
-        let expr = tensor_expression(&col, vals, dim, opts, m.filter.as_ref());
+        let expr = tensor_expression(&col, &vals, dim, opts, m.filter.as_ref());
         lines.push(header(leaf_d, "MERGE MatchTensor", 5));
         lines.push(attr(
             leaf_d,
@@ -485,7 +489,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     // A multi-segment table wraps the MatchSparseScan in a `MERGE MatchSparse`.
     if p.multi && kind == "SPARSE" {
         let col = m.column.clone();
-        let vals = m.args.first().and_then(arr_arg).unwrap_or_default();
+        let vals = m.args.first().map(arr_arg).unwrap_or_default();
         let metric = m.args.get(1).and_then(str_arg).unwrap_or_default();
         let topn = match m.args.get(2) {
             Some(ExprAst::Literal(Literal::Int(i))) => *i,
@@ -511,7 +515,10 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
         };
         let expr = explain_format!(
             "MATCH SPARSE ({col}, [Cast({} AS Sparse({elem},int8,{dim}))], {metric_name}, {topn}) WITH () USING INDEX ()",
-            VectorText { values: vals, sparse: true }
+            VectorText {
+                values: &vals,
+                sparse: true
+            }
         );
         lines.push(header(leaf_d, "MERGE MatchSparse", 5));
         lines.push(attr(
@@ -578,7 +585,7 @@ fn render_leaf(
     match kind {
         "VECTOR" => {
             let col = m.column.clone();
-            let vals = m.args.first().and_then(arr_arg).unwrap_or_default();
+            let vals = m.args.first().map(arr_arg).unwrap_or_default();
             let etype = m.args.get(1).and_then(str_arg).unwrap_or_default();
             let dist = m.args.get(2).and_then(str_arg).unwrap_or_default();
             lines.push(header(d, "KNN SCAN", id));
@@ -602,7 +609,7 @@ fn render_leaf(
                 &explain_format!(
                     "query embedding: {}",
                     VectorText {
-                        values: vals,
+                        values: &vals,
                         sparse: false
                     }
                 ),
@@ -617,7 +624,7 @@ fn render_leaf(
         }
         "TENSOR" => {
             let col = m.column.clone();
-            let vals = m.args.first().and_then(arr_arg).unwrap_or_default();
+            let vals = m.args.first().map(arr_arg).unwrap_or_default();
             let opts = m.args.get(3).and_then(str_arg).unwrap_or_default();
             let dim = schema
                 .iter()
@@ -625,7 +632,7 @@ fn render_leaf(
                 .and_then(|i| types.get(i))
                 .and_then(|t| crate::type_dim_deep(t))
                 .unwrap_or(vals.len());
-            let expr = tensor_expression(&col, vals, dim, opts, m.filter.as_ref());
+            let expr = tensor_expression(&col, &vals, dim, opts, m.filter.as_ref());
             lines.push(header(d, "MatchTensorScan", id));
             lines.push(attr(
                 d,

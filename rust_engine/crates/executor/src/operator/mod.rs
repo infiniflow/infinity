@@ -200,6 +200,17 @@ impl OperatorStates {
     pub fn is_complete(&self) -> bool {
         self.states.last().map(|s| s.complete).unwrap_or(true)
     }
+
+    /// The rows a counting `Limit`/`Top` saw before its limit, if one counted
+    /// (C++ `MaterializeSinkState::total_hits_count_`). The root-most counting
+    /// operator wins, mirroring the reference's state propagation.
+    pub fn total_hits_count(&self) -> Option<usize> {
+        self.states
+            .iter()
+            .rev()
+            .find(|state| state.total_hits_count_flag)
+            .map(|state| state.total_hits_count)
+    }
 }
 
 /// What the reference threads through as `QueryContext`.
@@ -463,7 +474,7 @@ async fn run_serial(
     mut operators: Vec<Box<dyn PhysicalOperator>>,
     names: Vec<String>,
     source: &mut dyn ChunkSource,
-) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+) -> Result<(Vec<String>, Vec<Vec<Value>>, Option<usize>)> {
     for operator in &mut operators {
         operator.init()?;
     }
@@ -473,7 +484,8 @@ async fn run_serial(
     // Nothing consumes the head's output, so it is still in its own state.
     let head = operators.len() - 1;
     let rows = DataChunk::collect_rows(std::mem::take(&mut states.state_mut(head).data_blocks))?;
-    Ok((names, rows))
+    let total_hits_count = states.total_hits_count();
+    Ok((names, rows, total_hits_count))
 }
 
 /// Capacity of one tasklet's exchange queue, in chunks.
@@ -617,7 +629,7 @@ async fn run_tasklets(
     source_width: usize,
     prefix_width: usize,
     tasks: usize,
-) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+) -> Result<(Vec<String>, Vec<Vec<Value>>, Option<usize>)> {
     let per_task = rows.len().div_ceil(tasks);
     let mut ranges: Vec<Vec<Vec<Value>>> = Vec::with_capacity(tasks);
     let mut rest = rows;
@@ -673,7 +685,7 @@ async fn run_tasklets(
     // runtime, so the wait has to be an `await`, not a parked thread.
     let mut source = ExchangeSource::new(receivers, prefix_width);
     if merge.is_empty() {
-        return Ok((names, source.collect().await?));
+        return Ok((names, source.collect().await?, None));
     }
     run_serial(merge, names, &mut source).await
 }
@@ -692,7 +704,7 @@ pub async fn run_operators(
     mut operators: Vec<Box<dyn PhysicalOperator>>,
     names: Vec<String>,
     source: &mut dyn ChunkSource,
-) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+) -> Result<(Vec<String>, Vec<Vec<Value>>, Option<usize>)> {
     #[cfg(test)]
     {
         OPERATOR_RUNS.with(|runs| runs.set(runs.get() + 1));
@@ -702,7 +714,7 @@ pub async fn run_operators(
     }
     if operators.is_empty() {
         // A plan with no operator above the scan: the source is the result.
-        return Ok((names, source.collect().await?));
+        return Ok((names, source.collect().await?, None));
     }
     // A PG request keeps the source incremental instead of materializing it
     // upfront to split the row-local prefix into tasklets.
@@ -755,7 +767,7 @@ pub async fn run_operators(
             .1
     };
     if merge.is_empty() {
-        return Ok((names, rows));
+        return Ok((names, rows, None));
     }
     // The merge fragment: one task over the tasklets' output.
     let mut source = RowsSource::new(rows, prefix_width, crate::chunk::DEFAULT_VECTOR_SIZE);
@@ -880,7 +892,7 @@ mod tests {
             // cloned - `fork` is how the fragment itself makes the copies.
             let chains: Vec<Box<dyn PhysicalOperator>> =
                 operators.iter().map(|op| op.fork().unwrap()).collect();
-            let (_, out) =
+            let (_, out, _) =
                 { run_tasklets(chains, Vec::new(), Vec::new(), input.clone(), 1, 1, tasks) }
                     .await
                     .unwrap();
@@ -909,9 +921,10 @@ mod tests {
             )),
         ];
         let merge: Vec<Box<dyn PhysicalOperator>> = vec![Box::new(Limit::new(0, 10))];
-        let (_, out) = { run_tasklets(operators, merge, vec!["a".into()], rows(20_000), 1, 1, 4) }
-            .await
-            .unwrap();
+        let (_, out, _) =
+            { run_tasklets(operators, merge, vec!["a".into()], rows(20_000), 1, 1, 4) }
+                .await
+                .unwrap();
         assert_eq!(out.len(), 10);
         assert_eq!(out[0], vec![Value::Int(101)]);
         assert_eq!(out[9], vec![Value::Int(110)]);
@@ -978,7 +991,7 @@ mod tests {
         // runs two tasklets.
         let input = rows(20_000);
         let mut source = RowsSource::new(input.clone(), 1, crate::chunk::DEFAULT_VECTOR_SIZE);
-        let (names, out) = { run_operators(chain(), vec!["a".into()], &mut source) }
+        let (names, out, _total) = { run_operators(chain(), vec!["a".into()], &mut source) }
             .await
             .unwrap();
         assert_eq!(names, vec!["a".to_string()]);
@@ -991,7 +1004,7 @@ mod tests {
         let mut operators = chain();
         operators.push(Box::new(Limit::new(0, 10)));
         let mut source = RowsSource::new(input, 1, crate::chunk::DEFAULT_VECTOR_SIZE);
-        let (_, out) = { run_operators(operators, vec!["a".into()], &mut source) }
+        let (_, out, _total) = { run_operators(operators, vec!["a".into()], &mut source) }
             .await
             .unwrap();
         assert_eq!(out.len(), 10);

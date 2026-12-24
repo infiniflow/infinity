@@ -175,5 +175,6 @@ pub(crate) fn is_search_hidden(column: &str) -> bool {
 }
 
 mod engine;
+pub use engine::state::fmt_float_literal;
 pub use engine::statements::with_session_scope;
 pub use engine::*;

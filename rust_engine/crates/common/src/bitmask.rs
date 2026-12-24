@@ -325,6 +325,20 @@ impl RowBitmap {
         self.rows.intersection_len(&other.rows)
     }
 
+    /// The rows present in both sets.
+    pub fn intersect(&self, other: &RowBitmap) -> RowBitmap {
+        RowBitmap {
+            rows: &self.rows & &other.rows,
+        }
+    }
+
+    /// The rows present in either set.
+    pub fn union(&self, other: &RowBitmap) -> RowBitmap {
+        RowBitmap {
+            rows: &self.rows | &other.rows,
+        }
+    }
+
     /// The rows, ascending.
     pub fn iter(&self) -> roaring::treemap::Iter<'_> {
         self.rows.iter()

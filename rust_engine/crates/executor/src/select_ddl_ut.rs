@@ -203,7 +203,7 @@ async fn describe_returns_the_reference_columns_in_definition_order() {
         .await
         .unwrap();
 
-    let QueryResult::Rows { columns, rows } = result(&e, "DESCRIBE described;").await else {
+    let QueryResult::Rows { columns, rows, .. } = result(&e, "DESCRIBE described;").await else {
         panic!("DESCRIBE must return rows");
     };
     assert_eq!(columns, vec!["name", "type", "default", "comment"]);

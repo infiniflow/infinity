@@ -208,7 +208,7 @@ async fn logical_create_collection_test1() {
     }
     let result = engine.execute("create collection tb").await.unwrap();
     assert_eq!(result.len(), 1);
-    let QueryResult::Rows { columns, rows } = &result[0] else {
+    let QueryResult::Rows { columns, rows, .. } = &result[0] else {
         panic!("expected an OK row, got {:?}", result[0]);
     };
     assert_eq!(columns, &vec!["OK".to_string()]);
@@ -303,7 +303,7 @@ async fn fragment_test_build_fragment() {
     assert_eq!(columns.len(), 8);
 
     let show_table = engine.execute("show table t2").await.unwrap();
-    let QueryResult::Rows { columns, rows } = &show_table[0] else {
+    let QueryResult::Rows { columns, rows, .. } = &show_table[0] else {
         panic!("expected SHOW TABLE rows");
     };
     assert_eq!(columns.len(), 2);

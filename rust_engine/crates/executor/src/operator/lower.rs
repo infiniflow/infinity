@@ -125,20 +125,55 @@ pub fn lower(plan: &LogicalPlan) -> Result<Lowered> {
                 cursor = input;
             }
             LogicalPlan::Limit { .. } | LogicalPlan::Offset { .. } => {
+                // The request's `total_hits_count` option (the reference's
+                // `total_hits_count_flag_`): the limit/top keeps reading every
+                // input row so it can report the count before its own budget.
+                let counting = crate::engine::state::total_hits_enabled();
                 if let Some((keys, limit, offset, rest)) = fuse_top(cursor) {
-                    operators.push(Box::new(Top::new(keys, limit, offset)));
+                    let top = if counting {
+                        Top::counting_hits(keys, limit, offset)
+                    } else {
+                        Top::new(keys, limit, offset)
+                    };
+                    operators.push(Box::new(top));
                     cursor = rest;
                 } else {
                     // A `Limit`/`Offset` on its own: the offset budget skips
-                    // rows, the limit budget keeps them.
+                    // rows, the limit budget keeps them. For counting only, an
+                    // adjacent pair is folded into one `Limit(offset, limit)`
+                    // operator so it reports the rows before both budgets; the
+                    // ordinary non-counting lowering keeps its existing two
+                    // operators.
                     match cursor {
                         LogicalPlan::Limit { input, n } => {
-                            operators.push(Box::new(Limit::new(0, *n)));
-                            cursor = input;
+                            if counting {
+                                let (offset, limit, rest) = match input.as_ref() {
+                                    LogicalPlan::Offset { input, n: offset } => {
+                                        (*offset, *n, input.as_ref())
+                                    }
+                                    _ => (0, *n, input.as_ref()),
+                                };
+                                operators.push(Box::new(Limit::counting_hits(offset, limit)));
+                                cursor = rest;
+                            } else {
+                                operators.push(Box::new(Limit::new(0, *n)));
+                                cursor = input;
+                            }
                         }
                         LogicalPlan::Offset { input, n } => {
-                            operators.push(Box::new(Limit::new(*n, u64::MAX)));
-                            cursor = input;
+                            if counting {
+                                let (offset, limit, rest) = match input.as_ref() {
+                                    LogicalPlan::Limit { input, n: limit } => {
+                                        (*n, *limit, input.as_ref())
+                                    }
+                                    _ => (*n, u64::MAX, input.as_ref()),
+                                };
+                                operators.push(Box::new(Limit::counting_hits(offset, limit)));
+                                cursor = rest;
+                            } else {
+                                operators.push(Box::new(Limit::new(*n, u64::MAX)));
+                                cursor = input;
+                            }
                         }
                         _ => unreachable!("matched Limit/Offset above"),
                     }

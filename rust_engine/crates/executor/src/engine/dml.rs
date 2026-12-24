@@ -523,7 +523,10 @@ impl Engine {
             .get_table_by_name(table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let query = query.clone();
-        let (source_columns, block) = self.run_select(&query).await?;
+        // `INSERT … SELECT` is not a reported SELECT: its LIMIT is not the
+        // statement's total-hits limit.
+        let (source_columns, block, _total_hits_count) =
+            crate::engine::state::with_total_hits(false, self.run_select(&query)).await?;
         let rows = block.rows();
         // The reference only ever got as far as constants: `PhysicalInsert`
         // sends each projected expression through
@@ -1598,7 +1601,7 @@ impl Engine {
             // the index side unites `/`) and it is what a column without an
             // explicit analyzer already uses, so the default and
             // `analyzer='standard'` stay identical.
-            let analyzer = match tokenizer.analyzer {
+            let analyzer = match tokenizer.analyzer() {
                 Some(_) => Some(highlight_analyzer()?),
                 None => None,
             };
@@ -1618,7 +1621,7 @@ impl Engine {
                         let text = value.to_slt_string();
                         Some(match &analyzer {
                             Some(analyzer) => highlight_with_analyzer(&query, &text, analyzer),
-                            None => highlight_text(&text, &qterms, &tokenizer.delims),
+                            None => highlight_text(&text, &qterms, tokenizer.delims()),
                         })
                     }
                 })

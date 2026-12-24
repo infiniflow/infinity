@@ -50,7 +50,7 @@ async fn run() {
     let display = req.to_sql();
     let resp = match (engine.execute_parsed(vec![req.into_statement()], &display)).await {
         Ok(rs) => match rs.into_iter().next() {
-            Some(QueryResult::Rows { columns, rows }) => {
+            Some(QueryResult::Rows { columns, rows, .. }) => {
                 let text: Vec<Vec<String>> = rows
                     .iter()
                     .map(|r| r.iter().map(|v| v.to_slt_string()).collect())

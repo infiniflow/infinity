@@ -1475,6 +1475,56 @@ mod tests {
         assert_round_trip(e, dir.path(), "t").await;
     }
 
+    /// A block that cannot be mapped makes the strict mask reader answer
+    /// `None` instead of a partial batch the filter mask would trust as the
+    /// whole live row set; a short mask would silently drop every row of the
+    /// missing block from a vector/full-text search.
+    #[tokio::test]
+    async fn mask_column_reader_is_strict_when_a_block_cannot_be_mapped() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE strict_mask (id INT, name VARCHAR);")
+            .await
+            .unwrap();
+        for base in [0i64, 8192] {
+            e.import_literals(
+                "default_db.strict_mask",
+                None,
+                (0..8192)
+                    .map(|i| {
+                        let k = base + i;
+                        vec![
+                            parser::Literal::Int(k),
+                            parser::Literal::Str(format!("doc-{k}")),
+                        ]
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        }
+        e.flush().await.unwrap();
+        let blocks = e.visible_block_ids("default_db.strict_mask");
+        assert_eq!(blocks.len(), 2, "one block per source segment: {blocks:?}");
+        // Remove the second block's files before any reader maps it.
+        e.drop_block_maps(blocks[0].table_id);
+        let second = blocks[1];
+        let block_dir = e.blocks_root().join(storage::definition::format::block_dir(
+            second.db_id,
+            second.table_id,
+            second.segment_id,
+            second.block_id,
+        ));
+        std::fs::remove_dir_all(&block_dir).unwrap();
+        assert!(
+            e.read_columns_batch_with_ids("default_db.strict_mask", &[0])
+                .is_none(),
+            "a failed block map must not answer a partial batch to the mask reader"
+        );
+    }
+
     /// A compressed segment is renumbered (`seg_4`, rows `0..230`), so its block
     /// ids no longer line up with the source segments - exactly the case that
     /// made a rewrite disagree with the files.

@@ -132,7 +132,11 @@ pub(super) fn select_with_outer(
         } else {
             Batch::from_rows(vec![vec![Value::Int(matches)]])
         };
-        return Ok(QueryResult::Rows { columns, rows });
+        return Ok(QueryResult::Rows {
+            columns,
+            rows,
+            total_hits_count: None,
+        });
     }
     let mut output = Vec::new();
     for (row, _) in selected.into_iter().skip(offset).take(limit) {
@@ -160,7 +164,11 @@ pub(super) fn select_with_outer(
     } else {
         Batch::from_rows(output)
     };
-    Ok(QueryResult::Rows { columns, rows })
+    Ok(QueryResult::Rows {
+        columns,
+        rows,
+        total_hits_count: None,
+    })
 }
 
 pub(super) fn needs_catalog(query: &ast::Query, parameters: &[Type]) -> bool {

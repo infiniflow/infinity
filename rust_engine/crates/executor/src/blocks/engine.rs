@@ -5348,6 +5348,26 @@ impl Engine {
         scanned.map_or_else(|_| Default::default(), |()| out)
     }
 
+    /// Sorted live row ids, cached for the current statement (whose read
+    /// timestamp is fixed, so every mask in it sees the same population).
+    pub(crate) fn cached_live_row_ids(&self, table: &str) -> Result<std::sync::Arc<Vec<usize>>> {
+        let cache = crate::engine::state::query_cache_handle();
+        if let Some(cache) = &cache {
+            if let Some(rows) = cache.cached_live_rows(table) {
+                return Ok(rows);
+            }
+        }
+        let ids = self.live_row_ids(table);
+        materialization::reserve_elements::<usize>(ids.len())?;
+        let mut live: Vec<usize> = ids.into_iter().collect();
+        live.sort_unstable();
+        let live = std::sync::Arc::new(live);
+        if let Some(cache) = &cache {
+            cache.store_live_rows(table, std::sync::Arc::clone(&live));
+        }
+        Ok(live)
+    }
+
     /// The live row ids inside the half-open `ranges` (sorted, non-overlapping):
     /// what a SPANN uncovered-range probe scores exactly.
     ///
@@ -7115,6 +7135,18 @@ impl Engine {
         bounds: Option<&ColumnBounds>,
     ) -> Option<Batch> {
         self.read_columns_with_limit(table, wanted, bounds, None, None)
+            .map(|(_, batch)| batch)
+    }
+
+    /// Like [`Self::read_columns_batch`], also returning the row ids in the
+    /// same order. Returns `None` if a block cannot be mapped, never a partial
+    /// batch.
+    pub(crate) fn read_columns_batch_with_ids(
+        &self,
+        table: &str,
+        wanted: &[usize],
+    ) -> Option<(Vec<usize>, Batch)> {
+        self.read_columns_with_limit(table, wanted, None, None, None)
     }
 
     pub(crate) fn read_columns_batch_bounded(
@@ -7127,7 +7159,7 @@ impl Engine {
     ) -> Result<Option<Batch>> {
         let result = self.read_columns_with_limit(table, wanted, bounds, Some(limit), page);
         limit.check()?;
-        Ok(result)
+        Ok(result.map(|(_, batch)| batch))
     }
 
     fn read_columns_with_limit(
@@ -7137,7 +7169,7 @@ impl Engine {
         bounds: Option<&ColumnBounds>,
         mut limit: Option<&mut Materialization>,
         page: Option<&BoundedPage<'_>>,
-    ) -> Option<Batch> {
+    ) -> Option<(Vec<usize>, Batch)> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
         let types: Vec<i32> = meta
@@ -7175,10 +7207,9 @@ impl Engine {
             let read_patch =
                 (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
             let Ok(block) = self.block_map(&table, &root, *id) else {
-                if limit.is_some() {
-                    return None;
-                }
-                break;
+                // Never answer a partial batch: a bounded scan would under-fill
+                // the page and a mask could silently drop a whole block's rows.
+                return None;
             };
             let version = block.version();
             let row_count: usize = version
@@ -7373,6 +7404,8 @@ impl Engine {
         if out_of_order && row_count > 0 {
             let mut order: Vec<usize> = (0..row_count).collect();
             order.sort_by_key(|i| seqs[*i]);
+            let sorted_seqs: Vec<usize> = order.iter().map(|&i| seqs[i]).collect();
+            seqs = sorted_seqs;
             for column in &mut data {
                 if let Some(limit) = limit.as_deref_mut() {
                     limit.charge(column.allocated_bytes())?;
@@ -7380,13 +7413,16 @@ impl Engine {
                 *column = permute_column(column, &order);
             }
         }
-        Some(Batch::new(
-            wanted
-                .iter()
-                .map(|pos| meta.columns.get(*pos).cloned().unwrap_or_default())
-                .collect(),
-            data,
-            row_count,
+        Some((
+            seqs,
+            Batch::new(
+                wanted
+                    .iter()
+                    .map(|pos| meta.columns.get(*pos).cloned().unwrap_or_default())
+                    .collect(),
+                data,
+                row_count,
+            ),
         ))
     }
     /// The rows at `rows` only, decoded in rowid order, as typed column

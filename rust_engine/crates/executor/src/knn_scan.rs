@@ -938,6 +938,9 @@ pub(crate) struct PhysicalKnnScan<'a> {
     pub is_bit_sparse: bool,
     /// C++ `real_knn_query_embedding_*`: the query as written.
     pub query_items: &'a [String],
+    /// Numeric query vector when the request carried one. The dense path
+    /// consumes this directly instead of re-parsing `query_items` strings.
+    pub query_values: Option<&'a [f64]>,
     /// The query's declared element type (`MATCH TENSOR`'s second argument).
     pub query_elem_type: Option<&'a str>,
     pub topn: usize,
@@ -980,6 +983,45 @@ impl PhysicalKnnScan<'_> {
     ) -> crate::Result<KnnScanOperatorState> {
         let mut scored: Vec<(usize, f64, f64)> = Vec::new();
         materialization::reserve_elements::<(usize, f64, f64)>(self.rows.len())?;
+        // The dense query is independent of the scanned row. Decode it once
+        // (numeric input directly, legacy string input by parsing) and expand
+        // a packed bit query once, before walking the rows.
+        let dense_query: Option<Vec<f64>> = if self.is_sparse || self.is_tensor {
+            None
+        } else {
+            let bit_col = crate::is_bit_type(self.column_type);
+            let mut qv: Vec<f64> = if let Some(values) = self.query_values {
+                values.to_vec()
+            } else {
+                self.query_items
+                    .iter()
+                    .filter_map(|x| x.parse::<f64>().ok())
+                    .collect()
+            };
+            if bit_col {
+                let dim = crate::type_dim(self.column_type).unwrap_or(0);
+                let multi = self.column_type.starts_with("MULTIVECTOR");
+                if dim > 0 && !qv.len().is_multiple_of(dim) && (qv.len() * 8).is_multiple_of(dim) {
+                    let mut bits = Vec::with_capacity(qv.len() * 8);
+                    for b in &qv {
+                        let byte = *b as u8;
+                        for k in 0..8 {
+                            bits.push(((byte >> k) & 1) as f64);
+                        }
+                    }
+                    if !multi {
+                        bits.truncate(dim);
+                    }
+                    qv = bits;
+                } else {
+                    qv = qv
+                        .into_iter()
+                        .map(|x| if x != 0.0 { 1.0 } else { 0.0 })
+                        .collect();
+                }
+            }
+            Some(qv)
+        };
         for (seq, row) in self.rows {
             // The WHERE/filter predicates prune candidates before ranking.
             if !keep(row) {
@@ -1059,43 +1101,12 @@ impl PhysicalKnnScan<'_> {
                 scored.push((*seq, dot, -dot));
             } else {
                 // A `bit` embedding column stores a bit string, so both the
-                // query and the stored value are read as 0/1 positions.
+                // query and the stored value are read as 0/1 positions; the
+                // query side was decoded once before the loop.
                 let bit_col = crate::is_bit_type(self.column_type);
-                let mut qv: Vec<f64> = self
-                    .query_items
-                    .iter()
-                    .filter_map(|x| x.parse::<f64>().ok())
-                    .collect();
-                // The SDK packs a bit query into bytes (LSB first); expand it
-                // to one bit per position unless it is already un-packed.
-                if bit_col {
-                    let dim = crate::type_dim(self.column_type).unwrap_or(0);
-                    let multi = self.column_type.starts_with("MULTIVECTOR");
-                    // Un-packed bits already line up on `dim` boundaries;
-                    // only a byte-packed query needs expanding.
-                    if dim > 0
-                        && !qv.len().is_multiple_of(dim)
-                        && (qv.len() * 8).is_multiple_of(dim)
-                    {
-                        let mut bits = Vec::with_capacity(qv.len() * 8);
-                        for b in &qv {
-                            let byte = *b as u8;
-                            for k in 0..8 {
-                                bits.push(((byte >> k) & 1) as f64);
-                            }
-                        }
-                        // A multivector query packs several `dim`-sized rows.
-                        if !multi {
-                            bits.truncate(dim);
-                        }
-                        qv = bits;
-                    } else {
-                        qv = qv
-                            .into_iter()
-                            .map(|x| if x != 0.0 { 1.0 } else { 0.0 })
-                            .collect();
-                    }
-                }
+                let Some(qv) = dense_query.as_deref() else {
+                    continue;
+                };
                 if qv.is_empty() {
                     continue;
                 }
@@ -1147,7 +1158,7 @@ impl PhysicalKnnScan<'_> {
                 if rv.len() != qv.len() {
                     continue;
                 }
-                let (sim, dist) = crate::vector_score(&qv, &rv, self.metric);
+                let (sim, dist) = crate::vector_score(qv, &rv, self.metric);
                 scored.push((*seq, sim, dist));
             }
         }
@@ -1284,6 +1295,39 @@ mod tests {
         assert_eq!(KnnScanOptions::parse(None, ""), KnnScanOptions::default());
     }
 
+    #[tokio::test]
+    async fn dense_query_values_match_string_items() {
+        let rows = vec![
+            (0usize, vec![Value::Str("[1.0, 0.0]".to_string())]),
+            (1usize, vec![Value::Str("[0.0, 1.0]".to_string())]),
+        ];
+        let keep = |_: &[Value]| true;
+        let items: Vec<String> = vec!["0.0".into(), "1.0".into()];
+        let values: Vec<f64> = vec![0.0, 1.0];
+        let mut scan = PhysicalKnnScan {
+            column_index: 0,
+            column_type: "EMBEDDING(FLOAT,2)",
+            is_sparse: false,
+            is_tensor: false,
+            is_bit_sparse: false,
+            query_items: &items,
+            query_values: None,
+            query_elem_type: None,
+            topn: 2,
+            metric: "cosine",
+            threshold: None,
+            rows: &rows,
+            vector_candidates: None,
+        };
+        let none = HashMap::new();
+        let from_items = scan.execute(&keep, &none, &none).await.unwrap().scored;
+        scan.query_items = &[];
+        scan.query_values = Some(&values);
+        let from_values = scan.execute(&keep, &none, &none).await.unwrap().scored;
+        assert_eq!(from_items, from_values);
+        assert_eq!(from_values.len(), 2);
+    }
+
     fn scan(metric: &str, threshold: Option<f64>) -> PhysicalKnnScan<'_> {
         PhysicalKnnScan {
             column_index: 0,
@@ -1292,6 +1336,7 @@ mod tests {
             is_tensor: false,
             is_bit_sparse: false,
             query_items: &[],
+            query_values: None,
             query_elem_type: None,
             topn: 2,
             metric,

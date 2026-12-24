@@ -1227,6 +1227,19 @@ pub trait SecondaryIndexProvider {
 /// A full-text index queried by term in `column`'s inverted index.
 pub trait FulltextIndex {
     fn postings(&self, column: usize, index: Option<&str>, term: &str) -> Vec<u32>;
+    /// Visit the rows carrying `term`, in ascending order. Providers that
+    /// stream postings override this to avoid materialising a Vec per term.
+    fn for_each_posting(
+        &self,
+        column: usize,
+        index: Option<&str>,
+        term: &str,
+        visit: &mut dyn FnMut(u32),
+    ) {
+        for doc in self.postings(column, index, term) {
+            visit(doc);
+        }
+    }
     /// BM25 score for `doc` over the query's terms in `column`.
     fn score(&self, _column: usize, _index: Option<&str>, _doc: u32, _terms: &[String]) -> f32 {
         0.0
@@ -1405,6 +1418,118 @@ impl IndexFilterEvaluatorFulltext {
         row_count: u32,
         reserve: &impl Fn(usize) -> Result<()>,
     ) -> Result<Bitmask> {
+        // Fast paths for the shapes `parse_fulltext_query` builds: one term,
+        // or an AND/OR of plain terms. They stream postings straight into a
+        // bitmap/count array instead of materialising a BTreeSet per term and
+        // a BTreeMap per disjunction.
+        fn all_terms(children: &[FulltextQuery]) -> Option<Vec<&str>> {
+            let mut terms = Vec::with_capacity(children.len());
+            for child in children {
+                match child {
+                    FulltextQuery::Term(term) => terms.push(term.as_str()),
+                    _ => return None,
+                }
+            }
+            Some(terms)
+        }
+        match query {
+            FulltextQuery::Term(term) => {
+                let mut mask = Bitmask::all_false(row_count);
+                if !term.is_empty() {
+                    let mut postings = 0usize;
+                    index.for_each_posting(self.column, self.index.as_deref(), term, &mut |doc| {
+                        if doc < row_count {
+                            mask.set_true(doc);
+                        }
+                        postings += 1;
+                    });
+                    reserve_fulltext_rows(reserve, postings)?;
+                }
+                return self.apply_threshold(query, index, row_count, mask, reserve);
+            }
+            FulltextQuery::Or(children) if !children.is_empty() => {
+                if let Some(terms) = all_terms(children) {
+                    let minimum = self.minimum_should_match.min(terms.len()).max(1);
+                    let mut mask = Bitmask::all_false(row_count);
+                    let mut postings = 0usize;
+                    if minimum <= 1 {
+                        for term in terms {
+                            if term.is_empty() {
+                                continue;
+                            }
+                            index.for_each_posting(
+                                self.column,
+                                self.index.as_deref(),
+                                term,
+                                &mut |doc| {
+                                    if doc < row_count {
+                                        mask.set_true(doc);
+                                    }
+                                    postings += 1;
+                                },
+                            );
+                        }
+                    } else {
+                        let mut counts = vec![0u32; row_count as usize];
+                        for term in terms {
+                            if term.is_empty() {
+                                continue;
+                            }
+                            index.for_each_posting(
+                                self.column,
+                                self.index.as_deref(),
+                                term,
+                                &mut |doc| {
+                                    if doc < row_count {
+                                        counts[doc as usize] += 1;
+                                    }
+                                    postings += 1;
+                                },
+                            );
+                        }
+                        for (doc, count) in counts.into_iter().enumerate() {
+                            if count as usize >= minimum {
+                                mask.set_true(doc as u32);
+                            }
+                        }
+                    }
+                    reserve_fulltext_rows(reserve, postings)?;
+                    return self.apply_threshold(query, index, row_count, mask, reserve);
+                }
+            }
+            FulltextQuery::And(children) if !children.is_empty() => {
+                if let Some(terms) = all_terms(children) {
+                    let required = terms.len();
+                    let mut counts = vec![0u32; row_count as usize];
+                    let mut postings = 0usize;
+                    for term in terms {
+                        if term.is_empty() {
+                            continue;
+                        }
+                        index.for_each_posting(
+                            self.column,
+                            self.index.as_deref(),
+                            term,
+                            &mut |doc| {
+                                if doc < row_count {
+                                    counts[doc as usize] += 1;
+                                }
+                                postings += 1;
+                            },
+                        );
+                    }
+                    let mut mask = Bitmask::all_false(row_count);
+                    for (doc, count) in counts.into_iter().enumerate() {
+                        if count as usize >= required {
+                            mask.set_true(doc as u32);
+                        }
+                    }
+                    reserve_fulltext_rows(reserve, postings)?;
+                    return self.apply_threshold(query, index, row_count, mask, reserve);
+                }
+            }
+            _ => {}
+        }
         let set_for = |child: &FulltextQuery| -> Result<BTreeSet<u32>> {
             if let FulltextQuery::Term(term) = child {
                 if term.is_empty() {
@@ -1463,20 +1588,43 @@ impl IndexFilterEvaluatorFulltext {
         // error. Check it even when the last posting list came back empty.
         reserve_fulltext_rows(reserve, docs.len())?;
         let mut mask = Bitmask::all_false(row_count);
-        let terms = (self.score_threshold > 0.0).then(|| query.terms());
         for doc in docs {
-            if doc >= row_count {
-                continue;
+            if doc < row_count {
+                mask.set_true(doc);
             }
-            if terms.as_ref().is_some_and(|terms| {
-                index.score(self.column, self.index.as_deref(), doc, terms) * self.boost
-                    < self.score_threshold
-            }) {
-                continue;
-            }
-            mask.set_true(doc);
         }
-        Ok(mask)
+        self.apply_threshold(query, index, row_count, mask, reserve)
+    }
+
+    /// Apply the leaf score threshold (when positive) to `mask`.
+    fn apply_threshold(
+        &self,
+        query: &FulltextQuery,
+        index: &dyn FulltextIndex,
+        row_count: u32,
+        mask: Bitmask,
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<Bitmask> {
+        if self.score_threshold.is_nan() || self.score_threshold <= 0.0 {
+            return Ok(mask);
+        }
+        let terms = query.terms();
+        let mut kept = Bitmask::all_false(row_count);
+        let mut kept_count = 0usize;
+        for doc in 0..row_count {
+            if !mask.is_true(doc) {
+                continue;
+            }
+            let weighted =
+                index.score(self.column, self.index.as_deref(), doc, &terms) * self.boost;
+            if weighted < self.score_threshold {
+                continue;
+            }
+            kept.set_true(doc);
+            kept_count += 1;
+        }
+        reserve_fulltext_rows(reserve, kept_count)?;
+        Ok(kept)
     }
 }
 
@@ -1505,6 +1653,20 @@ impl IndexFilterEvaluatorFulltextGroup {
         let index = ctx
             .fulltext
             .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
+        // Without a positive threshold, BM25 scores cannot reject a matched
+        // row when every field weight is non-negative: the group is the union
+        // of its field masks. Skip allocating/scoring the per-doc sums.
+        if self.score_threshold <= 0.0 && self.fields.iter().all(|field| field.boost >= 0.0) {
+            let mut result = Bitmask::all_false(ctx.row_count);
+            for field in &self.fields {
+                let mask = field.evaluate_with_budget(ctx, &reserve)?;
+                result.merge_or(&mask);
+                if result.is_all_true() {
+                    break;
+                }
+            }
+            return Ok(result);
+        }
         reserve((ctx.row_count as usize).saturating_mul(size_of::<f32>()))?;
         let mut scores = vec![0.0_f32; ctx.row_count as usize];
         let mut candidates = Bitmask::all_false(ctx.row_count);

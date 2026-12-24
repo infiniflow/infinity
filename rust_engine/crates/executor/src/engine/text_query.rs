@@ -171,7 +171,7 @@ impl TermLookup for TextTermLookup<'_> {
             }
             postings
         } else {
-            text.merge(&[term.to_string()]).postings.remove(term)?
+            text.merged_postings(term)
         };
         if postings.is_empty() {
             return None;
@@ -324,11 +324,17 @@ pub(crate) fn flat_or_hits(
             let n_docs = text.total_docs();
             let units = terms
                 .into_iter()
-                .map(|term| WandUnit {
-                    stream: WandStream::Term(text.term_stream(&term.term)),
-                    weight: term.boost,
-                    idf: ranker.idf(n_docs.max(1) as f32, text.term_df(&term.term).max(1) as f32),
-                    delta: None,
+                .map(|term| {
+                    // Build the term's source list once: `df` is answered from
+                    // the same cursor the WAND will walk.
+                    let stream = text.term_stream(&term.term);
+                    let df = stream.df().max(1) as f32;
+                    WandUnit {
+                        stream: WandStream::Term(stream),
+                        weight: term.boost,
+                        idf: ranker.idf(n_docs.max(1) as f32, df),
+                        delta: None,
+                    }
                 })
                 .collect();
             Some(WandField {

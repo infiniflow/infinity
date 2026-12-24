@@ -644,7 +644,7 @@ mod tests {
             .await
             .unwrap();
         match &res[0] {
-            crate::QueryResult::Rows { columns, rows } => {
+            crate::QueryResult::Rows { columns, rows, .. } => {
                 assert_eq!(columns, &vec!["b".to_string()]);
                 assert_eq!(rows.rows(), vec![vec![Value::Int(20)]]);
             }

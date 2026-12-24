@@ -247,6 +247,15 @@ impl SearchDriver {
     /// its position (the standard analyzer emits a word and, when it differs,
     /// its English stem at the same offset).
     fn analyzer_terms(&self, name: &str, text: &str) -> Vec<(String, u32)> {
+        if let Some(cache) = crate::engine::state::query_cache_handle() {
+            if let Some(terms) = cache.cached_analyzer_terms(name, text) {
+                return terms;
+            }
+            let tokenizer = TextTokenizer::from_analyzer_name(name);
+            let terms = tokenize_index_positions(text, &tokenizer);
+            cache.store_analyzer_terms(name, text, &terms);
+            return terms;
+        }
         tokenize_index_positions(text, &TextTokenizer::from_analyzer_name(name))
     }
 
