@@ -1714,6 +1714,94 @@ struct MatchRowState<'a> {
     filter: MatchRowFilter<'a>,
 }
 
+#[derive(Clone, Copy)]
+struct TextTermsArgs<'a> {
+    table: &'a str,
+    m: &'a MatchClause,
+    pred: Option<&'a Expr>,
+    hidden: &'a [String],
+    columns: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+struct TextSearchArgs<'a> {
+    table: &'a str,
+    schema: &'a [String],
+    m: &'a MatchClause,
+    pred: Option<&'a Expr>,
+    in_filter: Option<&'a Expr>,
+    opt_filter: Option<&'a Expr>,
+    spec: &'a TextSearchSpec,
+    columns: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+struct MatchPathArgs<'a> {
+    table: &'a str,
+    m: &'a MatchClause,
+    types: &'a [String],
+    col_idx: usize,
+    query_items: &'a [String],
+    pred: Option<&'a Expr>,
+    in_filter: Option<&'a Expr>,
+    search_filter: Option<&'a Expr>,
+    topn: usize,
+    threshold: Option<f64>,
+    columns: &'a [String],
+    schema: &'a [String],
+    params: &'a str,
+}
+
+struct MultiVectorQuery<'a> {
+    column: &'a str,
+    dims: usize,
+    query: &'a [Vec<f32>],
+    index: Arc<std::sync::RwLock<MultiVectorIndex>>,
+    topn: usize,
+    threshold: Option<f64>,
+    columns: &'a [String],
+    schema: &'a [String],
+    params: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct ScanMatchCtx<'a> {
+    table: &'a str,
+    col_idx: usize,
+    is_sparse: bool,
+    is_tensor: bool,
+    has_filter: bool,
+    allowed: Option<&'a Arc<common::RowMask>>,
+    query_f32: &'a [f32],
+    metric: &'a str,
+    column_decl: &'a str,
+    scan_params: &'a knn_scan::PhysicalKnnScan<'a>,
+    keep: &'a (dyn Fn(&[Value]) -> bool + Sync),
+}
+
+#[derive(Clone, Copy)]
+struct PlaidMirrorCtx<'a> {
+    table: &'a str,
+    index_id: u64,
+    index_name: &'a str,
+    dir: &'a std::path::Path,
+    dims: usize,
+    ci: usize,
+    reserved: usize,
+    cached: Option<&'a Arc<std::sync::RwLock<MultiVectorIndex>>>,
+    tkey: &'a str,
+}
+
+struct FilterApply<'a> {
+    override_rows: &'a mut Option<Vec<Vec<Value>>>,
+    eligible: bool,
+    from: Option<&'a String>,
+    where_pred: Option<&'a Predicate>,
+    plan: &'a LogicalPlan,
+    has_dependent: bool,
+    rowid_col: bool,
+}
+
 fn validate_match_column_decl(m: &MatchClause, decl: &str) -> Result<()> {
     if !is_embedding_type(decl) && !is_tensor_type(decl) && !is_sparse_type(decl) {
         return Err(Error::Invalid(format!(
@@ -3897,6 +3985,30 @@ type DdlTypedBuilder =
     Box<dyn FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd> + Send>;
 /// Post-commit DDL work that must finish before the DDL lock is released.
 type DdlAfterCommit<T> = Box<dyn FnOnce(&Engine, &T) + Send>;
+
+async fn insert_hnsw_text_batch(
+    pending: &[(u64, Vec<f32>)],
+    by_segment: &HnswSegmentMap,
+    workers: usize,
+) {
+    let segment = (pending[0].0 >> 32) as u32;
+    if let Some(mems) = by_segment.get(&segment) {
+        for mem in mems {
+            let rows: Vec<(u64, &Vec<f32>)> = pending.iter().map(|(s, v)| (*s, v)).collect();
+            crate::hnsw_mem::HnswIndexInMem::insert_batch(mem, &rows, workers).await;
+        }
+    }
+}
+
+fn fill_stored_row_defaults(cells: &mut Vec<Value>, defaults: &[Option<String>]) {
+    while cells.len() < defaults.len() {
+        let i = cells.len();
+        cells.push(match defaults.get(i).and_then(|d| d.as_deref()) {
+            Some(d) => Value::from_literal(&default_literal(d)),
+            None => Value::Null,
+        });
+    }
+}
 
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
@@ -7220,27 +7332,21 @@ impl Engine {
         let has_dependent = dependent.is_some();
         // A full-text `threshold=` filter is answered by the index: resolve the
         // qualifying rows once and feed them down.
-        self.apply_fulltext_filter(
-            &mut override_rows,
-            plain_scan,
-            from.as_ref(),
-            where_pred.as_ref(),
-            &plan,
-            has_dependent,
-            rowid_col,
-        )
-        .await?;
-        // index scan: an equality predicate on an indexed single-table column
-        // fetches only the matching rows.
-        self.apply_index_lookup(
-            &mut override_rows,
-            plain_scan,
-            from.as_ref(),
-            where_pred.as_ref(),
-            &plan,
-            has_dependent,
-            rowid_col,
-        )?;
+        {
+            let mut apply = FilterApply {
+                override_rows: &mut override_rows,
+                eligible: plain_scan,
+                from: from.as_ref(),
+                where_pred: where_pred.as_ref(),
+                plan: &plan,
+                has_dependent,
+                rowid_col,
+            };
+            self.apply_fulltext_filter(&mut apply).await?;
+            // index scan: an equality predicate on an indexed single-table
+            // column fetches only the matching rows.
+            self.apply_index_lookup(&mut apply)?;
+        }
         // C++ `ApplyFastRoughFilter` then `IndexScanBuilder`, the first two
         // optimizer rules. Both need the table's index catalog, which the
         // planner does not own, so the executor binds it to this scan.
@@ -7255,16 +7361,16 @@ impl Engine {
         // index scan: the planner already merged the predicate into per-column
         // intervals (`Secondary { ranges }`), so an integer range is answered
         // from the sealed chunks and the tail.
-        self.apply_index_range(
-            &mut override_rows,
-            plain_scan,
-            from.as_ref(),
-            scan_source.as_ref(),
-            scan.candidate.as_ref(),
-            &scan.plan,
+        let mut apply = FilterApply {
+            override_rows: &mut override_rows,
+            eligible: plain_scan,
+            from: from.as_ref(),
+            where_pred: where_pred.as_ref(),
+            plan: &scan.plan,
             has_dependent,
             rowid_col,
-        )?;
+        };
+        self.apply_index_range(&mut apply, scan_source.as_ref(), scan.candidate.as_ref())?;
         // The inner side of the dependent join runs once per distinct key over
         // the materialised outer relation.
         self.apply_dependent_join(
@@ -7292,23 +7398,16 @@ impl Engine {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_fulltext_filter(
-        &self,
-        override_rows: &mut Option<Vec<Vec<Value>>>,
-        eligible: bool,
-        from: Option<&String>,
-        where_pred: Option<&Predicate>,
-        plan: &LogicalPlan,
-        has_dependent: bool,
-        rowid_col: bool,
-    ) -> Result<()> {
-        if !eligible || override_rows.is_some() {
+    async fn apply_fulltext_filter(&self, ctx: &mut FilterApply<'_>) -> Result<()> {
+        if !ctx.eligible || ctx.override_rows.is_some() {
             return Ok(());
         }
-        let (Some(t), Some(pred)) = (from, where_pred) else {
+        let (Some(t), Some(pred)) = (ctx.from, ctx.where_pred) else {
             return Ok(());
         };
+        let plan = ctx.plan;
+        let has_dependent = ctx.has_dependent;
+        let rowid_col = ctx.rowid_col;
         let Some((col, query, packed)) = fulltext_index_call(pred) else {
             return Ok(());
         };
@@ -7330,7 +7429,7 @@ impl Engine {
             self.fulltext_terms_rows(t, &col, &query, opts, plan, has_dependent, rowid_col)
                 .await?
         };
-        *override_rows = Some(rows);
+        *ctx.override_rows = Some(rows);
         Ok(())
     }
 
@@ -7439,20 +7538,11 @@ impl Engine {
         Ok(out)
     }
 
-    fn apply_index_lookup(
-        &self,
-        override_rows: &mut Option<Vec<Vec<Value>>>,
-        eligible: bool,
-        from: Option<&String>,
-        where_pred: Option<&Predicate>,
-        plan: &LogicalPlan,
-        has_dependent: bool,
-        rowid_col: bool,
-    ) -> Result<()> {
-        if !eligible || override_rows.is_some() {
+    fn apply_index_lookup(&self, ctx: &mut FilterApply<'_>) -> Result<()> {
+        if !ctx.eligible || ctx.override_rows.is_some() {
             return Ok(());
         }
-        let (Some(t), Some(pred)) = (from, where_pred) else {
+        let (Some(t), Some(pred)) = (ctx.from, ctx.where_pred) else {
             return Ok(());
         };
         let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() else {
@@ -7461,52 +7551,56 @@ impl Engine {
         let Some(ids) = self.index_lookup(t, col, val) else {
             return Ok(());
         };
-        let wanted = if has_dependent {
-            None
-        } else {
-            self.table_schema(t)
-                .ok()
-                .and_then(|s| plan_wanted_schema_cols(&s, plan, None))
-        };
+        let wanted = self.wanted_for_filter(t, ctx.plan, ctx.has_dependent, None);
         let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-        push_rowids(&mut rows, &ids, rowid_col);
-        *override_rows = Some(rows);
+        push_rowids(&mut rows, &ids, ctx.rowid_col);
+        *ctx.override_rows = Some(rows);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_index_range(
         &self,
-        override_rows: &mut Option<Vec<Vec<Value>>>,
-        eligible: bool,
-        from: Option<&String>,
+        ctx: &mut FilterApply<'_>,
         scan_source: Option<&(String, Vec<String>)>,
         candidate: Option<&planner::index_scan::IndexScanCandidate>,
-        plan: &LogicalPlan,
-        has_dependent: bool,
-        rowid_col: bool,
     ) -> Result<()> {
-        if !eligible || override_rows.is_some() {
+        if !ctx.eligible || ctx.override_rows.is_some() {
             return Ok(());
         }
-        let (Some(t), Some((_, scan_columns)), Some(candidate)) = (from, scan_source, candidate)
+        let (Some(t), Some((_, scan_columns)), Some(candidate)) =
+            (ctx.from, scan_source, candidate)
         else {
             return Ok(());
         };
         let Some(ids) = self.index_scan_range_rows(t, &candidate.evaluator, scan_columns) else {
             return Ok(());
         };
-        let wanted = if has_dependent {
+        let wanted = self.wanted_for_filter(
+            t,
+            ctx.plan,
+            ctx.has_dependent,
+            Some((candidate, scan_columns)),
+        );
+        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
+        push_rowids(&mut rows, &ids, ctx.rowid_col);
+        *ctx.override_rows = Some(rows);
+        Ok(())
+    }
+
+    fn wanted_for_filter(
+        &self,
+        table: &str,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        candidate: Option<(&planner::index_scan::IndexScanCandidate, &[String])>,
+    ) -> Option<Vec<usize>> {
+        if has_dependent {
             None
         } else {
-            self.table_schema(t)
+            self.table_schema(table)
                 .ok()
-                .and_then(|s| plan_wanted_schema_cols(&s, plan, Some((candidate, scan_columns))))
-        };
-        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-        push_rowids(&mut rows, &ids, rowid_col);
-        *override_rows = Some(rows);
-        Ok(())
+                .and_then(|s| plan_wanted_schema_cols(&s, plan, candidate))
+        }
     }
 
     fn build_scan_catalog(
@@ -8643,27 +8737,13 @@ impl Engine {
         for (seq, text) in self.read_block_column_including_deleted(table, ci)? {
             pending.push((seq as u64, parse_vec_f32(&text)));
             if pending.len() >= Self::COPY_BATCH_ROWS {
-                let segment = (pending[0].0 >> 32) as u32;
-                if let Some(mems) = by_segment.get(&segment) {
-                    for mem in mems {
-                        let rows: Vec<(u64, &Vec<f32>)> =
-                            pending.iter().map(|(s, v)| (*s, v)).collect();
-                        crate::hnsw_mem::HnswIndexInMem::insert_batch(mem, &rows, workers).await;
-                    }
-                }
+                insert_hnsw_text_batch(&pending, &by_segment, workers).await;
                 inserted += pending.len();
                 pending.clear();
             }
         }
         if !pending.is_empty() {
-            let segment = (pending[0].0 >> 32) as u32;
-            if let Some(mems) = by_segment.get(&segment) {
-                for mem in mems {
-                    let rows: Vec<(u64, &Vec<f32>)> =
-                        pending.iter().map(|(s, v)| (*s, v)).collect();
-                    crate::hnsw_mem::HnswIndexInMem::insert_batch(mem, &rows, workers).await;
-                }
-            }
+            insert_hnsw_text_batch(&pending, &by_segment, workers).await;
             inserted += pending.len();
         }
         Ok(inserted)
@@ -10228,21 +10308,18 @@ impl Engine {
         {
             return Ok(self.store_multivector_index(&tkey, index_id, shared));
         }
-        if let Some(shared) = self
-            .try_load_plaid_mirror(
-                table,
-                index_id,
-                &index_name,
-                &dir,
-                dims,
-                ci,
-                reserved,
-                cached.as_ref(),
-                &index_type,
-                &tkey,
-            )
-            .await?
-        {
+        let mirror = PlaidMirrorCtx {
+            table,
+            index_id,
+            index_name: &index_name,
+            dir: &dir,
+            dims,
+            ci,
+            reserved,
+            cached: cached.as_ref(),
+            tkey: &tkey,
+        };
+        if let Some(shared) = self.try_load_plaid_mirror(&mirror, &index_type).await? {
             return Ok(shared);
         }
         self.rebuild_multivector_index(table, index_id, &index_name, dir, dims, ci, &tkey)
@@ -10368,20 +10445,14 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn try_load_plaid_mirror(
         &self,
-        table: &str,
-        index_id: u64,
-        index_name: &str,
-        dir: &std::path::Path,
-        dims: usize,
-        ci: usize,
-        reserved: usize,
-        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        ctx: &PlaidMirrorCtx<'_>,
         index_type: &str,
-        tkey: &str,
     ) -> Result<Option<Arc<std::sync::RwLock<MultiVectorIndex>>>> {
+        let PlaidMirrorCtx {
+            table, index_name, ..
+        } = *ctx;
         // A previous dump wrote the index out as C++ PLAID chunks; loading them
         // costs O(chunks), while the rebuild below retrains the centroids and
         // re-adds every embedding.
@@ -10398,35 +10469,29 @@ impl Engine {
             return Ok(None);
         }
         if let Some(listed) = self.plaid_chunk_rows(table, index_name) {
-            let shared = self
-                .load_plaid_listed_mirror(
-                    table, index_id, index_name, dir, dims, ci, reserved, cached, &listed, loaded,
-                    tkey,
-                )
-                .await?;
+            let shared = self.load_plaid_listed_mirror(ctx, &listed, loaded).await?;
             return Ok(Some(shared));
         }
-        self.load_plaid_unlisted_mirror(
-            table, index_id, index_name, dir, dims, ci, reserved, cached, loaded, tkey,
-        )
-        .await
+        self.load_plaid_unlisted_mirror(ctx, loaded).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn load_plaid_listed_mirror(
         &self,
-        table: &str,
-        index_id: u64,
-        index_name: &str,
-        dir: &std::path::Path,
-        dims: usize,
-        ci: usize,
-        reserved: usize,
-        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        ctx: &PlaidMirrorCtx<'_>,
         listed: &HashMap<u64, Vec<u64>>,
         loaded: Vec<crate::blocks::index_chunk::PlaidChunkFile>,
-        tkey: &str,
     ) -> Result<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+        let PlaidMirrorCtx {
+            table,
+            index_id,
+            index_name,
+            dir,
+            dims,
+            ci,
+            reserved,
+            cached,
+            tkey,
+        } = *ctx;
         // A chunk that names its own rows (`rows_{id}.bin`, written by every
         // dump and fold) is loaded as-is.
         let mut index = self.new_multivector_index(table, index_name, dir, dims);
@@ -10537,20 +10602,22 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn load_plaid_unlisted_mirror(
         &self,
-        table: &str,
-        index_id: u64,
-        index_name: &str,
-        dir: &std::path::Path,
-        dims: usize,
-        ci: usize,
-        reserved: usize,
-        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        ctx: &PlaidMirrorCtx<'_>,
         loaded: Vec<crate::blocks::index_chunk::PlaidChunkFile>,
-        tkey: &str,
     ) -> Result<Option<Arc<std::sync::RwLock<MultiVectorIndex>>>> {
+        let PlaidMirrorCtx {
+            table,
+            index_id,
+            index_name,
+            dir,
+            dims,
+            ci,
+            reserved,
+            cached,
+            tkey,
+        } = *ctx;
         // Every document the chunk set holds, in chunk order - that order is
         // the order rows were dumped in, and each chunk's `base_row_id` is the
         // offset it starts at.
@@ -12203,13 +12270,7 @@ impl Engine {
                 cells.push(self.decode_cell(table, types, at, cell.as_ref())?);
             }
         }
-        while cells.len() < defaults.len() {
-            let i = cells.len();
-            cells.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                Some(d) => Value::from_literal(&default_literal(d)),
-                None => Value::Null,
-            });
-        }
+        fill_stored_row_defaults(&mut cells, defaults);
         Ok(cells)
     }
 
@@ -12228,13 +12289,7 @@ impl Engine {
             let at = cells.len();
             cells.push(self.decode_cell(table, types, at, cell.as_ref())?);
         }
-        while cells.len() < defaults.len() {
-            let i = cells.len();
-            cells.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                Some(d) => Value::from_literal(&default_literal(d)),
-                None => Value::Null,
-            });
-        }
+        fill_stored_row_defaults(&mut cells, defaults);
         Ok(cells)
     }
 
@@ -13368,7 +13423,13 @@ impl Engine {
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
         let out = self
-            .search_text_terms_inner(table, m, pred, hidden, columns)
+            .search_text_terms_inner(&TextTermsArgs {
+                table,
+                m,
+                pred,
+                hidden,
+                columns,
+            })
             .await?;
         // An empty answer on a table full of matches is the failure this trace
         // exists for: record what the index held when it answered.
@@ -13417,12 +13478,15 @@ impl Engine {
     /// keeping the recursion here means the fallback does not pay for the trace.
     async fn search_text_terms_inner(
         &self,
-        table: &str,
-        m: &MatchClause,
-        pred: Option<&Expr>,
-        hidden: &[String],
-        columns: &[String],
+        args: &TextTermsArgs<'_>,
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
+        let TextTermsArgs {
+            table,
+            m,
+            pred,
+            hidden,
+            columns,
+        } = *args;
         let schema = self.table_schema(table)?;
         self.validate_text_search_indexes(table, m)?;
         // `SEARCH MATCH TEXT (col, query [, topn] [, options])`: the reference
@@ -13435,34 +13499,20 @@ impl Engine {
             .iter()
             .filter_map(|c| schema.iter().position(|s| s == c))
             .collect();
+        let args = TextSearchArgs {
+            table,
+            schema: &schema,
+            m,
+            pred,
+            in_filter: in_filter.as_ref(),
+            opt_filter: opt_filter.as_ref(),
+            spec: &spec,
+            columns,
+        };
         if cols.is_empty() {
-            return self
-                .search_text_without_columns(
-                    table,
-                    &schema,
-                    m,
-                    pred,
-                    in_filter.as_ref(),
-                    opt_filter.as_ref(),
-                    &spec,
-                    hidden,
-                    columns,
-                )
-                .await;
+            return self.search_text_without_columns(&args, hidden).await;
         }
-        let rows = self
-            .search_text_on_columns(
-                table,
-                &schema,
-                m,
-                pred,
-                in_filter.as_ref(),
-                opt_filter.as_ref(),
-                &spec,
-                columns,
-                &cols,
-            )
-            .await?;
+        let rows = self.search_text_on_columns(&args, &cols).await?;
         Ok((rows, hidden.to_vec()))
     }
 
@@ -13525,19 +13575,21 @@ impl Engine {
         Ok((in_filter, opt_filter))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn search_text_without_columns(
         &self,
-        table: &str,
-        schema: &[String],
-        m: &MatchClause,
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        opt_filter: Option<&Expr>,
-        spec: &TextSearchSpec,
+        args: &TextSearchArgs<'_>,
         hidden: &[String],
-        columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
+        let TextSearchArgs {
+            table,
+            schema,
+            m,
+            pred,
+            in_filter,
+            opt_filter,
+            spec,
+            columns,
+        } = *args;
         // A column-less clause may still name fields inside the query.
         if let Some(groups) = parse_field_query(&spec.query) {
             return self
@@ -13565,25 +13617,31 @@ impl Engine {
                 let mut m2 = m.clone();
                 m2.column = name;
                 // The re-dispatch is recursive, so the future is boxed.
-                Box::pin(self.search_text_terms_inner(table, &m2, pred, hidden, columns)).await
+                Box::pin(self.search_text_terms_inner(&TextTermsArgs {
+                    table,
+                    m: &m2,
+                    pred,
+                    hidden,
+                    columns,
+                }))
+                .await
             }
             None => Ok((Vec::new(), hidden.to_vec())),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn search_text_on_columns(
         &self,
-        table: &str,
-        schema: &[String],
-        m: &MatchClause,
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        opt_filter: Option<&Expr>,
-        spec: &TextSearchSpec,
-        columns: &[String],
+        args: &TextSearchArgs<'_>,
         cols: &[usize],
     ) -> Result<Vec<Vec<Value>>> {
+        let TextSearchArgs {
+            table,
+            schema,
+            m,
+            spec,
+            ..
+        } = *args;
         let runtime = text_search_runtime(spec, cols)?;
         if spec.query.trim().is_empty() {
             return Ok(Vec::new());
@@ -13594,30 +13652,17 @@ impl Engine {
         let use_tree = runtime.multi_field_msm
             || (!spec.has_operator_opt && super::text_query::has_query_syntax(&spec.query));
         if use_tree {
-            if let Some(rows) = self
-                .search_text_tree_path(
-                    table, schema, m, pred, in_filter, opt_filter, spec, columns, &runtime,
-                )
-                .await?
-            {
+            if let Some(rows) = self.search_text_tree_path(args, &runtime).await? {
                 return Ok(rows);
             }
         }
         let Some(parsed) = self.text_search_units(table, schema, m, spec, &runtime)? else {
             return Ok(Vec::new());
         };
-        if let Some(rows) = self
-            .try_text_wand_search(
-                table, schema, columns, pred, in_filter, opt_filter, spec, &runtime, &parsed,
-            )
-            .await?
-        {
+        if let Some(rows) = self.try_text_wand_search(args, &runtime, &parsed).await? {
             return Ok(rows);
         }
-        self.search_text_stream(
-            table, schema, columns, pred, in_filter, opt_filter, spec, &runtime, &parsed,
-        )
-        .await
+        self.search_text_stream(args, &runtime, &parsed).await
     }
 
     fn text_search_units(
@@ -13670,19 +13715,21 @@ impl Engine {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn search_text_tree_path(
         &self,
-        table: &str,
-        schema: &[String],
-        m: &MatchClause,
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        opt_filter: Option<&Expr>,
-        spec: &TextSearchSpec,
-        columns: &[String],
+        args: &TextSearchArgs<'_>,
         runtime: &TextSearchRuntime,
     ) -> Result<Option<Vec<Vec<Value>>>> {
+        let TextSearchArgs {
+            table,
+            schema,
+            m,
+            pred,
+            in_filter,
+            opt_filter,
+            spec,
+            columns,
+        } = *args;
         // `similarity=boolean` has no definition on the tree path, so it stays
         // an error instead of being silently dropped.
         if runtime.boolean {
@@ -13797,19 +13844,22 @@ impl Engine {
         Ok(indexes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn try_text_wand_search(
         &self,
-        table: &str,
-        schema: &[String],
-        columns: &[String],
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        opt_filter: Option<&Expr>,
-        spec: &TextSearchSpec,
+        args: &TextSearchArgs<'_>,
         runtime: &TextSearchRuntime,
         parsed: &ParsedTextUnits,
     ) -> Result<Option<Vec<Vec<Value>>>> {
+        let TextSearchArgs {
+            table,
+            schema,
+            columns,
+            pred,
+            in_filter,
+            opt_filter,
+            spec,
+            ..
+        } = *args;
         if !wand_search_eligible(parsed) {
             return Ok(None);
         }
@@ -13934,19 +13984,22 @@ impl Engine {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn search_text_stream(
         &self,
-        table: &str,
-        schema: &[String],
-        columns: &[String],
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        opt_filter: Option<&Expr>,
-        spec: &TextSearchSpec,
+        args: &TextSearchArgs<'_>,
         runtime: &TextSearchRuntime,
         parsed: &ParsedTextUnits,
     ) -> Result<Vec<Vec<Value>>> {
+        let TextSearchArgs {
+            table,
+            schema,
+            columns,
+            pred,
+            in_filter,
+            opt_filter,
+            spec,
+            ..
+        } = *args;
         let query_terms = unique_query_terms(&parsed.units);
         // Deleted rows keep contributing to the corpus statistics but never rank.
         let dead = self.tombstone_set(table)?;
@@ -15440,79 +15493,39 @@ impl Engine {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_match_rows(
         &self,
-        table: &str,
-        col_idx: usize,
-        is_sparse: bool,
-        is_tensor: bool,
-        has_filter: bool,
-        allowed: Option<&Arc<common::RowMask>>,
-        query_f32: &[f32],
-        metric: &str,
-        column_decl: &str,
+        ctx: ScanMatchCtx<'_>,
         pre_scored: Option<Vec<(usize, f64, f64)>>,
         vector_candidates: Option<&std::collections::HashSet<usize>>,
-        scan_params: &knn_scan::PhysicalKnnScan<'_>,
-        keep: &(dyn Fn(&[Value]) -> bool + Sync),
     ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
         if let Some(pre) = pre_scored {
             return Ok((Vec::new(), Some(pre)));
         }
         match vector_candidates {
-            Some(cands) => {
-                self.scan_indexed_candidates(
-                    table,
-                    cands,
-                    col_idx,
-                    is_sparse,
-                    is_tensor,
-                    has_filter,
-                    allowed,
-                    query_f32,
-                    metric,
-                    column_decl,
-                    scan_params,
-                    keep,
-                )
-                .await
-            }
-            None => {
-                self.scan_without_candidates(
-                    table,
-                    col_idx,
-                    is_sparse,
-                    is_tensor,
-                    has_filter,
-                    allowed,
-                    query_f32,
-                    metric,
-                    column_decl,
-                    scan_params,
-                    keep,
-                )
-                .await
-            }
+            Some(cands) => self.scan_indexed_candidates(ctx, cands).await,
+            None => self.scan_without_candidates(ctx).await,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_indexed_candidates(
         &self,
-        table: &str,
+        ctx: ScanMatchCtx<'_>,
         cands: &std::collections::HashSet<usize>,
-        col_idx: usize,
-        is_sparse: bool,
-        is_tensor: bool,
-        has_filter: bool,
-        allowed: Option<&Arc<common::RowMask>>,
-        query_f32: &[f32],
-        metric: &str,
-        column_decl: &str,
-        scan_params: &knn_scan::PhysicalKnnScan<'_>,
-        keep: &(dyn Fn(&[Value]) -> bool + Sync),
     ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
+        let ScanMatchCtx {
+            table,
+            col_idx,
+            is_sparse,
+            is_tensor,
+            has_filter,
+            allowed,
+            query_f32,
+            metric,
+            column_decl,
+            scan_params,
+            keep,
+        } = ctx;
         if cands.is_empty() {
             return Ok((Vec::new(), None));
         }
@@ -15545,21 +15558,23 @@ impl Engine {
         Ok((rows, None))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_without_candidates(
         &self,
-        table: &str,
-        col_idx: usize,
-        is_sparse: bool,
-        is_tensor: bool,
-        has_filter: bool,
-        allowed: Option<&Arc<common::RowMask>>,
-        query_f32: &[f32],
-        metric: &str,
-        column_decl: &str,
-        scan_params: &knn_scan::PhysicalKnnScan<'_>,
-        keep: &(dyn Fn(&[Value]) -> bool + Sync),
+        ctx: ScanMatchCtx<'_>,
     ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
+        let ScanMatchCtx {
+            table,
+            col_idx,
+            is_sparse,
+            is_tensor,
+            has_filter,
+            allowed,
+            query_f32,
+            metric,
+            column_decl,
+            scan_params,
+            keep,
+        } = ctx;
         if is_sparse || is_tensor {
             let mut fetched = self.fetch_rows_with_ids(table).await?;
             filter_allowed_rows(&mut fetched, has_filter, allowed);
@@ -15636,23 +15651,25 @@ impl Engine {
         Ok(top.into_rows())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn try_multivector_index_path(
         &self,
-        table: &str,
-        m: &MatchClause,
-        types: &[String],
-        col_idx: usize,
-        query_items: &[String],
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        search_filter: Option<&Expr>,
-        topn: usize,
-        threshold: Option<f64>,
-        columns: &[String],
-        schema: &[String],
-        params: &str,
+        args: &MatchPathArgs<'_>,
     ) -> Result<Option<Vec<Vec<Value>>>> {
+        let MatchPathArgs {
+            table,
+            m,
+            types,
+            col_idx,
+            query_items,
+            pred,
+            in_filter,
+            search_filter,
+            topn,
+            threshold,
+            columns,
+            schema,
+            params,
+        } = *args;
         if !(is_tensor_kind(m) && pred.is_none()) {
             return Ok(None);
         }
@@ -15682,66 +15699,54 @@ impl Engine {
         let Some(index) = index.filter(|i| multivector_index_usable(i, false)) else {
             return Ok(None);
         };
-        self.multi_vector_match_output(
-            table,
-            &column,
+        let query = MultiVectorQuery {
+            column: &column,
             dims,
-            &query,
+            query: &query,
             index,
             topn,
             threshold,
             columns,
             schema,
-            in_filter,
-            search_filter,
             params,
-        )
-        .await
+        };
+        self.multi_vector_match_output(table, &query, in_filter, search_filter)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn multi_vector_match_output(
         &self,
         table: &str,
-        column: &str,
-        dims: usize,
-        query: &[Vec<f32>],
-        index: Arc<std::sync::RwLock<MultiVectorIndex>>,
-        topn: usize,
-        threshold: Option<f64>,
-        columns: &[String],
-        schema: &[String],
+        query: &MultiVectorQuery<'_>,
         in_filter: Option<&Expr>,
         search_filter: Option<&Expr>,
-        params: &str,
     ) -> Result<Option<Vec<Vec<Value>>>> {
         let filters: Vec<&Expr> = [in_filter, search_filter].into_iter().flatten().collect();
         let out = self
-            .search_multivector_index(
-                table, column, dims, query, index, topn, threshold, columns, schema, &filters,
-                params,
-            )
+            .search_multivector_index(table, query, &filters)
             .await?;
         Ok(Some(out))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn try_emvb_index_path(
         &self,
-        table: &str,
-        m: &MatchClause,
-        types: &[String],
-        col_idx: usize,
-        query_items: &[String],
-        pred: Option<&Expr>,
-        in_filter: Option<&Expr>,
-        search_filter: Option<&Expr>,
-        topn: usize,
-        threshold: Option<f64>,
-        columns: &[String],
-        schema: &[String],
-        params: &str,
+        args: &MatchPathArgs<'_>,
     ) -> Result<Option<Vec<Vec<Value>>>> {
+        let MatchPathArgs {
+            table,
+            m,
+            types,
+            col_idx,
+            query_items,
+            pred,
+            in_filter,
+            search_filter,
+            topn,
+            threshold,
+            columns,
+            schema,
+            params,
+        } = *args;
         if !is_tensor_kind(m)
             || pred.is_some()
             || !types
@@ -15775,21 +15780,19 @@ impl Engine {
         let Some(index) = index.filter(|i| multivector_index_usable(i, true)) else {
             return Ok(None);
         };
-        self.multi_vector_match_output(
-            table,
-            &column,
+        let query = MultiVectorQuery {
+            column: &column,
             dims,
-            &query,
+            query: &query,
             index,
             topn,
             threshold,
             columns,
             schema,
-            in_filter,
-            search_filter,
             params,
-        )
-        .await
+        };
+        self.multi_vector_match_output(table, &query, in_filter, search_filter)
+            .await
     }
 
     fn fetch_match_candidates(
@@ -16306,25 +16309,30 @@ impl Engine {
     async fn search_multivector_index(
         &self,
         table: &str,
-        column: &str,
-        dims: usize,
-        query: &[Vec<f32>],
-        index: Arc<std::sync::RwLock<MultiVectorIndex>>,
-        topn: usize,
-        threshold: Option<f64>,
-        columns: &[String],
-        schema: &[String],
+        query: &MultiVectorQuery<'_>,
         filters: &[&Expr],
-        params: &str,
     ) -> Result<Vec<Vec<Value>>> {
+        let MultiVectorQuery {
+            column,
+            dims,
+            query,
+            index,
+            topn,
+            threshold,
+            columns,
+            schema,
+            params,
+        } = query;
         let dead = self.tombstone_set(table)?;
         let mut rank = |seqs: &[u64]| {
-            let scores = self.tensor_scores(table, column, dims, query, seqs);
+            let scores = self.tensor_scores(table, column, *dims, query, seqs);
             materialization::check_active()?;
             Ok(scores.unwrap_or_default())
         };
-        let plaid_options =
-            crate::engine::state::plaid_search_options(|key| match_option_value(params, key), topn);
+        let plaid_options = crate::engine::state::plaid_search_options(
+            |key| match_option_value(params, key),
+            *topn,
+        );
         let allowed: Option<std::collections::HashSet<u64>> = if filters.is_empty() {
             None
         } else {
@@ -16332,13 +16340,13 @@ impl Engine {
         };
         let hits = index.read().unwrap().search(
             query,
-            topn.max(1),
+            (*topn).max(1),
             &dead,
             Some(&mut rank),
             &plaid_options,
             allowed.as_ref(),
         )?;
-        self.materialize_index_hits(table, &hits, threshold, columns, schema)
+        self.materialize_index_hits(table, &hits, *threshold, columns, schema)
     }
 
     fn validate_match_index_hints(
@@ -16714,45 +16722,25 @@ impl Engine {
         columns: &[String],
         prepared: &PreparedMatch<'_>,
     ) -> Result<Option<Vec<Vec<Value>>>> {
-        let query_items = prepared.query_plan.query_items.as_ref();
-        if let Some(out) = self
-            .try_multivector_index_path(
-                table,
-                m,
-                &prepared.types,
-                prepared.col_idx,
-                query_items,
-                pred,
-                prepared.in_filter.as_ref(),
-                prepared.search_filter.as_ref(),
-                prepared.query_plan.topn,
-                prepared.threshold,
-                columns,
-                &prepared.schema,
-                &prepared.query_plan.params,
-            )
-            .await?
-        {
+        let args = MatchPathArgs {
+            table,
+            m,
+            types: &prepared.types,
+            col_idx: prepared.col_idx,
+            query_items: prepared.query_plan.query_items.as_ref(),
+            pred,
+            in_filter: prepared.in_filter.as_ref(),
+            search_filter: prepared.search_filter.as_ref(),
+            topn: prepared.query_plan.topn,
+            threshold: prepared.threshold,
+            columns,
+            schema: &prepared.schema,
+            params: &prepared.query_plan.params,
+        };
+        if let Some(out) = self.try_multivector_index_path(&args).await? {
             return Ok(Some(out));
         }
-        if let Some(out) = self
-            .try_emvb_index_path(
-                table,
-                m,
-                &prepared.types,
-                prepared.col_idx,
-                query_items,
-                pred,
-                prepared.in_filter.as_ref(),
-                prepared.search_filter.as_ref(),
-                prepared.query_plan.topn,
-                prepared.threshold,
-                columns,
-                &prepared.schema,
-                &prepared.query_plan.params,
-            )
-            .await?
-        {
+        if let Some(out) = self.try_emvb_index_path(&args).await? {
             return Ok(Some(out));
         }
         Ok(None)
@@ -16833,22 +16821,21 @@ impl Engine {
             vector_candidates: None,
         };
         let keep = |row: &[Value]| state.filter.keep(row);
+        let scan_ctx = ScanMatchCtx {
+            table,
+            col_idx: prepared.col_idx,
+            is_sparse: prepared.is_sparse,
+            is_tensor: prepared.is_tensor,
+            has_filter: state.has_filter,
+            allowed: state.allowed.as_ref(),
+            query_f32: &query_f32,
+            metric: &prepared.query_plan.metric,
+            column_decl: &column_decl,
+            scan_params: &scan_params,
+            keep: &keep,
+        };
         let (rows, streamed) = self
-            .scan_match_rows(
-                table,
-                prepared.col_idx,
-                prepared.is_sparse,
-                prepared.is_tensor,
-                state.has_filter,
-                state.allowed.as_ref(),
-                &query_f32,
-                &prepared.query_plan.metric,
-                &column_decl,
-                pre_scored,
-                vector_candidates.as_ref(),
-                &scan_params,
-                &keep,
-            )
+            .scan_match_rows(scan_ctx, pre_scored, vector_candidates.as_ref())
             .await?;
         let bmp_scores = self
             .bmp_scores_for_rows(
