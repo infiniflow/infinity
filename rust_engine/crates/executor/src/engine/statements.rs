@@ -2367,6 +2367,161 @@ fn select_projection_cells(rows: Vec<Vec<Value>>, indices: &[usize]) -> Vec<Vec<
         .collect()
 }
 
+struct VectorProbeMeta {
+    index_id: u64,
+    is_spann: bool,
+    base: usize,
+    adaptive_beam: bool,
+}
+
+fn vector_probe_guard(
+    m: &MatchClause,
+    types: &[String],
+    col_idx: usize,
+    is_sparse: bool,
+    is_tensor: bool,
+    query_f32: &[f32],
+    has_filter: bool,
+    allowed: Option<&Arc<common::RowMask>>,
+) -> Option<(String, String)> {
+    if is_sparse || is_tensor {
+        return None;
+    }
+    let col_name = match_columns(&m.column).first()?.clone();
+    let col_type = types.get(col_idx)?.to_ascii_uppercase();
+    if col_type.starts_with("MULTIVECTOR") || is_bit_type(&col_type) {
+        return None; // a single-vector index
+    }
+    if query_f32.is_empty() {
+        return None;
+    }
+    // A filtered query whose predicate the columnar evaluator does not cover
+    // has no mask to push down; the index would return rows the filter rejects.
+    if has_filter && allowed.is_none() {
+        return None;
+    }
+    Some((col_name, col_type))
+}
+
+fn probe_elem_is_f32(col_type: &str, query_len: usize) -> bool {
+    crate::blocks::embedding_shape(col_type)
+        .is_some_and(|(dim, element_type)| dim == query_len && element_type == 6)
+}
+
+fn vector_probe_result(
+    probe: Option<knn_scan::KnnProbe>,
+    has_filter: bool,
+    allowed_some: bool,
+    tombstones_ok: bool,
+    no_newer_commit: bool,
+    elem_is_f32: bool,
+) -> VectorProbe {
+    match probe {
+        // When `has_filter` is true, `allowed` is `Some` (guarded above) and
+        // `probe.scored` is only populated when `uncovered` is empty, so every
+        // hit was already admitted by `allowed` inside the index search.
+        Some(probe)
+            if (!has_filter || allowed_some)
+                && tombstones_ok
+                && no_newer_commit
+                && probe.scored.is_some()
+                && elem_is_f32 =>
+        {
+            VectorProbe::Scored(probe.scored.unwrap_or_default())
+        }
+        Some(probe) => match probe.into_rows() {
+            Ok(rows) => VectorProbe::Candidates(rows),
+            Err(_) => VectorProbe::None,
+        },
+        None => VectorProbe::None,
+    }
+}
+
+fn filter_catalog_chunks_for_layout(
+    catalog_chunks: Vec<CatalogChunk>,
+    live_segments: Option<&std::collections::HashSet<u32>>,
+) -> Vec<CatalogChunk> {
+    // A chunk is readable only while its `ROW_ID` segment is: a compaction
+    // retires the source segments' chunk records in a step of its own.
+    match live_segments {
+        Some(live) if !live.is_empty() => catalog_chunks
+            .into_iter()
+            .filter(|chunk| live.contains(&((chunk.base_row_id >> 32) as u32)))
+            .collect(),
+        _ => catalog_chunks,
+    }
+}
+
+async fn load_text_index_chunks(
+    key: &str,
+    dir: String,
+    tokenizer: &TextTokenizer,
+    catalog_chunks: &[CatalogChunk],
+) -> Result<(TextIndex, usize)> {
+    let chunk_count = catalog_chunks.len();
+    let mut index = TextIndex::new(dir, tokenizer.clone());
+    let first = index.load_sealed_scoped(catalog_chunks).await? as usize;
+    if ft_trace_enabled(key) {
+        common::log_info!(
+            "[FT] {key} build segs_loaded={} first={first} catalog_chunks={chunk_count}",
+            index.reader.segments.len(),
+        );
+    }
+    Ok((index, first))
+}
+
+fn cached_complete_sparse_index(
+    cached: Option<Arc<std::sync::RwLock<SparseIndex>>>,
+    reserved: usize,
+    store: CatalogSparseStore,
+) -> Option<Arc<std::sync::RwLock<SparseIndex>>> {
+    // A changed catalog hint invalidates the cached index even though the BMP
+    // bytes are identical. Coverage is measured by the rows the index has
+    // *seen*, not by `doc_count`.
+    let idx = cached?;
+    let reusable = idx
+        .read()
+        .map(|g| g.is_complete(reserved) && g.store == store)
+        .unwrap_or(false);
+    if reusable {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+struct TextTreeBindings {
+    field2analyzer: HashMap<String, HashMap<String, String>>,
+    bindings: HashMap<String, u64>,
+    aliases: std::collections::HashSet<String>,
+}
+
+fn parse_text_query_tree(
+    driver: crate::invertedindex::search::query_builder::SearchDriver,
+    columns: &str,
+    query: &str,
+) -> Result<Option<QueryNode>> {
+    use crate::invertedindex::search::query_builder::QueryParseError;
+    match driver.parse_single_with_fields(columns, query) {
+        Ok(tree) => Ok(Some(tree)),
+        Err(QueryParseError::EmptyQuery) if !super::text_query::has_query_syntax(query) => Ok(None),
+        Err(err) => {
+            // A `column:term` naming a column outside `columns` is not "no
+            // syntax": falling back would search `title:foo` as ordinary text
+            // and answer a different question. The reference resolves field
+            // names against every index of the table, so such a leaf finds no
+            // postings - match nothing instead of guessing.
+            let outside = query_field_qualifiers(query)
+                .into_iter()
+                .any(|field| !columns.split(',').any(|spec| column_of(spec) == field));
+            if outside {
+                return Ok(None);
+            }
+            Err(Error::Invalid(format!("parser: {err}")))
+        }
+    }
+}
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -9066,129 +9221,42 @@ impl Engine {
         let key = mem_index_key(table, index_id);
         let tkey = self.table_key(table);
         // A bulk load that bypasses the DML hooks would leave the index short of
-        // rows; compare against the published row count and rebuild. Prefer the
-        // counter the write paths maintain: `row_count` walks the blocks'
-        // `version` files, which costs milliseconds on a table of a few blocks
-        // and must not run on the query path.
-        //
-        // `live_rows` is the count an abandoned row set is measured against;
-        // `segments` is the layout a catalog chunk has to belong to (the filter
-        // below). Both come from the one snapshot of the table.
-        let (reserved, live_segments) = {
-            let tables = self.tables.lock().unwrap();
-            match tables.get(&tkey) {
-                Some(entry) => {
-                    materialization::reserve_elements::<u64>(entry.segments.len())?;
-                    (
-                        entry.live_rows,
-                        Some(
-                            entry
-                                .segments
-                                .keys()
-                                .copied()
-                                .collect::<std::collections::HashSet<u32>>(),
-                        ),
-                    )
-                }
-                None => (None, None),
-            }
-        };
+        // rows; compare against the published row count and rebuild.
+        let (reserved, live_segments) = self.text_build_layout(&tkey)?;
         // A zero counter means one of two things, and only one of them makes an
         // empty index complete: the table really is empty, or a reader published
-        // `cache_row_set`'s count from a snapshot it took while the rows were
-        // still staged in an import (`COPY` writes its blocks when the statement
-        // commits, not per batch). In the second case `complete >= reserved` is
-        // true for *any* index - an empty one built on the empty table included -
-        // and that index is then served to every query until the process
-        // restarts, which is the reported "one table returns no full-text rows,
-        // `COUNT(*)` is right". Confirm the zero against the blocks (one
-        // `version` read on a table that is genuinely empty) and repair the
-        // counter with what they say.
-        let reserved = match reserved {
-            Some(n) if n > 0 => n,
-            _ => {
-                let published = self.row_count(table).unwrap_or(0);
-                if published > 0 {
-                    self.tables
-                        .lock()
-                        .unwrap()
-                        .entry(tkey.clone())
-                        .or_default()
-                        .live_rows = Some(published);
-                }
-                published
-            }
-        };
+        // `cache_row_set`'s count from a snapshot taken while the rows were still
+        // staged in an import. Confirm the zero against the blocks and repair
+        // the counter.
+        let reserved = self.text_build_reserved(table, &tkey, reserved);
         let (cached, epoch) = self
             .usable_text_index(&key, &tkey, index_id, reserved)
             .await;
         if let Some(idx) = cached {
             return Ok(idx);
         }
-        let col = self
-            .storage
-            .catalog
-            .with_cached_table(table, |meta| meta.columns.iter().position(|c| c == column))?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
-            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
+        let col = self.text_build_column_index(table, column)?;
         // The chunk list the catalog holds, in the reference's layout
-        // (`idx_{id}/seg_{n}/ft_{base:016x}`). It is the **only** input: the
-        // reference's `ColumnIndexReader` walks `SegmentIndexIDs -> ChunkIDs`
-        // and never lists a directory, which is what makes a compaction's
-        // deprecated segments unreachable the moment their ids are dropped.
+        // (`idx_{id}/seg_{n}/ft_{base:016x}`). It is the **only** input.
         let catalog_chunks = self
             .fulltext_catalog_chunks_of(table, index_id)
             .unwrap_or_default();
         materialization::check_active()?;
-        // A chunk is readable only while its `ROW_ID` segment is, and the layout
-        // - not the record set - is what says so: a compaction retires the source
-        // segments' chunk records in a step of its own, after the merged postings
-        // are already recorded, so a build that loaded the list in between mapped
-        // postings of row ids the merge had given up on. Those ids are not
-        // `DELETE`s, so no tombstone covers them: a `MATCH` fills its top-n with
-        // them and answers 0 rows on a table full of matches
-        // (`concurrent_churn_never_empties_a_small_top_n`).
-        //
-        // Filtering here costs nothing when the records are right, and when they
-        // are not it turns a refused publish (the build covers a retired segment)
-        // into a build the cache can keep. A table whose layout is not known yet
-        // is left alone: then there is nothing to compare against.
-        let catalog_chunks: Vec<CatalogChunk> = match &live_segments {
-            Some(live) if !live.is_empty() => catalog_chunks
-                .into_iter()
-                .filter(|chunk| live.contains(&((chunk.base_row_id >> 32) as u32)))
-                .collect(),
-            _ => catalog_chunks,
-        };
+        // A chunk is readable only while its `ROW_ID` segment is.
+        let catalog_chunks =
+            filter_catalog_chunks_for_layout(catalog_chunks, live_segments.as_ref());
         // A chunk has no other place to be, so the index root follows the same
         // index the catalog named; the writer/sealer and the reader agree on
         // `idx_{id}/seg_{n}`.
-        let dir = match self.fulltext_index_root_of(table, index_id) {
-            Some(root) => root.to_string_lossy().into_owned(),
-            // No FULLTEXT index record (a column whose index was just dropped,
-            // or a bare name the catalog cannot resolve): nothing to read, and
-            // the caller's build will publish into record absence anyway.
-            None => self
-                .dir
-                .join("fulltext")
-                .join(key.replace('/', "_"))
-                .to_string_lossy()
-                .into_owned(),
-        };
+        let dir = self.fulltext_build_dir(table, index_id, &key);
         // Cloned because a rejected publish retries the whole build.
-        let build_dir = dir.clone();
+        let _build_dir = dir.clone();
         // Every chunk this build writes, and every chunk its load removes, lives
-        // in `build_dir` - which a seal, a merge or another build of the same
-        // column may be writing at the same time. Two writers of one row range
-        // derive the same chunk name (`ft_{base_row_id}`) and the narrower write
-        // wins, so the gate serialises them (`dir_gate`). Taken before the index
-        // exists, so no index lock is held while waiting, and released before the
-        // publish takes `tables`.
+        // in `build_dir`; the gate serialises two writers of one row range.
         let gate = crate::engine::text_index::dir_gate(&dir);
         let _serial = lock_or_report(&gate, &format!("text build: dir gate {dir}")).await;
         // A build that lost the race for the gate would otherwise rebuild the
-        // same column from scratch right after the winner published - six
-        // readers that all missed the cache meant six sequential rebuilds.
+        // same column from scratch right after the winner published.
         let (cached, _) = self
             .usable_text_index(&key, &tkey, index_id, reserved)
             .await;
@@ -9198,125 +9266,179 @@ impl Engine {
         // Map the chunks a previous process sealed instead of re-indexing the
         // rows they already cover: a reopened engine pays for the unsealed tail
         // only, not for the whole table.
-        let chunk_count = catalog_chunks.len();
-        let mut index = TextIndex::new(dir, tokenizer.clone());
-        let mut first = index.load_sealed_scoped(&catalog_chunks).await? as usize;
-        if ft_trace_enabled(&key) {
-            common::log_info!(
-                "[FT] {key} build dir={build_dir} segs_loaded={} first={first} catalog_chunks={}",
-                index.reader.segments.len(),
-                chunk_count
-            );
-        }
-        // `load_sealed_scoped` hands back where the unsealed rows start, which is
-        // the largest end any chunk covers. That is the right resume point only
-        // while the chunks account for every live row: a chunk that went missing
-        // leaves the rows inside its range unindexed, and resuming past them
-        // never repairs it. A chunk's file name is derived from its first row
-        // id, so two writers publishing one directory can pick the same name and
-        // one write replaces the other - exactly one chunk's worth of rows, live
-        // in the table and absent from the index, and only after a reopen (the
-        // writer's own mmap keeps answering). See
-        // `writers_readers_deletes_and_merges_stay_consistent`.
-        //
-        // A hole alone is legitimate (rows between two seals may have no
-        // postings, or may not exist at all), so it only counts as lost rows
-        // when the chunks are *also* short of the table's live rows. Then the
-        // chunks at and after the hole are dropped and those rows are rebuilt
-        // from the blocks, which keeps the count exact.
-        let covered = index.covered_rows();
-        if covered < reserved {
+        let (mut index, mut first) =
+            load_text_index_chunks(&key, dir, &tokenizer, &catalog_chunks).await?;
+        if index.covered_rows() < reserved {
             if let Some(hole) = index.first_coverage_hole() {
                 let dropped = index.drop_chunks_from(hole);
                 if ft_trace_enabled(&key) {
                     common::log_info!(
-                        "[FT] {key} chunks cover {covered} < reserved {reserved}, hole at row \
-                         {hole}: dropped {dropped} chunk(s), rebuilding from there"
+                        "[FT] {key} chunks cover {} < reserved {reserved}, hole at row \
+                         {hole}: dropped {dropped} chunk(s), rebuilding from there",
+                        index.covered_rows()
                     );
                 }
                 first = hole as usize;
             }
         }
-        // The build's `TextIndex` is not shared yet, so its rows go in
-        // directly: `index_row_prepared`'s spill-await needs the handle, and
-        // this loop still holds `index` by value.
-        // One column, straight from the block and buffer halves: the walk used
-        // to take the whole row (`fetch_rows_with_ids_projected_from`) and keep
-        // only this cell.
         let fetched = self.fetch_column_from(table, col, first)?;
-        if let Some(budget) = crate::engine::index_build::recovery_budget() {
-            let capacity = self.memindex_capacity();
-            let mut pending = fetched.into_iter();
-            loop {
-                (index, pending) = crate::scheduler::scheduler()
-                    .spawn_blocking(move || {
-                        index_text_until_seal(&mut index, &mut pending, capacity)?;
-                        Ok::<_, Error>((index, pending))
-                    })
-                    .await?;
-                if index.should_seal(capacity) {
-                    let _permit = budget.seal_gate.acquire().await;
-                    index.seal_with(Some(budget.encode_workers)).await;
-                }
-                if pending.len() == 0 {
-                    break;
-                }
-            }
-            // Seal a partial tail or retry a failed capacity seal on the last row.
-            let _permit = budget.seal_gate.acquire().await;
-            index.seal_with(Some(budget.encode_workers)).await;
-        } else {
-            for (seq, value) in fetched {
-                index_text_build_row(&mut index, seq, value)?;
-                if index.should_seal(self.memindex_capacity()) {
-                    index.seal().await;
-                }
-            }
-            // The final partial chunk must survive a restart too.
-            index.seal().await;
-        }
-        // **No table-wide watermark here.** This build covers one column's
-        // index; the other indexes of the table may still be behind, and
-        // `built_up_to` is a promise about all of them. The walk that does know
-        // - `recover_mem_index`, which visits every index - writes it.
+        let index = self.feed_text_index(index, fetched).await?;
         // The chunks on disk are consistent and complete now; only the publish
-        // touches shared state, and it must not run with the gate held (it takes
-        // `tables`, which the gate may not nest inside).
+        // touches shared state, and it must not run with the gate held.
         drop(_serial);
         let shared = Arc::new(tokio::sync::RwLock::new(index));
         #[cfg(test)]
-        run_text_build_hook(&build_dir).await?;
+        run_text_build_hook(&_build_dir).await?;
         let published = self
             .publish_text_index(&tkey, index_id, epoch, shared.clone())
             .await;
+        Ok(self.resolve_text_publish(&tkey, index_id, shared, published))
+    }
+
+    fn text_build_layout(
+        &self,
+        tkey: &str,
+    ) -> Result<(Option<usize>, Option<std::collections::HashSet<u32>>)> {
+        // Prefer the counter the write paths maintain: `row_count` walks the
+        // blocks' `version` files, which costs milliseconds on a table of a few
+        // blocks and must not run on the query path.
+        let tables = self.tables.lock().unwrap();
+        match tables.get(tkey) {
+            Some(entry) => {
+                materialization::reserve_elements::<u64>(entry.segments.len())?;
+                Ok((
+                    entry.live_rows,
+                    Some(
+                        entry
+                            .segments
+                            .keys()
+                            .copied()
+                            .collect::<std::collections::HashSet<u32>>(),
+                    ),
+                ))
+            }
+            None => Ok((None, None)),
+        }
+    }
+
+    fn text_build_reserved(&self, table: &str, tkey: &str, reserved: Option<usize>) -> usize {
+        match reserved {
+            Some(n) if n > 0 => n,
+            _ => {
+                let published = self.row_count(table).unwrap_or(0);
+                if published > 0 {
+                    self.tables
+                        .lock()
+                        .unwrap()
+                        .entry(tkey.to_string())
+                        .or_default()
+                        .live_rows = Some(published);
+                }
+                published
+            }
+        }
+    }
+
+    fn text_build_column_index(&self, table: &str, column: &str) -> Result<usize> {
+        let col = self
+            .storage
+            .catalog
+            .with_cached_table(table, |meta| meta.columns.iter().position(|c| c == column))?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
+            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
+        Ok(col)
+    }
+
+    fn fulltext_build_dir(&self, table: &str, index_id: u64, key: &str) -> String {
+        match self.fulltext_index_root_of(table, index_id) {
+            Some(root) => root.to_string_lossy().into_owned(),
+            // No FULLTEXT index record: nothing to read, and the caller's build
+            // will publish into record absence anyway.
+            None => self
+                .dir
+                .join("fulltext")
+                .join(key.replace('/', "_"))
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    async fn feed_text_index(
+        &self,
+        index: TextIndex,
+        fetched: Vec<(usize, Value)>,
+    ) -> Result<TextIndex> {
+        let Some(budget) = crate::engine::index_build::recovery_budget() else {
+            return self.feed_text_index_plain(index, fetched).await;
+        };
+        self.feed_text_index_budgeted(index, fetched, budget).await
+    }
+
+    async fn feed_text_index_budgeted(
+        &self,
+        mut index: TextIndex,
+        fetched: Vec<(usize, Value)>,
+        budget: crate::engine::index_build::RecoveryBudget,
+    ) -> Result<TextIndex> {
+        let capacity = self.memindex_capacity();
+        let mut pending = fetched.into_iter();
+        loop {
+            (index, pending) = crate::scheduler::scheduler()
+                .spawn_blocking(move || {
+                    index_text_until_seal(&mut index, &mut pending, capacity)?;
+                    Ok::<_, Error>((index, pending))
+                })
+                .await?;
+            if index.should_seal(capacity) {
+                let _permit = budget.seal_gate.acquire().await;
+                index.seal_with(Some(budget.encode_workers)).await;
+            }
+            if pending.len() == 0 {
+                break;
+            }
+        }
+        // Seal a partial tail or retry a failed capacity seal on the last row.
+        let _permit = budget.seal_gate.acquire().await;
+        index.seal_with(Some(budget.encode_workers)).await;
+        Ok(index)
+    }
+
+    async fn feed_text_index_plain(
+        &self,
+        mut index: TextIndex,
+        fetched: Vec<(usize, Value)>,
+    ) -> Result<TextIndex> {
+        for (seq, value) in fetched {
+            index_text_build_row(&mut index, seq, value)?;
+            if index.should_seal(self.memindex_capacity()) {
+                index.seal().await;
+            }
+        }
+        // The final partial chunk must survive a restart too.
+        index.seal().await;
+        Ok(index)
+    }
+
+    fn resolve_text_publish(
+        &self,
+        tkey: &str,
+        index_id: u64,
+        shared: SharedTextIndex,
+        published: TextPublish,
+    ) -> SharedTextIndex {
         match published {
-            TextPublish::Cached => Ok(shared),
-            // A compaction committed after the build's read. The build still
-            // describes exactly the rows this statement sees (one read, one
-            // snapshot), so its postings resolve for **this** statement; it just
-            // may not be cached, because a statement above the merge would ask it
-            // for ids the merge retired.
-            //
-            // Retrying here was the wrong answer twice over: the rebuild is fast
-            // only when a cache is there to reuse, and while imports keep landing
-            // the cache stays short - so a table under write pressure rebuilt the
-            // whole column for every query, and a merge landing inside each
-            // rebuild could keep one `MATCH` running for the whole gate timeout
-            // (`TestParallelFulltextIndexReadWrite`, 15 s window, 427 s case).
-            TextPublish::ReadTooOld | TextPublish::Renumbered => Ok(shared),
-            // The cache covers documents this build never read (it started
-            // before they arrived). Answering from the build would be wrong for
-            // **this** statement too, and caching it would be wrong for every
-            // later one, so the statement continues on the cached index - the
-            // one the writers have been feeding.
+            TextPublish::Cached | TextPublish::ReadTooOld | TextPublish::Renumbered => shared,
+            // The cache covers documents this build never read. Answering from
+            // the build would be wrong for **this** statement too, so continue
+            // on the cached index - the one the writers have been feeding.
             TextPublish::Superseded => {
                 let cached = {
                     let tables = self.tables.lock().unwrap();
                     tables
-                        .get(&tkey)
+                        .get(tkey)
                         .and_then(|entry| entry.text.get(&index_id).cloned())
                 };
-                Ok(cached.unwrap_or(shared))
+                cached.unwrap_or(shared)
             }
         }
     }
@@ -11472,21 +11594,8 @@ impl Engine {
     ) -> Result<Arc<std::sync::RwLock<SparseIndex>>> {
         let tkey = self.table_key(table);
         // The counter the write paths maintain, like `multivector_index_for`:
-        // `row_count` walks every block version file and slot, which is a
-        // visible slice of a small query's latency.
-        let reserved = {
-            let tables = self.tables.lock().unwrap();
-            match tables.get(&tkey).and_then(|e| e.live_rows) {
-                Some(n) => n,
-                None if materialization::active() => {
-                    return Err(Error::NotFound(format!("ready BMP reader for '{column}'")));
-                }
-                None => {
-                    drop(tables);
-                    self.row_count(table).unwrap_or(0)
-                }
-            }
-        };
+        // `row_count` walks every block version file and slot.
+        let reserved = self.sparse_reserved_rows(table, column, &tkey)?;
         let schema = self.table_schema(table)?;
         let ci = schema
             .iter()
@@ -11506,50 +11615,79 @@ impl Engine {
                 .and_then(|e| e.sparse.get(&index_id))
                 .cloned()
         };
-        if let Some(idx) = cached {
-            // A changed catalog hint invalidates the cached index even though
-            // the BMP bytes are identical. Coverage is measured by the rows the
-            // index has *seen*, not by `doc_count`: a NULL sparse cell writes
-            // no postings, so a table holding one never looked complete and was
-            // rebuilt on every query.
-            let reusable = idx
-                .read()
-                .map(|g| g.is_complete(reserved) && g.store == store)
-                .unwrap_or(false);
-            if reusable {
-                return Ok(idx);
-            }
+        if let Some(idx) = cached_complete_sparse_index(cached, reserved, store) {
+            return Ok(idx);
         }
         if materialization::active() {
             // A cold PG probe uses the bounded query-local scan below.
             // Recovery and native index maintenance build the shared reader.
             return Err(Error::NotFound(format!("ready BMP reader for '{column}'")));
         }
-        let block_size = self
+        let block_size = self.sparse_block_size(table, index_id)?;
+        let mut index = SparseIndex::new(width, store, block_size);
+        self.attach_sparse_chunk_root(table, index_id, &mut index);
+        // The column type carries the declared bound (`SPARSE(float,int8,8)`);
+        // the reference uses it as the index's term space.
+        index.terms = self.sparse_declared_terms(table, ci);
+        // Map the chunks the catalog lists, and index only the rows they do not
+        // cover. Re-sealing every row wrote a second chunk on top of the ones on
+        // disk.
+        let catalog_chunks = self.sparse_catalog_chunks(table, index_id);
+        let (covered, all_loaded) = index.load_sealed(&catalog_chunks)?;
+        // Every row is sealed already: the gap this rebuild exists for is empty,
+        // and the scan below would only rediscover that by decoding the whole
+        // column again.
+        if self.sparse_fully_sealed(table, &mut index, &covered, all_loaded, reserved) {
+            let shared = Arc::new(std::sync::RwLock::new(index));
+            return Ok(self.store_sparse_index(&tkey, index_id, shared));
+        }
+        let scanned = self.insert_sparse_rows(table, ci, &mut index, &covered)?;
+        // A row with no postings still counts as covered: the check above asks
+        // whether this index saw the table, not how many documents it holds.
+        index.scanned_rows = scanned;
+        index.seal()?;
+        let shared = Arc::new(std::sync::RwLock::new(index));
+        Ok(self.store_sparse_index(&tkey, index_id, shared))
+    }
+
+    fn sparse_reserved_rows(&self, table: &str, column: &str, tkey: &str) -> Result<usize> {
+        let tables = self.tables.lock().unwrap();
+        match tables.get(tkey).and_then(|e| e.live_rows) {
+            Some(n) => Ok(n),
+            None if materialization::active() => {
+                Err(Error::NotFound(format!("ready BMP reader for '{column}'")))
+            }
+            None => {
+                drop(tables);
+                Ok(self.row_count(table).unwrap_or(0))
+            }
+        }
+    }
+
+    fn sparse_block_size(&self, table: &str, index_id: u64) -> Result<usize> {
+        Ok(self
             .storage
             .catalog
             .indexes_of_table(table)?
             .into_iter()
             .find(|im| im.id == index_id)
             .map(|im| index_block_size(&im))
-            .unwrap_or(index::sparse::BMP_BLOCK_SIZE);
-        let mut index = SparseIndex::new(width, store, block_size);
-        self.attach_sparse_chunk_root(table, index_id, &mut index);
-        // The column type carries the declared bound (`SPARSE(float,int8,8)`);
-        // the reference uses it as the index's term space.
-        index.terms = self
-            .column_types(table)
+            .unwrap_or(index::sparse::BMP_BLOCK_SIZE))
+    }
+
+    fn sparse_declared_terms(&self, table: &str, ci: usize) -> usize {
+        self.column_types(table)
             .ok()
             .and_then(|t| t.get(ci).cloned())
             .and_then(|text| sparse_declared_bound(&text))
-            .unwrap_or(0);
-        // Map the chunks the catalog lists, and index only the rows they do not
-        // cover. Re-sealing every row wrote a second chunk on top of the ones on
-        // disk: the segment then held overlapping generations, and a search
-        // scored one row several times with different normalisations
-        // (`test_mem_bmp`).
-        // `catalog_index_files` is the record list (`GetChunkIDs1`); each entry
-        // names the chunk file the writer put on disk.
+            .unwrap_or(0)
+    }
+
+    fn sparse_catalog_chunks(
+        &self,
+        table: &str,
+        index_id: u64,
+    ) -> Vec<(u64, std::path::PathBuf, u64, u64)> {
         let db_id = self.database_id_of(table).to_string();
         let table_id = self
             .storage
@@ -11561,9 +11699,7 @@ impl Engine {
             .unwrap_or_default();
         let mut catalog_chunks: Vec<(u64, std::path::PathBuf, u64, u64)> = Vec::new();
         // A segment a compaction deprecated is **not** coverage: its rows were
-        // renumbered into the merged segment, so counting its chunks made the
-        // merged segment's rows look sealed and the rebuild left the tail empty
-        // - the merged segment then got no chunk at all.
+        // renumbered into the merged segment.
         let mut dropped: std::collections::HashSet<u32> = self
             .storage
             .catalog
@@ -11600,22 +11736,17 @@ impl Engine {
                 catalog_chunks.push((u64::from(segment), path, info.base_row_id, info.row_count));
             }
         }
-        let (covered, all_loaded) = index.load_sealed(&catalog_chunks)?;
-        // Every row is sealed already: the gap this rebuild exists for is empty,
-        // and the scan below would only rediscover that by decoding the whole
-        // column again - which is what made a reopen of a fully dumped table
-        // read every row of a sparse column. `scanned_rows` still reports the
-        // table, because `is_complete` asks whether this index saw it, not how
-        // many postings it holds.
-        //
-        // The count is of the ids the chunks hold, deleted ones included, so the
-        // sum only proves coverage when the table has no holes; the live row
-        // count is the yardstick, and the slot count says whether it can be
-        // trusted. Both halves matter: comparing against the *blocks'* row count
-        // read "25 of 25 covered" on a table whose last ten rows were still in
-        // the WAL (`test_mem_bmp` kept five `4`s where the index covers seven),
-        // and comparing against the live count alone would let rows deleted
-        // inside the covered set stand in for live rows nobody indexed.
+        catalog_chunks
+    }
+
+    fn sparse_fully_sealed(
+        &self,
+        table: &str,
+        index: &mut SparseIndex,
+        covered: &std::collections::HashMap<u64, Vec<u64>>,
+        all_loaded: bool,
+        reserved: usize,
+    ) -> bool {
         let covered_rows: u64 = covered.values().map(|ids| ids.len() as u64).sum();
         let live_rows = reserved as u64;
         let slot_rows: u64 = self
@@ -11626,16 +11757,18 @@ impl Engine {
         let holeless = slot_rows == live_rows;
         if all_loaded && holeless && live_rows > 0 && covered_rows >= live_rows {
             index.scanned_rows = reserved;
-            let shared = Arc::new(std::sync::RwLock::new(index));
-            self.tables
-                .lock()
-                .unwrap()
-                .entry(tkey)
-                .or_default()
-                .sparse
-                .insert(index_id, shared.clone());
-            return Ok(shared);
+            return true;
         }
+        false
+    }
+
+    fn insert_sparse_rows(
+        &self,
+        table: &str,
+        ci: usize,
+        index: &mut SparseIndex,
+        covered: &std::collections::HashMap<u64, Vec<u64>>,
+    ) -> Result<usize> {
         let mut scanned = 0usize;
         for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
             scanned += 1;
@@ -11663,19 +11796,23 @@ impl Engine {
                 .collect();
             index.insert(seq as u64, entries);
         }
-        // A row with no postings still counts as covered: the check above asks
-        // whether this index saw the table, not how many documents it holds.
-        index.scanned_rows = scanned;
-        index.seal()?;
-        let shared = Arc::new(std::sync::RwLock::new(index));
+        Ok(scanned)
+    }
+
+    fn store_sparse_index(
+        &self,
+        tkey: &str,
+        index_id: u64,
+        shared: Arc<std::sync::RwLock<SparseIndex>>,
+    ) -> Arc<std::sync::RwLock<SparseIndex>> {
         self.tables
             .lock()
             .unwrap()
-            .entry(tkey)
+            .entry(tkey.to_string())
             .or_default()
             .sparse
             .insert(index_id, shared.clone());
-        Ok(shared)
+        shared
     }
 
     /// Tombstoned sequence ids of a table; index hits are validated against it.
@@ -13763,16 +13900,54 @@ impl Engine {
             operator,
             naive_scan,
         } = args;
-        use crate::invertedindex::search::query_builder::{QueryParseError, SearchDriver};
         let qualified = self.qualified_table(table);
         let fields = match_columns(columns);
         let Some(default_field) = fields.first() else {
             return Ok(None);
         };
+        let bindings = self.text_tree_bindings(table, &qualified, columns, &fields)?;
+        let TextTreeBindings {
+            field2analyzer,
+            bindings: id_bindings,
+            aliases,
+        } = bindings;
+        let driver = SearchDriver::new(field2analyzer, default_field)
+            .with_operator(operator)
+            .with_default_index_aliases(aliases);
+        let Some(tree) = parse_text_query_tree(driver, columns, query)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let lookup = self
+            .text_tree_lookup(&qualified, &tree, &id_bindings)
+            .await?;
+        self.run_text_query_tree_stage(
+            table,
+            lookup,
+            tree,
+            topn,
+            delta_term,
+            delta_phrase,
+            threshold,
+            bm25,
+            allowed,
+            minimum_should_match,
+            rank_features,
+            naive_scan,
+        )
+        .await
+    }
+
+    fn text_tree_bindings(
+        &self,
+        table: &str,
+        qualified: &str,
+        columns: &str,
+        fields: &[String],
+    ) -> Result<TextTreeBindings> {
         let mut field2analyzer: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut bindings = HashMap::new();
         let (analyzers_by_index, column_analyzers) = self.analyzer_maps_snapshot(table);
-        for record in self.storage.catalog.indexes_of_table(&qualified)? {
+        for record in self.storage.catalog.indexes_of_table(qualified)? {
             if record.id == 0
                 || !record.index_type.eq_ignore_ascii_case("FULLTEXT")
                 || !fields.contains(&record.column)
@@ -13804,40 +13979,49 @@ impl Engine {
                 (bindings.get(column) == Some(id)).then(|| spec.clone())
             })
             .collect();
-        let driver = SearchDriver::new(field2analyzer, default_field)
-            .with_operator(operator)
-            .with_default_index_aliases(aliases);
-        let tree = match driver.parse_single_with_fields(columns, query) {
-            Ok(tree) => tree,
-            Err(QueryParseError::EmptyQuery) if !super::text_query::has_query_syntax(query) => {
-                return Ok(Some(Vec::new()));
-            }
-            Err(err) => {
-                // A `column:term` naming a column outside `columns` is not "no
-                // syntax": falling back would search `title:foo` as ordinary text and
-                // answer a different question. The reference resolves field names
-                // against every index of the table, so such a leaf finds no postings -
-                // match nothing instead of guessing.
-                let outside = query_field_qualifiers(query)
-                    .into_iter()
-                    .any(|field| !columns.split(',').any(|spec| column_of(spec) == field));
-                if outside {
-                    return Ok(Some(Vec::new()));
-                }
-                return Err(Error::Invalid(format!("parser: {err}")));
-            }
-        };
+        Ok(TextTreeBindings {
+            field2analyzer,
+            bindings,
+            aliases,
+        })
+    }
+
+    async fn text_tree_lookup(
+        &self,
+        qualified: &str,
+        tree: &QueryNode,
+        bindings: &HashMap<String, u64>,
+    ) -> Result<HashMap<String, SharedTextIndex>> {
         let mut used = Vec::new();
-        collect_query_columns(&tree, &mut used);
+        collect_query_columns(tree, &mut used);
         let mut lookup = HashMap::new();
         for field in used {
             let column = column_of(&field);
             let Some(&id) = bindings.get(&field) else {
                 continue;
             };
-            let index = self.cached_text_index_of_id(&qualified, id, column).await?;
+            let index = self.cached_text_index_of_id(qualified, id, column).await?;
             lookup.insert(field, index);
         }
+        Ok(lookup)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_text_query_tree_stage(
+        &self,
+        table: &str,
+        lookup: HashMap<String, SharedTextIndex>,
+        tree: QueryNode,
+        topn: usize,
+        delta_term: f64,
+        delta_phrase: f64,
+        threshold: Option<f64>,
+        bm25: (f64, f64),
+        allowed: Option<&wand::DocFilter>,
+        minimum_should_match: Option<&str>,
+        rank_features: &RankFeatureGroups,
+        naive_scan: bool,
+    ) -> Result<Option<Vec<(u64, f64)>>> {
         let dead = self.tombstone_set(table)?;
         let schema = self.table_schema(table)?;
         let rank_scores = self
@@ -13854,7 +14038,7 @@ impl Engine {
                 return Ok(Some(hits));
             }
         }
-        let Some(hits) = super::text_query::run_query_tree(
+        super::text_query::run_query_tree(
             tree,
             reader,
             topn,
@@ -13863,13 +14047,7 @@ impl Engine {
             threshold,
             minimum_should_match,
             Some(&rank_scores),
-        )?
-        else {
-            return Ok(None);
-        };
-        // `run_query_tree` already dropped the rows below `threshold`, before its
-        // sort and `topn` cut; filtering again here would only re-check them.
-        Ok(Some(hits))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15585,33 +15763,49 @@ impl Engine {
         recall_key: &mut Option<crate::engine::recall::RecallKey>,
     ) -> VectorProbe {
         let rows: Vec<(usize, Vec<Value>)> = Vec::new();
-        if is_sparse || is_tensor {
+        let Some((col_name, col_type)) = vector_probe_guard(
+            m, types, col_idx, is_sparse, is_tensor, query_f32, has_filter, allowed,
+        ) else {
             return VectorProbe::None;
-        }
-        let col_name = match match_columns(&m.column).first() {
-            Some(name) => name.clone(),
-            None => return VectorProbe::None,
         };
-        let col_type = match types.get(col_idx) {
-            Some(t) => t.to_ascii_uppercase(),
-            None => return VectorProbe::None,
-        };
-        if col_type.starts_with("MULTIVECTOR") || is_bit_type(&col_type) {
-            return VectorProbe::None; // a single-vector index
-        }
-        let qv = &query_f32;
-        if qv.is_empty() {
-            return VectorProbe::None;
-        }
-        // A filtered query whose predicate the columnar evaluator does not
-        // cover has no mask to push down; the index would then return rows
-        // the filter rejects and the top-k could come out short.
-        if has_filter && allowed.is_none() {
-            return VectorProbe::None;
-        }
         // The index this scan reads: the one the statement named, else the
         // column's first HNSW/IVF/SPANN index.
-        let meta = self
+        let meta = self.vector_probe_index_meta(table, &col_name);
+        let index_id = meta.as_ref().map(|m| m.index_id);
+        // §11.3 items 4/5: the monitor's beam is the search width, and a
+        // `WITH (recall_target = …)` on this statement overrides its target.
+        let beam = self.vector_probe_beam(table, meta.as_ref(), knn_opts, recall_key);
+        let live_count = self.vector_probe_live_count(table, index_id.is_some());
+        let elem_is_f32 = probe_elem_is_f32(&col_type, query_f32.len());
+        let probe = self
+            .knn_candidates(&knn_scan::KnnCandidateScan {
+                table,
+                index_id,
+                query: query_f32,
+                rows: &rows,
+                live_rows: None,
+                live_count,
+                topn,
+                metric,
+                options: knn_opts,
+                allowed: allowed.map(|m| &**m),
+                beam,
+                elem_is_f32,
+            })
+            .await;
+        let read_ts = crate::read_ts();
+        vector_probe_result(
+            probe,
+            has_filter,
+            allowed.is_some(),
+            tombstones_ok,
+            self.no_newer_commit_than(read_ts),
+            elem_is_f32,
+        )
+    }
+
+    fn vector_probe_index_meta(&self, table: &str, col_name: &str) -> Option<VectorProbeMeta> {
+        let im = self
             .storage
             .catalog
             .indexes_of_table(&self.qualified_table(table))
@@ -15622,187 +15816,124 @@ impl Engine {
                     && (im.index_type.eq_ignore_ascii_case("HNSW")
                         || im.index_type.eq_ignore_ascii_case("IVF")
                         || im.index_type.eq_ignore_ascii_case("SPANN"))
-            });
-        let index_id = meta.as_ref().map(|im| im.id);
-        // §11.3 items 4/5: the monitor's beam is the search width, and a
-        // `WITH (recall_target = …)` on this statement overrides its target.
-        let beam = index_id.map(|id| {
-            // §15 writes `WITH (nprobe = 32)` for spann, and the SDK sends
-            // `nprobe` to every index type; for spann it *is* the search
-            // width (the number of partitions probed per level), so it is
-            // honoured as the same override `beam` is - only for spann, where
-            // the two words mean one thing.
-            let width_override = knn_opts.beam.or_else(|| {
-                let spann = meta
-                    .as_ref()
-                    .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
-                if spann {
-                    knn_opts.nprobe.filter(|n| *n > 0)
-                } else {
-                    None
-                }
-            });
-            let base = meta
-                .as_ref()
-                .and_then(|im| {
-                    im.options
-                        .iter()
-                        .find(|(key, _)| key.eq_ignore_ascii_case("beam"))
-                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                })
-                // The statement path defaults to the reference's *search*
-                // width (32), not the index's build beam (8): the two are
-                // different knobs in Cockroach
-                // (`vector_search_beam_size` vs `IndexOptions.BaseBeamSize`).
-                .unwrap_or(crate::spann_mem::DEFAULT_SEARCH_BEAM);
-            // A monitor belongs to one table's index: the id alone is unique only
-            // within the table, and a shared monitor handed a second table the
-            // first one's target, latency budget and width.
-            let monitor_key = (self.table_key(table), id);
-            let mut monitors = self.context.recall.lock().unwrap();
-            let monitor = monitors
-                .entry(monitor_key.clone())
-                .or_insert_with(|| RecallMonitor::new(base));
-            if let Some(target) = knn_opts.recall_target {
-                monitor.set_target(target);
-            }
-            if let Some(budget) = knn_opts.latency_budget_ms {
-                monitor.set_budget(budget);
-            }
-            *recall_key = Some(monitor_key);
-            // `WITH (beam = …)` is a hard override (§11.3 item 5): the
-            // monitor still learns from the query, it just does not set the
-            // width for it.
-            //
-            // `adaptive_beam = false` on a spann index is the same override
-            // as a DDL-level policy (§15's example): the monitor keeps
-            // sampling - that is what `SHOW INDEX`'s recall estimate needs -
-            // but the width stays the index's own. Index types that have no
-            // such option keep the monitor's width.
-            // SPANN defaults to the shape-derived width (`leaf_share`)
-            // below; `adaptive_beam = true` explicitly lets the recall
-            // monitor widen it further (the `Options` default is false,
-            // and a `WITH (beam = …)` override skips both). Other index
-            // kinds keep the monitor's width as their beam.
-            let is_spann = meta
-                .as_ref()
-                .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
-            let spann_adaptive = is_spann
-                && meta.as_ref().is_some_and(|im| {
-                    im.options.iter().any(|(key, value)| {
-                        key.eq_ignore_ascii_case("adaptive_beam")
-                            && value.trim().eq_ignore_ascii_case("true")
-                    })
-                });
-            let adaptive = !is_spann || spann_adaptive;
-            // The width also has to follow the tree's shape.
-            //
-            // CockroachDB's C-SPANN keeps `BaseBeamSize` an absolute count of
-            // partitions per level (32, halved per level up to the root) and
-            // leaves recall to a deployment-level figure; its adaptive z-score
-            // pass is off for ordinary SQL queries. An absolute count works
-            // there because their partition size is a build-wide constant in
-            // practice. Ours is capped by `max_partition_size`, so the leaf
-            // count grows with the table and a fixed 32 probes a *shrinking
-            // share* of the leaves:
-            //
-            //   961 leaves (40k x 1536d):   32 = 3.3% -> recall@10 0.973
-            //   4033 leaves (200k x 1536d):  32 = 0.79% -> 0.918
-            //   4033 leaves (200k x 1536d): 121 = 3.0% -> 0.948
-            //
-            // So the width is the base raised to `LEAF_SHARE` percent of the
-            // leaves, capped at `LEAF_SHARE_CAP` to bound the probe: a share of
-            // the table is O(rows), and past the cap recall decays with size
-            // again - `WITH (beam = …)` / `nprobe` still name an exact width.
-            let partitions = {
-                let tables = self.tables.lock().unwrap();
-                tables
-                    .get(&self.table_key(table))
-                    .and_then(|entry| entry.spann.get(&id))
-                    .map(|handle| handle.shape().0)
-                    .unwrap_or(0)
-            };
-            let leaf_share = (partitions * crate::spann_mem::LEAF_SHARE)
-                .div_ceil(100)
-                .clamp(base, crate::spann_mem::LEAF_SHARE_CAP.max(base));
-            width_override.unwrap_or_else(|| {
-                let shape_width = if is_spann { leaf_share } else { base };
-                if adaptive {
-                    monitor.beam().max(shape_width)
-                } else {
-                    shape_width
-                }
-            })
+            })?;
+        let is_spann = im.index_type.eq_ignore_ascii_case("SPANN");
+        let base = im
+            .options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("beam"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            // The statement path defaults to the reference's *search* width
+            // (32), not the index's build beam (8).
+            .unwrap_or(crate::spann_mem::DEFAULT_SEARCH_BEAM);
+        let adaptive_beam = im.options.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("adaptive_beam") && value.trim().eq_ignore_ascii_case("true")
         });
-        // How many rows the graph has to cover for its answer to be
-        // complete. The cache knows it when it is warm; otherwise it is the
-        // count the write paths publish. Without either, the coverage test
-        // cannot be made and the exact scan runs - which is what
-        // `Some(usize)` here avoids (an indexed query must never fall back
-        // to the table just because nothing was cached yet).
-        let live_count = index_id.and_then(|_| {
-            // The count the write paths publish; without one the first
-            // query walks the block versions (bounded, done once per
-            // table) rather than guessing at the coverage.
-            //
-            // The guard must be dropped **before** `row_count` runs: it
-            // locks `tables` itself, and a temporary `MutexGuard` in this
-            // chain would live to the end of the statement - a
-            // self-deadlock on a non-reentrant lock.
-            let published = self
-                .tables
-                .lock()
-                .unwrap()
+        Some(VectorProbeMeta {
+            index_id: im.id,
+            is_spann,
+            base,
+            adaptive_beam,
+        })
+    }
+
+    fn vector_probe_beam(
+        &self,
+        table: &str,
+        meta: Option<&VectorProbeMeta>,
+        knn_opts: &knn_scan::KnnScanOptions,
+        recall_key: &mut Option<crate::engine::recall::RecallKey>,
+    ) -> Option<usize> {
+        let meta = meta?;
+        // §15 writes `WITH (nprobe = 32)` for spann, and the SDK sends
+        // `nprobe` to every index type; for spann it *is* the search width.
+        let width_override = knn_opts.beam.or_else(|| {
+            if meta.is_spann {
+                knn_opts.nprobe.filter(|n| *n > 0)
+            } else {
+                None
+            }
+        });
+        let monitor_beam = self.update_recall_monitor_for_beam(
+            table,
+            meta.index_id,
+            meta.base,
+            knn_opts,
+            recall_key,
+        );
+        // SPANN defaults to the shape-derived width (`leaf_share`) below;
+        // `adaptive_beam = true` lets the recall monitor widen it further.
+        let adaptive = !meta.is_spann || meta.adaptive_beam;
+        // The width also has to follow the tree's shape: the width is the base
+        // raised to `LEAF_SHARE` percent of the leaves, capped at
+        // `LEAF_SHARE_CAP` to bound the probe.
+        let partitions = {
+            let tables = self.tables.lock().unwrap();
+            tables
                 .get(&self.table_key(table))
-                .and_then(|e| e.live_rows);
-            published
-                .or_else(|| self.row_count(table).ok())
-                .filter(|rows| *rows > 0)
-        });
-        // `candidates ∪ uncovered`: the rows the index can win plus the rows
-        // it does not cover (`§9.7`). Both are scored exactly, so a partly
-        // covered table costs the uncovered rows instead of every row.
-        let elem_is_f32 = crate::blocks::embedding_shape(&col_type)
-            .is_some_and(|(dim, element_type)| dim == query_f32.len() && element_type == 6);
-        let probe = self
-            .knn_candidates(&knn_scan::KnnCandidateScan {
-                table,
-                index_id,
-                query: qv,
-                rows: &rows,
-                live_rows: None,
-                live_count,
-                topn,
-                metric: &metric,
-                options: &knn_opts,
-                allowed: allowed.map(|m| &**m),
-                beam,
-                elem_is_f32,
-            })
-            .await;
-        let read_ts = crate::read_ts();
-        let no_newer_commit = read_ts == u64::MAX || self.txn.current_ts() < read_ts;
-        match probe {
-            Some(probe)
-                // When `has_filter` is true, `allowed` is `Some` (guarded above) and
-                // `probe.scored` is only populated when `uncovered` is empty, so every
-                // hit was already admitted by `allowed` inside the index search.
-                if (!has_filter || allowed.is_some())
-                    && tombstones_ok
-                    && no_newer_commit
-                    && probe.scored.is_some()
-                    && crate::blocks::embedding_shape(&col_type).is_some_and(
-                        |(dim, element_type)| dim == query_f32.len() && element_type == 6,
-                    ) =>
-            {
-                VectorProbe::Scored(probe.scored.unwrap_or_default())
+                .and_then(|entry| entry.spann.get(&meta.index_id))
+                .map(|handle| handle.shape().0)
+                .unwrap_or(0)
+        };
+        let leaf_share = (partitions * crate::spann_mem::LEAF_SHARE)
+            .div_ceil(100)
+            .clamp(meta.base, crate::spann_mem::LEAF_SHARE_CAP.max(meta.base));
+        Some(width_override.unwrap_or_else(|| {
+            let shape_width = if meta.is_spann { leaf_share } else { meta.base };
+            if adaptive {
+                monitor_beam.max(shape_width)
+            } else {
+                shape_width
             }
-            Some(probe) => match probe.into_rows() {
-                Ok(rows) => VectorProbe::Candidates(rows),
-                Err(_) => VectorProbe::None,
-            },
-            None => VectorProbe::None,
+        }))
+    }
+
+    fn update_recall_monitor_for_beam(
+        &self,
+        table: &str,
+        id: u64,
+        base: usize,
+        knn_opts: &knn_scan::KnnScanOptions,
+        recall_key: &mut Option<crate::engine::recall::RecallKey>,
+    ) -> usize {
+        // A monitor belongs to one table's index: the id alone is unique only
+        // within the table, and a shared monitor handed a second table the
+        // first one's target, latency budget and width.
+        let monitor_key = (self.table_key(table), id);
+        let mut monitors = self.context.recall.lock().unwrap();
+        let monitor = monitors
+            .entry(monitor_key.clone())
+            .or_insert_with(|| RecallMonitor::new(base));
+        if let Some(target) = knn_opts.recall_target {
+            monitor.set_target(target);
         }
+        if let Some(budget) = knn_opts.latency_budget_ms {
+            monitor.set_budget(budget);
+        }
+        *recall_key = Some(monitor_key);
+        monitor.beam()
+    }
+
+    fn vector_probe_live_count(&self, table: &str, has_index: bool) -> Option<usize> {
+        if !has_index {
+            return None;
+        }
+        // The count the write paths publish; without one the first query walks
+        // the block versions rather than guessing at the coverage. The guard
+        // must be dropped **before** `row_count` runs.
+        let published = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&self.table_key(table))
+            .and_then(|e| e.live_rows);
+        published
+            .or_else(|| self.row_count(table).ok())
+            .filter(|rows| *rows > 0)
+    }
+
+    fn no_newer_commit_than(&self, read_ts: u64) -> bool {
+        read_ts == u64::MAX || self.txn.current_ts() < read_ts
     }
 
     #[allow(clippy::too_many_arguments)]
