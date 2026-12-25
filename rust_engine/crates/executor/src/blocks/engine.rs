@@ -12522,7 +12522,7 @@ impl Engine {
                 // mapping and the `Arc` a few lines up keeps it mapped.
                 let ptr = parts.labels.as_ptr();
                 let len = parts.labels.len();
-                blocks::index_chunk::Labels::Mapped(blocks::index_chunk::MappedLabels::new(
+                blocks::index_chunk::Labels::Mapped(blocks::index_chunk::MappedLabels::from_raw(
                     backing, ptr, len,
                 ))
             },

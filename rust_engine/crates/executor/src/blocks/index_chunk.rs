@@ -111,50 +111,7 @@ impl HnswOptions {
 /// `Deref<Target = [u32]>` so every reader (`.len()`, `[node]`, `.iter()`)
 /// works unchanged; the point is that a load stops copying the label array -
 /// 33 MB on the L scenario - out of a file that is already mapped.
-pub struct MappedLabels {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const u32,
-    len: usize,
-}
-
-#[allow(unsafe_code)]
-impl MappedLabels {
-    /// A window over `ptr`/`len`, which must point into `owner`'s mapping.
-    ///
-    /// The caller established the range; this only records it. `ptr` is the
-    /// label array's own address inside the mapping, so it is 4-byte aligned by
-    /// construction (`bytemuck` checked that when the region was decoded).
-    pub fn new(
-        owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-        ptr: *const u32,
-        len: usize,
-    ) -> Self {
-        Self {
-            _owner: owner,
-            ptr,
-            len,
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-impl std::ops::Deref for MappedLabels {
-    type Target = [u32];
-
-    fn deref(&self) -> &[u32] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`; the bytes are
-        // immutable (a chunk is published by rename); `ptr`/`len` came from
-        // `bytemuck::try_cast_slice` at construction.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-// SAFETY: the only shared state is the `Arc` (already `Send + Sync`) and a
-// pointer into memory it owns and never mutates.
-#[allow(unsafe_code)]
-unsafe impl Send for MappedLabels {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedLabels {}
+pub type MappedLabels = index::mapped::MappedSlice<u32>;
 
 pub enum Labels {
     Owned(Vec<u32>),

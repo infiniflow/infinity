@@ -366,43 +366,7 @@ thread_local! {
 ///   on for every block it serves.
 /// * `ptr`/`len` came from `bytemuck::try_cast_slice`, so the alignment and the
 ///   element count were checked; `len` is how many `f32` the cast produced.
-#[derive(Clone)]
-#[allow(unsafe_code)]
-struct MappedFloats {
-    /// Holds the mapping open. Never read, and that is the point: dropping it
-    /// would unmap the pages `ptr` points at, so it exists purely for its Drop.
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const f32,
-    len: usize,
-}
-
-impl std::fmt::Debug for MappedFloats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The owner is a type-erased mapping; what a reader wants here is the
-        // shape, not the bytes.
-        f.debug_struct("MappedFloats")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-#[allow(unsafe_code)]
-impl MappedFloats {
-    fn as_slice(&self) -> &[f32] {
-        // SAFETY: see the type's note - `owner` is alive for `&self`, the bytes
-        // are immutable, and `ptr`/`len` were validated by `bytemuck` when this
-        // value was built.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-// SAFETY: the only shared state is `owner` (already `Send + Sync`) and the
-// pointer, whose referent is immutable and kept alive by that owner. Sending or
-// sharing the window cannot invalidate it.
-#[allow(unsafe_code)]
-unsafe impl Send for MappedFloats {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedFloats {}
+type MappedFloats = crate::mapped::MappedSlice<f32>;
 
 /// Owned or mapped storage for a plain index's vectors.
 ///
@@ -477,11 +441,9 @@ impl PlainVecs {
         backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
     ) -> Self {
         let data = match backing {
-            Some(owner) => PlainData::Mapped(MappedFloats {
-                _owner: owner,
-                ptr: flat.as_ptr(),
-                len: flat.len(),
-            }),
+            Some(owner) => {
+                PlainData::Mapped(MappedFloats::from_raw(owner, flat.as_ptr(), flat.len()))
+            }
             None => PlainData::Owned(flat.to_vec()),
         };
         Self { dims, data }

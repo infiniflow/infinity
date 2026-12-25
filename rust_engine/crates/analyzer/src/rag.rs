@@ -64,17 +64,24 @@ impl DartsTrie {
         (unit & 0x7FFF_FFFF) as i32
     }
 
-    /// C++: `DartsTrie::Get` / `DoubleArray::exactMatchSearch`.
-    pub(crate) fn exact_match(&self, key: &[u8]) -> i32 {
+    fn find_node(&self, key: &[u8]) -> Option<(usize, u32)> {
         let mut node = 0usize;
         let mut unit = self.units[node];
         for &byte in key {
             node ^= (Self::offset(unit) ^ u32::from(byte)) as usize;
             unit = self.units[node];
             if Self::label(unit) != u32::from(byte) {
-                return -1;
+                return None;
             }
         }
+        Some((node, unit))
+    }
+
+    /// C++: `DartsTrie::Get` / `DoubleArray::exactMatchSearch`.
+    pub(crate) fn exact_match(&self, key: &[u8]) -> i32 {
+        let Some((node, unit)) = self.find_node(key) else {
+            return -1;
+        };
         if !Self::has_leaf(unit) {
             return -1;
         }
@@ -85,16 +92,7 @@ impl DartsTrie {
     /// C++: `DartsTrie::HasKeysWithPrefix` — the traversal only fails when a
     /// label does not match.
     pub(crate) fn has_prefix(&self, key: &[u8]) -> bool {
-        let mut node = 0usize;
-        let mut unit = self.units[node];
-        for &byte in key {
-            node ^= (Self::offset(unit) ^ u32::from(byte)) as usize;
-            unit = self.units[node];
-            if Self::label(unit) != u32::from(byte) {
-                return false;
-            }
-        }
-        true
+        self.find_node(key).is_some()
     }
 }
 
@@ -487,12 +485,53 @@ impl RAGAnalyzer {
         (tokens, positions, nfc.is_some())
     }
 
-    /// C++: `RAGAnalyzer::FineGrainedTokenize`.
-    pub fn fine_grained_tokenize(&self, tokens: &str) -> Vec<String> {
-        let tks: Vec<&str> = tokens
+    fn fine_tokens(tokens: &str) -> Vec<&str> {
+        tokens
             .split(' ')
             .filter(|token| !token.is_empty())
+            .collect()
+    }
+
+    fn fine_token_parts(&self, token: &str) -> Option<Vec<String>> {
+        let token_len = char_len(token);
+        if token_len < 3 || ends_with_pattern4(token) {
+            return None;
+        }
+        let token_list = if token_len > 10 {
+            vec![vec![(token.to_string(), encode(-1, 0))]]
+        } else {
+            let mut dfs = Dfs::new(self, token, true);
+            dfs.run(0, &mut Vec::new(), 0);
+            dfs.token_list
+        };
+        if token_list.len() < 2 {
+            return None;
+        }
+        let mut sorted: Vec<(f64, Vec<String>)> = token_list
+            .iter()
+            .map(|candidate| {
+                let (tokens, score) = score_tokens(candidate);
+                (score, tokens)
+            })
             .collect();
+        sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let stk = &sorted[1].1;
+        if stk.len() == token_len {
+            return None;
+        }
+        if token
+            .chars()
+            .any(|c| c.is_ascii_alphabetic() || c == '.' || c == '-')
+            && stk.iter().any(|part| char_len(part) < 3)
+        {
+            return None;
+        }
+        Some(stk.clone())
+    }
+
+    /// C++: `RAGAnalyzer::FineGrainedTokenize`.
+    pub fn fine_grained_tokenize(&self, tokens: &str) -> Vec<String> {
+        let tks = Self::fine_tokens(tokens);
         let zh_num = tks
             .iter()
             .flat_map(|token| token.chars())
@@ -507,44 +546,9 @@ impl RAGAnalyzer {
         }
 
         for token in &tks {
-            let token_len = char_len(token);
-            if token_len < 3 || ends_with_pattern4(token) {
-                res.push((*token).to_string());
-                continue;
-            }
-            let token_list = if token_len > 10 {
-                vec![vec![((*token).to_string(), encode(-1, 0))]]
-            } else {
-                let mut dfs = Dfs::new(self, token, true);
-                dfs.run(0, &mut Vec::new(), 0);
-                dfs.token_list
-            };
-            if token_list.len() < 2 {
-                res.push((*token).to_string());
-                continue;
-            }
-            let mut sorted: Vec<(f64, Vec<String>)> = token_list
-                .iter()
-                .map(|candidate| {
-                    let (tokens, score) = score_tokens(candidate);
-                    (score, tokens)
-                })
-                .collect();
-            sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let stk = &sorted[1].1;
-            if stk.len() == token_len {
-                res.push((*token).to_string());
-            } else if token
-                .chars()
-                .any(|c| c.is_ascii_alphabetic() || c == '.' || c == '-')
-            {
-                if stk.iter().any(|part| char_len(part) < 3) {
-                    res.push((*token).to_string());
-                } else {
-                    res.extend(stk.iter().cloned());
-                }
-            } else {
-                res.extend(stk.iter().cloned());
+            match self.fine_token_parts(token) {
+                Some(parts) => res.extend(parts),
+                None => res.push((*token).to_string()),
             }
         }
         self.english_normalize(&res)
@@ -559,10 +563,7 @@ impl RAGAnalyzer {
         tokens_str: &str,
         positions: &[(u32, u32)],
     ) -> (Vec<String>, Vec<(u32, u32)>) {
-        let tks: Vec<&str> = tokens_str
-            .split(' ')
-            .filter(|token| !token.is_empty())
-            .collect();
+        let tks = Self::fine_tokens(tokens_str);
         let zh_num = tks
             .iter()
             .flat_map(|token| token.chars())
@@ -608,33 +609,11 @@ impl RAGAnalyzer {
 
         for (i, token) in tks.iter().enumerate() {
             let (start_pos, end_pos) = positions[i];
-            let token_len = char_len(token);
-            if token_len < 3 || ends_with_pattern4(token) {
+            let Some(stk) = self.fine_token_parts(token) else {
                 fine_tokens.push((*token).to_string());
                 fine_positions.push((start_pos, end_pos));
                 continue;
-            }
-            let token_list = if token_len > 10 {
-                vec![vec![((*token).to_string(), encode(-1, 0))]]
-            } else {
-                let mut dfs = Dfs::new(self, token, true);
-                dfs.run(0, &mut Vec::new(), 0);
-                dfs.token_list
             };
-            if token_list.len() < 2 {
-                fine_tokens.push((*token).to_string());
-                fine_positions.push((start_pos, end_pos));
-                continue;
-            }
-            let mut sorted: Vec<(f64, Vec<String>)> = token_list
-                .iter()
-                .map(|candidate| {
-                    let (tokens, score) = score_tokens(candidate);
-                    (score, tokens)
-                })
-                .collect();
-            sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let stk = &sorted[1].1;
             // The parts add up the token's own byte lengths, which are input
             // offsets only if NFC left the token as it is and it is as long as its
             // span. StrQ2B, folding, stemming and merges can change the length
@@ -649,33 +628,12 @@ impl RAGAnalyzer {
                     (start_pos, end_pos.max(start_pos))
                 }
             };
-            if stk.len() == token_len {
-                fine_tokens.push((*token).to_string());
-                fine_positions.push((start_pos, end_pos));
-            } else if token
-                .chars()
-                .any(|c| c.is_ascii_alphabetic() || c == '.' || c == '-')
-            {
-                if stk.iter().any(|part| char_len(part) < 3) {
-                    fine_tokens.push((*token).to_string());
-                    fine_positions.push((start_pos, end_pos));
-                } else {
-                    let mut sub_pos = start_pos;
-                    for part in stk {
-                        let sub_end = sub_pos + part.len() as u32;
-                        fine_tokens.push(part.clone());
-                        fine_positions.push(part_span(sub_pos, sub_end));
-                        sub_pos = sub_end;
-                    }
-                }
-            } else {
-                let mut sub_pos = start_pos;
-                for part in stk {
-                    let sub_end = sub_pos + part.len() as u32;
-                    fine_tokens.push(part.clone());
-                    fine_positions.push(part_span(sub_pos, sub_end));
-                    sub_pos = sub_end;
-                }
+            let mut sub_pos = start_pos;
+            for part in &stk {
+                let sub_end = sub_pos + part.len() as u32;
+                fine_tokens.push(part.clone());
+                fine_positions.push(part_span(sub_pos, sub_end));
+                sub_pos = sub_end;
             }
         }
         (fine_tokens, fine_positions)
@@ -731,19 +689,18 @@ impl RAGAnalyzer {
         }
     }
 
-    /// C++: `RAGAnalyzer::TokenizeInner` — forward/backward maximum matching
-    /// plus the DFS re-scoring of the divergent middle.
-    pub(crate) fn tokenize_inner(&self, line: &str) -> Vec<String> {
+    fn inner_parts(&self, line: &str) -> Vec<(String, usize, usize)> {
         let tks = self.max_forward(line);
         let tks1 = self.max_backward(line);
-        let mut res: Vec<String> = Vec::new();
+        let mut parts: Vec<(String, usize, usize)> = Vec::new();
 
         let (mut i, mut j, mut same) = (0usize, 0usize, 0usize);
         while i + same < tks1.len() && j + same < tks.len() && tks1[i + same].0 == tks[j + same].0 {
             same += 1;
         }
         if same > 0 {
-            res.push(join_tokens(&tks, j, j + same));
+            let token_str = join_tokens(&tks, j, j + same);
+            parts.push((token_str.clone(), j, token_str.len()));
         }
         let mut i_anchor = i + same;
         let mut j_anchor = j + same;
@@ -768,7 +725,8 @@ impl RAGAnalyzer {
             }
             let mut dfs = Dfs::new(self, &concat_tokens(&tks, j_anchor, j), false);
             dfs.run(0, &mut Vec::new(), 0);
-            res.push(dfs.best_tokens.join(" "));
+            let original_len = concat_tokens(&tks, j_anchor, j).len();
+            parts.push((dfs.best_tokens.join(" "), j_anchor, original_len));
 
             same = 1;
             while i + same < tks1.len()
@@ -777,7 +735,8 @@ impl RAGAnalyzer {
             {
                 same += 1;
             }
-            res.push(join_tokens(&tks, j, j + same));
+            let token_str = join_tokens(&tks, j, j + same);
+            parts.push((token_str.clone(), j, token_str.len()));
             i_anchor = i + same;
             j_anchor = j + same;
             j = j_anchor + 1;
@@ -787,9 +746,19 @@ impl RAGAnalyzer {
         if i_anchor < tks1.len() {
             let mut dfs = Dfs::new(self, &concat_tokens(&tks, j_anchor, tks.len()), false);
             dfs.run(0, &mut Vec::new(), 0);
-            res.push(dfs.best_tokens.join(" "));
+            let original_len = concat_tokens(&tks, j_anchor, tks.len()).len();
+            parts.push((dfs.best_tokens.join(" "), j_anchor, original_len));
         }
-        res
+        parts
+    }
+
+    /// C++: `RAGAnalyzer::TokenizeInner` — forward/backward maximum matching
+    /// plus the DFS re-scoring of the divergent middle.
+    pub(crate) fn tokenize_inner(&self, line: &str) -> Vec<String> {
+        self.inner_parts(line)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect()
     }
 
     /// C++: `RAGAnalyzer::TokenizeInnerWithPosition`.
@@ -803,79 +772,19 @@ impl RAGAnalyzer {
         positions: &mut Vec<(u32, u32)>,
     ) {
         let tks = self.max_forward(line);
-        let tks1 = self.max_backward(line);
-
         let slice_len = |start: usize, end: usize| -> usize {
             tks[start..end].iter().map(|(token, _)| token.len()).sum()
         };
-        let mut emit = |token: &str, start: usize, end: usize| {
-            emit_with_positions(tokens, positions, token, start, end, pos_mapping);
-        };
-
-        let (mut i, mut j, mut same) = (0usize, 0usize, 0usize);
-        while i + same < tks1.len() && j + same < tks.len() && tks1[i + same].0 == tks[j + same].0 {
-            same += 1;
-        }
-        if same > 0 {
-            let token_str = join_tokens(&tks, j, j + same);
-            let start_pos = base_pos + slice_len(0, j);
-            emit(&token_str, start_pos, start_pos + token_str.len());
-        }
-        let mut i_anchor = i + same;
-        let mut j_anchor = j + same;
-        j = j_anchor + 1;
-        i = i_anchor + 1;
-
-        while i < tks1.len() && j < tks.len() {
-            let tk1 = concat_tokens(&tks1, i_anchor, i);
-            let tk = concat_tokens(&tks, j_anchor, j);
-            if tk1 != tk {
-                if tk1.len() > tk.len() {
-                    j += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if tks1[i].0 != tks[j].0 {
-                i += 1;
-                j += 1;
-                continue;
-            }
-
-            let mut dfs = Dfs::new(self, &concat_tokens(&tks, j_anchor, j), false);
-            dfs.run(0, &mut Vec::new(), 0);
-            let best_token_str = dfs.best_tokens.join(" ");
-            let start_pos = base_pos + slice_len(0, j_anchor);
-            let original_token_str = concat_tokens(&tks, j_anchor, j);
-            let end_pos = start_pos + original_token_str.len();
-            emit(&best_token_str, start_pos, end_pos);
-
-            same = 1;
-            while i + same < tks1.len()
-                && j + same < tks.len()
-                && tks1[i + same].0 == tks[j + same].0
-            {
-                same += 1;
-            }
-            let token_str = join_tokens(&tks, j, j + same);
-            let start_pos = base_pos + slice_len(0, j);
-            emit(&token_str, start_pos, start_pos + token_str.len());
-
-            i_anchor = i + same;
-            j_anchor = j + same;
-            j = j_anchor + 1;
-            i = i_anchor + 1;
-        }
-
-        if i_anchor < tks1.len() {
-            let mut dfs = Dfs::new(self, &concat_tokens(&tks, j_anchor, tks.len()), false);
-            dfs.run(0, &mut Vec::new(), 0);
-            let best_token_str = dfs.best_tokens.join(" ");
-            let start_pos = base_pos + slice_len(0, j_anchor);
-            let original_token_str = concat_tokens(&tks, j_anchor, tks.len());
-            let end_pos = start_pos + original_token_str.len();
-            emit(&best_token_str, start_pos, end_pos);
+        for (text, token_start, span_len) in self.inner_parts(line) {
+            let start_pos = base_pos + slice_len(0, token_start);
+            emit_with_positions(
+                tokens,
+                positions,
+                &text,
+                start_pos,
+                start_pos + span_len,
+                pos_mapping,
+            );
         }
     }
 

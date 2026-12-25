@@ -398,7 +398,9 @@ impl Dt {
     }
 
     fn add_days(&mut self, n: i64) {
-        let (y, m, d) = civil_from_days(days_from_civil(self.y, self.mo, self.d) + n);
+        let (y, m, d) = common::datetime::civil_from_days(
+            common::datetime::days_from_civil(self.y, self.mo, self.d) + n,
+        );
         self.y = y;
         self.mo = m;
         self.d = d;
@@ -696,17 +698,6 @@ fn dt_fields(s: &str) -> DtFields {
     f
 }
 
-/// Days since 1970-01-01 (Howard Hinnant's civil algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
 /// Evaluates a date/time component function.
 fn dt_component(s: &str, field: &str) -> Value {
     let f = dt_fields(s);
@@ -755,7 +746,7 @@ fn dt_epoch(f: &DtFields) -> Value {
     let Some((y, m, d)) = dt_ymd(f) else {
         return Value::Null;
     };
-    let days = days_from_civil(y, m, d);
+    let days = common::datetime::days_from_civil(y, m, d);
     if f.hour.is_some() {
         Value::Int(
             days * 86400
@@ -777,48 +768,42 @@ fn dt_week(f: &DtFields) -> Value {
 
 fn dt_dayofyear(f: &DtFields) -> Value {
     match dt_ymd(f) {
-        Some((y, m, d)) => Value::Int(days_from_civil(y, m, d) - days_from_civil(y, 1, 1) + 1),
+        Some((y, m, d)) => Value::Int(
+            common::datetime::days_from_civil(y, m, d) - common::datetime::days_from_civil(y, 1, 1)
+                + 1,
+        ),
         None => Value::Null,
     }
 }
 
 fn dt_weekday(f: &DtFields) -> Value {
     match dt_ymd(f) {
-        Some((y, m, d)) => Value::Int((days_from_civil(y, m, d) + 4).rem_euclid(7)),
+        Some((y, m, d)) => {
+            Value::Int((common::datetime::days_from_civil(y, m, d) + 4).rem_euclid(7))
+        }
         None => Value::Null,
     }
 }
 
 fn dt_dayofweek(f: &DtFields) -> Value {
     match dt_ymd(f) {
-        Some((y, m, d)) => Value::Int((days_from_civil(y, m, d) + 3).rem_euclid(7) + 1),
+        Some((y, m, d)) => {
+            Value::Int((common::datetime::days_from_civil(y, m, d) + 3).rem_euclid(7) + 1)
+        }
         None => Value::Null,
     }
 }
 
 /// ISO-8601 week number.
 fn iso_week(y: i64, m: i64, d: i64) -> i64 {
-    let days = days_from_civil(y, m, d);
+    let days = common::datetime::days_from_civil(y, m, d);
     // ISO weekdays: Monday = 1 … Sunday = 7 (1970-01-01 was a Thursday = 4).
     let dow = (days.rem_euclid(7)) + 4;
     let dow = if dow > 7 { dow - 7 } else { dow };
     let thursday = days - (dow - 4);
-    let (ty, _, _) = civil_from_days(thursday);
-    let jan1 = days_from_civil(ty, 1, 1);
+    let (ty, _, _) = common::datetime::civil_from_days(thursday);
+    let jan1 = common::datetime::days_from_civil(ty, 1, 1);
     (thursday - jan1) / 7 + 1
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// Tokenises text into lowercase word tokens.

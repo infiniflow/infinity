@@ -102,29 +102,26 @@ pub fn random_orthogonal_matrix(dim: usize, seed: u64) -> Vec<f32> {
 
 /// `row_vector * matrix` (C++ `matrixA_multiply_matrixB_output_to_C` with
 /// `1 x dim` by `dim x dim`, row-major).
-fn rotate(v: &[f32], rot: &[f32], dim: usize) -> Vec<f32> {
+fn multiply_rotation(v: &[f32], rot: &[f32], dim: usize, transpose: bool) -> Vec<f32> {
     let mut out = vec![0.0f32; dim];
     for (j, o) in out.iter_mut().enumerate() {
         let mut sum = 0.0f32;
         for (i, x) in v.iter().enumerate().take(dim) {
-            sum += x * rot[i * dim + j];
+            let at = if transpose { j * dim + i } else { i * dim + j };
+            sum += x * rot[at];
         }
         *o = sum;
     }
     out
 }
 
+fn rotate(v: &[f32], rot: &[f32], dim: usize) -> Vec<f32> {
+    multiply_rotation(v, rot, dim, false)
+}
+
 /// `row_vector * matrix^T` (the inverse rotation).
 fn inverse_rotate(v: &[f32], rot: &[f32], dim: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; dim];
-    for (j, o) in out.iter_mut().enumerate() {
-        let mut sum = 0.0f32;
-        for (i, x) in v.iter().enumerate().take(dim) {
-            sum += x * rot[j * dim + i];
-        }
-        *o = sum;
-    }
-    out
+    multiply_rotation(v, rot, dim, true)
 }
 
 /// The RaBitQ store of one chunk.
@@ -178,11 +175,7 @@ impl std::ops::Deref for LvqVec {
 /// Every record is `16 + dim / 8` bytes, so record `i` starts at
 /// `i * record_size`. Holding a `Vec<RabitqData>` instead meant a heap `Vec<u8>`
 /// per vector for codes that are already in the file.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Records {
-    Owned(Vec<RabitqData>),
-    Mapped(MappedRecords),
-}
+pub type Records = crate::mapped::RecordSet<RabitqData, MappedRecords>;
 
 #[derive(Clone)]
 pub struct MappedRecords {
@@ -195,10 +188,7 @@ pub struct MappedRecords {
 
 impl std::fmt::Debug for MappedRecords {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedRecords")
-            .field("n", &self.n)
-            .field("record_size", &self.record_size)
-            .finish_non_exhaustive()
+        crate::mapped::fmt_mapped_records(f, self.n, self.record_size)
     }
 }
 
@@ -231,30 +221,13 @@ impl MappedRecords {
     }
 }
 
-impl Records {
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(v) => v.len(),
-            Self::Mapped(m) => m.n,
-        }
+impl crate::mapped::MappedRecordsSource<RabitqData> for MappedRecords {
+    fn mapped_len(&self) -> usize {
+        self.n
     }
 
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn get(&self, index: usize) -> Option<RabitqData> {
-        match self {
-            Self::Owned(v) => v.get(index).cloned(),
-            Self::Mapped(m) => m.record(index),
-        }
-    }
-
-    fn as_owned(&self) -> Option<&[RabitqData]> {
-        match self {
-            Self::Owned(v) => Some(v),
-            Self::Mapped(_) => None,
-        }
+    fn mapped_record(&self, index: usize) -> Option<RabitqData> {
+        self.record(index)
     }
 }
 
@@ -350,8 +323,9 @@ impl RabitqStore {
         }
     }
 
-    /// C++ `CompressToCode`.
-    pub fn compress(&mut self, v: &[f32]) -> RabitqData {
+    /// Pads, rotates and centers `v`, returning its squared raw norm, the
+    /// centering norm and the normalized rotated vector.
+    fn centered(&self, v: &[f32]) -> (f32, f32, Vec<f32>) {
         let src = self.padded(v);
         let raw_norm: f32 = src.iter().map(|x| x * x).sum();
         let mut rot = rotate(&src, &self.rom, self.dim);
@@ -368,6 +342,12 @@ impl RabitqStore {
         for (r, c) in rot.iter_mut().zip(self.rot_centroid.iter()) {
             *r = (*r - *c) / norm;
         }
+        (raw_norm, norm, rot)
+    }
+
+    /// C++ `CompressToCode`.
+    pub fn compress(&mut self, v: &[f32]) -> RabitqData {
+        let (raw_norm, norm, rot) = self.centered(v);
         let mut code = vec![0u8; self.dim / 8];
         let mut sum = 0.0f32;
         for (d, x) in rot.iter().enumerate() {
@@ -402,22 +382,7 @@ impl RabitqStore {
 
     /// C++ `CompressToQuery`.
     pub fn make_query(&self, v: &[f32]) -> RabitqQuery {
-        let src = self.padded(v);
-        let raw_norm: f32 = src.iter().map(|x| x * x).sum();
-        let mut rot = rotate(&src, &self.rom, self.dim);
-        let mut norm: f32 = rot
-            .iter()
-            .zip(self.rot_centroid.iter())
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum();
-        norm = if is_approx_zero(norm) {
-            1.0
-        } else {
-            norm.sqrt()
-        };
-        for (r, c) in rot.iter_mut().zip(self.rot_centroid.iter()) {
-            *r = (*r - *c) / norm;
-        }
+        let (raw_norm, norm, rot) = self.centered(v);
         let mut lower_bound = f32::MAX;
         let mut upper_bound = f32::MIN;
         for x in &rot {
@@ -457,35 +422,11 @@ impl RabitqStore {
         estimate
     }
 
-    fn recover_ip(
-        ip: f32,
-        dim: usize,
-        base_sum: f32,
-        query_sum: f32,
-        lower: f32,
-        delta: f32,
-    ) -> f32 {
-        let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
-        let d = dim as f32;
-        let p1 = inv_sqrt_d * 2.0 * delta * ip;
-        let p2 = inv_sqrt_d * 2.0 * lower * base_sum;
-        let p3 = inv_sqrt_d * delta * query_sum;
-        let p4 = d * inv_sqrt_d * lower;
-        p1 + p2 - p3 - p4
-    }
-
-    fn recover_l2(ip: f32, base_norm: f32, query_norm: f32) -> f32 {
-        let p1 = base_norm * base_norm;
-        let p2 = query_norm * query_norm;
-        let p3 = 2.0 * base_norm * query_norm * ip;
-        p1 + p2 - p3
-    }
-
     /// The RaBitQ distance used by the HNSW graph (smaller is closer).
     pub fn distance(&self, query: &RabitqQuery, index: usize) -> Option<f32> {
         let base = self.data.get(index)?;
         let estimate = Self::ip_estimate(query, &base, self.dim);
-        let ip = Self::recover_ip(
+        let ip = crate::quant::recover_ip(
             estimate,
             self.dim,
             base.sum,
@@ -493,25 +434,20 @@ impl RabitqStore {
             query.lower_bound,
             query.delta,
         );
-        let res = Self::recover_l2(ip / base.error, base.norm, query.norm);
+        let res = crate::quant::recover_l2(ip / base.error, base.norm, query.norm);
         Some(match self.metric {
             Metric::L2 => res,
+            Metric::Ip | Metric::Cos
+                if is_approx_zero(base.raw_norm) || is_approx_zero(query.raw_norm) =>
+            {
+                1.0
+            }
             Metric::Ip => {
-                if is_approx_zero(base.raw_norm) || is_approx_zero(query.raw_norm) {
-                    1.0
-                } else {
-                    1.0 - (query.raw_norm * query.raw_norm + base.raw_norm * base.raw_norm - res)
-                        * 0.5
-                }
+                1.0 - (query.raw_norm * query.raw_norm + base.raw_norm * base.raw_norm - res) * 0.5
             }
             Metric::Cos => {
-                if is_approx_zero(base.raw_norm) || is_approx_zero(query.raw_norm) {
-                    1.0
-                } else {
-                    1.0 - (query.raw_norm * query.raw_norm + base.raw_norm * base.raw_norm - res)
-                        * 0.5
-                        / (query.raw_norm * base.raw_norm)
-                }
+                1.0 - (query.raw_norm * query.raw_norm + base.raw_norm * base.raw_norm - res) * 0.5
+                    / (query.raw_norm * base.raw_norm)
             }
         })
     }

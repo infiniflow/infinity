@@ -194,13 +194,17 @@ pub fn array_type_info(element: Json) -> Json {
     element
 }
 
-/// `DataType::Serialize()`: `{"data_type": <LogicalType>, "type_info"?: …}`.
-pub fn data_type_json(logic_type: i64, type_info: Option<Json>) -> Json {
-    let mut entries = vec![("data_type".to_string(), Json::Int(logic_type))];
-    if let Some(ti) = type_info {
-        entries.push(("type_info".to_string(), ti));
+fn coded_json(key: &str, code: i64, optional_key: &str, optional: Option<Json>) -> Json {
+    let mut entries = vec![(key.to_string(), Json::Int(code))];
+    if let Some(v) = optional {
+        entries.push((optional_key.to_string(), v));
     }
     obj(entries)
+}
+
+/// `DataType::Serialize()`: `{"data_type": <LogicalType>, "type_info"?: …}`.
+pub fn data_type_json(logic_type: i64, type_info: Option<Json>) -> Json {
+    coded_json("data_type", logic_type, "type_info", type_info)
 }
 
 /// A column's `ColumnDef::ToJson()` payload.
@@ -442,7 +446,7 @@ fn as_int(j: &Json) -> Option<i64> {
     }
 }
 
-fn field<'a>(j: &'a Json, name: &str) -> Option<&'a Json> {
+pub fn field<'a>(j: &'a Json, name: &str) -> Option<&'a Json> {
     match j {
         Json::Obj(entries) => entries.iter().find(|(k, _)| k == name).map(|(_, v)| v),
         _ => None,
@@ -780,11 +784,7 @@ pub fn metric_code_of(text: &str) -> i64 {
 /// `value` is `None` for `kNull`/`kEmptyArray`, which write no `value` key;
 /// every other literal type writes exactly one.
 pub fn constant_expr_json(literal_type: i64, value: Option<Json>) -> Json {
-    let mut entries = vec![("type".to_string(), Json::Int(literal_type))];
-    if let Some(v) = value {
-        entries.push(("value".to_string(), v));
-    }
-    obj(entries)
+    coded_json("type", literal_type, "value", value)
 }
 
 /// A `kInteger`/`kDouble`/`kBoolean`/`kString` default, the common cases.
@@ -914,6 +914,15 @@ impl IndexDefValue {
         }
     }
 
+    fn base(kind: &str, index_name: &str, table_name: &str, column: &str) -> Self {
+        Self::new(IndexBaseValue::new(
+            kind,
+            index_name,
+            index_file_name(table_name, index_name),
+            vec![column.to_string()],
+        ))
+    }
+
     fn with(mut self, key: &str, value: Json) -> Self {
         self.extra.push((key.to_string(), value));
         self
@@ -937,18 +946,13 @@ impl IndexDefValue {
         block_size: i64,
         lsg_config: Option<String>,
     ) -> Self {
-        let mut value = Self::new(IndexBaseValue::new(
-            index_type::HNSW,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("build_type", Json::Str(build.to_string()))
-        .with("ef_construction", Json::Int(ef_construction))
-        .with("encode_type", Json::Str(encode.to_string()))
-        .with("M", Json::Int(m))
-        .with("block_size", Json::Int(block_size))
-        .with("metric_type", Json::Str(metric.to_string()));
+        let mut value = Self::base(index_type::HNSW, index_name, table_name, column)
+            .with("build_type", Json::Str(build.to_string()))
+            .with("ef_construction", Json::Int(ef_construction))
+            .with("encode_type", Json::Str(encode.to_string()))
+            .with("M", Json::Int(m))
+            .with("block_size", Json::Int(block_size))
+            .with("metric_type", Json::Str(metric.to_string()));
         if let Some(config) = lsg_config {
             value = value.with("lsg_config", Json::Str(config));
         }
@@ -974,14 +978,9 @@ impl IndexDefValue {
 
     /// `IndexFullText::Serialize()` (`index_full_text_impl.cpp:114-119`).
     pub fn full_text(index_name: &str, table_name: &str, column: &str, analyzer: &str) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::FULLTEXT,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("analyzer", Json::Str(analyzer.to_string()))
-        .with("flag", Json::Int(FULLTEXT_OPTION_FLAG_ALL))
+        Self::base(index_type::FULLTEXT, index_name, table_name, column)
+            .with("analyzer", Json::Str(analyzer.to_string()))
+            .with("flag", Json::Int(FULLTEXT_OPTION_FLAG_ALL))
     }
 
     /// The port's spann record: an `IndexBase` with the build options as
@@ -997,12 +996,7 @@ impl IndexDefValue {
         column: &str,
         options: &[(String, String)],
     ) -> Self {
-        let mut value = Self::new(IndexBaseValue::new(
-            index_type::SPANN,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ));
+        let mut value = Self::base(index_type::SPANN, index_name, table_name, column);
         for (key, option) in options {
             value = value.with(&key.to_ascii_lowercase(), Json::Str(option.clone()));
         }
@@ -1017,17 +1011,12 @@ impl IndexDefValue {
         low_cardinality: bool,
         is_json_index: bool,
     ) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::SECONDARY,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with(
-            "cardinality",
-            Json::Str(if low_cardinality { "low" } else { "high" }.to_string()),
-        )
-        .with("is_json_index", Json::Bool(is_json_index))
+        Self::base(index_type::SECONDARY, index_name, table_name, column)
+            .with(
+                "cardinality",
+                Json::Str(if low_cardinality { "low" } else { "high" }.to_string()),
+            )
+            .with("is_json_index", Json::Bool(is_json_index))
     }
 
     /// `IndexIVF::Serialize()` with **plain** storage, the C++ centroid
@@ -1113,13 +1102,7 @@ impl IndexDefValue {
             ("centroid_option_".to_string(), centroid),
             ("storage_option_".to_string(), storage),
         ]);
-        Self::new(IndexBaseValue::new(
-            index_type::IVF,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("ivf_option", option)
+        Self::base(index_type::IVF, index_name, table_name, column).with("ivf_option", option)
     }
 
     /// `IndexBMP::Serialize()` (`index_bmp_impl.cpp:118-123`).
@@ -1130,26 +1113,16 @@ impl IndexDefValue {
         block_size: i64,
         compress_type: i64,
     ) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::BMP,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("block_size", Json::Int(block_size))
-        .with("compress_type", Json::Int(compress_type))
+        Self::base(index_type::BMP, index_name, table_name, column)
+            .with("block_size", Json::Int(block_size))
+            .with("compress_type", Json::Int(compress_type))
     }
 
     /// `IndexSMVE::Serialize()` (`index_smve_impl.cpp:99-104`).
     pub fn smve(index_name: &str, table_name: &str, column: &str, width: i64, topk: i64) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::SMVE,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("width", Json::Int(width))
-        .with("topk", Json::Int(topk))
+        Self::base(index_type::SMVE, index_name, table_name, column)
+            .with("width", Json::Int(width))
+            .with("topk", Json::Int(topk))
     }
 
     /// `IndexPLAID::Serialize()` (`index_plaid_impl.cpp:133-139`).
@@ -1161,15 +1134,10 @@ impl IndexDefValue {
         n_centroids: i64,
         colbertsar_mode: bool,
     ) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::PLAID,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("nbits", Json::Int(nbits))
-        .with("n_centroids", Json::Int(n_centroids))
-        .with("colbertsar_mode", Json::Bool(colbertsar_mode))
+        Self::base(index_type::PLAID, index_name, table_name, column)
+            .with("nbits", Json::Int(nbits))
+            .with("n_centroids", Json::Int(n_centroids))
+            .with("colbertsar_mode", Json::Bool(colbertsar_mode))
     }
 
     /// `IndexEMVB::Serialize()` (`index_emvb_impl.cpp:128-133`).
@@ -1180,14 +1148,9 @@ impl IndexDefValue {
         pq_subspace_num: i64,
         pq_subspace_bits: i64,
     ) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::EMVB,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("pq_subspace_num", Json::Int(pq_subspace_num))
-        .with("pq_subspace_bits", Json::Int(pq_subspace_bits))
+        Self::base(index_type::EMVB, index_name, table_name, column)
+            .with("pq_subspace_num", Json::Int(pq_subspace_num))
+            .with("pq_subspace_bits", Json::Int(pq_subspace_bits))
     }
 
     /// `IndexDiskAnn::Serialize()` (`index_diskann_impl.cpp:142-151`).
@@ -1203,18 +1166,13 @@ impl IndexDefValue {
         num_pq_chunks: i64,
         num_parts: i64,
     ) -> Self {
-        Self::new(IndexBaseValue::new(
-            index_type::DISKANN,
-            index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
-        .with("metric_type", Json::Str(metric.to_string()))
-        .with("encode_type", Json::Str(encode.to_string()))
-        .with("R", Json::Int(r))
-        .with("L", Json::Int(l))
-        .with("num_pq_chunks", Json::Int(num_pq_chunks))
-        .with("num_parts", Json::Int(num_parts))
+        Self::base(index_type::DISKANN, index_name, table_name, column)
+            .with("metric_type", Json::Str(metric.to_string()))
+            .with("encode_type", Json::Str(encode.to_string()))
+            .with("R", Json::Int(r))
+            .with("L", Json::Int(l))
+            .with("num_pq_chunks", Json::Int(num_pq_chunks))
+            .with("num_parts", Json::Int(num_parts))
     }
 
     /// `IndexSecondaryFunctional::Serialize()`
@@ -1232,12 +1190,12 @@ impl IndexDefValue {
         function_expression: Json,
         low_cardinality: bool,
     ) -> Self {
-        Self::new(IndexBaseValue::new(
+        Self::base(
             index_type::SECONDARY_FUNCTIONAL,
             index_name,
-            index_file_name(table_name, index_name),
-            vec![column.to_string()],
-        ))
+            table_name,
+            column,
+        )
         .with(
             "cardinality",
             Json::Str(if low_cardinality { "low" } else { "high" }.to_string()),

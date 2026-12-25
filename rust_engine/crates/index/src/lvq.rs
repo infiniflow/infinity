@@ -94,97 +94,10 @@ impl std::ops::Deref for MeanVec {
 }
 
 /// A `f64` array window into a mapping that outlives its owner.
-///
-/// The mean vector: `dim` `f64`s, which the chunk stores as those doubles.
-#[derive(Clone)]
-pub struct MappedF64s {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const f64,
-    len: usize,
-}
-
-impl std::fmt::Debug for MappedF64s {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedF64s")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MappedF64s {
-    pub fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Option<Self> {
-        let v: &[f64] = bytemuck::try_cast_slice(bytes).ok()?;
-        Some(Self {
-            _owner: owner,
-            ptr: v.as_ptr(),
-            len: v.len(),
-        })
-    }
-}
-
-#[allow(unsafe_code)]
-impl std::ops::Deref for MappedF64s {
-    type Target = [f64];
-
-    fn deref(&self) -> &[f64] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`; the bytes are
-        // immutable; `ptr`/`len` were checked by `bytemuck`.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for MappedF64s {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedF64s {}
+pub type MappedF64s = crate::mapped::MappedSlice<f64>;
 
 /// An `f32` array window into a mapping that outlives its owner.
-///
-/// `Deref<Target = [f32]>`; the point is that a store loaded from a chunk reads
-/// the matrix and centroid it was trained with instead of decoding them.
-#[derive(Clone)]
-pub struct MappedF32s {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const f32,
-    len: usize,
-}
-
-impl std::fmt::Debug for MappedF32s {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedF32s")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MappedF32s {
-    /// A window over `bytes`, which must be `f32`s inside `owner`'s mapping.
-    /// `None` for a misaligned buffer, which is what `bytemuck` rejects.
-    pub fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Option<Self> {
-        let floats: &[f32] = bytemuck::try_cast_slice(bytes).ok()?;
-        Some(Self {
-            _owner: owner,
-            ptr: floats.as_ptr(),
-            len: floats.len(),
-        })
-    }
-}
-
-#[allow(unsafe_code)]
-impl std::ops::Deref for MappedF32s {
-    type Target = [f32];
-
-    fn deref(&self) -> &[f32] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`; the bytes are
-        // immutable; `ptr`/`len` were checked by `bytemuck`.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for MappedF32s {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedF32s {}
+pub type MappedF32s = crate::mapped::MappedSlice<f32>;
 
 /// RaBitQ's sign bits: one `u8` per eight dimensions.
 ///
@@ -216,11 +129,7 @@ impl CodeBytes {
     }
 
     pub fn mapped(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Self {
-        Self::Mapped(CodeByteWindow {
-            _owner: owner,
-            ptr: bytes.as_ptr(),
-            len: bytes.len(),
-        })
+        Self::Mapped(CodeByteWindow::from_raw(owner, bytes.as_ptr(), bytes.len()))
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -231,40 +140,7 @@ impl CodeBytes {
     }
 }
 
-#[derive(Clone)]
-pub struct CodeByteWindow {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const u8,
-    len: usize,
-}
-
-impl std::fmt::Debug for CodeByteWindow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodeByteWindow")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for CodeByteWindow {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl CodeByteWindow {
-    #[allow(unsafe_code)]
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`, and the bytes
-        // are immutable.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for CodeByteWindow {}
-#[allow(unsafe_code)]
-unsafe impl Sync for CodeByteWindow {}
+pub type CodeByteWindow = crate::mapped::MappedSlice<u8>;
 
 /// An `i8` window into a mapping that outlives the store.
 ///
@@ -272,49 +148,7 @@ unsafe impl Sync for CodeByteWindow {}
 /// reachable, and a chunk file is published by rename rather than written in
 /// place, so the bytes behind `ptr` never change under a reader. `ptr`/`len`
 /// came from `bytemuck` in `CodeMapper::new`.
-#[derive(Clone)]
-pub struct CodeMapper {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const i8,
-    len: usize,
-}
-
-impl std::fmt::Debug for CodeMapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodeMapper")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CodeMapper {
-    /// A window over `bytes`, which must be the mapping `owner` holds.
-    ///
-    /// # Panics
-    ///
-    /// Never: `bytemuck` rejects only a misaligned pointer, and `i8` accepts
-    /// every alignment, so the cast cannot fail.
-    fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[i8]) -> Self {
-        let (ptr, len) = (bytes.as_ptr(), bytes.len());
-        Self {
-            _owner: owner,
-            ptr,
-            len,
-        }
-    }
-
-    #[allow(unsafe_code)]
-    pub fn as_slice(&self) -> &[i8] {
-        // SAFETY: see the type's note - `_owner` is alive for `&self` and the
-        // bytes are immutable.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for CodeMapper {}
-#[allow(unsafe_code)]
-unsafe impl Sync for CodeMapper {}
+pub type CodeMapper = crate::mapped::MappedSlice<i8>;
 
 /// The 16-byte numeric prefix of a record: `scale`, `bias`, `local.0`,
 /// `local.1`, in that order and with no padding - the layout the file uses.
@@ -455,11 +289,7 @@ pub struct LvqStore {
 /// out of the mapping on demand. Holding a `Vec<LvqData>` instead meant 509 MB
 /// of descriptors for 8.34M records - two `Arc` pointers and two length fields
 /// per record, describing data that is already laid out in the file.
-#[derive(Clone, Debug, PartialEq)]
-enum Records {
-    Owned(Vec<LvqData>),
-    Mapped(MappedRecords),
-}
+type Records = crate::mapped::RecordSet<LvqData, MappedRecords>;
 
 /// A loaded store's records: the mapping, plus what is needed to address one.
 #[derive(Clone)]
@@ -487,7 +317,7 @@ impl MappedRecords {
         let prefix = bytes.get(start..start + 16)?;
         let codes = bytes.get(start + 16..start + 16 + self.dim)?;
         let header = HeaderMapper::new(self.owner(), prefix)?;
-        let code = CodeMapper::new(self.owner(), bytemuck::cast_slice(codes));
+        let code = CodeMapper::new(self.owner(), codes)?;
         Some(LvqData {
             header: Header::Mapped(header),
             code: Code::Mapped(code),
@@ -497,10 +327,7 @@ impl MappedRecords {
 
 impl std::fmt::Debug for MappedRecords {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedRecords")
-            .field("n", &self.n)
-            .field("record_size", &self.record_size)
-            .finish_non_exhaustive()
+        crate::mapped::fmt_mapped_records(f, self.n, self.record_size)
     }
 }
 
@@ -510,30 +337,13 @@ impl PartialEq for MappedRecords {
     }
 }
 
-impl Records {
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(v) => v.len(),
-            Self::Mapped(m) => m.n,
-        }
+impl crate::mapped::MappedRecordsSource<LvqData> for MappedRecords {
+    fn mapped_len(&self) -> usize {
+        self.n
     }
 
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn get(&self, index: usize) -> Option<LvqData> {
-        match self {
-            Self::Owned(v) => v.get(index).cloned(),
-            Self::Mapped(m) => m.record(index),
-        }
-    }
-
-    fn as_owned(&self) -> Option<&[LvqData]> {
-        match self {
-            Self::Owned(v) => Some(v),
-            Self::Mapped(_) => None,
-        }
+    fn mapped_record(&self, index: usize) -> Option<LvqData> {
+        self.record(index)
     }
 }
 

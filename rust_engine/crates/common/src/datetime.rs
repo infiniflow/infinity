@@ -106,33 +106,44 @@ fn is_date_valid(year: i32, month: i32, day: i32) -> bool {
     (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month)
 }
 
-/// Proleptic-Gregorian `(y, m, d)` -> days since 1970-01-01.
-pub fn ymd_to_date(year: i32, month: i32, day: i32) -> Option<DateT> {
-    if !is_date_valid(year, month, day) {
-        return None;
-    }
-    let y = year as i64 - i64::from(month <= 2);
+/// Howard Hinnant's `days_from_civil`: proleptic-Gregorian `(y, m, d)` to days since 1970-01-01.
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let mp = i64::from((month + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719_468;
-    Some(DateT::new(days as i32))
+    era * 146097 + doe - 719468
 }
 
-/// Days since 1970-01-01 -> proleptic-Gregorian `(y, m, d)`.
-pub fn date_to_ymd(date: DateT) -> (i32, i32, i32) {
-    let z = i64::from(date.value) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to `(y, m, d)`.
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    ((y + i64::from(m <= 2)) as i32, m as i32, d as i32)
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Proleptic-Gregorian `(y, m, d)` -> days since 1970-01-01.
+pub fn ymd_to_date(year: i32, month: i32, day: i32) -> Option<DateT> {
+    if !is_date_valid(year, month, day) {
+        return None;
+    }
+    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+    Some(DateT::new(days as i32))
+}
+
+/// Days since 1970-01-01 -> proleptic-Gregorian `(y, m, d)`.
+pub fn date_to_ymd(date: DateT) -> (i32, i32, i32) {
+    let (y, m, d) = civil_from_days(i64::from(date.value));
+    (y as i32, m as i32, d as i32)
 }
 fn parse_date_year(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
     let negative_year = bytes.get(*pos) == Some(&b'-');

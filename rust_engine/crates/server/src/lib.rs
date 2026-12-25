@@ -2684,30 +2684,39 @@ fn element_type_name(elem: i32) -> &'static str {
     }
 }
 
+const LOGIC_TYPE_NAMES: [(&str, &str); 24] = [
+    ("Boolean", "BOOLEAN"),
+    ("TinyInt", "TINYINT"),
+    ("SmallInt", "SMALLINT"),
+    ("Integer", "INTEGER"),
+    ("BigInt", "BIGINT"),
+    ("HugeInt", "HUGEINT"),
+    ("Decimal", "DECIMAL"),
+    ("Float", "FLOAT"),
+    ("Double", "DOUBLE"),
+    ("Float16", "FLOAT16"),
+    ("BFloat16", "BFLOAT16"),
+    ("Varchar", "VARCHAR"),
+    ("Embedding", "VARCHAR"),
+    ("Tensor", "VARCHAR"),
+    ("TensorArray", "VARCHAR"),
+    ("Sparse", "VARCHAR"),
+    ("MultiVector", "VARCHAR"),
+    ("Date", "DATE"),
+    ("Time", "TIME"),
+    ("DateTime", "DATETIME"),
+    ("Timestamp", "TIMESTAMP"),
+    ("Interval", "INTERVAL"),
+    ("Array", "ARRAY(VARCHAR)"),
+    ("Json", "JSON"),
+];
+
 /// Renders a scalar `LogicType` back into the engine's SQL type name.
 fn scalar_sql(logic_type: i32) -> String {
-    match logic_type_name(logic_type).as_str() {
-        "Boolean" => "BOOLEAN",
-        "TinyInt" => "TINYINT",
-        "SmallInt" => "SMALLINT",
-        "Integer" => "INTEGER",
-        "BigInt" => "BIGINT",
-        "HugeInt" => "HUGEINT",
-        "Decimal" => "DECIMAL",
-        "Float" => "FLOAT",
-        "Double" => "DOUBLE",
-        "Float16" => "FLOAT16",
-        "BFloat16" => "BFLOAT16",
-        "Date" => "DATE",
-        "Time" => "TIME",
-        "DateTime" => "DATETIME",
-        "Timestamp" => "TIMESTAMP",
-        "Interval" => "INTERVAL",
-        "Array" => "ARRAY(VARCHAR)",
-        "Json" => "JSON",
-        _ => "VARCHAR",
-    }
-    .to_string()
+    LOGIC_TYPE_NAMES
+        .get(logic_type as usize)
+        .map_or("VARCHAR", |&(_, sql)| sql)
+        .to_string()
 }
 
 /// Renders a `(LogicType, PhysicalType)` pair back into the engine's SQL type
@@ -5307,36 +5316,9 @@ fn read_cast_pexpr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
 /// The thrift `LogicType` name for a wire ordinal, i.e. the spelling C++'s
 /// `DataType::ToString()` uses for a cast target (`Varchar`, `Integer`, ...).
 fn logic_type_name(logic: i32) -> String {
-    const NAMES: [&str; 24] = [
-        "Boolean",
-        "TinyInt",
-        "SmallInt",
-        "Integer",
-        "BigInt",
-        "HugeInt",
-        "Decimal",
-        "Float",
-        "Double",
-        "Float16",
-        "BFloat16",
-        "Varchar",
-        "Embedding",
-        "Tensor",
-        "TensorArray",
-        "Sparse",
-        "MultiVector",
-        "Date",
-        "Time",
-        "DateTime",
-        "Timestamp",
-        "Interval",
-        "Array",
-        "Json",
-    ];
-    NAMES
+    LOGIC_TYPE_NAMES
         .get(logic as usize)
-        .copied()
-        .unwrap_or("Varchar")
+        .map_or("Varchar", |&(name, _)| name)
         .to_string()
 }
 

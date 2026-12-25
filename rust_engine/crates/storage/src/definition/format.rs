@@ -801,24 +801,20 @@ pub fn block_dir(db_id: u64, table_id: u64, segment_id: u32, block_id: u16) -> S
 /// outside the engine root entirely. Callers treat that as "not attributable",
 /// never as an error.
 pub fn table_of_path(path: &std::path::Path) -> Option<u64> {
-    for component in path.components() {
-        let text = component.as_os_str().to_str()?;
-        if let Some(id) = text.strip_prefix("tbl_") {
-            // `tbl_12` is a table; `tbl_12_tmp` is not.
-            if let Ok(id) = id.parse::<u64>() {
-                return Some(id);
-            }
-        }
-    }
-    None
+    id_of_path(path, "tbl_")
 }
 
 /// The database a data file belongs to, read from its path. See
 /// [`table_of_path`].
 pub fn db_of_path(path: &std::path::Path) -> Option<u64> {
+    id_of_path(path, "db_")
+}
+
+fn id_of_path(path: &std::path::Path, prefix: &str) -> Option<u64> {
     for component in path.components() {
         let text = component.as_os_str().to_str()?;
-        if let Some(id) = text.strip_prefix("db_") {
+        if let Some(id) = text.strip_prefix(prefix) {
+            // `tbl_12` is a table; `tbl_12_tmp` is not.
             if let Ok(id) = id.parse::<u64>() {
                 return Some(id);
             }
@@ -1383,17 +1379,6 @@ fn split_body_at(raw: &[u8], cap_bytes: usize) -> ColumnBody {
 // Date/time text -> wire/disk integers
 // ---------------------------------------------------------------------------
 
-/// Days from 1970-01-01 for a proleptic-Gregorian civil date (Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
 /// Parses `YYYY-MM-DD` (or `YYYY/MM/DD`) into days since the epoch — the
 /// `ColumnDate`/`ColumnDateTime` integer form.
 pub fn date_to_days(s: &str) -> Option<i32> {
@@ -1401,7 +1386,7 @@ pub fn date_to_days(s: &str) -> Option<i32> {
     let y: i64 = it.next()?.parse().ok()?;
     let m: i64 = it.next()?.parse().ok()?;
     let d: i64 = it.next()?.parse().ok()?;
-    i32::try_from(days_from_civil(y, m, d)).ok()
+    i32::try_from(common::datetime::days_from_civil(y, m, d)).ok()
 }
 
 /// Parses `HH:MM:SS` into seconds since midnight — the `ColumnTime` form.
@@ -1422,17 +1407,7 @@ pub fn datetime_to_pair(s: &str) -> Option<(i32, i32)> {
 
 /// Formats epoch days as `YYYY-MM-DD` (the inverse of [`date_to_days`]).
 pub fn days_to_date(days: i32) -> String {
-    // Hinnant's `civil_from_days`.
-    let z = i64::from(days) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let (y, m, d) = common::datetime::civil_from_days(i64::from(days));
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -1496,12 +1471,7 @@ pub fn parse_flat(s: &str) -> Vec<f64> {
         .collect()
 }
 
-/// Parses a tensor rendering into its vectors (`[[1,2],[3,4]]` → two).
-pub fn parse_nested_f64(cell: &str) -> Vec<Vec<f64>> {
-    let content = strip_one_bracket(cell);
-    if content.trim().is_empty() {
-        return Vec::new();
-    }
+fn parse_group(content: &str) -> Vec<Vec<f64>> {
     if !content.contains('[') {
         return vec![parse_flat(content)];
     }
@@ -1509,6 +1479,15 @@ pub fn parse_nested_f64(cell: &str) -> Vec<Vec<f64>> {
         .iter()
         .map(|seg| parse_flat(strip_one_bracket(seg)))
         .collect()
+}
+
+/// Parses a tensor rendering into its vectors (`[[1,2],[3,4]]` → two).
+pub fn parse_nested_f64(cell: &str) -> Vec<Vec<f64>> {
+    let content = strip_one_bracket(cell);
+    if content.trim().is_empty() {
+        return Vec::new();
+    }
+    parse_group(content)
 }
 
 /// Parses a `TENSORARRAY` rendering into tensors of vectors.
@@ -1519,16 +1498,7 @@ pub fn parse_tensorarray_f64(cell: &str) -> Vec<Vec<Vec<f64>>> {
     }
     split_top_level(content)
         .iter()
-        .map(|tensor| {
-            let tc = strip_one_bracket(tensor);
-            if !tc.contains('[') {
-                return vec![parse_flat(tc)];
-            }
-            split_top_level(tc)
-                .iter()
-                .map(|seg| parse_flat(strip_one_bracket(seg)))
-                .collect()
-        })
+        .map(|tensor| parse_group(strip_one_bracket(tensor)))
         .collect()
 }
 
@@ -1782,6 +1752,27 @@ pub fn pack_column_with_layout(
     pack_column_with_coverage(column_type, layout, slots, capacity, None)
 }
 
+fn pack_fixed_slots(
+    slots: &[Option<&[u8]>],
+    width: usize,
+    valid: &mut Vec<bool>,
+) -> Result<Vec<u8>, FormatError> {
+    let err = || FormatError::Truncated {
+        need: 0,
+        got: slots.len(),
+    };
+    let mut data = Vec::with_capacity(slots.len() * width);
+    for v in slots {
+        valid.push(v.is_some());
+        match v {
+            Some(bytes) if bytes.len() == width => data.extend_from_slice(bytes),
+            Some(_) => return Err(err()), // wrong slot encoding
+            None => data.resize(data.len() + width, 0),
+        }
+    }
+    Ok(data)
+}
+
 /// [`pack_column_with_layout`] with an explicit null-bitmap coverage; see
 /// [`ColumnBody::build_with`].
 pub fn pack_column_with_coverage(
@@ -1835,15 +1826,7 @@ pub fn pack_column_with_coverage(
             ))
         }
         ColumnLayout::Fixed(width) => {
-            let mut data = Vec::with_capacity(slots.len() * width);
-            for v in slots {
-                valid.push(v.is_some());
-                match v {
-                    Some(bytes) if bytes.len() == width => data.extend_from_slice(bytes),
-                    Some(_) => return Err(err()), // wrong slot encoding
-                    None => data.extend_from_slice(&vec![0u8; width]),
-                }
-            }
+            let data = pack_fixed_slots(slots, width, &mut valid)?;
             Ok((
                 ColumnBody::build_with(capacity, width, &data, &valid, bitmap_bits)?,
                 Vec::new(),
@@ -1875,15 +1858,7 @@ pub fn pack_column_with_coverage(
             // Tensor / Sparse and friends: the caller has already built the
             // count/offset slots and the outline, so the slots are copied
             // verbatim and no outline is produced here.
-            let mut data = Vec::with_capacity(slots.len() * width);
-            for v in slots {
-                valid.push(v.is_some());
-                match v {
-                    Some(bytes) if bytes.len() == width => data.extend_from_slice(bytes),
-                    Some(_) => return Err(err()),
-                    None => data.extend_from_slice(&vec![0u8; width]),
-                }
-            }
+            let data = pack_fixed_slots(slots, width, &mut valid)?;
             Ok((
                 ColumnBody::build_with(capacity, width, &data, &valid, bitmap_bits)?,
                 Vec::new(),
