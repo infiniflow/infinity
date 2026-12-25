@@ -692,11 +692,7 @@ impl EmvbPqIndex {
         };
         let mut hits =
             view.search_filtered(query, k, index::emvb::EmvbSearchOptions::for_topk(k), keep);
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut hits);
         // The view returns segment offsets; callers index by dense document id.
         if self
             .doc_segment_offsets

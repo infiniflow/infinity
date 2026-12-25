@@ -603,11 +603,7 @@ impl Engine {
         Ok(rollback)
     }
 
-    pub(crate) fn import_gate(&self, table: &str) -> Arc<tokio::sync::RwLock<()>> {
-        let key = self.table_key(table);
-        let mut gates = self.import_gates.lock().unwrap();
-        Arc::clone(gates.entry(key).or_default())
-    }
+    table_gate_accessor!(import_gate, import_gates, tokio::sync::RwLock<()>);
 
     /// Marks `table` as having an `IMPORT` in flight until the guard drops.
     ///

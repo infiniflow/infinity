@@ -78,11 +78,7 @@ impl MultiVectorIndex {
         let mut scored: Vec<(usize, f32)> = (0..self.docs.len())
             .map(|d| (d, self.maxsim(query, d, inner_topn)))
             .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut scored);
         scored.truncate(k);
         scored
     }
@@ -104,11 +100,7 @@ pub fn merge_topk(per_segment: Vec<Vec<(usize, f32)>>, k: usize) -> Vec<(usize, 
         }
     }
     let mut out: Vec<(usize, f32)> = best.into_iter().collect();
-    out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    common::utility::sort_desc_then_id(&mut out);
     out.truncate(k);
     out
 }
@@ -256,11 +248,7 @@ impl PqCodebook {
             }
             scored.push((d, total));
         }
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut scored);
         scored.truncate(n_candidates);
         scored.into_iter().map(|(d, _)| d).collect()
     }

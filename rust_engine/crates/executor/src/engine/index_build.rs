@@ -4889,13 +4889,9 @@ impl Engine {
             .sum()
     }
 
-    /// The engine-wide index-tail total: one atomic load. It is what the quota
-    /// compares against, and it never takes the table lock or an index lock.
-    pub(crate) fn memindex_bytes(&self) -> usize {
-        self.context
-            .memindex_total
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    // The engine-wide index-tail total: one atomic load. It is what the quota
+    // compares against, and it never takes the table lock or an index lock.
+    context_load_scalar!(memindex_bytes, memindex_total, usize);
 
     /// Cardinality of one index: BOOL/JSON are always low; other indexes use
     /// their own `CARDINALITY` option, never a sibling's.
@@ -7816,11 +7812,7 @@ impl Engine {
         self.recompute_memindex_total();
     }
 
-    pub(crate) fn memindex_capacity(&self) -> usize {
-        self.context
-            .memindex_capacity
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    context_load_scalar!(memindex_capacity, memindex_capacity, usize);
 
     /// C++ `AppendMemIndex`: after a write batch, dump every HNSW memory
     /// segment that has reached `mem_index_capacity` rows. This is the row

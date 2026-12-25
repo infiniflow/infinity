@@ -204,11 +204,7 @@ fn sorted_centroid_ids(
     nprobe: usize,
     count: usize,
 ) -> Vec<usize> {
-    centroids.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    common::utility::sort_desc_then_id(&mut centroids);
     centroids
         .into_iter()
         .take(nprobe.clamp(1, count))
@@ -217,11 +213,7 @@ fn sorted_centroid_ids(
 }
 
 fn finish_candidate_offsets(mut hits: Vec<(u32, f32)>, k: usize) -> Vec<u32> {
-    hits.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    common::utility::sort_desc_then_id(&mut hits);
     hits.truncate(k);
     hits.into_iter().map(|(offset, _)| offset).collect()
 }
@@ -983,11 +975,7 @@ impl IvfPqIndex {
         let mut centroids: Vec<(usize, f32)> = (0..self.centroid_count)
             .map(|c| (c, self.score_centroid(query, c, metric)))
             .collect();
-        centroids.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut centroids);
         let query_l2: f32 = query.iter().map(|x| x * x).sum();
         let query_table = self.ip_table(query);
         let mut hits: Vec<(u32, f32)> = Vec::new();
@@ -1046,11 +1034,7 @@ impl IvfPqIndex {
                 hits.push((*offset, score));
             }
         }
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut hits);
         hits.truncate(k);
         hits.into_iter().map(|(offset, _)| offset).collect()
     }

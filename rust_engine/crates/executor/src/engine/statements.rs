@@ -15,11 +15,7 @@
 use super::*;
 
 fn sort_scored_desc<T: Ord>(scored: &mut [(T, f64)]) {
-    scored.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    common::utility::sort_desc_then_id(scored);
 }
 use crate::engine::pg_compat::materialization;
 
@@ -3264,12 +3260,7 @@ fn is_tensor_kind(m: &MatchClause) -> bool {
 }
 
 fn match_option_value(params: &str, name: &str) -> Option<String> {
-    params.split(';').find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        k.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| v.trim().to_string())
-    })
+    common::utility::option_value(params, name, &[';'], true)
 }
 
 fn multivector_index_usable(
@@ -3997,6 +3988,16 @@ struct TextQueryArgs<'a> {
     naive_scan: bool,
 }
 
+/// A closure that turns a captured catalog batch into a typed WAL command.
+pub(crate) trait DdlWalBuilder:
+    FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd> + Send + 'static
+{
+}
+impl<T> DdlWalBuilder for T where
+    T: FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd> + Send + 'static
+{
+}
+
 /// Turns a captured catalog batch into the typed WAL command of a DDL.
 type DdlTypedBuilder =
     Box<dyn FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd> + Send>;
@@ -4014,16 +4015,6 @@ async fn insert_hnsw_text_batch(
             let rows: Vec<(u64, &Vec<f32>)> = pending.iter().map(|(s, v)| (*s, v)).collect();
             crate::hnsw_mem::HnswIndexInMem::insert_batch(mem, &rows, workers).await;
         }
-    }
-}
-
-fn fill_stored_row_defaults(cells: &mut Vec<Value>, defaults: &[Option<String>]) {
-    while cells.len() < defaults.len() {
-        let i = cells.len();
-        cells.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-            Some(d) => Value::from_literal(&default_literal(d)),
-            None => Value::Null,
-        });
     }
 }
 
@@ -5251,16 +5242,12 @@ impl Engine {
         Some(allocator)
     }
 
-    /// The gate a transaction's bottom half holds for `table`.
-    ///
-    /// `BottomExecutor` gives the reference the same shape with a thread pool
-    /// sharded by table id: two transactions of one table take their bottom
-    /// turn in order, transactions of different tables overlap.
-    pub(crate) fn bottom_gate(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let key = self.table_key(table);
-        let mut gates = self.bottom_gates.lock().unwrap();
-        Arc::clone(gates.entry(key).or_default())
-    }
+    // The gate a transaction's bottom half holds for `table`.
+    //
+    // `BottomExecutor` gives the reference the same shape with a thread pool
+    // sharded by table id: two transactions of one table take their bottom
+    // turn in order, transactions of different tables overlap.
+    table_gate_accessor!(bottom_gate, bottom_gates, tokio::sync::Mutex<()>);
 
     /// The live-row count, using the incremental counter when available.
     pub(crate) fn live_row_count(&self, table: &str) -> Result<usize> {
@@ -6333,20 +6320,7 @@ impl Engine {
         let len = rows.len().min(rendered.len());
         self.publish_chunks(table, len, seq_at, also, |k| {
             let (row, ren) = (&rows[k], &rendered[k]);
-            let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
-            for (i, lit) in row.iter().enumerate() {
-                let ty = types.get(i);
-                let ren_str = ren.get(i).map(|s| s.as_str()).unwrap_or("");
-                values.push(crate::engine::state::literal_cell_value(lit, ren_str, ty)?);
-            }
-            while values.len() < defaults.len() {
-                let i = values.len();
-                values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                    Some(d) => Value::from_literal(&default_literal(d)),
-                    None => Value::Null,
-                });
-            }
-            Ok(values)
+            crate::engine::state::literal_row_values(row, ren, &types, &defaults)
         })
     }
 
@@ -6425,9 +6399,7 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
-            + Send
-            + 'static,
+        typed_builder: impl DdlWalBuilder,
     ) -> Result<T>
     where
         T: Send + 'static,
@@ -6446,9 +6418,7 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
-            + Send
-            + 'static,
+        typed_builder: impl DdlWalBuilder,
         after_commit: impl FnOnce(&Engine, &T) + Send + 'static,
     ) -> Result<T>
     where
@@ -6462,9 +6432,7 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
-            + Send
-            + 'static,
+        typed_builder: impl DdlWalBuilder,
         check_noop: bool,
     ) -> Result<T>
     where
@@ -6478,9 +6446,7 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
-            + Send
-            + 'static,
+        typed_builder: impl DdlWalBuilder,
         check_noop: bool,
         after_commit: Option<A>,
     ) -> Result<T>
@@ -9952,14 +9918,7 @@ impl Engine {
             let tables = self.tables.lock().unwrap();
             match tables.get(&tkey) {
                 Some(entry) if !entry.text.is_empty() => {
-                    let by_id: std::collections::HashMap<u64, String> = self
-                        .storage
-                        .catalog
-                        .indexes_of_table(&self.qualified_table(table))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|im| (im.id, im.column))
-                        .collect();
+                    let by_id = self.index_column_map(table);
                     (
                         entry
                             .text
@@ -12259,7 +12218,7 @@ impl Engine {
                 cells.push(self.decode_cell(table, types, at, cell.as_ref())?);
             }
         }
-        fill_stored_row_defaults(&mut cells, defaults);
+        crate::engine::state::fill_row_defaults(&mut cells, defaults);
         Ok(cells)
     }
 
@@ -12278,7 +12237,7 @@ impl Engine {
             let at = cells.len();
             cells.push(self.decode_cell(table, types, at, cell.as_ref())?);
         }
-        fill_stored_row_defaults(&mut cells, defaults);
+        crate::engine::state::fill_row_defaults(&mut cells, defaults);
         Ok(cells)
     }
 
@@ -12634,14 +12593,10 @@ impl Engine {
         Some(len)
     }
 
-    /// Configured byte budget of the in-memory index buffers: the reference's
-    /// `[buffer] buffer_manager_size` when the config sets it, the built-in
-    /// 8 GiB when it does not (`Engine::set_buffer_budget`).
-    pub fn buffer_memory_limit(&self) -> usize {
-        self.context
-            .buffer_budget
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    // Configured byte budget of the in-memory index buffers: the reference's
+    // `[buffer] buffer_manager_size` when the config sets it, the built-in
+    // 8 GiB when it does not (`Engine::set_buffer_budget`).
+    context_load_scalar!(buffer_memory_limit, buffer_budget, usize);
 
     /// Begins a table restore that is only applied by
     /// [`PendingRestore::commit`].
@@ -17360,11 +17315,7 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub(crate) fn query_count(&self) -> u64 {
-        self.context
-            .query_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    context_load_scalar!(query_count, query_count, u64);
 
     /// One session variable's value; the names come from
     /// `PhysicalShow::ExecuteShowSessionVariable`. `None` for a variable the
@@ -17762,14 +17713,7 @@ impl Engine {
         // is taken after it everywhere (see `dml::batch_gate`).
         // The stats name the column each index was built on, so the id-keyed
         // registry is joined with the catalog once.
-        let by_id: std::collections::HashMap<u64, String> = self
-            .storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|im| (im.id, im.column))
-            .collect();
+        let by_id = self.index_column_map(table);
         let handles: Vec<(String, SharedTextIndex)> = {
             let tables = self.tables.lock().unwrap();
             match tables.get(&key) {
@@ -18603,9 +18547,5 @@ fn set_fusion_score(values: &mut [Value], columns: &[String], score: f64, sim: f
 }
 
 fn fusion_param(params: &str, key: &str) -> Option<String> {
-    params
-        .split(';')
-        .filter_map(|p| p.split_once('='))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-        .map(|(_, v)| v.trim().to_string())
+    common::utility::option_value(params, key, &[';'], true)
 }

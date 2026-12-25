@@ -1415,22 +1415,14 @@ impl Engine {
         storage::mapped::release_mapped_pages(usize::MAX);
     }
 
-    /// The checkpoint itself, without the mode gate: [`Self::cleanup`] runs it
-    /// on a read-only replica too, where the reference's cleanup task is
-    /// allowed (`background_process_impl.cpp:109`).
-    /// Bytes of appended-but-unsealed rows the writer may hold.
-    pub(crate) fn pending_budget(&self) -> usize {
-        self.context
-            .pending_budget
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    // The checkpoint itself, without the mode gate: [`Self::cleanup`] runs it
+    // on a read-only replica too, where the reference's cleanup task is
+    // allowed (`background_process_impl.cpp:109`).
+    // Bytes of appended-but-unsealed rows the writer may hold.
+    context_load_scalar!(pending_budget, pending_budget, usize);
 
-    /// `[storage]`-style knob for [`Self::pending_budget`].
-    pub fn set_pending_budget(&self, bytes: usize) {
-        self.context
-            .pending_budget
-            .store(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
+    // `[storage]`-style knob for [`Self::pending_budget`].
+    context_store_scalar!(set_pending_budget, pending_budget, usize);
 
     /// Checkpoints when the table's append buffer passes its budget.
     ///

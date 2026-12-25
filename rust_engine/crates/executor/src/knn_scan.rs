@@ -48,12 +48,7 @@ pub(crate) struct KnnScanOptions {
 /// `WITH (k=v, k=v)` clause, which the server also forwards to `with_opts`.
 /// Splitting on both separators is what lets `threshold=…` survive the second.
 fn option(opts: &str, name: &str) -> Option<String> {
-    opts.split([';', ',']).find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        k.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| v.trim().to_string())
-    })
+    common::utility::option_value(opts, name, &[';', ','], true)
 }
 
 impl KnnScanOptions {

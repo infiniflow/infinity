@@ -57,6 +57,35 @@ pub fn sparse_ip(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
     dot
 }
 
+/// Sorts `(id, score)` hits descending by score, ascending by id on ties.
+pub fn sort_desc_then_id<K: Ord, S: PartialOrd>(items: &mut [(K, S)]) {
+    items.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+}
+
+/// Reads one `key=value` option out of a `;`/`,`-separated string.
+pub fn option_value(
+    params: &str,
+    key: &str,
+    separators: &[char],
+    keep_empty: bool,
+) -> Option<String> {
+    let raw = params.split(separators).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| v.trim().to_string())
+    });
+    if keep_empty {
+        raw
+    } else {
+        raw.filter(|v| !v.is_empty())
+    }
+}
+
 #[cfg(test)]
 #[path = "mod_tests_ut.rs"]
 mod tests;

@@ -1692,19 +1692,7 @@ pub(crate) fn literal_rows_to_values(
     let mut out = Vec::with_capacity(rows.len());
     for (k, row) in rows.iter().enumerate() {
         let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
-        let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
-        for (i, lit) in row.iter().enumerate() {
-            let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
-            values.push(literal_cell_value(lit, ren_str, types.get(i))?);
-        }
-        while values.len() < defaults.len() {
-            let i = values.len();
-            values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                Some(d) => Value::from_literal(&default_literal(d)),
-                None => Value::Null,
-            });
-        }
-        out.push(values);
+        out.push(literal_row_values(row, ren, types, defaults)?);
     }
     Ok(out)
 }
@@ -2655,6 +2643,38 @@ pub(crate) fn validate_sparse_literal(type_text: &str, lit: &str) -> Result<()> 
 }
 
 /// Reconstructs a `Literal` from a stored default's text form.
+/// The `Value` for a column's default at `i`, or NULL when it has none.
+pub(crate) fn default_value_at(defaults: &[Option<String>], i: usize) -> Value {
+    match defaults.get(i).and_then(|d| d.as_deref()) {
+        Some(d) => Value::from_literal(&default_literal(d)),
+        None => Value::Null,
+    }
+}
+
+/// Appends the missing trailing defaults to an already converted row.
+pub(crate) fn fill_row_defaults(cells: &mut Vec<Value>, defaults: &[Option<String>]) {
+    while cells.len() < defaults.len() {
+        let i = cells.len();
+        cells.push(default_value_at(defaults, i));
+    }
+}
+
+/// Converts one aligned literal row and appends its trailing defaults.
+pub(crate) fn literal_row_values(
+    row: &[Literal],
+    rendered: &[String],
+    types: &[String],
+    defaults: &[Option<String>],
+) -> Result<Vec<Value>> {
+    let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
+    for (i, lit) in row.iter().enumerate() {
+        let ren_str = rendered.get(i).map(String::as_str).unwrap_or("");
+        values.push(literal_cell_value(lit, ren_str, types.get(i))?);
+    }
+    fill_row_defaults(&mut values, defaults);
+    Ok(values)
+}
+
 pub(crate) fn default_literal(s: &str) -> Literal {
     if s.eq_ignore_ascii_case("NULL") {
         Literal::Null
@@ -6245,11 +6265,7 @@ fn plaid_search_hits(
 }
 
 fn sort_topk_hits(mut hits: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
-    hits.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    common::utility::sort_desc_then_id(&mut hits);
     hits.truncate(k);
     hits
 }
@@ -13678,12 +13694,7 @@ pub(crate) fn parse_topn_param(p: &str) -> Option<usize> {
 /// (`'topn=10;default_field=body'`). The key is matched case-insensitively and
 /// the value is trimmed, as every other option reader in this module does.
 pub(crate) fn search_option(params: &str, key: &str) -> Option<String> {
-    params
-        .split(';')
-        .filter_map(|p| p.split_once('='))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-        .map(|(_, v)| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    common::utility::option_value(params, key, &[';'], false)
 }
 
 /// Widens a vector score input to the `f64` arithmetic the metric uses.

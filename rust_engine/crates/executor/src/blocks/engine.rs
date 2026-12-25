@@ -2654,10 +2654,7 @@ impl Engine {
     }
 
     fn mirror_default_cell(defaults: &[Option<String>], i: usize) -> String {
-        match defaults.get(i).and_then(|d| d.as_deref()) {
-            Some(d) => mirror_cell_text(&Value::from_literal(&default_literal(d))),
-            None => mirror_cell_text(&Value::Null),
-        }
+        mirror_cell_text(&crate::engine::state::default_value_at(defaults, i))
     }
 
     fn mirror_fold_candidates(
@@ -4165,19 +4162,11 @@ impl Engine {
     /// rows go back to the tail and the next checkpoint publishes them.
     pub(crate) const SPANN_DIRTY_BUDGET: usize = 512 << 20;
 
-    /// [`Self::SPANN_PAGE_BUDGET`], as the running engine holds it.
-    pub(crate) fn spann_page_budget(&self) -> usize {
-        self.context
-            .spann_page_budget
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    // [`Self::SPANN_PAGE_BUDGET`], as the running engine holds it.
+    context_load_scalar!(spann_page_budget, spann_page_budget, usize);
 
-    /// [`Self::SPANN_DIRTY_BUDGET`], as the running engine holds it.
-    pub(crate) fn spann_dirty_budget(&self) -> usize {
-        self.context
-            .spann_dirty_budget
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
+    // [`Self::SPANN_DIRTY_BUDGET`], as the running engine holds it.
+    context_load_scalar!(spann_dirty_budget, spann_dirty_budget, usize);
 
     /// Publishes one index's chunks for the dump transaction that sealed it:
     /// every record it writes carries that transaction's commit ts.

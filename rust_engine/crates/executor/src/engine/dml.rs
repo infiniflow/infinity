@@ -532,22 +532,18 @@ impl Engine {
         self.load_deletes(table).1
     }
 
-    /// The write gate of `table` (see [`Self::batch_locks`]).
-    ///
-    /// **Lock order.** A writer takes `batch_gate(table)` → `tables` → the
-    /// column's index lock. A query takes the index's *read* guard first and
-    /// then `tables` (it fetches its hit rows while that guard is alive, see
-    /// `text_index_for`), i.e. the opposite pair. The two cannot cycle because
-    /// **no site acquires an index lock while it holds `tables`**: every one
-    /// clones the `Arc` out of the map and drops the guard before locking the
-    /// index. Keep that invariant when touching any `tables.lock()` block;
-    /// `concurrent_insert_query_seal_and_optimize_do_not_deadlock` fails instead
-    /// of hanging when it is broken.
-    pub(crate) fn batch_gate(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let key = self.table_key(table);
-        let mut gates = self.batch_locks.lock().unwrap();
-        Arc::clone(gates.entry(key).or_default())
-    }
+    // The write gate of `table` (see [`Self::batch_locks`]).
+    //
+    // **Lock order.** A writer takes `batch_gate(table)` → `tables` → the
+    // column's index lock. A query takes the index's *read* guard first and
+    // then `tables` (it fetches its hit rows while that guard is alive, see
+    // `text_index_for`), i.e. the opposite pair. The two cannot cycle because
+    // **no site acquires an index lock while it holds `tables`**: every one
+    // clones the `Arc` out of the map and drops the guard before locking the
+    // index. Keep that invariant when touching any `tables.lock()` block;
+    // `concurrent_insert_query_seal_and_optimize_do_not_deadlock` fails instead
+    // of hanging when it is broken.
+    table_gate_accessor!(batch_gate, batch_locks, tokio::sync::Mutex<()>);
 
     /// `INSERT INTO t [(cols)] SELECT …`: evaluates the query through the
     /// normal SELECT path, maps its columns onto the target schema (by the
@@ -1805,14 +1801,10 @@ impl Engine {
         Ok(())
     }
 
-    /// `[storage] flush_dumps_mem_index`: whether `FLUSH DATA` also dumps every
-    /// memory index (see `Engine::flush_storage`). Off by default, like the
-    /// reference.
-    pub fn set_flush_dumps_mem_index(&self, on: bool) {
-        self.context
-            .flush_dumps_mem_index
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
+    // `[storage] flush_dumps_mem_index`: whether `FLUSH DATA` also dumps every
+    // memory index (see `Engine::flush_storage`). Off by default, like the
+    // reference.
+    context_store_scalar!(set_flush_dumps_mem_index, flush_dumps_mem_index, bool);
 
     /// Whether in-place `UPDATE` of columns no index reads is enabled
     /// (`SET CONFIG patch_update on`). Off by default: the existing delete +
@@ -2403,14 +2395,7 @@ impl Engine {
         // the table: the reference keys `MemIndex` by `(index_id, segment)`,
         // so a segment's rows never enter another segment's graph.
         let segment = (seq >> 32) as u32;
-        let by_id: std::collections::HashMap<u64, String> = self
-            .storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|im| (im.id, im.column))
-            .collect();
+        let by_id = self.index_column_map(table);
         let mut out: Vec<(
             u64,
             String,
@@ -2696,7 +2681,7 @@ impl Engine {
     ///
     /// The in-memory registries are keyed by index id, so a hook that walks one
     /// needs the column each id was built on to find its cell.
-    fn index_column_map(&self, table: &str) -> std::collections::HashMap<u64, String> {
+    pub(crate) fn index_column_map(&self, table: &str) -> std::collections::HashMap<u64, String> {
         self.storage
             .catalog
             .indexes_of_table(&self.qualified_table(table))
@@ -4265,20 +4250,16 @@ impl Engine {
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Builds the **first** chunk of a spann segment on the background task
-    /// instead of the checkpoint.
-    ///
-    /// Off by default: a synchronous build makes the index readable as soon as
-    /// the statement returns. An asynchronous one returns immediately, keeps
-    /// answering from the memory tree (or the exact scan), and publishes the
-    /// chain when `SpannRebuildTask` finishes (its progress is
-    /// `spann_build_progress` in `SHOW INDEX`). A checkpoint's delta stays
-    /// inline either way - it is the new rows, not a rebuild.
-    pub fn set_spann_async_build(&self, async_build: bool) {
-        self.context
-            .spann_async_build
-            .store(async_build, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Builds the **first** chunk of a spann segment on the background task
+    // instead of the checkpoint.
+    //
+    // Off by default: a synchronous build makes the index readable as soon as
+    // the statement returns. An asynchronous one returns immediately, keeps
+    // answering from the memory tree (or the exact scan), and publishes the
+    // chain when `SpannRebuildTask` finishes (its progress is
+    // `spann_build_progress` in `SHOW INDEX`). A checkpoint's delta stays
+    // inline either way - it is the new rows, not a rebuild.
+    context_store_scalar!(set_spann_async_build, spann_async_build, bool);
 
     /// Sets the two byte budgets a delta checkpoint's `PageTree` runs under:
     /// cached clean pages, and the dirty pages that are the delta itself.
@@ -4297,14 +4278,10 @@ impl Engine {
             .store(dirty_bytes.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Sets `[storage] mem_index_capacity` (rows). The reference dumps an
-    /// in-memory index as soon as it holds this many rows; `0` disables the
-    /// row trigger.
-    pub fn set_memindex_capacity(&self, rows: usize) {
-        self.context
-            .memindex_capacity
-            .store(rows, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Sets `[storage] mem_index_capacity` (rows). The reference dumps an
+    // in-memory index as soon as it holds this many rows; `0` disables the
+    // row trigger.
+    context_store_scalar!(set_memindex_capacity, memindex_capacity, usize);
 
     /// `SET VARIABLE <name> <value>` at `scope`.
     ///

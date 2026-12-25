@@ -41,7 +41,6 @@
 //! Uses the crate's own JSON (`expression::json`) — the workspace
 //! does not depend on `serde_json`.
 
-use crate::engine::state::default_literal;
 use crate::Value;
 use expression::json::{extract, parse, Json};
 use storage::wal::ddl_def::{
@@ -1045,10 +1044,7 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
             // they get the default cell the schema now has (the mirror writes
             // it when the block is).
             let added: Vec<Value> = (first..meta.columns.len())
-                .map(|i| match meta.defaults.get(i).and_then(|d| d.as_deref()) {
-                    Some(d) => Value::from_literal(&default_literal(d)),
-                    None => Value::Null,
-                })
+                .map(|i| crate::engine::state::default_value_at(&meta.defaults, i))
                 .collect();
             // Keyed by the ids the replayed DDL created, not by position.
             let added_ids: Vec<u64> = meta.ids.iter().copied().skip(first).collect();
