@@ -401,6 +401,13 @@ fn validate_tensor_groups(lit: &str, dim: usize, embedding: bool) -> Result<()> 
     Ok(())
 }
 
+fn truncate_number_token(num: &str) -> String {
+    match num.parse::<f64>() {
+        Ok(f) => (f.round() as i64).to_string(),
+        Err(_) => num.to_string(),
+    }
+}
+
 /// Truncates every numeric token in `s` to an integer.
 pub(crate) fn truncate_numbers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -411,19 +418,13 @@ pub(crate) fn truncate_numbers(s: &str) -> String {
             continue;
         }
         if !num.is_empty() {
-            match num.parse::<f64>() {
-                Ok(f) => out.push_str(&(f.round() as i64).to_string()),
-                Err(_) => out.push_str(&num),
-            }
+            out.push_str(&truncate_number_token(&num));
             num.clear();
         }
         out.push(c);
     }
     if !num.is_empty() {
-        match num.parse::<f64>() {
-            Ok(f) => out.push_str(&(f.round() as i64).to_string()),
-            Err(_) => out.push_str(&num),
-        }
+        out.push_str(&truncate_number_token(&num));
     }
     out
 }
@@ -568,32 +569,39 @@ pub(crate) fn literal_to_block_value(
         .or_else(|| literal_embedding_block_value(lit, lt, declared))
 }
 
-fn literal_bool_value(
-    lit: &Literal,
-    lt: &::common::LogicalType,
-) -> Option<storage::data_block::BlockValue> {
-    use ::common::LogicalType as LT;
-    use storage::data_block::BlockValue;
+macro_rules! literal_value_fn {
+    ($name:ident, $lit:ident, $lt:ident, $body:expr) => {
+        fn $name(
+            $lit: &Literal,
+            $lt: &::common::LogicalType,
+        ) -> Option<storage::data_block::BlockValue> {
+            use ::common::LogicalType as LT;
+            use storage::data_block::BlockValue;
+            Some($body)
+        }
+    };
+}
+
+literal_value_fn!(
+    literal_bool_value,
+    lit,
+    lt,
     match (lt, lit) {
-        (LT::Boolean, Literal::Int(i)) => Some(BlockValue::Bool(*i != 0)),
-        (LT::Boolean, Literal::Str(s)) => Some(BlockValue::Bool(match s.trim() {
+        (LT::Boolean, Literal::Int(i)) => BlockValue::Bool(*i != 0),
+        (LT::Boolean, Literal::Str(s)) => BlockValue::Bool(match s.trim() {
             "true" | "1" => true,
             "false" | "0" => false,
             _ => return None,
-        })),
-        _ => None,
+        }),
+        _ => return None,
     }
-}
+);
 
-fn literal_integer_value(
-    lit: &Literal,
-    lt: &::common::LogicalType,
-) -> Option<storage::data_block::BlockValue> {
-    use ::common::LogicalType as LT;
-    use storage::data_block::BlockValue;
-    // An integer column truncates a fractional value, as the reference's
-    // implicit cast does (`-6.3` -> `-6`).
-    Some(match (lt, lit) {
+literal_value_fn!(
+    literal_integer_value,
+    lit,
+    lt,
+    match (lt, lit) {
         (LT::TinyInt, Literal::Int(i)) => BlockValue::TinyInt(*i as i8),
         (LT::SmallInt, Literal::Int(i)) => BlockValue::SmallInt(*i as i16),
         (LT::Integer, Literal::Int(i)) => BlockValue::Int32(*i as i32),
@@ -603,24 +611,21 @@ fn literal_integer_value(
         (LT::BigInt, Literal::Int(i)) => BlockValue::Int(*i),
         (LT::BigInt, Literal::Float(f)) => BlockValue::Int(*f as i64),
         _ => return None,
-    })
-}
+    }
+);
 
-fn literal_float_value(
-    lit: &Literal,
-    lt: &::common::LogicalType,
-) -> Option<storage::data_block::BlockValue> {
-    use ::common::LogicalType as LT;
-    use storage::data_block::BlockValue;
-    Some(match (lt, lit) {
+literal_value_fn!(
+    literal_float_value,
+    lit,
+    lt,
+    match (lt, lit) {
         (LT::Float, Literal::Float(f)) => BlockValue::Float(*f as f32),
         (LT::Float, Literal::Int(i)) => BlockValue::Float(*i as f32),
         (LT::Double, Literal::Float(f)) => BlockValue::Double(*f),
         (LT::Double, Literal::Int(i)) => BlockValue::Double(*i as f64),
         _ => return None,
-    })
-}
-
+    }
+);
 fn literal_text_value(
     lit: &Literal,
     lt: &::common::LogicalType,
@@ -2772,54 +2777,74 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
     literal_text_from_value(value)
 }
 
-fn literal_int_from_value(value: &Value) -> Literal {
+fn literal_number_from_value(value: &Value, as_float: bool) -> Literal {
     match value {
-        Value::Int(i) => Literal::Int(*i),
+        Value::Int(i) => {
+            if as_float {
+                Literal::Float(*i as f64)
+            } else {
+                Literal::Int(*i)
+            }
+        }
         Value::Float(f) => Literal::Float(*f),
-        Value::Bool(b) => Literal::Int(i64::from(*b)),
-        Value::Str(s) => match s.trim().parse::<i64>() {
-            Ok(i) => Literal::Int(i),
-            Err(_) => Literal::Str(s.clone()),
-        },
+        Value::Bool(b) => {
+            if as_float {
+                Literal::Float(if *b { 1.0 } else { 0.0 })
+            } else {
+                Literal::Int(i64::from(*b))
+            }
+        }
+        Value::Str(s) => {
+            if as_float {
+                match s.trim().parse::<f64>() {
+                    Ok(f) => Literal::Float(f),
+                    Err(_) => Literal::Str(s.clone()),
+                }
+            } else {
+                match s.trim().parse::<i64>() {
+                    Ok(i) => Literal::Int(i),
+                    Err(_) => Literal::Str(s.clone()),
+                }
+            }
+        }
         Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Null => Literal::Null,
     }
 }
 
+fn literal_int_from_value(value: &Value) -> Literal {
+    literal_number_from_value(value, false)
+}
+
 fn literal_float_from_value(value: &Value) -> Literal {
+    literal_number_from_value(value, true)
+}
+
+fn literal_text_or_bool_from_value(value: &Value, as_bool: bool) -> Literal {
     match value {
-        Value::Int(i) => Literal::Int(*i),
-        Value::Float(f) => Literal::Float(*f),
-        Value::Bool(b) => Literal::Float(if *b { 1.0 } else { 0.0 }),
-        Value::Str(s) => match s.trim().parse::<f64>() {
-            Ok(f) => Literal::Float(f),
-            Err(_) => Literal::Str(s.clone()),
-        },
+        Value::Int(i) => Literal::Str(if as_bool {
+            (*i != 0).to_string()
+        } else {
+            i.to_string()
+        }),
+        Value::Float(f) => Literal::Str(if as_bool {
+            (*f != 0.0).to_string()
+        } else {
+            f.to_string()
+        }),
+        Value::Bool(b) => Literal::Str(b.to_string()),
+        Value::Str(s) => Literal::Str(s.clone()),
         Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Null => Literal::Null,
     }
 }
 
 fn literal_bool_from_value(value: &Value) -> Literal {
-    match value {
-        Value::Bool(b) => Literal::Str(b.to_string()),
-        Value::Int(i) => Literal::Str((*i != 0).to_string()),
-        Value::Str(s) => Literal::Str(s.clone()),
-        Value::Float(f) => Literal::Str((*f != 0.0).to_string()),
-        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
-        Value::Null => Literal::Null,
-    }
+    literal_text_or_bool_from_value(value, true)
 }
 
 fn literal_text_from_value(value: &Value) -> Literal {
-    match value {
-        Value::Int(i) => Literal::Str(i.to_string()),
-        Value::Float(f) => Literal::Str(f.to_string()),
-        Value::Bool(b) => Literal::Str(b.to_string()),
-        Value::Str(s) => Literal::Str(s.clone()),
-        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
-        Value::Null => Literal::Null,
-    }
+    literal_text_or_bool_from_value(value, false)
 }
 
 /// The SQL text carried by a parser-produced `SUBQUERY` pseudo-function.
@@ -12122,16 +12147,18 @@ pub(crate) fn query_multivector_rows(
 }
 
 /// Parses sparse items like `"0:1.0"` into `(index, value)` pairs.
+fn parse_sparse_item(item: &str) -> Option<(usize, f64)> {
+    let (i, v) = item.split_once(':')?;
+    Some((
+        i.trim().parse::<usize>().ok()?,
+        v.trim().parse::<f64>().ok()?,
+    ))
+}
+
 pub(crate) fn parse_sparse(items: &[String]) -> Vec<(usize, f64)> {
     items
         .iter()
-        .filter_map(|it| {
-            let (i, v) = it.split_once(':')?;
-            Some((
-                i.trim().parse::<usize>().ok()?,
-                v.trim().parse::<f64>().ok()?,
-            ))
-        })
+        .filter_map(|it| parse_sparse_item(it))
         .collect()
 }
 
@@ -12140,15 +12167,7 @@ pub(crate) fn parse_sparse_str(s: &str) -> Vec<(usize, f64)> {
     if t.trim().is_empty() {
         return Vec::new();
     }
-    t.split(',')
-        .filter_map(|it| {
-            let (i, v) = it.split_once(':')?;
-            Some((
-                i.trim().parse::<usize>().ok()?,
-                v.trim().parse::<f64>().ok()?,
-            ))
-        })
-        .collect()
+    t.split(',').filter_map(parse_sparse_item).collect()
 }
 
 /// Recursively extracts the leaf vectors of a (nested) tensor literal.

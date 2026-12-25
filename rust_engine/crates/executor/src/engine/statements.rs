@@ -14,7 +14,7 @@
 
 use super::*;
 
-fn sort_scored_desc(scored: &mut [(usize, f64)]) {
+fn sort_scored_desc<T: Ord>(scored: &mut [(T, f64)]) {
     scored.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -1612,14 +1612,6 @@ fn dedup_tensor_candidates(
         }
     }
     Ok(uniq)
-}
-
-fn sort_tensor_scored(scored: &mut [(i64, f64)]) {
-    scored.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
 }
 
 fn build_tensor_stage_out(
@@ -5314,12 +5306,7 @@ impl Engine {
     /// needs the id order the table has **now** - that is what turns its cells
     /// into the `Vec<Value>` a plan indexes by position.
     pub(crate) fn table_schema_ids(&self, table: &str) -> Result<Vec<u64>> {
-        Ok(self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
-            .ids)
+        Ok(self.table_meta(table)?.ids)
     }
 
     /// The default of each column of `ids`, as a value the buffer can fill a
@@ -5341,12 +5328,7 @@ impl Engine {
     }
 
     pub(crate) fn table_schema(&self, table: &str) -> Result<Vec<String>> {
-        Ok(self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
-            .columns)
+        Ok(self.table_meta(table)?.columns)
     }
 
     /// The table's block map (C++ `BlockIndex`), opened lazily from the
@@ -6118,40 +6100,25 @@ impl Engine {
     /// The caller that also maintains the decoded-row cache passes a closure
     /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
     /// same text a second time (`append_row_cache` used to).
-    pub(crate) fn publish_encoded_rows_with<T, F>(
+    fn publish_chunks<F, G>(
         &self,
         table: &str,
-        rows: &[(usize, T)],
+        len: usize,
+        seq_at: impl Fn(usize) -> usize,
         mut also: F,
+        mut values_of: G,
     ) -> Result<()>
     where
-        T: AsRef<[u8]>,
         F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
+        G: FnMut(usize) -> Result<Vec<Value>>,
     {
-        if rows.is_empty() {
+        if len == 0 {
             return Ok(());
         }
-        let defaults = self.table_defaults(table).unwrap_or_default();
-        let types = self.column_types(table).unwrap_or_default();
-        // Batch by batch: holding the parsed values of the whole file next to
-        // its stored text doubled the peak (4.6 GB resident for a 326 MB
-        // import). Each batch is parsed, appended to the buffer and dropped.
         const CHUNK: usize = 8192;
-        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
-        for (seq, text) in rows {
-            match self.parse_stored_row(table, &defaults, &types, text.as_ref()) {
-                Ok(values) => published.push((*seq, values)),
-                // Never drop a row because its text form would not parse: the
-                // cells are simply that text, which is what the writer stores.
-                Err(_) => {
-                    let raw = String::from_utf8_lossy(text.as_ref()).into_owned();
-                    let cells: Vec<Value> = common::row_text::split(&raw)
-                        .into_iter()
-                        .map(|c| Value::Str(c.into_owned()))
-                        .collect();
-                    published.push((*seq, cells));
-                }
-            }
+        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(len));
+        for k in 0..len {
+            published.push((seq_at(k), values_of(k)?));
             if published.len() >= CHUNK {
                 self.publish_chunk(table, &mut published, &mut also)?;
             }
@@ -6160,6 +6127,48 @@ impl Engine {
             self.publish_chunk(table, &mut published, &mut also)?;
         }
         Ok(())
+    }
+
+    /// [`Self::publish_encoded_rows`], handing each parsed batch to `also`.
+    ///
+    /// The caller that also maintains the decoded-row cache passes a closure
+    /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
+    /// same text a second time (`append_row_cache` used to).
+    pub(crate) fn publish_encoded_rows_with<T, F>(
+        &self,
+        table: &str,
+        rows: &[(usize, T)],
+        also: F,
+    ) -> Result<()>
+    where
+        T: AsRef<[u8]>,
+        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
+    {
+        let defaults = self.table_defaults(table).unwrap_or_default();
+        let types = self.column_types(table).unwrap_or_default();
+        self.publish_chunks(
+            table,
+            rows.len(),
+            |k| rows[k].0,
+            also,
+            |k| {
+                let text = rows[k].1.as_ref();
+                Ok(
+                    match self.parse_stored_row(table, &defaults, &types, text) {
+                        Ok(values) => values,
+                        // Never drop a row because its text form would not parse: the
+                        // cells are simply that text, which is what the writer stores.
+                        Err(_) => {
+                            let raw = String::from_utf8_lossy(text).into_owned();
+                            common::row_text::split(&raw)
+                                .into_iter()
+                                .map(|c| Value::Str(c.into_owned()))
+                                .collect()
+                        }
+                    },
+                )
+            },
+        )
     }
 
     /// Direct-from-`Literal` sibling of [`Self::publish_encoded_rows_with`]:
@@ -6171,19 +6180,16 @@ impl Engine {
         rows: &[Vec<Literal>],
         rendered: &[Vec<String>],
         seq_at: impl Fn(usize) -> usize,
-        mut also: F,
+        also: F,
     ) -> Result<()>
     where
         F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
     {
-        if rows.is_empty() {
-            return Ok(());
-        }
         let defaults = self.table_defaults(table).unwrap_or_default();
         let types = self.column_types(table).unwrap_or_default();
-        const CHUNK: usize = 8192;
-        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
-        for (k, (row, ren)) in rows.iter().zip(rendered.iter()).enumerate() {
+        let len = rows.len().min(rendered.len());
+        self.publish_chunks(table, len, seq_at, also, |k| {
+            let (row, ren) = (&rows[k], &rendered[k]);
             let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
             for (i, lit) in row.iter().enumerate() {
                 let ty = types.get(i);
@@ -6197,15 +6203,8 @@ impl Engine {
                     None => Value::Null,
                 });
             }
-            published.push((seq_at(k), values));
-            if published.len() >= CHUNK {
-                self.publish_chunk(table, &mut published, &mut also)?;
-            }
-        }
-        if !published.is_empty() {
-            self.publish_chunk(table, &mut published, &mut also)?;
-        }
-        Ok(())
+            Ok(values)
+        })
     }
 
     /// Publishes already-converted canonical row values into the append buffer.
@@ -6218,26 +6217,12 @@ impl Engine {
         table: &str,
         rows: &[Vec<Value>],
         seq_at: impl Fn(usize) -> usize,
-        mut also: F,
+        also: F,
     ) -> Result<()>
     where
         F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
     {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        const CHUNK: usize = 8192;
-        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
-        for (k, row) in rows.iter().enumerate() {
-            published.push((seq_at(k), row.clone()));
-            if published.len() >= CHUNK {
-                self.publish_chunk(table, &mut published, &mut also)?;
-            }
-        }
-        if !published.is_empty() {
-            self.publish_chunk(table, &mut published, &mut also)?;
-        }
-        Ok(())
+        self.publish_chunks(table, rows.len(), seq_at, also, |k| Ok(rows[k].clone()))
     }
 
     /// The `(db_id, table_id, table_key)` of a table from its catalog key.
@@ -12255,12 +12240,7 @@ impl Engine {
 
     /// Per-column declared type text for `table`.
     pub(crate) fn column_types(&self, table: &str) -> Result<Vec<String>> {
-        Ok(self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
-            .types)
+        Ok(self.table_meta(table)?.types)
     }
 
     /// The names of the stored snapshots (`CREATE SNAPSHOT`).
@@ -14699,12 +14679,7 @@ impl Engine {
 
     /// Per-column defaults (as `.slt` text) for `table`.
     pub(crate) fn table_defaults(&self, table: &str) -> Result<Vec<Option<String>>> {
-        Ok(self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
-            .defaults)
+        Ok(self.table_meta(table)?.defaults)
     }
 
     /// Writes the chunk files of every secondary index on `table`, the way
@@ -15105,14 +15080,14 @@ impl Engine {
             // Exact path: score every deduplicated candidate from the tensor column.
             let ids: Vec<i64> = uniq.iter().map(|x| x.0).collect();
             let mut scored: Vec<(i64, f64)> = score_many(&ids)?.into_iter().collect();
-            sort_tensor_scored(&mut scored);
+            sort_scored_desc(&mut scored);
             scored.truncate(options.topn);
             return Ok(build_tensor_stage_out(scored, &values_by_id, columns));
         }
         // Budgeted path: coarse-score order + optional hard cap + alpha relative
         // pruning + beta consecutive non-improving early exit.
         let mut coarse: Vec<(i64, f64)> = uniq.iter().map(|x| (x.0, x.1)).collect();
-        sort_tensor_scored(&mut coarse);
+        sort_scored_desc(&mut coarse);
         if let Some(n) = options.k_candidates {
             if n > 0 {
                 coarse.truncate(n);
@@ -18590,7 +18565,7 @@ fn rerank_all_candidates(
 ) -> Result<Vec<(i64, f64)>> {
     let ids: Vec<i64> = candidates.iter().map(|x| x.0).collect();
     let mut scored = score_rerank_ids(&ids, score_many)?;
-    sort_tensor_scored(&mut scored);
+    sort_scored_desc(&mut scored);
     scored.truncate(topn);
     Ok(scored)
 }
@@ -18620,13 +18595,13 @@ enum RerankStep {
 fn rerank_offer(top: &mut Vec<(i64, f64)>, topn: usize, id: i64, sc: f64) -> RerankStep {
     if top.len() < topn {
         top.push((id, sc));
-        sort_tensor_scored(top);
+        sort_scored_desc(top);
         return RerankStep::Filled;
     }
     let worst = top.last().map(|x| x.1).unwrap_or(f64::NEG_INFINITY);
     if sc > worst {
         top.push((id, sc));
-        sort_tensor_scored(top);
+        sort_scored_desc(top);
         top.truncate(topn);
         return RerankStep::Replaced;
     }

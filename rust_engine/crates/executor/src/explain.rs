@@ -432,18 +432,83 @@ pub fn is_distinct_agg_plan(items: &[SelectItem], group_by: &[ExprAst]) -> bool 
     n_agg == 1
 }
 
+fn explain_table_alias_db(table: &str) -> (&str, &str) {
+    let alias = table.split('.').next_back().unwrap_or(table);
+    let db = table
+        .split_once('.')
+        .map(|(d, _)| d)
+        .unwrap_or("default_db");
+    (alias, db)
+}
+
+fn add_column_id(ids: &mut HashMap<String, usize>, column: &str) {
+    if !ids.contains_key(column) {
+        ids.insert(column.to_string(), ids.len());
+    }
+}
+
+fn add_column_ids(ids: &mut HashMap<String, usize>, columns: &[String]) {
+    for column in columns {
+        add_column_id(ids, column);
+    }
+}
+
+fn annotate_column(column: &str, ids: &HashMap<String, usize>) -> String {
+    match ids.get(column) {
+        Some(id) => explain_format!("{column} (#{id})"),
+        None => column.to_string(),
+    }
+}
+
+fn append_sort_expressions(
+    lines: &mut Vec<String>,
+    node_id: u64,
+    order_by: &[OrderKey],
+    ids: &HashMap<String, usize>,
+) {
+    lines.push(header(1, "SORT", node_id));
+    let keys: Vec<String> = order_by
+        .iter()
+        .map(|k| {
+            explain_format!(
+                "{} {}",
+                annotate_column(&k.column, ids),
+                if k.asc { "ASC" } else { "DESC" }
+            )
+        })
+        .collect();
+    lines.push(attr(
+        1,
+        &explain_format!("expressions: [{}]", keys.join_plan_parts(", ")),
+    ));
+}
+
+fn append_scan_output(
+    lines: &mut Vec<String>,
+    depth: usize,
+    alias: &str,
+    db: &str,
+    out: &[String],
+) {
+    lines.push(header(depth, "TABLE SCAN", 2));
+    lines.push(attr(
+        depth,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
+    lines.push(attr(depth, "table index: #1"));
+    lines.push(attr(
+        depth,
+        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
+    ));
+}
+
 fn func_label(f: parser::AggFunc) -> String {
     f.as_str().to_ascii_uppercase()
 }
 
 /// Physical `EXPLAIN` for the stacked distinct-aggregate plan.
 pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
+    let (alias, db) = explain_table_alias_db(p.table);
     let keys: Vec<String> = p
         .group_by
         .iter()
@@ -464,11 +529,7 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
 
     // column ids: group keys first, then the columns of the select items
     let mut ids: HashMap<String, usize> = HashMap::new();
-    for k in &keys {
-        if !ids.contains_key(k) {
-            ids.insert(k.clone(), ids.len());
-        }
-    }
+    add_column_ids(&mut ids, &keys);
     for it in p.items {
         let c = match it {
             SelectItem::Column(c) => Some(c.clone()),
@@ -476,15 +537,10 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
             _ => None,
         };
         if let Some(c) = c {
-            if !ids.contains_key(&c) {
-                ids.insert(c.clone(), ids.len());
-            }
+            add_column_id(&mut ids, &c);
         }
     }
-    let anno = |c: &str| match ids.get(c) {
-        Some(i) => explain_format!("{c} (#{i})"),
-        None => c.to_string(),
-    };
+    let anno = |c: &str| annotate_column(c, &ids);
 
     let has_sort = !p.order_by.is_empty();
     let project_id: u64 = if has_sort { 6 } else { 5 };
@@ -511,16 +567,7 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
     ));
 
     if has_sort {
-        lines.push(header(1, "SORT", 5));
-        let skeys: Vec<String> = p
-            .order_by
-            .iter()
-            .map(|k| explain_format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
-            .collect();
-        lines.push(attr(
-            1,
-            &explain_format!("expressions: [{}]", skeys.join_plan_parts(", ")),
-        ));
+        append_sort_expressions(&mut lines, 5, p.order_by, &ids);
         let labels: Vec<String> = p
             .items
             .iter()
@@ -574,21 +621,12 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
     ));
 
     let scan_d = inner_d + 1;
-    lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(
-        scan_d,
-        &explain_format!("table name: {alias}({db}.{alias})"),
-    ));
-    lines.push(attr(scan_d, "table index: #1"));
     let mut out = keys.clone();
     for (_, c) in &aggs {
         add_col(&mut out, c);
     }
     add_col(&mut out, "__rowid");
-    lines.push(attr(
-        scan_d,
-        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
-    ));
+    append_scan_output(&mut lines, scan_d, alias, db, &out);
     lines
 }
 
@@ -608,12 +646,7 @@ pub struct HashAggPlan<'a> {
 /// (`test/sql/explain` pins the ids: `AGGREGATE (3)`, `SORT (4)`,
 /// `PROJECT (5)`).
 pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
+    let (alias, db) = explain_table_alias_db(p.table);
     let keys: Vec<String> = p
         .group_by
         .iter()
@@ -625,25 +658,14 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
     // Ids follow the reference: group keys first, then the projected columns,
     // then the synthetic `__rowid` the aggregate counts.
     let mut ids: HashMap<String, usize> = HashMap::new();
-    for c in &keys {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
+    add_column_ids(&mut ids, &keys);
     for it in p.items {
         if let SelectItem::Column(c) = it {
-            if !ids.contains_key(c) {
-                ids.insert(c.clone(), ids.len());
-            }
+            add_column_id(&mut ids, c);
         }
     }
-    if !ids.contains_key("__rowid") {
-        ids.insert("__rowid".to_string(), ids.len());
-    }
-    let anno = |c: &str| match ids.get(c) {
-        Some(i) => explain_format!("{c} (#{i})"),
-        None => c.to_string(),
-    };
+    add_column_id(&mut ids, "__rowid");
+    let anno = |c: &str| annotate_column(c, &ids);
     let rowid = anno("__rowid");
 
     let has_sort = !p.order_by.is_empty();
@@ -702,16 +724,7 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
         .collect();
 
     if has_sort {
-        lines.push(header(1, "SORT", 4));
-        let skeys: Vec<String> = p
-            .order_by
-            .iter()
-            .map(|k| explain_format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
-            .collect();
-        lines.push(attr(
-            1,
-            &explain_format!("expressions: [{}]", skeys.join_plan_parts(", ")),
-        ));
+        append_sort_expressions(&mut lines, 4, p.order_by, &ids);
         let mut out = keys.clone();
         for it in p.items {
             if let SelectItem::Aggregate(a) = it {
@@ -752,28 +765,14 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
     }
 
     let scan_d = if has_sort { 3 } else { 2 };
-    lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(
-        scan_d,
-        &explain_format!("table name: {alias}({db}.{alias})"),
-    ));
-    lines.push(attr(scan_d, "table index: #1"));
     let mut scan_out = keys.clone();
     add_col(&mut scan_out, "__rowid");
-    lines.push(attr(
-        scan_d,
-        &explain_format!("output_columns: [{}]", scan_out.join_plan_parts(", ")),
-    ));
+    append_scan_output(&mut lines, scan_d, alias, db, &scan_out);
     lines
 }
 
 pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
+    let (alias, db) = explain_table_alias_db(p.table);
     let keys: Vec<String> = p
         .group_by
         .iter()
@@ -792,11 +791,7 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
         .collect();
 
     let mut ids: HashMap<String, usize> = HashMap::new();
-    for k in &keys {
-        if !ids.contains_key(k) {
-            ids.insert(k.clone(), ids.len());
-        }
-    }
+    add_column_ids(&mut ids, &keys);
     for it in p.items {
         let c = match it {
             SelectItem::Column(c) => Some(c.clone()),
@@ -804,15 +799,10 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
             _ => None,
         };
         if let Some(c) = c {
-            if !ids.contains_key(&c) {
-                ids.insert(c.clone(), ids.len());
-            }
+            add_column_id(&mut ids, &c);
         }
     }
-    let anno = |c: &str| match ids.get(c) {
-        Some(i) => explain_format!("{c} (#{i})"),
-        None => c.to_string(),
-    };
+    let anno = |c: &str| annotate_column(c, &ids);
 
     let has_sort = !p.order_by.is_empty();
     let mut lines = Vec::new();
@@ -840,16 +830,7 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     ));
 
     if has_sort {
-        lines.push(header(1, "SORT", 5));
-        let skeys: Vec<String> = p
-            .order_by
-            .iter()
-            .map(|k| explain_format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
-            .collect();
-        lines.push(attr(
-            1,
-            &explain_format!("expressions: [{}]", skeys.join_plan_parts(", ")),
-        ));
+        append_sort_expressions(&mut lines, 5, p.order_by, &ids);
         let mut labels: Vec<String> = keys.clone();
         for it in p.items {
             if let SelectItem::Aggregate(a) = it {
@@ -936,32 +917,18 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     }
 
     let scan_d = hash_d + 1;
-    lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(
-        scan_d,
-        &explain_format!("table name: {alias}({db}.{alias})"),
-    ));
-    lines.push(attr(scan_d, "table index: #1"));
     let mut out = keys.clone();
     for (_, c, _) in &aggs {
         add_col(&mut out, c);
     }
     add_col(&mut out, "__rowid");
-    lines.push(attr(
-        scan_d,
-        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
-    ));
+    append_scan_output(&mut lines, scan_d, alias, db, &out);
     lines
 }
 
 /// Produces the physical `EXPLAIN` text for a single-table `SELECT`.
 pub fn explain_select(p: &SelectPlan) -> Vec<String> {
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
+    let (alias, db) = explain_table_alias_db(p.table);
 
     // 1. column ids, assigned bottom-up (filter, sort, project).
     let ExplainColumns {
@@ -1615,12 +1582,7 @@ fn idx_pred(
 /// scan (`PROJECT [-> SORT] [-> FILTER] -> INDEX SCAN`). Returns `None` when no
 /// conjunct is index-eligible.
 pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
+    let (alias, db) = explain_table_alias_db(p.table);
     let ann = |c: &str| match p.schema.iter().position(|x| x == c) {
         Some(i) => explain_format!("{c} (#1.{i})"),
         None => c.to_string(),
@@ -2003,16 +1965,7 @@ pub fn explain_count_star(table: &str, where_pred: Option<&Predicate>, multi: bo
         ));
     }
     let scan_d = if has_filter { 3 } else { 2 };
-    lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(
-        scan_d,
-        &explain_format!("table name: {alias}({db}.{alias})"),
-    ));
-    lines.push(attr(scan_d, "table index: #1"));
-    lines.push(attr(
-        scan_d,
-        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
-    ));
+    append_scan_output(&mut lines, scan_d, alias, db, &out);
     lines
 }
 

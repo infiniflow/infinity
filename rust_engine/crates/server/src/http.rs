@@ -1845,17 +1845,37 @@ pub fn route<'a>(
 
 macro_rules! route_table_doc {
     ($name:ident, $engine:ident, $db:ident, $table:ident, $doc:ident, $body:block) => {
-        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str, $doc: &Json) -> (u16, String) $body
+        async fn $name(
+            $engine: &Arc<Engine>,
+            $db: &str,
+            $table: &str,
+            $doc: &Json,
+        ) -> (u16, String) {
+            let (Some($db), Some($table)) = (ident($db), ident($table)) else {
+                return (404, String::new());
+            };
+            $body
+        }
     };
 }
 macro_rules! route_table_async {
     ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
-        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) $body
+        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) {
+            let (Some($db), Some($table)) = (ident($db), ident($table)) else {
+                return (404, String::new());
+            };
+            $body
+        }
     };
 }
 macro_rules! route_table_sync {
     ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
-        fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) $body
+        fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) {
+            let (Some($db), Some($table)) = (ident($db), ident($table)) else {
+                return (404, String::new());
+            };
+            $body
+        }
     };
 }
 macro_rules! route_collection {
@@ -2172,7 +2192,12 @@ route_table_parts_doc!(route_tables_put, engine, parts, doc, {
     }
 });
 
-route_table_doc!(route_tables_create, engine, db, table, doc, {
+async fn route_tables_create(
+    engine: &Arc<Engine>,
+    db: &str,
+    table: &str,
+    doc: &Json,
+) -> (u16, String) {
     let Some(db) = ident(db) else {
         return err_response(3003, "invalid database name");
     };
@@ -2212,7 +2237,7 @@ route_table_doc!(route_tables_create, engine, db, table, doc, {
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-});
+}
 
 fn parse_create_table_columns(
     fields: &[Json],
@@ -2300,9 +2325,6 @@ fn join_json_strings(items: &[String]) -> String {
 }
 
 route_table_sync!(route_tables_show, engine, db, table, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let full = format!("{db}.{table}");
     match engine.catalog().get_table_by_name(&full) {
         Ok(Some(meta)) => {
@@ -2325,9 +2347,6 @@ route_table_sync!(route_tables_show, engine, db, table, {
 });
 
 route_table_doc!(route_tables_meta, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let stmt = match explain_statement_from_doc(doc, &db, &table) {
         Ok(stmt) => stmt,
         Err(e) => return e,
@@ -2409,9 +2428,6 @@ fn explain_row_json(cols: &[String], row: &[String]) -> String {
 }
 
 route_table_doc!(route_tables_import, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let path_text = doc
         .get("file_path")
         .and_then(Json::as_str)
@@ -2456,9 +2472,6 @@ fn json_header_option(doc: &Json) -> bool {
 }
 
 route_table_doc!(route_tables_export, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let opts = match parse_table_export_doc(doc) {
         Ok(opts) => opts,
         Err(e) => return e,
@@ -2600,9 +2613,6 @@ fn export_count(results: Vec<QueryResult>) -> i64 {
 }
 
 route_table_doc!(route_tables_rename, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let new_name = doc
         .get("new_table_name")
         .and_then(Json::as_str)
@@ -2621,9 +2631,6 @@ route_table_doc!(route_tables_rename, engine, db, table, doc, {
 });
 
 route_table_async!(route_tables_compact, engine, db, table, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     match engine.compact_table(&format!("{db}.{table}")).await {
         Ok(()) => (200, ok_json()),
         Err(e) => engine_err(&e),
@@ -2648,9 +2655,6 @@ route_collection!(route_columns, engine, _peer, method, parts, doc, {
 });
 
 route_table_doc!(route_add_columns, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let cols = match parse_alter_columns(doc) {
         Ok(c) => c,
         Err(e) => return e,
@@ -2704,9 +2708,6 @@ fn column_not_null_alter(f: &Json) -> bool {
 }
 
 route_table_doc!(route_drop_columns, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let names: Vec<&str> = doc
         .get("column_names")
         .and_then(Json::as_arr)
@@ -2728,9 +2729,6 @@ route_table_doc!(route_drop_columns, engine, db, table, doc, {
 });
 
 route_table_async!(route_list_columns, engine, db, table, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let stmt = Statement::ShowTableColumns {
         table: format!("{db}.{table}"),
     };
@@ -2927,9 +2925,6 @@ async fn route_dump_index(
 }
 
 route_table_sync!(route_list_indexes, engine, db, table, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let full = format!("{db}.{table}");
     let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
     let names: Vec<String> = metas.iter().map(|i| i.name.clone()).collect();
@@ -3024,9 +3019,6 @@ route_collection!(route_docs, engine, _peer, method, parts, doc, {
 });
 
 route_table_doc!(route_docs_insert, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let full = format!("{db}.{table}");
     let rows = docs_insert_rows(doc);
     if rows.is_empty() {
@@ -3156,9 +3148,6 @@ async fn execute_docs_insert(
 }
 
 route_table_doc!(route_docs_delete, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
     let where_pred = match parse_filter(filter) {
         Ok(p) => p,
@@ -3181,9 +3170,6 @@ route_table_doc!(route_docs_delete, engine, db, table, doc, {
 });
 
 route_table_doc!(route_docs_update, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
     let Some(update) = doc.get("update").and_then(Json::as_obj) else {
         return err_response(3013, "update needs values");
@@ -3230,9 +3216,6 @@ fn docs_update_assignments(
 }
 
 route_table_doc!(route_docs_search, engine, db, table, doc, {
-    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-        return (404, String::new());
-    };
     let full = format!("{db}.{table}");
     let types = column_types(engine, &full);
     let stmt = match docs_select(doc, &db, &table) {
