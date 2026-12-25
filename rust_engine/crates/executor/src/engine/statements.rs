@@ -105,6 +105,187 @@ tokio::task_local! {
     static ADMITTED_TASK: ();
 }
 
+// 64 rows: one batch is ~400 KB at 1536d, small enough that the
+// per-query working set stops mattering next to the index itself.
+const RERANK_BATCH: usize = 64;
+
+enum VectorProbe {
+    None,
+    Scored(Vec<(usize, f64, f64)>),
+    Candidates(std::collections::HashSet<usize>),
+}
+
+const MATCH_SPARSE_KEYS: &[&str] = &[
+    "alpha",
+    "beta",
+    "tail",
+    "threshold",
+    "index_name",
+    "ignore_index",
+    "filter",
+    "topn",
+];
+
+const MATCH_OPTION_KEYS: &[&str] = &[
+    "topn",
+    "block_max",
+    "threshold",
+    "ef",
+    "ef_search",
+    "nprobe",
+    "io_limit",
+    "distance",
+    "similarity",
+    "alpha",
+    "beta",
+    "use_tail",
+    "index_name",
+    "ignore_index",
+    "index_type",
+    "filter",
+    "emvb_threshold_first",
+    "emvb_threshold_final",
+    "plaid_n_ivf_probe",
+    "plaid_centroid_score_threshold",
+    "plaid_n_doc_to_score",
+    "plaid_n_full_scores",
+    "plaid_gather",
+    "plaid_gather_pool",
+    "plaid_gather_alpha",
+];
+
+fn parse_match_topn(m: &MatchClause, is_tensor: bool) -> Result<usize> {
+    if is_tensor {
+        let raw = arg_str(m.args.get(3)).unwrap_or_default();
+        let value = raw
+            .split(';')
+            .filter_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                k.trim().eq_ignore_ascii_case("topn").then_some(v.trim())
+            })
+            .next_back();
+        let bare = raw.trim();
+        if let Some(v) = value {
+            return match v.parse::<i64>() {
+                Ok(n) if n > 0 && n <= i64::from(u32::MAX / 100) => Ok(n as usize),
+                _ => Err(Error::Invalid(
+                    "invalid parameter: topn must be a positive integer".into(),
+                )),
+            };
+        }
+        return Ok(match bare.parse::<i64>() {
+            Ok(n) if n > 0 => n as usize,
+            _ => 10,
+        });
+    }
+    let n = m.args.iter().rev().find_map(arg_int).unwrap_or(10);
+    if n <= 0 {
+        return Err(Error::Invalid(
+            "invalid parameter: topn must be a positive integer".into(),
+        ));
+    }
+    Ok(n as usize)
+}
+
+fn parse_match_params(m: &MatchClause, is_sparse: bool, is_tensor: bool) -> String {
+    let params_idx = if is_tensor || is_sparse { 3 } else { 4 };
+    arg_str(m.args.get(params_idx)).unwrap_or_else(|| {
+        if is_tensor || is_sparse {
+            m.args
+                .iter()
+                .rev()
+                .find_map(|arg| match arg {
+                    ExprAst::Literal(Literal::Str(s)) if s.contains('=') => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    })
+}
+
+fn validate_match_option_keys(
+    params: &str,
+    with_opts: Option<&str>,
+    is_sparse: bool,
+) -> Result<()> {
+    let sources: Vec<&str> = if is_sparse {
+        [Some(params), with_opts].into_iter().flatten().collect()
+    } else {
+        vec![params]
+    };
+    for source in sources {
+        for part in source.split(';').filter(|p| !p.trim().is_empty()) {
+            let key = part
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if is_sparse {
+                if !MATCH_SPARSE_KEYS.contains(&key.as_str()) {
+                    return Err(Error::Syntax(format!(
+                        "Unsupported optional parameter: {key}"
+                    )));
+                }
+                continue;
+            }
+            if !MATCH_OPTION_KEYS.contains(&key.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "invalid parameter: unknown option '{key}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filter_allowed_rows(
+    rows: &mut Vec<(usize, Vec<Value>)>,
+    has_filter: bool,
+    allowed: Option<&Arc<common::RowMask>>,
+) {
+    if has_filter {
+        if let Some(mask) = allowed {
+            rows.retain(|(seq, _)| mask.contains(*seq as u64));
+        }
+    }
+}
+
+fn is_tensor_kind(m: &MatchClause) -> bool {
+    m.kind.eq_ignore_ascii_case("TENSOR")
+}
+
+fn match_option_value(params: &str, name: &str) -> Option<String> {
+    params.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_string())
+    })
+}
+
+fn multivector_index_usable(
+    index: &Arc<std::sync::RwLock<MultiVectorIndex>>,
+    with_smve: bool,
+) -> bool {
+    index
+        .read()
+        .ok()
+        .map(|guard| {
+            guard.plaid.is_some()
+                || !guard.plaid_chunks.is_empty()
+                || !guard.tail.is_empty()
+                || !guard.sealed.is_empty()
+                || (with_smve && guard.smve.is_some())
+        })
+        .unwrap_or(false)
+}
+
 fn index_text_build_row(
     index: &mut super::text_index::TextIndex,
     seq: usize,
@@ -12974,595 +13155,18 @@ impl Engine {
         Ok(out)
     }
 
-    pub(crate) async fn run_one_match(
+    async fn compute_match_allowed(
         &self,
         table: &str,
-        m: &MatchClause,
-        using_index: Option<&str>,
-        with_opts: Option<&str>,
         pred: Option<&Expr>,
-        columns: &[String],
-    ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        let hidden: Vec<String> = planner::SEARCH_HIDDEN_NAMES
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
-        let is_sparse = m.kind.eq_ignore_ascii_case("SPARSE");
-        let is_tensor = m.kind.eq_ignore_ascii_case("TENSOR");
-        if m.kind.eq_ignore_ascii_case("TEXT") {
-            let out = self
-                .search_text_terms(table, m, pred, &hidden, columns)
-                .await?;
-            return Ok(out);
-        }
-        if !m.kind.eq_ignore_ascii_case("VECTOR") && !is_sparse && !is_tensor {
-            return Ok((Vec::new(), hidden));
-        }
-        // A trailing index name in `MATCH VECTOR (col, vec, 'float', 'l2', k,
-        // 'idx')` must reference an existing index.
-        if !is_tensor && !is_sparse {
-            if let Some(parser::ExprAst::Literal(parser::Literal::Str(name))) = m.args.get(4) {
-                let name = name.trim();
-                // A bare identifier is an index hint; anything with `=` is a
-                // search option (`threshold=200`).
-                //
-                // Per table, not `list_indexes()`: the hint names an index on
-                // *this* table, and the whole-catalog scan it used to do read
-                // every table's records with no cache.
-                if !name.is_empty()
-                    && !name.contains('=')
-                    && !name.contains(';')
-                    && !self
-                        .storage
-                        .catalog
-                        .indexes_of_table(&self.qualified_table(table))?
-                        .iter()
-                        .any(|im| im.name == name)
-                {
-                    return Err(Error::NotFound(format!("index '{name}'")));
-                }
-            }
-        }
-        // `USING INDEX (name)` must reference an existing index on `table`
-        if let Some(list) = using_index {
-            for name in list
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .split(',')
-                .map(|n| n.trim())
-                .filter(|n| !n.is_empty())
-            {
-                if !self
-                    .storage
-                    .catalog
-                    .indexes_of_table(&self.qualified_table(table))?
-                    .iter()
-                    .any(|im| im.name == name)
-                {
-                    return Err(Error::Invalid(format!("index '{name}' does not exist")));
-                }
-            }
-        }
-        let schema = self.table_schema(table)?;
-        let types = self.column_types(table)?;
-        // §11.3 item 4: the end-to-end latency a sampled query reports.
-        let query_started = std::time::Instant::now();
-        // The index whose recall monitor decides the search width, set below
-        // once the statement has picked an index.
-        let mut recall_key: Option<crate::engine::recall::RecallKey> = None;
-        // An in-parenthesis `WHERE` filter also prunes candidates before ranking.
-        let in_filter = match m.filter.as_ref() {
-            Some(p) => Some(planner::predicate_expr(p, &schema)?),
-            None => None,
-        };
-        let col_idx = match match_columns(&m.column)
-            .iter()
-            .find_map(|c| schema.iter().position(|s| s == c))
-        {
-            Some(i) => i,
-            None => return Ok((Vec::new(), hidden)),
-        };
-        let decl = types.get(col_idx).map(String::as_str).unwrap_or("");
-        if !is_embedding_type(decl) && !is_tensor_type(decl) && !is_sparse_type(decl) {
-            return Err(Error::Invalid(format!(
-                "syntax: column '{}' is not a vector column",
-                m.column
-            )));
-        }
-        let (query_text, query_vector_items) = match_query_items(m, is_sparse || is_tensor);
-        let query_items = query_text.as_ref();
-        let query_len = query_vector_items.map_or(query_items.len(), <[f64]>::len);
-        // A plain (multi-)vector column only accepts a query vector of its own
-        // dimension; a `MULTIVECTOR` compares against each sub-vector.
-        if !is_sparse && !is_tensor {
-            let decl = types.get(col_idx).map(String::as_str).unwrap_or("");
-            let is_multi = decl.to_ascii_uppercase().starts_with("MULTIVECTOR");
-            if !is_multi {
-                if let Some(d) = type_dim(decl) {
-                    // A bit vector accepts either one bit per item or a packed
-                    // form with eight bits per item.
-                    let bit_col = tensor_elem_type(decl) == ElemType::Bit;
-                    let n = query_len;
-                    let ok = n != 0 && (n == d || (bit_col && n * 8 == d));
-                    if !ok {
-                        return Err(Error::Invalid(format!(
-                            "query embedding has {} dimensions, but column '{}' expects {}",
-                            n, m.column, d
-                        )));
-                    }
-                }
-            }
-        }
-        // A VECTOR column only accepts a query of its own element type; a bit
-        // column also accepts a float query (the bits are read as 0/1). A
-        // tensor query is cast to the stored element type, so it is exempt.
-        if !is_sparse && !is_tensor {
-            let col_elem = tensor_elem_type(decl);
-            let q_elem = elem_type_of_optional(m.args.get(1)).unwrap_or(ElemType::Float32);
-            let ok = if col_elem == ElemType::Bit {
-                matches!(q_elem, ElemType::Bit | ElemType::Float32)
-            } else {
-                q_elem == col_elem
-            };
-            if !ok {
-                return Err(Error::Invalid(
-                    "query element type does not match the column's".into(),
-                ));
-            }
-        }
-        let metric = arg_str(m.args.get(if is_sparse { 1 } else { 2 }))
-            .unwrap_or_else(|| if is_sparse { "ip".into() } else { "l2".into() })
-            .to_ascii_lowercase();
-        // A zero-dimension sparse column cannot be searched.
-        if is_sparse {
-            let up = decl.to_ascii_uppercase();
-            if up.contains(", 0)") || up.contains(",0)") {
-                return Err(Error::Invalid(format!(
-                    "invalid sparse dimension for column '{}'",
-                    m.column
-                )));
-            }
-        }
-        // Sparse vectors only support inner product.
-        if is_sparse && metric != "ip" {
-            return Err(Error::Invalid(format!(
-                "invalid distance type '{metric}' for a sparse column"
-            )));
-        }
-        // A `MATCH VECTOR` names the query element type; an unknown one is an
-        // error (the reference reports `INVALID_EMBEDDING_DATA_TYPE`).
-        if !is_tensor && !is_sparse {
-            if let Some(s) = arg_str(m.args.get(1)) {
-                if elem_type_named(&s).is_none() {
-                    return Err(Error::Invalid(format!("invalid embedding data type '{s}'")));
-                }
-            }
-        }
-        // `hamming` is defined on bit vectors only.
-        if metric == "hamming" && tensor_elem_type(decl) != ElemType::Bit {
-            return Err(Error::Invalid(
-                "not supported: hamming distance requires a bit vector".into(),
-            ));
-        }
-        let topn = if is_tensor {
-            // topn lives in the trailing parameter string; the default is 10.
-            // The reference multiplies it by 100 into a u32, so anything
-            // above `u32::MAX / 100` would wrap; it is rejected.
-            let raw = arg_str(m.args.get(3)).unwrap_or_default();
-            let value = raw
-                .split(';')
-                .filter_map(|part| {
-                    let (k, v) = part.split_once('=')?;
-                    k.trim().eq_ignore_ascii_case("topn").then_some(v.trim())
-                })
-                .next_back();
-            // The SDK sends the count positionally; `WITH (topn=…)` is the
-            // option spelling. Default 10.
-            let bare = raw.trim();
-            match value {
-                None => match bare.parse::<i64>() {
-                    Ok(n) if n > 0 => n as usize,
-                    _ => 10,
-                },
-                Some(v) => match v.parse::<i64>() {
-                    Ok(n) if n > 0 && n <= i64::from(u32::MAX / 100) => n as usize,
-                    Ok(_) => {
-                        return Err(Error::Invalid(
-                            "invalid parameter: topn must be a positive integer".into(),
-                        ))
-                    }
-                    Err(_) => {
-                        return Err(Error::Invalid(
-                            "invalid parameter: topn must be a positive integer".into(),
-                        ))
-                    }
-                },
-            }
-        } else {
-            let n = m.args.iter().rev().find_map(arg_int).unwrap_or(10);
-            if n <= 0 {
-                return Err(Error::Invalid(
-                    "invalid parameter: topn must be a positive integer".into(),
-                ));
-            }
-            n as usize
-        };
-        // `MATCH VECTOR` carries its options after `topn`; `SPARSE`/`TENSOR`
-        // carry them in the last argument (the reference's `opt_params` list).
-        // The SQL form may omit `topn`, in which case the options are the final
-        // string — a bare `'ip'` has no `=` and is not an option bag.
-        let params_idx = if is_tensor || is_sparse { 3 } else { 4 };
-        let params = arg_str(m.args.get(params_idx)).unwrap_or_else(|| {
-            if is_tensor || is_sparse {
-                m.args
-                    .iter()
-                    .rev()
-                    .find_map(|arg| match arg {
-                        ExprAst::Literal(Literal::Str(s)) if s.contains('=') => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            }
-        });
-        // `MATCH SPARSE` accepts exactly the names `ExpressionBinder::BuildSearchExpr`
-        // allows (`expression_binder_impl.cpp:1140-1146`): `alpha`, `beta`,
-        // `tail`, `threshold`. `index_name` / `ignore_index` are consumed by the
-        // service layer and `filter` is a separate field, so the port's string
-        // transport may carry them too. Note `tail` is accepted and **ignored**
-        // by the reference — `BMPUtil::ParseBmpSearchOptions` only reads
-        // `use_tail`, which never gets past the binder.
-        let sparse_known = |key: &str| {
-            matches!(
-                key,
-                // The reference's `opt_params` names.
-                "alpha"
-                    | "beta"
-                    | "tail"
-                    | "threshold"
-                    // Consumed by its service layer / separate fields.
-                    | "index_name"
-                    | "ignore_index"
-                    | "filter"
-                    // The port's SQL form may carry `topn` in the option bag
-                    // (`MATCH SPARSE (col, vec, 'ip', 'topn=5;alpha=0.5')`); the
-                    // reference takes it as the positional 4th argument.
-                    | "topn"
-            )
-        };
-        let sources: Vec<&str> = if is_sparse {
-            [Some(params.as_str()), with_opts]
-                .into_iter()
-                .flatten()
-                .collect()
-        } else {
-            vec![params.as_str()]
-        };
-        for source in sources {
-            for part in source.split(';').filter(|p| !p.trim().is_empty()) {
-                let key = part
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if key.is_empty() {
-                    continue;
-                }
-                if is_sparse {
-                    if !sparse_known(&key) {
-                        return Err(Error::Syntax(format!(
-                            "Unsupported optional parameter: {key}"
-                        )));
-                    }
-                    continue;
-                }
-                let known = matches!(
-                    key.as_str(),
-                    "topn"
-                        | "block_max"
-                        | "threshold"
-                        | "ef"
-                        | "ef_search"
-                        | "nprobe"
-                        | "io_limit"
-                        | "distance"
-                        | "similarity"
-                        | "alpha"
-                        | "beta"
-                        // `BMPUtil::ParseBmpSearchOptions`'s tail switch.
-                        | "use_tail"
-                        // index hints the SDK passes through; the planner picks the
-                        // index itself, so they are accepted and ignored.
-                        | "index_name"
-                        | "ignore_index"
-                        | "index_type"
-                        // `MATCH TEXT`/`MATCH SPARSE` carry a per-search filter.
-                        | "filter"
-                        // `ParseMatchTensorExpr`'s EMVB pruning thresholds; the
-                        // port's EMVB search scores candidates exactly and does
-                        // not prune on them yet.
-                        | "emvb_threshold_first"
-                        | "emvb_threshold_final"
-                        // `plaid_search_options` reads these four; an override
-                        // the reference would reject keeps the default, so they
-                        // have to reach it instead of failing here.
-                        | "plaid_n_ivf_probe"
-                        | "plaid_centroid_score_threshold"
-                        | "plaid_n_doc_to_score"
-                        | "plaid_n_full_scores"
-                        // rust_engine-only PLAID Gather coarse-scoring options (C++ planner does not accept them).
-                        | "plaid_gather"
-                        | "plaid_gather_pool"
-                        | "plaid_gather_alpha"
-                );
-                if !known {
-                    return Err(Error::Invalid(format!(
-                        "invalid parameter: unknown option '{key}'"
-                    )));
-                }
-            }
-        }
-        // `index_name=…` selects a specific index; naming one that does not
-        // exist is an error, and combining it with `ignore_index=true` is
-        // contradictory.
-        let option_value = |name: &str| {
-            params.split(';').find_map(|p| {
-                let (k, v) = p.split_once('=')?;
-                k.trim()
-                    .eq_ignore_ascii_case(name)
-                    .then(|| v.trim().to_string())
-            })
-        };
-        if option_value("index_name").is_some()
-            && option_value("ignore_index")
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        {
-            return Err(Error::Invalid(
-                "syntax: cannot combine index_name with ignore_index".into(),
-            ));
-        }
-        if let Some(want) = option_value("index_name") {
-            let exists = self.storage.catalog.index_by_name(table, &want)?.is_some();
-            if !exists {
-                return Err(Error::NotFound(format!("index '{want}'")));
-            }
-        }
-        // C++ `KnnScanSharedData` / `KnnSearchOption`: one object for the
-        // `WITH` and legacy option strings.
-        let knn_opts = knn_scan::KnnScanOptions::parse(with_opts, &params);
-        let threshold = knn_opts.threshold;
-        // `filter=…` narrows the candidates of this search (the SDK passes the
-        // same expression it would put in WHERE).
-        let search_filter = match option_value("filter") {
-            Some(f) if !f.is_empty() => {
-                let p = parse_filter_predicate(&f)?;
-                Some(planner::predicate_expr(&p, &self.table_schema(table)?)?)
-            }
-            _ => None,
-        };
-        // A per-search `filter=` and an outer WHERE are mutually exclusive (the
-        // reference rejects the combination).
-        if search_filter.is_some() && pred.is_some() {
-            return Err(Error::Invalid(
-                "cannot have both a filter option and a where clause".into(),
-            ));
-        }
-        for filter in [pred, in_filter.as_ref(), search_filter.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            self.validate_fulltext_filter_indexes(table, filter)?;
-        }
-        // Multi-vector: answer from the write-time index (sealed chunks + the
-        // memory tail) when no predicate needs the other columns. The index
-        // covers every live row, so this path does not scan the table.
-        // A `filter=` option or an in-parenthesis `WHERE` narrows the candidates
-        // before ranking; the reference bakes it into the search bitmask
-        // (`CalculateFilterBitmask`) instead of scanning, so the index answers it
-        // here too. The outer `WHERE` still takes the scan path: it may hold
-        // constructs this evaluator does not model.
-        if is_tensor && pred.is_none() {
-            let decl_up = types
-                .get(col_idx)
-                .map(|t| t.to_ascii_uppercase())
-                .unwrap_or_default();
-            let column = match_columns(&m.column)
-                .first()
-                .cloned()
-                .unwrap_or_default();
-            let ann_indexed = self.tensor_has_ann_index(table, &column);
-            if (decl_up.starts_with("MULTIVECTOR") || ann_indexed)
-                && tensor_elem_type(&decl_up) != ElemType::Bit
-            {
-                if let Some(dims) = type_dim(&decl_up) {
-                    if let Some(query) = query_multivector_rows(query_items, dims)? {
-                        // **Only the registered memory index**, which is what
-                        // holds this process's mapped chunks plus its unsealed
-                        // tail. A query does not load one: the chunks are
-                        // mapped and the tail is filled at open
-                        // (`recover_mem_index`) and after a write
-                        // (`apply_index_batch`). No index registered means no
-                        // answer from it, and the reference's `PlanWithIndex`
-                        // does the same - it leaves the index out and the scan
-                        // reads the blocks.
-                        let index = self
-                            .multivector_index_id(table, &column)
-                            .and_then(|id| self.cached_multivector_index(table, id));
-                        // Does the index hold anything to answer from? A PLAID
-                        // index below its build threshold holds no document at
-                        // all - the reference's `PlaidIndexInMem::SearchWithBitmask`
-                        // returns its row range for the caller to score from the
-                        // column, and the operator does exactly that. Falling
-                        // through to the exact scan below is that path; without
-                        // it a small column whose index never got enough
-                        // embeddings answered nothing.
-                        let usable = index
-                            .as_ref()
-                            .and_then(|index| {
-                                index.read().ok().map(|guard| {
-                                    guard.plaid.is_some()
-                                        || !guard.plaid_chunks.is_empty()
-                                        || !guard.tail.is_empty()
-                                        || !guard.sealed.is_empty()
-                                })
-                            })
-                            .unwrap_or(false);
-                        if let Some(index) = index.filter(|_| usable) {
-                            let dead = self.tombstone_set(table)?;
-                            let mut rank = |seqs: &[u64]| {
-                                let scores = self.tensor_scores(table, &column, dims, &query, seqs);
-                                materialization::check_active()?;
-                                Ok(scores.unwrap_or_default())
-                            };
-                            let plaid_options = crate::engine::state::plaid_search_options(
-                                |key| option_value(key),
-                                topn,
-                            );
-                            let filters: Vec<&Expr> = [in_filter.as_ref(), search_filter.as_ref()]
-                                .into_iter()
-                                .flatten()
-                                .collect();
-                            let allowed: Option<std::collections::HashSet<u64>> =
-                                if filters.is_empty() {
-                                    None
-                                } else {
-                                    Some(self.filter_row_ids(table, &filters).await?)
-                                };
-                            let hits = index.read().unwrap().search(
-                                &query,
-                                topn.max(1),
-                                &dead,
-                                Some(&mut rank),
-                                &plaid_options,
-                                allowed.as_ref(),
-                            )?;
-                            let out = self.materialize_index_hits(
-                                table, &hits, threshold, columns, &schema,
-                            )?;
-                            return Ok((out, hidden));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Multi-vector: answer from the write-time EMVB index (sealed chunks
-        // plus the memory tail) when no predicate needs the other columns.
-        // C++: `PhysicalMatchTensorScan` over `EMVBIndexInMem`/segment readers.
-        if is_tensor
-            && types
-                .get(col_idx)
-                .map(|t| t.to_ascii_uppercase().starts_with("MULTIVECTOR"))
-                .unwrap_or(false)
-            && pred.is_none()
-        {
-            let dims = types.get(col_idx).and_then(|t| type_dim(t));
-            if let Some(dims) = dims.filter(|d| *d > 0) {
-                if let Some(query) = query_multivector_rows(query_items, dims)? {
-                    let column = match_columns(&m.column)
-                        .first()
-                        .cloned()
-                        .unwrap_or_default();
-                    let tkey = self.table_key(table);
-                    let index_id = self.multivector_index_id(table, &column);
-                    let index = index_id.and_then(|id| {
-                        self.tables
-                            .lock()
-                            .unwrap()
-                            .get(&tkey)
-                            .and_then(|e| e.mv.get(&id))
-                            .cloned()
-                    });
-                    let usable = index
-                        .as_ref()
-                        .and_then(|index| {
-                            index.read().ok().map(|guard| {
-                                guard.plaid.is_some()
-                                    || !guard.plaid_chunks.is_empty()
-                                    || !guard.tail.is_empty()
-                                    || !guard.sealed.is_empty()
-                                    || guard.smve.is_some()
-                            })
-                        })
-                        .unwrap_or(false);
-                    if let Some(index) = index.filter(|_| usable) {
-                        let dead = self.tombstone_set(table)?;
-                        // The index names the candidates; their score is the
-                        // column's. One batch per query, so the blocks are
-                        // mapped once instead of once per candidate.
-                        let mut rank = |seqs: &[u64]| {
-                            let scores = self.tensor_scores(table, &column, dims, &query, seqs);
-                            materialization::check_active()?;
-                            Ok(scores.unwrap_or_default())
-                        };
-                        let plaid_options = crate::engine::state::plaid_search_options(
-                            |key| option_value(key),
-                            topn,
-                        );
-                        let filters: Vec<&Expr> = [in_filter.as_ref(), search_filter.as_ref()]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        let allowed: Option<std::collections::HashSet<u64>> = if filters.is_empty()
-                        {
-                            None
-                        } else {
-                            Some(self.filter_row_ids(table, &filters).await?)
-                        };
-                        let hits = index.read().unwrap().search(
-                            &query,
-                            topn.max(1),
-                            &dead,
-                            Some(&mut rank),
-                            &plaid_options,
-                            allowed.as_ref(),
-                        )?;
-                        let out =
-                            self.materialize_index_hits(table, &hits, threshold, columns, &schema)?;
-                        return Ok((out, hidden));
-                    }
-                }
-            }
-        }
-
-        // Rows come from whichever consumer needs them: an index answers with a
-        // candidate set and only those rows are decoded; the exact scan needs
-        // the table. `rows` therefore starts empty and is filled once the
-        // candidate set is known.
-        let has_filter = pred.is_some() || in_filter.is_some() || search_filter.is_some();
-        let mut rows: Vec<(usize, Vec<Value>)> = Vec::new();
-        // The predicates a scored row must pass. Defined here rather than next
-        // to the scan because the streamed rerank below scores one batch at a
-        // time, before that scan exists.
-        let raw_keep = |row: &[Value]| {
-            pred.is_none_or(|p| p.eval_predicate(row))
-                && in_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
-                && search_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
-        };
-        // The cache path scores from `score_cache` and never touches `rows`.
-        // A `bit` sparse column scores and renders as an integer.
-        let bit_sparse = is_sparse && types.get(col_idx).map(|t| is_bit_type(t)).unwrap_or(false);
-        // The rows the statement's predicates admit, as a row-id set.
-        //
-        // This is the reference's `CommonQueryFilter` bitmask built the cheap
-        // way: only the columns the predicate names are decoded, so a filter on
-        // `id` never reads the embedding or the text column. `None` means the
-        // shapes are not columnar-evaluable (LIKE, IN, a function, a column
-        // compared to a column), and then a filtered query keeps the exact scan
-        // - an index whose candidates the mask cannot prune would answer a short
-        // top-k (`docs/SPANN_DESIGN.md` §12.5).
-        //
-        // The tombstones are part of this mask even when there is no predicate:
-        // the reference folds them into `filter_result_` unconditionally
-        // (`common_query_filter_impl.cpp:234-241`), which is why an index with
-        // no filter still hides a deleted row instead of returning it. Skipping
-        // that here is what made a mostly-deleted table answer a short - or
-        // empty - top-k: the beam and the candidate pool were sized for
-        // `topn`, and every row they reached had been deleted.
+        in_filter: Option<&Expr>,
+        search_filter: Option<&Expr>,
+        has_filter: bool,
+    ) -> Result<(
+        Option<Arc<common::RowBitmap>>,
+        bool,
+        Option<Arc<common::RowMask>>,
+    )> {
         let (tombstones, tombstones_ok) = match self.tombstone_set_at(table, crate::read_ts()) {
             Ok(dead) => (Some(dead), true),
             Err(_) => (None, false),
@@ -13571,8 +13175,8 @@ impl Engine {
             (true, Some(dead)) => {
                 let filters: Vec<&Expr> = pred
                     .into_iter()
-                    .chain(in_filter.as_ref())
-                    .chain(search_filter.as_ref())
+                    .chain(in_filter)
+                    .chain(search_filter)
                     .collect();
                 // The analyzer maps, read fallibly before the mask: the error
                 // the mask would return is not one the exact scan below can
@@ -13604,731 +13208,899 @@ impl Engine {
             )),
             (false, _) => None,
         };
-        // An empty filter can match no row; return before index probing or the
-        // exact scan decodes every row only to reject it.
-        if allowed.as_ref().is_some_and(|mask| mask.is_empty()) {
-            return Ok((Vec::new(), hidden));
-        }
-        // When `allowed` exists, every row path below prefilters its rows by
-        // the mask, which already carries the index-aware full-text semantics
-        // (thresholds, named analyzers, literal runs). Keep then must not
-        // re-evaluate `filter_fulltext` through the raw tokenizer fallback.
-        let keep = |row: &[Value]| {
-            if has_filter && allowed.is_some() {
-                return true;
+        Ok((tombstones, tombstones_ok, allowed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_sparse_index_search(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        query_items: &[String],
+        types: &[String],
+        col_idx: usize,
+        with_opts: Option<&str>,
+        params: &str,
+        topn: usize,
+        threshold: Option<f64>,
+        columns: &[String],
+        schema: &[String],
+        tombstones: Option<&Arc<common::RowBitmap>>,
+        allowed: Option<&Arc<common::RowMask>>,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
+        materialization::reserve_elements::<(usize, f64)>(query_items.len())?;
+        materialization::reserve_elements::<(i32, f32)>(query_items.len())?;
+        let qv: Vec<(i32, f32)> = parse_sparse(query_items)
+            .into_iter()
+            .map(|(i, v)| (i as i32, v as f32))
+            .collect();
+        if !qv.is_empty() {
+            let column = match_columns(&m.column)
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let pg_engine = materialization::active()
+                .then(|| self.engine_handle())
+                .flatten();
+            let index = if let Some(engine) = pg_engine {
+                let table = table.to_owned();
+                // PG lookups only admit an existing reader. The blocking
+                // job resolves its catalog metadata and never rebuilds it.
+                crate::scheduler()
+                    .spawn_blocking(move || engine.sparse_index_for(&table, &column, width))
+                    .await
+            } else {
+                self.sparse_index_for(table, &column, width)
             }
-            raw_keep(row)
-        };
-        let filter_allowed_rows = |rows: &mut Vec<(usize, Vec<Value>)>| {
-            if has_filter {
-                if let Some(mask) = &allowed {
-                    rows.retain(|(seq, _)| mask.contains(*seq as u64));
-                }
-            }
-        };
-        // Sparse: answer from the write-time BMP index when there is no
-        // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
-        // with `BitmaskFilter`).
-        if is_sparse && !bit_sparse && (!has_filter || allowed.is_some()) {
-            let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
-            materialization::reserve_elements::<(usize, f64)>(query_items.len())?;
-            materialization::reserve_elements::<(i32, f32)>(query_items.len())?;
-            let qv: Vec<(i32, f32)> = parse_sparse(query_items)
-                .into_iter()
-                .map(|(i, v)| (i as i32, v as f32))
-                .collect();
-            if !qv.is_empty() {
-                let column = match_columns(&m.column)
-                    .first()
-                    .cloned()
-                    .unwrap_or_default();
-                let pg_engine = materialization::active()
-                    .then(|| self.engine_handle())
-                    .flatten();
-                let index = if let Some(engine) = pg_engine {
-                    let table = table.to_owned();
-                    // PG lookups only admit an existing reader. The blocking
-                    // job resolves its catalog metadata and never rebuilds it.
-                    crate::scheduler()
-                        .spawn_blocking(move || engine.sparse_index_for(&table, &column, width))
-                        .await
-                } else {
-                    self.sparse_index_for(table, &column, width)
-                }
-                .ok();
-                if let Some(index) = index {
-                    let empty_dead = common::RowBitmap::new();
-                    let dead = tombstones.as_deref().unwrap_or(&empty_dead);
-                    let bmp_options = parse_bmp_search_options(with_opts, &params);
-                    let hits = index.read().unwrap().search(
-                        &qv,
-                        topn.max(1),
-                        dead,
-                        bmp_options,
-                        allowed.as_deref(),
-                    )?;
-                    let out =
-                        self.materialize_index_hits(table, &hits, threshold, columns, &schema)?;
-                    return Ok((out, hidden));
-                }
+            .ok();
+            if let Some(index) = index {
+                let empty_dead = common::RowBitmap::new();
+                let dead = tombstones.map(|t| t.as_ref()).unwrap_or(&empty_dead);
+                let bmp_options = parse_bmp_search_options(with_opts, &params);
+                let hits = index.read().unwrap().search(
+                    &qv,
+                    topn.max(1),
+                    dead,
+                    bmp_options,
+                    allowed.map(|m| m.as_ref()),
+                )?;
+                let out = self.materialize_index_hits(table, &hits, threshold, columns, &schema)?;
+                return Ok(Some(out));
             }
         }
-        // Walk a persisted HNSW graph instead of every row when one is loaded
-        // for this column (plan #70). The candidates are still scored exactly
-        // below, so the ranking equals the exhaustive scan whenever the graph
-        // yields the whole top-`k` — `k` is generous and capped by the row
-        // count, which fully covers a small table.
-        // The query as `f32`, parsed **once**. The probe, the exact rescoring of
-        // its candidates and the exact scan all want the numbers, and each used
-        // to parse the literal again - at 1536d that is ~27 us a time.
-        let query_f32: Vec<f32> = if let Some(values) = query_vector_items {
-            values.iter().map(|x| *x as f32).collect()
-        } else {
-            query_items
-                .iter()
-                .filter_map(|x| x.parse::<f32>().ok())
-                .collect()
-        };
-        // An `async` block: the probe awaits its spann fan-out. Everything it
-        // touches before the first `await` is synchronous, so the readers'
-        // locks are released before the future can be parked (§7.6).
-        enum VectorProbe {
-            None,
-            Scored(Vec<(usize, f64, f64)>),
-            Candidates(std::collections::HashSet<usize>),
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_match_rows(
+        &self,
+        table: &str,
+        col_idx: usize,
+        is_sparse: bool,
+        is_tensor: bool,
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+        query_f32: &[f32],
+        metric: &str,
+        column_decl: &str,
+        pre_scored: Option<Vec<(usize, f64, f64)>>,
+        vector_candidates: Option<&std::collections::HashSet<usize>>,
+        scan_params: &knn_scan::PhysicalKnnScan<'_>,
+        keep: &(dyn Fn(&[Value]) -> bool + Sync),
+    ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
+        if let Some(pre) = pre_scored {
+            return Ok((Vec::new(), Some(pre)));
         }
-        let vector_probe = (async {
-            if is_sparse || is_tensor {
-                return VectorProbe::None;
-            }
-            let col_name = match match_columns(&m.column).first() {
-                Some(name) => name.clone(),
-                None => return VectorProbe::None,
-            };
-            let col_type = match types.get(col_idx) {
-                Some(t) => t.to_ascii_uppercase(),
-                None => return VectorProbe::None,
-            };
-            if col_type.starts_with("MULTIVECTOR") || is_bit_type(&col_type) {
-                return VectorProbe::None; // a single-vector index
-            }
-            let qv = &query_f32;
-            if qv.is_empty() {
-                return VectorProbe::None;
-            }
-            // A filtered query whose predicate the columnar evaluator does not
-            // cover has no mask to push down; the index would then return rows
-            // the filter rejects and the top-k could come out short.
-            if has_filter && allowed.is_none() {
-                return VectorProbe::None;
-            }
-            // The index this scan reads: the one the statement named, else the
-            // column's first HNSW/IVF/SPANN index.
-            let meta = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-                .unwrap_or_default()
-                .into_iter()
-                .find(|im| {
-                    im.column == col_name
-                        && (im.index_type.eq_ignore_ascii_case("HNSW")
-                            || im.index_type.eq_ignore_ascii_case("IVF")
-                            || im.index_type.eq_ignore_ascii_case("SPANN"))
-                });
-            let index_id = meta.as_ref().map(|im| im.id);
-            // §11.3 items 4/5: the monitor's beam is the search width, and a
-            // `WITH (recall_target = …)` on this statement overrides its target.
-            let beam = index_id.map(|id| {
-                // §15 writes `WITH (nprobe = 32)` for spann, and the SDK sends
-                // `nprobe` to every index type; for spann it *is* the search
-                // width (the number of partitions probed per level), so it is
-                // honoured as the same override `beam` is - only for spann, where
-                // the two words mean one thing.
-                let width_override = knn_opts.beam.or_else(|| {
-                    let spann = meta
-                        .as_ref()
-                        .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
-                    if spann {
-                        knn_opts.nprobe.filter(|n| *n > 0)
-                    } else {
-                        None
-                    }
-                });
-                let base = meta
-                    .as_ref()
-                    .and_then(|im| {
-                        im.options
-                            .iter()
-                            .find(|(key, _)| key.eq_ignore_ascii_case("beam"))
-                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                    })
-                    // The statement path defaults to the reference's *search*
-                    // width (32), not the index's build beam (8): the two are
-                    // different knobs in Cockroach
-                    // (`vector_search_beam_size` vs `IndexOptions.BaseBeamSize`).
-                    .unwrap_or(crate::spann_mem::DEFAULT_SEARCH_BEAM);
-                // A monitor belongs to one table's index: the id alone is unique only
-                // within the table, and a shared monitor handed a second table the
-                // first one's target, latency budget and width.
-                let monitor_key = (self.table_key(table), id);
-                let mut monitors = self.context.recall.lock().unwrap();
-                let monitor = monitors
-                    .entry(monitor_key.clone())
-                    .or_insert_with(|| RecallMonitor::new(base));
-                if let Some(target) = knn_opts.recall_target {
-                    monitor.set_target(target);
-                }
-                if let Some(budget) = knn_opts.latency_budget_ms {
-                    monitor.set_budget(budget);
-                }
-                recall_key = Some(monitor_key);
-                // `WITH (beam = …)` is a hard override (§11.3 item 5): the
-                // monitor still learns from the query, it just does not set the
-                // width for it.
-                //
-                // `adaptive_beam = false` on a spann index is the same override
-                // as a DDL-level policy (§15's example): the monitor keeps
-                // sampling - that is what `SHOW INDEX`'s recall estimate needs -
-                // but the width stays the index's own. Index types that have no
-                // such option keep the monitor's width.
-                // SPANN defaults to the shape-derived width (`leaf_share`)
-                // below; `adaptive_beam = true` explicitly lets the recall
-                // monitor widen it further (the `Options` default is false,
-                // and a `WITH (beam = …)` override skips both). Other index
-                // kinds keep the monitor's width as their beam.
-                let is_spann = meta
-                    .as_ref()
-                    .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
-                let spann_adaptive = is_spann
-                    && meta.as_ref().is_some_and(|im| {
-                        im.options.iter().any(|(key, value)| {
-                            key.eq_ignore_ascii_case("adaptive_beam")
-                                && value.trim().eq_ignore_ascii_case("true")
-                        })
-                    });
-                let adaptive = !is_spann || spann_adaptive;
-                // The width also has to follow the tree's shape.
-                //
-                // CockroachDB's C-SPANN keeps `BaseBeamSize` an absolute count of
-                // partitions per level (32, halved per level up to the root) and
-                // leaves recall to a deployment-level figure; its adaptive z-score
-                // pass is off for ordinary SQL queries. An absolute count works
-                // there because their partition size is a build-wide constant in
-                // practice. Ours is capped by `max_partition_size`, so the leaf
-                // count grows with the table and a fixed 32 probes a *shrinking
-                // share* of the leaves:
-                //
-                //   961 leaves (40k x 1536d):   32 = 3.3% -> recall@10 0.973
-                //   4033 leaves (200k x 1536d):  32 = 0.79% -> 0.918
-                //   4033 leaves (200k x 1536d): 121 = 3.0% -> 0.948
-                //
-                // So the width is the base raised to `LEAF_SHARE` percent of the
-                // leaves, capped at `LEAF_SHARE_CAP` to bound the probe: a share of
-                // the table is O(rows), and past the cap recall decays with size
-                // again - `WITH (beam = …)` / `nprobe` still name an exact width.
-                let partitions = {
-                    let tables = self.tables.lock().unwrap();
-                    tables
-                        .get(&self.table_key(table))
-                        .and_then(|entry| entry.spann.get(&id))
-                        .map(|handle| handle.shape().0)
-                        .unwrap_or(0)
-                };
-                let leaf_share = (partitions * crate::spann_mem::LEAF_SHARE)
-                    .div_ceil(100)
-                    .clamp(base, crate::spann_mem::LEAF_SHARE_CAP.max(base));
-                width_override.unwrap_or_else(|| {
-                    let shape_width = if is_spann { leaf_share } else { base };
-                    if adaptive {
-                        monitor.beam().max(shape_width)
-                    } else {
-                        shape_width
-                    }
-                })
-            });
-            // How many rows the graph has to cover for its answer to be
-            // complete. The cache knows it when it is warm; otherwise it is the
-            // count the write paths publish. Without either, the coverage test
-            // cannot be made and the exact scan runs - which is what
-            // `Some(usize)` here avoids (an indexed query must never fall back
-            // to the table just because nothing was cached yet).
-            let live_count = index_id.and_then(|_| {
-                // The count the write paths publish; without one the first
-                // query walks the block versions (bounded, done once per
-                // table) rather than guessing at the coverage.
-                //
-                // The guard must be dropped **before** `row_count` runs: it
-                // locks `tables` itself, and a temporary `MutexGuard` in this
-                // chain would live to the end of the statement - a
-                // self-deadlock on a non-reentrant lock.
-                let published = self
-                    .tables
-                    .lock()
-                    .unwrap()
-                    .get(&self.table_key(table))
-                    .and_then(|e| e.live_rows);
-                published
-                    .or_else(|| self.row_count(table).ok())
-                    .filter(|rows| *rows > 0)
-            });
-            // `candidates ∪ uncovered`: the rows the index can win plus the rows
-            // it does not cover (`§9.7`). Both are scored exactly, so a partly
-            // covered table costs the uncovered rows instead of every row.
-            let elem_is_f32 = crate::blocks::embedding_shape(&col_type)
-                .is_some_and(|(dim, element_type)| dim == query_f32.len() && element_type == 6);
-            let probe = self
-                .knn_candidates(&knn_scan::KnnCandidateScan {
+        match vector_candidates {
+            Some(cands) => {
+                self.scan_indexed_candidates(
                     table,
-                    index_id,
-                    query: qv,
-                    rows: &rows,
-                    live_rows: None,
-                    live_count,
-                    topn,
-                    metric: &metric,
-                    options: &knn_opts,
-                    allowed: allowed.as_deref(),
-                    beam,
-                    elem_is_f32,
-                })
-                .await;
-            let read_ts = crate::read_ts();
-            let no_newer_commit = read_ts == u64::MAX || self.txn.current_ts() < read_ts;
-            match probe {
-                Some(probe)
-                    // When `has_filter` is true, `allowed` is `Some` (guarded above) and
-                    // `probe.scored` is only populated when `uncovered` is empty, so every
-                    // hit was already admitted by `allowed` inside the index search.
-                    if (!has_filter || allowed.is_some())
-                        && tombstones_ok
-                        && no_newer_commit
-                        && probe.scored.is_some()
-                        && crate::blocks::embedding_shape(&col_type).is_some_and(
-                            |(dim, element_type)| dim == query_f32.len() && element_type == 6,
-                        ) =>
-                {
-                    VectorProbe::Scored(probe.scored.unwrap_or_default())
-                }
-                Some(probe) => match probe.into_rows() {
-                    Ok(rows) => VectorProbe::Candidates(rows),
-                    Err(_) => VectorProbe::None,
-                },
-                None => VectorProbe::None,
+                    cands,
+                    col_idx,
+                    is_sparse,
+                    is_tensor,
+                    has_filter,
+                    allowed,
+                    query_f32,
+                    metric,
+                    column_decl,
+                    scan_params,
+                    keep,
+                )
+                .await
             }
-        })
-        .await;
-        materialization::check_active()?;
-        let (pre_scored, vector_candidates) = match vector_probe {
-            VectorProbe::None => (None, None),
-            VectorProbe::Scored(scored) => (Some(scored), None),
-            VectorProbe::Candidates(cands) => (None, Some(cands)),
+            None => {
+                self.scan_without_candidates(
+                    table,
+                    col_idx,
+                    is_sparse,
+                    is_tensor,
+                    has_filter,
+                    allowed,
+                    query_f32,
+                    metric,
+                    column_decl,
+                    scan_params,
+                    keep,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_indexed_candidates(
+        &self,
+        table: &str,
+        cands: &std::collections::HashSet<usize>,
+        col_idx: usize,
+        is_sparse: bool,
+        is_tensor: bool,
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+        query_f32: &[f32],
+        metric: &str,
+        column_decl: &str,
+        scan_params: &knn_scan::PhysicalKnnScan<'_>,
+        keep: &(dyn Fn(&[Value]) -> bool + Sync),
+    ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
+        if cands.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        if !is_sparse && !is_tensor {
+            let dense = crate::blocks::embedding_shape(column_decl)
+                .filter(|(dim, element_type)| *dim == query_f32.len() && *element_type == 6);
+            if dense.is_some() && (!has_filter || allowed.is_some()) {
+                let merged = self.dense_candidate_scores(
+                    table,
+                    cands,
+                    col_idx,
+                    column_decl,
+                    query_f32,
+                    metric,
+                    allowed,
+                )?;
+                return Ok((Vec::new(), Some(merged)));
+            }
+            materialization::reserve_elements::<u64>(cands.len())?;
+            let mut ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
+            ids.sort_unstable();
+            let scored = self
+                .score_match_batches(table, &ids, col_idx, has_filter, allowed, scan_params, keep)
+                .await?;
+            return Ok((Vec::new(), Some(scored)));
+        }
+        materialization::reserve_elements::<u64>(cands.len())?;
+        let ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
+        let rows = self.fetch_match_candidates(table, &ids, col_idx, has_filter, allowed)?;
+        Ok((rows, None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_without_candidates(
+        &self,
+        table: &str,
+        col_idx: usize,
+        is_sparse: bool,
+        is_tensor: bool,
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+        query_f32: &[f32],
+        metric: &str,
+        column_decl: &str,
+        scan_params: &knn_scan::PhysicalKnnScan<'_>,
+        keep: &(dyn Fn(&[Value]) -> bool + Sync),
+    ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
+        if is_sparse || is_tensor {
+            let mut fetched = self.fetch_rows_with_ids(table).await?;
+            filter_allowed_rows(&mut fetched, has_filter, allowed);
+            return Ok((fetched, None));
+        }
+        let dense = if has_filter {
+            None
+        } else {
+            crate::blocks::embedding_shape(column_decl)
+                .filter(|(dim, element_type)| *dim == query_f32.len() && *element_type == 6)
         };
-        // An index answered: its candidates carry the vectors to score, so the
-        // column is never read whole. Without one the exact scan wants the
-        // parsed column, and building the cache is what makes a repeated exact
-        // query cheap.
-        // The scan's own metadata, needed by the streamed per-batch scans below.
-        let column_decl = types
+        let ids: Vec<u64> = if dense.is_some() {
+            Vec::new()
+        } else {
+            let live = self.live_row_ids(table);
+            materialization::reserve_elements::<u64>(live.len())?;
+            let mut ids: Vec<u64> = live.into_iter().map(|seq| seq as u64).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let merged = match dense {
+            Some((dim, element_type)) => self.dense_full_scan_scores(
+                table,
+                col_idx,
+                dim,
+                element_type,
+                query_f32,
+                metric,
+                scan_params,
+            )?,
+            None => {
+                self.score_match_batches(
+                    table,
+                    &ids,
+                    col_idx,
+                    has_filter,
+                    allowed,
+                    scan_params,
+                    keep,
+                )
+                .await?
+            }
+        };
+        Ok((Vec::new(), Some(merged)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_full_scan_scores(
+        &self,
+        table: &str,
+        col_idx: usize,
+        dim: usize,
+        element_type: i32,
+        query_f32: &[f32],
+        metric: &str,
+        scan_params: &knn_scan::PhysicalKnnScan<'_>,
+    ) -> Result<Vec<(usize, f64, f64)>> {
+        let mut cursor = self.block_cursor(table)?;
+        let mut top = scan_params.topn_collector();
+        cursor.for_each_block_f32(col_idx, dim, element_type, &mut |base, floats, slots| {
+            for slot in slots.iter().copied() {
+                let at = slot * dim;
+                let Some(row) = floats.get(at..at + dim) else {
+                    continue;
+                };
+                let (sim, dist) = crate::vector_score_f32(query_f32, row, metric);
+                if top.push((base + slot, sim, dist)).is_err() {
+                    return false;
+                }
+            }
+            true
+        })?;
+        materialization::check_active()?;
+        Ok(top.into_rows())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_multivector_index_path(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        types: &[String],
+        col_idx: usize,
+        query_items: &[String],
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        search_filter: Option<&Expr>,
+        topn: usize,
+        threshold: Option<f64>,
+        columns: &[String],
+        schema: &[String],
+        params: &str,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        if !(is_tensor_kind(m) && pred.is_none()) {
+            return Ok(None);
+        }
+        let column = match_columns(&m.column)
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let decl_up = types
             .get(col_idx)
             .map(|t| t.to_ascii_uppercase())
             .unwrap_or_default();
-        let query_elem_arg = arg_str(m.args.get(1));
-        let scan_params = knn_scan::PhysicalKnnScan {
-            column_index: col_idx,
-            column_type: &column_decl,
-            is_sparse,
-            is_tensor,
-            is_bit_sparse: bit_sparse,
-            query_items,
-            query_values: query_vector_items,
-            query_elem_type: query_elem_arg.as_deref(),
-            topn,
-            metric: &metric,
-            threshold,
-            rows: &[],
-            vector_candidates: None,
-        };
-        let fetch_candidates = |ids: &[u64]| -> Result<Vec<(usize, Vec<Value>)>> {
-            let mut got = self.fetch_some_rows_with_ids(table, ids)?;
-            filter_allowed_rows(&mut got);
-            if !has_filter {
-                for (_, row) in &mut got {
-                    let value = row.get(col_idx).cloned().unwrap_or(Value::Null);
-                    *row = vec![Value::Null; col_idx + 1];
-                    row[col_idx] = value;
-                }
-            }
-            Ok(got)
-        };
-        // A dense candidate list is decoded and scored **one batch at a time**.
-        //
-        // The rerank pool is sized by the beam (hundreds of rows at 1 bit), and
-        // holding every decoded row at once is precisely the memory spann
-        // exists to save: 812 rows × 1536d × 4 B is 5 MB per concurrent query,
-        // plus the block pages they pull into the page cache. Each batch is
-        // reduced to its own top-n - a superset of the global top-n within that
-        // batch - so the union stays exact while the peak is O(batch · dim).
-        let mut streamed: Option<Vec<(usize, f64, f64)>> = None;
-        // 64 rows: one batch is ~400 KB at 1536d, small enough that the
-        // per-query working set stops mattering next to the index itself.
-        const RERANK_BATCH: usize = 64;
-        // Both indexed and full scans can discard everything outside each
-        // batch's top-n before merging the scores.
-        let score_batches = async |ids: &[u64]| -> Result<Vec<(usize, f64, f64)>> {
-            let none: HashMap<usize, f64> = HashMap::new();
-            let mut merged: Vec<(usize, f64, f64)> = Vec::new();
-            for chunk in ids.chunks(RERANK_BATCH) {
-                let got = fetch_candidates(chunk)?;
-                let batch = knn_scan::PhysicalKnnScan {
-                    rows: &got,
-                    vector_candidates: None,
-                    ..scan_params
-                };
-                let scored = batch
-                    .finish(batch.execute(&keep, &none, &none).await?)
-                    .scored;
-                materialization::reserve_elements::<(usize, f64, f64)>(scored.len())?;
-                merged.extend(scored);
-            }
-            Ok(merged)
-        };
-        // The candidate set is known: decode only the rows it kept, or the whole
-        // table when no index answered. There is no vector cache to consult -
-        // the mapped blocks are the cache (the pages stay in the OS page cache
-        // and the mapping is shared), and a heap copy of the column would only
-        // duplicate what the mapping already hands out.
+        let ann_indexed = self.tensor_has_ann_index(table, &column);
+        if !(decl_up.starts_with("MULTIVECTOR") || ann_indexed)
+            || tensor_elem_type(&decl_up) == ElemType::Bit
         {
-            // No index answered: there is no candidate list to decode, and
-            // materializing the table (a full-width `Vec<Value>` per row) is
-            // exactly the allocation the old cache made. Score the visible
-            // vectors one batch at a time and keep each batch's top-n; the
-            // output rows are fetched afterwards, for the final hits only.
-            // Sparse and tensor scans still take the whole column: their scores
-            // are built from it before ranking (the BMP index and MaxSim read
-            // `rows`).
-            rows = if let Some(pre) = pre_scored {
-                streamed = Some(pre);
-                Vec::new()
-            } else {
-                match &vector_candidates {
-                    // The fast path: a dense embedding whose declared shape matches
-                    // the query (including filtered probes, since both index hits and
-                    // `uncovered_rows` already passed `allowed`). The row is decoded as
-                    // `f32` out of its block (`BlockCursor::vectors`) instead of being
-                    // rendered into the text form and parsed back - on 1536d that round
-                    // trip was ~240 us of rendering plus ~27 us of parsing per candidate,
-                    // which made the pool the entire query (`spann_query_profile_1536d`).
-                    Some(cands)
-                        if !cands.is_empty()
-                        && (!has_filter || allowed.is_some())
-                        && !is_sparse
-                        && !is_tensor
-                        // `f32` only: `cursor.vectors` below decodes the block
-                        // as `f32`, so an integer or double column has to take
-                        // the row path.
-                        && crate::blocks::embedding_shape(&column_decl)
-                            .is_some_and(|(dim, element_type)| {
-                                dim == query_f32.len() && element_type == 6
-                            }) =>
-                    {
-                        let (dim, element_type) =
-                            crate::blocks::embedding_shape(&column_decl).expect("guard checked it");
-                        materialization::reserve_elements::<u64>(cands.len())?;
-                        materialization::reserve_elements::<(usize, f64, f64)>(cands.len())?;
-                        let mut ids: Vec<u64> = cands
-                            .iter()
-                            .map(|seq| *seq as u64)
-                            .filter(|seq| allowed.as_ref().is_none_or(|mask| mask.contains(*seq)))
-                            .collect();
-                        ids.sort_unstable();
-                        let mut merged: Vec<(usize, f64, f64)> = Vec::with_capacity(ids.len());
-                        let mut cursor = self.block_cursor(table)?;
-                        for chunk in ids.chunks(RERANK_BATCH) {
-                            materialization::reserve_elements::<f32>(
-                                chunk.len().saturating_mul(dim),
-                            )?;
-                            for (seq, stored) in
-                                cursor.vectors(col_idx, dim, element_type, chunk)?
-                            {
-                                let (sim, dist) =
-                                    crate::vector_score_f32(&query_f32, &stored, &metric);
-                                merged.push((seq, sim, dist));
-                            }
-                        }
-                        streamed = Some(merged);
-                        Vec::new()
-                    }
-                    Some(cands) if !cands.is_empty() && !is_sparse && !is_tensor => {
-                        materialization::reserve_elements::<u64>(cands.len())?;
-                        let mut ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
-                        ids.sort_unstable();
-                        streamed = Some(score_batches(&ids).await?);
-                        Vec::new()
-                    }
-                    // A predicate reads other columns, so a filtered query needs the
-                    // whole row; an unfiltered one is scored from the vector column
-                    // alone and gets its output rows from the block pass below.
-                    //
-                    // A point read here, not a block pass: the uncovered rows are
-                    // the ones written after the index was built, and those live in
-                    // the append buffer as often as in a block - a block-only read
-                    // silently dropped them (`§12.6`).
-                    Some(cands) if !cands.is_empty() => {
-                        materialization::reserve_elements::<u64>(cands.len())?;
-                        let ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
-                        fetch_candidates(&ids)?
-                    }
-                    Some(_) => Vec::new(),
-                    None if !is_sparse && !is_tensor => {
-                        // The in-place `f32` decode the indexed path uses, when the
-                        // query and the column's declared element agree on it; a
-                        // filtered query needs the whole row, so it takes the row
-                        // batches below.
-                        //
-                        // The element has to be `f32` (code 6): `for_each_block_f32`
-                        // walks the block's bytes as `f32` and returns immediately
-                        // for anything else, so a `TINYINT`/`UINT8`/`DOUBLE` column
-                        // would take the dense branch and produce no rows at all -
-                        // `test_knn_hnsw_u8` read that as an empty result.
-                        let dense = if has_filter {
-                            None
-                        } else {
-                            crate::blocks::embedding_shape(&column_decl).filter(
-                                |(dim, element_type)| *dim == query_f32.len() && *element_type == 6,
-                            )
-                        };
-                        // The row-id list is only for the fallback that decodes
-                        // rows; the dense path walks the blocks themselves. Building
-                        // it costs a `HashSet` of every row, which the profile put at
-                        // ~45% of a SIFT 1M scan.
-                        let ids: Vec<u64> = if dense.is_some() {
-                            Vec::new()
-                        } else {
-                            let live = self.live_row_ids(table);
-                            materialization::reserve_elements::<u64>(live.len())?;
-                            let mut ids: Vec<u64> =
-                                live.into_iter().map(|seq| seq as u64).collect();
-                            ids.sort_unstable();
-                            ids
-                        };
-                        let mut cursor = match dense {
-                            Some(_) => Some(self.block_cursor(table)?),
-                            None => None,
-                        };
-                        let merged = if let (Some((dim, element_type)), Some(cursor)) =
-                            (dense, cursor.as_mut())
-                        {
-                            // The dense full scan reads the mapped `f32` bytes and
-                            // scores straight out of them - no `Vec<f32>` per row
-                            // (that copy was 64% of this query on SIFT 1M), no
-                            // per-batch set, no sort.
-                            // The reference keeps a top-k heap and reduces it as it
-                            // scans; this reduces per block instead of collecting
-                            // every row, so the working set is `topn` per block
-                            // rather than 1M `(id, sim, dist)` triples.
-                            // One running top-n for the whole scan: each row is
-                            // compared against the set's current cutoff, so the
-                            // 122 per-block `select_nth_unstable_by` calls (16% of
-                            // this query) are gone.
-                            let mut top = scan_params.topn_collector();
-                            cursor.for_each_block_f32(
-                                col_idx,
-                                dim,
-                                element_type,
-                                // The whole block at once: one call per block, and
-                                // the row slices come straight out of the mapping.
-                                &mut |base, floats, slots| {
-                                    for slot in slots.iter().copied() {
-                                        let at = slot * dim;
-                                        let Some(row) = floats.get(at..at + dim) else {
-                                            continue;
-                                        };
-                                        let (sim, dist) =
-                                            crate::vector_score_f32(&query_f32, row, &metric);
-                                        if top.push((base + slot, sim, dist)).is_err() {
-                                            return false;
-                                        }
-                                    }
-                                    true
-                                },
-                            )?;
-                            materialization::check_active()?;
-                            top.into_rows()
-                        } else {
-                            score_batches(&ids).await?
-                        };
-                        streamed = Some(merged);
-                        Vec::new()
-                    }
-                    None => {
-                        let mut fetched = self.fetch_rows_with_ids(table).await?;
-                        filter_allowed_rows(&mut fetched);
-                        fetched
-                    }
-                }
-            };
+            return Ok(None);
         }
-        // One BMP index per query over the scanned rows: sparse vectors use the
-        // ported block-max scoring; other kinds leave this empty.
-        let bmp_scores: HashMap<usize, f64> = async {
-            if !is_sparse || bit_sparse || (has_filter && allowed.is_none()) {
-                return Ok::<_, Error>(HashMap::new());
-            }
-            materialization::reserve_elements::<(usize, f64)>(query_items.len())?;
-            materialization::reserve_elements::<(i32, f32)>(query_items.len())?;
-            let query_i32: Vec<(i32, f32)> = parse_sparse(query_items)
-                .into_iter()
-                .map(|(i, v)| (i as i32, v as f32))
-                .collect();
-            // The fallback builds a per-query BMP image for each segment in memory.
-            let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
-            #[allow(clippy::type_complexity)]
-            let mut segments: HashMap<u64, Vec<(u64, Vec<(i32, f32)>)>> = HashMap::new();
-            for (seq, row) in &rows {
-                let Some(Value::Str(v)) = row.get(col_idx) else {
-                    continue;
-                };
-                if materialization::active() {
-                    let terms = v.split(',').count();
-                    materialization::reserve_elements::<(usize, f64)>(terms)?;
-                    materialization::reserve_elements::<(i32, f32)>(terms)?;
-                    materialization::reserve_elements::<(u64, Vec<storage::bmp::SparseDoc>)>(1)?;
-                    materialization::reserve_elements::<storage::bmp::SparseDoc>(1)?;
-                }
-                let entries: Vec<(i32, f32)> = parse_sparse_str(v)
-                    .into_iter()
-                    .map(|(i, x)| (i as i32, x as f32))
-                    .collect();
-                let segment = (*seq as u64) >> 32;
-                segments
-                    .entry(segment)
-                    .or_default()
-                    .push((*seq as u64 & 0xffff_ffff, entries));
-            }
-            let mut best: HashMap<usize, f64> = HashMap::new();
-            let bmp_options = parse_bmp_search_options(with_opts, &params);
-            let block_size = index::sparse::BMP_BLOCK_SIZE;
-            for (segment, mut docs) in segments {
-                // Each physical row id is unique within a segment.
-                docs.sort_unstable_by_key(|(row, _)| *row);
-                let term_num = docs
-                    .iter()
-                    .flat_map(|(_, entries)| entries)
-                    .filter_map(|(term, _)| usize::try_from(*term).ok())
-                    .max()
-                    .map_or(1, |term| term + 1);
-                if materialization::active() {
-                    // A dimension-sized temporary index can exceed the query
-                    // budget even when a single row matches.
-                    materialization::reserve(storage::bmp::temporary_index_bytes(
-                        block_size, &docs, term_num,
-                    ))?;
-                }
-                let reader = crate::scheduler()
-                    .spawn_blocking(move || {
-                        let bytes = storage::bmp::encode_bmp(block_size, width, &docs, term_num);
-                        storage::bmp::BmpReader::from_bytes(&bytes, width)
-                    })
-                    .await;
-                let Ok(reader) = reader else {
-                    continue;
-                };
-                materialization::reserve(reader.search_workspace_bytes(query_i32.len(), topn))?;
-                materialization::reserve_elements::<(usize, f64)>(topn.min(reader.doc_count()))?;
-                for (row, score) in
-                    reader.search_filtered(&query_i32, topn.max(1), bmp_options, |row| {
-                        let id = (segment << 32) | row as u64;
-                        allowed.as_ref().is_none_or(|mask| mask.contains(id))
-                    })
-                {
-                    let id = ((segment << 32) | row as u64) as usize;
-                    let score = score as f64;
-                    best.entry(id)
-                        .and_modify(|s| {
-                            if score > *s {
-                                *s = score
-                            }
-                        })
-                        .or_insert(score);
-                }
-            }
-            Ok(best)
-        }
-        .await?;
-        // Multi-vector: one `MultiVectorIndex` per segment, MaxSim + inner
-        // top-n, merged across segments (the reference's handler shape).
-        let mv_scores: HashMap<usize, f64> = (|| -> Result<_> {
-            if !is_tensor || bit_sparse {
-                return Ok(HashMap::new());
-            }
-            let Some(decl) = types.get(col_idx).map(|t| t.to_ascii_uppercase()) else {
-                return Ok(HashMap::new());
-            };
-            if !decl.starts_with("MULTIVECTOR") {
-                return Ok(HashMap::new());
-            }
-            let Some(dims) = type_dim(&decl) else {
-                return Ok(HashMap::new());
-            };
-            let Some(query) = query_multivector_rows(query_items, dims)? else {
-                return Ok(HashMap::new());
-            };
-            // Exact MaxSim over the scanned rows. The persisted segments and
-            // residual codes are built at write/seal time (`MultiVectorIndex`);
-            // a scan never writes index files.
-            let mut best: HashMap<usize, f64> = HashMap::new();
-            for (seq, row) in &rows {
-                let Some(Value::Str(v)) = row.get(col_idx) else {
-                    continue;
-                };
-                if let Some(doc) = parse_multivector_query_doc(v, dims)? {
-                    materialization::reserve_elements::<(usize, f64)>(1)?;
-                    best.insert(*seq, f64::from(maxsim_tokens(&query, &doc)));
-                }
-            }
-            Ok(best)
-        })()?;
-        // C++ `PhysicalKnnScan`: exact scoring/ranking of the scanned rows
-        // (filters live in the filter-scan base; the index probe above is
-        // `KnnCandidateScan`).
-        let scan = knn_scan::PhysicalKnnScan {
-            rows: &rows,
-            vector_candidates,
-            ..scan_params
+        let Some(dims) = type_dim(&decl_up) else {
+            return Ok(None);
         };
-        // Scoring only ever reads the vector column, so the rows it decoded are
-        // projections of it. The result rows are read separately (all columns),
-        // which is why this scan cannot reuse them.
-        //
-        // A streamed rerank has already scored every batch and kept each
-        // batch's top-n; `finish` then orders that union and truncates it,
-        // which is the same answer for a monotone ranking key.
-        let state = match streamed {
-            Some(scored) => scan.finish(knn_scan::KnnScanOperatorState {
-                scored,
-                use_sim: scan.is_knn_min_heap(),
-            }),
-            None => scan.finish(scan.execute(&keep, &bmp_scores, &mv_scores).await?),
+        let Some(query) = query_multivector_rows(query_items, dims)? else {
+            return Ok(None);
         };
-        let use_sim = state.use_sim;
-        let scored = state.scored;
-        // §11.3 item 4: one query in `DEFAULT_SAMPLE_RATE` is also answered
-        // exactly (from the warm vector cache, never by decoding the table), and
-        // the gap between the two answers is what adapts the search width.
-        if let Some(key) = &recall_key {
-            self.observe_recall(
-                key,
-                scan,
-                &keep,
-                &bmp_scores,
-                &mv_scores,
-                &scored,
-                query_started.elapsed(),
+        let index = self
+            .multivector_index_id(table, &column)
+            .and_then(|id| self.cached_multivector_index(table, id));
+        let Some(index) = index.filter(|i| multivector_index_usable(i, false)) else {
+            return Ok(None);
+        };
+        let filters: Vec<&Expr> = [in_filter, search_filter].into_iter().flatten().collect();
+        let out = self
+            .search_multivector_index(
+                table, &column, dims, &query, index, topn, threshold, columns, schema, &filters,
+                params,
             )
-            .await;
-        }
+            .await?;
+        Ok(Some(out))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn try_emvb_index_path(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        types: &[String],
+        col_idx: usize,
+        query_items: &[String],
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        search_filter: Option<&Expr>,
+        topn: usize,
+        threshold: Option<f64>,
+        columns: &[String],
+        schema: &[String],
+        params: &str,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        if !is_tensor_kind(m)
+            || pred.is_some()
+            || !types
+                .get(col_idx)
+                .map(|t| t.to_ascii_uppercase().starts_with("MULTIVECTOR"))
+                .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let dims = types.get(col_idx).and_then(|t| type_dim(t));
+        let Some(dims) = dims.filter(|d| *d > 0) else {
+            return Ok(None);
+        };
+        let Some(query) = query_multivector_rows(query_items, dims)? else {
+            return Ok(None);
+        };
+        let column = match_columns(&m.column)
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let tkey = self.table_key(table);
+        let index_id = self.multivector_index_id(table, &column);
+        let index = index_id.and_then(|id| {
+            self.tables
+                .lock()
+                .unwrap()
+                .get(&tkey)
+                .and_then(|e| e.mv.get(&id))
+                .cloned()
+        });
+        let Some(index) = index.filter(|i| multivector_index_usable(i, true)) else {
+            return Ok(None);
+        };
+        let filters: Vec<&Expr> = [in_filter, search_filter].into_iter().flatten().collect();
+        let out = self
+            .search_multivector_index(
+                table, &column, dims, &query, index, topn, threshold, columns, schema, &filters,
+                params,
+            )
+            .await?;
+        Ok(Some(out))
+    }
+
+    fn fetch_match_candidates(
+        &self,
+        table: &str,
+        ids: &[u64],
+        col_idx: usize,
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        let mut got = self.fetch_some_rows_with_ids(table, ids)?;
+        filter_allowed_rows(&mut got, has_filter, allowed);
+        if !has_filter {
+            for (_, row) in &mut got {
+                let value = row.get(col_idx).cloned().unwrap_or(Value::Null);
+                *row = vec![Value::Null; col_idx + 1];
+                row[col_idx] = value;
+            }
+        }
+        Ok(got)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn score_match_batches(
+        &self,
+        table: &str,
+        ids: &[u64],
+        col_idx: usize,
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+        scan_params: &knn_scan::PhysicalKnnScan<'_>,
+        keep: &(dyn Fn(&[Value]) -> bool + Sync),
+    ) -> Result<Vec<(usize, f64, f64)>> {
+        let none: HashMap<usize, f64> = HashMap::new();
+        let mut merged: Vec<(usize, f64, f64)> = Vec::new();
+        for chunk in ids.chunks(RERANK_BATCH) {
+            let got = self.fetch_match_candidates(table, chunk, col_idx, has_filter, allowed)?;
+            let batch = scan_params.for_batch(&got, None);
+            let scored = batch
+                .finish(batch.execute(keep, &none, &none).await?)
+                .scored;
+            materialization::reserve_elements::<(usize, f64, f64)>(scored.len())?;
+            merged.extend(scored);
+        }
+        Ok(merged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_candidate_scores(
+        &self,
+        table: &str,
+        cands: &std::collections::HashSet<usize>,
+        col_idx: usize,
+        column_decl: &str,
+        query_f32: &[f32],
+        metric: &str,
+        allowed: Option<&Arc<common::RowMask>>,
+    ) -> Result<Vec<(usize, f64, f64)>> {
+        let (dim, element_type) =
+            crate::blocks::embedding_shape(column_decl).expect("guard checked it");
+        materialization::reserve_elements::<u64>(cands.len())?;
+        materialization::reserve_elements::<(usize, f64, f64)>(cands.len())?;
+        let mut ids: Vec<u64> = cands
+            .iter()
+            .map(|seq| *seq as u64)
+            .filter(|seq| allowed.is_none_or(|mask| mask.contains(*seq)))
+            .collect();
+        ids.sort_unstable();
+        let mut merged: Vec<(usize, f64, f64)> = Vec::with_capacity(ids.len());
+        let mut cursor = self.block_cursor(table)?;
+        for chunk in ids.chunks(RERANK_BATCH) {
+            materialization::reserve_elements::<f32>(chunk.len().saturating_mul(dim))?;
+            for (seq, stored) in cursor.vectors(col_idx, dim, element_type, chunk)? {
+                let (sim, dist) = crate::vector_score_f32(query_f32, &stored, metric);
+                merged.push((seq, sim, dist));
+            }
+        }
+        Ok(merged)
+    }
+
+    fn prepare_match_options(
+        &self,
+        table: &str,
+        params: &str,
+        with_opts: Option<&str>,
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        schema: &[String],
+    ) -> Result<(knn_scan::KnnScanOptions, Option<Expr>)> {
+        if match_option_value(params, "index_name").is_some()
+            && match_option_value(params, "ignore_index")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        {
+            return Err(Error::Invalid(
+                "syntax: cannot combine index_name with ignore_index".into(),
+            ));
+        }
+        if let Some(want) = match_option_value(params, "index_name") {
+            if self.storage.catalog.index_by_name(table, &want)?.is_none() {
+                return Err(Error::NotFound(format!("index '{want}'")));
+            }
+        }
+        let knn_opts = knn_scan::KnnScanOptions::parse(with_opts, params);
+        let search_filter = match match_option_value(params, "filter") {
+            Some(f) if !f.is_empty() => {
+                let p = parse_filter_predicate(&f)?;
+                Some(planner::predicate_expr(&p, schema)?)
+            }
+            _ => None,
+        };
+        if search_filter.is_some() && pred.is_some() {
+            return Err(Error::Invalid(
+                "cannot have both a filter option and a where clause".into(),
+            ));
+        }
+        self.validate_match_filters(table, pred, in_filter, search_filter.as_ref())?;
+        Ok((knn_opts, search_filter))
+    }
+
+    fn validate_match_filters(
+        &self,
+        table: &str,
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        search_filter: Option<&Expr>,
+    ) -> Result<()> {
+        for filter in [pred, in_filter, search_filter].into_iter().flatten() {
+            self.validate_fulltext_filter_indexes(table, filter)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_probe(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        types: &[String],
+        col_idx: usize,
+        is_sparse: bool,
+        is_tensor: bool,
+        query_f32: &[f32],
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+        knn_opts: &knn_scan::KnnScanOptions,
+        topn: usize,
+        metric: &str,
+        tombstones_ok: bool,
+        recall_key: &mut Option<crate::engine::recall::RecallKey>,
+    ) -> VectorProbe {
+        let rows: Vec<(usize, Vec<Value>)> = Vec::new();
+        if is_sparse || is_tensor {
+            return VectorProbe::None;
+        }
+        let col_name = match match_columns(&m.column).first() {
+            Some(name) => name.clone(),
+            None => return VectorProbe::None,
+        };
+        let col_type = match types.get(col_idx) {
+            Some(t) => t.to_ascii_uppercase(),
+            None => return VectorProbe::None,
+        };
+        if col_type.starts_with("MULTIVECTOR") || is_bit_type(&col_type) {
+            return VectorProbe::None; // a single-vector index
+        }
+        let qv = &query_f32;
+        if qv.is_empty() {
+            return VectorProbe::None;
+        }
+        // A filtered query whose predicate the columnar evaluator does not
+        // cover has no mask to push down; the index would then return rows
+        // the filter rejects and the top-k could come out short.
+        if has_filter && allowed.is_none() {
+            return VectorProbe::None;
+        }
+        // The index this scan reads: the one the statement named, else the
+        // column's first HNSW/IVF/SPANN index.
+        let meta = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|im| {
+                im.column == col_name
+                    && (im.index_type.eq_ignore_ascii_case("HNSW")
+                        || im.index_type.eq_ignore_ascii_case("IVF")
+                        || im.index_type.eq_ignore_ascii_case("SPANN"))
+            });
+        let index_id = meta.as_ref().map(|im| im.id);
+        // §11.3 items 4/5: the monitor's beam is the search width, and a
+        // `WITH (recall_target = …)` on this statement overrides its target.
+        let beam = index_id.map(|id| {
+            // §15 writes `WITH (nprobe = 32)` for spann, and the SDK sends
+            // `nprobe` to every index type; for spann it *is* the search
+            // width (the number of partitions probed per level), so it is
+            // honoured as the same override `beam` is - only for spann, where
+            // the two words mean one thing.
+            let width_override = knn_opts.beam.or_else(|| {
+                let spann = meta
+                    .as_ref()
+                    .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
+                if spann {
+                    knn_opts.nprobe.filter(|n| *n > 0)
+                } else {
+                    None
+                }
+            });
+            let base = meta
+                .as_ref()
+                .and_then(|im| {
+                    im.options
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("beam"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                })
+                // The statement path defaults to the reference's *search*
+                // width (32), not the index's build beam (8): the two are
+                // different knobs in Cockroach
+                // (`vector_search_beam_size` vs `IndexOptions.BaseBeamSize`).
+                .unwrap_or(crate::spann_mem::DEFAULT_SEARCH_BEAM);
+            // A monitor belongs to one table's index: the id alone is unique only
+            // within the table, and a shared monitor handed a second table the
+            // first one's target, latency budget and width.
+            let monitor_key = (self.table_key(table), id);
+            let mut monitors = self.context.recall.lock().unwrap();
+            let monitor = monitors
+                .entry(monitor_key.clone())
+                .or_insert_with(|| RecallMonitor::new(base));
+            if let Some(target) = knn_opts.recall_target {
+                monitor.set_target(target);
+            }
+            if let Some(budget) = knn_opts.latency_budget_ms {
+                monitor.set_budget(budget);
+            }
+            *recall_key = Some(monitor_key);
+            // `WITH (beam = …)` is a hard override (§11.3 item 5): the
+            // monitor still learns from the query, it just does not set the
+            // width for it.
+            //
+            // `adaptive_beam = false` on a spann index is the same override
+            // as a DDL-level policy (§15's example): the monitor keeps
+            // sampling - that is what `SHOW INDEX`'s recall estimate needs -
+            // but the width stays the index's own. Index types that have no
+            // such option keep the monitor's width.
+            // SPANN defaults to the shape-derived width (`leaf_share`)
+            // below; `adaptive_beam = true` explicitly lets the recall
+            // monitor widen it further (the `Options` default is false,
+            // and a `WITH (beam = …)` override skips both). Other index
+            // kinds keep the monitor's width as their beam.
+            let is_spann = meta
+                .as_ref()
+                .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
+            let spann_adaptive = is_spann
+                && meta.as_ref().is_some_and(|im| {
+                    im.options.iter().any(|(key, value)| {
+                        key.eq_ignore_ascii_case("adaptive_beam")
+                            && value.trim().eq_ignore_ascii_case("true")
+                    })
+                });
+            let adaptive = !is_spann || spann_adaptive;
+            // The width also has to follow the tree's shape.
+            //
+            // CockroachDB's C-SPANN keeps `BaseBeamSize` an absolute count of
+            // partitions per level (32, halved per level up to the root) and
+            // leaves recall to a deployment-level figure; its adaptive z-score
+            // pass is off for ordinary SQL queries. An absolute count works
+            // there because their partition size is a build-wide constant in
+            // practice. Ours is capped by `max_partition_size`, so the leaf
+            // count grows with the table and a fixed 32 probes a *shrinking
+            // share* of the leaves:
+            //
+            //   961 leaves (40k x 1536d):   32 = 3.3% -> recall@10 0.973
+            //   4033 leaves (200k x 1536d):  32 = 0.79% -> 0.918
+            //   4033 leaves (200k x 1536d): 121 = 3.0% -> 0.948
+            //
+            // So the width is the base raised to `LEAF_SHARE` percent of the
+            // leaves, capped at `LEAF_SHARE_CAP` to bound the probe: a share of
+            // the table is O(rows), and past the cap recall decays with size
+            // again - `WITH (beam = …)` / `nprobe` still name an exact width.
+            let partitions = {
+                let tables = self.tables.lock().unwrap();
+                tables
+                    .get(&self.table_key(table))
+                    .and_then(|entry| entry.spann.get(&id))
+                    .map(|handle| handle.shape().0)
+                    .unwrap_or(0)
+            };
+            let leaf_share = (partitions * crate::spann_mem::LEAF_SHARE)
+                .div_ceil(100)
+                .clamp(base, crate::spann_mem::LEAF_SHARE_CAP.max(base));
+            width_override.unwrap_or_else(|| {
+                let shape_width = if is_spann { leaf_share } else { base };
+                if adaptive {
+                    monitor.beam().max(shape_width)
+                } else {
+                    shape_width
+                }
+            })
+        });
+        // How many rows the graph has to cover for its answer to be
+        // complete. The cache knows it when it is warm; otherwise it is the
+        // count the write paths publish. Without either, the coverage test
+        // cannot be made and the exact scan runs - which is what
+        // `Some(usize)` here avoids (an indexed query must never fall back
+        // to the table just because nothing was cached yet).
+        let live_count = index_id.and_then(|_| {
+            // The count the write paths publish; without one the first
+            // query walks the block versions (bounded, done once per
+            // table) rather than guessing at the coverage.
+            //
+            // The guard must be dropped **before** `row_count` runs: it
+            // locks `tables` itself, and a temporary `MutexGuard` in this
+            // chain would live to the end of the statement - a
+            // self-deadlock on a non-reentrant lock.
+            let published = self
+                .tables
+                .lock()
+                .unwrap()
+                .get(&self.table_key(table))
+                .and_then(|e| e.live_rows);
+            published
+                .or_else(|| self.row_count(table).ok())
+                .filter(|rows| *rows > 0)
+        });
+        // `candidates ∪ uncovered`: the rows the index can win plus the rows
+        // it does not cover (`§9.7`). Both are scored exactly, so a partly
+        // covered table costs the uncovered rows instead of every row.
+        let elem_is_f32 = crate::blocks::embedding_shape(&col_type)
+            .is_some_and(|(dim, element_type)| dim == query_f32.len() && element_type == 6);
+        let probe = self
+            .knn_candidates(&knn_scan::KnnCandidateScan {
+                table,
+                index_id,
+                query: qv,
+                rows: &rows,
+                live_rows: None,
+                live_count,
+                topn,
+                metric: &metric,
+                options: &knn_opts,
+                allowed: allowed.map(|m| &**m),
+                beam,
+                elem_is_f32,
+            })
+            .await;
+        let read_ts = crate::read_ts();
+        let no_newer_commit = read_ts == u64::MAX || self.txn.current_ts() < read_ts;
+        match probe {
+            Some(probe)
+                // When `has_filter` is true, `allowed` is `Some` (guarded above) and
+                // `probe.scored` is only populated when `uncovered` is empty, so every
+                // hit was already admitted by `allowed` inside the index search.
+                if (!has_filter || allowed.is_some())
+                    && tombstones_ok
+                    && no_newer_commit
+                    && probe.scored.is_some()
+                    && crate::blocks::embedding_shape(&col_type).is_some_and(
+                        |(dim, element_type)| dim == query_f32.len() && element_type == 6,
+                    ) =>
+            {
+                VectorProbe::Scored(probe.scored.unwrap_or_default())
+            }
+            Some(probe) => match probe.into_rows() {
+                Ok(rows) => VectorProbe::Candidates(rows),
+                Err(_) => VectorProbe::None,
+            },
+            None => VectorProbe::None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bmp_scores_for_rows(
+        &self,
+        rows: &[(usize, Vec<Value>)],
+        query_items: &[String],
+        types: &[String],
+        col_idx: usize,
+        is_sparse: bool,
+        bit_sparse: bool,
+        has_filter: bool,
+        allowed: Option<&Arc<common::RowMask>>,
+        with_opts: Option<&str>,
+        params: &str,
+        topn: usize,
+    ) -> Result<HashMap<usize, f64>> {
+        if !is_sparse || bit_sparse || (has_filter && allowed.is_none()) {
+            return Ok::<_, Error>(HashMap::new());
+        }
+        materialization::reserve_elements::<(usize, f64)>(query_items.len())?;
+        materialization::reserve_elements::<(i32, f32)>(query_items.len())?;
+        let query_i32: Vec<(i32, f32)> = parse_sparse(query_items)
+            .into_iter()
+            .map(|(i, v)| (i as i32, v as f32))
+            .collect();
+        // The fallback builds a per-query BMP image for each segment in memory.
+        let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
+        #[allow(clippy::type_complexity)]
+        let mut segments: HashMap<u64, Vec<(u64, Vec<(i32, f32)>)>> = HashMap::new();
+        for (seq, row) in rows {
+            let Some(Value::Str(v)) = row.get(col_idx) else {
+                continue;
+            };
+            if materialization::active() {
+                let terms = v.split(',').count();
+                materialization::reserve_elements::<(usize, f64)>(terms)?;
+                materialization::reserve_elements::<(i32, f32)>(terms)?;
+                materialization::reserve_elements::<(u64, Vec<storage::bmp::SparseDoc>)>(1)?;
+                materialization::reserve_elements::<storage::bmp::SparseDoc>(1)?;
+            }
+            let entries: Vec<(i32, f32)> = parse_sparse_str(v)
+                .into_iter()
+                .map(|(i, x)| (i as i32, x as f32))
+                .collect();
+            let segment = (*seq as u64) >> 32;
+            segments
+                .entry(segment)
+                .or_default()
+                .push((*seq as u64 & 0xffff_ffff, entries));
+        }
+        let mut best: HashMap<usize, f64> = HashMap::new();
+        let bmp_options = parse_bmp_search_options(with_opts, &params);
+        let block_size = index::sparse::BMP_BLOCK_SIZE;
+        for (segment, mut docs) in segments {
+            // Each physical row id is unique within a segment.
+            docs.sort_unstable_by_key(|(row, _)| *row);
+            let term_num = docs
+                .iter()
+                .flat_map(|(_, entries)| entries)
+                .filter_map(|(term, _)| usize::try_from(*term).ok())
+                .max()
+                .map_or(1, |term| term + 1);
+            if materialization::active() {
+                // A dimension-sized temporary index can exceed the query
+                // budget even when a single row matches.
+                materialization::reserve(storage::bmp::temporary_index_bytes(
+                    block_size, &docs, term_num,
+                ))?;
+            }
+            let reader = crate::scheduler()
+                .spawn_blocking(move || {
+                    let bytes = storage::bmp::encode_bmp(block_size, width, &docs, term_num);
+                    storage::bmp::BmpReader::from_bytes(&bytes, width)
+                })
+                .await;
+            let Ok(reader) = reader else {
+                continue;
+            };
+            materialization::reserve(reader.search_workspace_bytes(query_i32.len(), topn))?;
+            materialization::reserve_elements::<(usize, f64)>(topn.min(reader.doc_count()))?;
+            for (row, score) in
+                reader.search_filtered(&query_i32, topn.max(1), bmp_options, |row| {
+                    let id = (segment << 32) | row as u64;
+                    allowed.as_ref().is_none_or(|mask| mask.contains(id))
+                })
+            {
+                let id = ((segment << 32) | row as u64) as usize;
+                let score = score as f64;
+                best.entry(id)
+                    .and_modify(|s| {
+                        if score > *s {
+                            *s = score
+                        }
+                    })
+                    .or_insert(score);
+            }
+        }
+        Ok(best)
+    }
+
+    fn mv_scores_for_rows(
+        &self,
+        rows: &[(usize, Vec<Value>)],
+        query_items: &[String],
+        types: &[String],
+        col_idx: usize,
+        is_tensor: bool,
+        bit_sparse: bool,
+    ) -> Result<HashMap<usize, f64>> {
+        if !is_tensor || bit_sparse {
+            return Ok(HashMap::new());
+        }
+        let Some(decl) = types.get(col_idx).map(|t| t.to_ascii_uppercase()) else {
+            return Ok(HashMap::new());
+        };
+        if !decl.starts_with("MULTIVECTOR") {
+            return Ok(HashMap::new());
+        }
+        let Some(dims) = type_dim(&decl) else {
+            return Ok(HashMap::new());
+        };
+        let Some(query) = query_multivector_rows(query_items, dims)? else {
+            return Ok(HashMap::new());
+        };
+        // Exact MaxSim over the scanned rows. The persisted segments and
+        // residual codes are built at write/seal time (`MultiVectorIndex`);
+        // a scan never writes index files.
+        let mut best: HashMap<usize, f64> = HashMap::new();
+        for (seq, row) in rows {
+            let Some(Value::Str(v)) = row.get(col_idx) else {
+                continue;
+            };
+            if let Some(doc) = parse_multivector_query_doc(v, dims)? {
+                materialization::reserve_elements::<(usize, f64)>(1)?;
+                best.insert(*seq, f64::from(maxsim_tokens(&query, &doc)));
+            }
+        }
+        Ok(best)
+    }
+
+    async fn assemble_match_rows(
+        &self,
+        table: &str,
+        columns: &[String],
+        scored: Vec<(usize, f64, f64)>,
+        bit_sparse: bool,
+        use_sim: bool,
+    ) -> Result<Vec<Vec<Value>>> {
         // The result rows are read from the blocks in one pass. The scoring pass
         // decoded only the vector column (a projection), so it cannot supply
         // them, and a point read per row took the journal/KV path at ~3 ms a
@@ -14416,6 +14188,546 @@ impl Engine {
             }
             out.push(row);
         }
+
+        Ok(out)
+    }
+
+    async fn search_multivector_index(
+        &self,
+        table: &str,
+        column: &str,
+        dims: usize,
+        query: &[Vec<f32>],
+        index: Arc<std::sync::RwLock<MultiVectorIndex>>,
+        topn: usize,
+        threshold: Option<f64>,
+        columns: &[String],
+        schema: &[String],
+        filters: &[&Expr],
+        params: &str,
+    ) -> Result<Vec<Vec<Value>>> {
+        let dead = self.tombstone_set(table)?;
+        let mut rank = |seqs: &[u64]| {
+            let scores = self.tensor_scores(table, column, dims, query, seqs);
+            materialization::check_active()?;
+            Ok(scores.unwrap_or_default())
+        };
+        let plaid_options =
+            crate::engine::state::plaid_search_options(|key| match_option_value(params, key), topn);
+        let allowed: Option<std::collections::HashSet<u64>> = if filters.is_empty() {
+            None
+        } else {
+            Some(self.filter_row_ids(table, filters).await?)
+        };
+        let hits = index.read().unwrap().search(
+            query,
+            topn.max(1),
+            &dead,
+            Some(&mut rank),
+            &plaid_options,
+            allowed.as_ref(),
+        )?;
+        self.materialize_index_hits(table, &hits, threshold, columns, schema)
+    }
+
+    fn validate_match_index_hints(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        using_index: Option<&str>,
+        is_tensor: bool,
+        is_sparse: bool,
+    ) -> Result<()> {
+        if !is_tensor && !is_sparse {
+            if let Some(parser::ExprAst::Literal(parser::Literal::Str(name))) = m.args.get(4) {
+                let name = name.trim();
+                if !name.is_empty()
+                    && !name.contains('=')
+                    && !name.contains(';')
+                    && !self
+                        .storage
+                        .catalog
+                        .indexes_of_table(&self.qualified_table(table))?
+                        .iter()
+                        .any(|im| im.name == name)
+                {
+                    return Err(Error::NotFound(format!("index '{name}'")));
+                }
+            }
+        }
+        if let Some(list) = using_index {
+            self.validate_using_index_names(table, list)?;
+        }
+        Ok(())
+    }
+
+    fn validate_using_index_names(&self, table: &str, list: &str) -> Result<()> {
+        let indexes = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))?;
+        for name in list
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+        {
+            if !indexes.iter().any(|im| im.name == name) {
+                return Err(Error::Invalid(format!("index '{name}' does not exist")));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_match_query(
+        &self,
+        m: &MatchClause,
+        decl: &str,
+        query_len: usize,
+        is_sparse: bool,
+        is_tensor: bool,
+    ) -> Result<()> {
+        if !is_sparse && !is_tensor {
+            self.validate_vector_query(m, decl, query_len)?;
+        }
+        if !is_sparse && !is_tensor {
+            self.validate_vector_query_element(m, decl)?;
+        }
+        Ok(())
+    }
+
+    fn validate_vector_query(&self, m: &MatchClause, decl: &str, query_len: usize) -> Result<()> {
+        let is_multi = decl.to_ascii_uppercase().starts_with("MULTIVECTOR");
+        if is_multi {
+            return Ok(());
+        }
+        let Some(d) = type_dim(decl) else {
+            return Ok(());
+        };
+        let bit_col = tensor_elem_type(decl) == ElemType::Bit;
+        let ok = query_len != 0 && (query_len == d || (bit_col && query_len * 8 == d));
+        if ok {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!(
+            "query embedding has {} dimensions, but column '{}' expects {}",
+            query_len, m.column, d
+        )))
+    }
+
+    fn validate_vector_query_element(&self, m: &MatchClause, decl: &str) -> Result<()> {
+        let col_elem = tensor_elem_type(decl);
+        let q_elem = elem_type_of_optional(m.args.get(1)).unwrap_or(ElemType::Float32);
+        let ok = if col_elem == ElemType::Bit {
+            matches!(q_elem, ElemType::Bit | ElemType::Float32)
+        } else {
+            q_elem == col_elem
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(Error::Invalid(
+            "query element type does not match the column's".into(),
+        ))
+    }
+
+    fn parse_match_metric(
+        &self,
+        m: &MatchClause,
+        decl: &str,
+        is_sparse: bool,
+        is_tensor: bool,
+    ) -> Result<String> {
+        let metric = arg_str(m.args.get(if is_sparse { 1 } else { 2 }))
+            .unwrap_or_else(|| if is_sparse { "ip".into() } else { "l2".into() })
+            .to_ascii_lowercase();
+        if is_sparse {
+            self.validate_sparse_metric(m, decl, &metric)?;
+        }
+        if !is_tensor && !is_sparse {
+            if let Some(s) = arg_str(m.args.get(1)) {
+                if elem_type_named(&s).is_none() {
+                    return Err(Error::Invalid(format!("invalid embedding data type '{s}'")));
+                }
+            }
+        }
+        if metric == "hamming" && tensor_elem_type(decl) != ElemType::Bit {
+            return Err(Error::Invalid(
+                "not supported: hamming distance requires a bit vector".into(),
+            ));
+        }
+        Ok(metric)
+    }
+
+    fn validate_sparse_metric(&self, m: &MatchClause, decl: &str, metric: &str) -> Result<()> {
+        let up = decl.to_ascii_uppercase();
+        if up.contains(", 0)") || up.contains(",0)") {
+            return Err(Error::Invalid(format!(
+                "invalid sparse dimension for column '{}'",
+                m.column
+            )));
+        }
+        if metric != "ip" {
+            return Err(Error::Invalid(format!(
+                "invalid distance type '{metric}' for a sparse column"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run_one_match(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        using_index: Option<&str>,
+        with_opts: Option<&str>,
+        pred: Option<&Expr>,
+        columns: &[String],
+    ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
+        let hidden: Vec<String> = planner::SEARCH_HIDDEN_NAMES
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        let is_sparse = m.kind.eq_ignore_ascii_case("SPARSE");
+        let is_tensor = m.kind.eq_ignore_ascii_case("TENSOR");
+        if m.kind.eq_ignore_ascii_case("TEXT") {
+            let out = self
+                .search_text_terms(table, m, pred, &hidden, columns)
+                .await?;
+            return Ok(out);
+        }
+        if !m.kind.eq_ignore_ascii_case("VECTOR") && !is_sparse && !is_tensor {
+            return Ok((Vec::new(), hidden));
+        }
+        self.validate_match_index_hints(table, m, using_index, is_tensor, is_sparse)?;
+        let schema = self.table_schema(table)?;
+        let types = self.column_types(table)?;
+        // §11.3 item 4: the end-to-end latency a sampled query reports.
+        let query_started = std::time::Instant::now();
+        // The index whose recall monitor decides the search width, set below
+        // once the statement has picked an index.
+        let mut recall_key: Option<crate::engine::recall::RecallKey> = None;
+        // An in-parenthesis `WHERE` filter also prunes candidates before ranking.
+        let in_filter = match m.filter.as_ref() {
+            Some(p) => Some(planner::predicate_expr(p, &schema)?),
+            None => None,
+        };
+        let col_idx = match match_columns(&m.column)
+            .iter()
+            .find_map(|c| schema.iter().position(|s| s == c))
+        {
+            Some(i) => i,
+            None => return Ok((Vec::new(), hidden)),
+        };
+        let decl = types.get(col_idx).map(String::as_str).unwrap_or("");
+        if !is_embedding_type(decl) && !is_tensor_type(decl) && !is_sparse_type(decl) {
+            return Err(Error::Invalid(format!(
+                "syntax: column '{}' is not a vector column",
+                m.column
+            )));
+        }
+        let (query_text, query_vector_items) = match_query_items(m, is_sparse || is_tensor);
+        let query_items = query_text.as_ref();
+        let query_len = query_vector_items.map_or(query_items.len(), <[f64]>::len);
+        self.validate_match_query(m, decl, query_len, is_sparse, is_tensor)?;
+        let metric = self.parse_match_metric(m, decl, is_sparse, is_tensor)?;
+        let topn = parse_match_topn(m, is_tensor)?;
+        // `MATCH VECTOR` carries its options after `topn`; `SPARSE`/`TENSOR`
+        // carry them in the last argument (the reference's `opt_params` list).
+        // The SQL form may omit `topn`, in which case the options are the final
+        // string — a bare `'ip'` has no `=` and is not an option bag.
+        let params = parse_match_params(m, is_sparse, is_tensor);
+        validate_match_option_keys(&params, with_opts, is_sparse)?;
+        let (knn_opts, search_filter) = self.prepare_match_options(
+            table,
+            &params,
+            with_opts,
+            pred,
+            in_filter.as_ref(),
+            &schema,
+        )?;
+        let threshold = knn_opts.threshold;
+        if let Some(out) = self
+            .try_multivector_index_path(
+                table,
+                m,
+                &types,
+                col_idx,
+                query_items,
+                pred,
+                in_filter.as_ref(),
+                search_filter.as_ref(),
+                topn,
+                threshold,
+                columns,
+                &schema,
+                &params,
+            )
+            .await?
+        {
+            return Ok((out, hidden));
+        }
+        if let Some(out) = self
+            .try_emvb_index_path(
+                table,
+                m,
+                &types,
+                col_idx,
+                query_items,
+                pred,
+                in_filter.as_ref(),
+                search_filter.as_ref(),
+                topn,
+                threshold,
+                columns,
+                &schema,
+                &params,
+            )
+            .await?
+        {
+            return Ok((out, hidden));
+        }
+        let has_filter = pred.is_some() || in_filter.is_some() || search_filter.is_some();
+        // The predicates a scored row must pass. Defined here rather than next
+        // to the scan because the streamed rerank below scores one batch at a
+        // time, before that scan exists.
+        let raw_keep = |row: &[Value]| {
+            pred.is_none_or(|p| p.eval_predicate(row))
+                && in_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
+                && search_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
+        };
+        // The cache path scores from `score_cache` and never touches `rows`.
+        // A `bit` sparse column scores and renders as an integer.
+        let bit_sparse = is_sparse && types.get(col_idx).map(|t| is_bit_type(t)).unwrap_or(false);
+        // The rows the statement's predicates admit, as a row-id set.
+        //
+        // This is the reference's `CommonQueryFilter` bitmask built the cheap
+        // way: only the columns the predicate names are decoded, so a filter on
+        // `id` never reads the embedding or the text column. `None` means the
+        // shapes are not columnar-evaluable (LIKE, IN, a function, a column
+        // compared to a column), and then a filtered query keeps the exact scan
+        // - an index whose candidates the mask cannot prune would answer a short
+        // top-k (`docs/SPANN_DESIGN.md` §12.5).
+        //
+        // The tombstones are part of this mask even when there is no predicate:
+        // the reference folds them into `filter_result_` unconditionally
+        // (`common_query_filter_impl.cpp:234-241`), which is why an index with
+        // no filter still hides a deleted row instead of returning it. Skipping
+        // that here is what made a mostly-deleted table answer a short - or
+        // empty - top-k: the beam and the candidate pool were sized for
+        // `topn`, and every row they reached had been deleted.
+        let (tombstones, tombstones_ok, allowed) = self
+            .compute_match_allowed(
+                table,
+                pred,
+                in_filter.as_ref(),
+                search_filter.as_ref(),
+                has_filter,
+            )
+            .await?;
+        // An empty filter can match no row; return before index probing or the
+        // exact scan decodes every row only to reject it.
+        if allowed.as_ref().is_some_and(|mask| mask.is_empty()) {
+            return Ok((Vec::new(), hidden));
+        }
+        // When `allowed` exists, every row path below prefilters its rows by
+        // the mask, which already carries the index-aware full-text semantics
+        // (thresholds, named analyzers, literal runs). Keep then must not
+        // re-evaluate `filter_fulltext` through the raw tokenizer fallback.
+        let keep = |row: &[Value]| {
+            if has_filter && allowed.is_some() {
+                return true;
+            }
+            raw_keep(row)
+        };
+        // Sparse: answer from the write-time BMP index when there is no
+        // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
+        // with `BitmaskFilter`).
+        if is_sparse && !bit_sparse && (!has_filter || allowed.is_some()) {
+            if let Some(out) = self
+                .try_sparse_index_search(
+                    table,
+                    m,
+                    query_items,
+                    &types,
+                    col_idx,
+                    with_opts,
+                    &params,
+                    topn,
+                    threshold,
+                    columns,
+                    &schema,
+                    tombstones.as_ref(),
+                    allowed.as_ref(),
+                )
+                .await?
+            {
+                return Ok((out, hidden));
+            }
+        }
+        // Walk a persisted HNSW graph instead of every row when one is loaded
+        // for this column (plan #70). The candidates are still scored exactly
+        // below, so the ranking equals the exhaustive scan whenever the graph
+        // yields the whole top-`k` — `k` is generous and capped by the row
+        // count, which fully covers a small table.
+        // The query as `f32`, parsed **once**. The probe, the exact rescoring of
+        // its candidates and the exact scan all want the numbers, and each used
+        // to parse the literal again - at 1536d that is ~27 us a time.
+        let query_f32: Vec<f32> = if let Some(values) = query_vector_items {
+            values.iter().map(|x| *x as f32).collect()
+        } else {
+            query_items
+                .iter()
+                .filter_map(|x| x.parse::<f32>().ok())
+                .collect()
+        };
+        // An `async` block: the probe awaits its spann fan-out. Everything it
+        // touches before the first `await` is synchronous, so the readers'
+        // locks are released before the future can be parked (§7.6).
+        let vector_probe = self
+            .vector_probe(
+                table,
+                m,
+                &types,
+                col_idx,
+                is_sparse,
+                is_tensor,
+                &query_f32,
+                has_filter,
+                allowed.as_ref(),
+                &knn_opts,
+                topn,
+                &metric,
+                tombstones_ok,
+                &mut recall_key,
+            )
+            .await;
+        materialization::check_active()?;
+        let (pre_scored, vector_candidates) = match vector_probe {
+            VectorProbe::None => (None, None),
+            VectorProbe::Scored(scored) => (Some(scored), None),
+            VectorProbe::Candidates(cands) => (None, Some(cands)),
+        };
+        // An index answered: its candidates carry the vectors to score, so the
+        // column is never read whole. Without one the exact scan wants the
+        // parsed column, and building the cache is what makes a repeated exact
+        // query cheap.
+        // The scan's own metadata, needed by the streamed per-batch scans below.
+        let column_decl = types
+            .get(col_idx)
+            .map(|t| t.to_ascii_uppercase())
+            .unwrap_or_default();
+        let query_elem_arg = arg_str(m.args.get(1));
+        let scan_params = knn_scan::PhysicalKnnScan {
+            column_index: col_idx,
+            column_type: &column_decl,
+            is_sparse,
+            is_tensor,
+            is_bit_sparse: bit_sparse,
+            query_items,
+            query_values: query_vector_items,
+            query_elem_type: query_elem_arg.as_deref(),
+            topn,
+            metric: &metric,
+            threshold,
+            rows: &[],
+            vector_candidates: None,
+        };
+        // A dense candidate list is decoded and scored **one batch at a time**.
+        //
+        // The rerank pool is sized by the beam (hundreds of rows at 1 bit), and
+        // holding every decoded row at once is precisely the memory spann
+        // exists to save: 812 rows × 1536d × 4 B is 5 MB per concurrent query,
+        // plus the block pages they pull into the page cache. Each batch is
+        // reduced to its own top-n - a superset of the global top-n within that
+        // batch - so the union stays exact while the peak is O(batch · dim).
+        // Both indexed and full scans can discard everything outside each
+        // batch's top-n before merging the scores.
+        // The candidate set is known: decode only the rows it kept, or the whole
+        // table when no index answered. There is no vector cache to consult -
+        // the mapped blocks are the cache (the pages stay in the OS page cache
+        // and the mapping is shared), and a heap copy of the column would only
+        // duplicate what the mapping already hands out.
+        let (rows, streamed) = self
+            .scan_match_rows(
+                table,
+                col_idx,
+                is_sparse,
+                is_tensor,
+                has_filter,
+                allowed.as_ref(),
+                &query_f32,
+                &metric,
+                &column_decl,
+                pre_scored,
+                vector_candidates.as_ref(),
+                &scan_params,
+                &keep,
+            )
+            .await?;
+        let streamed = streamed;
+        let bmp_scores = self
+            .bmp_scores_for_rows(
+                &rows,
+                query_items,
+                &types,
+                col_idx,
+                is_sparse,
+                bit_sparse,
+                has_filter,
+                allowed.as_ref(),
+                with_opts,
+                &params,
+                topn,
+            )
+            .await?;
+        let mv_scores =
+            self.mv_scores_for_rows(&rows, query_items, &types, col_idx, is_tensor, bit_sparse)?;
+        // C++ `PhysicalKnnScan`: exact scoring/ranking of the scanned rows
+        // (filters live in the filter-scan base; the index probe above is
+        // `KnnCandidateScan`).
+        let scan = knn_scan::PhysicalKnnScan {
+            rows: &rows,
+            vector_candidates,
+            ..scan_params
+        };
+        // Scoring only ever reads the vector column, so the rows it decoded are
+        // projections of it. The result rows are read separately (all columns),
+        // which is why this scan cannot reuse them.
+        //
+        // A streamed rerank has already scored every batch and kept each
+        // batch's top-n; `finish` then orders that union and truncates it,
+        // which is the same answer for a monotone ranking key.
+        let state = match streamed {
+            Some(scored) => scan.finish(knn_scan::KnnScanOperatorState {
+                scored,
+                use_sim: scan.is_knn_min_heap(),
+            }),
+            None => scan.finish(scan.execute(&keep, &bmp_scores, &mv_scores).await?),
+        };
+        let use_sim = state.use_sim;
+        let scored = state.scored;
+        // §11.3 item 4: one query in `DEFAULT_SAMPLE_RATE` is also answered
+        // exactly (from the warm vector cache, never by decoding the table), and
+        // the gap between the two answers is what adapts the search width.
+        if let Some(key) = &recall_key {
+            self.observe_recall(
+                key,
+                scan,
+                &keep,
+                &bmp_scores,
+                &mv_scores,
+                &scored,
+                query_started.elapsed(),
+            )
+            .await;
+        }
+
+        let out = self
+            .assemble_match_rows(table, columns, scored, bit_sparse, use_sim)
+            .await?;
         Ok((out, hidden))
     }
 

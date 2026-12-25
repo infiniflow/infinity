@@ -961,6 +961,34 @@ pub(crate) struct KnnScanOperatorState {
     pub use_sim: bool,
 }
 
+impl<'a> PhysicalKnnScan<'a> {
+    /// The same scan over a different decoded row slice and candidate set.
+    pub(crate) fn for_batch<'b>(
+        &self,
+        rows: &'b [(usize, Vec<Value>)],
+        vector_candidates: Option<HashSet<usize>>,
+    ) -> PhysicalKnnScan<'b>
+    where
+        'a: 'b,
+    {
+        PhysicalKnnScan {
+            column_index: self.column_index,
+            column_type: self.column_type,
+            is_sparse: self.is_sparse,
+            is_tensor: self.is_tensor,
+            is_bit_sparse: self.is_bit_sparse,
+            query_items: self.query_items,
+            query_values: self.query_values,
+            query_elem_type: self.query_elem_type,
+            topn: self.topn,
+            metric: self.metric,
+            threshold: self.threshold,
+            rows,
+            vector_candidates,
+        }
+    }
+}
+
 impl PhysicalKnnScan<'_> {
     /// C++ `IsKnnMinHeap()`: cosine/inner product rank by similarity.
     pub(crate) fn is_knn_min_heap(&self) -> bool {
