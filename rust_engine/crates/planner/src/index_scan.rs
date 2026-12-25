@@ -591,6 +591,24 @@ impl FilterExpressionPushDownHelper {
         }
     }
 
+    fn json_value_term(
+        func_name: &str,
+        path: &str,
+        type_tag: &str,
+        value: &Value,
+    ) -> Option<String> {
+        match func_name {
+            "json_extract_int" => match value {
+                Value::Int(i) => Some(format!("{path}{type_tag}{}", Self::encode_json_integer(*i))),
+                _ => None,
+            },
+            "json_extract_double" => Self::json_number(value)
+                .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f))),
+            "json_extract_string" => Some(format!("{path}{type_tag}{}", value.to_slt_string())),
+            _ => None,
+        }
+    }
+
     /// C++ `BuildJsonTerm`.
     pub fn build_json_term(
         func_name: &str,
@@ -617,23 +635,21 @@ impl FilterExpressionPushDownHelper {
             _ => return String::new(),
         };
         match *compare_type {
-            FilterCompareType::Equal => match func_name {
-                "json_extract_int" => match value {
-                    Value::Int(i) => format!("{path}{type_tag}{}", Self::encode_json_integer(*i)),
-                    _ => String::new(),
-                },
-                "json_extract_double" => Self::json_number(value)
-                    .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f)))
-                    .unwrap_or_default(),
-                "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                "json_extract_bool" => match value {
-                    Value::Bool(b) => format!("{path}{type_tag}{}", u8::from(*b)),
-                    _ => String::new(),
-                },
-                "json_exists_path" => format!("{path}{type_tag}"),
-                "json_extract_isnull" => format!("{path}:n:"),
-                _ => String::new(),
-            },
+            FilterCompareType::Equal => {
+                if let Some(term) = Self::json_value_term(func_name, path, type_tag, value) {
+                    term
+                } else {
+                    match func_name {
+                        "json_extract_bool" => match value {
+                            Value::Bool(b) => format!("{path}{type_tag}{}", u8::from(*b)),
+                            _ => String::new(),
+                        },
+                        "json_exists_path" => format!("{path}{type_tag}"),
+                        "json_extract_isnull" => format!("{path}:n:"),
+                        _ => String::new(),
+                    }
+                }
+            }
             FilterCompareType::Greater => {
                 *compare_type = FilterCompareType::GreaterEqual;
                 match func_name {
@@ -658,17 +674,9 @@ impl FilterExpressionPushDownHelper {
                     _ => String::new(),
                 }
             }
-            FilterCompareType::GreaterEqual => match func_name {
-                "json_extract_int" => match value {
-                    Value::Int(i) => format!("{path}{type_tag}{}", Self::encode_json_integer(*i)),
-                    _ => String::new(),
-                },
-                "json_extract_double" => Self::json_number(value)
-                    .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f)))
-                    .unwrap_or_default(),
-                "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                _ => String::new(),
-            },
+            FilterCompareType::GreaterEqual => {
+                Self::json_value_term(func_name, path, type_tag, value).unwrap_or_default()
+            }
             FilterCompareType::Less => {
                 *compare_type = FilterCompareType::LessEqual;
                 match func_name {
@@ -691,17 +699,9 @@ impl FilterExpressionPushDownHelper {
                     _ => String::new(),
                 }
             }
-            FilterCompareType::LessEqual => match func_name {
-                "json_extract_int" => match value {
-                    Value::Int(i) => format!("{path}{type_tag}{}", Self::encode_json_integer(*i)),
-                    _ => String::new(),
-                },
-                "json_extract_double" => Self::json_number(value)
-                    .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f)))
-                    .unwrap_or_default(),
-                "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                _ => String::new(),
-            },
+            FilterCompareType::LessEqual => {
+                Self::json_value_term(func_name, path, type_tag, value).unwrap_or_default()
+            }
             _ => String::new(),
         }
     }
@@ -2081,6 +2081,39 @@ fn first_fulltext_column(expr: &Expr) -> Option<usize> {
     }
 }
 
+fn finish_logical_evaluator(
+    mut secondary: Vec<IndexFilterEvaluatorSecondary>,
+    fulltext: Option<Box<IndexFilterEvaluatorFulltext>>,
+    mut other: Vec<IndexFilterEvaluator>,
+    combine: EvaluatorType,
+    empty_children: IndexFilterEvaluator,
+    simplify_failure: IndexFilterEvaluator,
+    wrap: impl FnOnce(IndexFilterEvaluatorLogicalChildren) -> IndexFilterEvaluator,
+) -> IndexFilterEvaluator {
+    if !simplify_secondary(&mut secondary, combine) {
+        return simplify_failure;
+    }
+    if secondary.is_empty() && other.is_empty() && fulltext.is_none() {
+        return empty_children;
+    }
+    if secondary.is_empty() && other.is_empty() {
+        return IndexFilterEvaluator::Fulltext(fulltext.unwrap());
+    }
+    if fulltext.is_none() {
+        if secondary.is_empty() && other.len() == 1 {
+            return other.pop().unwrap();
+        }
+        if secondary.len() == 1 && other.is_empty() {
+            return IndexFilterEvaluator::Secondary(secondary.pop().unwrap());
+        }
+    }
+    wrap(IndexFilterEvaluatorLogicalChildren {
+        secondary,
+        fulltext,
+        other,
+    })
+}
+
 /// C++ `IndexFilterEvaluatorBuildFromAnd`.
 pub fn index_filter_evaluator_build_from_and(
     candidates: Vec<IndexFilterEvaluator>,
@@ -2113,28 +2146,15 @@ pub fn index_filter_evaluator_build_from_and(
             other_child => other.push(other_child),
         }
     }
-    if !simplify_secondary(&mut secondary, combine) {
-        return IndexFilterEvaluator::AllFalse;
-    }
-    if secondary.is_empty() && other.is_empty() && fulltext.is_none() {
-        return IndexFilterEvaluator::AllTrue;
-    }
-    if secondary.is_empty() && other.is_empty() {
-        return IndexFilterEvaluator::Fulltext(fulltext.unwrap());
-    }
-    if fulltext.is_none() {
-        if secondary.is_empty() && other.len() == 1 {
-            return other.pop().unwrap();
-        }
-        if secondary.len() == 1 && other.is_empty() {
-            return IndexFilterEvaluator::Secondary(secondary.pop().unwrap());
-        }
-    }
-    IndexFilterEvaluator::And(IndexFilterEvaluatorLogicalChildren {
+    finish_logical_evaluator(
         secondary,
         fulltext,
         other,
-    })
+        combine,
+        IndexFilterEvaluator::AllTrue,
+        IndexFilterEvaluator::AllFalse,
+        IndexFilterEvaluator::And,
+    )
 }
 
 fn add_fulltext_group_fields(
@@ -2232,28 +2252,15 @@ pub fn index_filter_evaluator_build_from_or(
             },
         )));
     }
-    if !simplify_secondary(&mut secondary, combine) {
-        return IndexFilterEvaluator::AllTrue;
-    }
-    if secondary.is_empty() && other.is_empty() && fulltext.is_none() {
-        return IndexFilterEvaluator::AllFalse;
-    }
-    if secondary.is_empty() && other.is_empty() {
-        return IndexFilterEvaluator::Fulltext(fulltext.unwrap());
-    }
-    if fulltext.is_none() {
-        if secondary.is_empty() && other.len() == 1 {
-            return other.pop().unwrap();
-        }
-        if secondary.len() == 1 && other.is_empty() {
-            return IndexFilterEvaluator::Secondary(secondary.pop().unwrap());
-        }
-    }
-    IndexFilterEvaluator::Or(IndexFilterEvaluatorLogicalChildren {
+    finish_logical_evaluator(
         secondary,
         fulltext,
         other,
-    })
+        combine,
+        IndexFilterEvaluator::AllFalse,
+        IndexFilterEvaluator::AllTrue,
+        IndexFilterEvaluator::Or,
+    )
 }
 
 /// C++ `SimplifySecondaryIndexEvaluators`: merge intervals per column.
@@ -2552,6 +2559,16 @@ fn secondary_from_compare(
     Ok(IndexFilterEvaluator::Secondary(evaluator))
 }
 
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        other => other,
+    }
+}
+
 fn json_compare_evaluator(
     tree: &ExpressionInfoTree<IndexScanInfo>,
     catalog: &IndexCatalog,
@@ -2560,17 +2577,7 @@ fn json_compare_evaluator(
     let Some((a, op, b)) = compare_parts(&tree.expr) else {
         return Ok(IndexFilterEvaluator::AllTrue);
     };
-    let op = if reverse {
-        match op {
-            CmpOp::Lt => CmpOp::Gt,
-            CmpOp::Le => CmpOp::Ge,
-            CmpOp::Gt => CmpOp::Lt,
-            CmpOp::Ge => CmpOp::Le,
-            other => other,
-        }
-    } else {
-        op
-    };
+    let op = if reverse { flip_cmp(op) } else { op };
     let (json_expr, value_expr) = if reverse { (b, a) } else { (a, b) };
     let Expr::Func { name, args } = json_expr else {
         return Ok(IndexFilterEvaluator::AllTrue);
@@ -2789,13 +2796,7 @@ fn build_evaluator(
                     | IndexScanInfo::ValueSecondaryFunctionalIndexCompareExpr
             );
             if reverse {
-                let reversed = match op {
-                    CmpOp::Lt => CmpOp::Gt,
-                    CmpOp::Le => CmpOp::Ge,
-                    CmpOp::Gt => CmpOp::Lt,
-                    CmpOp::Ge => CmpOp::Le,
-                    other => other,
-                };
+                let reversed = flip_cmp(op);
                 secondary_from_compare(b, reversed, a, catalog)
             } else {
                 secondary_from_compare(a, op, b, catalog)
@@ -3455,17 +3456,7 @@ fn build_rough(expr: &Expr, catalog: &IndexCatalog) -> FastRoughFilterEvaluator 
             };
             let (column, value_expr, op) = match (a, b) {
                 (col @ Expr::Column(_), val) => (col, val, op),
-                (val, col @ Expr::Column(_)) => (
-                    col,
-                    val,
-                    match op {
-                        CmpOp::Lt => CmpOp::Gt,
-                        CmpOp::Le => CmpOp::Ge,
-                        CmpOp::Gt => CmpOp::Lt,
-                        CmpOp::Ge => CmpOp::Le,
-                        other => other,
-                    },
-                ),
+                (val, col @ Expr::Column(_)) => (col, val, flip_cmp(op)),
                 _ => return FastRoughFilterEvaluator::AlwaysTrue,
             };
             let Ok(value) = FilterExpressionPushDownHelper::calc_value_result(value_expr) else {

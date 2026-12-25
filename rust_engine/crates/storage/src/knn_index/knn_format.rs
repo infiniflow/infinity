@@ -631,16 +631,61 @@ pub struct IvfPlainPart {
 /// `u32[embedding_num]` segment offsets and the raw vectors
 /// (`ivf_index_storage.cpp:100-104`;
 /// `ivf_index_storage_parts_impl.cpp:96-107,162-163,560-571`).
-pub fn encode_ivf_plain_chunk(
-    header: &IvfChunkHeader,
-    centroids: &[f32],
-    parts: &[IvfPlainPart],
-) -> Result<Vec<u8>, FormatError> {
+fn ivf_truncated(need: usize, got: usize) -> FormatError {
+    FormatError::Truncated { need, got }
+}
+
+fn ivf_u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn decode_ivf_header(bytes: &[u8]) -> Result<(IvfChunkHeader, usize), FormatError> {
+    if bytes.len() < 16 {
+        return Err(ivf_truncated(16, bytes.len()));
+    }
+    let header = IvfChunkHeader {
+        row_count: ivf_u32_at(bytes, 0),
+        embedding_count: ivf_u32_at(bytes, 4),
+        dimension: ivf_u32_at(bytes, 8),
+        centroid_count: ivf_u32_at(bytes, 12),
+    };
+    Ok((header, 16))
+}
+
+fn read_ivf_floats(bytes: &[u8], at: &mut usize, n: usize) -> Result<Vec<f32>, FormatError> {
+    let end = at
+        .checked_add(n * 4)
+        .ok_or_else(|| ivf_truncated(usize::MAX, bytes.len()))?;
+    if bytes.len() < end {
+        return Err(ivf_truncated(end, bytes.len()));
+    }
+    let out = (0..n)
+        .map(|i| f32::from_le_bytes(bytes[*at + i * 4..*at + i * 4 + 4].try_into().unwrap()))
+        .collect();
+    *at = end;
+    Ok(out)
+}
+
+fn read_ivf_segment_offsets(bytes: &[u8], at: &mut usize) -> Result<(usize, usize), FormatError> {
+    if bytes.len() < *at + 4 {
+        return Err(ivf_truncated(*at + 4, bytes.len()));
+    }
+    let n = ivf_u32_at(bytes, *at) as usize;
+    *at += 4;
+    if bytes.len() < *at + n * 4 {
+        return Err(ivf_truncated(*at + n * 4, bytes.len()));
+    }
+    let start = *at;
+    *at += n * 4;
+    Ok((start, n))
+}
+
+fn encode_ivf_base(header: &IvfChunkHeader, centroids: &[f32]) -> Result<Vec<u8>, FormatError> {
     if centroids.len() != header.centroid_count as usize * header.dimension as usize {
-        return Err(FormatError::Truncated {
-            need: header.centroid_count as usize * header.dimension as usize,
-            got: centroids.len(),
-        });
+        return Err(ivf_truncated(
+            header.centroid_count as usize * header.dimension as usize,
+            centroids.len(),
+        ));
     }
     let mut out = Vec::new();
     out.extend_from_slice(&header.row_count.to_le_bytes());
@@ -650,6 +695,15 @@ pub fn encode_ivf_plain_chunk(
     for c in centroids {
         out.extend_from_slice(&c.to_le_bytes());
     }
+    Ok(out)
+}
+
+pub fn encode_ivf_plain_chunk(
+    header: &IvfChunkHeader,
+    centroids: &[f32],
+    parts: &[IvfPlainPart],
+) -> Result<Vec<u8>, FormatError> {
+    let mut out = encode_ivf_base(header, centroids)?;
     for part in parts {
         out.extend_from_slice(&(part.segment_offsets.len() as u32).to_le_bytes());
         for s in &part.segment_offsets {
@@ -668,45 +722,19 @@ pub fn decode_ivf_plain_chunk(
     bytes: &[u8],
     element_size: usize,
 ) -> Result<(IvfChunkHeader, Vec<f32>, Vec<IvfPlainPart>), FormatError> {
-    let short = |need: usize| FormatError::Truncated {
-        need,
-        got: bytes.len(),
-    };
-    if bytes.len() < 16 {
-        return Err(short(16));
-    }
-    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let header = IvfChunkHeader {
-        row_count: u32_at(0),
-        embedding_count: u32_at(4),
-        dimension: u32_at(8),
-        centroid_count: u32_at(12),
-    };
+    let (header, mut at) = decode_ivf_header(bytes)?;
     let centroid_floats = header.centroid_count as usize * header.dimension as usize;
-    let mut at = 16;
-    if bytes.len() < at + centroid_floats * 4 {
-        return Err(short(at + centroid_floats * 4));
-    }
-    let centroids: Vec<f32> = (0..centroid_floats)
-        .map(|i| f32::from_le_bytes(bytes[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
-        .collect();
-    at += centroid_floats * 4;
+    let centroids = read_ivf_floats(bytes, &mut at, centroid_floats)?;
 
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        if bytes.len() < at + 4 {
-            return Err(short(at + 4));
-        }
-        let n = u32_at(at) as usize;
-        at += 4;
-        if bytes.len() < at + n * 4 {
-            return Err(short(at + n * 4));
-        }
-        let segment_offsets: Vec<u32> = (0..n).map(|i| u32_at(at + i * 4)).collect();
-        at += n * 4;
+        let (offsets_at, n) = read_ivf_segment_offsets(bytes, &mut at)?;
+        let segment_offsets: Vec<u32> = (0..n)
+            .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
+            .collect();
         let vec_len = n * header.dimension as usize * element_size;
         if bytes.len() < at + vec_len {
-            return Err(short(at + vec_len));
+            return Err(ivf_truncated(at + vec_len, bytes.len()));
         }
         let vectors = bytes[at..at + vec_len].to_vec();
         at += vec_len;
@@ -750,43 +778,22 @@ pub fn ivf_plain_chunk_ranges(
     bytes: &[u8],
     element_size: usize,
 ) -> Result<IvfPlainChunkRanges, FormatError> {
-    let short = |need: usize| FormatError::Truncated {
-        need,
-        got: bytes.len(),
-    };
-    if bytes.len() < 16 {
-        return Err(short(16));
-    }
-    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let header = IvfChunkHeader {
-        row_count: u32_at(0),
-        embedding_count: u32_at(4),
-        dimension: u32_at(8),
-        centroid_count: u32_at(12),
-    };
+    let (header, mut at) = decode_ivf_header(bytes)?;
     let centroid_floats = header.centroid_count as usize * header.dimension as usize;
-    let mut at = 16;
-    if bytes.len() < at + centroid_floats * 4 {
-        return Err(short(at + centroid_floats * 4));
+    let centroid_end = at + centroid_floats * 4;
+    if bytes.len() < centroid_end {
+        return Err(ivf_truncated(centroid_end, bytes.len()));
     }
-    let centroids = at..at + centroid_floats * 4;
-    at += centroid_floats * 4;
+    let centroids = at..centroid_end;
+    at = centroid_end;
 
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        if bytes.len() < at + 4 {
-            return Err(short(at + 4));
-        }
-        let n = u32_at(at) as usize;
-        at += 4;
-        if bytes.len() < at + n * 4 {
-            return Err(short(at + n * 4));
-        }
-        let offsets = at..at + n * 4;
-        at += n * 4;
+        let (offsets_start, n) = read_ivf_segment_offsets(bytes, &mut at)?;
+        let offsets = offsets_start..offsets_start + n * 4;
         let vec_len = n * header.dimension as usize * element_size;
         if bytes.len() < at + vec_len {
-            return Err(short(at + vec_len));
+            return Err(ivf_truncated(at + vec_len, bytes.len()));
         }
         let vectors = at..at + vec_len;
         at += vec_len;
@@ -849,19 +856,12 @@ pub fn encode_ivf_sq_chunk(
 ) -> Result<Vec<u8>, FormatError> {
     let dim = header.dimension as usize;
     let bad = |need: usize, got: usize| FormatError::Truncated { need, got };
-    if centroids.len() != header.centroid_count as usize * dim {
-        return Err(bad(header.centroid_count as usize * dim, centroids.len()));
-    }
     if common_vec_a.len() != dim || common_vec_b.len() != dim {
         return Err(bad(dim, common_vec_a.len().min(common_vec_b.len())));
     }
     let per_vector = sq_bytes_per_vector(header.dimension, sq_bits);
-    let mut out = Vec::new();
-    out.extend_from_slice(&header.row_count.to_le_bytes());
-    out.extend_from_slice(&header.embedding_count.to_le_bytes());
-    out.extend_from_slice(&header.dimension.to_le_bytes());
-    out.extend_from_slice(&header.centroid_count.to_le_bytes());
-    for v in centroids.iter().chain(common_vec_a).chain(common_vec_b) {
+    let mut out = encode_ivf_base(header, centroids)?;
+    for v in common_vec_a.iter().chain(common_vec_b) {
         out.extend_from_slice(&v.to_le_bytes());
     }
     for part in parts {
@@ -884,58 +884,25 @@ pub fn encode_ivf_sq_chunk(
 /// Decodes an IVF chunk in the scalar-quantized storage layout, returning the
 /// header, centroids, the two shared vectors and the parts.
 pub fn decode_ivf_sq_chunk(bytes: &[u8], sq_bits: u8) -> Result<IvfSqChunk, FormatError> {
-    let short = |need: usize| FormatError::Truncated {
-        need,
-        got: bytes.len(),
-    };
-    if bytes.len() < 16 {
-        return Err(short(16));
-    }
-    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let header = IvfChunkHeader {
-        row_count: u32_at(0),
-        embedding_count: u32_at(4),
-        dimension: u32_at(8),
-        centroid_count: u32_at(12),
-    };
+    let (header, mut at) = decode_ivf_header(bytes)?;
     let dim = header.dimension as usize;
-    let floats = header.centroid_count as usize * dim + 2 * dim;
-    let mut at = 16;
-    if bytes.len() < at + floats * 4 {
-        return Err(short(at + floats * 4));
-    }
-    let read_f32 = |from: &mut usize, n: usize| -> Vec<f32> {
-        let out = (0..n)
-            .map(|i| {
-                f32::from_le_bytes(bytes[*from + i * 4..*from + i * 4 + 4].try_into().unwrap())
-            })
-            .collect();
-        *from += n * 4;
-        out
-    };
-    let centroids = read_f32(&mut at, header.centroid_count as usize * dim);
-    let common_vec_a = read_f32(&mut at, dim);
-    let common_vec_b = read_f32(&mut at, dim);
+    let centroids = read_ivf_floats(bytes, &mut at, header.centroid_count as usize * dim)?;
+    let common_vec_a = read_ivf_floats(bytes, &mut at, dim)?;
+    let common_vec_b = read_ivf_floats(bytes, &mut at, dim)?;
 
     let per_vector = sq_bytes_per_vector(header.dimension, sq_bits);
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        if bytes.len() < at + 4 {
-            return Err(short(at + 4));
-        }
-        let n = u32_at(at) as usize;
-        at += 4;
-        if bytes.len() < at + n * 4 {
-            return Err(short(at + n * 4));
-        }
-        let segment_offsets: Vec<u32> = (0..n).map(|i| u32_at(at + i * 4)).collect();
-        at += n * 4;
+        let (offsets_at, n) = read_ivf_segment_offsets(bytes, &mut at)?;
+        let segment_offsets: Vec<u32> = (0..n)
+            .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
+            .collect();
         if bytes.len() < at + n * per_vector + n * 4 {
-            return Err(short(at + n * per_vector + n * 4));
+            return Err(ivf_truncated(at + n * per_vector + n * 4, bytes.len()));
         }
         let codes = bytes[at..at + n * per_vector].to_vec();
         at += n * per_vector;
-        let dot_v_e = read_f32(&mut at, n);
+        let dot_v_e = read_ivf_floats(bytes, &mut at, n)?;
         parts.push(IvfSqPart {
             segment_offsets,
             codes,
@@ -1001,17 +968,8 @@ pub fn encode_ivf_pq_chunk(
 ) -> Result<Vec<u8>, FormatError> {
     let dim = header.dimension as usize;
     let bad = |need: usize, got: usize| FormatError::Truncated { need, got };
-    if centroids.len() != header.centroid_count as usize * dim {
-        return Err(bad(header.centroid_count as usize * dim, centroids.len()));
-    }
-    let mut out = Vec::new();
-    out.extend_from_slice(&header.row_count.to_le_bytes());
-    out.extend_from_slice(&header.embedding_count.to_le_bytes());
-    out.extend_from_slice(&header.dimension.to_le_bytes());
-    out.extend_from_slice(&header.centroid_count.to_le_bytes());
-    for c in centroids {
-        out.extend_from_slice(&c.to_le_bytes());
-    }
+    let _ = dim;
+    let mut out = encode_ivf_base(header, centroids)?;
     out.extend_from_slice(&codebook.real_subspace_centroid_num.to_le_bytes());
     for f in &codebook.codewords {
         out.extend_from_slice(&f.to_le_bytes());
@@ -1045,69 +1003,40 @@ pub fn decode_ivf_pq_chunk(
     codeword_floats: usize,
     subspace_weight_floats: usize,
 ) -> Result<IvfPqChunk, FormatError> {
-    let short = |need: usize| FormatError::Truncated {
-        need,
-        got: bytes.len(),
-    };
-    if bytes.len() < 16 || word_size == 0 {
-        return Err(short(16));
+    if word_size == 0 {
+        return Err(ivf_truncated(16, bytes.len()));
     }
-    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let header = IvfChunkHeader {
-        row_count: u32_at(0),
-        embedding_count: u32_at(4),
-        dimension: u32_at(8),
-        centroid_count: u32_at(12),
-    };
+    let (header, mut at) = decode_ivf_header(bytes)?;
     let dim = header.dimension as usize;
     let centroid_floats = header.centroid_count as usize * dim;
-    let mut at = 16;
-    let read_f32 = |from: &mut usize, n: usize| -> Vec<f32> {
-        let out = (0..n)
-            .map(|i| {
-                f32::from_le_bytes(bytes[*from + i * 4..*from + i * 4 + 4].try_into().unwrap())
-            })
-            .collect();
-        *from += n * 4;
-        out
-    };
-    if bytes.len() < at + centroid_floats * 4 {
-        return Err(short(at + centroid_floats * 4));
-    }
-    let centroids = read_f32(&mut at, centroid_floats);
+    let centroids = read_ivf_floats(bytes, &mut at, centroid_floats)?;
     if bytes.len() < at + 4 {
-        return Err(short(at + 4));
+        return Err(ivf_truncated(at + 4, bytes.len()));
     }
-    let real_subspace_centroid_num = u32_at(at);
+    let real_subspace_centroid_num = ivf_u32_at(bytes, at);
     at += 4;
     let need = at + (codeword_floats + subspace_weight_floats) * 4;
     if bytes.len() < need {
-        return Err(short(need));
+        return Err(ivf_truncated(need, bytes.len()));
     }
-    let codewords = read_f32(&mut at, codeword_floats);
-    let subspace_weights = read_f32(&mut at, subspace_weight_floats);
+    let codewords = read_ivf_floats(bytes, &mut at, codeword_floats)?;
+    let subspace_weights = read_ivf_floats(bytes, &mut at, subspace_weight_floats)?;
 
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        if bytes.len() < at + 4 {
-            return Err(short(at + 4));
-        }
-        let n = u32_at(at) as usize;
-        at += 4;
-        if bytes.len() < at + n * 4 {
-            return Err(short(at + n * 4));
-        }
-        let segment_offsets: Vec<u32> = (0..n).map(|i| u32_at(at + i * 4)).collect();
-        at += n * 4;
+        let (offsets_at, n) = read_ivf_segment_offsets(bytes, &mut at)?;
+        let segment_offsets: Vec<u32> = (0..n)
+            .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
+            .collect();
         if bytes.len() < at + 12 {
-            return Err(short(at + 12));
+            return Err(ivf_truncated(at + 12, bytes.len()));
         }
         let last_code_id = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        let storage_size = u32_at(at + 8) as usize;
+        let storage_size = ivf_u32_at(bytes, at + 8) as usize;
         at += 12;
         let code_bytes = storage_size * word_size;
         if bytes.len() < at + code_bytes {
-            return Err(short(at + code_bytes));
+            return Err(ivf_truncated(at + code_bytes, bytes.len()));
         }
         let codes = bytes[at..at + code_bytes].to_vec();
         at += code_bytes;
