@@ -93,20 +93,37 @@ func ParseExpr(expr string) (*thriftapi.ParsedExpr, error) {
 // parseExpressionInternal parses an expression string into an Expression struct
 func parseExpressionInternal(expr string) (*Expression, error) {
 	expr = strings.TrimSpace(expr)
+	if exp, err, handled := parsePrimarySpecial(expr); handled {
+		return exp, err
+	}
+	if exp, err, handled := parseLogicalExpression(expr); handled {
+		return exp, err
+	}
+	if exp, err, handled := parsePredicateExpression(expr); handled {
+		return exp, err
+	}
+	if exp, err, handled := parseArithmeticExpression(expr); handled {
+		return exp, err
+	}
+	return parseAtomExpression(expr)
+}
 
+func parsePrimarySpecial(expr string) (*Expression, error, bool) {
 	// Check for star
 	if expr == "*" {
-		return &Expression{Type: ExprTypeStar, IsStar: true}, nil
+		return &Expression{Type: ExprTypeStar, IsStar: true}, nil, true
 	}
 
 	// A standalone CAST ends at the closing parenthesis of its argument.
 	if strings.HasPrefix(strings.ToUpper(expr), "CAST(") && findTopLevelOperator(expr, ")") == len(expr)-1 {
-		return parseCastExpression(expr)
+		exp, err := parseCastExpression(expr)
+		return exp, err, true
 	}
 
 	// Check for CASE WHEN expression
 	if strings.HasPrefix(strings.ToUpper(expr), "CASE ") {
-		return parseCaseWhenExpression(expr)
+		exp, err := parseCaseWhenExpression(expr)
+		return exp, err, true
 	}
 
 	// Check for parentheses - only remove if the entire expression is wrapped
@@ -115,10 +132,14 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 		// Check if the outer parentheses are matched (not just prefix/suffix)
 		if isBalancedParentheses(expr) && isOuterParentheses(expr) {
 			// Remove outer parentheses and parse inner
-			return parseExpressionInternal(expr[1 : len(expr)-1])
+			exp, err := parseExpressionInternal(expr[1 : len(expr)-1])
+			return exp, err, true
 		}
 	}
+	return nil, nil, false
+}
 
+func parseLogicalExpression(expr string) (*Expression, error, bool) {
 	// Check for binary operators with lowest precedence (must be before IN/BETWEEN)
 	//
 	// This split has to come before the unary NOT handling below: NOT binds
@@ -131,7 +152,7 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 				Operator: strings.ToLower(op),
 				Left:     left,
 				Right:    right,
-			}, nil
+			}, nil, true
 		}
 	}
 
@@ -139,13 +160,13 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 	if strings.HasPrefix(expr, "!") {
 		inner, err := parseExpressionInternal(expr[1:])
 		if err != nil {
-			return nil, err
+			return nil, err, true
 		}
 		return &Expression{
 			Type:     ExprTypeUnary,
 			Operator: "not",
 			Left:     inner,
-		}, nil
+		}, nil, true
 	}
 
 	// Check for unary NOT keyword (must be before comparison operators: the
@@ -153,15 +174,18 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 	if strings.HasPrefix(strings.ToUpper(expr), "NOT ") {
 		inner, err := parseExpressionInternal(expr[4:])
 		if err != nil {
-			return nil, err
+			return nil, err, true
 		}
 		return &Expression{
 			Type:     ExprTypeUnary,
 			Operator: "not",
 			Left:     inner,
-		}, nil
+		}, nil, true
 	}
+	return nil, nil, false
+}
 
+func parsePredicateExpression(expr string) (*Expression, error, bool) {
 	// Check for comparison operators
 	for _, op := range []string{">=", "<=", "!=", "<>", ">", "<", "="} {
 		if left, right, found := splitByOperator(expr, op); found {
@@ -170,29 +194,32 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 				Operator: op,
 				Left:     left,
 				Right:    right,
-			}, nil
+			}, nil, true
 		}
 	}
 
 	// Parse predicates whose operands can include NULL checks and arithmetic.
 	if inExpr := parseInExpression(expr); inExpr != nil {
-		return inExpr, nil
+		return inExpr, nil, true
 	}
 
 	if betweenExpr := parseBetweenExpression(expr); betweenExpr != nil {
-		return betweenExpr, nil
+		return betweenExpr, nil, true
 	}
 
 	if likeExpr := parseLikeExpression(expr); likeExpr != nil {
-		return likeExpr, nil
+		return likeExpr, nil, true
 	}
 
 	// IS NULL and IS NOT NULL bind more tightly than comparisons and less
 	// tightly than arithmetic, so a + 1 IS NULL tests the sum.
 	if isExpr := parseIsNullExpression(expr); isExpr != nil {
-		return isExpr, nil
+		return isExpr, nil, true
 	}
+	return nil, nil, false
+}
 
+func parseArithmeticExpression(expr string) (*Expression, error, bool) {
 	// Check for arithmetic operators, lowest precedence group first. Operators
 	// of equal precedence are left associative, so "c1 - c2 - c3" is
 	// "(c1 - c2) - c3": split at the rightmost operator of the group.
@@ -203,7 +230,7 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 				Operator: op,
 				Left:     left,
 				Right:    right,
-			}, nil
+			}, nil, true
 		}
 	}
 
@@ -211,15 +238,18 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 	if strings.HasPrefix(expr, "-") {
 		inner, err := parseExpressionInternal(expr[1:])
 		if err != nil {
-			return nil, err
+			return nil, err, true
 		}
 		return &Expression{
 			Type:     ExprTypeUnary,
 			Operator: "-",
 			Left:     inner,
-		}, nil
+		}, nil, true
 	}
+	return nil, nil, false
+}
 
+func parseAtomExpression(expr string) (*Expression, error) {
 	// Check for function call
 	if isFunctionCall(expr) {
 		return parseFunctionCall(expr)
@@ -287,8 +317,6 @@ func parseCaseWhenExpression(expr string) (*Expression, error) {
 
 	// Parse WHEN clauses and optional ELSE
 	args := []*Expression{}
-
-	// Split by WHEN and ELSE keywords
 	remaining := inner
 	for {
 		remaining = strings.TrimSpace(remaining)
@@ -298,87 +326,88 @@ func parseCaseWhenExpression(expr string) (*Expression, error) {
 		whenIdx := strings.Index(remainingUpper, "WHEN ")
 		elseIdx := strings.Index(remainingUpper, "ELSE ")
 
-		// Determine which comes first
-		nextIdx := -1
-		nextType := ""
 		if whenIdx != -1 && (elseIdx == -1 || whenIdx < elseIdx) {
-			nextIdx = whenIdx
-			nextType = "WHEN"
-		} else if elseIdx != -1 {
-			nextIdx = elseIdx
-			nextType = "ELSE"
-		}
-
-		if nextIdx == -1 {
-			break
-		}
-
-		if nextType == "WHEN" {
-			// Parse WHEN clause
-			whenContent := strings.TrimSpace(remaining[nextIdx+5:])
-			// Find THEN
-			thenIdx := strings.Index(strings.ToUpper(whenContent), " THEN ")
-			if thenIdx == -1 {
-				return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "Invalid CASE WHEN: missing THEN")
-			}
-
-			condition := strings.TrimSpace(whenContent[:thenIdx])
-			remaining = strings.TrimSpace(whenContent[thenIdx+6:])
-
-			// Find the end of the result (next WHEN, ELSE, or end)
-			resultEnd := len(remaining)
-			nextWhenIdx := strings.Index(strings.ToUpper(remaining), "WHEN ")
-			nextElseIdx := strings.Index(strings.ToUpper(remaining), "ELSE ")
-
-			if nextWhenIdx != -1 && nextWhenIdx < resultEnd {
-				resultEnd = nextWhenIdx
-			}
-			if nextElseIdx != -1 && nextElseIdx < resultEnd {
-				resultEnd = nextElseIdx
-			}
-
-			result := strings.TrimSpace(remaining[:resultEnd])
-			remaining = remaining[resultEnd:]
-
-			// Parse condition and result
-			parsedCondition, err := parseExpressionInternal(condition)
+			clause, rest, err := parseCaseWhenClause(remaining[whenIdx+5:])
 			if err != nil {
 				return nil, err
 			}
-			parsedResult, err := parseExpressionInternal(result)
-			if err != nil {
-				return nil, err
-			}
-
-			// Store as a "when" function with condition and result
-			whenClause := &Expression{
-				Type:         ExprTypeFunction,
-				FunctionName: "when",
-				Arguments:    []*Expression{parsedCondition, parsedResult},
-			}
-			args = append(args, whenClause)
-		} else if nextType == "ELSE" {
-			// Parse ELSE clause
-			elseContent := strings.TrimSpace(remaining[nextIdx+5:])
-			elseExpr, err := parseExpressionInternal(elseContent)
-			if err != nil {
-				return nil, err
-			}
-			// Store as an "else" function
-			elseClause := &Expression{
-				Type:         ExprTypeFunction,
-				FunctionName: "else",
-				Arguments:    []*Expression{elseExpr},
-			}
-			args = append(args, elseClause)
-			break
+			args = append(args, clause)
+			remaining = rest
+			continue
 		}
+		if elseIdx != -1 {
+			clause, err := parseCaseElseClause(remaining[elseIdx+5:])
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, clause)
+		}
+		break
 	}
 
 	return &Expression{
 		Type:         ExprTypeFunction,
 		FunctionName: "case",
 		Arguments:    args,
+	}, nil
+}
+
+func parseCaseWhenClause(content string) (*Expression, string, error) {
+	whenContent := strings.TrimSpace(content)
+	// Find THEN
+	thenIdx := strings.Index(strings.ToUpper(whenContent), " THEN ")
+	if thenIdx == -1 {
+		return nil, "", NewInfinityException(int(ErrorCodeInvalidExpression), "Invalid CASE WHEN: missing THEN")
+	}
+
+	condition := strings.TrimSpace(whenContent[:thenIdx])
+	remaining := strings.TrimSpace(whenContent[thenIdx+6:])
+
+	// Find the end of the result (next WHEN, ELSE, or end)
+	resultEnd := len(remaining)
+	nextWhenIdx := strings.Index(strings.ToUpper(remaining), "WHEN ")
+	nextElseIdx := strings.Index(strings.ToUpper(remaining), "ELSE ")
+	if nextWhenIdx != -1 && nextWhenIdx < resultEnd {
+		resultEnd = nextWhenIdx
+	}
+	if nextElseIdx != -1 && nextElseIdx < resultEnd {
+		resultEnd = nextElseIdx
+	}
+
+	result := strings.TrimSpace(remaining[:resultEnd])
+	remaining = remaining[resultEnd:]
+
+	// Parse condition and result
+	parsedCondition, err := parseExpressionInternal(condition)
+	if err != nil {
+		return nil, "", err
+	}
+	parsedResult, err := parseExpressionInternal(result)
+	if err != nil {
+		return nil, "", err
+	}
+
+	// Store as a "when" function with condition and result
+	whenClause := &Expression{
+		Type:         ExprTypeFunction,
+		FunctionName: "when",
+		Arguments:    []*Expression{parsedCondition, parsedResult},
+	}
+	return whenClause, remaining, nil
+}
+
+func parseCaseElseClause(content string) (*Expression, error) {
+	// Parse ELSE clause
+	elseContent := strings.TrimSpace(content)
+	elseExpr, err := parseExpressionInternal(elseContent)
+	if err != nil {
+		return nil, err
+	}
+	// Store as an "else" function
+	return &Expression{
+		Type:         ExprTypeFunction,
+		FunctionName: "else",
+		Arguments:    []*Expression{elseExpr},
 	}, nil
 }
 
@@ -555,29 +584,34 @@ func findTopLevelOperator(expr, op string) int {
 	inDouble := false
 	for i := 0; i <= len(expr)-len(op); i++ {
 		ch := expr[i]
-		switch ch {
-		case '\'':
-			if !inDouble {
-				inSingle = !inSingle
-			}
-		case '"':
-			if !inSingle {
-				inDouble = !inDouble
-			}
-		case '(':
-			if !inSingle && !inDouble {
-				parenCount++
-			}
-		case ')':
-			if !inSingle && !inDouble {
-				parenCount--
-			}
-		}
+		inSingle, inDouble, parenCount = updateTopLevelState(ch, inSingle, inDouble, parenCount)
 		if !inSingle && !inDouble && parenCount == 0 && strings.EqualFold(expr[i:i+len(op)], op) {
 			return i
 		}
 	}
 	return -1
+}
+
+func updateTopLevelState(ch byte, inSingle, inDouble bool, parenCount int) (bool, bool, int) {
+	switch ch {
+	case '\'':
+		if !inDouble {
+			inSingle = !inSingle
+		}
+	case '"':
+		if !inSingle {
+			inDouble = !inDouble
+		}
+	case '(':
+		if !inSingle && !inDouble {
+			parenCount++
+		}
+	case ')':
+		if !inSingle && !inDouble {
+			parenCount--
+		}
+	}
+	return inSingle, inDouble, parenCount
 }
 
 // stringPtr returns a pointer to a string
@@ -682,20 +716,10 @@ func splitFilterFunctionArgs(argsStr string) []string {
 
 	for i := 0; i < len(argsStr); i++ {
 		c := argsStr[i]
-
-		if !inQuote && (c == '\'' || c == '"') {
-			inQuote = true
-			quoteChar = rune(c)
-			current.WriteByte(c)
-		} else if inQuote && rune(c) == quoteChar {
-			// Check if it's escaped
-			if i > 0 && argsStr[i-1] == '\\' {
-				current.WriteByte(c)
-			} else {
-				inQuote = false
-				current.WriteByte(c)
-			}
-		} else if !inQuote && c == '(' {
+		if handled := applyFilterQuote(argsStr, i, c, &inQuote, &quoteChar, &current); handled {
+			continue
+		}
+		if !inQuote && c == '(' {
 			depth++
 			current.WriteByte(c)
 		} else if !inQuote && c == ')' {
@@ -714,6 +738,25 @@ func splitFilterFunctionArgs(argsStr string) []string {
 	}
 
 	return result
+}
+
+func applyFilterQuote(args string, i int, c byte, inQuote *bool, quoteChar *rune, current *strings.Builder) bool {
+	if !*inQuote && (c == '\'' || c == '"') {
+		*inQuote = true
+		*quoteChar = rune(c)
+		current.WriteByte(c)
+		return true
+	}
+	if *inQuote && rune(c) == *quoteChar {
+		if i > 0 && args[i-1] == '\\' {
+			current.WriteByte(c)
+			return true
+		}
+		*inQuote = false
+		current.WriteByte(c)
+		return true
+	}
+	return false
 }
 
 // parseStringConstant parses a string constant and returns a ConstantExpr
@@ -852,18 +895,12 @@ func splitByOperator(expr, op string) (*Expression, *Expression, bool) {
 		ch := expr[i]
 
 		// Handle string literals
-		if !inString && (ch == '\'' || ch == '"') {
-			inString = true
-			stringQuote = ch
-			continue
-		} else if inString && ch == stringQuote {
-			// Check for escaped quote (e.g., 'it''s')
-			if i+1 < len(expr) && expr[i+1] == stringQuote {
+		action, nextInString, nextQuote := splitQuoteAction(expr, i, inString, stringQuote)
+		if action != quoteActionNone {
+			if action == quoteActionEscaped {
 				i++ // Skip the next quote
-				continue
 			}
-			inString = false
-			stringQuote = 0
+			inString, stringQuote = nextInString, nextQuote
 			continue
 		}
 
@@ -877,26 +914,8 @@ func splitByOperator(expr, op string) (*Expression, *Expression, bool) {
 		} else if ch == ')' {
 			parenCount--
 		} else if parenCount == 0 {
-			// Check if this is the operator
-			if strings.EqualFold(expr[i:i+opLen], op) {
-				// For word operators, make sure it's not part of a larger word
-				// For example, AND should not match ANDROID
-				if isWordOp {
-					if i+opLen < len(expr) && isAlphaNum(expr[i+opLen]) {
-						continue
-					}
-					if i > 0 && isAlphaNum(expr[i-1]) {
-						continue
-					}
-				}
-
-				leftExpr := strings.TrimSpace(expr[:i])
-				rightExpr := strings.TrimSpace(expr[i+opLen:])
-
-				left, err1 := parseExpressionInternal(leftExpr)
-				right, err2 := parseExpressionInternal(rightExpr)
-
-				if err1 == nil && err2 == nil {
+			if operatorMatchesAt(expr, op, i, isWordOp) {
+				if left, right, found := parseSplitPair(expr[:i], expr[i+opLen:]); found {
 					return left, right, true
 				}
 			}
@@ -906,13 +925,75 @@ func splitByOperator(expr, op string) (*Expression, *Expression, bool) {
 	return nil, nil, false
 }
 
+const (
+	quoteActionNone = iota
+	quoteActionEnter
+	quoteActionLeave
+	quoteActionEscaped
+)
+
+func splitQuoteAction(expr string, i int, inString bool, stringQuote byte) (int, bool, byte) {
+	ch := expr[i]
+	if !inString && (ch == '\'' || ch == '"') {
+		return quoteActionEnter, true, ch
+	}
+	if inString && ch == stringQuote {
+		if i+1 < len(expr) && expr[i+1] == stringQuote {
+			return quoteActionEscaped, true, stringQuote
+		}
+		return quoteActionLeave, false, 0
+	}
+	return quoteActionNone, inString, stringQuote
+}
+
+func operatorMatchesAt(expr, op string, i int, isWordOp bool) bool {
+	if !strings.EqualFold(expr[i:i+len(op)], op) {
+		return false
+	}
+	if isWordOp {
+		// For word operators, make sure it's not part of a larger word
+		// For example, AND should not match ANDROID
+		if i+len(op) < len(expr) && isAlphaNum(expr[i+len(op)]) {
+			return false
+		}
+		if i > 0 && isAlphaNum(expr[i-1]) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSplitPair(leftExpr, rightExpr string) (*Expression, *Expression, bool) {
+	left, err1 := parseExpressionInternal(strings.TrimSpace(leftExpr))
+	right, err2 := parseExpressionInternal(strings.TrimSpace(rightExpr))
+	if err1 == nil && err2 == nil {
+		return left, right, true
+	}
+	return nil, nil, false
+}
+
 // splitByLastOperator splits an expression at the rightmost top-level
 // occurrence of any of the given single-character operators, respecting
 // parentheses and string literals. Splitting at the rightmost operator makes
 // operators of equal precedence left associative.
 func splitByLastOperator(expr string, ops []string) (*Expression, *Expression, string, bool) {
 	expr = strings.TrimSpace(expr)
+	positions := lastOperatorPositions(expr, ops)
 
+	// Try the rightmost operator first. An operator that leaves an
+	// unparsable side, such as the unary minus in "c1 - -5", is skipped.
+	for j := len(positions) - 1; j >= 0; j-- {
+		i := positions[j]
+		left, right, found := parseSplitPair(expr[:i], expr[i+1:])
+		if found {
+			return left, right, string(expr[i]), true
+		}
+	}
+
+	return nil, nil, "", false
+}
+
+func lastOperatorPositions(expr string, ops []string) []int {
 	var positions []int
 	parenCount := 0
 	inString := false
@@ -955,19 +1036,7 @@ func splitByLastOperator(expr string, ops []string) (*Expression, *Expression, s
 			}
 		}
 	}
-
-	// Try the rightmost operator first. An operator that leaves an
-	// unparsable side, such as the unary minus in "c1 - -5", is skipped.
-	for j := len(positions) - 1; j >= 0; j-- {
-		i := positions[j]
-		left, err1 := parseExpressionInternal(strings.TrimSpace(expr[:i]))
-		right, err2 := parseExpressionInternal(strings.TrimSpace(expr[i+1:]))
-		if err1 == nil && err2 == nil {
-			return left, right, string(expr[i]), true
-		}
-	}
-
-	return nil, nil, "", false
+	return positions
 }
 
 // isAlpha checks if a byte is an alphabetic character
@@ -1023,17 +1092,12 @@ func splitByComma(expr string) []string {
 		// 0x22 (大 is U+5927, 性 is U+6027) closed the literal it appeared in.
 		// A doubled quote is the escape QuoteStringLiteral emits, not the end
 		// of the literal; both quotes stay in the text for parseConstant.
-		if !inString && (ch == '\'' || ch == '"') {
-			inString = true
-			stringQuote = ch
-		} else if inString && ch == stringQuote {
-			if i+1 < len(runes) && runes[i+1] == stringQuote {
-				current += string(ch) + string(ch)
-				i++
-				continue
-			}
-			inString = false
-			stringQuote = 0
+		var doubled bool
+		inString, stringQuote, doubled = advanceCommaQuote(runes, i, inString, stringQuote)
+		if doubled {
+			current += string(ch) + string(ch)
+			i++
+			continue
 		}
 
 		if ch == '(' && !inString {
@@ -1055,6 +1119,20 @@ func splitByComma(expr string) []string {
 	}
 
 	return parts
+}
+
+func advanceCommaQuote(runes []rune, i int, inString bool, stringQuote rune) (bool, rune, bool) {
+	ch := runes[i]
+	if !inString && (ch == '\'' || ch == '"') {
+		return true, ch, false
+	}
+	if inString && ch == stringQuote {
+		if i+1 < len(runes) && runes[i+1] == stringQuote {
+			return inString, stringQuote, true
+		}
+		return false, 0, false
+	}
+	return inString, stringQuote, false
 }
 
 // isAlphaNum checks if a character is alphanumeric
@@ -1202,165 +1280,208 @@ func convertToThriftParsedExpr(expr *Expression) (*thriftapi.ParsedExpr, error) 
 	if expr == nil {
 		return nil, nil
 	}
+	exprType, err := convertThriftExprType(expr)
+	if err != nil {
+		return nil, err
+	}
+	return &thriftapi.ParsedExpr{
+		Type:      exprType,
+		AliasName: expr.Alias,
+	}, nil
+}
 
-	parsedExpr := &thriftapi.ParsedExpr{}
+func convertThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	switch expr.Type {
+	case ExprTypeColumn, ExprTypeStar, ExprTypeConstant:
+		return simpleThriftExprType(expr), nil
+	case ExprTypeFunction:
+		return functionThriftExprType(expr)
+	case ExprTypeBinary, ExprTypeUnary, ExprTypeCast:
+		return operandThriftExprType(expr)
+	case ExprTypeIn, ExprTypeBetween, ExprTypeIsNull, ExprTypeLike, ExprTypeNotLike:
+		return predicateThriftExprType(expr)
+	default:
+		return nil, NewInfinityException(int(ErrorCodeInvalidExpression), fmt.Sprintf("Unknown expression type: %v", expr.Type))
+	}
+}
+
+func simpleThriftExprType(expr *Expression) *thriftapi.ParsedExprType {
 	exprType := &thriftapi.ParsedExprType{}
-
 	switch expr.Type {
 	case ExprTypeColumn:
-		columnExpr := &thriftapi.ColumnExpr{
+		exprType.ColumnExpr = &thriftapi.ColumnExpr{
 			ColumnName: expr.ColumnName,
 			Star:       false,
 		}
-		exprType.ColumnExpr = columnExpr
-
 	case ExprTypeStar:
-		columnExpr := &thriftapi.ColumnExpr{
+		exprType.ColumnExpr = &thriftapi.ColumnExpr{
 			ColumnName: []string{},
 			Star:       true,
 		}
-		exprType.ColumnExpr = columnExpr
-
 	case ExprTypeConstant:
 		if expr.Constant != nil {
 			exprType.ConstantExpr = expr.Constant
 		}
-
-	case ExprTypeFunction:
-		funcExpr := &thriftapi.FunctionExpr{
-			FunctionName: expr.FunctionName,
-		}
-		for _, arg := range expr.Arguments {
-			thriftArg, err := convertToThriftParsedExpr(arg)
-			if err != nil {
-				return nil, err
-			}
-			// Handle DISTINCT modifier by wrapping the argument
-			if arg.Distinct {
-				// Wrap in a "distinct" function call
-				thriftArg = &thriftapi.ParsedExpr{
-					Type: &thriftapi.ParsedExprType{
-						FunctionExpr: &thriftapi.FunctionExpr{
-							FunctionName: "distinct",
-							Arguments:    []*thriftapi.ParsedExpr{thriftArg},
-						},
-					},
-				}
-			}
-			funcExpr.Arguments = append(funcExpr.Arguments, thriftArg)
-		}
-		exprType.FunctionExpr = funcExpr
-
-	case ExprTypeBinary:
-		funcExpr := &thriftapi.FunctionExpr{
-			FunctionName: mapBinaryOperator(expr.Operator),
-		}
-		leftArg, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		rightArg, err := convertToThriftParsedExpr(expr.Right)
-		if err != nil {
-			return nil, err
-		}
-		funcExpr.Arguments = []*thriftapi.ParsedExpr{leftArg, rightArg}
-		exprType.FunctionExpr = funcExpr
-
-	case ExprTypeUnary:
-		funcExpr := &thriftapi.FunctionExpr{
-			FunctionName: expr.Operator,
-		}
-		arg, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		funcExpr.Arguments = []*thriftapi.ParsedExpr{arg}
-		exprType.FunctionExpr = funcExpr
-
-	case ExprTypeCast:
-		castExpr := &thriftapi.CastExpr{
-			DataType: expr.CastType,
-		}
-		innerExpr, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		castExpr.Expr = innerExpr
-		exprType.CastExpr = castExpr
-
-	case ExprTypeIn:
-		inExpr := &thriftapi.InExpr{
-			InType: expr.InType,
-		}
-		leftOperand, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		inExpr.LeftOperand = leftOperand
-
-		for _, val := range expr.InValues {
-			thriftVal, err := convertToThriftParsedExpr(val)
-			if err != nil {
-				return nil, err
-			}
-			inExpr.Arguments = append(inExpr.Arguments, thriftVal)
-		}
-		exprType.InExpr = inExpr
-
-	case ExprTypeBetween:
-		// BETWEEN is represented as a function: between(value, lower, upper)
-		funcExpr := &thriftapi.FunctionExpr{
-			FunctionName: "between",
-		}
-		valueArg, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		funcExpr.Arguments = append(funcExpr.Arguments, valueArg)
-
-		for _, arg := range expr.Arguments {
-			thriftArg, err := convertToThriftParsedExpr(arg)
-			if err != nil {
-				return nil, err
-			}
-			funcExpr.Arguments = append(funcExpr.Arguments, thriftArg)
-		}
-		exprType.FunctionExpr = funcExpr
-
-	case ExprTypeIsNull:
-		// `col IS NULL` is `is_null(col)` on the server, and `IS NOT NULL` is
-		// `is_not_null(col)` - the same two functions the Python SDK emits.
-		name := "is_not_null"
-		if expr.InType {
-			name = "is_null"
-		}
-		arg, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		exprType.FunctionExpr = &thriftapi.FunctionExpr{
-			FunctionName: name,
-			Arguments:    []*thriftapi.ParsedExpr{arg},
-		}
-
-	case ExprTypeLike, ExprTypeNotLike:
-		name := "like"
-		if expr.Type == ExprTypeNotLike {
-			name = "not_like"
-		}
-		funcExpr, err := likeFunctionExpr(expr, name)
-		if err != nil {
-			return nil, err
-		}
-		exprType.FunctionExpr = funcExpr
-
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidExpression), fmt.Sprintf("Unknown expression type: %v", expr.Type))
 	}
+	return exprType
+}
 
-	parsedExpr.Type = exprType
-	parsedExpr.AliasName = expr.Alias
-	return parsedExpr, nil
+func functionThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	funcExpr := &thriftapi.FunctionExpr{
+		FunctionName: expr.FunctionName,
+	}
+	for _, arg := range expr.Arguments {
+		thriftArg, err := convertToThriftParsedExpr(arg)
+		if err != nil {
+			return nil, err
+		}
+		// Handle DISTINCT modifier by wrapping the argument
+		if arg.Distinct {
+			// Wrap in a "distinct" function call
+			thriftArg = &thriftapi.ParsedExpr{
+				Type: &thriftapi.ParsedExprType{
+					FunctionExpr: &thriftapi.FunctionExpr{
+						FunctionName: "distinct",
+						Arguments:    []*thriftapi.ParsedExpr{thriftArg},
+					},
+				},
+			}
+		}
+		funcExpr.Arguments = append(funcExpr.Arguments, thriftArg)
+	}
+	return &thriftapi.ParsedExprType{FunctionExpr: funcExpr}, nil
+}
+
+func operandThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	switch expr.Type {
+	case ExprTypeBinary:
+		return binaryThriftExprType(expr)
+	case ExprTypeUnary:
+		return unaryThriftExprType(expr)
+	default:
+		return castThriftExprType(expr)
+	}
+}
+
+func binaryThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	funcExpr := &thriftapi.FunctionExpr{
+		FunctionName: mapBinaryOperator(expr.Operator),
+	}
+	leftArg, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	rightArg, err := convertToThriftParsedExpr(expr.Right)
+	if err != nil {
+		return nil, err
+	}
+	funcExpr.Arguments = []*thriftapi.ParsedExpr{leftArg, rightArg}
+	return &thriftapi.ParsedExprType{FunctionExpr: funcExpr}, nil
+}
+
+func unaryThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	funcExpr := &thriftapi.FunctionExpr{
+		FunctionName: expr.Operator,
+	}
+	arg, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	funcExpr.Arguments = []*thriftapi.ParsedExpr{arg}
+	return &thriftapi.ParsedExprType{FunctionExpr: funcExpr}, nil
+}
+
+func castThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	castExpr := &thriftapi.CastExpr{
+		DataType: expr.CastType,
+	}
+	innerExpr, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	castExpr.Expr = innerExpr
+	return &thriftapi.ParsedExprType{CastExpr: castExpr}, nil
+}
+
+func predicateThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	switch expr.Type {
+	case ExprTypeIn:
+		return inThriftExprType(expr)
+	case ExprTypeBetween:
+		return betweenThriftExprType(expr)
+	case ExprTypeIsNull:
+		return isNullThriftExprType(expr)
+	default:
+		return likeThriftExprType(expr)
+	}
+}
+
+func inThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	inExpr := &thriftapi.InExpr{
+		InType: expr.InType,
+	}
+	leftOperand, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	inExpr.LeftOperand = leftOperand
+	for _, val := range expr.InValues {
+		thriftVal, err := convertToThriftParsedExpr(val)
+		if err != nil {
+			return nil, err
+		}
+		inExpr.Arguments = append(inExpr.Arguments, thriftVal)
+	}
+	return &thriftapi.ParsedExprType{InExpr: inExpr}, nil
+}
+
+func betweenThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	// BETWEEN is represented as a function: between(value, lower, upper)
+	funcExpr := &thriftapi.FunctionExpr{
+		FunctionName: "between",
+	}
+	valueArg, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	funcExpr.Arguments = append(funcExpr.Arguments, valueArg)
+	for _, arg := range expr.Arguments {
+		thriftArg, err := convertToThriftParsedExpr(arg)
+		if err != nil {
+			return nil, err
+		}
+		funcExpr.Arguments = append(funcExpr.Arguments, thriftArg)
+	}
+	return &thriftapi.ParsedExprType{FunctionExpr: funcExpr}, nil
+}
+
+func isNullThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	// `col IS NULL` is `is_null(col)` on the server, and `IS NOT NULL` is
+	// `is_not_null(col)` - the same two functions the Python SDK emits.
+	name := "is_not_null"
+	if expr.InType {
+		name = "is_null"
+	}
+	arg, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	return &thriftapi.ParsedExprType{FunctionExpr: &thriftapi.FunctionExpr{
+		FunctionName: name,
+		Arguments:    []*thriftapi.ParsedExpr{arg},
+	}}, nil
+}
+
+func likeThriftExprType(expr *Expression) (*thriftapi.ParsedExprType, error) {
+	name := "like"
+	if expr.Type == ExprTypeNotLike {
+		name = "not_like"
+	}
+	funcExpr, err := likeFunctionExpr(expr, name)
+	if err != nil {
+		return nil, err
+	}
+	return &thriftapi.ParsedExprType{FunctionExpr: funcExpr}, nil
 }
 
 func likeFunctionExpr(expr *Expression, name string) (*thriftapi.FunctionExpr, error) {
@@ -1434,63 +1555,7 @@ func ParsedExprToString(expr *thriftapi.ParsedExpr) string {
 		return ""
 	}
 
-	exprType := expr.Type
-	result := ""
-
-	if exprType.ConstantExpr != nil {
-		result = constantExprToString(exprType.ConstantExpr)
-	} else if exprType.ColumnExpr != nil {
-		if exprType.ColumnExpr.Star {
-			result = "*"
-		} else {
-			result = strings.Join(exprType.ColumnExpr.ColumnName, ".")
-		}
-	} else if exprType.FunctionExpr != nil {
-		funcName := exprType.FunctionExpr.FunctionName
-		args := []string{}
-		for _, arg := range exprType.FunctionExpr.Arguments {
-			args = append(args, ParsedExprToString(arg))
-		}
-		// Special handling for "distinct" function - output as "distinct arg" not "distinct(arg)"
-		if funcName == "distinct" && len(args) == 1 {
-			result = fmt.Sprintf("distinct %s", args[0])
-		} else if funcName == "case" {
-			// Special handling for CASE WHEN expression
-			// Arguments: [when(condition, result), when(condition, result), ..., else(value)]
-			result = "case"
-			for _, arg := range exprType.FunctionExpr.Arguments {
-				if arg.Type != nil && arg.Type.FunctionExpr != nil {
-					subFuncName := arg.Type.FunctionExpr.FunctionName
-					subArgs := arg.Type.FunctionExpr.Arguments
-					if subFuncName == "when" && len(subArgs) >= 2 {
-						cond := ParsedExprToString(subArgs[0])
-						res := ParsedExprToString(subArgs[1])
-						result += fmt.Sprintf(" when %s then %s", cond, res)
-					} else if subFuncName == "else" && len(subArgs) >= 1 {
-						result += fmt.Sprintf(" else %s", ParsedExprToString(subArgs[0]))
-					}
-				}
-			}
-			result += " end"
-		} else {
-			result = fmt.Sprintf("%s(%s)", funcName, strings.Join(args, ", "))
-		}
-	} else if exprType.CastExpr != nil {
-		inner := ParsedExprToString(exprType.CastExpr.Expr)
-		typeName := logicTypeToString(exprType.CastExpr.DataType.LogicType)
-		result = fmt.Sprintf("CAST(%s AS %s)", inner, typeName)
-	} else if exprType.InExpr != nil {
-		left := ParsedExprToString(exprType.InExpr.LeftOperand)
-		values := []string{}
-		for _, arg := range exprType.InExpr.Arguments {
-			values = append(values, ParsedExprToString(arg))
-		}
-		if exprType.InExpr.InType {
-			result = fmt.Sprintf("%s IN (%s)", left, strings.Join(values, ", "))
-		} else {
-			result = fmt.Sprintf("%s NOT IN (%s)", left, strings.Join(values, ", "))
-		}
-	}
+	result := parsedExprTypeToString(expr.Type)
 
 	// Append alias if present
 	if expr.AliasName != "" {
@@ -1498,6 +1563,79 @@ func ParsedExprToString(expr *thriftapi.ParsedExpr) string {
 	}
 
 	return result
+}
+
+func parsedExprTypeToString(exprType *thriftapi.ParsedExprType) string {
+	switch {
+	case exprType.ConstantExpr != nil:
+		return constantExprToString(exprType.ConstantExpr)
+	case exprType.ColumnExpr != nil:
+		return columnExprToString(exprType.ColumnExpr)
+	case exprType.FunctionExpr != nil:
+		return functionExprToString(exprType.FunctionExpr)
+	case exprType.CastExpr != nil:
+		return castExprToString(exprType.CastExpr)
+	case exprType.InExpr != nil:
+		return inExprToString(exprType.InExpr)
+	}
+	return ""
+}
+
+func columnExprToString(columnExpr *thriftapi.ColumnExpr) string {
+	if columnExpr.Star {
+		return "*"
+	}
+	return strings.Join(columnExpr.ColumnName, ".")
+}
+
+func functionExprToString(functionExpr *thriftapi.FunctionExpr) string {
+	funcName := functionExpr.FunctionName
+	args := []string{}
+	for _, arg := range functionExpr.Arguments {
+		args = append(args, ParsedExprToString(arg))
+	}
+	// Special handling for "distinct" function - output as "distinct arg" not "distinct(arg)"
+	if funcName == "distinct" && len(args) == 1 {
+		return fmt.Sprintf("distinct %s", args[0])
+	}
+	if funcName == "case" {
+		// Special handling for CASE WHEN expression
+		// Arguments: [when(condition, result), when(condition, result), ..., else(value)]
+		result := "case"
+		for _, arg := range functionExpr.Arguments {
+			if arg.Type != nil && arg.Type.FunctionExpr != nil {
+				subFuncName := arg.Type.FunctionExpr.FunctionName
+				subArgs := arg.Type.FunctionExpr.Arguments
+				if subFuncName == "when" && len(subArgs) >= 2 {
+					cond := ParsedExprToString(subArgs[0])
+					res := ParsedExprToString(subArgs[1])
+					result += fmt.Sprintf(" when %s then %s", cond, res)
+				} else if subFuncName == "else" && len(subArgs) >= 1 {
+					result += fmt.Sprintf(" else %s", ParsedExprToString(subArgs[0]))
+				}
+			}
+		}
+		return result + " end"
+	}
+	return fmt.Sprintf("%s(%s)", funcName, strings.Join(args, ", "))
+}
+
+func castExprToString(castExpr *thriftapi.CastExpr) string {
+	inner := ParsedExprToString(castExpr.Expr)
+	typeName := logicTypeToString(castExpr.DataType.LogicType)
+	return fmt.Sprintf("CAST(%s AS %s)", inner, typeName)
+}
+
+func inExprToString(inExpr *thriftapi.InExpr) string {
+	left := ParsedExprToString(inExpr.LeftOperand)
+	values := []string{}
+	for _, arg := range inExpr.Arguments {
+		values = append(values, ParsedExprToString(arg))
+	}
+	if inExpr.InType {
+		return fmt.Sprintf("%s IN (%s)", left, strings.Join(values, ", "))
+	}
+	return fmt.Sprintf("%s NOT IN (%s)", left, strings.Join(values, ", "))
 }
 
 // constantExprToString converts a ConstantExpr to string
@@ -1564,6 +1702,41 @@ func logicTypeToString(logicType thriftapi.LogicType) string {
 	}
 }
 
+type scalarTypeSpec struct {
+	logicType thriftapi.LogicType
+	varchar   bool
+}
+
+var scalarTypeSpecs = map[string]scalarTypeSpec{
+	"bool":      {thriftapi.LogicType_Boolean, false},
+	"boolean":   {thriftapi.LogicType_Boolean, false},
+	"tinyint":   {thriftapi.LogicType_TinyInt, false},
+	"int8":      {thriftapi.LogicType_TinyInt, false},
+	"smallint":  {thriftapi.LogicType_SmallInt, false},
+	"int16":     {thriftapi.LogicType_SmallInt, false},
+	"int":       {thriftapi.LogicType_Integer, false},
+	"integer":   {thriftapi.LogicType_Integer, false},
+	"int32":     {thriftapi.LogicType_Integer, false},
+	"bigint":    {thriftapi.LogicType_BigInt, false},
+	"int64":     {thriftapi.LogicType_BigInt, false},
+	"hugeint":   {thriftapi.LogicType_HugeInt, false},
+	"int128":    {thriftapi.LogicType_HugeInt, false},
+	"float":     {thriftapi.LogicType_Float, false},
+	"float32":   {thriftapi.LogicType_Float, false},
+	"double":    {thriftapi.LogicType_Double, false},
+	"float64":   {thriftapi.LogicType_Double, false},
+	"float16":   {thriftapi.LogicType_Float16, false},
+	"bfloat16":  {thriftapi.LogicType_BFloat16, false},
+	"varchar":   {thriftapi.LogicType_Varchar, true},
+	"string":    {thriftapi.LogicType_Varchar, true},
+	"json":      {thriftapi.LogicType_Json, false},
+	"date":      {thriftapi.LogicType_Date, false},
+	"time":      {thriftapi.LogicType_Time, false},
+	"datetime":  {thriftapi.LogicType_DateTime, false},
+	"timestamp": {thriftapi.LogicType_Timestamp, false},
+	"interval":  {thriftapi.LogicType_Interval, false},
+}
+
 // parseDataType parses a string data type into thrift DataType
 func parseDataType(typeStr string) (*thriftapi.DataType, error) {
 	typeStr = strings.ToLower(strings.TrimSpace(typeStr))
@@ -1579,86 +1752,26 @@ func parseDataType(typeStr string) (*thriftapi.DataType, error) {
 
 	baseType := parts[0]
 
-	dt := thriftapi.NewDataType()
-	pt := thriftapi.NewPhysicalType()
-
 	switch baseType {
-	case "bool", "boolean":
-		dt.LogicType = thriftapi.LogicType_Boolean
-		pt.NumberType = &thriftapi.NumberType{}
-	case "tinyint", "int8":
-		dt.LogicType = thriftapi.LogicType_TinyInt
-		pt.NumberType = &thriftapi.NumberType{}
-	case "smallint", "int16":
-		dt.LogicType = thriftapi.LogicType_SmallInt
-		pt.NumberType = &thriftapi.NumberType{}
-	case "int", "integer", "int32":
-		dt.LogicType = thriftapi.LogicType_Integer
-		pt.NumberType = &thriftapi.NumberType{}
-	case "bigint", "int64":
-		dt.LogicType = thriftapi.LogicType_BigInt
-		pt.NumberType = &thriftapi.NumberType{}
-	case "hugeint", "int128":
-		dt.LogicType = thriftapi.LogicType_HugeInt
-		pt.NumberType = &thriftapi.NumberType{}
-	case "float", "float32":
-		dt.LogicType = thriftapi.LogicType_Float
-		pt.NumberType = &thriftapi.NumberType{}
-	case "double", "float64":
-		dt.LogicType = thriftapi.LogicType_Double
-		pt.NumberType = &thriftapi.NumberType{}
-	case "float16":
-		dt.LogicType = thriftapi.LogicType_Float16
-		pt.NumberType = &thriftapi.NumberType{}
-	case "bfloat16":
-		dt.LogicType = thriftapi.LogicType_BFloat16
-		pt.NumberType = &thriftapi.NumberType{}
-	case "varchar", "string":
-		dt.LogicType = thriftapi.LogicType_Varchar
-		pt.VarcharType = &thriftapi.VarcharType{}
-	case "json":
-		dt.LogicType = thriftapi.LogicType_Json
-		pt.NumberType = &thriftapi.NumberType{}
-	case "date":
-		dt.LogicType = thriftapi.LogicType_Date
-		pt.NumberType = &thriftapi.NumberType{}
-	case "time":
-		dt.LogicType = thriftapi.LogicType_Time
-		pt.NumberType = &thriftapi.NumberType{}
-	case "datetime":
-		dt.LogicType = thriftapi.LogicType_DateTime
-		pt.NumberType = &thriftapi.NumberType{}
-	case "timestamp":
-		dt.LogicType = thriftapi.LogicType_Timestamp
-		pt.NumberType = &thriftapi.NumberType{}
-	case "interval":
-		dt.LogicType = thriftapi.LogicType_Interval
-		pt.NumberType = &thriftapi.NumberType{}
 	case "vector", "multivector", "tensor", "tensorarray":
 		// Embedding types: vector,dimension,element_type
 		if len(parts) < 3 {
 			return nil, fmt.Errorf("invalid %s type format, expected: %s,dimension,element_type", baseType, baseType)
 		}
-		embeddingType, err := parseEmbeddingType(baseType, parts[1], parts[2])
-		if err != nil {
-			return nil, err
-		}
-		return embeddingType, nil
+		return parseEmbeddingType(baseType, parts[1], parts[2])
 	case "sparse":
 		// Sparse type: sparse,dimension,value_type,index_type
 		if len(parts) < 4 {
 			return nil, fmt.Errorf("invalid sparse type format, expected: sparse,dimension,value_type,index_type")
 		}
-		sparseType, err := parseSparseType(parts[1], parts[2], parts[3])
-		if err != nil {
-			return nil, err
-		}
-		return sparseType, nil
+		return parseSparseType(parts[1], parts[2], parts[3])
 	case "array":
 		// Array type: array,element_type
 		if len(parts) < 2 {
 			return nil, fmt.Errorf("invalid array type format, expected: array,element_type")
 		}
+		dt := thriftapi.NewDataType()
+		pt := thriftapi.NewPhysicalType()
 		dt.LogicType = thriftapi.LogicType_Array
 		pt.ArrayType = &thriftapi.ArrayType{}
 		elementType, err := parseDataType(strings.Join(parts[1:], ","))
@@ -1666,10 +1779,22 @@ func parseDataType(typeStr string) (*thriftapi.DataType, error) {
 			return nil, fmt.Errorf("invalid array element type: %v", err)
 		}
 		pt.ArrayType.ElementDataType = elementType
-	default:
-		return nil, fmt.Errorf("unsupported data type: %s", baseType)
+		dt.PhysicalType = pt
+		return dt, nil
 	}
 
+	spec, ok := scalarTypeSpecs[baseType]
+	if !ok {
+		return nil, fmt.Errorf("unsupported data type: %s", baseType)
+	}
+	dt := thriftapi.NewDataType()
+	pt := thriftapi.NewPhysicalType()
+	dt.LogicType = spec.logicType
+	if spec.varchar {
+		pt.VarcharType = &thriftapi.VarcharType{}
+	} else {
+		pt.NumberType = &thriftapi.NumberType{}
+	}
 	dt.PhysicalType = pt
 	return dt, nil
 }
@@ -1808,7 +1933,25 @@ func arrayConstantValues(elements []interface{}) ([]*thriftapi.ConstantExpr, err
 // ParseConstantValue parses a default value into thrift ConstantExpr
 func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 	expr := thriftapi.NewConstantExpr()
+	if handled, err := setScalarConstant(expr, value); handled {
+		return expr, err
+	}
+	if handled, err := setCompositeConstant(expr, value); handled {
+		return expr, err
+	}
+	// Use reflection for complex types
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		return parseSliceConstantValue(rv, expr)
+	case reflect.Map:
+		return parseMapConstantValue(rv, expr)
+	default:
+		return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), fmt.Sprintf("Invalid constant type: %T", value))
+	}
+}
 
+func setScalarConstant(expr *thriftapi.ConstantExpr, value interface{}) (bool, error) {
 	switch v := value.(type) {
 	case bool:
 		expr.LiteralType = thriftapi.LiteralType_Boolean
@@ -1844,6 +1987,14 @@ func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 		expr.StrValue = &v
 	case nil:
 		expr.LiteralType = thriftapi.LiteralType_Null
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+func setCompositeConstant(expr *thriftapi.ConstantExpr, value interface{}) (bool, error) {
+	switch v := value.(type) {
 	case SparseVector:
 		fillSparseConstant(expr, v.Indices, v.Values)
 	case *SparseVector:
@@ -1855,7 +2006,7 @@ func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 	case Array:
 		children, err := arrayConstantValues(v.Elements)
 		if err != nil {
-			return nil, err
+			return true, err
 		}
 		expr.LiteralType = thriftapi.LiteralType_CurlyBracketsArray
 		expr.CurlyBracketsArray = children
@@ -1865,25 +2016,15 @@ func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 		} else {
 			children, err := arrayConstantValues(v.Elements)
 			if err != nil {
-				return nil, err
+				return true, err
 			}
 			expr.LiteralType = thriftapi.LiteralType_CurlyBracketsArray
 			expr.CurlyBracketsArray = children
 		}
 	default:
-		// Use reflection for complex types
-		rv := reflect.ValueOf(value)
-		switch rv.Kind() {
-		case reflect.Slice, reflect.Array:
-			return parseSliceConstantValue(rv, expr)
-		case reflect.Map:
-			return parseMapConstantValue(rv, expr)
-		default:
-			return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), fmt.Sprintf("Invalid constant type: %T", value))
-		}
+		return false, nil
 	}
-
-	return expr, nil
+	return true, nil
 }
 
 // parseSliceConstantValue handles slices and arrays for constant expressions
