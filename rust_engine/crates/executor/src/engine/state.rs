@@ -5613,6 +5613,18 @@ impl MultiVectorIndex {
         }
     }
 
+    fn collect_tail_docs(
+        tail: &std::collections::BTreeMap<u64, Vec<Vec<f32>>>,
+    ) -> (Vec<(u32, &[Vec<f32>])>, Vec<u64>) {
+        let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(tail.len());
+        let mut seqs = Vec::with_capacity(tail.len());
+        for (i, (seq, doc)) in tail.iter().enumerate() {
+            docs.push((i as u32, doc.as_slice()));
+            seqs.push(*seq);
+        }
+        (docs, seqs)
+    }
+
     /// C++: `EMVBIndexInMem` over the memory tail (`build_index_threshold_`).
     ///
     /// Not called: the tail is sealed right after it is filled, and the chunk
@@ -5632,12 +5644,7 @@ impl MultiVectorIndex {
             .map(|t| t.generation != self.tail_generation)
             .unwrap_or(true)
         {
-            let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
-            let mut seqs = Vec::with_capacity(self.tail.len());
-            for (i, (seq, doc)) in self.tail.iter().enumerate() {
-                docs.push((i as u32, doc.as_slice()));
-                seqs.push(*seq);
-            }
+            let (docs, seqs) = Self::collect_tail_docs(&self.tail);
             let (subspace_num, subspace_bits) = match self.emvb_config {
                 Some(cfg) => (cfg.subspace_num, cfg.subspace_bits),
                 // No `USING EMVB` definition: keep the inference `build_emvb`
@@ -6047,12 +6054,7 @@ impl MultiVectorIndex {
                 tail_embeddings,
             ))?;
         }
-        let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
-        let mut seqs = Vec::with_capacity(self.tail.len());
-        for (i, (seq, doc)) in self.tail.iter().enumerate() {
-            docs.push((i as u32, doc.as_slice()));
-            seqs.push(*seq);
-        }
+        let (docs, seqs) = Self::collect_tail_docs(&self.tail);
         let data = storage::emvb_segment::build_emvb(self.dims, 0, &docs);
         *guard = Some(MvTailEmvb {
             generation: self.tail_generation,
@@ -10681,20 +10683,41 @@ pub(crate) struct ImportCursor {
 pub(crate) type AppendRecords = Option<usize>;
 
 /// Renames the projection's output columns with the select-list aliases.
-pub(crate) fn apply_select_aliases(plan: &mut LogicalPlan, aliases: &[Option<String>]) {
+fn logical_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     match plan {
-        LogicalPlan::Projection { names, .. } => {
-            for (n, a) in names.iter_mut().zip(aliases.iter()) {
-                if let Some(a) = a {
-                    *n = a.clone();
-                }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Offset { input, .. } => Some(input),
+        _ => None,
+    }
+}
+
+fn logical_input_mut(plan: &mut LogicalPlan) -> Option<&mut LogicalPlan> {
+    match plan {
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Offset { input, .. } => Some(input),
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_select_aliases(plan: &mut LogicalPlan, aliases: &[Option<String>]) {
+    if let LogicalPlan::Projection { names, .. } = plan {
+        for (n, a) in names.iter_mut().zip(aliases.iter()) {
+            if let Some(a) = a {
+                *n = a.clone();
             }
         }
-        LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. }
-        | LogicalPlan::Filter { input, .. } => apply_select_aliases(input, aliases),
-        _ => {}
+        return;
+    }
+    if let Some(input) = logical_input_mut(plan) {
+        apply_select_aliases(input, aliases);
     }
 }
 
@@ -10722,18 +10745,16 @@ pub(crate) fn parse_filter_predicate(text: &str) -> Result<parser::Predicate> {
 }
 
 /// The predicate `Filter(Scan)` applies above a scan, if the plan has one.
-pub(crate) fn scan_predicate_of(plan: &LogicalPlan) -> Option<Expr> {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => match &**input {
-            LogicalPlan::Scan { .. } => Some(predicate.clone()),
-            _ => scan_predicate_of(input),
-        },
-        LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => scan_predicate_of(input),
-        _ => None,
+pub(crate) fn scan_predicate_of(mut plan: &LogicalPlan) -> Option<Expr> {
+    loop {
+        if let LogicalPlan::Filter { input, predicate } = plan {
+            if matches!(&**input, LogicalPlan::Scan { .. }) {
+                return Some(predicate.clone());
+            }
+            plan = input;
+        } else {
+            plan = logical_input(plan)?;
+        }
     }
 }
 
@@ -11279,36 +11300,27 @@ pub(crate) fn ordered_i64_key(value: i64) -> u64 {
 }
 
 /// The first base scan a (single-table) plan reads, with its pruned columns.
-pub(crate) fn plan_scan_of(plan: &LogicalPlan) -> Option<(String, Vec<String>)> {
-    match plan {
-        LogicalPlan::Scan { table, columns } | LogicalPlan::IndexScan { table, columns, .. } => {
-            Some((table.clone(), columns.clone()))
+pub(crate) fn plan_scan_of(mut plan: &LogicalPlan) -> Option<(String, Vec<String>)> {
+    loop {
+        match plan {
+            LogicalPlan::Scan { table, columns }
+            | LogicalPlan::IndexScan { table, columns, .. } => {
+                return Some((table.clone(), columns.clone()))
+            }
+            _ => plan = logical_input(plan)?,
         }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => plan_scan_of(input),
-        LogicalPlan::Join { .. }
-        | LogicalPlan::Values { .. }
-        | LogicalPlan::CrossProduct { .. } => None,
     }
 }
 
 /// The index-scan node's candidate, when the plan has one.
 pub(crate) fn plan_index_candidate(
-    plan: &LogicalPlan,
+    mut plan: &LogicalPlan,
 ) -> Option<std::sync::Arc<planner::index_scan::IndexScanCandidate>> {
-    match plan {
-        LogicalPlan::IndexScan { candidate, .. } => Some(candidate.clone()),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => plan_index_candidate(input),
-        _ => None,
+    loop {
+        match plan {
+            LogicalPlan::IndexScan { candidate, .. } => return Some(candidate.clone()),
+            _ => plan = logical_input(plan)?,
+        }
     }
 }
 
@@ -12076,23 +12088,23 @@ pub(crate) fn arg_int(e: &ExprAst) -> Option<i64> {
     }
 }
 
-pub(crate) fn parse_vec_str(s: &str) -> Vec<f64> {
+fn parse_vec_like<T: std::str::FromStr>(s: &str) -> Vec<T> {
     let t = s.trim().trim_start_matches('[').trim_end_matches(']');
     t.split([',', ' '])
         .filter(|x| !x.is_empty())
-        .filter_map(|x| x.parse::<f64>().ok())
+        .filter_map(|x| x.parse::<T>().ok())
         .collect()
+}
+
+pub(crate) fn parse_vec_str(s: &str) -> Vec<f64> {
+    parse_vec_like(s)
 }
 
 /// [`parse_vec_str`] straight into `f32`: the HNSW build and its append hook
 /// feed an `f32` graph, and going through `f64` parsed into one vector only to
 /// copy every element into another doubled the work on a 10k-row build.
 pub(crate) fn parse_vec_f32(s: &str) -> Vec<f32> {
-    let t = s.trim().trim_start_matches('[').trim_end_matches(']');
-    t.split([',', ' '])
-        .filter(|x| !x.is_empty())
-        .filter_map(|x| x.parse::<f32>().ok())
-        .collect()
+    parse_vec_like(s)
 }
 
 /// Splits a stored multi-vector value into `dims`-sized token rows. Bit
@@ -12393,8 +12405,6 @@ pub(crate) fn tensor_maxsim(q: &[Vec<f64>], d: &[Vec<f64>], col: ElemType, qry: 
 /// doc side is compared against every query vector, and a
 /// `tensorarray,100,float` scan narrows 10 000 vectors per tensor otherwise.
 fn maxsim_f32(q: &[Vec<f32>], d: &[Vec<f32>]) -> f64 {
-    use std::simd::{f32x8, num::SimdFloat};
-
     // Flattened: a `Vec<Vec<f32>>` costs one pointer hop per row, and this runs
     // 10 000 dot products per tensor. The rows are all `width` wide for the
     // shapes this scores, so a flat buffer with `width`-sized windows is the
@@ -12415,28 +12425,13 @@ fn maxsim_f32(q: &[Vec<f32>], d: &[Vec<f32>]) -> f64 {
         return maxsim_f32_ragged(q, d);
     }
 
-    let dot = |a: &[f32], b: &[f32]| -> f32 {
-        let mut acc = f32x8::splat(0.0);
-        let mut i = 0usize;
-        while i + 8 <= width {
-            acc += f32x8::from_slice(&a[i..i + 8]) * f32x8::from_slice(&b[i..i + 8]);
-            i += 8;
-        }
-        let mut sum = acc.reduce_sum();
-        while i < width {
-            sum += a[i] * b[i];
-            i += 1;
-        }
-        sum
-    };
-
     let mut sum = 0f32;
     for qi in 0..q_rows {
         let qv = &q_flat[qi * width..(qi + 1) * width];
         let mut best = f32::NEG_INFINITY;
         for di in 0..d_rows {
             let dv = &d_flat[di * width..(di + 1) * width];
-            let score = dot(qv, dv);
+            let score = dot_f32_prefix(qv, dv);
             if score > best {
                 best = score;
             }
@@ -12448,25 +12443,25 @@ fn maxsim_f32(q: &[Vec<f32>], d: &[Vec<f32>]) -> f64 {
     sum as f64
 }
 
+fn dot_f32_prefix(a: &[f32], b: &[f32]) -> f32 {
+    use std::simd::{f32x8, num::SimdFloat};
+    let n = a.len().min(b.len());
+    let mut acc = f32x8::splat(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc += f32x8::from_slice(&a[i..i + 8]) * f32x8::from_slice(&b[i..i + 8]);
+        i += 8;
+    }
+    let mut sum = acc.reduce_sum();
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
 /// [`maxsim_f32`] for a doc side whose rows are not all `width` wide.
 fn maxsim_f32_ragged(q: &[Vec<f32>], d: &[Vec<f32>]) -> f64 {
-    use std::simd::{f32x8, num::SimdFloat};
-
-    let dot = |a: &[f32], b: &[f32]| -> f32 {
-        let n = a.len().min(b.len());
-        let mut acc = f32x8::splat(0.0);
-        let mut i = 0usize;
-        while i + 8 <= n {
-            acc += f32x8::from_slice(&a[i..i + 8]) * f32x8::from_slice(&b[i..i + 8]);
-            i += 8;
-        }
-        let mut sum = acc.reduce_sum();
-        while i < n {
-            sum += a[i] * b[i];
-            i += 1;
-        }
-        sum
-    };
     let mut sum = 0f32;
     for qv in q {
         let w = qv.len();
@@ -12479,7 +12474,7 @@ fn maxsim_f32_ragged(q: &[Vec<f32>], d: &[Vec<f32>]) -> f64 {
                 continue;
             }
             for piece in dv.chunks(w) {
-                let score = dot(qv, piece);
+                let score = dot_f32_prefix(qv, piece);
                 if score > best {
                     best = score;
                 }

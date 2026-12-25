@@ -768,6 +768,14 @@ fn read_list<T, R: Read>(
     Ok(out)
 }
 
+fn read_bytes_with<T>(
+    reader: &mut &[u8],
+    read: impl FnOnce(&mut TwIn<&mut &[u8]>) -> Result<T>,
+) -> Result<T> {
+    let mut ip = TwIn::new(reader, true);
+    read(&mut ip)
+}
+
 fn read_string_request_bytes(mut reader: &[u8]) -> Result<(i64, HashMap<i16, String>)> {
     let mut ip = TwIn::new(&mut reader, true);
     read_string_request(&mut ip)
@@ -788,17 +796,37 @@ fn finish_command<T>(result: Result<T>, session_id: i64) -> CommonResponse {
     }
 }
 
-fn read_sid_name_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
-    let (mut sid, mut name) = (0i64, String::new());
+fn read_field_values<R: Read>(ip: &mut TwIn<&mut R>, kinds: &[TType]) -> Result<Vec<String>> {
+    let mut out = vec![String::new(); kinds.len()];
     ip.read_request_fields(|ip, f| {
-        match (f.id, f.field_type) {
-            (Some(1), TType::I64) => sid = ip.read_i64()?,
-            (Some(2), TType::String) => name = ip.read_string()?,
+        let idx =
+            f.id.and_then(|id| (id as usize).checked_sub(1))
+                .filter(|idx| *idx < kinds.len());
+        match idx {
+            Some(idx) if kinds[idx] == f.field_type => {
+                out[idx] = match f.field_type {
+                    TType::I64 => ip.read_i64()?.to_string(),
+                    TType::String => ip.read_string()?,
+                    _ => {
+                        ip.skip(f.field_type)?;
+                        String::new()
+                    }
+                };
+            }
             _ => ip.skip(f.field_type)?,
         }
         Ok(())
     })?;
-    Ok((sid, name))
+    Ok(out)
+}
+
+fn parse_i64_field(value: &str) -> i64 {
+    value.parse().unwrap_or(0)
+}
+
+fn read_sid_name_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
+    let v = read_field_values(ip, &[TType::I64, TType::String])?;
+    Ok((parse_i64_field(&v[0]), v[1].clone()))
 }
 
 fn read_i64_struct_arg(ip: &mut TwIn<&mut impl Read>, outer_started: bool) -> Result<i64> {
@@ -1003,10 +1031,7 @@ async fn dispatch_session(
     let mut reader = reader;
     match name {
         "Connect" => {
-            let cv = {
-                let mut ip = TwIn::new(&mut reader, true);
-                read_connect_args(&mut ip)?
-            };
+            let cv = read_bytes_with(&mut reader, |ip| read_connect_args(ip))?;
             let sid = match engine.as_ref() {
                 // The engine owns the session's current database, so
                 // two clients that USE different databases do not
@@ -1048,10 +1073,7 @@ async fn dispatch_session(
             Ok(ArmResponse::Common(resp))
         }
         "Disconnect" => {
-            let sid = {
-                let mut ip = TwIn::new(&mut reader, true);
-                read_common_args(&mut ip)?
-            };
+            let sid = read_bytes_with(&mut reader, |ip| read_common_args(ip))?;
             // A session that is already gone still answers OK: the
             // reference's Disconnect is idempotent.
             release_session(sessions, engine.as_ref(), sid);
@@ -1090,10 +1112,7 @@ async fn dispatch_catalog(
 dispatch_reader_arm!(dispatch_create_table, reader, engine, {
     let mut reader = reader;
 
-    let req = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_create_table_args(&mut ip)?
-    };
+    let req = read_bytes_with(&mut reader, |ip| read_create_table_args(ip))?;
     let resp = run_create_table(engine.as_deref(), &req).await;
     Ok(ArmResponse::Common(resp))
 });
@@ -1101,10 +1120,7 @@ dispatch_reader_arm!(dispatch_create_table, reader, engine, {
 dispatch_reader_arm!(dispatch_list_database, reader, engine, {
     let mut reader = reader;
 
-    let _sid = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_list_database_args(&mut ip)?
-    };
+    let _sid = read_bytes_with(&mut reader, |ip| read_list_database_args(ip))?;
     // Kept on the worker on purpose, unlike the catalog sweeps below.
     // The list is a prefix scan over a handful of `db:` records (~30 us
     // measured), while a `spawn_blocking` round trip costs 10-20 us:
@@ -1122,10 +1138,7 @@ dispatch_reader_arm!(dispatch_list_database, reader, engine, {
 dispatch_reader_arm!(dispatch_show_table, reader, engine, {
     let mut reader = reader;
 
-    let (db, table, _sid) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_show_table_args(&mut ip)?
-    };
+    let (db, table, _sid) = read_bytes_with(&mut reader, |ip| read_show_table_args(ip))?;
     let full = full_table_name(&db, &table);
     // Same reason as `ListDatabase`: a catalog read plus a row count is
     // store I/O.
@@ -1339,10 +1352,7 @@ async fn drop_index_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonRe
 dispatch_reader_arm!(dispatch_add_columns, reader, engine, {
     let mut reader = reader;
 
-    let (db, table, cols, sid) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_alter_add_args(&mut ip)?
-    };
+    let (db, table, cols, sid) = read_bytes_with(&mut reader, |ip| read_alter_add_args(ip))?;
     let full = full_table_name(&db, &table);
     let defs: Vec<parser::ColumnDef> = cols.iter().map(column_def_of_wire).collect();
     let resp = run_statement(
@@ -1360,10 +1370,7 @@ dispatch_reader_arm!(dispatch_add_columns, reader, engine, {
 dispatch_reader_arm!(dispatch_drop_columns, reader, engine, {
     let mut reader = reader;
 
-    let (db, table, names, sid) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_alter_drop_args(&mut ip)?
-    };
+    let (db, table, names, sid) = read_bytes_with(&mut reader, |ip| read_alter_drop_args(ip))?;
     let full = full_table_name(&db, &table);
     let mut resp = ok_response(sid);
     for name in names {
@@ -1386,10 +1393,7 @@ dispatch_reader_arm!(dispatch_drop_columns, reader, engine, {
 dispatch_reader_arm!(dispatch_show_segments, reader, engine, {
     let mut reader = reader;
 
-    let (sid, db, table) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_table_args(&mut ip)?
-    };
+    let (sid, db, table) = read_bytes_with(&mut reader, |ip| read_table_args(ip))?;
     // The request names its database; the handler used to ignore it and
     // resolve the bare table against the session's current database, so
     // a request for another database answered that database's same-named
@@ -1414,10 +1418,7 @@ dispatch_reader_arm!(dispatch_show_segments, reader, engine, {
 dispatch_reader_arm!(dispatch_show_blocks, reader, engine, {
     let mut reader = reader;
 
-    let (sid, db, table, segment) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_block_args(&mut ip)?
-    };
+    let (sid, db, table, segment) = read_bytes_with(&mut reader, |ip| read_block_args(ip))?;
     let _ = sid;
     let table = qualify(&db, &table);
     // Same reason as `ListDatabase`.
@@ -1567,10 +1568,8 @@ dispatch_named_arm!(dispatch_index, name, reader, engine, {
 
 dispatch_reader_arm!(dispatch_show_index, reader, engine, {
     let mut reader = reader;
-    let (db, table, index_name, _sid) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_show_index_args(&mut ip)?
-    };
+    let (db, table, index_name, _sid) =
+        read_bytes_with(&mut reader, |ip| read_show_index_args(ip))?;
     let full = full_table_name(&db, &table);
     // Same reason as `ListDatabase`: these are catalog reads.
     let probe = full.clone();
@@ -1757,10 +1756,7 @@ dispatch_named_arm!(dispatch_write, name, reader, engine, {
 dispatch_reader_arm!(dispatch_delete, reader, engine, {
     let mut reader = reader;
 
-    let req = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_delete_args(&mut ip)?
-    };
+    let req = read_bytes_with(&mut reader, |ip| read_delete_args(ip))?;
     let (code, msg, deleted) = match &engine {
         Some(eng) => {
             match eng.execute_parsed(vec![req.into_statement()], "").await {
@@ -1793,10 +1789,7 @@ dispatch_reader_arm!(dispatch_delete, reader, engine, {
 dispatch_reader_arm!(dispatch_update, reader, engine, {
     let mut reader = reader;
 
-    let req = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_update_args(&mut ip)?
-    };
+    let req = read_bytes_with(&mut reader, |ip| read_update_args(ip))?;
     let resp = {
         let sid = req.session_id;
         match &engine {
@@ -1813,10 +1806,7 @@ dispatch_reader_arm!(dispatch_update, reader, engine, {
 dispatch_reader_arm!(dispatch_insert, reader, engine, {
     let mut reader = reader;
 
-    let req = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_insert_args(&mut ip)?
-    };
+    let req = read_bytes_with(&mut reader, |ip| read_insert_args(ip))?;
     let sid = req.session_id;
     let table = if req.db_name.is_empty() {
         req.table_name.clone()
@@ -1906,10 +1896,7 @@ dispatch_reader_arm!(dispatch_insert, reader, engine, {
 
 dispatch_reader_arm!(dispatch_export, reader, engine, {
     let mut reader = reader;
-    let req = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_export_args(&mut ip)?
-    };
+    let req = read_bytes_with(&mut reader, |ip| read_export_args(ip))?;
     let full = full_table_name(&req.db, &req.table);
     let format = copy_format_name(req.file_type);
     // `limit` is the total number of rows, `row_limit` the size
@@ -2020,10 +2007,7 @@ fn export_written_rows(rs: Vec<QueryResult>) -> i64 {
 dispatch_reader_arm!(dispatch_import, reader, engine, {
     let mut reader = reader;
 
-    let req = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_import_args(&mut ip)?
-    };
+    let req = read_bytes_with(&mut reader, |ip| read_import_args(ip))?;
     let table = if req.db.is_empty() {
         req.table.clone()
     } else {
@@ -2376,10 +2360,7 @@ fn encode_select_results(
 dispatch_reader_arm!(dispatch_explain, reader, engine, {
     let mut reader = reader;
 
-    let (req, etype) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_explain_args(&mut ip)?
-    };
+    let (req, etype) = read_bytes_with(&mut reader, |ip| read_explain_args(ip))?;
     let kind = match etype {
         6 => parser::ExplainKind::Fragment,
         _ => parser::ExplainKind::Physical,
@@ -2545,10 +2526,7 @@ dispatch_named_arm!(dispatch_misc_maintenance, name, reader, engine, {
 dispatch_reader_arm!(dispatch_set_config, reader, engine, {
     let mut reader = reader;
 
-    let (sid, name, value, kind) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_set_config_args(&mut ip)?
-    };
+    let (sid, name, value, kind) = read_bytes_with(&mut reader, |ip| read_set_config_args(ip))?;
     let resp = match name.to_ascii_lowercase().as_str() {
         // read-only knobs reject any assignment
         "mem_index_capacity" => CommonResponse {
@@ -2586,10 +2564,7 @@ dispatch_reader_arm!(dispatch_set_config, reader, engine, {
 dispatch_reader_arm!(dispatch_show_config, reader, engine, {
     let mut reader = reader;
 
-    let (_sid, name) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_show_config_args(&mut ip)?
-    };
+    let (_sid, name) = read_bytes_with(&mut reader, |ip| read_show_config_args(ip))?;
     let value = engine
         .as_ref()
         .and_then(|e| e.config_get(&name))
@@ -2647,10 +2622,7 @@ dispatch_named_arm!(dispatch_snapshot, name, reader, engine, {
         // maintenance that the in-memory engine has nothing to do for, so
         // they report success rather than `unknown method`.
         "ShowSnapshot" => {
-            let (sid, name) = {
-                let mut ip = TwIn::new(&mut reader, true);
-                read_snapshot_args(&mut ip)?
-            };
+            let (sid, name) = read_bytes_with(&mut reader, |ip| read_snapshot_args(ip))?;
             let _ = sid;
             let known = engine
                 .as_ref()
@@ -8499,36 +8471,24 @@ pub fn read_update_call(r: &mut impl Read) -> Result<(i32, UpdateReq)> {
 pub fn read_show_index_args(
     ip: &mut TwIn<&mut impl Read>,
 ) -> Result<(String, String, String, i64)> {
-    let (mut db, mut table, mut index, mut sid) =
-        (String::new(), String::new(), String::new(), 0i64);
-    ip.read_request_fields(|ip, fd| {
-        match fd.id {
-            Some(1) => db = ip.read_string()?,
-            Some(2) => table = ip.read_string()?,
-            Some(3) => index = ip.read_string()?,
-            Some(4) => sid = ip.read_i64()?,
-            _ => ip.skip(fd.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((db, table, index, sid))
+    let v = read_field_values(
+        ip,
+        &[TType::String, TType::String, TType::String, TType::I64],
+    )?;
+    Ok((
+        v[0].clone(),
+        v[1].clone(),
+        v[2].clone(),
+        parse_i64_field(&v[3]),
+    ))
 }
 
 // -------- ShowTable --------
 
 /// Reads the args of a `ShowTable` CALL (after the message head).
 pub fn read_show_table_args(ip: &mut TwIn<&mut impl Read>) -> Result<(String, String, i64)> {
-    let (mut db, mut table, mut sid) = (String::new(), String::new(), 0i64);
-    ip.read_request_fields(|ip, fd| {
-        match fd.id {
-            Some(1) => db = ip.read_string()?,
-            Some(2) => table = ip.read_string()?,
-            Some(3) => sid = ip.read_i64()?,
-            _ => ip.skip(fd.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((db, table, sid))
+    let v = read_field_values(ip, &[TType::String, TType::String, TType::I64])?;
+    Ok((v[0].clone(), v[1].clone(), parse_i64_field(&v[2])))
 }
 
 /// Reads a full `ShowTable` CALL, returning `(seqid, db, table, session_id)`.
@@ -8571,33 +8531,19 @@ pub fn write_show_table_response(
 
 /// `ShowSegmentsRequest { 1: session_id, 2: db_name, 3: table_name }`.
 fn read_table_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String, String)> {
-    let (mut sid, mut db, mut table) = (0i64, String::new(), String::new());
-    ip.read_request_fields(|ip, f| {
-        match (f.id, f.field_type) {
-            (Some(1), TType::I64) => sid = ip.read_i64()?,
-            (Some(2), TType::String) => db = ip.read_string()?,
-            (Some(3), TType::String) => table = ip.read_string()?,
-            _ => ip.skip(f.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((sid, db, table))
+    let v = read_field_values(ip, &[TType::I64, TType::String, TType::String])?;
+    Ok((parse_i64_field(&v[0]), v[1].clone(), v[2].clone()))
 }
 
 /// `ShowBlocksRequest { 1: session_id, 2: db_name, 3: table_name, 4: segment_id }`.
 fn read_block_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String, String, i64)> {
-    let (mut sid, mut db, mut table, mut segment) = (0i64, String::new(), String::new(), 0i64);
-    ip.read_request_fields(|ip, f| {
-        match (f.id, f.field_type) {
-            (Some(1), TType::I64) => sid = ip.read_i64()?,
-            (Some(2), TType::String) => db = ip.read_string()?,
-            (Some(3), TType::String) => table = ip.read_string()?,
-            (Some(4), TType::I64) => segment = ip.read_i64()?,
-            _ => ip.skip(f.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((sid, db, table, segment))
+    let v = read_field_values(ip, &[TType::I64, TType::String, TType::String, TType::I64])?;
+    Ok((
+        parse_i64_field(&v[0]),
+        v[1].clone(),
+        v[2].clone(),
+        parse_i64_field(&v[3]),
+    ))
 }
 
 /// `ExportRequest { 1: db, 2: table, 3: columns, 4: file, 5: ExportOption, 6: session_id }`.
