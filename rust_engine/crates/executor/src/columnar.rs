@@ -295,6 +295,41 @@ pub fn embedding_row_width(dimension: usize, element_type: i32) -> usize {
     }
 }
 
+macro_rules! column_bitmap {
+    ($this:expr, $empty:expr) => {
+        match $this {
+            ColumnData::Empty { .. } => $empty,
+            ColumnData::Int32 { valid, .. }
+            | ColumnData::Int64 { valid, .. }
+            | ColumnData::Float64 { valid, .. }
+            | ColumnData::Bool { valid, .. }
+            | ColumnData::Utf8 { valid, .. }
+            | ColumnData::Embedding { valid, .. } => valid,
+        }
+    };
+}
+
+fn extend_with_validity<T: Clone>(
+    values: &mut Vec<T>,
+    valid: &mut Bitmap,
+    other_values: &[T],
+    other_valid: &Bitmap,
+) {
+    values.extend_from_slice(other_values);
+    for i in 0..other_values.len() {
+        valid.push(other_valid.get(i));
+    }
+}
+
+fn retain_by_mask<T>(values: &mut Vec<T>, keep: &[bool]) {
+    let mut at = 0usize;
+    values.retain(|_| {
+        let k = keep.get(at).copied().unwrap_or(false);
+        at += 1;
+        k
+    });
+}
+
 impl ColumnData {
     pub(crate) fn allocated_bytes(&self) -> usize {
         let values = match self {
@@ -465,15 +500,7 @@ impl ColumnData {
 
     /// The column's validity bitmap.
     pub fn valid(&self) -> &Bitmap {
-        match self {
-            ColumnData::Empty { .. } => &EMPTY_BITMAP,
-            ColumnData::Int32 { valid, .. } => valid,
-            ColumnData::Int64 { valid, .. } => valid,
-            ColumnData::Float64 { valid, .. } => valid,
-            ColumnData::Bool { valid, .. } => valid,
-            ColumnData::Utf8 { valid, .. } => valid,
-            ColumnData::Embedding { valid, .. } => valid,
-        }
+        column_bitmap!(self, &EMPTY_BITMAP)
     }
 
     /// Appends a value, keeping the column's type and widening it when the value
@@ -835,15 +862,7 @@ impl ColumnData {
     }
 
     fn valid_mut(&mut self) -> &mut Bitmap {
-        match self {
-            ColumnData::Empty { .. } => panic!("an empty column has no bitmap"),
-            ColumnData::Int32 { valid, .. } => valid,
-            ColumnData::Int64 { valid, .. } => valid,
-            ColumnData::Float64 { valid, .. } => valid,
-            ColumnData::Bool { valid, .. } => valid,
-            ColumnData::Utf8 { valid, .. } => valid,
-            ColumnData::Embedding { valid, .. } => valid,
-        }
+        column_bitmap!(self, panic!("an empty column has no bitmap"))
     }
 
     /// Rebuilds the column as text, keeping every existing cell.
@@ -1065,39 +1084,19 @@ impl ColumnData {
                 *nulls = keep.iter().filter(|k| **k).count();
             }
             ColumnData::Int32 { values, valid } => {
-                let mut at = 0usize;
-                values.retain(|_| {
-                    let k = keep.get(at).copied().unwrap_or(false);
-                    at += 1;
-                    k
-                });
+                retain_by_mask(values, keep);
                 valid.retain(keep);
             }
             ColumnData::Int64 { values, valid } => {
-                let mut at = 0usize;
-                values.retain(|_| {
-                    let k = keep.get(at).copied().unwrap_or(false);
-                    at += 1;
-                    k
-                });
+                retain_by_mask(values, keep);
                 valid.retain(keep);
             }
             ColumnData::Float64 { values, valid } => {
-                let mut at = 0usize;
-                values.retain(|_| {
-                    let k = keep.get(at).copied().unwrap_or(false);
-                    at += 1;
-                    k
-                });
+                retain_by_mask(values, keep);
                 valid.retain(keep);
             }
             ColumnData::Bool { values, valid } => {
-                let mut at = 0usize;
-                values.retain(|_| {
-                    let k = keep.get(at).copied().unwrap_or(false);
-                    at += 1;
-                    k
-                });
+                retain_by_mask(values, keep);
                 valid.retain(keep);
             }
             ColumnData::Utf8 { text, valid } => {
@@ -1216,10 +1215,7 @@ impl ColumnData {
                     valid: other_valid,
                 },
             ) => {
-                values.extend_from_slice(other_values);
-                for i in 0..other_values.len() {
-                    valid.push(other_valid.get(i));
-                }
+                extend_with_validity(values, valid, other_values, other_valid);
             }
             (
                 ColumnData::Int64 { values, valid },
@@ -1228,10 +1224,7 @@ impl ColumnData {
                     valid: other_valid,
                 },
             ) => {
-                values.extend_from_slice(other_values);
-                for i in 0..other_values.len() {
-                    valid.push(other_valid.get(i));
-                }
+                extend_with_validity(values, valid, other_values, other_valid);
             }
             (
                 ColumnData::Float64 { values, valid },
@@ -1240,10 +1233,7 @@ impl ColumnData {
                     valid: other_valid,
                 },
             ) => {
-                values.extend_from_slice(other_values);
-                for i in 0..other_values.len() {
-                    valid.push(other_valid.get(i));
-                }
+                extend_with_validity(values, valid, other_values, other_valid);
             }
             (
                 ColumnData::Bool { values, valid },
@@ -1252,10 +1242,7 @@ impl ColumnData {
                     valid: other_valid,
                 },
             ) => {
-                values.extend_from_slice(other_values);
-                for i in 0..other_values.len() {
-                    valid.push(other_valid.get(i));
-                }
+                extend_with_validity(values, valid, other_values, other_valid);
             }
             (
                 ColumnData::Utf8 { text, valid },

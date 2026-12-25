@@ -154,6 +154,14 @@ impl Row {
 /// Compact column-major posting storage (`PostingBuffer`,
 /// `posting_buffer.cppm:17-79`): `rows` rows of `capacity` slots, where each row
 /// holds values of its own width. Growth is `0 -> 2 -> 16 -> 128`.
+fn delta_base(prev: u32) -> u32 {
+    if prev == u32::MAX {
+        0
+    } else {
+        prev
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PostingBuffer {
     pub(crate) rows: Vec<Row>,
@@ -770,6 +778,13 @@ impl SkipListWriter {
         }
     }
 
+    fn assert_increasing(prev: u32, value: u32, label: &str, prev_label: &str) {
+        assert!(
+            prev == u32::MAX || value > prev,
+            "AddItem failed, {label}: {value}, {prev_label}: {prev}"
+        );
+    }
+
     /// `AddItem(u32 delta_value1)`.
     pub fn add_item_1(&mut self, value_delta: u32) {
         if self.last_value1 == u32::MAX {
@@ -782,16 +797,8 @@ impl SkipListWriter {
 
     /// `AddItem(u32 key, u32 value1)`: the key is delta-coded, the value is not.
     pub fn add_item_2(&mut self, key: u32, value1: u32) {
-        assert!(
-            self.last_key == u32::MAX || key > self.last_key,
-            "AddItem failed, key: {key}, last_key: {}",
-            self.last_key
-        );
-        let last_key = if self.last_key == u32::MAX {
-            0
-        } else {
-            self.last_key
-        };
+        Self::assert_increasing(self.last_key, key, "key", "last_key");
+        let last_key = delta_base(self.last_key);
         self.slice.push_back_u32(0, key - last_key);
         self.slice.push_back_u32(1, value1);
         self.last_key = key;
@@ -800,26 +807,10 @@ impl SkipListWriter {
 
     /// `AddItem(u32 key, u32 value1, u32 value2)`: both counters delta-coded.
     pub fn add_item_3(&mut self, key: u32, value1: u32, value2: u32) {
-        assert!(
-            self.last_key == u32::MAX || key > self.last_key,
-            "AddItem failed, key: {key}, last_key: {}",
-            self.last_key
-        );
-        assert!(
-            self.last_value1 == u32::MAX || value1 > self.last_value1,
-            "AddItem failed, value1: {value1}, last_value1: {}",
-            self.last_value1
-        );
-        let last_key = if self.last_key == u32::MAX {
-            0
-        } else {
-            self.last_key
-        };
-        let last_value1 = if self.last_value1 == u32::MAX {
-            0
-        } else {
-            self.last_value1
-        };
+        Self::assert_increasing(self.last_key, key, "key", "last_key");
+        Self::assert_increasing(self.last_value1, value1, "value1", "last_value1");
+        let last_key = delta_base(self.last_key);
+        let last_value1 = delta_base(self.last_value1);
         self.slice.push_back_u32(0, key - last_key);
         self.slice.push_back_u32(1, value1 - last_value1);
         self.slice.push_back_u32(2, value2);
@@ -838,26 +829,10 @@ impl SkipListWriter {
         block_max_percentage: u16,
         item_size: u32,
     ) {
-        assert!(
-            self.last_key == u32::MAX || doc_id > self.last_key,
-            "AddItem failed, last_doc_id: {doc_id}, last_key: {}",
-            self.last_key
-        );
-        assert!(
-            self.last_value1 == u32::MAX || total_tf > self.last_value1,
-            "AddItem failed, total_tf: {total_tf}, last_value1: {}",
-            self.last_value1
-        );
-        let last_key = if self.last_key == u32::MAX {
-            0
-        } else {
-            self.last_key
-        };
-        let last_value1 = if self.last_value1 == u32::MAX {
-            0
-        } else {
-            self.last_value1
-        };
+        Self::assert_increasing(self.last_key, doc_id, "last_doc_id", "last_key");
+        Self::assert_increasing(self.last_value1, total_tf, "total_tf", "last_value1");
+        let last_key = delta_base(self.last_key);
+        let last_value1 = delta_base(self.last_value1);
         self.slice.push_back_u32(0, doc_id - last_key);
         self.slice.push_back_u32(1, total_tf - last_value1);
         self.slice.push_back_u32(2, block_max_tf);

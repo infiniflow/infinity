@@ -189,6 +189,43 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     crate::simd::cosine(a, b)
 }
 
+fn search_ready(
+    k: usize,
+    dims: usize,
+    query_len: usize,
+    centroid_count: usize,
+    parts_empty: bool,
+) -> bool {
+    k != 0 && dims != 0 && query_len == dims && centroid_count != 0 && !parts_empty
+}
+
+fn sorted_centroid_ids(
+    mut centroids: Vec<(usize, f32)>,
+    nprobe: usize,
+    count: usize,
+) -> Vec<usize> {
+    centroids.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    centroids
+        .into_iter()
+        .take(nprobe.clamp(1, count))
+        .map(|(c, _)| c)
+        .collect()
+}
+
+fn finish_candidate_offsets(mut hits: Vec<(u32, f32)>, k: usize) -> Vec<u32> {
+    hits.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    hits.truncate(k);
+    hits.into_iter().map(|(offset, _)| offset).collect()
+}
+
 impl IvfIndex {
     /// A chunk whose centroid table and parts are all in the heap.
     ///
@@ -268,30 +305,28 @@ impl IvfIndex {
         metric: &str,
         allowed: Option<&common::RowMask>,
     ) -> Vec<u32> {
-        if k == 0
-            || self.dims == 0
-            || query.len() != self.dims
-            || self.centroid_count == 0
-            || self.parts.is_empty()
-        {
+        if !search_ready(
+            k,
+            self.dims,
+            query.len(),
+            self.centroid_count,
+            self.parts.is_empty(),
+        ) {
             return Vec::new();
         }
-        let nprobe = nprobe.clamp(1, self.centroid_count);
-        let mut centroids: Vec<(usize, f32)> = (0..self.centroid_count)
-            .map(|c| {
-                let at = c * self.dims;
-                let slice = &self.centroids[at..at + self.dims];
-                (c, self.score(query, slice, metric))
-            })
-            .collect();
-        // Higher score first; ties by centroid id.
-        centroids.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        let centroids = sorted_centroid_ids(
+            (0..self.centroid_count)
+                .map(|c| {
+                    let at = c * self.dims;
+                    let slice = &self.centroids[at..at + self.dims];
+                    (c, self.score(query, slice, metric))
+                })
+                .collect(),
+            nprobe,
+            self.centroid_count,
+        );
         let mut hits: Vec<(u32, f32)> = Vec::new();
-        for (c, _) in centroids.into_iter().take(nprobe) {
+        for c in centroids {
             if let Some(part) = self.parts.get(c) {
                 for (offset, vector) in part.iter(self.dims) {
                     // `SatisfyFilter` before `AddResult`: a rejected row never
@@ -306,13 +341,7 @@ impl IvfIndex {
                 }
             }
         }
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        hits.truncate(k);
-        hits.into_iter().map(|(offset, _)| offset).collect()
+        finish_candidate_offsets(hits, k)
     }
 }
 
@@ -465,29 +494,28 @@ impl IvfSqIndex {
         metric: &str,
         allowed: Option<&common::RowMask>,
     ) -> Vec<u32> {
-        if k == 0
-            || self.dims == 0
-            || query.len() != self.dims
-            || self.centroid_count == 0
-            || self.parts.is_empty()
-        {
+        if !search_ready(
+            k,
+            self.dims,
+            query.len(),
+            self.centroid_count,
+            self.parts.is_empty(),
+        ) {
             return Vec::new();
         }
-        let nprobe = nprobe.clamp(1, self.centroid_count);
-        let mut centroids: Vec<(usize, f32)> = (0..self.centroid_count)
-            .map(|c| (c, self.score_centroid(query, c, metric)))
-            .collect();
-        centroids.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        let centroids = sorted_centroid_ids(
+            (0..self.centroid_count)
+                .map(|c| (c, self.score_centroid(query, c, metric)))
+                .collect(),
+            nprobe,
+            self.centroid_count,
+        );
         let bytes = sq_bytes_for(self.dims, self.sq_bits);
         let query_l2: f32 = query.iter().map(|x| x * x).sum();
         let x_mult_a: Vec<f32> = query.iter().zip(&self.a).map(|(x, a)| x * a).collect();
         let a_square: Vec<f32> = self.a.iter().map(|a| a * a).collect();
         let mut hits: Vec<(u32, f32)> = Vec::new();
-        for (part_id, _) in centroids.into_iter().take(nprobe) {
+        for part_id in centroids {
             let Some(part) = self.parts.get(part_id) else {
                 continue;
             };
@@ -551,13 +579,7 @@ impl IvfSqIndex {
                 hits.push((offset, score));
             }
         }
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        hits.truncate(k);
-        hits.into_iter().map(|(offset, _)| offset).collect()
+        finish_candidate_offsets(hits, k)
     }
 
     /// Every row offset the chunk covers.

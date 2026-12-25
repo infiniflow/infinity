@@ -177,6 +177,32 @@ impl PartialEq for CreatedRecords {
 
 impl Eq for CreatedRecords {}
 
+type MappedOwner = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+fn mapped_window_fits(owner: &MappedOwner, at: usize, len: usize, item_size: usize) -> Option<()> {
+    let end = at.checked_add(len.checked_mul(item_size)?)?;
+    if end > owner.as_ref().as_ref().len() {
+        return None;
+    }
+    Some(())
+}
+
+fn mapped_record_at<T: bytemuck::Pod>(
+    owner: &MappedOwner,
+    at: usize,
+    len: usize,
+    index: usize,
+) -> Option<T> {
+    if index >= len {
+        return None;
+    }
+    let bytes = owner.as_ref().as_ref();
+    let offset = at + index * std::mem::size_of::<T>();
+    Some(bytemuck::pod_read_unaligned::<T>(
+        &bytes[offset..offset + std::mem::size_of::<T>()],
+    ))
+}
+
 /// A window onto the create section of a mapped `version` file.
 #[derive(Clone)]
 pub struct MappedCreates {
@@ -193,30 +219,14 @@ impl std::fmt::Debug for MappedCreates {
 }
 
 impl MappedCreates {
-    fn new(
-        owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-        at: usize,
-        len: usize,
-    ) -> Option<Self> {
-        let end = at.checked_add(len.checked_mul(std::mem::size_of::<VersionCreate>())?)?;
-        if end > owner.as_ref().as_ref().len() {
-            return None;
-        }
+    fn new(owner: MappedOwner, at: usize, len: usize) -> Option<Self> {
+        mapped_window_fits(&owner, at, len, std::mem::size_of::<VersionCreate>())?;
         Some(Self { owner, at, len })
     }
 
     #[inline]
     fn record(&self, index: usize) -> Option<VersionCreate> {
-        if index >= self.len {
-            return None;
-        }
-        let bytes = self.owner.as_ref().as_ref();
-        let at = self.at + index * std::mem::size_of::<VersionCreate>();
-        // Unaligned: the section follows a 2-byte count, so record 0 starts at
-        // offset 2 and every later one inherits the misalignment. Free on x86-64.
-        Some(bytemuck::pod_read_unaligned::<VersionCreate>(
-            &bytes[at..at + std::mem::size_of::<VersionCreate>()],
-        ))
+        mapped_record_at(&self.owner, self.at, self.len, index)
     }
 }
 
@@ -349,32 +359,14 @@ impl MappedSlots {
     /// `None` when the window does not fit the mapping: a truncated `version`
     /// file means the record and the bytes disagree, which the caller must not
     /// paper over with a zero-filled tail.
-    pub fn new(
-        owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-        at: usize,
-        len: usize,
-    ) -> Option<Self> {
-        let end = at.checked_add(len.checked_mul(std::mem::size_of::<TxnTimeStamp>())?)?;
-        if end > owner.as_ref().as_ref().len() {
-            return None;
-        }
+    pub fn new(owner: MappedOwner, at: usize, len: usize) -> Option<Self> {
+        mapped_window_fits(&owner, at, len, std::mem::size_of::<TxnTimeStamp>())?;
         Some(Self { owner, at, len })
     }
 
     #[inline]
     fn slot(&self, index: usize) -> Option<TxnTimeStamp> {
-        if index >= self.len {
-            return None;
-        }
-        let bytes = self.owner.as_ref().as_ref();
-        let at = self.at + index * std::mem::size_of::<TxnTimeStamp>();
-        // Unaligned on purpose: the delete section follows a 2-byte count and
-        // 16-byte create records, so its offset is 4-byte aligned at best. An
-        // unaligned `u64` load costs nothing on x86-64, and copying the section
-        // to get alignment would give up the whole point of mapping it.
-        Some(bytemuck::pod_read_unaligned::<TxnTimeStamp>(
-            &bytes[at..at + std::mem::size_of::<TxnTimeStamp>()],
-        ))
+        mapped_record_at(&self.owner, self.at, self.len, index)
     }
 }
 

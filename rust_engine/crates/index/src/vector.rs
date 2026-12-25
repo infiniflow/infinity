@@ -544,6 +544,22 @@ pub enum Store {
     },
 }
 
+fn lvq_metric(metric: Metric) -> crate::lvq::Metric {
+    match metric {
+        Metric::L2 => crate::lvq::Metric::L2,
+        Metric::Ip => crate::lvq::Metric::Ip,
+        Metric::Cos => crate::lvq::Metric::Cos,
+    }
+}
+
+fn rabitq_metric(metric: Metric) -> crate::rabitq::Metric {
+    match metric {
+        Metric::L2 => crate::rabitq::Metric::L2,
+        Metric::Ip => crate::rabitq::Metric::Ip,
+        Metric::Cos => crate::rabitq::Metric::Cos,
+    }
+}
+
 fn plain_distance(a: &[f32], b: &[f32], metric: Metric) -> f32 {
     match metric {
         Metric::L2 => crate::simd::l2_sq(a, b),
@@ -566,25 +582,18 @@ impl Store {
                 data: PlainVecs::new(dims),
             },
             HnswEncoding::Lvq => {
-                let metric = match metric {
-                    Metric::L2 => crate::lvq::Metric::L2,
-                    Metric::Ip => crate::lvq::Metric::Ip,
-                    Metric::Cos => crate::lvq::Metric::Cos,
-                };
+                let metric = lvq_metric(metric);
                 Store::Lvq(crate::lvq::LvqStore::new(
                     dims,
                     metric,
                     metric == crate::lvq::Metric::Cos,
                 ))
             }
-            HnswEncoding::Rabitq => {
-                let metric = match metric {
-                    Metric::L2 => crate::rabitq::Metric::L2,
-                    Metric::Ip => crate::rabitq::Metric::Ip,
-                    Metric::Cos => crate::rabitq::Metric::Cos,
-                };
-                Store::Rabitq(crate::rabitq::RabitqStore::new(dims, metric, 0x5EED))
-            }
+            HnswEncoding::Rabitq => Store::Rabitq(crate::rabitq::RabitqStore::new(
+                dims,
+                rabitq_metric(metric),
+                0x5EED,
+            )),
         }
     }
 
@@ -1674,11 +1683,7 @@ impl HnswIndex {
             return;
         }
         let vectors: Vec<Vec<f32>> = (0..self.len()).map(|i| self.store.decompress(i)).collect();
-        let metric = match self.store.metric() {
-            Metric::L2 => crate::lvq::Metric::L2,
-            Metric::Ip => crate::lvq::Metric::Ip,
-            Metric::Cos => crate::lvq::Metric::Cos,
-        };
+        let metric = lvq_metric(self.store.metric());
         let mut store =
             crate::lvq::LvqStore::new(self.dims, metric, metric == crate::lvq::Metric::Cos);
         store.build(&vectors);
@@ -1695,11 +1700,7 @@ impl HnswIndex {
             return;
         }
         let vectors: Vec<Vec<f32>> = (0..self.len()).map(|i| self.store.decompress(i)).collect();
-        let metric = match self.store.metric() {
-            Metric::L2 => crate::rabitq::Metric::L2,
-            Metric::Ip => crate::rabitq::Metric::Ip,
-            Metric::Cos => crate::rabitq::Metric::Cos,
-        };
+        let metric = rabitq_metric(self.store.metric());
         let mut store = crate::rabitq::RabitqStore::new(self.dims, metric, 0x5EED);
         store.build(&vectors);
         self.store = Store::Rabitq(store);
@@ -1882,11 +1883,7 @@ impl HnswIndex {
                 }
             }
             HnswEncoding::Lvq => {
-                let lvq_metric = match metric {
-                    Metric::L2 => crate::lvq::Metric::L2,
-                    Metric::Ip => crate::lvq::Metric::Ip,
-                    Metric::Cos => crate::lvq::Metric::Cos,
-                };
+                let lvq_metric = lvq_metric(metric);
                 // `backing` is moved in: the codes borrow the mapping, so the
                 // store has to keep it alive.
                 Store::Lvq(crate::lvq::LvqStore::from_parts(
@@ -1899,11 +1896,7 @@ impl HnswIndex {
                 )?)
             }
             HnswEncoding::Rabitq => {
-                let rabitq_metric = match metric {
-                    Metric::L2 => crate::rabitq::Metric::L2,
-                    Metric::Ip => crate::rabitq::Metric::Ip,
-                    Metric::Cos => crate::rabitq::Metric::Cos,
-                };
+                let rabitq_metric = rabitq_metric(metric);
                 Store::Rabitq(crate::rabitq::RabitqStore::from_parts_with(
                     rabitq_metric,
                     meta,
