@@ -16,7 +16,8 @@ use super::*;
 
 /// The declared dimension of a `TENSOR(FLOAT,d)` / `EMBEDDING(FLOAT,d)` column.
 pub(crate) fn type_dim(type_text: &str) -> Option<usize> {
-    let t = type_text.to_ascii_uppercase();
+    let bare = storage::definition::multivector::bare_type_text(type_text);
+    let t = bare.to_ascii_uppercase();
     let inner = t.split('(').nth(1)?.trim_end_matches(')');
     inner.split(',').rev().find_map(|s| s.trim().parse().ok())
 }
@@ -24,7 +25,8 @@ pub(crate) fn type_dim(type_text: &str) -> Option<usize> {
 /// The declared dimension of a (possibly nested) parameterised type, e.g.
 /// `ARRAY(EMBEDDING(FLOAT,16385))` -> 16385.
 pub(crate) fn type_dim_deep(type_text: &str) -> Option<usize> {
-    let t = type_text.to_ascii_uppercase();
+    let bare = storage::definition::multivector::bare_type_text(type_text);
+    let t = bare.to_ascii_uppercase();
     let after = t.rsplit_once('(').map(|(_, r)| r).unwrap_or(&t);
     after
         .split(',')
@@ -100,7 +102,8 @@ pub(crate) fn elem_type_of_optional(arg: Option<&ExprAst>) -> Option<ElemType> {
 
 /// The element type declared inside a `TENSOR(<elem>, <dim>)` type text.
 pub(crate) fn tensor_elem_type(type_text: &str) -> ElemType {
-    let t = type_text.to_ascii_uppercase();
+    let bare = storage::definition::multivector::bare_type_text(type_text);
+    let t = bare.to_ascii_uppercase();
     let inner = t.split('(').nth(1).unwrap_or("");
     elem_type_of(inner.split(',').next().unwrap_or(""))
 }
@@ -217,28 +220,7 @@ pub(crate) fn f32_to_f16_bits(x: f32) -> u16 {
 ///
 /// Shared with the C++ block reader (`cpp_blocks`), which has to render a
 /// `FLOAT16` column the way the reference does.
-pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = ((h & 0x8000) as u32) << 16;
-    let exp = ((h >> 10) & 0x1f) as u32;
-    let mant = (h & 0x3ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e: i32 = -14;
-        let mut m = mant;
-        while m & 0x400 == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x3ff;
-        return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
-    }
-    if exp == 0x1f {
-        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
-}
+pub(crate) use ::common::fp16::f16_bits_to_f32;
 
 /// Conversion of an `f32` to `bfloat16` by dropping the low 16 mantissa bits.
 /// The C++ `bfloat16_t` conversion used by the tensor scan truncates rather than
@@ -398,7 +380,20 @@ pub(crate) fn declares_dimension(type_text: &str) -> bool {
 }
 
 pub(crate) fn is_bit_type(type_text: &str) -> bool {
-    type_text.to_ascii_uppercase().contains("BIT")
+    let bare = storage::definition::multivector::bare_type_text(type_text);
+    let t = bare.trim().to_ascii_uppercase();
+    match t.split('(').nth(1) {
+        Some(inner) => {
+            inner
+                .trim_end_matches(')')
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                == "BIT"
+        }
+        None => t == "BIT",
+    }
 }
 
 /// Whether the type text is a character column, whose `COPY` cell the reference
@@ -852,6 +847,50 @@ pub(crate) fn is_boolean_expr(e: &ExprAst) -> bool {
         .any(|n| name.eq_ignore_ascii_case(n)),
         _ => false,
     }
+}
+
+/// Validates the trailing `WITH (STORAGE=…)` options of a `MULTIVECTOR`
+/// column and returns its resolved codec (`None` for any other column type).
+///
+/// DDL calls this once per column so a bad option is rejected at `CREATE TABLE`
+/// rather than at the first block write; the block encoder parses the same
+/// suffix again, which keeps the type text as the single source of truth.
+pub(crate) fn multivector_storage_codec(
+    type_text: &str,
+) -> common::Result<Option<storage::definition::multivector::MultiVectorCodec>> {
+    if !type_text
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("MULTIVECTOR")
+    {
+        return Ok(None);
+    }
+    let codec = storage::definition::multivector::codec_of_type_text(type_text).map_err(|e| {
+        Error::Invalid(format!(
+            "invalid multivector column type '{type_text}': {e}"
+        ))
+    })?;
+    if let Some(dim) = type_dim(type_text) {
+        codec.validate_for_dim(dim).map_err(|e| {
+            Error::Invalid(format!(
+                "invalid multivector column type '{type_text}': {e}"
+            ))
+        })?;
+    }
+    if !codec.is_raw() {
+        let elem = tensor_elem_type(type_text);
+        let ok = matches!(
+            elem,
+            ElemType::Float32 | ElemType::Float64 | ElemType::Float16 | ElemType::BFloat16
+        );
+        if !ok {
+            return Err(Error::Invalid(format!(
+                "multivector storage codec {} requires a floating-point element type",
+                codec.storage.name()
+            )));
+        }
+    }
+    Ok(Some(codec))
 }
 
 /// The catalog-side `SPARSE` storage hints for a parsed column list.

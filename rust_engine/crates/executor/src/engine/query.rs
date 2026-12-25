@@ -992,10 +992,11 @@ impl Engine {
                 limit,
                 page.as_ref(),
             ),
-            (None, Some(ids)) => Ok(self
-                .read_columns_batch_for_rows(&table, &needed, ids)
-                .or_else(|| self.read_columns_batch(&table, &needed, scan_bounds.as_ref()))),
-            (None, None) => Ok(self.read_columns_batch(&table, &needed, scan_bounds.as_ref())),
+            (None, Some(ids)) => match self.read_columns_batch_for_rows(&table, &needed, ids)? {
+                Some(batch) => Ok(Some(batch)),
+                None => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
+            },
+            (None, None) => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
         };
         self.txn.end_statement();
         let Some(mut batch) = batch? else {
@@ -1096,8 +1097,17 @@ impl Engine {
                     }
                     order.sort_by(|a, b| {
                         for (k, (_, asc)) in keys.iter().enumerate() {
-                            let Some(ord) = values[k][*a].partial_cmp_value(&values[k][*b]) else {
-                                continue;
+                            let x = &values[k][*a];
+                            let y = &values[k][*b];
+                            // Row-path rule: NULL before non-NULL; incomparable
+                            // pairs compare as text.
+                            let ord = match (x, y) {
+                                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                                (Value::Null, _) => std::cmp::Ordering::Less,
+                                (_, Value::Null) => std::cmp::Ordering::Greater,
+                                _ => x
+                                    .partial_cmp_value(y)
+                                    .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
                             };
                             if ord != std::cmp::Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };
@@ -1760,6 +1770,29 @@ impl Engine {
         }
     }
 
+    /// Rejects a declared vector-like dimension the engine cannot store: a zero
+    /// dimension and an embedding wider than 16384. A sparse column may declare
+    /// zero and fail at search time instead.
+    fn validate_declared_dimension(name: &str, type_text: &str) -> Result<()> {
+        if !declares_dimension(type_text) {
+            return Ok(());
+        }
+        let Some(d) = type_dim_deep(type_text) else {
+            return Ok(());
+        };
+        let up = type_text.to_ascii_uppercase();
+        if up.starts_with("SPARSE(") {
+            return Ok(());
+        }
+        let embedding = up.contains("EMBEDDING") || up.contains("VECTOR");
+        if d == 0 || (embedding && d > 16384) {
+            return Err(Error::Invalid(format!(
+                "invalid embedding dimension {d} for column '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// `Statement::CreateTable`; split out of `execute_stmt_inner`.
     async fn stmt_create_table(&self, stmt: &Statement) -> Result<QueryResult> {
         let Statement::CreateTable {
@@ -1771,6 +1804,12 @@ impl Engine {
         else {
             unreachable!("stmt_create_table is only called for CreateTable");
         };
+        // `MULTIVECTOR(… ) WITH (STORAGE=…)` options are validated at DDL
+        // time: a bad codec or an element type it cannot store is rejected
+        // here, not at the first block write.
+        for c in columns {
+            let _ = multivector_storage_codec(&c.type_text)?;
+        }
         // A sparse column written as `SPARSE(elem, dim)` may declare 0
         // (an unknown bound); a negative one is invalid.
         for c in columns {
@@ -1823,24 +1862,7 @@ impl Engine {
         }
         // A vector-like column's declared dimension must be positive.
         for c in columns {
-            if !declares_dimension(&c.type_text) {
-                continue;
-            }
-            if let Some(d) = type_dim_deep(&c.type_text) {
-                let up = c.type_text.to_ascii_uppercase();
-                // A sparse column may declare a zero bound and fail at
-                // search time instead.
-                if up.starts_with("SPARSE(") {
-                    continue;
-                }
-                let embedding = up.contains("EMBEDDING") || up.contains("VECTOR");
-                if d == 0 || (embedding && d > 16384) {
-                    return Err(Error::Invalid(format!(
-                        "invalid embedding dimension {d} for column '{}'",
-                        c.name
-                    )));
-                }
-            }
+            Self::validate_declared_dimension(&c.name, &c.type_text)?;
         }
         let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         let defaults: Vec<Option<String>> = columns
@@ -2131,6 +2153,8 @@ impl Engine {
             if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
                 return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
             }
+            Self::validate_declared_dimension(&c.name, &c.type_text)?;
+            let _ = multivector_storage_codec(&c.type_text)?;
             seen.push(c.name.clone());
         }
         // `ADD COLUMN … NOT NULL` requires a default for existing rows.
@@ -3448,7 +3472,7 @@ impl Engine {
                         let normalized = crate::engine::state::normalize_value_for_column(
                             &value,
                             types.get(pos),
-                        );
+                        )?;
                         let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
                         cells.push((*seq as u64, column_id, coerced.clone()));
                         row_literals.push(value_to_literal(coerced));
@@ -3482,8 +3506,9 @@ impl Engine {
                                 Some(value) => value?,
                                 None => expr.eval(&row),
                             };
-                        nr[*idx] = if canonical_wal {
-                            crate::engine::state::normalize_value_for_column(&raw, types.get(*idx))
+                        let ty = types.get(*idx);
+                        nr[*idx] = if canonical_wal || ty.is_some_and(|t| is_embedding_type(t)) {
+                            crate::engine::state::normalize_value_for_column(&raw, ty)?
                         } else {
                             raw
                         };
@@ -3500,13 +3525,17 @@ impl Engine {
             // then `Append`). The port's `build_commands` would order
             // them the other way round and encode the rewritten rows as
             // text, so both commands are supplied here.
-            let literals: Vec<Vec<Literal>> = new_rows
-                .iter()
-                .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
-                .collect();
             let delete_ids = to_del.clone();
-            let types = types.clone();
-            let block = typed_append_block(&literals, &types);
+            // Older builds decode typed embedding columns through `f32` on
+            // replay; per-column text keeps the exact values and NULL bitmap.
+            let uses_text_wal = types
+                .iter()
+                .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
+            let block = if uses_text_wal {
+                crate::engine::state::text_columns_wal_block(&new_rows, &types)
+            } else {
+                typed_append_block_values(&new_rows, &types)
+            };
             #[cfg(test)]
             let block = if self
                 .force_typed_wal_failure
@@ -3516,7 +3545,7 @@ impl Engine {
             } else {
                 block
             };
-            if canonical_wal && block.is_none() {
+            if (canonical_wal || uses_text_wal) && block.is_none() {
                 return Err(Error::Invalid(format!(
                     "typed WAL encoder cannot encode rewritten row(s) for table '{table}'"
                 )));
@@ -3763,7 +3792,7 @@ impl Engine {
             let mut block = override_block;
             if let Some((columns, batch)) = self
                 .direct_projection(&plan, &mut rows, &mut block, source_columns.as_ref())
-                .await
+                .await?
             {
                 let total_hits_count =
                     crate::engine::state::total_hits_enabled().then_some(batch.row_count);

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use executor::pg_compat::{parse_inet, visit_array, Format, ResultColumn, TupleId, Type};
-use executor::{Batch, ColumnData};
+use executor::{Batch, ColumnData, Value};
 
 use super::session::QueryError;
 
@@ -56,8 +56,8 @@ pub(super) fn data_row_frame(
         };
         let format = format_at(formats, index);
         if column.data_type == Type::Tid {
-            let tid = match cell {
-                Cell::Int(packed) => TupleId::from_packed(packed),
+            let tid = match &cell {
+                Cell::Int(packed) => TupleId::from_packed(*packed),
                 _ => None,
             }
             .ok_or_else(|| QueryError::new("22003", "invalid PostgreSQL tid result"))?;
@@ -69,21 +69,25 @@ pub(super) fn data_row_frame(
         }
         match format {
             Format::Text => {
-                append_field(&mut payload, text_value(cell, column.data_type).as_bytes())?
+                append_field(&mut payload, text_value(&cell, column.data_type).as_bytes())?
             }
             Format::Binary => {
-                if let (Cell::Text(text), Some(element)) = (cell, column.data_type.array_element())
-                {
+                let cell_text = match &cell {
+                    Cell::Text(text) => Some(*text),
+                    Cell::OwnedText(text) => Some(text.as_str()),
+                    _ => None,
+                };
+                if let (Some(text), Some(element)) = (cell_text, column.data_type.array_element()) {
                     append_array_field(&mut payload, text, column.data_type, element)?;
                 } else if let (
-                    Cell::Text(text),
+                    Some(text),
                     Type::Text | Type::Varchar | Type::Name | Type::PgNodeTree | Type::Void,
-                ) = (cell, column.data_type)
+                ) = (cell_text, column.data_type)
                 {
                     append_field(&mut payload, text.as_bytes())?;
                 } else {
                     let mut field = Vec::new();
-                    binary_value(&mut field, cell, column.data_type)?;
+                    binary_value(&mut field, &cell, column.data_type)?;
                     append_field(&mut payload, &field)?;
                 }
             }
@@ -200,9 +204,10 @@ fn append_array_field(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Cell<'a> {
     Text(&'a str),
+    OwnedText(String),
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -221,45 +226,67 @@ fn cell_at(column: &ColumnData, row: usize) -> Option<Cell<'_>> {
         ColumnData::Float64 { values, .. } => values.get(row).copied().map(Cell::Float),
         ColumnData::Bool { values, .. } => values.get(row).copied().map(Cell::Bool),
         ColumnData::Utf8 { text, .. } => (row < text.len()).then(|| Cell::Text(text.get(row))),
+        ColumnData::Embedding {
+            dimension,
+            element_type,
+            data,
+            ..
+        } => {
+            let width = executor::columnar::embedding_row_width(*dimension, *element_type);
+            let at = row.saturating_mul(width);
+            if width == 0 || at + width > data.len() {
+                None
+            } else {
+                Some(Cell::OwnedText(
+                    Value::Embedding {
+                        dimension: *dimension,
+                        element_type: *element_type,
+                        bytes: data[at..at + width].to_vec(),
+                    }
+                    .to_slt_string(),
+                ))
+            }
+        }
     }
 }
 
-fn text_value(cell: Cell<'_>, data_type: Type) -> Cow<'_, str> {
+fn text_value<'a>(cell: &'a Cell<'_>, data_type: Type) -> Cow<'a, str> {
     match cell {
         Cell::Text(value) => Cow::Borrowed(value),
-        Cell::Bool(value) => Cow::Borrowed(if value { "t" } else { "f" }),
+        Cell::OwnedText(value) => Cow::Borrowed(value.as_str()),
+        Cell::Bool(value) => Cow::Borrowed(if *value { "t" } else { "f" }),
         Cell::Int(0) if data_type == Type::Char => Cow::Borrowed(""),
         Cell::Int(value) if data_type == Type::Char => {
-            Cow::Owned(char::from(value as u8).to_string())
+            Cow::Owned(char::from(*value as u8).to_string())
         }
         Cell::Int(value) => Cow::Owned(value.to_string()),
         Cell::Float(value) if value.is_nan() => Cow::Borrowed("NaN"),
-        Cell::Float(value) if value == f64::INFINITY => Cow::Borrowed("Infinity"),
-        Cell::Float(value) if value == f64::NEG_INFINITY => Cow::Borrowed("-Infinity"),
-        Cell::Float(value) if data_type == Type::Float4 => Cow::Owned((value as f32).to_string()),
+        Cell::Float(value) if *value == f64::INFINITY => Cow::Borrowed("Infinity"),
+        Cell::Float(value) if *value == f64::NEG_INFINITY => Cow::Borrowed("-Infinity"),
+        Cell::Float(value) if data_type == Type::Float4 => Cow::Owned((*value as f32).to_string()),
         Cell::Float(value) => Cow::Owned(value.to_string()),
     }
 }
 
-fn binary_value(out: &mut Vec<u8>, cell: Cell<'_>, data_type: Type) -> Result<(), QueryError> {
+fn binary_value(out: &mut Vec<u8>, cell: &Cell<'_>, data_type: Type) -> Result<(), QueryError> {
     let out_of_range = |_| QueryError {
         code: "22003",
         message: "PostgreSQL integer result is out of range".into(),
     };
     match (data_type, cell) {
-        (Type::Bool, Cell::Bool(value)) => out.push(u8::from(value)),
-        (Type::Char, Cell::Int(value)) => out.push(u8::try_from(value).map_err(out_of_range)?),
+        (Type::Bool, Cell::Bool(value)) => out.push(u8::from(*value)),
+        (Type::Char, Cell::Int(value)) => out.push(u8::try_from(*value).map_err(out_of_range)?),
         (Type::Int2, Cell::Int(value)) => {
-            out.extend_from_slice(&i16::try_from(value).map_err(out_of_range)?.to_be_bytes())
+            out.extend_from_slice(&i16::try_from(*value).map_err(out_of_range)?.to_be_bytes())
         }
         (Type::Int4, Cell::Int(value)) => {
-            out.extend_from_slice(&i32::try_from(value).map_err(out_of_range)?.to_be_bytes())
+            out.extend_from_slice(&i32::try_from(*value).map_err(out_of_range)?.to_be_bytes())
         }
         (Type::Int8, Cell::Int(value)) => out.extend_from_slice(&value.to_be_bytes()),
         (Type::Oid | Type::Xid | Type::Regclass, Cell::Int(value)) => {
-            out.extend_from_slice(&u32::try_from(value).map_err(out_of_range)?.to_be_bytes())
+            out.extend_from_slice(&u32::try_from(*value).map_err(out_of_range)?.to_be_bytes())
         }
-        (Type::Float4, Cell::Float(value)) => out.extend_from_slice(&(value as f32).to_be_bytes()),
+        (Type::Float4, Cell::Float(value)) => out.extend_from_slice(&(*value as f32).to_be_bytes()),
         (Type::Float8, Cell::Float(value)) => out.extend_from_slice(&value.to_be_bytes()),
         (Type::Numeric, cell) => {
             let text = text_value(cell, Type::Numeric);

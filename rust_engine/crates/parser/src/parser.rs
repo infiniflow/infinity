@@ -217,8 +217,16 @@ impl Parser {
             if self.peek() == &Token::Op("=".into()) {
                 self.advance();
             }
-            let value = match self.peek() {
+            let value = match self.peek().clone() {
                 Token::RParen | Token::Comma => String::new(),
+                Token::Op(sign) if sign == "-" || sign == "+" => {
+                    self.advance();
+                    match self.advance() {
+                        Token::Int(i) => format!("{sign}{i}"),
+                        Token::Float(f) => format!("{sign}{f}"),
+                        _ => String::new(),
+                    }
+                }
                 _ => match self.advance() {
                     Token::Ident(v) | Token::QuotedIdent(v) => v,
                     Token::Int(i) => i.to_string(),
@@ -2243,51 +2251,36 @@ impl Parser {
     /// (`with_index_param_list`, `parser.y:4302`) and maps the sparse storage
     /// hints `sort` / `sorted` to [`SparseStore`] (`sparse_info.cpp:29-42`).
     ///
-    /// Any other option is accepted and ignored: the reference only consults
-    /// this list for `SPARSE` columns and rejects other keys there, but the
-    /// Rust parser stays permissive for the non-sparse case, where the list is
-    /// inert.
-    fn column_option_list(&mut self) -> Result<Option<SparseStore>> {
-        self.expect(Token::LParen)?;
+    /// Every other option is returned as `(KEY, value)` so a `MULTIVECTOR`
+    /// column can carry its storage codec in its declared type text (the
+    /// `WITH (STORAGE = …)` suffix the catalog also persists). For other
+    /// column types the list stays inert, as in the reference.
+    #[allow(clippy::type_complexity)]
+    fn column_option_list(&mut self) -> Result<(Option<SparseStore>, Vec<(String, String)>)> {
         let mut store = None;
-        loop {
-            if self.peek() == &Token::RParen {
-                self.advance();
-                break;
-            }
-            let name = self.expect_ident()?.to_ascii_lowercase();
-            match name.as_str() {
+        let mut options = Vec::new();
+        for (key, value) in self.option_list()? {
+            match key.to_ascii_lowercase().as_str() {
                 "sort" => store = Some(SparseStore::Sort),
                 "sorted" => store = Some(SparseStore::Sorted),
-                _ => {}
-            }
-            if self.peek() == &Token::Op("=".into()) {
-                self.advance();
-                if !matches!(self.peek(), Token::RParen | Token::Comma) {
-                    self.advance();
-                }
-            }
-            if self.peek() == &Token::Comma {
-                self.advance();
-            } else {
-                self.expect(Token::RParen)?;
-                break;
+                _ => options.push((key, value)),
             }
         }
-        Ok(store)
+        Ok((store, options))
     }
 
     fn column_defs(&mut self) -> Result<Vec<ColumnDef>> {
         let mut cols = Vec::new();
         loop {
             let name = self.expect_ident()?;
-            let (ty, type_text) = self.parse_type()?;
+            let (ty, mut type_text) = self.parse_type()?;
             let mut default = None;
             let mut not_null = false;
             let mut explicit_null = false;
             let mut primary_key = false;
             let mut comment = None;
             let mut sparse_store = None;
+            let mut column_options: Vec<(String, String)> = Vec::new();
             // Column constraints. The reference rejects a stray identifier
             // between columns (e.g. a missing comma), so only known constraint
             // forms are accepted here.
@@ -2295,7 +2288,11 @@ impl Parser {
                 // `with_index_param_list` after the type (`parser.y:820`):
                 // e.g. `SPARSE(FLOAT, 30000) WITH (SORTED)`.
                 if self.eat_kw("WITH") {
-                    sparse_store = self.column_option_list()?;
+                    let (store, options) = self.column_option_list()?;
+                    if store.is_some() {
+                        sparse_store = store;
+                    }
+                    column_options.extend(options);
                     continue;
                 }
                 if self.eat_kw("NOT") {
@@ -2352,6 +2349,23 @@ impl Parser {
                         )));
                     }
                 }
+            }
+            // A `MULTIVECTOR` column's `WITH (…)` options are part of its
+            // declared type: the storage codec travels with the type text
+            // through the catalog, WAL and block encoder, the same way
+            // `SPARSE … WITH (SORTED)` does.
+            if !column_options.is_empty()
+                && type_text
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("MULTIVECTOR")
+            {
+                let suffix = column_options
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                type_text = format!("{type_text} WITH ({suffix})");
             }
             // A primary key is implicitly `NOT NULL`, so pairing it with an
             // explicit `NULL` (either spelling) is contradictory, as is

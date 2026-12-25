@@ -315,15 +315,9 @@ async fn a_typed_vector_survives_a_replay_a_search_and_a_second_crash() {
 }
 
 /// The vector of row `i` as the engine hands it back, compared as `f32`s.
-///
-/// The stored text is `[a,b,c]` without spaces, which is what the buffer has
-/// always held; comparing parsed values keeps the test about the vector and
-/// not about that spelling.
+/// `to_slt_string` renders both `Value::Embedding` and text cells.
 fn assert_vector(cell: &Value, i: usize, what: &str) {
-    let text = match cell {
-        Value::Str(text) => text.as_str(),
-        other => panic!("row {i}: the vector cell is not text: {other:?}"),
-    };
+    let text = cell.to_slt_string();
     let got: Vec<f32> = text
         .trim()
         .trim_start_matches('[')

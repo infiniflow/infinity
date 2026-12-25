@@ -105,6 +105,31 @@ impl PlaidQueryResult {
     }
 }
 
+/// Parameters of PLAID's Gather candidate scoring (`search_gather_bounded`).
+///
+/// Gather replaces `approximate_score`'s per-candidate-token walk with posting-list
+/// score accumulation: for each query token, the doc's coarse score is the best
+/// similarity of the centroids probed for **that** token that the doc touches, and
+/// a document's coarse score sums those maxima over query tokens. Disk format and
+/// index build are unchanged.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaidGatherConfig {
+    /// Centroids probed per query token (top inner-product scores per token).
+    pub n_ivf_probe: usize,
+    /// Maximum documents returned in the result.
+    pub top_n: usize,
+    /// Optional relative coarse-score cut (`score >= s_k - |s_k| * alpha`); `<= 0` disables.
+    pub alpha: f32,
+    /// Reference rank `k` for the `alpha` cut (`0` falls back to `top_n`).
+    pub alpha_k: usize,
+    /// When `true` (and not ColBERT-SaR), run PLAID's residual `rerank` over the Gather
+    /// coarse scores; when `false`, return the top `top_n` by Gather coarse score directly
+    /// (intended for a caller that exact-rescores the shortlist from raw tokens).
+    pub residual_rerank: bool,
+    /// Residual rerank candidate budget when `residual_rerank` is `true`.
+    pub n_full_scores: usize,
+}
+
 /// The mmap'd chunk a PLAID index was read from. Every mapped field below holds
 /// one of these plus the byte range it points at, so the alias names the pair.
 type MappedBacking = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -1068,13 +1093,18 @@ impl PlaidIndex {
         }
 
         self.centroid_ids.to_mut().extend_from_slice(&assignments);
+        // A document's tokens may land in one centroid list non-contiguously;
+        // a per-centroid marker keeps the doc id in each list once, rather
+        // than relying on the previous token having picked a different list.
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         let mut offset = 0usize;
         for (doc_idx, &len) in doc_lens.iter().enumerate() {
             let doc_id = old_docs + doc_idx as u32;
             for &cid in &assignments[offset..offset + len as usize] {
-                let list = &mut self.ivf_lists[cid as usize];
-                if list.last() != Some(&doc_id) {
-                    list.push(doc_id);
+                let slot = &mut seen[cid as usize];
+                if *slot != doc_id {
+                    *slot = doc_id;
+                    self.ivf_lists[cid as usize].push(doc_id);
                 }
             }
             offset += len as usize;
@@ -1137,6 +1167,7 @@ impl PlaidIndex {
             self.packed_mut().extend_from_slice(&packed[..need]);
         }
 
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         let mut offset = 0usize;
         for (doc_idx, &len) in doc_lens.iter().enumerate() {
             let doc_id = old_docs + doc_idx as u32;
@@ -1147,9 +1178,10 @@ impl PlaidIndex {
                         self.n_centroids
                     )));
                 }
-                let list = &mut self.ivf_lists[cid as usize];
-                if list.last() != Some(&doc_id) {
-                    list.push(doc_id);
+                let slot = &mut seen[cid as usize];
+                if *slot != doc_id {
+                    *slot = doc_id;
+                    self.ivf_lists[cid as usize].push(doc_id);
                 }
             }
             offset += len as usize;
@@ -1373,20 +1405,56 @@ impl PlaidIndex {
             return Ok(Vec::new());
         }
         let dim = self.embedding_dimension as usize;
-        reserve_elements::<usize>(reserve, candidates.len())?;
         reserve_elements::<f32>(reserve, candidates.len())?;
-        let mut doc_starts = Vec::with_capacity(candidates.len());
-        let mut total_tokens = 0usize;
-        for &did in candidates {
-            doc_starts.push(total_tokens);
-            total_tokens += self.doc_lens[did as usize] as usize;
-        }
-        if total_tokens == 0 {
+        let max_doc = candidates
+            .iter()
+            .map(|&did| self.doc_lens[did as usize] as usize)
+            .max()
+            .unwrap_or(0);
+        if max_doc == 0 {
             return Ok(vec![0.0; candidates.len()]);
         }
-        reserve_elements::<f32>(reserve, total_tokens.saturating_mul(dim))?;
-        let rows = self.reconstruct_rows(candidates, &doc_starts, total_tokens);
-        Ok(self.maxsim_rows(query, n_query_tokens, candidates, &doc_starts, &rows, dim))
+        // Reconstruct **one document at a time** into a reused buffer sized by
+        // the longest candidate, not all candidates at once. A 1000-token
+        // candidate at dim 2560 is a 10 MiB row buffer; the old batch buffer
+        // multiplied that by the whole rerank pool.
+        reserve_elements::<f32>(reserve, max_doc.saturating_mul(dim))?;
+        let packed_dim = self.packed_dim() as usize;
+        let centroids = self.centroids_data();
+        let packed = self.packed();
+        let quantizer = self.quantizer.as_ref().expect("PLAID mode has a quantizer");
+        let mut buf = vec![0f32; max_doc * dim];
+        let mut out = Vec::with_capacity(candidates.len());
+        for &did in candidates {
+            let doc_len = self.doc_lens[did as usize] as usize;
+            if doc_len == 0 {
+                out.push(0.0);
+                continue;
+            }
+            let doc_start = self.doc_offsets[did as usize] as usize;
+            let rows = &mut buf[..doc_len * dim];
+            for d in 0..doc_len {
+                let emb = doc_start + d;
+                let cid = self.centroid_ids[emb] as usize;
+                quantizer.unpack_row_add_centroid(
+                    &packed[emb * packed_dim..(emb + 1) * packed_dim],
+                    &centroids[cid * dim..(cid + 1) * dim],
+                    &mut rows[d * dim..(d + 1) * dim],
+                );
+            }
+            let mut total = 0f32;
+            for token in query.chunks_exact(dim).take(n_query_tokens) {
+                let mut best = f32::MIN;
+                for d in 0..doc_len {
+                    best = best.max(crate::simd::ip(token, &rows[d * dim..(d + 1) * dim]));
+                }
+                if best > f32::MIN {
+                    total += best;
+                }
+            }
+            out.push(total);
+        }
+        Ok(out)
     }
 
     /// C++: `PlaidIndex::BatchedIVFProbe`.
@@ -1538,6 +1606,149 @@ impl PlaidIndex {
             |_| Ok(()),
         )
         .expect("unmetered PLAID search does not reject allocations")
+    }
+
+    /// Unmetered [`Self::search_gather_bounded`].
+    pub fn search_gather(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        bitmask: &Bitmask,
+        config: PlaidGatherConfig,
+    ) -> PlaidQueryResult {
+        self.search_gather_bounded(query, n_query_tokens, bitmask, config, |_| Ok(()))
+            .expect("unmetered PLAID Gather search does not reject allocations")
+    }
+
+    /// Gather-based PLAID search: routes each query token to its top `n_ivf_probe`
+    /// centroids (by inner product), accumulates coarse document scores directly
+    /// from those centroids' IVF posting lists (honouring `bitmask`), and either
+    /// returns the top `config.top_n` coarse candidates for an external exact
+    /// reranker (`residual_rerank = false`) or runs PLAID's residual rerank on them.
+    pub fn search_gather_bounded(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        bitmask: &Bitmask,
+        config: PlaidGatherConfig,
+        reserve: impl Fn(usize) -> Result<()>,
+    ) -> Result<PlaidQueryResult> {
+        if self.n_docs == 0 || self.n_centroids == 0 || n_query_tokens == 0 {
+            return Ok(PlaidQueryResult::default());
+        }
+        let dim = self.embedding_dimension as usize;
+        if query.len() < n_query_tokens.saturating_mul(dim) {
+            return Ok(PlaidQueryResult::default());
+        }
+
+        // Per-token top-k centroids by inner product, computed in centroid blocks
+        // so a large K never materialises an `n_query_tokens * K` score matrix.
+        let k = self.n_centroids as usize;
+        let take = config.n_ivf_probe.max(1).min(k);
+        let block = k.clamp(1, 4096);
+        reserve_elements::<f32>(&reserve, block)?;
+        reserve_elements::<Vec<(u32, f32)>>(&reserve, n_query_tokens)?;
+        reserve_elements::<(u32, f32)>(&reserve, n_query_tokens.saturating_mul(take))?;
+        let mut row_buf = vec![0f32; block];
+        let centroids = self.centroids_data();
+        let mut probed_per_token: Vec<Vec<(u32, f32)>> = Vec::with_capacity(n_query_tokens);
+        for q in 0..n_query_tokens {
+            let qt = &query[q * dim..(q + 1) * dim];
+            let mut top: Vec<(f32, u32)> = Vec::with_capacity(take);
+            for start in (0..k).step_by(block) {
+                let end = (start + block).min(k);
+                for (cid, slot) in (start..end).zip(row_buf.iter_mut()) {
+                    *slot = crate::simd::ip(qt, &centroids[cid * dim..(cid + 1) * dim]);
+                }
+                for (off, &score) in row_buf[..end - start].iter().enumerate() {
+                    push_top(&mut top, take, score, (start + off) as u32);
+                }
+            }
+            probed_per_token.push(top.into_iter().map(|(s, id)| (id, s)).collect());
+        }
+
+        // Gather coarse scoring (inverted-list accumulation): per query token keep the
+        // best similarity among only that token's probed centroids, then sum per doc.
+        let n_docs = self.n_docs as usize;
+        for _ in 0..4 {
+            reserve_elements::<u32>(&reserve, n_docs)?;
+        }
+        let mut best_stamp = vec![0u32; n_docs];
+        let mut best_val = vec![0f32; n_docs];
+        let mut in_q_stamp = vec![0u32; n_docs];
+        let mut doc_score = vec![0f32; n_docs];
+        reserve_elements::<u32>(&reserve, n_docs)?;
+        let mut token_docs: Vec<u32> = Vec::new();
+        reserve_elements::<u32>(&reserve, n_docs)?;
+        let mut query_docs: Vec<u32> = Vec::new();
+        let mut t_counter = 0u32;
+        let q_tag = 1u32;
+        for row in &probed_per_token {
+            t_counter = t_counter.wrapping_add(1);
+            if t_counter == 0 {
+                best_stamp.fill(0);
+                t_counter = 1;
+            }
+            let token_tag = t_counter;
+            token_docs.clear();
+            for &(cid, sim) in row {
+                for &doc_id in self.ivf_list(cid) {
+                    if !bitmask.is_true(doc_id) {
+                        continue;
+                    }
+                    let d = doc_id as usize;
+                    if best_stamp[d] != token_tag {
+                        best_stamp[d] = token_tag;
+                        best_val[d] = sim;
+                        token_docs.push(doc_id);
+                    } else if sim > best_val[d] {
+                        best_val[d] = sim;
+                    }
+                }
+            }
+            for &doc_id in &token_docs {
+                let d = doc_id as usize;
+                if in_q_stamp[d] != q_tag {
+                    in_q_stamp[d] = q_tag;
+                    doc_score[d] = 0.0;
+                    query_docs.push(doc_id);
+                }
+                doc_score[d] += best_val[d];
+            }
+        }
+
+        reserve_elements::<(f32, u32)>(&reserve, query_docs.len())?;
+        let mut doc_scores: Vec<(f32, u32)> = query_docs
+            .iter()
+            .map(|&d| (doc_score[d as usize], d))
+            .collect();
+        sort_desc(&mut doc_scores);
+        if config.alpha > 0.0 && !doc_scores.is_empty() {
+            let alpha_k = if config.alpha_k == 0 {
+                config.top_n.max(1)
+            } else {
+                config.alpha_k
+            };
+            let kth = alpha_k.min(doc_scores.len()) - 1;
+            let reference = doc_scores[kth].0;
+            let threshold = reference - reference.abs() * config.alpha;
+            doc_scores.retain(|x| x.0 >= threshold);
+        }
+
+        if !config.residual_rerank || self.colbertsar_mode {
+            Ok(self.finish(doc_scores, config.top_n))
+        } else {
+            let pool = doc_scores.len();
+            self.rerank(
+                query,
+                n_query_tokens,
+                config.top_n,
+                pool,
+                config.n_full_scores,
+                doc_scores,
+                &reserve,
+            )
+        }
     }
 
     /// Runs the normal search with an admission callback before allocating
@@ -1870,13 +2081,16 @@ impl PlaidIndex {
             embedding_offset += chunk.total_embedding_num();
         }
         let mut ivf = vec![Vec::new(); self.n_centroids as usize];
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         for doc_id in 0..total_docs {
             let start = doc_offsets[doc_id] as usize;
             let len = doc_lens[doc_id] as usize;
+            let id = doc_id as u32;
             for &cid in &centroid_ids[start..start + len] {
-                let list = &mut ivf[cid as usize];
-                if list.last() != Some(&(doc_id as u32)) {
-                    list.push(doc_id as u32);
+                let slot = &mut seen[cid as usize];
+                if *slot != id {
+                    *slot = id;
+                    ivf[cid as usize].push(id);
                 }
             }
         }
@@ -1927,6 +2141,7 @@ impl PlaidIndex {
             self.packed_mut()
                 .extend_from_slice(chunk.packed_residuals());
         }
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
         for i in 0..chunk_docs {
             let global_doc_id = doc_offset + i as u32;
             let doc_len = chunk.doc_lens()[i] as usize;
@@ -1936,9 +2151,10 @@ impl PlaidIndex {
                 if cid >= self.n_centroids {
                     continue;
                 }
-                let list = &mut self.ivf_lists[cid as usize];
-                if list.last() != Some(&global_doc_id) {
-                    list.push(global_doc_id);
+                let slot = &mut seen[cid as usize];
+                if *slot != global_doc_id {
+                    *slot = global_doc_id;
+                    self.ivf_lists[cid as usize].push(global_doc_id);
                 }
             }
         }
@@ -2636,6 +2852,160 @@ mod tests {
                 });
             assert!(matches!(error, Err(Error::ResourceLimit(_))));
         }
+    }
+
+    #[test]
+    fn gather_search_respects_bitmask_and_budget() {
+        let (index, docs) = trained_index();
+        let dim = index.embedding_dimension() as usize;
+        let nq = docs[0].len() / dim;
+        let query = &docs[0];
+        let mask = Bitmask::new_all_true(index.doc_num() as usize);
+
+        // Raw shortlist over all centroids returns top_n coarse candidates.
+        let all = index.search_gather(
+            query,
+            nq,
+            &mask,
+            PlaidGatherConfig {
+                n_ivf_probe: 64,
+                top_n: 10,
+                alpha: 0.0,
+                alpha_k: 5,
+                residual_rerank: false,
+                n_full_scores: 10,
+            },
+        );
+        assert_eq!(all.ids.len(), index.doc_num() as usize);
+        for w in all.scores.windows(2) {
+            assert!(w[0] >= w[1]);
+        }
+
+        // Bitmask excludes docs from the posting walk itself.
+        let mut filtered = Bitmask::new_all_true(index.doc_num() as usize);
+        for d in 0..index.doc_num() {
+            if d % 2 == 0 {
+                filtered.set_false(d);
+            }
+        }
+        let odd = index.search_gather(
+            query,
+            nq,
+            &filtered,
+            PlaidGatherConfig {
+                n_ivf_probe: 8,
+                top_n: 10,
+                alpha: 0.0,
+                alpha_k: 5,
+                residual_rerank: false,
+                n_full_scores: 10,
+            },
+        );
+        assert!(!odd.ids.is_empty());
+        assert!(odd.ids.iter().all(|&id| id % 2 == 1));
+
+        // Empty bitmask returns nothing.
+        let empty = index.search_gather(
+            query,
+            nq,
+            &Bitmask::new(index.doc_num() as usize),
+            PlaidGatherConfig {
+                n_ivf_probe: 8,
+                top_n: 5,
+                alpha: 0.0,
+                alpha_k: 0,
+                residual_rerank: false,
+                n_full_scores: 5,
+            },
+        );
+        assert!(empty.is_empty());
+
+        // Residual rerank path honours top_n and allocation budget callback.
+        let reranked = index.search_gather(
+            query,
+            nq,
+            &mask,
+            PlaidGatherConfig {
+                n_ivf_probe: 8,
+                top_n: 3,
+                alpha: 0.0,
+                alpha_k: 0,
+                residual_rerank: true,
+                n_full_scores: 5,
+            },
+        );
+        assert_eq!(reranked.ids.len(), 3);
+        // Cross-check Gather coarse scores against an independent HashMap reference.
+        {
+            use std::collections::HashMap;
+            let k = index.n_centroids() as usize;
+            let take = 4usize.min(k);
+            let mut ref_scores: HashMap<u32, f32> = HashMap::new();
+            for q in 0..nq {
+                let qt = &query[q * dim..(q + 1) * dim];
+                let mut scores: Vec<(f32, u32)> = (0..k)
+                    .map(|c| {
+                        (
+                            crate::simd::ip(qt, &index.centroids_data()[c * dim..(c + 1) * dim]),
+                            c as u32,
+                        )
+                    })
+                    .collect();
+                scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                scores.truncate(take);
+                let mut best: HashMap<u32, f32> = HashMap::new();
+                for &(sim, cid) in &scores {
+                    for &doc_id in index.ivf_list(cid) {
+                        best.entry(doc_id)
+                            .and_modify(|b| *b = b.max(sim))
+                            .or_insert(sim);
+                    }
+                }
+                for (d, b) in best {
+                    *ref_scores.entry(d).or_insert(0.0) += b;
+                }
+            }
+            let mut expected: Vec<(f32, u32)> =
+                ref_scores.into_iter().map(|(d, s)| (s, d)).collect();
+            sort_desc(&mut expected);
+            expected.truncate(5);
+            let got = index.search_gather(
+                query,
+                nq,
+                &mask,
+                PlaidGatherConfig {
+                    n_ivf_probe: 4,
+                    top_n: 5,
+                    alpha: 0.0,
+                    alpha_k: 0,
+                    residual_rerank: false,
+                    n_full_scores: 5,
+                },
+            );
+            let got_pairs: Vec<(u32, f32)> = got
+                .ids
+                .iter()
+                .copied()
+                .zip(got.scores.iter().copied())
+                .collect();
+            let want_pairs: Vec<(u32, f32)> = expected.into_iter().map(|(s, d)| (d, s)).collect();
+            assert_eq!(got_pairs, want_pairs);
+        }
+        let exhausted = index.search_gather_bounded(
+            query,
+            nq,
+            &mask,
+            PlaidGatherConfig {
+                n_ivf_probe: 8,
+                top_n: 3,
+                alpha: 0.0,
+                alpha_k: 0,
+                residual_rerank: true,
+                n_full_scores: 5,
+            },
+            |_| Err(Error::ResourceLimit("test budget".into())),
+        );
+        assert!(matches!(exhausted, Err(Error::ResourceLimit(_))));
     }
 
     /// The first pass scores a document by the centroids its tokens landed in,

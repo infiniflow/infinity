@@ -340,7 +340,9 @@ impl Engine {
                 let vector = match cell {
                     BufferedVectorCell::Typed(vector) => vector,
                     BufferedVectorCell::Stored(Value::Null) => vec![0.0; dim],
-                    BufferedVectorCell::Stored(Value::Str(text)) => crate::parse_vec_f32(&text),
+                    BufferedVectorCell::Stored(value @ Value::Embedding { .. }) => {
+                        crate::blocks::embedding_value_f32(&value)?
+                    }
                     BufferedVectorCell::Stored(_) => return None,
                 };
                 if vector.len() != dim {

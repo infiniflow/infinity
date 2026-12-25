@@ -1624,7 +1624,62 @@ fn type_text(column: &Json) -> Result<String> {
                 .and_then(|i| json_get(i, "dimension"))
                 .map(json_int)
                 .unwrap_or(0);
-            return Ok(format!("{kind}({},{dim})", element_text(elem)));
+            let mut text = format!("{kind}({},{dim})", element_text(elem));
+            if code == 34 {
+                if let Some(info) = info.as_ref() {
+                    if let Some(Json::Str(storage_name)) = json_get(info, "storage") {
+                        let storage = storage::definition::multivector::MultiVectorStorage::parse(
+                            storage_name,
+                        )
+                        .ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "snapshot column has unknown multivector storage '{storage_name}'"
+                            ))
+                        })?;
+                        let min = json_get(info, "min").map(json_float).unwrap_or(-1.0) as f32;
+                        let max = json_get(info, "max").map(json_float).unwrap_or(1.0) as f32;
+                        let subspaces = json_get(info, "subspaces")
+                            .map(json_int)
+                            .and_then(|n| u16::try_from(n).ok())
+                            .unwrap_or(8);
+                        let bits = json_get(info, "bits")
+                            .map(json_int)
+                            .and_then(|n| u8::try_from(n).ok())
+                            .unwrap_or(8);
+                        let coarse_centroids = json_get(info, "coarse_centroids")
+                            .map(json_int)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or_else(|| {
+                                if storage
+                                    == storage::definition::multivector::MultiVectorStorage::IvfPq
+                                {
+                                    64
+                                } else {
+                                    0
+                                }
+                            });
+                        let norms = json_get(info, "norms").map(json_bool).unwrap_or(false);
+                        let train_tokens = json_get(info, "train_tokens")
+                            .map(json_int)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(65536);
+                        text = storage::definition::multivector::append_type_suffix(
+                            &text,
+                            storage::definition::multivector::MultiVectorCodec {
+                                storage,
+                                min,
+                                max,
+                                subspaces,
+                                bits,
+                                coarse_centroids,
+                                norms,
+                                train_tokens,
+                            },
+                        );
+                    }
+                }
+            }
+            return Ok(text);
         }
         30 => {
             let elem = info
@@ -1746,6 +1801,24 @@ fn json_int(json: &Json) -> i64 {
         Json::Float(v) => *v as i64,
         Json::Str(s) => s.parse().unwrap_or(0),
         _ => 0,
+    }
+}
+
+fn json_float(json: &Json) -> f64 {
+    match json {
+        Json::Int(v) => *v as f64,
+        Json::Float(v) => *v,
+        Json::Str(s) => s.parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn json_bool(json: &Json) -> bool {
+    match json {
+        Json::Bool(v) => *v,
+        Json::Int(v) => *v != 0,
+        Json::Str(s) => s.eq_ignore_ascii_case("true") || s == "1",
+        _ => false,
     }
 }
 

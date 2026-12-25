@@ -18,6 +18,36 @@
 //! `float16_t` conversion from `float` on exact powers of two, so the
 //! round-to-nearest-even rules below are observable at the bit level.
 
+/// Widens IEEE binary16 bits to `f32`.
+pub fn f16_bits_to_f32(half: u16) -> f32 {
+    let sign = u32::from(half & 0x8000) << 16;
+    let exp = u32::from((half >> 10) & 0x1f);
+    let mant = u32::from(half & 0x03ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Widens bfloat16 bits to `f32`: the high half of the binary32 representation.
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
 /// Converts an `f32` to IEEE binary16 bits (round-to-nearest-even).
 pub fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();

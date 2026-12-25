@@ -5713,6 +5713,289 @@ mod tests {
         }
     }
 
+    #[test]
+    fn budget_rerank_select_stops_early_and_prunes_by_alpha() {
+        use crate::statements::budget_rerank_select;
+        use std::cell::RefCell;
+        // Coarse scores descend from 200 to 1. Rerank score equals coarse score,
+        // so budgeted rerank must return the exact same top-5 while touching far
+        // fewer candidates.
+        let coarse: Vec<(i64, f64)> = (1..=200).rev().map(|v| (v, v as f64)).collect();
+        let exact_calls = RefCell::new(0usize);
+        let exact = budget_rerank_select(coarse.clone(), 5, 0.0, 0, |ids| {
+            *exact_calls.borrow_mut() += ids.len();
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(exact.len(), 5);
+        assert_eq!(*exact_calls.borrow(), 200);
+
+        let budget_calls = RefCell::new(0usize);
+        let budget = budget_rerank_select(coarse, 5, 0.2, 10, |ids| {
+            *budget_calls.borrow_mut() += ids.len();
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(budget, exact);
+        assert!(
+            *budget_calls.borrow() < 40,
+            "budget rerank touched {} of 200 candidates",
+            *budget_calls.borrow()
+        );
+
+        // Alpha pruning: topn=2 reference score is 10, alpha=0.1 -> threshold 9.0.
+        let seen = RefCell::new(Vec::new());
+        let cands = vec![(1, 10.0), (2, 10.0), (3, 9.5), (4, 8.9)];
+        let out = budget_rerank_select(cands, 2, 0.1, 0, |ids| {
+            seen.borrow_mut().extend_from_slice(ids);
+            Ok(ids.iter().map(|&id| (id, id as f64)).collect())
+        })
+        .unwrap();
+        assert_eq!(seen.into_inner(), vec![1, 2, 3]);
+        assert_eq!(out, vec![(3, 3.0), (2, 2.0)]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_chain_runs_every_stage() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fc (title VARCHAR, t TENSOR(FLOAT,2), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fc_ft ON fc (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fc VALUES ('r1', [[10,0]], 'off'), ('r2', [[0,1]], 'off'), ('r3', [[20,0]], 'other');")
+            .await
+            .unwrap();
+        // Stage 1: BM25 finds r1 and r2. FUSION('rrf', 'topn=1') must cut the
+        // candidate set to ONE row before stage 2's match_tensor sees it.
+        let rows = rows(
+            &e,
+            "SELECT title FROM fc SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('rrf', 'topn=1'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[0.0, 1.0]];tensor_data_type=float;match_method=MaxSim;topn=5');",
+        )
+        .await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "chained match_tensor must only see the previous stage's topn=1 output, got {rows:?}"
+        );
+
+        // Non-first fusion with a method other than match_tensor is rejected (C++ parity).
+        let bad_chain = e.execute(
+            "SELECT title FROM fc SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];match_method=MaxSim;topn=2'), \
+             FUSION('rrf', 'topn=2');",
+        )
+        .await;
+        assert!(bad_chain.is_err());
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_budget_param_matches_exact_on_index_scores() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fb (id INT, t TENSOR(FLOAT,2), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fb_ft ON fb (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fb_p ON fb (t) USING PLAID;")
+            .await
+            .unwrap();
+        let mut vals = Vec::new();
+        for i in 0..64 {
+            vals.push(format!("({i}, [[{i}, 1]], 'off')"));
+        }
+        e.execute(&format!("INSERT INTO fb VALUES {};", vals.join(",")))
+            .await
+            .unwrap();
+
+        let exact = rows(
+            &e,
+            "SELECT id, SCORE() FROM fb SEARCH MATCH TENSOR (t, [[1.0, 0.0]], 'float', 'maxsim', 'topn=64'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=5');",
+        )
+        .await;
+        let budget = rows(
+            &e,
+            "SELECT id, SCORE() FROM fb SEARCH MATCH TENSOR (t, [[1.0, 0.0]], 'float', 'maxsim', 'topn=64'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=5;budget_rerank=true;alpha=0.2;beta=10');",
+        )
+        .await;
+        assert_eq!(budget, exact);
+
+        // Invalid match_method and invalid boolean are rejected.
+        for params in [
+            "column_name=t;search_tensor=[[1.0,0.0]];match_method=dot;topn=2",
+            "column_name=t;search_tensor=[[1.0,0.0]];match_method=MaxSim;topn=2;budget_rerank=maybe",
+        ] {
+            let sql = format!(
+                "SELECT id FROM fb SEARCH MATCH TENSOR (t, [[1.0,0.0]], 'float', 'maxsim', 'topn=4'), \
+                 FUSION('match_tensor', '{params}');"
+            );
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "expected error for {params}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_tensorarray_uses_fallback() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fta (title VARCHAR, t TENSORARRAY(BIT, 4), body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fta_ft ON fta (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fta VALUES ('a', [[[1,0,0,0],[1,0,0,0]]], 'off'), ('b', [[[0,1,0,0]]], 'off');")
+            .await
+            .unwrap();
+        let rows = rows(
+            &e,
+            "SELECT title FROM fta SEARCH MATCH TEXT ('body', 'off', 'topn=4'), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[1.0, 0.0, 0.0, 0.0]];tensor_data_type=float;match_method=MaxSim;topn=1');",
+        )
+        .await;
+        assert_eq!(rows, vec![vec!["a".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_budget_handles_l2_distance_children() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dl (id INT, v VECTOR(FLOAT,2), t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dl VALUES (1, [0.0,0.0], [[1.0,0.0]]), (2, [10.0,0.0], [[2.0,0.0]]), (3, [100.0,0.0], [[100.0,0.0]]);")
+            .await
+            .unwrap();
+
+        // Distance 0 row is closest to the L2 query. With budget_rerank=true and
+        // default alpha, coarse scores become -d = [-0, -100, -900...]: alpha keeps
+        // only s >= 0 (the d=0 row). Old code sorted raw distances descending,
+        // putting the farthest row first.
+        let default_alpha = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1;budget_rerank=true')",
+        )
+        .await;
+        assert_eq!(
+            default_alpha,
+            vec![vec!["1".to_string()]],
+            "got {default_alpha:?}"
+        );
+
+        // k_candidates=1 must keep the nearest L2 row, not the farthest (row 3).
+        let capped_one = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1;budget_rerank=true;k_candidates=1')",
+        )
+        .await;
+        assert_eq!(
+            capped_one,
+            vec![vec!["1".to_string()]],
+            "got {capped_one:?}"
+        );
+
+        // Exact budget_rerank=false still ignores coarse distance and picks highest MaxSim (row 3).
+        let exact = rows(
+            &e,
+            "SELECT id FROM dl SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 10), \
+             FUSION('match_tensor', 'column_name=t;search_tensor=[[10.0,0.0]];tensor_data_type=float;match_method=MaxSim;topn=1')",
+        )
+        .await;
+        assert_eq!(exact, vec![vec!["3".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn match_tensor_fusion_fallback_scores_respect_materialization_budget() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fbud (title VARCHAR, t TENSORARRAY(BIT, 8));")
+            .await
+            .unwrap();
+        let vals: Vec<String> = (0..60)
+            .map(|i| format!("('r{i}', [[[1,0,0,0,0,0,0,0]],[[0,0,0,0,0,0,0,1]]])"))
+            .collect();
+        e.execute(&format!("INSERT INTO fbud VALUES {};", vals.join(",")))
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let row_ids: Vec<i64> = e
+            .fetch_rows_with_ids("fbud")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _)| seq as i64)
+            .collect();
+        let candidates: Vec<(i64, f64, Vec<Value>)> = row_ids
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    1.0,
+                    vec![Value::Str("t".into()), Value::Float(0.0), Value::Int(id)],
+                )
+            })
+            .collect();
+        let columns = vec![
+            "title".to_string(),
+            "#_score".to_string(),
+            "#_row_id".to_string(),
+        ];
+        let opt = |key: &str| -> Option<String> {
+            match key {
+                "column_name" => Some("t".into()),
+                "search_tensor" => Some("[[1.0,0,0,0,0,0,0,0]]".into()),
+                "tensor_data_type" => Some("float".into()),
+                "topn" => Some("10".to_string()),
+                _ => None,
+            }
+        };
+
+        let ok_budget = Arc::new(std::sync::Mutex::new(Materialization::new(
+            16 * 1024 * 1024,
+        )));
+        let ok = materialization::scope(ok_budget, async {
+            e.run_match_tensor_stage("fbud", &opt, candidates.clone(), &columns)
+        })
+        .await;
+        assert!(
+            ok.is_ok() && ok.unwrap().len() == 10,
+            "generous budget must succeed"
+        );
+
+        let tight_budget = Arc::new(std::sync::Mutex::new(Materialization::new(4 * 1024)));
+        let tight = materialization::scope(tight_budget, async {
+            e.run_match_tensor_stage("fbud", &opt, candidates, &columns)
+        })
+        .await;
+        assert!(
+            matches!(tight, Err(Error::ResourceLimit(_))),
+            "fallback per-candidate parsing must charge the request budget, got {tight:?}"
+        );
+    }
+
     /// `filter_fulltext` and `MATCH TEXT` must answer the same rows.
     ///
     /// They are two front ends onto one index, and the reference makes them
@@ -8308,6 +8591,473 @@ mod tests {
         }
     }
 
+    /// UPDATE converts copied embeddings to the destination type across WAL replay and checkpoint.
+    #[tokio::test]
+    async fn update_embedding_converts_to_destination_declaration() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE ut (id INT, f EMBEDDING(FLOAT, 4), \
+                 i EMBEDDING(INT, 4), d EMBEDDING(DOUBLE, 4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO ut VALUES \
+                 (1, [1.0, 2.0, 3.0, 4.0], NULL, NULL), \
+                 (2, NULL, [5, 6, 7, 8], NULL);",
+            )
+            .await
+            .unwrap();
+            e.execute("UPDATE ut SET i = f WHERE id = 1;")
+                .await
+                .unwrap();
+            e.execute("UPDATE ut SET f = i WHERE id = 2;")
+                .await
+                .unwrap();
+            e.execute("UPDATE ut SET d = f WHERE id = 1;")
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(&e, "SELECT i, d FROM ut WHERE id = 1;").await,
+                vec![vec!["[1,2,3,4]".to_string(), "[1,2,3,4]".to_string()]]
+            );
+            assert_eq!(
+                rows(&e, "SELECT f FROM ut WHERE id = 2;").await,
+                vec![vec!["[5,6,7,8]".to_string()]]
+            );
+            e.flush().await.unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT i, d FROM ut WHERE id = 1;").await,
+            vec![vec!["[1,2,3,4]".to_string(), "[1,2,3,4]".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT f FROM ut WHERE id = 2;").await,
+            vec![vec!["[5,6,7,8]".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_embedding_conversion_survives_wal_replay() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE utw (id INT, f EMBEDDING(FLOAT, 4), \
+                 i EMBEDDING(INT, 4), n EMBEDDING(TINYINT, 4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO utw VALUES \
+                 (1, [3.0, 4.0, 5.0, 6.0], NULL, NULL), \
+                 (2, [7.0, 8.0, 9.0, 10.0], NULL, NULL);",
+            )
+            .await
+            .unwrap();
+            e.execute("UPDATE utw SET i = f, n = f WHERE id = 1;")
+                .await
+                .unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT i, n FROM utw WHERE id = 1;").await,
+            vec![vec!["[3,4,5,6]".to_string(), "[3,4,5,6]".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_replay_preserves_non_float_embedding_precision() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE utp (id INT, note VARCHAR, \
+             d EMBEDDING(DOUBLE, 4), i EMBEDDING(INT, 2));",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO utp VALUES \
+             (1, 'a', [0.1, 0.123456789012345, 1.23456789012345, 3.25], \
+             [16777217, 123456789]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let before = rows(&e, "SELECT d, i FROM utp WHERE id = 1;").await;
+        e.execute("UPDATE utp SET note = 'b' WHERE id = 1;")
+            .await
+            .unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM utp WHERE id = 1;").await, before);
+    }
+
+    #[tokio::test]
+    async fn wal_replay_keeps_varchar_null_distinct_from_literal_null() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE utn (id INT, note VARCHAR, d EMBEDDING(DOUBLE, 4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO utn VALUES \
+             (1, 'null', [0.1, 0.123456789012345, 1.23456789012345, 3.25]), \
+             (2, NULL, [0.2, 0.2, 0.2, 0.2]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("UPDATE utn SET id = 7 WHERE id = 1;")
+            .await
+            .unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note = 'null';").await,
+            vec![vec!["7".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note = 'null';").await,
+            vec![vec!["7".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn wal_replay_preserves_non_float_embedding_insert_precision() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE uti (id INT, note VARCHAR, \
+             d EMBEDDING(DOUBLE, 4), i EMBEDDING(INT, 2));",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO uti VALUES \
+             (1, 'null', [0.1, 0.123456789012345, 1.23456789012345, 3.25], \
+             [16777217, 123456789]), \
+             (2, NULL, [0.2, 0.2, 0.2, 0.2], [1, 2]);",
+        )
+        .await
+        .unwrap();
+        let before = rows(&e, "SELECT d, i FROM uti ORDER BY id;").await;
+        assert_eq!(
+            before,
+            vec![
+                vec![
+                    "[0.1,0.123456789012345,1.23456789012345,3.25]".to_string(),
+                    "[16777217,123456789]".to_string(),
+                ],
+                vec!["[0.2,0.2,0.2,0.2]".to_string(), "[1,2]".to_string(),],
+            ]
+        );
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM uti ORDER BY id;").await, before);
+        assert_eq!(
+            rows(&e, "SELECT id FROM uti WHERE note = 'null';").await,
+            vec![vec!["1".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM uti WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM uti ORDER BY id;").await, before);
+    }
+
+    #[tokio::test]
+    async fn update_embedding_dimension_mismatch_is_rejected() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE utm (id INT, src EMBEDDING(FLOAT, 4), \
+             dst EMBEDDING(INT, 8));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO utm VALUES (1, [1.0, 2.0, 3.0, 4.0], NULL);")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("UPDATE utm SET dst = src WHERE id = 1;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT dst FROM utm WHERE id = 1;").await,
+            vec![vec!["null".to_string()]]
+        );
+    }
+
+    /// Embedding text/array literals are parsed strictly: a malformed token or
+    /// a width that does not match the declaration is rejected on INSERT and
+    /// on UPDATE instead of being zero-padded/truncated into another vector.
+    #[tokio::test]
+    async fn embedding_literals_must_parse_and_match_dimension() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE emblit (id INT, v EMBEDDING(FLOAT, 3));")
+            .await
+            .unwrap();
+        for bad in ["'[1,nope,3]'", "'[1,2]'", "'[1,2,3,4]'"] {
+            let sql = format!("INSERT INTO emblit VALUES (1, {bad});");
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "INSERT {bad} must be rejected"
+            );
+        }
+        e.execute("INSERT INTO emblit VALUES (1, '[1,2,3]'), (2, '[4,5,6]');")
+            .await
+            .unwrap();
+        for bad in ["'[1,2,3,4]'", "'[1,nope,3]'", "'[1,2]'"] {
+            let sql = format!("UPDATE emblit SET v = {bad} WHERE id = 1;");
+            assert!(
+                e.execute(&sql).await.is_err(),
+                "UPDATE {bad} must be rejected"
+            );
+        }
+        // The rejected statements left the stored vectors untouched.
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM emblit ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "[1,2,3]".to_string()],
+                vec!["2".to_string(), "[4,5,6]".to_string()],
+            ]
+        );
+        e.execute("UPDATE emblit SET v = '[7,8,9]' WHERE id = 1;")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT v FROM emblit WHERE id = 1;").await,
+            vec![vec!["[7,8,9]".to_string()]]
+        );
+        // A multi-row INSERT with one bad row is rejected as a whole.
+        assert!(e
+            .execute("INSERT INTO emblit VALUES (3, '[1,2,3]'), (4, '[1,2]');")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT COUNT(*) FROM emblit;").await,
+            vec![vec!["2".to_string()]]
+        );
+        // The reported single-column table forms.
+        e.execute("CREATE TABLE emb1 (e EMBEDDING(FLOAT, 3));")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("INSERT INTO emb1 VALUES ('[1,nope,3]');")
+            .await
+            .is_err());
+        assert!(e
+            .execute("INSERT INTO emb1 (e) VALUES ('[1,2]');")
+            .await
+            .is_err());
+        e.execute("INSERT INTO emb1 VALUES ('[1,2,3]');")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT e FROM emb1;").await,
+            vec![vec!["[1,2,3]".to_string()]]
+        );
+        e.execute("CREATE TABLE emb2 (id INT, e EMBEDDING(FLOAT, 2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO emb2 VALUES (1, '[1,2]');")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("UPDATE emb2 SET e = '[1,2,3]' WHERE id = 1;")
+            .await
+            .is_err());
+        assert!(e
+            .execute("UPDATE emb2 SET e = '[1,nope]' WHERE id = 1;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT e FROM emb2;").await,
+            vec![vec!["[1,2]".to_string()]]
+        );
+    }
+
+    /// JSON functions and `CAST(... AS JSON)` still see an embedding's
+    /// `[a,b,c]` text through SQL, not NULL.
+    #[tokio::test]
+    async fn json_functions_read_embedding_columns() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE jv (id INT, v EMBEDDING(FLOAT, 3));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO jv VALUES (1, [1.0, 2.0, 3.0]);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT JSON_EXTRACT_INT(v, '$[1]') FROM jv;").await,
+            vec![vec!["2".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT JSON_EXISTS_PATH(v, '$[2]') FROM jv;").await,
+            vec![vec!["true".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT JSON_CONTAINS(v, '2') FROM jv;").await,
+            vec![vec!["true".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT CAST(v AS JSON) FROM jv;").await,
+            vec![vec!["[1,2,3]".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT PARSE_JSON(v) FROM jv;").await,
+            vec![vec!["[1,2,3]".to_string()]]
+        );
+    }
+
+    /// ORDER BY an expression key (which takes the row-materialised fallback)
+    /// keeps NULLS FIRST ascending and NULLS LAST descending.
+    #[tokio::test]
+    async fn order_by_expression_key_keeps_null_ordering() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ordex (id INT, x INT);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ordex VALUES (1, 10), (2, NULL), (3, 5);")
+            .await
+            .unwrap();
+        // `ORDER BY <alias>` over an expression is the fallback path: the key
+        // is materialised as `Value`s rather than read from a column buffer.
+        assert_eq!(
+            rows(&e, "SELECT id, x + 0 AS y FROM ordex ORDER BY y;").await,
+            vec![
+                vec!["2".to_string(), "null".to_string()],
+                vec!["3".to_string(), "5".to_string()],
+                vec!["1".to_string(), "10".to_string()],
+            ]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id, x + 0 AS y FROM ordex ORDER BY y DESC;").await,
+            vec![
+                vec!["1".to_string(), "10".to_string()],
+                vec!["3".to_string(), "5".to_string()],
+                vec!["2".to_string(), "null".to_string()],
+            ]
+        );
+    }
+
+    /// ORDER BY an embedding column keeps the row path's NULL rules:
+    /// NULLS FIRST ascending, NULLS LAST descending.
+    #[tokio::test]
+    async fn order_by_nullable_embedding_keeps_null_ordering() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ordemb (id INT, v EMBEDDING(FLOAT, 2));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ordemb VALUES (1, [1.0, 2.0]), (2, NULL), (3, [0.5, 0.5]);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM ordemb ORDER BY v;").await,
+            vec![
+                vec!["2".to_string()],
+                vec!["3".to_string()],
+                vec!["1".to_string()],
+            ]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM ordemb ORDER BY v DESC;").await,
+            vec![
+                vec!["1".to_string()],
+                vec!["3".to_string()],
+                vec!["2".to_string()],
+            ]
+        );
+    }
+
+    /// UNNEST over `ARRAY(EMBEDDING(...))` yields typed embedding elements,
+    /// not the rendered text (the serializer would mark text cells NULL).
+    #[tokio::test]
+    async fn unnest_array_of_embeddings_yields_typed_embedding_values() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE unnemb (id INT, c ARRAY(EMBEDDING(FLOAT, 2)));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO unnemb VALUES (1, [[1.0, 2.0], [3.0, 4.0]]);")
+            .await
+            .unwrap();
+        let results = e.execute("SELECT UNNEST(c) FROM unnemb;").await.unwrap();
+        let mut checked = 0;
+        for r in &results {
+            if let QueryResult::Rows { rows, .. } = r {
+                for row in rows.rows() {
+                    assert_eq!(row.len(), 1);
+                    assert!(
+                        matches!(row[0], Value::Embedding { .. }),
+                        "expected a typed embedding, got {:?}",
+                        row[0]
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2);
+    }
+
     #[tokio::test]
     async fn multi_row_insert() {
         let dir = tempdir().unwrap();
@@ -8342,6 +9092,71 @@ mod tests {
             QueryResult::Rows { rows, .. } => assert_eq!(rows.len(), 4),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// CSV export quotes embeddings so `COPY FROM` does not split `[a,b,c]`.
+    #[tokio::test]
+    async fn copy_to_csv_quotes_embedding_for_reimport() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ex_vec (c1 INT, c2 EMBEDDING(INT, 3));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ex_vec VALUES (1, [2,3,4]), (5, [6,7,8]);")
+            .await
+            .unwrap();
+        let csv = dir.path().join("export.csv");
+        e.execute(&format!(
+            "COPY ex_vec TO '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("\"[2,3,4]\""), "{text}");
+
+        e.execute("CREATE TABLE ex_vec2 (c1 INT, c2 EMBEDDING(INT, 3));")
+            .await
+            .unwrap();
+        let reimported = e
+            .execute(&format!(
+                "COPY ex_vec2 FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                csv.display()
+            ))
+            .await;
+        assert!(reimported.is_ok(), "{reimported:?}");
+        assert_eq!(e.row_count("ex_vec2").unwrap(), 2);
+    }
+
+    /// Reference type switch: dim-1 vector still quoted, JSON quotes
+    /// doubled, plain VARCHAR raw.
+    #[tokio::test]
+    async fn copy_to_csv_quotes_by_column_type() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE ex_types (c1 INT, c2 EMBEDDING(INT, 1), \
+             c3 VARCHAR, c4 JSON);",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO ex_types VALUES (1, [2], 'a,b', '{\"a\":\"b\"}');")
+            .await
+            .unwrap();
+        let csv = dir.path().join("types.csv");
+        e.execute(&format!(
+            "COPY ex_types TO '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.trim_end(), r#"1,"[2]",a,b,"{""a"":""b""}""#, "{text}");
     }
 
     #[tokio::test]
@@ -10516,6 +11331,102 @@ mod tests {
         assert_eq!(rows(&e, query).await.len(), 3);
     }
 
+    #[tokio::test]
+    async fn plaid_gather_option_scores_from_column_and_honours_filters() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pgt (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut values = Vec::new();
+        let mut docs = Vec::new();
+        for i in 0..400 {
+            let a = ((i * 37) % 101) as f32 * 0.013 - 0.4;
+            let b = ((i * 53) % 97) as f32 * 0.017 + 0.2;
+            let c = ((i * 29) % 89) as f32 * 0.011 - 0.3;
+            let d = ((i * 71) % 83) as f32 * 0.019 + 0.1;
+            docs.push(vec![
+                [a, b, c, d],
+                [a * 0.5 + 0.1, b - 0.2, c + 0.3, d - 0.1],
+            ]);
+            let toks: Vec<String> = docs[i]
+                .iter()
+                .map(|t| format!("[{},{},{},{}]", t[0], t[1], t[2], t[3]))
+                .collect();
+            values.push(format!("({i}, [{}])", toks.join(",")));
+        }
+        e.execute(&format!("INSERT INTO pgt VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX pgt_p ON pgt (t) USING PLAID WITH (n_centroids = 8, nbits = 4);")
+            .await
+            .unwrap();
+
+        let qv = [0.21f32, -0.17, 0.33, 0.09];
+        let mut exact_all: Vec<(usize, f32)> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, doc)| {
+                let best = doc
+                    .iter()
+                    .map(|t| qv.iter().zip(t.iter()).map(|(a, b)| a * b).sum::<f32>())
+                    .fold(f32::MIN, f32::max);
+                (i, best)
+            })
+            .collect();
+        exact_all.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let out = rows(
+            &e,
+            "SELECT id, ROUND(SCORE(), 4) FROM pgt SEARCH MATCH TENSOR \
+             (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', \
+              'topn=10;plaid_gather=true;plaid_n_ivf_probe=64;plaid_gather_pool=500');",
+        )
+        .await;
+        assert_eq!(out.len(), 10);
+        let want: Vec<String> = exact_all[..10].iter().map(|x| x.0.to_string()).collect();
+        let got: Vec<String> = out.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            got, want,
+            "full-probe Gather + pool ExactScorer must match brute-force MaxSim"
+        );
+
+        // Filter bitmask is applied inside Gather's posting walk.
+        let filtered = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR \
+             (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', \
+              'topn=10;plaid_gather=true;plaid_n_ivf_probe=64;plaid_gather_pool=500;filter=id < 100');",
+        )
+        .await;
+        let want_f: Vec<String> = exact_all
+            .iter()
+            .filter(|x| x.0 < 100)
+            .take(10)
+            .map(|x| x.0.to_string())
+            .collect();
+        assert_eq!(
+            filtered.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+            want_f
+        );
+
+        // Default pool formula (no plaid_gather_pool) and classic PLAID both answer 10 rows.
+        let g_def = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', 'topn=10;plaid_gather=true');",
+        )
+        .await;
+        assert_eq!(g_def.len(), 10);
+        let classic = rows(
+            &e,
+            "SELECT id FROM pgt SEARCH MATCH TENSOR (t, [[0.21,-0.17,0.33,0.09]], 'float', 'maxsim', 'topn=10');",
+        )
+        .await;
+        assert_eq!(classic.len(), 10);
+    }
+
     /// A chunk written after a delete covers only the live rows. The restored
     /// row list has to be that same live population, or the document count
     /// never matches `doc_num()` and every reopen retrains the index.
@@ -10636,6 +11547,31 @@ mod tests {
         );
         assert_eq!(rejected.n_doc_to_score, 500);
         assert_eq!(rejected.n_full_scores, 50);
+
+        // Gather defaults are off, and when enabled pick Gather-tuned nprobe/pool
+        // unless the caller overrides them explicitly.
+        let default_opts = crate::engine::state::plaid_search_options(|_| None, 10);
+        assert!(!default_opts.gather);
+        assert_eq!(default_opts.n_ivf_probe, 8);
+        let gather_on = crate::engine::state::plaid_search_options(
+            |k| (k == "plaid_gather").then(|| "true".to_string()),
+            10,
+        );
+        assert!(gather_on.gather);
+        assert_eq!(gather_on.n_ivf_probe, 32);
+        let gather_custom = crate::engine::state::plaid_search_options(
+            |k| match k {
+                "plaid_gather" => Some("true".to_string()),
+                "plaid_n_ivf_probe" => Some("20".to_string()),
+                "plaid_gather_pool" => Some("300".to_string()),
+                "plaid_gather_alpha" => Some("0.1".to_string()),
+                _ => None,
+            },
+            10,
+        );
+        assert_eq!(gather_custom.n_ivf_probe, 20);
+        assert_eq!(gather_custom.gather_pool, 300);
+        assert!((gather_custom.gather_alpha - 0.1).abs() < 1e-6);
     }
 
     /// A row whose tensor is NULL must not make the multi-vector index look
@@ -17086,6 +18022,340 @@ mod tests {
             rows(&e, "SELECT v FROM mv;").await,
             vec![vec!["[[1,2],[3,4]]".to_string()]]
         );
+    }
+
+    /// A `MULTIVECTOR` column declared with a compact storage codec keeps its
+    /// type option across a reopen, answers `SELECT` from the compact outline,
+    /// and scores `MATCH TENSOR` from the same decoding path.
+    #[tokio::test]
+    async fn a_compact_multivector_codec_survives_a_reopen_and_scores() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mvc (id INT, v MULTIVECTOR(FLOAT,4) WITH (STORAGE = 'F16'));")
+            .await
+            .unwrap();
+        assert_eq!(
+            e.column_types("default_db.mvc").unwrap(),
+            vec![
+                "INTEGER".to_string(),
+                "MULTIVECTOR(float,4) WITH (STORAGE=F16)".to_string()
+            ]
+        );
+        e.execute(
+            "INSERT INTO mvc VALUES \
+             (1, [[1,0,0,0],[0,1,0,0]]), (2, [[0,0,1,0]]);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT v FROM mvc WHERE id = 1;").await,
+            vec![vec!["[[1,0,0,0],[0,1,0,0]]".to_string()]]
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM mvc SEARCH MATCH TENSOR \
+             (v, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        e.flush().await.unwrap();
+        drop(e);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            e.column_types("default_db.mvc").unwrap()[1],
+            "MULTIVECTOR(float,4) WITH (STORAGE=F16)"
+        );
+        assert_eq!(
+            rows(&e, "SELECT v FROM mvc WHERE id = 2;").await,
+            vec![vec!["[[0,0,1,0]]".to_string()]]
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM mvc SEARCH MATCH TENSOR \
+             (v, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        // Unknown codecs and non-floating elements are rejected at DDL time.
+        assert!(e
+            .execute("CREATE TABLE bad_mv (v MULTIVECTOR(FLOAT,4) WITH (STORAGE = 'ZLIB'));")
+            .await
+            .is_err());
+        assert!(e
+            .execute("CREATE TABLE bad_bit (v MULTIVECTOR(BIT,4) WITH (STORAGE = 'F16'));")
+            .await
+            .is_err());
+        assert!(e
+            .execute(
+                "CREATE TABLE bad_pq (v MULTIVECTOR(FLOAT,6) WITH (STORAGE = 'PQ', SUBSPACES = 4));"
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn trained_pq_and_ivfpq_codecs_survive_reopen_and_score() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE pqm (
+                id INT,
+                a MULTIVECTOR(FLOAT,8) WITH (STORAGE='PQ', SUBSPACES=4, BITS=8, TRAIN_TOKENS=256),
+                b MULTIVECTOR(FLOAT,8) WITH (
+                    STORAGE='IVFPQ', SUBSPACES=4, BITS=8, COARSE_CENTROIDS=4,
+                    NORMS=TRUE, TRAIN_TOKENS=256
+                )
+            );",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            e.column_types("default_db.pqm").unwrap(),
+            vec![
+                "INTEGER".to_string(),
+                "MULTIVECTOR(float,8) WITH (STORAGE=PQ, SUBSPACES=4, BITS=8, \
+                 TRAIN_TOKENS=256)"
+                    .to_string(),
+                "MULTIVECTOR(float,8) WITH (STORAGE=IVFPQ, SUBSPACES=4, BITS=8, \
+                 COARSE_CENTROIDS=4, NORMS=TRUE, TRAIN_TOKENS=256)"
+                    .to_string(),
+            ]
+        );
+        e.execute(
+            "INSERT INTO pqm VALUES \
+             (1, [[1,0,1,0,1,0,1,0],[0,1,0,1,0,1,0,1]], [[3,0,0,0,0,1,0,0],[0,3,0,0,1,0,0,0]]), \
+             (2, [[0,0,0,1,1,1,1,0]], [[0,0,0,3,0,0,1,0]]);",
+        )
+        .await
+        .unwrap();
+        let selected = rows(&e, "SELECT id FROM pqm ORDER BY id;").await;
+        assert_eq!(selected.len(), 2);
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (a, [[1.0,0.0,1.0,0.0,1.0,0.0,1.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (b, [[3.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        e.flush().await.unwrap();
+        // The trained codebooks are sidecars under the table directory.
+        fn collect_codebooks(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_codebooks(&path, out);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".codebook"))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut codebooks = Vec::new();
+        collect_codebooks(dir.path(), &mut codebooks);
+        assert_eq!(codebooks.len(), 2, "expected two codebook sidecars");
+        drop(e);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let types = e.column_types("default_db.pqm").unwrap();
+        assert!(types[1].contains("STORAGE=PQ"), "{types:?}");
+        assert!(types[2].contains("STORAGE=IVFPQ"), "{types:?}");
+        assert!(types[2].contains("NORMS=TRUE"), "{types:?}");
+        let selected = rows(&e, "SELECT a FROM pqm WHERE id = 1;").await;
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0][0].starts_with("[["), "{selected:?}");
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (a, [[1.0,0.0,1.0,0.0,1.0,0.0,1.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+        let hits = rows(
+            &e,
+            "SELECT id FROM pqm SEARCH MATCH TENSOR \
+             (b, [[3.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0]], 'float', 'maxsim', 'topn=2');",
+        )
+        .await;
+        assert_eq!(
+            hits.first().map(Vec::as_slice),
+            Some(&["1".to_string()][..])
+        );
+    }
+
+    /// Review #3: `ALTER TABLE ADD COLUMN` must reject the same zero-dimension
+    /// declaration `CREATE TABLE` refuses, before the column is committed.
+    #[tokio::test]
+    async fn alter_table_rejects_a_zero_dimension_multivector_column() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE zd (id INT);").await.unwrap();
+        let refused = e
+            .execute("ALTER TABLE zd ADD COLUMN v MULTIVECTOR(FLOAT,0) WITH (STORAGE=F16);")
+            .await;
+        assert!(refused.is_err(), "zero-dimension ALTER must be rejected");
+        e.execute("INSERT INTO zd VALUES (1);").await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT * FROM zd;").await,
+            vec![vec!["1".to_string()]],
+            "the refused column must not be committed"
+        );
+        assert_eq!(e.column_types("default_db.zd").unwrap().len(), 1);
+    }
+
+    /// Review #1: a non-empty PQ/IVFPQ row whose column has no codebook is an
+    /// error on every read path (not a silent NULL), while NULL cells and empty
+    /// tensors stay readable without a codebook.
+    #[tokio::test]
+    async fn a_missing_pq_codebook_errors_for_nonempty_rows_and_keeps_nulls_readable() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE pqq (id INT, v MULTIVECTOR(FLOAT,8) WITH (STORAGE='PQ', SUBSPACES=4, BITS=8, TRAIN_TOKENS=256));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO pqq VALUES (1, [[1,0,0,0,1,0,0,0]]);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        fn remove_codebooks(dir: &std::path::Path) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    remove_codebooks(&path);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".codebook"))
+                {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        remove_codebooks(dir.path());
+        drop(e);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "SELECT id, v FROM pqq;",
+            "SELECT v FROM pqq;",
+            "SELECT * FROM pqq;",
+        ] {
+            assert!(
+                e.execute(sql).await.is_err(),
+                "a non-empty PQ row without a codebook must fail: {sql}"
+            );
+        }
+        assert!(
+            e.try_projection("pqq", &[SelectItem::Column("v".to_string())])
+                .is_err(),
+            "the projection path must propagate the missing-codebook error"
+        );
+
+        // A PQ column whose rows are all NULL or empty tensors never trains a
+        // codebook, and those rows remain valid without one.
+        e.execute(
+            "CREATE TABLE pempty (id INT, v MULTIVECTOR(FLOAT,8) WITH (STORAGE='PQ', SUBSPACES=4, BITS=8, TRAIN_TOKENS=256));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO pempty VALUES (1, NULL), (2, []);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM pempty ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "null".to_string()],
+                vec!["2".to_string(), "[]".to_string()],
+            ]
+        );
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM pempty ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "null".to_string()],
+                vec!["2".to_string(), "[]".to_string()],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compact_multivector_ddl_and_rows_survive_a_crash_reopen() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE mvc2 (id INT, v MULTIVECTOR(FLOAT,2) WITH (STORAGE = 'SCALAR_U8', MIN = -1, MAX = 1));",
+            )
+            .await
+            .unwrap();
+            e.execute("INSERT INTO mvc2 VALUES (1, [[1,1],[0,0]]);")
+                .await
+                .unwrap();
+            // No explicit checkpoint: a reopen must recover the DDL and rows
+            // from the catalog/WAL and still apply the declared codec.
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let types = e.column_types("default_db.mvc2").unwrap();
+        assert!(
+            types[1].contains("STORAGE=SCALAR_U8"),
+            "codec lost on reopen: {types:?}"
+        );
+        assert_eq!(e.row_count("mvc2").unwrap(), 1);
+        let selected = rows(&e, "SELECT id FROM mvc2;").await;
+        assert_eq!(selected, vec![vec!["1".to_string()]]);
     }
 
     #[tokio::test]

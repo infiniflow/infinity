@@ -100,6 +100,7 @@ pub(crate) fn reserve_values<'a>(values: impl IntoIterator<Item = &'a Value>) ->
             size.saturating_add(size_of::<Value>())
                 .saturating_add(match value {
                     Value::Str(text) => text.len(),
+                    Value::Embedding { bytes, .. } => bytes.len(),
                     _ => 0,
                 })
         });

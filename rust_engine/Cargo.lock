@@ -598,6 +598,7 @@ dependencies = [
  "alloc-mimalloc",
  "chrono",
  "roaring",
+ "ryu",
  "thiserror 1.0.69",
 ]
 

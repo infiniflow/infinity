@@ -1043,8 +1043,16 @@ impl PhysicalKnnScan<'_> {
                 scored.push((*seq, dot, -dot));
                 continue;
             }
-            let Some(Value::Str(v)) = row.get(self.column_index) else {
+            let Some(cell) = row.get(self.column_index) else {
                 continue;
+            };
+            // A stored embedding cell arrives as raw bytes now; sparse and
+            // tensor cells remain text, and dense bytes are decoded straight
+            // to elements below without a decimal round trip.
+            let v = match cell {
+                Value::Str(v) => v.as_str(),
+                Value::Embedding { .. } if !self.is_tensor && !self.is_sparse => "",
+                _ => continue,
             };
             if self.is_tensor {
                 if let Some(score) = mv_scores.get(seq) {
@@ -1150,7 +1158,9 @@ impl PhysicalKnnScan<'_> {
                     scored.push((*seq, total, total_dist));
                     continue;
                 }
-                let rv: Vec<f64> = if bit_col {
+                let rv: Vec<f64> = if let Some(raw) = crate::blocks::embedding_value_f64(cell) {
+                    raw
+                } else if bit_col {
                     crate::parse_bit_leaves(v).into_iter().flatten().collect()
                 } else {
                     crate::parse_vec_str(v)

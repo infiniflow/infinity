@@ -201,16 +201,6 @@ pub(crate) fn rank_features_bonus(cell: &str, tags: &[(String, f64)]) -> f64 {
     sum
 }
 
-/// Overwrites a search-result row's hidden `#_score` column.
-///
-/// `#_row_id` is the last hidden column (`column_cnt_ - 1` in the reference's
-/// `BindingRemapper`), so the score is the one before it.
-pub(crate) fn set_score(row: &mut [Value], score: f64) {
-    if let Some(score_cell) = row.iter_mut().rev().nth(1) {
-        *score_cell = Value::Float(score);
-    }
-}
-
 /// Reads a search-result row's hidden `#_score` column, one before the row id.
 pub(crate) fn row_score(row: &[Value]) -> f64 {
     match row.iter().rev().nth(1) {
@@ -293,12 +283,31 @@ pub(crate) fn brace_array_elems(cell: &str) -> Option<Vec<String>> {
     if inner.trim().is_empty() {
         return Some(Vec::new());
     }
-    Some(
-        split_top_level(inner)
-            .iter()
-            .map(|s| s.trim().to_string())
-            .collect(),
-    )
+    // Nested arrays (`{{1,2},{3,4}}`) only split at depth 0; an unmatched
+    // closing brace is literal text, not a depth change.
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in inner.chars() {
+        match c {
+            '{' | '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            '}' | ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                cur.push(c);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    Some(out.iter().map(|s| s.trim().to_string()).collect())
 }
 
 /// The innermost numeric groups of an array literal, in order, each as its list
@@ -678,6 +687,135 @@ pub(crate) fn typed_append_block(
     adapted.into_iter().collect()
 }
 
+/// [`typed_append_block`] for already-canonical `Value` rows.
+///
+/// Embedding cells arrive here as `Value::Embedding` raw bytes and are written
+/// straight into the WAL's `ColumnValues::Embedding`, avoiding the
+/// `Value::Embedding → Literal::Str → parse text` round trip.
+pub(crate) fn typed_append_block_values(
+    rows: &[Vec<Value>],
+    types: &[String],
+) -> Option<Vec<storage::wal::block::BlockColumn>> {
+    use storage::data_block::{Column, DataBlock};
+    use storage::wal::block::{self, BlockColumn};
+    use storage::wal::ddl_def::LogicalType as RefType;
+
+    let declared: Vec<_> = types
+        .iter()
+        .map(|t| crate::wal_bridge::data_type_of_text(t))
+        .collect::<Option<Vec<_>>>()?;
+    if declared.len() != types.len() {
+        return None;
+    }
+    for row in rows {
+        if row.len() != declared.len() {
+            return None;
+        }
+    }
+    let direct = |i: usize| {
+        matches!(
+            declared[i].logical_type,
+            RefType::Tensor | RefType::TensorArray | RefType::MultiVector | RefType::Sparse
+        )
+    };
+    let embedding = |i: usize| matches!(declared[i].logical_type, RefType::Embedding);
+
+    let port_indexes: Vec<usize> = (0..types.len())
+        .filter(|i| !direct(*i) && !embedding(*i))
+        .collect();
+    let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
+    if !port_indexes.is_empty() {
+        let mut columns = Vec::with_capacity(port_indexes.len());
+        let mut logical_types = Vec::with_capacity(port_indexes.len());
+        let mut port_types = Vec::with_capacity(port_indexes.len());
+        for &i in &port_indexes {
+            let lt = port_logical_type(&types[i])?;
+            columns.push(Column::new(lt)?);
+            logical_types.push(lt);
+            port_types.push(declared[i].clone());
+        }
+        let mut block = DataBlock::new(columns, rows.len());
+        for row in rows {
+            for (slot, &i) in port_indexes.iter().enumerate() {
+                let lit = value_to_literal(row[i].clone());
+                block
+                    .append_value(
+                        slot,
+                        literal_to_block_value(&lit, &logical_types[slot], &port_types[slot])?,
+                    )
+                    .ok()?;
+            }
+        }
+        block.finalize();
+        for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
+            .into_iter()
+            .enumerate()
+        {
+            adapted[port_indexes[slot]] = Some(column);
+        }
+    }
+    for i in 0..types.len() {
+        if !direct(i) {
+            continue;
+        }
+        let literals: Vec<Literal> = rows
+            .iter()
+            .map(|row| value_to_literal(row[i].clone()))
+            .collect();
+        let cells: Vec<&Literal> = literals.iter().collect();
+        adapted[i] = Some(match declared[i].logical_type {
+            RefType::Sparse => sparse_column(&cells, &declared[i])?,
+            _ => tensor_column(&cells, &declared[i])?,
+        });
+    }
+    for i in 0..types.len() {
+        if !embedding(i) {
+            continue;
+        }
+        let dt = &declared[i];
+        let (dim, elem) = crate::blocks::embedding_shape(&types[i])?;
+        let width = storage::definition::format::embedding_size(elem, dim);
+        let mut data = Vec::with_capacity(rows.len().checked_mul(width)?);
+        let mut nulls = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            match &row[i] {
+                Value::Null => {
+                    nulls.push(r as u32);
+                    data.resize(data.len() + width, 0);
+                }
+                Value::Embedding {
+                    dimension: d,
+                    element_type: e,
+                    bytes,
+                } if *d == dim && *e == elem && bytes.len() == width => {
+                    data.extend_from_slice(bytes);
+                }
+                value => {
+                    let converted = normalize_value_for_column(value, types.get(i)).ok()?;
+                    match &converted {
+                        Value::Null => {
+                            nulls.push(r as u32);
+                            data.resize(data.len() + width, 0);
+                        }
+                        Value::Embedding {
+                            dimension: d,
+                            element_type: e,
+                            bytes,
+                        } if *d == dim && *e == elem && bytes.len() == width => {
+                            data.extend_from_slice(bytes);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        let mut column = BlockColumn::embedding(dt.clone(), rows.len(), data);
+        column.nulls = nulls;
+        adapted[i] = Some(column);
+    }
+    adapted.into_iter().collect()
+}
+
 /// `TENSOR` / `TENSORARRAY` / `MULTIVECTOR`: the value's numbers are laid out
 /// row-major in the heap and the slot counts how many `dim`-sized vectors it
 /// holds (`TensorType{embedding_num, file_offset}`).
@@ -966,9 +1104,61 @@ pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
     let cells: Vec<String> = row
         .iter()
         .enumerate()
-        .map(|(i, v)| encode_cell_stored(v, types.get(i)))
+        .map(|(i, v)| encode_cell_stored(v, types.get(i).map(String::as_str)))
         .collect();
     common::row_text::encode(&cells)
+}
+
+/// Builds a typed WAL block with one text column and its own null bitmap per
+/// column. Older builds replay these columns through their text path without
+/// narrowing embeddings through `f32`; the per-column bitmap keeps SQL NULL
+/// distinct from the VARCHAR text `null`.
+pub(crate) fn text_columns_wal_block(
+    rows: &[Vec<Value>],
+    types: &[String],
+) -> Option<Vec<storage::wal::block::BlockColumn>> {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType, TypeInfo};
+    if rows.iter().any(|row| row.len() != types.len()) {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(types.len());
+    for (i, ty) in types.iter().enumerate() {
+        let mut texts: Vec<Option<String>> = Vec::with_capacity(rows.len());
+        let mut nulls = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            if matches!(row[i], Value::Null) {
+                nulls.push(r as u32);
+                texts.push(None);
+                continue;
+            }
+            if is_embedding_type(ty) {
+                let value = normalize_value_for_column(&row[i], Some(ty)).ok()?;
+                match &value {
+                    Value::Null => {
+                        nulls.push(r as u32);
+                        texts.push(None);
+                    }
+                    Value::Embedding { .. } => texts.push(Some(value.to_slt_string())),
+                    _ => return None,
+                }
+                continue;
+            }
+            let lit = value_to_literal(row[i].clone());
+            texts.push(Some(encode_cell_stored(&lit, Some(ty.as_str()))));
+        }
+        let cells: Vec<Option<&str>> = texts.iter().map(|text| text.as_deref()).collect();
+        let mut column = BlockColumn::new(
+            DataType {
+                logical_type: LogicalType::Varchar,
+                type_info: TypeInfo::None,
+            },
+            ColumnValues::varchars(&cells),
+        );
+        column.nulls = nulls;
+        columns.push(column);
+    }
+    Some(columns)
 }
 
 /// The stored text of one cell, normalised by its declared type.
@@ -976,7 +1166,7 @@ pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
 /// Split out of [`encode_row`] so a bulk `COPY` can render the text the block
 /// writer needs and the value the append buffer needs in one pass: it used to
 /// join the row into text and then parse that text back into `Value`s.
-pub(crate) fn encode_cell_stored(v: &Literal, ty: Option<&String>) -> String {
+pub(crate) fn encode_cell_stored(v: &Literal, ty: Option<&str>) -> String {
     {
         let s = v.to_slt_string();
         // A `NULL` is a null bit in storage and no type may re-spell it: the
@@ -1085,21 +1275,168 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
     true
 }
 
+/// Validates an embedding literal's text (`[a,b,c]` or BIT `[10110001]`):
+/// every token must parse and the count must equal the declared dimension.
+/// Unlike `encode_value_with_shape`, malformed input is rejected, not padded.
+pub(crate) fn validate_embedding_literal_text(type_text: &str, text: &str) -> Result<()> {
+    let Some((dim, elem)) = crate::blocks::embedding_shape(type_text) else {
+        return Ok(());
+    };
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("null") {
+        return Ok(());
+    }
+    let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else {
+        return Err(Error::Invalid(format!(
+            "not supported: column type '{}' requires an array value",
+            type_text.trim()
+        )));
+    };
+    let inner = inner.trim();
+    let count = if elem == 0 && !inner.contains(',') {
+        if inner.chars().any(|c| c != '0' && c != '1') {
+            return Err(Error::Invalid(format!(
+                "invalid embedding element in '{t}' for column type '{}'",
+                type_text.trim()
+            )));
+        }
+        inner.chars().count()
+    } else if inner.is_empty() {
+        0
+    } else {
+        let mut n = 0usize;
+        for token in inner.split(',') {
+            let token = token.trim();
+            if token.is_empty() || token.parse::<f64>().is_err() {
+                return Err(Error::Invalid(format!(
+                    "invalid embedding element '{token}' for column type '{}'",
+                    type_text.trim()
+                )));
+            }
+            n += 1;
+        }
+        n
+    };
+    if dim > 0 && count != dim {
+        return Err(Error::Invalid(format!(
+            "embedding dimension mismatch: expected {dim}, got {count}"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses one embedding element (`[a,b,c]` or an array cell's `{a,b,c}`) into
+/// its typed `Value`; `None` when it does not match the declaration.
+pub(crate) fn embedding_value_from_text(declared: &str, text: &str) -> Option<Value> {
+    let (dim, elem) = crate::blocks::embedding_shape(declared)?;
+    let t = text.trim();
+    let normalized = if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
+        format!("[{}]", &t[1..t.len() - 1])
+    } else {
+        t.to_string()
+    };
+    validate_embedding_literal_text(declared, &normalized).ok()?;
+    let stored = encode_cell_stored(&Literal::Str(normalized), Some(declared));
+    let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
+    match crate::blocks::encode_value_with_shape(declared, Some((dim, elem)), column_type, &stored)
+    {
+        Ok(Some(bytes)) => Some(Value::Embedding {
+            dimension: dim,
+            element_type: elem,
+            bytes,
+        }),
+        _ => None,
+    }
+}
+
+/// One embedding literal as its typed raw bytes.
+///
+/// `Literal::Vector` is the normal Thrift/REST form and is encoded straight
+/// from the numbers; text/array literals are normalised once and parsed into
+/// bytes. PendingRows stores these bytes so query reads and checkpoints never
+/// have to parse `[a,b,...]` text again.
+fn literal_embedding_value(declared: &str, lit: &Literal) -> Result<Value> {
+    let (dimension, element_type) = crate::blocks::embedding_shape(declared).ok_or_else(|| {
+        Error::Invalid(format!("column type '{declared}' has no embedding shape"))
+    })?;
+    if matches!(lit, Literal::Null) {
+        return Ok(Value::Null);
+    }
+    if let Literal::Vector(values) = lit {
+        let width = storage::definition::format::embedding_size(element_type, dimension);
+        if element_type == 0 {
+            let mut bytes = vec![0u8; width];
+            for k in 0..dimension.min(values.len()) {
+                if values[k] != 0.0 {
+                    bytes[k / 8] |= 1 << (k % 8);
+                }
+            }
+            return Ok(Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            });
+        }
+        let round = declared_elem_is_int(declared);
+        let mut bytes = Vec::with_capacity(width);
+        for k in 0..dimension {
+            let mut value = values.get(k).copied().unwrap_or(0.0);
+            if round {
+                // Matches `truncate_numbers`, which rounds before narrowing.
+                value = value.round();
+            }
+            storage::definition::format::push_embedding_element(&mut bytes, element_type, value);
+        }
+        return Ok(Value::Embedding {
+            dimension,
+            element_type,
+            bytes,
+        });
+    }
+    let rendered = match lit {
+        Literal::Str(s) => s.clone(),
+        other => other.to_slt_string(),
+    };
+    validate_embedding_literal_text(declared, &rendered)?;
+    let stored = encode_cell_stored(lit, Some(declared));
+    let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
+    match crate::blocks::encode_value_with_shape(
+        declared,
+        Some((dimension, element_type)),
+        column_type,
+        &stored,
+    )? {
+        Some(bytes) => Ok(Value::Embedding {
+            dimension,
+            element_type,
+            bytes,
+        }),
+        None => Ok(Value::Null),
+    }
+}
+
 /// The stored value one INSERT cell becomes, applying the declaration's
 /// conversion exactly as the append path already does before it enters the
 /// Block buffer. Shared by the bottom-half publish and the typed-WAL input so
 /// both see the same canonical value (and the same VARCHAR NULL / 'null'
 /// distinction).
-pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&String>) -> Value {
+pub(crate) fn literal_cell_value(
+    lit: &Literal,
+    ren_str: &str,
+    ty: Option<&String>,
+) -> Result<Value> {
     if let Some(t) = ty {
         // JSON cells are stored and rendered as compact JSON text. Running
         // them through `parse_value` would turn `123` into an integer and
         // `null` into SQL NULL; only a real NULL literal is SQL NULL.
         if is_json_type(t) {
-            return match lit {
+            return Ok(match lit {
                 Literal::Null => Value::Null,
-                _ => Value::Str(encode_cell_stored(lit, Some(t))),
-            };
+                _ => Value::Str(encode_cell_stored(lit, Some(t.as_str()))),
+            });
+        }
+        if is_embedding_type(t) {
+            return literal_embedding_value(t, lit);
         }
         // Integer columns truncate to i64 first; narrow columns then wrap
         // to their declared width. BIGINT keeps the i64 unchanged. Normalize
@@ -1115,7 +1452,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
         };
         if let Some(integer_cast) = integer_cast {
             let parsed = match lit {
-                Literal::Null => return Value::Null,
+                Literal::Null => return Ok(Value::Null),
                 Literal::Int(v) => Some(*v),
                 Literal::Float(v) => Some(*v as i64),
                 Literal::Str(s) => {
@@ -1127,12 +1464,12 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
                 Literal::Array(_) | Literal::Vector(_) => None,
             };
             if let Some(v) = parsed {
-                return Value::Int(integer_cast(v));
+                return Ok(Value::Int(integer_cast(v)));
             }
         }
     }
     let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
-    match lit {
+    Ok(match lit {
         Literal::Null => Value::Null,
         Literal::Int(v) => {
             if keeps_text {
@@ -1154,7 +1491,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
             if keeps_text {
                 Value::Str(s.clone())
             } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                parse_value(&encode_cell_stored(lit, ty))
+                parse_value(&encode_cell_stored(lit, ty.map(String::as_str)))
             } else if ty
                 .is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t))
             {
@@ -1167,12 +1504,12 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
         }
         Literal::Array(_) | Literal::Vector(_) => {
             if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                Value::Str(encode_cell_stored(lit, ty))
+                Value::Str(encode_cell_stored(lit, ty.map(String::as_str)))
             } else {
                 Value::Str(ren_str.to_string())
             }
         }
-    }
+    })
 }
 
 /// Converts aligned INSERT literals to the same canonical `Value` rows that
@@ -1183,35 +1520,104 @@ pub(crate) fn literal_rows_to_values(
     rendered: &[Vec<String>],
     types: &[String],
     defaults: &[Option<String>],
-) -> Vec<Vec<Value>> {
-    rows.iter()
-        .enumerate()
-        .map(|(k, row)| {
-            let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
-            let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
-            for (i, lit) in row.iter().enumerate() {
-                let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
-                values.push(literal_cell_value(lit, ren_str, types.get(i)));
-            }
-            while values.len() < defaults.len() {
-                let i = values.len();
-                values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                    Some(d) => Value::from_literal(&default_literal(d)),
-                    None => Value::Null,
-                });
-            }
-            values
-        })
-        .collect()
+) -> Result<Vec<Vec<Value>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (k, row) in rows.iter().enumerate() {
+        let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
+        let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
+        for (i, lit) in row.iter().enumerate() {
+            let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
+            values.push(literal_cell_value(lit, ren_str, types.get(i))?);
+        }
+        while values.len() < defaults.len() {
+            let i = values.len();
+            values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
+                Some(d) => Value::from_literal(&default_literal(d)),
+                None => Value::Null,
+            });
+        }
+        out.push(values);
+    }
+    Ok(out)
 }
 
 /// One UPDATE/INSERT value through the same declaration conversion: used for
 /// assigned UPDATE values (which arrive as runtime `Value`s) before the
 /// rewritten row is fed to the Block buffer, indexes and typed WAL.
-pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Value {
+pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Result<Value> {
+    if let Some(t) = ty {
+        if is_embedding_type(t) && matches!(value, Value::Embedding { .. }) {
+            return convert_embedding_value(value, t);
+        }
+    }
     let lit = value_to_literal(value.clone());
     let rendered = lit.to_slt_string();
     literal_cell_value(&lit, &rendered, ty)
+}
+
+/// Casts a typed embedding cell to the destination declaration; rejects
+/// dimension and byte-width mismatches.
+fn convert_embedding_value(value: &Value, declared: &str) -> Result<Value> {
+    let Value::Embedding {
+        dimension,
+        element_type,
+        bytes,
+    } = value
+    else {
+        return Ok(value.clone());
+    };
+    let (dim, elem) = crate::blocks::embedding_shape(declared).ok_or_else(|| {
+        Error::Invalid(format!("column type '{declared}' has no embedding shape"))
+    })?;
+    if *dimension != dim {
+        return Err(Error::Invalid(format!(
+            "embedding dimension mismatch: source has {dimension}, column '{declared}' expects {dim}"
+        )));
+    }
+    let src_width = storage::definition::format::embedding_size(*element_type, *dimension);
+    if bytes.len() != src_width {
+        return Err(Error::Invalid(format!(
+            "invalid embedding byte length for column type '{declared}'"
+        )));
+    }
+    let width = storage::definition::format::embedding_size(elem, dim);
+    if *element_type == elem && bytes.len() == width {
+        return Ok(value.clone());
+    }
+    let values = crate::blocks::embedding_value_f64(value).ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid embedding value for column type '{declared}'"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(width);
+    if elem == 0 {
+        out.resize(width, 0);
+        for (k, raw) in values.iter().enumerate().take(dim) {
+            if *raw != 0.0 {
+                out[k / 8] |= 1 << (k % 8);
+            }
+        }
+    } else {
+        for raw in values.iter().take(dim) {
+            // C++ Float -> Integer/BigInt uses nearbyint; narrower targets truncate.
+            let value = if matches!(elem, 4 | 5) {
+                raw.round_ties_even()
+            } else {
+                *raw
+            };
+            storage::definition::format::push_embedding_element(&mut out, elem, value);
+        }
+    }
+    if out.len() != width {
+        return Err(Error::Invalid(format!(
+            "invalid embedding value for column type '{declared}'"
+        )));
+    }
+    Ok(Value::Embedding {
+        dimension: dim,
+        element_type: elem,
+        bytes: out,
+    })
 }
 
 /// Whether every declared column is inside the scalar/JSON/EMBEDDING(FLOAT)
@@ -1861,6 +2267,33 @@ pub(crate) fn validate_search_pseudo_columns(s: &SearchClause, items: &[SelectIt
     Ok(())
 }
 
+/// Validates an INSERT embedding literal without first rendering a
+/// `Literal::Vector` to a large `[a,b,...]` string.
+pub(crate) fn validate_insert_embedding_literal(type_text: &str, lit: &Literal) -> Result<()> {
+    match lit {
+        Literal::Null => Ok(()),
+        Literal::Str(s) => {
+            validate_insert_value(type_text, s.trim())?;
+            validate_embedding_literal_text(type_text, s.trim())
+        }
+        Literal::Vector(values) => {
+            let dim = type_dim(type_text).unwrap_or(0);
+            if dim > 0 && !values.is_empty() && values.len() != dim {
+                return Err(Error::Invalid(format!(
+                    "embedding dimension mismatch: expected {dim}, got {}",
+                    values.len()
+                )));
+            }
+            Ok(())
+        }
+        other => {
+            let rendered = other.to_slt_string();
+            validate_insert_value(type_text, rendered.trim())?;
+            validate_embedding_literal_text(type_text, rendered.trim())
+        }
+    }
+}
+
 /// Validates an INSERT value against its declared column type (dimension or
 /// sparse index range).
 pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
@@ -2131,6 +2564,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
                 Ok(i) => Literal::Int(i),
                 Err(_) => Literal::Str(s.clone()),
             },
+            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
             Value::Null => Literal::Null,
         };
     }
@@ -2143,6 +2577,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
                 Ok(f) => Literal::Float(f),
                 Err(_) => Literal::Str(s.clone()),
             },
+            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
             Value::Null => Literal::Null,
         };
     }
@@ -2152,6 +2587,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
             Value::Int(i) => Literal::Str((*i != 0).to_string()),
             Value::Str(s) => Literal::Str(s.clone()),
             Value::Float(f) => Literal::Str((*f != 0.0).to_string()),
+            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
             Value::Null => Literal::Null,
         };
     }
@@ -2160,6 +2596,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
         Value::Float(f) => Literal::Str(f.to_string()),
         Value::Bool(b) => Literal::Str(b.to_string()),
         Value::Str(s) => Literal::Str(s.clone()),
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Null => Literal::Null,
     }
 }
@@ -2269,6 +2706,7 @@ pub(crate) fn outer_literal(value: &Value) -> String {
         }
         Value::Bool(b) => b.to_string(),
         Value::Str(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Embedding { .. } => format!("'{}'", value.to_slt_string().replace('\'', "''")),
     }
 }
 
@@ -2368,6 +2806,7 @@ pub(crate) fn value_to_literal(value: Value) -> Literal {
         Value::Float(f) => Literal::Float(f),
         Value::Str(s) => Literal::Str(s),
         Value::Bool(b) => Literal::Str(if b { "true" } else { "false" }.into()),
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Null => Literal::Null,
     }
 }
@@ -4304,6 +4743,13 @@ pub(crate) struct PlaidSearchOptions {
     pub(crate) centroid_score_threshold: f32,
     pub(crate) n_doc_to_score: usize,
     pub(crate) n_full_scores: usize,
+    /// rust_engine extension (`plaid_gather=true`): Gather posting-list coarse scoring
+    /// instead of `approximate_score`. Off by default so default SQL stays C++-identical.
+    pub(crate) gather: bool,
+    /// `plaid_gather_pool` (`0` = auto): Gather shortlist size passed to `ExactScorer`.
+    pub(crate) gather_pool: usize,
+    /// `plaid_gather_alpha` (`0` = off): relative Gather coarse-score threshold.
+    pub(crate) gather_alpha: f32,
 }
 
 impl PlaidSearchOptions {
@@ -4320,6 +4766,9 @@ impl PlaidSearchOptions {
             centroid_score_threshold: -0.1,
             n_doc_to_score: topn.max(1) * 100,
             n_full_scores: topn.max(1) * 10,
+            gather: false,
+            gather_pool: 0,
+            gather_alpha: 0.0,
         }
     }
 }
@@ -4358,6 +4807,26 @@ pub(crate) fn plaid_search_options(
         .filter(|v| *v >= topn && *v <= options.n_doc_to_score)
     {
         options.n_full_scores = v;
+    }
+    if let Some(v) = lookup("plaid_gather") {
+        options.gather = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1");
+    }
+    // Gather probes per query token (unlike PLAID's shared probe set), so its sweet
+    // spot for n_ivf_probe is wider than PLAID's 8; keep an explicit override.
+    if options.gather && lookup("plaid_n_ivf_probe").is_none() {
+        options.n_ivf_probe = 32;
+    }
+    if let Some(v) = lookup("plaid_gather_pool")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+    {
+        options.gather_pool = v;
+    }
+    if let Some(v) = lookup("plaid_gather_alpha")
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| *v >= 0.0)
+    {
+        options.gather_alpha = v;
     }
     options
 }
@@ -4693,7 +5162,11 @@ impl MultiVectorIndex {
         let cap = self
             .plaid_memory_room(avg_tokens, cfg.nbits)
             .saturating_mul(avg_tokens);
-        let mut flat = Vec::with_capacity(self.tail.len() * avg_tokens * self.dims);
+        // Do not reserve for the whole tail when the memory ceiling only lets
+        // `cap` tokens in: the estimate is an average, so a long-document tail
+        // could reserve gigabytes it then never fills.
+        let estimated_tokens = self.tail.len().saturating_mul(avg_tokens).min(cap);
+        let mut flat = Vec::with_capacity(estimated_tokens.saturating_mul(self.dims.max(1)));
         let mut lens = Vec::new();
         let mut seqs = Vec::new();
         for (seq, doc) in &self.tail {
@@ -5039,7 +5512,44 @@ impl MultiVectorIndex {
         let topn = k.max(1);
         let n_doc = plaid.n_doc_to_score.max(topn);
         let n_full = plaid.n_full_scores.clamp(topn, n_doc);
+        let has_exact = exact.is_some();
         let search_plaid = |index: &index::plaid::PlaidIndex, mask: &index::plaid::Bitmask| {
+            if plaid.gather {
+                // Gather mode returns a coarse-ranked pool to the column's `ExactScorer`
+                // (which runs below on all collected hits) instead of narrowing to `topn`
+                // with PLAID's residual codes first. Without an `ExactScorer` (index-only
+                // callers), fall back to PLAID's residual rerank over the Gather scores.
+                let pool = if has_exact {
+                    if plaid.gather_pool > 0 {
+                        plaid.gather_pool.max(topn)
+                    } else {
+                        topn.saturating_mul(25)
+                            .clamp(500, 2000)
+                            .min(n_doc)
+                            .max(topn)
+                    }
+                } else {
+                    topn
+                };
+                let cfg = index::plaid::PlaidGatherConfig {
+                    n_ivf_probe: plaid.n_ivf_probe,
+                    top_n: pool,
+                    alpha: plaid.gather_alpha,
+                    alpha_k: topn,
+                    residual_rerank: !has_exact,
+                    n_full_scores: n_full,
+                };
+                if materialization::active() {
+                    return index.search_gather_bounded(
+                        &flat,
+                        query.len(),
+                        mask,
+                        cfg,
+                        materialization::reserve,
+                    );
+                }
+                return Ok(index.search_gather(&flat, query.len(), mask, cfg));
+            }
             if materialization::active() {
                 index.search_with_bitmask_bounded(
                     &flat,
@@ -7063,6 +7573,12 @@ impl PendingRows {
         &self.row_ids
     }
 
+    /// The borrowed stored cell of `col_id` at row index `k`, without
+    /// rendering a typed side-map vector.
+    pub(crate) fn raw_cell(&self, k: usize, col_id: u64) -> Option<&Value> {
+        self.columns.get(&col_id)?.get(k)
+    }
+
     /// One cell of the column `col_id` at row index `k`.
     ///
     /// The buffer is columnar; this is the accessor a single-column rebuild
@@ -7136,37 +7652,6 @@ impl PendingRows {
                 })
                 .collect(),
         )
-    }
-
-    pub(crate) fn read_row(
-        &self,
-        k: usize,
-        order: &[u64],
-        fill: &[Value],
-    ) -> Result<Option<Vec<Value>>> {
-        use crate::engine::pg_compat::materialization;
-        if k < self.len() && materialization::active() {
-            let raw_values = order.iter().enumerate().map(|(at, id)| {
-                self.columns
-                    .get(id)
-                    .and_then(|cells| cells.get(k))
-                    .or_else(|| fill.get(at))
-                    .unwrap_or(&Value::Null)
-            });
-            materialization::reserve_values(raw_values)?;
-            for id in order {
-                if let Some(vector) = self.vector_at(k, *id) {
-                    // Charge conservatively before rendering a typed vector.
-                    materialization::reserve(Self::vector_text_bytes(vector))?;
-                }
-            }
-        }
-        Ok(self.row(k, order, fill))
-    }
-
-    /// [`Self::row`] with `null` for a column this buffer does not hold.
-    pub(crate) fn row_or_null(&self, k: usize, order: &[u64]) -> Option<Vec<Value>> {
-        self.row(k, order, &[])
     }
 
     /// [`Self::row`] for the **checkpoint encoder**: a typed cell stays
@@ -7817,6 +8302,7 @@ pub(crate) type TableRows = Vec<(usize, Vec<Value>)>;
 pub(crate) fn value_bytes(v: &Value) -> usize {
     match v {
         Value::Str(s) => s.len() + 24,
+        Value::Embedding { bytes, .. } => bytes.len() + 24,
         _ => 24,
     }
 }
@@ -8194,6 +8680,10 @@ impl EngineRef {
     }
 }
 
+/// `(db_id, table_id, column_id)`: the key of a column's codebook and its
+/// initialization exclusion.
+pub(crate) type CodebookKey = (u64, u64, u64);
+
 #[doc(hidden)]
 pub struct EngineInner {
     /// Physical IDs withheld from reads, allocation and cleanup until the
@@ -8242,6 +8732,20 @@ pub struct EngineInner {
     /// outside the global `tables` mutex (so object-store I/O never stalls
     /// unrelated tables or query decoding).
     pub(crate) patch_io_locks: Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    /// Trained `PQ`/`IVFPQ` multivector codebooks, keyed by
+    /// `(db_id, table_id, column_id)`. The sidecar file is authoritative; this
+    /// is a read-through cache shared by every block encode/decode path.
+    pub(crate) multivector_codebooks:
+        Mutex<HashMap<(u64, u64, u64), Arc<storage::definition::multivector::MultiVectorCodebook>>>,
+    /// One exclusion per `(db_id, table_id, column_id)` held across a trained
+    /// codebook's lookup, training and sidecar save.
+    ///
+    /// The whole initialization runs inside a blocking-pool job (block writes
+    /// and import staging encode there), so a contended wait parks a pool
+    /// thread, never a runtime worker. A `std::sync::Mutex` is used because the
+    /// encoder that owns the section is synchronous; the guard is never held
+    /// across an `.await`.
+    pub(crate) multivector_codebook_locks: Mutex<HashMap<CodebookKey, Arc<std::sync::Mutex<()>>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`
@@ -10063,7 +10567,7 @@ fn float_value(value: &Value) -> Option<f64> {
         Value::Float(f) => Some(*f),
         Value::Int(i) => Some(*i as f64),
         Value::Str(text) => text.trim().parse().ok(),
-        Value::Bool(_) | Value::Null => None,
+        Value::Bool(_) | Value::Null | Value::Embedding { .. } => None,
     }
 }
 
@@ -11091,144 +11595,9 @@ pub(crate) fn decode_delimiter(v: &str) -> char {
     }
 }
 
-/// Shortest float rendering (`1.0` → `1`, `0.40` → `0.4`).
-/// C++ `std::format("{}", float)`: the shortest round-trip form, in scientific
-/// notation when the decimal exponent is below -4 or at least the digit count
-/// (`std::to_chars`'s general format). Rust's own `Display` never switches to an
-/// exponent, which made a small fvecs element read `0.000052582283` where the
-/// reference writes `5.2582283e-05`.
-pub(crate) fn fmt_f32_cpp(v: f32) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
-    }
-    fmt_cpp_float(&shortest_sci_f32(v), v.is_sign_negative())
-}
-
-/// The same for a `double` cell or a half-precision element widened to `f64`.
-pub(crate) fn fmt_f64_cpp(v: f64) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
-    }
-    fmt_cpp_float(&shortest_sci_f64(v), v.is_sign_negative())
-}
-
-/// Rewrites a shortest round-trip decimal (`0.47070312`, `5.2582283e-05`) as
-/// `d.ddde<exp>` so [`fmt_cpp_float`] can lay it out like `std::to_chars`.
-fn sci_from_decimal(text: &str) -> String {
-    let text = text.strip_prefix('-').unwrap_or(text);
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
-        None => (text, 0),
-    };
-    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let mut exponent = exponent + int_part.len() as i32 - 1;
-    let leading = digits.chars().take_while(|c| *c == '0').count();
-    if leading == digits.len() {
-        return "0e0".to_string();
-    }
-    digits.drain(..leading);
-    exponent -= leading as i32;
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    if digits.len() == 1 {
-        format!("{digits}e{exponent}")
-    } else {
-        format!("{}.{}e{}", &digits[..1], &digits[1..], exponent)
-    }
-}
-
-/// The shortest `f32` spelling as `d.ddde<exp>`.
-///
-/// Rust's own shortest form breaks a decimal tie upward (`0.470703125` →
-/// `0.47070313`); `std::to_chars` uses Ryu, which rounds half to even and
-/// writes `0.47070312`. The digits come from `ryu` so the two agree.
-fn shortest_sci_f32(v: f32) -> String {
-    let mut buffer = ryu::Buffer::new();
-    sci_from_decimal(buffer.format_finite(v))
-}
-
-/// The same for a `double` (and for halves widened to `f64`).
-fn shortest_sci_f64(v: f64) -> String {
-    let mut buffer = ryu::Buffer::new();
-    sci_from_decimal(buffer.format_finite(v))
-}
-
-/// Formats the shortest scientific spelling Rust produced (`1.5e-5`) the way
-/// `std::to_chars`'s general format does: fixed notation unless the exponent is
-/// below -4 or at least the number of significant digits.
-fn fmt_cpp_float(sci: &str, negative: bool) -> String {
-    let (mantissa, exponent) = sci.split_once('e').expect("exponent");
-    let exponent: i32 = exponent.parse().expect("exponent");
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let count = digits.len() as i32;
-    let mut sci_out = String::new();
-    if negative {
-        sci_out.push('-');
-    }
-    sci_out.push_str(&digits[..1]);
-    if count > 1 {
-        sci_out.push('.');
-        sci_out.push_str(&digits[1..]);
-    }
-    sci_out.push('e');
-    sci_out.push(if exponent < 0 { '-' } else { '+' });
-    sci_out.push_str(&format!("{:02}", exponent.abs()));
-    if !(-4..16).contains(&exponent) {
-        return sci_out;
-    }
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
-    if exponent >= 0 {
-        let integer = (exponent + 1) as usize;
-        if digits.len() <= integer {
-            out.push_str(&digits);
-            for _ in digits.len()..integer {
-                out.push('0');
-            }
-        } else {
-            out.push_str(&digits[..integer]);
-            out.push('.');
-            out.push_str(&digits[integer..]);
-        }
-    } else {
-        out.push_str("0.");
-        for _ in 0..(-exponent - 1) as usize {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    }
-    if out.len() <= sci_out.len() {
-        out
-    } else {
-        sci_out
-    }
-}
+/// Shared with `expression`'s lazy embedding rendering so the two crates cannot
+/// drift on C++-compatible float formatting.
+pub(crate) use common::{fmt_f32_cpp, fmt_f64_cpp};
 
 pub(crate) fn fmt_num(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {

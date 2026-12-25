@@ -1931,23 +1931,26 @@ async fn dispatch_query(
                             }
                         }
                         let types = declared_types(eng, &req_table, &columns);
-                        select_response_from_batch(&columns, &types, &batch)
+                        // An output alias can shadow a table column of another
+                        // type; only pack the buffer when its family matches.
+                        batch_is_directly_packable(&columns, &types, &batch)
+                            .then(|| select_response_from_batch(&columns, &types, &batch))
                     };
                     if req_total_hits {
                         eng.select_columns_of_with_total_hits(&statement, &display)
                             .ok()
                             .flatten()
-                            .map(|(batch, total_hits_count)| {
-                                let mut resp = pack_batch(batch);
+                            .and_then(|(batch, total_hits_count)| {
+                                let mut resp = pack_batch(batch)?;
                                 resp.extra_result =
                                     format!("{{\"total_hits_count\":{total_hits_count}}}");
-                                resp
+                                Some(resp)
                             })
                     } else {
                         eng.select_columns_of(&statement, &display)
                             .ok()
                             .flatten()
-                            .map(pack_batch)
+                            .and_then(pack_batch)
                     }
                 }
                 None => None,
@@ -2002,11 +2005,10 @@ async fn dispatch_query(
                             let exec_elapsed = exec_started.elapsed();
                             let encode_started = std::time::Instant::now();
                             let types = declared_types(eng, &req_table, &columns);
-                            // Scalar and text columns are packed from their own
-                            // buffers; an embedding / tensor / sparse column has
-                            // its own wire encoding, so that block takes the
-                            // `Value` writer.
-                            let mut resp = if batch_is_scalar(&columns, &types, &block) {
+                            // Scalar, text and embedding columns are packed
+                            // straight from their own column buffers; tensor /
+                            // sparse columns still take the `Value` writer.
+                            let mut resp = if batch_is_directly_packable(&columns, &types, &block) {
                                 select_response_from_batch(&columns, &types, &block)
                             } else {
                                 select_response_from_typed(&columns, &types, &block.rows())
@@ -2976,7 +2978,20 @@ enum ColKind {
 /// Parses `TENSORARRAY(<elem>,<dim>)` / `TENSOR(<elem>,<dim>)` /
 /// `MULTIVECTOR(<elem>,<dim>)` into `(ColumnType, dimension, element_type)`.
 fn tensor_info(type_text: &str) -> Option<(i32, i32, i32)> {
-    let up = type_text.trim().to_ascii_uppercase();
+    // A `MULTIVECTOR` type text may carry a trailing `WITH (STORAGE=…)`
+    // storage codec; it is not part of the `(elem, dim)` shape.
+    let trimmed = type_text.trim();
+    let up_full = trimmed.to_ascii_uppercase();
+    let type_text = match up_full.rfind("WITH") {
+        Some(pos)
+            if up_full[pos + 4..].trim_start().starts_with('(')
+                && up_full.trim_end().ends_with(')') =>
+        {
+            trimmed[..pos].trim_end()
+        }
+        _ => trimmed,
+    };
+    let up = type_text.to_ascii_uppercase();
     // Order matters: `TENSORARRAY(` must be tried before `TENSOR(`.
     let (column_type, rest) = if let Some(r) = up.strip_prefix("TENSORARRAY(") {
         (12, r)
@@ -3184,10 +3199,34 @@ fn classify_column(declared: &str, rows: &[Vec<Value>], ci: usize) -> ColKind {
         "DATE" => ColKind::Scalar(16),                   // ColumnDate
         "TIME" => ColKind::Scalar(17),                   // ColumnTime
         "DATETIME" | "TIMESTAMP" => ColKind::Scalar(18), // ColumnDateTime
+        // An untyped projection of an embedding column (its alias matches no
+        // table column) still carries its own shape.
+        "" => {
+            let mut shape = None;
+            let mut all_embedding = true;
+            for v in rows.iter().filter_map(|r| r.get(ci)) {
+                match v {
+                    Value::Null => {}
+                    Value::Embedding {
+                        dimension,
+                        element_type,
+                        ..
+                    } => {
+                        if shape.is_none() {
+                            shape = Some((*dimension as i32, *element_type));
+                        }
+                    }
+                    _ => all_embedding = false,
+                }
+            }
+            match shape {
+                Some((dim, elem)) if all_embedding => ColKind::Embedding(dim, elem),
+                _ => ColKind::Scalar(infer_column_type(rows, ci)),
+            }
+        }
         // A declared scalar type wins over inference: the rendered value
         // (`1.500000`) would otherwise be announced as Float64 even for a
         // `FLOAT` column.
-        "" => ColKind::Scalar(infer_column_type(rows, ci)),
         _ => ColKind::Scalar(named_type(declared).1),
     }
 }
@@ -3552,7 +3591,7 @@ fn cell_int(value: Option<&Value>) -> Option<i64> {
         Value::Float(f) => Some(*f as i64),
         Value::Bool(b) => Some(*b as i64),
         Value::Str(s) => s.trim().parse().ok(),
-        Value::Null => None,
+        Value::Embedding { .. } | Value::Null => None,
     }
 }
 
@@ -3562,7 +3601,7 @@ fn cell_float(value: Option<&Value>) -> Option<f64> {
         Value::Float(f) => Some(*f),
         Value::Bool(b) => Some(*b as i64 as f64),
         Value::Str(s) => s.trim().parse().ok(),
-        Value::Null => None,
+        Value::Embedding { .. } | Value::Null => None,
     }
 }
 
@@ -3592,6 +3631,11 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
         };
         any = true;
         match v {
+            Value::Embedding { .. } => {
+                int = false;
+                flt = false;
+                boolean = false;
+            }
             Value::Int(i) => {
                 boolean = false;
                 if i32::try_from(*i).is_err() {
@@ -3807,45 +3851,32 @@ pub fn rows_to_column_fields_typed(
         if let ColKind::Embedding(dim, elem) = kind {
             let mut chunk: Vec<u8> = Vec::new();
             let mut masks = Vec::with_capacity(rows.len());
+            let row_bytes = match elem {
+                0 => (dim as usize).div_ceil(8),
+                1 | 2 => dim as usize,
+                3 | 8 | 9 => dim as usize * 2,
+                4 | 6 => dim as usize * 4,
+                5 | 7 => dim as usize * 8,
+                _ => dim as usize * 4,
+            };
             for r in rows {
                 let value = r.get(ci).filter(|v| !matches!(v, Value::Null));
-                let text = value.map(cell_text);
-                let cell = text.as_deref();
-                masks.push(cell.is_some());
-                // A bit vector is packed `dim` bits into `ceil(dim/8)` bytes
-                // (LSB first), which is what the SDK unpacks.
-                if elem == 0 {
-                    let bits: Vec<u8> = cell
-                        .unwrap_or("")
-                        .chars()
-                        .filter(|c| *c == '0' || *c == '1')
-                        .map(|c| u8::from(c == '1'))
-                        .collect();
-                    let nbytes = (dim as usize).div_ceil(8);
-                    for b in 0..nbytes {
-                        let mut byte = 0u8;
-                        for k in 0..8 {
-                            let i = b * 8 + k;
-                            if i < bits.len() && bits[i] == 1 {
-                                byte |= 1 << k;
-                            }
-                        }
-                        chunk.push(byte);
+                match value {
+                    Some(Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes,
+                    }) if *element_type == elem
+                        && *dimension == dim as usize
+                        && bytes.len() == row_bytes =>
+                    {
+                        masks.push(true);
+                        chunk.extend_from_slice(bytes);
                     }
-                    continue;
-                }
-                let vals: Vec<f64> = cell
-                    .map(|v| {
-                        v.trim()
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .split(',')
-                            .filter_map(|x| x.trim().parse::<f64>().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for k in 0..dim as usize {
-                    push_element(&mut chunk, elem, vals.get(k).copied().unwrap_or(0.0));
+                    _ => {
+                        masks.push(false);
+                        chunk.resize(chunk.len() + row_bytes, 0);
+                    }
                 }
             }
             out.push(ColumnField {
@@ -3866,7 +3897,11 @@ pub fn rows_to_column_fields_typed(
         let mut chunk: Vec<u8> = Vec::new();
         let mut masks = Vec::with_capacity(rows.len());
         for r in rows {
-            let value = r.get(ci).filter(|v| !matches!(v, Value::Null));
+            // An embedding cannot be encoded under a scalar wire code:
+            // mark it NULL rather than writing misaligned bytes.
+            let value = r
+                .get(ci)
+                .filter(|v| !matches!(v, Value::Null | Value::Embedding { .. }));
             let text = value.map(cell_text);
             let cell = text.as_deref();
             let valid = value.is_some();
@@ -6577,7 +6612,8 @@ pub fn declared_types(engine: &Engine, table: &str, columns: &[String]) -> Vec<S
                 if let Some(t) = map.get(&inner.to_ascii_lowercase()) {
                     let up = t.to_ascii_uppercase();
                     if let Some(rest) = up.strip_prefix("ARRAY(") {
-                        return rest.trim_end_matches(')').to_string();
+                        // Strip only the array's own `)`.
+                        return rest.strip_suffix(')').unwrap_or(rest).to_string();
                     }
                 }
             }
@@ -6971,6 +7007,14 @@ fn column_def_of(columns: &[String], types: &[String], i: usize, kind: ColKind) 
 fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
     let kind = classify_column(declared, &[], i);
     if declared.trim().is_empty() {
+        if let Some(ColumnData::Embedding {
+            dimension,
+            element_type,
+            ..
+        }) = batch.data.get(i)
+        {
+            return ColKind::Embedding(*dimension as i32, *element_type);
+        }
         if let ColKind::Scalar(_) = kind {
             // An untyped column is announced the way `infer_column_type` does
             // on the rows: the narrowest width that holds its values. The
@@ -6994,7 +7038,10 @@ fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
                 }
                 Some(ColumnData::Float64 { .. }) => 6,
                 Some(ColumnData::Bool { .. }) => 0,
-                Some(ColumnData::Utf8 { .. }) | Some(ColumnData::Empty { .. }) | None => 9,
+                Some(ColumnData::Utf8 { .. })
+                | Some(ColumnData::Empty { .. })
+                | Some(ColumnData::Embedding { .. })
+                | None => 9,
             });
         }
     }
@@ -7011,6 +7058,27 @@ pub fn batch_is_scalar(columns: &[String], types: &[String], batch: &Batch) -> b
             classify_batch_column(types.get(i).map(String::as_str).unwrap_or(""), batch, i),
             ColKind::Scalar(_)
         )
+    })
+}
+
+/// Whether every column has a direct columnar wire packer: scalars/text plus
+/// the raw embedding buffer. Sparse/tensor columns still go through the
+/// `Value` encoder.
+pub fn batch_is_directly_packable(columns: &[String], types: &[String], batch: &Batch) -> bool {
+    columns.iter().enumerate().all(|(i, _)| {
+        match classify_batch_column(types.get(i).map(String::as_str).unwrap_or(""), batch, i) {
+            // A scalar wire code cannot pack an embedding buffer.
+            ColKind::Scalar(_) => !matches!(batch.data.get(i), Some(ColumnData::Embedding { .. })),
+            ColKind::Embedding(dim, elem) => matches!(
+                batch.data.get(i),
+                Some(ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    ..
+                }) if *dimension == dim as usize && *element_type == elem
+            ),
+            _ => false,
+        }
     })
 }
 
@@ -7047,6 +7115,7 @@ fn normalize_for_code(code: i32, column: &ColumnData) -> Option<ColumnData> {
                     Value::Int(i) => Value::Bool(i != 0),
                     Value::Float(f) => Value::Bool(f != 0.0),
                     Value::Str(s) => Value::Bool(matches!(s.trim(), "true" | "TRUE" | "1")),
+                    Value::Embedding { .. } => Value::Null,
                 };
                 column.push_value(&cell);
             }
@@ -7066,7 +7135,7 @@ fn normalize_for_code(code: i32, column: &ColumnData) -> Option<ColumnData> {
                     Value::Bool(b) => Value::Int(i64::from(b)),
                     Value::Float(f) => Value::Int(f as i64),
                     Value::Int(n) => Value::Int(n),
-                    Value::Str(_) => Value::Null,
+                    Value::Str(_) | Value::Embedding { .. } => Value::Null,
                 };
                 column.push_value(&cell);
             }
@@ -7087,7 +7156,7 @@ fn normalize_for_code(code: i32, column: &ColumnData) -> Option<ColumnData> {
                     Value::Bool(b) => Value::Float(if b { 1.0 } else { 0.0 }),
                     Value::Int(n) => Value::Float(n as f64),
                     Value::Float(f) => Value::Float(f),
-                    Value::Str(_) => Value::Null,
+                    Value::Str(_) | Value::Embedding { .. } => Value::Null,
                 };
                 column.push_value(&cell);
             }
@@ -7137,6 +7206,7 @@ pub fn column_fields_from_batch(
         let declared = types.get(i).map(String::as_str).unwrap_or("");
         let code = match classify_batch_column(declared, batch, i) {
             ColKind::Scalar(code) => code,
+            ColKind::Embedding(..) => 10,
             // The batch path only ever holds scalars and text.
             _ => 9,
         };
@@ -7212,6 +7282,9 @@ pub fn column_fields_from_batch(
                         }
                     }
                 }
+            }
+            Some(ColumnData::Embedding { data, .. }) => {
+                chunk.extend_from_slice(data);
             }
             Some(ColumnData::Empty { .. }) | None => {}
         }
@@ -9830,6 +9903,547 @@ mod tests {
             let (sid, strs) = read_string_request(ip).unwrap();
             assert_eq!((sid, strs.get(&1).map(String::as_str)), (13, Some("d")));
         });
+    }
+
+    #[test]
+    fn embedding_value_packs_raw_bytes_without_text() {
+        let cols = vec!["e".to_string()];
+        let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
+        let row_bytes: Vec<u8> = [1.0f32, 2.0, 3.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut expected = row_bytes.clone();
+        expected.resize(row_bytes.len() * 2, 0);
+        let rows = vec![
+            vec![Value::Embedding {
+                dimension: 3,
+                element_type: 6,
+                bytes: row_bytes,
+            }],
+            vec![Value::Null],
+        ];
+
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].column_vectors[0], expected);
+        assert_eq!(fields[0].bitmasks, vec![true, false]);
+
+        // The columnar writer packs the same bytes straight from the buffer.
+        let batch = Batch::from_rows(rows);
+        assert!(matches!(batch.data[0], ColumnData::Embedding { .. }));
+        assert!(batch_is_directly_packable(&cols, &types, &batch));
+        let resp = select_response_from_batch(&cols, &types, &batch);
+        assert_eq!(resp.column_fields[0].column_type, 10);
+        assert_eq!(resp.column_fields[0].column_vectors[0], expected);
+        assert_eq!(resp.column_fields[0].bitmasks, vec![true, false]);
+    }
+
+    #[test]
+    fn unsupported_embedding_values_are_marked_null() {
+        let cols = vec!["e".to_string()];
+        let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
+        let expected: Vec<u8> = [1.0f32, 2.0, 3.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let rows = vec![
+            vec![Value::Str("[1,2,3]".into())],
+            vec![Value::Int(7)],
+            vec![Value::Embedding {
+                dimension: 3,
+                element_type: 4,
+                bytes: vec![9u8; 12],
+            }],
+            vec![Value::Embedding {
+                dimension: 3,
+                element_type: 6,
+                bytes: expected.clone(),
+            }],
+            vec![Value::Null],
+        ];
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].bitmasks, vec![false, false, false, true, false]);
+        let mut want = vec![0u8; 36];
+        want.extend_from_slice(&expected);
+        want.extend_from_slice(&[0u8; 12]);
+        assert_eq!(fields[0].column_vectors[0], want);
+    }
+
+    /// `UNNEST` over `ARRAY(EMBEDDING(...))` returns packed embedding bytes
+    /// through the Thrift `Select` entry point.
+    #[tokio::test]
+    async fn unnest_array_of_embeddings_packs_raw_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE uenn (id INT, c ARRAY(EMBEDDING(FLOAT, 2)));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO uenn VALUES (1, [[1.0, 2.0], [3.0, 4.0]]);")
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut bytes, true);
+            o.write_struct_begin(&TStructIdentifier::new("Select_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("SelectRequest"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))
+                .unwrap();
+            o.write_i64(1).unwrap();
+            o.write_field_end().unwrap();
+            for (id, value) in [(2i16, "default_db"), (3, "uenn")] {
+                o.write_field_begin(&TFieldIdentifier::new("name", TType::String, id))
+                    .unwrap();
+                o.write_string(value).unwrap();
+                o.write_field_end().unwrap();
+            }
+            // select_list = [ ParsedExpr(FunctionExpr("unnest", [column("c")])) ]
+            o.write_field_begin(&TFieldIdentifier::new("select_list", TType::List, 4i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("function_expr", TType::Struct, 3i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("FunctionExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("function_name", TType::String, 1i16))
+                .unwrap();
+            o.write_string("unnest").unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("arguments", TType::List, 2i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("column_expr", TType::Struct, 2i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ColumnExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("column_names", TType::List, 1i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::String, 1))
+                .unwrap();
+            o.write_string("c").unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+            .await
+            .unwrap();
+        let ArmResponse::Select(response) = response else {
+            panic!("expected a select response");
+        };
+        assert_eq!(response.error_code, 0, "{}", response.error_msg);
+        let fields = &response.column_fields;
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column_type, 10);
+        let mut want: Vec<u8> = Vec::new();
+        for v in [[1.0f32, 2.0], [3.0, 4.0]] {
+            for x in v {
+                want.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        assert_eq!(fields[0].column_vectors[0], want);
+        assert!(
+            fields[0].bitmasks.is_empty() || fields[0].bitmasks == vec![true, true],
+            "embedding cells must not be marked NULL: {:?}",
+            fields[0].bitmasks
+        );
+    }
+
+    /// A scalar wire code never packs an embedding buffer; cells become NULL.
+    #[test]
+    fn scalar_wire_code_rejects_embedding_buffer() {
+        let cols = vec!["id".to_string()];
+        let types = vec!["INT".to_string()];
+        let emb = Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        };
+        let rows = vec![vec![emb]];
+        let batch = Batch::from_rows(rows.clone());
+        assert!(!batch_is_directly_packable(&cols, &types, &batch));
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 3);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 4]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+    }
+
+    fn select_args_bytes(table: &str, items: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut bytes, true);
+            o.write_struct_begin(&TStructIdentifier::new("Select_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("SelectRequest"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))
+                .unwrap();
+            o.write_i64(1).unwrap();
+            o.write_field_end().unwrap();
+            for (id, value) in [(2i16, "default_db"), (3, table)] {
+                o.write_field_begin(&TFieldIdentifier::new("name", TType::String, id))
+                    .unwrap();
+                o.write_string(value).unwrap();
+                o.write_field_end().unwrap();
+            }
+            o.write_field_begin(&TFieldIdentifier::new("select_list", TType::List, 4i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, items.len() as i32))
+                .unwrap();
+            for (col, alias) in items {
+                o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                    .unwrap();
+                o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("column_expr", TType::Struct, 2i16))
+                    .unwrap();
+                o.write_struct_begin(&TStructIdentifier::new("ColumnExpr"))
+                    .unwrap();
+                o.write_field_begin(&TFieldIdentifier::new("column_names", TType::List, 1i16))
+                    .unwrap();
+                o.write_list_begin(&TListIdentifier::new(TType::String, 1))
+                    .unwrap();
+                o.write_string(col).unwrap();
+                o.write_list_end().unwrap();
+                o.write_field_end().unwrap();
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+                o.write_field_end().unwrap();
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+                o.write_field_end().unwrap();
+                if let Some(alias) = alias {
+                    o.write_field_begin(&TFieldIdentifier::new("alias_name", TType::String, 2i16))
+                        .unwrap();
+                    o.write_string(alias).unwrap();
+                    o.write_field_end().unwrap();
+                }
+                o.write_field_stop().unwrap();
+                o.write_struct_end().unwrap();
+            }
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        bytes
+    }
+
+    /// `SELECT id AS e` (scalar buffer under an embedding alias) packs as NULL.
+    #[tokio::test]
+    async fn scalar_projection_as_embedding_alias_stays_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE ta (id INT, e EMBEDDING(FLOAT, 2));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO ta VALUES (1, [1.0, 2.0]);")
+            .await
+            .unwrap();
+        let bytes = select_args_bytes("ta", &[("id", Some("e"))]);
+        let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+            .await
+            .unwrap();
+        let ArmResponse::Select(response) = response else {
+            panic!("expected a select response");
+        };
+        assert_eq!(response.error_code, 0, "{}", response.error_msg);
+        let fields = &response.column_fields;
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 8]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+    }
+
+    /// An untyped embedding projection next to a fallback column keeps its
+    /// embedding bytes.
+    #[tokio::test]
+    async fn mixed_fallback_keeps_untyped_embedding_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE tm (id INT, e EMBEDDING(FLOAT, 2), a ARRAY(INT));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO tm VALUES (1, [1.0, 2.0], [3, 4]);")
+            .await
+            .unwrap();
+        let bytes = select_args_bytes("tm", &[("e", Some("x")), ("a", None)]);
+        let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+            .await
+            .unwrap();
+        let ArmResponse::Select(response) = response else {
+            panic!("expected a select response");
+        };
+        assert_eq!(response.error_code, 0, "{}", response.error_msg);
+        let fields = &response.column_fields;
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].column_type, 10);
+        let want: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(fields[0].column_vectors[0], want);
+        assert_eq!(response.column_defs[0].logic_type, LOGIC_EMBEDDING);
+        assert_eq!(fields[1].column_type, 21);
+    }
+
+    /// An untyped embedding projection keeps its embedding encoding.
+    #[test]
+    fn untyped_embedding_projection_stays_embedding_on_the_value_fallback() {
+        let cols = vec!["x".to_string()];
+        let types = vec![String::new()];
+        let bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let rows = vec![vec![Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: bytes.clone(),
+        }]];
+        let resp = select_response_from_typed(&cols, &types, &rows);
+        assert_eq!(resp.column_fields[0].column_type, 10);
+        assert_eq!(resp.column_fields[0].column_vectors[0], bytes);
+        assert_eq!(resp.column_defs[0].logic_type, LOGIC_EMBEDDING);
+    }
+
+    /// `SELECT e AS id` (alias shadowing the table's `id` column) through the
+    /// Thrift `Select` entry point answers NULL cells, not misaligned bytes.
+    #[tokio::test]
+    async fn select_embedding_as_scalar_alias_marks_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE t (id INT, e EMBEDDING(FLOAT, 2));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO t VALUES (1, [1.0, 2.0]);")
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut bytes, true);
+            o.write_struct_begin(&TStructIdentifier::new("Select_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("SelectRequest"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))
+                .unwrap();
+            o.write_i64(1).unwrap();
+            o.write_field_end().unwrap();
+            for (id, value) in [(2i16, "default_db"), (3, "t")] {
+                o.write_field_begin(&TFieldIdentifier::new("name", TType::String, id))
+                    .unwrap();
+                o.write_string(value).unwrap();
+                o.write_field_end().unwrap();
+            }
+            o.write_field_begin(&TFieldIdentifier::new("select_list", TType::List, 4i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::Struct, 1))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("type", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ParsedExprType"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("column_expr", TType::Struct, 2i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("ColumnExpr"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("column_names", TType::List, 1i16))
+                .unwrap();
+            o.write_list_begin(&TListIdentifier::new(TType::String, 1))
+                .unwrap();
+            o.write_string("e").unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            // `AS id`
+            o.write_field_begin(&TFieldIdentifier::new("alias_name", TType::String, 2i16))
+                .unwrap();
+            o.write_string("id").unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_list_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+            .await
+            .unwrap();
+        let ArmResponse::Select(response) = response else {
+            panic!("expected a select response");
+        };
+        assert_eq!(response.error_code, 0, "{}", response.error_msg);
+        let fields = &response.column_fields;
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column_type, 3);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 4]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+    }
+
+    /// A mismatched embedding dimension is neither padded nor truncated into
+    /// another vector: the Value fallback marks the cell NULL instead.
+    #[test]
+    fn mismatched_embedding_batch_uses_the_value_fallback() {
+        let cols = vec!["e".to_string()];
+        // Declared dim 3, cell dim 2: used to be padded to [1,2,0].
+        let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
+        let batch = Batch::from_rows(vec![vec![Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        }]]);
+        assert!(!batch_is_directly_packable(&cols, &types, &batch));
+        let rows = batch.rows();
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 12]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+        // Declared dim 2, cell dim 3: used to be truncated to 8 bytes.
+        let types = vec!["EMBEDDING(FLOAT,2)".to_string()];
+        let batch = Batch::from_rows(vec![vec![Value::Embedding {
+            dimension: 3,
+            element_type: 6,
+            bytes: [1.0f32, 2.0, 3.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        }]]);
+        assert!(!batch_is_directly_packable(&cols, &types, &batch));
+        let rows = batch.rows();
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].column_vectors[0], vec![0u8; 8]);
+        assert_eq!(fields[0].bitmasks, vec![false]);
+        // A matching cell keeps its raw bytes.
+        let types = vec!["EMBEDDING(FLOAT,2)".to_string()];
+        let bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let rows = vec![vec![Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: bytes.clone(),
+        }]];
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_vectors[0], bytes);
+        assert!(fields[0].bitmasks.is_empty() || fields[0].bitmasks == vec![true]);
+    }
+
+    /// `SELECT e2 AS e3` / `e3 AS e2` (embedding aliases of other dimensions)
+    /// through the Thrift `Select` entry point answer NULL cells.
+    #[tokio::test]
+    async fn select_embedding_alias_with_other_dimension_marks_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute("CREATE TABLE td (id INT, e2 EMBEDDING(FLOAT,2), e3 EMBEDDING(FLOAT,3));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO td VALUES (1, [1.0, 2.0], [4.0, 5.0, 6.0]);")
+            .await
+            .unwrap();
+        for (col, alias, row_bytes) in [("e2", "e3", 12), ("e3", "e2", 8)] {
+            let bytes = select_args_bytes("td", &[(col, Some(alias))]);
+            let response = dispatch_query("Select", &bytes, Some(engine.clone()))
+                .await
+                .unwrap();
+            let ArmResponse::Select(response) = response else {
+                panic!("expected a select response");
+            };
+            assert_eq!(response.error_code, 0, "{}", response.error_msg);
+            let fields = &response.column_fields;
+            assert_eq!(fields[0].column_type, 10);
+            assert_eq!(fields[0].column_vectors[0], vec![0u8; row_bytes]);
+            assert_eq!(fields[0].bitmasks, vec![false]);
+        }
     }
 
     /// Date/Time/Datetime/Json columns are packed the way the SDK's

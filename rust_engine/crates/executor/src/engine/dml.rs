@@ -181,6 +181,39 @@ impl IndexRows {
             }
         }
     }
+
+    /// One indexed embedding cell as `f32`s without rendering it to text:
+    /// canonical rows carry `Value::Embedding` raw bytes; legacy literal rows
+    /// keep `Literal::Vector` numbers directly.
+    fn embedding_f32(&self, row: usize, pos: usize) -> Option<Vec<f32>> {
+        match self {
+            Self::Values(rows) => match rows.get(row)?.get(pos)? {
+                Value::Null => None,
+                Value::Embedding { .. } => {
+                    crate::blocks::embedding_value_f32(rows.get(row)?.get(pos)?)
+                }
+                Value::Str(text) => {
+                    Some(parse_vec_str(text).into_iter().map(|x| x as f32).collect())
+                }
+                other => Some(
+                    parse_vec_str(&other.to_slt_string())
+                        .into_iter()
+                        .map(|x| x as f32)
+                        .collect(),
+                ),
+            },
+            Self::Literals(rows) => match rows.get(row)?.get(pos)? {
+                Literal::Null => None,
+                Literal::Vector(values) => Some(values.iter().map(|x| *x as f32).collect()),
+                lit => Some(
+                    parse_vec_str(&lit.to_slt_string())
+                        .into_iter()
+                        .map(|x| x as f32)
+                        .collect(),
+                ),
+            },
+        }
+    }
 }
 
 impl Engine {
@@ -876,21 +909,42 @@ impl Engine {
         // to be handed out in commit-ts order (`TxnAllocator::Process` ->
         // `PrepareAppend` only ever runs after `GetWriteCommitTS`).
         let types = self.column_types(&table)?;
+        let embedding_columns: Vec<bool> = types
+            .iter()
+            .map(|t| crate::blocks::embedding_shape(t).is_some())
+            .collect();
         // Render each cell's display text **once** for the whole batch. It used
         // to be rendered three times - for the check below, for the append/WAL
         // text and again for the index hooks - and on a table with a 2048-dim
         // vector that is three passes over 4096 floats per row (the profile put
-        // 40% of an insert in the first of them alone).
+        // 40% of an insert in the first of them alone). Embedding columns keep
+        // an empty placeholder: their values are validated/encoded from the
+        // `Literal` bytes directly and indexed from `IndexRows`.
         let cells: Vec<Vec<String>> = rows
             .iter()
-            .map(|row| row.iter().map(|cell| cell.to_slt_string()).collect())
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        if embedding_columns.get(i).copied().unwrap_or(false) {
+                            String::new()
+                        } else {
+                            cell.to_slt_string()
+                        }
+                    })
+                    .collect()
+            })
             .collect();
         // tensor-like values must match the declared dimension, and
         // sparse values must be in range
-        for row in &cells {
-            for (i, cell) in row.iter().enumerate() {
+        for (r, row) in rows.iter().enumerate() {
+            for (i, lit) in row.iter().enumerate() {
                 if let Some(t) = types.get(i) {
-                    validate_insert_value(t, cell.trim())?;
+                    if embedding_columns.get(i).copied().unwrap_or(false) {
+                        validate_insert_embedding_literal(t, lit)?;
+                    } else if let Some(cell) = cells.get(r).and_then(|row| row.get(i)) {
+                        validate_insert_value(t, cell.trim())?;
+                    }
                 }
             }
         }
@@ -898,14 +952,17 @@ impl Engine {
         // the commit: the typed WAL and the append buffer must see the same
         // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
         // legacy literal path unchanged.
+        let uses_text_wal = types
+            .iter()
+            .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
         let canonical_values: Option<Arc<Vec<Vec<Value>>>> =
-            if crate::engine::state::typed_wal_canonical_types(&types) {
+            if crate::engine::state::typed_wal_canonical_types(&types) || uses_text_wal {
                 Some(Arc::new(crate::engine::state::literal_rows_to_values(
                     &rows,
                     &cells,
                     &types,
                     &meta.defaults,
-                )))
+                )?))
             } else {
                 None
             };
@@ -956,32 +1013,35 @@ impl Engine {
         // command replay cannot decode (`append_rows` needs row *n*); fall back
         // to the text record in that case rather than write such a frame.
         let typed = if let Some(values) = canonical_values.as_ref() {
-            let literals: Vec<Vec<Literal>> = values
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|v| crate::engine::state::value_to_literal(v.clone()))
-                        .collect()
-                })
-                .collect();
-            let block = if literals.len() >= 16 {
-                let literals_bg = Arc::new(literals);
-                let literals_b = Arc::clone(&literals_bg);
+            let rows_len = values.len();
+            let block = if rows_len >= 16 {
+                let values_bg = Arc::clone(values);
+                let values_b = Arc::clone(&values_bg);
                 let types_bg = types.clone();
-                // `typed_append_block` is a pure-CPU leaf: it reads only the rows
-                // and the declared types, so it needs neither the session nor
-                // `read_ts` that `scheduler().spawn_blocking` would carry over.
+                // `typed_append_block_values` is a pure-CPU leaf: it reads only
+                // the rows and declared types, so it needs no session or read_ts.
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
                 )]
-                let handle =
-                    tokio::task::spawn_blocking(move || typed_append_block(&literals_b, &types_bg));
-                handle
-                    .await
-                    .unwrap_or_else(|_| typed_append_block(&literals_bg, &types))
+                let handle = tokio::task::spawn_blocking(move || {
+                    if uses_text_wal {
+                        crate::engine::state::text_columns_wal_block(&values_b, &types_bg)
+                    } else {
+                        typed_append_block_values(&values_b, &types_bg)
+                    }
+                });
+                handle.await.unwrap_or_else(|_| {
+                    if uses_text_wal {
+                        crate::engine::state::text_columns_wal_block(&values_bg, &types)
+                    } else {
+                        typed_append_block_values(&values_bg, &types)
+                    }
+                })
+            } else if uses_text_wal {
+                crate::engine::state::text_columns_wal_block(values, &types)
             } else {
-                typed_append_block(&literals, &types)
+                typed_append_block_values(values, &types)
             };
             #[cfg(test)]
             let block = if self
@@ -2334,7 +2394,12 @@ impl Engine {
     ///
     /// Rows are grouped by segment (a graph is per `(index, segment)`) and each
     /// group is one `insert_batch`, which is what carries the bucket fan-out.
-    pub(crate) async fn note_hnsw_insert_batch(&self, table: &str, rows: &[(usize, &[String])]) {
+    pub(crate) async fn note_hnsw_insert_batch(
+        &self,
+        table: &str,
+        rows: &[(usize, &[String])],
+        values: Option<&IndexRows>,
+    ) {
         if rows.is_empty() {
             return;
         }
@@ -2363,8 +2428,13 @@ impl Engine {
                     .iter()
                     .filter_map(|at| {
                         let (seq, cells) = rows[*at];
-                        let text = cells.get(ci)?;
-                        let v: Vec<f32> = parse_vec_str(text).iter().map(|x| *x as f32).collect();
+                        let v = match values {
+                            Some(values) => values.embedding_f32(*at, ci)?,
+                            None => {
+                                let text = cells.get(ci)?;
+                                parse_vec_str(text).into_iter().map(|x| x as f32).collect()
+                            }
+                        };
                         (v.len() == dims).then_some((seq as u64, v))
                     })
                     .collect();
@@ -2392,6 +2462,17 @@ impl Engine {
     /// Feeds a row into the IVF memory segment (rows written since the last
     /// mirror dump), the reference's in-memory IVF form.
     pub(crate) fn note_ivf_insert(&self, table: &str, seq: u64, cells: &[String]) {
+        self.note_ivf_insert_row(table, seq, cells, None, 0);
+    }
+
+    fn note_ivf_insert_row(
+        &self,
+        table: &str,
+        seq: u64,
+        cells: &[String],
+        values: Option<&IndexRows>,
+        row: usize,
+    ) {
         let tkey = self.table_key(table);
         if self
             .tables
@@ -2421,8 +2502,15 @@ impl Engine {
             let Some(ci) = schema.iter().position(|c| c == column) else {
                 continue;
             };
-            let Some(text) = cells.get(ci) else { continue };
-            let v: Vec<f32> = parse_vec_str(text).iter().map(|x| *x as f32).collect();
+            let v: Vec<f32> = if let Some(values) = values {
+                match values.embedding_f32(row, ci) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                let Some(text) = cells.get(ci) else { continue };
+                parse_vec_str(text).iter().map(|x| *x as f32).collect()
+            };
             let dims = types.get(ci).and_then(|t| type_dim(t)).unwrap_or(0);
             if !v.is_empty() && (dims == 0 || v.len() == dims) {
                 rows.push((seq, v));
@@ -2969,7 +3057,8 @@ impl Engine {
             }
             self.update_text_indexes_batch_async(index_table, &batch, &schema, prepared.as_mut())
                 .await;
-            self.note_hnsw_insert_batch(index_table, &batch).await;
+            self.note_hnsw_insert_batch(index_table, &batch, Some(rows))
+                .await;
             let has_ivf = {
                 let tkey = self.table_key(index_table);
                 self.tables
@@ -2979,8 +3068,8 @@ impl Engine {
                     .is_some_and(|e| !e.ivf_mem.is_empty())
             };
             if has_ivf {
-                for (seq, texts) in &batch {
-                    self.note_ivf_insert(index_table, *seq as u64, texts);
+                for (k, (seq, texts)) in batch.iter().enumerate() {
+                    self.note_ivf_insert_row(index_table, *seq as u64, texts, Some(rows), k);
                 }
             }
             // C++ `AppendMemIndex`: a segment that reached
@@ -3559,7 +3648,7 @@ impl Engine {
                 continue;
             }
             let first = block_base - base + done;
-            let rows: Vec<(usize, crate::blocks::RowCells<'_>)> = (0..capacity)
+            let rows: Vec<(usize, crate::blocks::RowCells<'static>)> = (0..capacity)
                 .filter_map(|slot| {
                     let seq = block_base + slot;
                     let slot_bytes = slots.get(first + slot)?.clone()?;
@@ -3583,7 +3672,7 @@ impl Engine {
                     }
                 }
             }
-            self.write_import_block(table, root, segment, block, &rows)
+            self.write_import_block(table, root, segment, block, rows)
                 .await?;
             let mut tables = self.tables.lock().unwrap();
             tables
@@ -3610,7 +3699,7 @@ impl Engine {
     pub(crate) async fn stage_import_blocks(
         &self,
         table: &str,
-        rows: &[(usize, Vec<Value>)],
+        rows: Vec<(usize, Vec<Value>)>,
         root: &std::path::Path,
     ) -> Result<()> {
         if rows.is_empty() {
@@ -3619,13 +3708,13 @@ impl Engine {
         // The COPY reader hands us block-aligned batches. The statement's
         // final batch can fill a prefix of its last block.
         type BlockKey = (u32, u16);
-        type BlockRows<'a> = Vec<(usize, &'a Vec<Value>)>;
-        let mut by_block: std::collections::BTreeMap<BlockKey, BlockRows<'_>> = Default::default();
+        let mut by_block: std::collections::BTreeMap<BlockKey, Vec<(usize, Vec<Value>)>> =
+            Default::default();
         for (seq, values) in rows {
             by_block
-                .entry(crate::blocks::block_of(*seq))
+                .entry(crate::blocks::block_of(seq))
                 .or_default()
-                .push((*seq, values));
+                .push((seq, values));
         }
         let capacity = storage::definition::format::DEFAULT_BLOCK_CAPACITY;
         let types = self.column_types(table)?;
@@ -3648,17 +3737,14 @@ impl Engine {
             for (_, values) in &chunk {
                 filter.add_row(values);
             }
-            self.write_import_block(
-                table,
-                root,
-                segment,
-                block,
-                &chunk
-                    .iter()
-                    .map(|(seq, values)| (*seq, crate::blocks::RowCells::Borrowed(values)))
-                    .collect::<Vec<_>>(),
-            )
-            .await?;
+            let row_ids: Vec<usize> = chunk.iter().map(|(seq, _)| *seq).collect();
+            let row_count = chunk.len();
+            let staged_rows: Vec<(usize, crate::blocks::RowCells<'static>)> = chunk
+                .into_iter()
+                .map(|(seq, values)| (seq, crate::blocks::RowCells::Owned(values)))
+                .collect();
+            self.write_import_block(table, root, segment, block, staged_rows)
+                .await?;
             let mut tables = self.tables.lock().unwrap();
             tables
                 .entry(self.table_key(table))
@@ -3667,11 +3753,11 @@ impl Engine {
                 .insert(
                     (segment, block),
                     crate::blocks::StagedImportBlock {
-                        rows: chunk.len(),
+                        rows: row_count,
                         filter,
                     },
                 );
-            written.extend(chunk.iter().map(|(seq, _)| *seq));
+            written.extend(row_ids);
         }
         if !written.is_empty() {
             self.discard_buffered_rows(table, &written);

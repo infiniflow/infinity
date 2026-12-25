@@ -226,6 +226,7 @@ enum Kind {
     Float64,
     Bool,
     Utf8,
+    Embedding,
 }
 
 /// The bitmap of a column that has no cells yet.
@@ -271,6 +272,27 @@ pub enum ColumnData {
         text: Utf8Column,
         valid: Bitmap,
     },
+    /// Raw embedding cells, fixed width per row, packed exactly as the stored
+    /// column (or the C++ `ColumnVector`): no decimal text is materialised
+    /// while the result is built or sent over Thrift.
+    Embedding {
+        dimension: usize,
+        element_type: i32,
+        data: Vec<u8>,
+        valid: Bitmap,
+    },
+}
+
+/// Bytes of one stored embedding cell for `(dimension, element_type)`.
+pub fn embedding_row_width(dimension: usize, element_type: i32) -> usize {
+    match element_type {
+        0 => dimension.div_ceil(8),
+        1 | 2 => dimension,
+        3 | 8 | 9 => dimension * 2,
+        4 | 6 => dimension * 4,
+        5 | 7 => dimension * 8,
+        _ => dimension * 4,
+    }
 }
 
 impl ColumnData {
@@ -284,6 +306,7 @@ impl ColumnData {
             ColumnData::Utf8 { text, .. } => {
                 text.data.capacity() + text.offsets.capacity() * size_of::<u32>()
             }
+            ColumnData::Embedding { data, .. } => data.capacity(),
         };
         values + self.valid().words.capacity() * size_of::<u64>()
     }
@@ -291,6 +314,14 @@ impl ColumnData {
     /// An empty buffer for a declared column type. Unknown and var-length types
     /// are text, which is how the wire carries them.
     pub fn new(declared: &str) -> Self {
+        if let Some((dimension, element_type)) = crate::blocks::embedding_shape(declared) {
+            return ColumnData::Embedding {
+                dimension,
+                element_type,
+                data: Vec::new(),
+                valid: Bitmap::new(),
+            };
+        }
         match declared_base(declared).as_str() {
             "BOOL" | "BOOLEAN" => ColumnData::Bool {
                 values: Vec::new(),
@@ -377,6 +408,16 @@ impl ColumnData {
                 text: Utf8Column::default(),
                 valid: Bitmap::new(),
             },
+            ColumnData::Embedding {
+                dimension,
+                element_type,
+                ..
+            } => ColumnData::Embedding {
+                dimension: *dimension,
+                element_type: *element_type,
+                data: Vec::new(),
+                valid: Bitmap::new(),
+            },
         }
     }
 
@@ -394,6 +435,7 @@ impl ColumnData {
             ColumnData::Float64 { .. } => Kind::Float64,
             ColumnData::Bool { .. } => Kind::Bool,
             ColumnData::Utf8 { .. } => Kind::Utf8,
+            ColumnData::Embedding { .. } => Kind::Embedding,
         }
     }
 
@@ -405,6 +447,15 @@ impl ColumnData {
             ColumnData::Float64 { values, .. } => values.len(),
             ColumnData::Bool { values, .. } => values.len(),
             ColumnData::Utf8 { text, .. } => text.len(),
+            ColumnData::Embedding {
+                dimension,
+                element_type,
+                data,
+                ..
+            } => {
+                let width = embedding_row_width(*dimension, *element_type);
+                data.len().checked_div(width).unwrap_or(0)
+            }
         }
     }
 
@@ -421,6 +472,7 @@ impl ColumnData {
             ColumnData::Float64 { valid, .. } => valid,
             ColumnData::Bool { valid, .. } => valid,
             ColumnData::Utf8 { valid, .. } => valid,
+            ColumnData::Embedding { valid, .. } => valid,
         }
     }
 
@@ -455,6 +507,16 @@ impl ColumnData {
                     text: Utf8Column::default(),
                     valid: Bitmap::new(),
                 },
+                Value::Embedding {
+                    dimension,
+                    element_type,
+                    ..
+                } => ColumnData::Embedding {
+                    dimension: *dimension,
+                    element_type: *element_type,
+                    data: Vec::new(),
+                    valid: Bitmap::new(),
+                },
             };
             for _ in 0..nulls {
                 column.push_null();
@@ -467,6 +529,119 @@ impl ColumnData {
             Value::Float(f) => self.push_float(*f),
             Value::Bool(b) => self.push_bool(*b),
             Value::Str(s) => self.push_text(s.clone()),
+            Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            } => self.push_embedding(*dimension, *element_type, bytes),
+        }
+    }
+
+    pub(crate) fn push_embedding(&mut self, dimension: usize, element_type: i32, bytes: &[u8]) {
+        match self {
+            ColumnData::Embedding {
+                dimension: d,
+                element_type: e,
+                data,
+                valid,
+            } if *d == dimension && *e == element_type => {
+                let width = embedding_row_width(dimension, element_type);
+                if bytes.len() == width {
+                    data.extend_from_slice(bytes);
+                } else {
+                    data.resize(data.len() + width, 0);
+                }
+                valid.push(true);
+            }
+            ColumnData::Embedding {
+                dimension: d,
+                element_type: e,
+                data,
+                valid,
+            } => {
+                // A mixed embedding shape falls back to text rather than
+                // corrupting the fixed-width buffer.
+                let rows = valid.len();
+                let old_width = embedding_row_width(*d, *e);
+                let mut text = Utf8Column::default();
+                let mut new_valid = Bitmap::new();
+                for i in 0..rows {
+                    if valid.get(i) {
+                        let at = i * old_width;
+                        let cell = data.get(at..at + old_width).unwrap_or(&[]);
+                        let value = Value::Embedding {
+                            dimension: *d,
+                            element_type: *e,
+                            bytes: cell.to_vec(),
+                        };
+                        text.push(&value.to_slt_string());
+                    } else {
+                        text.push("");
+                    }
+                    new_valid.push(valid.get(i));
+                }
+                *self = ColumnData::Utf8 {
+                    text,
+                    valid: new_valid,
+                };
+                self.push_text(
+                    Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes: bytes.to_vec(),
+                    }
+                    .to_slt_string(),
+                );
+            }
+            ColumnData::Empty { .. } => {
+                let nulls = self.len();
+                *self = ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    data: Vec::new(),
+                    valid: Bitmap::new(),
+                };
+                for _ in 0..nulls {
+                    self.push_null();
+                }
+                self.push_embedding(dimension, element_type, bytes);
+            }
+            ColumnData::Utf8 { text, valid } => {
+                // A buffer built from the declared schema starts as `Utf8`;
+                // leading NULLs must not turn the whole column into text.
+                let rows = text.len();
+                let all_null = (0..rows).all(|i| !valid.get(i));
+                if all_null {
+                    let width = embedding_row_width(dimension, element_type);
+                    *self = ColumnData::Embedding {
+                        dimension,
+                        element_type,
+                        data: vec![0u8; width.saturating_mul(rows)],
+                        valid: valid.clone(),
+                    };
+                    self.push_embedding(dimension, element_type, bytes);
+                } else {
+                    self.push_text(
+                        Value::Embedding {
+                            dimension,
+                            element_type,
+                            bytes: bytes.to_vec(),
+                        }
+                        .to_slt_string(),
+                    );
+                }
+            }
+            _ => {
+                self.widen_to_text();
+                self.push_text(
+                    Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes: bytes.to_vec(),
+                    }
+                    .to_slt_string(),
+                );
+            }
         }
     }
 
@@ -475,6 +650,11 @@ impl ColumnData {
     pub fn push_value_owned(&mut self, value: Value) {
         match value {
             Value::Str(cell) => self.push_text(cell),
+            Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            } => self.push_embedding(dimension, element_type, &bytes),
             other => self.push_value(&other),
         }
     }
@@ -503,6 +683,16 @@ impl ColumnData {
             }
             ColumnData::Utf8 { text, valid } => {
                 text.push("");
+                valid.push(false);
+            }
+            ColumnData::Embedding {
+                dimension,
+                element_type,
+                data,
+                valid,
+            } => {
+                let width = embedding_row_width(*dimension, *element_type);
+                data.resize(data.len() + width, 0);
                 valid.push(false);
             }
         }
@@ -539,6 +729,10 @@ impl ColumnData {
                 self.push_text(Value::Int(i).to_slt_string());
                 return;
             }
+            ColumnData::Embedding { .. } => {
+                self.push_text(Value::Int(i).to_slt_string());
+                return;
+            }
             // An empty column adopts a type on its first value; `widen_to_int64`
             // below does that and keeps the nulls it already counted.
             ColumnData::Empty { .. } => {}
@@ -565,6 +759,10 @@ impl ColumnData {
                 };
             }
             ColumnData::Utf8 { .. } => {
+                self.push_text(Value::Float(f).to_slt_string());
+                return;
+            }
+            ColumnData::Embedding { .. } => {
                 self.push_text(Value::Float(f).to_slt_string());
                 return;
             }
@@ -599,6 +797,7 @@ impl ColumnData {
                 self.push_bool(b);
             }
             ColumnData::Utf8 { .. } => self.push_text(b.to_string()),
+            ColumnData::Embedding { .. } => self.push_text(b.to_string()),
         }
     }
 
@@ -643,6 +842,7 @@ impl ColumnData {
             ColumnData::Float64 { valid, .. } => valid,
             ColumnData::Bool { valid, .. } => valid,
             ColumnData::Utf8 { valid, .. } => valid,
+            ColumnData::Embedding { valid, .. } => valid,
         }
     }
 
@@ -723,6 +923,24 @@ impl ColumnData {
                     Value::Str(text.get(i).to_string())
                 } else {
                     Value::Null
+                }
+            }
+            ColumnData::Embedding {
+                dimension,
+                element_type,
+                data,
+                ..
+            } => {
+                let width = embedding_row_width(*dimension, *element_type);
+                let at = i.saturating_mul(width);
+                if width == 0 || at + width > data.len() {
+                    Value::Null
+                } else {
+                    Value::Embedding {
+                        dimension: *dimension,
+                        element_type: *element_type,
+                        bytes: data[at..at + width].to_vec(),
+                    }
                 }
             }
         }
@@ -818,6 +1036,7 @@ impl ColumnData {
             }
             // No type yet: nothing to compare against (the first push decides).
             ColumnData::Empty { .. } => None,
+            ColumnData::Embedding { .. } => None,
         }
     }
 
@@ -885,6 +1104,27 @@ impl ColumnData {
                 text.retain(keep);
                 valid.retain(keep);
             }
+            ColumnData::Embedding {
+                dimension,
+                element_type,
+                data,
+                valid,
+            } => {
+                let width = embedding_row_width(*dimension, *element_type);
+                let mut next = Vec::with_capacity(data.len());
+                for i in 0..valid.len() {
+                    if keep.get(i).copied().unwrap_or(false) {
+                        let at = i * width;
+                        if let Some(row) = data.get(at..at + width) {
+                            next.extend_from_slice(row);
+                        } else {
+                            next.resize(next.len() + width, 0);
+                        }
+                    }
+                }
+                *data = next;
+                valid.retain(keep);
+            }
         }
     }
 
@@ -913,12 +1153,50 @@ impl ColumnData {
                 text: text.permute(order),
                 valid,
             },
+            ColumnData::Embedding {
+                dimension,
+                element_type,
+                data,
+                ..
+            } => {
+                let width = embedding_row_width(*dimension, *element_type);
+                let mut next = Vec::with_capacity(order.len() * width);
+                for i in order {
+                    let at = i * width;
+                    if let Some(row) = data.get(at..at + width) {
+                        next.extend_from_slice(row);
+                    } else {
+                        next.resize(next.len() + width, 0);
+                    }
+                }
+                ColumnData::Embedding {
+                    dimension: *dimension,
+                    element_type: *element_type,
+                    data: next,
+                    valid,
+                }
+            }
         }
     }
 
     /// Appends every cell of `other` (the same column of a later block).
     pub fn append(&mut self, other: &ColumnData) {
-        if self.kind() != other.kind() {
+        let incompatible_shape = match (&*self, other) {
+            (
+                ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    ..
+                },
+                ColumnData::Embedding {
+                    dimension: other_dimension,
+                    element_type: other_element_type,
+                    ..
+                },
+            ) => dimension != other_dimension || element_type != other_element_type,
+            _ => false,
+        };
+        if self.kind() != other.kind() || incompatible_shape {
             // The two blocks disagree about the column; widening keeps the
             // values instead of dropping them.
             for i in 0..other.len() {
@@ -988,6 +1266,25 @@ impl ColumnData {
             ) => {
                 for i in 0..other_text.len() {
                     text.push(other_text.get(i));
+                    valid.push(other_valid.get(i));
+                }
+            }
+            (
+                ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    data,
+                    valid,
+                },
+                ColumnData::Embedding {
+                    dimension: other_dimension,
+                    element_type: other_element_type,
+                    data: other_data,
+                    valid: other_valid,
+                },
+            ) if dimension == other_dimension && element_type == other_element_type => {
+                data.extend_from_slice(other_data);
+                for i in 0..other_valid.len() {
                     valid.push(other_valid.get(i));
                 }
             }
@@ -1092,7 +1389,20 @@ impl Batch {
                     .max()
             })
             .sum::<usize>();
-        text + self.width() * size_of::<Value>()
+        let embedding = self
+            .data
+            .iter()
+            .filter_map(|column| match column {
+                ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    ..
+                } => Some(embedding_row_width(*dimension, *element_type)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        text + embedding + self.width() * size_of::<Value>()
     }
 
     /// Appends one row; the block grows a column when the row is wider.
@@ -1216,6 +1526,8 @@ pub(crate) fn column_for_rows(rows: &[Vec<Value>], c: usize) -> ColumnData {
     let mut bools = true;
     let mut exact = true;
     let mut any = false;
+    let mut embedding: Option<(usize, i32)> = None;
+    let mut has_non_embedding = false;
     for cell in rows.iter().filter_map(|row| row.get(c)) {
         match cell {
             Value::Null => {}
@@ -1223,13 +1535,18 @@ pub(crate) fn column_for_rows(rows: &[Vec<Value>], c: usize) -> ColumnData {
                 text = true;
                 bools = false;
                 any = true;
+                has_non_embedding = true;
             }
             Value::Float(_) => {
                 float = true;
                 bools = false;
                 any = true;
+                has_non_embedding = true;
             }
-            Value::Bool(_) => any = true,
+            Value::Bool(_) => {
+                any = true;
+                has_non_embedding = true;
+            }
             Value::Int(i) => {
                 // An integer and a float in one column force the column to
                 // `f64`, which holds `i` exactly only up to 2^53.
@@ -1238,6 +1555,20 @@ pub(crate) fn column_for_rows(rows: &[Vec<Value>], c: usize) -> ColumnData {
                 }
                 bools = false;
                 any = true;
+                has_non_embedding = true;
+            }
+            Value::Embedding {
+                dimension,
+                element_type,
+                ..
+            } => {
+                any = true;
+                bools = false;
+                match embedding {
+                    None => embedding = Some((*dimension, *element_type)),
+                    Some((d, e)) if d == *dimension && e == *element_type => {}
+                    Some(_) => text = true,
+                }
             }
         }
         if text {
@@ -1245,6 +1576,20 @@ pub(crate) fn column_for_rows(rows: &[Vec<Value>], c: usize) -> ColumnData {
         }
     }
     if text {
+        return ColumnData::Utf8 {
+            text: Utf8Column::default(),
+            valid: Bitmap::new(),
+        };
+    }
+    if let Some((dimension, element_type)) = embedding {
+        if !has_non_embedding {
+            return ColumnData::Embedding {
+                dimension,
+                element_type,
+                data: Vec::new(),
+                valid: Bitmap::new(),
+            };
+        }
         return ColumnData::Utf8 {
             text: Utf8Column::default(),
             valid: Bitmap::new(),
@@ -1462,5 +1807,82 @@ mod tests {
         assert_eq!(batch.rows(), vec![rows[0].clone(), rows[2].clone()]);
         batch.permute(&[1, 0]);
         assert_eq!(batch.rows(), vec![rows[2].clone(), rows[0].clone()]);
+    }
+
+    #[test]
+    fn embedding_columns_preserve_leading_nulls_and_shape() {
+        let mut column = ColumnData::new("EMBEDDING(FLOAT,2)");
+        assert!(matches!(column, ColumnData::Embedding { .. }));
+        column.push_null();
+        let bytes: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        column.push_value(&Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: bytes.clone(),
+        });
+        column.push_null();
+        assert_eq!(column.len(), 3);
+        assert_eq!(column.value_at(0), Value::Null);
+        assert_eq!(
+            column.value_at(1),
+            Value::Embedding {
+                dimension: 2,
+                element_type: 6,
+                bytes,
+            }
+        );
+        assert_eq!(column.value_at(2), Value::Null);
+
+        // A buffer that already holds only NULLs in text shape converts too.
+        let mut nulls = ColumnData::empty();
+        nulls.push_null();
+        let bytes: Vec<u8> = [3.0f32, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        nulls.push_value(&Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes,
+        });
+        assert!(matches!(nulls, ColumnData::Embedding { .. }));
+        assert_eq!(nulls.len(), 2);
+        assert_eq!(nulls.value_at(0), Value::Null);
+    }
+
+    #[test]
+    fn appending_embedding_columns_with_different_shapes_falls_back_to_text() {
+        let mut first = ColumnData::new("EMBEDDING(FLOAT,2)");
+        first.push_value(&Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        });
+        let mut second = ColumnData::new("EMBEDDING(FLOAT,3)");
+        second.push_value(&Value::Embedding {
+            dimension: 3,
+            element_type: 6,
+            bytes: [3.0f32, 4.0, 5.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        });
+        first.append(&second);
+        assert!(matches!(first, ColumnData::Utf8 { .. }));
+        assert_eq!(first.value_at(0), Value::Str("[1,2]".into()));
+        assert_eq!(first.value_at(1), Value::Str("[3,4,5]".into()));
+    }
+
+    #[test]
+    fn mixed_embedding_and_text_rows_fall_back_to_text() {
+        let embedding = Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        };
+        let batch = Batch::from_rows(vec![vec![embedding], vec![Value::Str("tail".into())]]);
+        assert!(matches!(batch.data[0], ColumnData::Utf8 { .. }));
+        assert_eq!(batch.data[0].value_at(0), Value::Str("[1,2]".into()));
+        assert_eq!(batch.data[0].value_at(1), Value::Str("tail".into()));
     }
 }

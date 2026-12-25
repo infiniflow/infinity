@@ -355,10 +355,17 @@ impl<'a> BlockCursor<'a> {
                 continue;
             }
             let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-            let Some(rows) = Engine::decode_rows_of_values(
+            let codebooks = self.engine.resolve_column_codebooks(
+                id.db_id,
+                id.table_id,
+                &self.meta.ids,
+                &self.meta.types,
+            )?;
+            let rows = match Engine::decode_rows_of_values(
                 &self.meta.ids,
                 &self.meta.types,
                 &self.types,
+                &codebooks,
                 id,
                 version,
                 block.as_ref(),
@@ -366,10 +373,14 @@ impl<'a> BlockCursor<'a> {
                 None,
                 Some(&wanted),
                 patch,
-            ) else {
-                crate::engine::pg_compat::materialization::check_active()?;
-                *complete = false;
-                continue;
+            ) {
+                Ok(rows) => rows,
+                Err(crate::blocks::engine::DecodeFailure::Undecodable) => {
+                    crate::engine::pg_compat::materialization::check_active()?;
+                    *complete = false;
+                    continue;
+                }
+                Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),
             };
             if rows.len() < wanted.len() {
                 *complete = false;
@@ -560,6 +571,18 @@ impl<'a> BlockCursor<'a> {
         }
         let db_id = self.engine.database_id_of(&self.table);
         let table_id = self.meta.id;
+        // The column's declared type carries its storage codec (`RAW` by
+        // default). Reranking reads the outline through that codec: a compact
+        // row decodes to `f32` once into `scratch`, and a raw `FLOAT` row is
+        // still borrowed in place.
+        let declared = self.meta.types.get(col).map(String::as_str).unwrap_or("");
+        let (_, _, elem) = tensor_shape(declared).unwrap_or((14, dim, 6));
+        let codec =
+            storage::definition::multivector::codec_of_type_text(declared).unwrap_or_default();
+        let codebook = self
+            .engine
+            .column_codebook(&self.meta, db_id, col, declared)?;
+        let mut scratch: Vec<f32> = Vec::new();
         let mut answered: std::collections::HashSet<u64> =
             std::collections::HashSet::with_capacity(ids.len());
         for ((segment, block_id), rows) in by_block {
@@ -599,23 +622,31 @@ impl<'a> BlockCursor<'a> {
                 if count == 0 {
                     continue;
                 }
+                check_multivector_codebook(declared, Some(codec), count, codebook.as_deref())?;
                 materialization::reserve_elements::<&[f32]>(count)?;
-                let score = match storage::definition::fixed_f32::tensor_rows_f32(
-                    outline, offset, count, dim,
-                ) {
-                    Some(tokens) => storage::simd::maxsim_f32_rows(query, &tokens),
-                    None => {
-                        // A misaligned outline: decode instead of borrowing.
-                        materialization::reserve_elements::<Vec<f32>>(count)?;
-                        materialization::reserve_elements::<f32>(count.saturating_mul(dim))?;
-                        let Some(owned) = storage::definition::fixed_f32::copy_tensor_rows(
-                            outline, offset, count, dim,
-                        ) else {
-                            continue;
-                        };
-                        let tokens: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-                        storage::simd::maxsim_f32_rows(query, &tokens)
+                if !codec.is_raw() || elem != 6 {
+                    let needed = count.saturating_mul(dim);
+                    if needed > scratch.capacity() {
+                        // `score_row` clears and reuses `scratch`, so only the
+                        // capacity growth beyond the current buffer is a new
+                        // allocation to charge - not every decoded row.
+                        let growth = needed - scratch.capacity();
+                        materialization::reserve_elements::<f32>(growth)?;
+                        scratch.reserve(needed - scratch.len());
                     }
+                }
+                let Some(score) = storage::definition::multivector::score_row(
+                    query,
+                    outline,
+                    offset,
+                    count,
+                    dim,
+                    elem,
+                    codec,
+                    codebook.as_deref(),
+                    &mut scratch,
+                ) else {
+                    continue;
                 };
                 out.push((seq, score));
                 answered.insert(seq);
@@ -986,10 +1017,17 @@ impl<'a> BlockCursor<'a> {
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
         let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-        let Some(rows) = Engine::decode_rows_of_values(
+        let codebooks = self.engine.resolve_column_codebooks(
+            id.db_id,
+            id.table_id,
+            &self.meta.ids,
+            &self.meta.types,
+        )?;
+        let rows = match Engine::decode_rows_of_values(
             &self.meta.ids,
             &self.meta.types,
             &self.types,
+            &codebooks,
             id,
             version,
             block.as_ref(),
@@ -997,8 +1035,10 @@ impl<'a> BlockCursor<'a> {
             None,
             Some(&wanted),
             patch,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(rows) => rows,
+            Err(crate::blocks::engine::DecodeFailure::Undecodable) => return Ok(None),
+            Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),
         };
         let Some((_, cell_values)) = rows.first() else {
             return Ok(None);
@@ -1520,6 +1560,7 @@ mod tests {
         std::fs::remove_dir_all(&block_dir).unwrap();
         assert!(
             e.read_columns_batch_with_ids("default_db.strict_mask", &[0])
+                .unwrap()
                 .is_none(),
             "a failed block map must not answer a partial batch to the mask reader"
         );
@@ -2727,8 +2768,61 @@ mod tests {
     fn tensor_shape_parsing() {
         assert_eq!(tensor_shape("TENSOR(FLOAT,3)"), Some((11, 3, 6)));
         assert_eq!(tensor_shape("MULTIVECTOR(FLOAT,3)"), Some((14, 3, 6)));
+        assert_eq!(
+            tensor_shape("MULTIVECTOR(FLOAT,3) WITH (STORAGE=F16)"),
+            Some((14, 3, 6))
+        );
         assert_eq!(tensor_shape("TENSORARRAY(FLOAT,3)"), None);
         assert_eq!(tensor_shape("TENSOR(BIT,8)"), Some((11, 8, 0)));
+    }
+
+    #[tokio::test]
+    async fn compact_multivector_blocks_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE cm (id INT, v MULTIVECTOR(FLOAT,3) WITH (STORAGE = 'F16'));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO cm VALUES (1, [[1,2,3],[4,5,6]]);")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO cm VALUES (2, [[7,8,9]]);")
+            .await
+            .unwrap();
+        assert_eq!(engine.write_blocks("cm").await.unwrap(), 2);
+        let db_dir = dir.path().join("data").join("db_1");
+        let tbl_dir = std::fs::read_dir(&db_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("tbl_"))
+            })
+            .expect("table directory");
+        // `F16` stores two bytes per element: 3 tokens * 3 elements * 2.
+        let outline = std::fs::read(tbl_dir.join("seg_0/blk_0/col_1_out")).unwrap();
+        assert_eq!(outline.len(), 3 * 3 * 2);
+        let rows: Vec<Vec<String>> = engine
+            .read_blocks_pruned("cm", &[], &[])
+            .await
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|(_, cells)| cells)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                vec!["1".to_string(), "[[1,2,3],[4,5,6]]".to_string()],
+                vec!["2".to_string(), "[[7,8,9]]".to_string()],
+            ]
+        );
     }
 
     #[test]
@@ -3632,6 +3726,131 @@ mod tests {
                 vec!["2".to_string(), "[4,5,6]".to_string()],
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn select_embedding_column_returns_raw_bytes_not_text() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE v (id INT, e EMBEDDING(FLOAT,3));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO v VALUES (1, [1,2,3]), (2, [4,5,6]);")
+            .await
+            .unwrap();
+        let expected: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let check = |result: &QueryResult| {
+            let QueryResult::Rows { rows, .. } = result else {
+                panic!("expected rows");
+            };
+            let ColumnData::Embedding { data, .. } = &rows.data[1] else {
+                panic!("embedding column was materialised as text");
+            };
+            assert_eq!(data, &expected);
+            assert!(matches!(
+                rows.rows()[0][1],
+                expression::Value::Embedding {
+                    dimension: 3,
+                    element_type: 6,
+                    ..
+                }
+            ));
+            // Display still renders the C++ decimal form.
+            assert_eq!(rows.rows()[0][1].to_slt_string(), "[1,2,3]");
+        };
+
+        // Unsealed append buffer path.
+        let out = engine
+            .execute("SELECT id, e FROM v ORDER BY id;")
+            .await
+            .unwrap();
+        check(&out[0]);
+
+        // Block decode path.
+        assert_eq!(engine.write_blocks("v").await.unwrap(), 2);
+        let out = engine
+            .execute("SELECT id, e FROM v ORDER BY id;")
+            .await
+            .unwrap();
+        check(&out[0]);
+
+        // Plain projection fast path (`try_projection` -> `read_columns_batch`)
+        // must also keep the typed column buffer rather than widening to text.
+        let out = engine.execute("SELECT e FROM v;").await.unwrap();
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("expected rows");
+        };
+        let ColumnData::Embedding { data, .. } = &rows.data[0] else {
+            panic!("projection fast path materialised embedding as text");
+        };
+        assert_eq!(data, &expected);
+    }
+
+    #[tokio::test]
+    async fn inserted_embedding_cells_are_buffered_as_raw_bytes() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE v (id INT, e EMBEDDING(FLOAT,3));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO v VALUES (1, [1,2,3]);")
+            .await
+            .unwrap();
+        engine
+            .insert_literals(
+                "default_db.v",
+                None,
+                vec![
+                    vec![
+                        parser::Literal::Int(2),
+                        parser::Literal::Vector(vec![4.0, 5.0, 6.0]),
+                    ],
+                    vec![
+                        parser::Literal::Int(3),
+                        parser::Literal::Str("[7,8,9]".into()),
+                    ],
+                ],
+            )
+            .await
+            .unwrap();
+
+        let table = engine.qualified_table("v");
+        let key = engine.table_key(&table);
+        let ids = engine.table_schema_ids(&table).unwrap();
+        let tables = engine.tables.lock().unwrap();
+        let pending = &tables.get(&key).unwrap().pending_rows;
+        assert_eq!(pending.len(), 3);
+        let e_id = ids[1];
+        let mut seen = Vec::new();
+        for k in 0..pending.len() {
+            let cell = pending.cell(k, e_id).unwrap();
+            match cell.as_ref() {
+                Value::Embedding {
+                    dimension: 3,
+                    element_type: 6,
+                    bytes,
+                } => seen.push(bytes.clone()),
+                other => panic!("pending embedding was not raw bytes: {other:?}"),
+            }
+            assert!(pending.vector(e_id, pending.row_id(k)).is_none());
+        }
+        let row =
+            |values: [f32; 3]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        assert!(seen.contains(&row([1.0, 2.0, 3.0])));
+        assert!(seen.contains(&row([4.0, 5.0, 6.0])));
+        assert!(seen.contains(&row([7.0, 8.0, 9.0])));
     }
 
     /// `TENSOR(FLOAT,2)` rows `lo..hi`, three tokens each.

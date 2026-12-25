@@ -1004,7 +1004,7 @@ impl Engine {
             // would have taken is skipped. `slots` is indexed by batch position
             // while `published` is keyed by row id, and a run can span a segment
             // boundary, hence the `seq - base` hop.
-            self.stage_import_blocks(table, &published, &staging.root)
+            self.stage_import_blocks(table, published, &staging.root)
                 .await?;
             // Both hooks take a lock and allocate per row; on a table with no
             // secondary index or no text/vector index they find nothing eight
@@ -1054,7 +1054,8 @@ impl Engine {
                     .iter()
                     .map(|(seq, cells)| (*seq, cells.as_slice()))
                     .collect();
-                self.note_hnsw_insert_batch(table, &vector_batch).await;
+                self.note_hnsw_insert_batch(table, &vector_batch, None)
+                    .await;
                 for (seq, texts) in &texts_by_row {
                     self.note_ivf_insert(table, *seq as u64, texts);
                 }

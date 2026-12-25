@@ -48,15 +48,29 @@ pub(crate) struct StagedImportBlock {
     pub(crate) filter: crate::fast_rough_filter::Filters,
 }
 
+/// Why a block's cells could not be decoded.
+///
+/// `Undecodable` is the existing "the bytes do not match the declared layout"
+/// answer that a scan ends the walk on. `Codebook` is a fatal error - a
+/// non-empty `PQ`/`IVFPQ` row whose column codebook is missing or unreadable -
+/// that callers must propagate rather than render as NULL.
+pub(crate) enum DecodeFailure {
+    Undecodable,
+    Codebook(Error),
+}
+
 /// One block's share of a scan, after the version filter.
 ///
-/// The two failures are kept apart because the scan distinguishes them: a block
+/// The failures are kept apart because the scan distinguishes them: a block
 /// that will not *open* at the head of the table means the table has no blocks
 /// at all, while a block that opened but would not *decode* only ends the walk.
+/// A `Failed` carries an error (a missing/corrupt tensor codebook) that must
+/// not be swallowed as an empty block.
 pub(crate) enum BlockDecode {
     Rows(DecodedRows),
     OpenFailed,
     DecodeFailed,
+    Failed(Error),
 }
 
 /// The column ids a row with `ts` was written with, in schema order.
@@ -140,14 +154,12 @@ impl BufferedVectorCell {
         match self {
             Self::Typed(vector) => Ok(Some(vector)),
             Self::Stored(Value::Null) => Ok(None),
-            Self::Stored(Value::Str(text)) if bit => Ok(Some(
-                crate::parse_bit_leaves(&text)
-                    .into_iter()
-                    .flatten()
-                    .map(|bit| bit as f32)
-                    .collect(),
-            )),
-            Self::Stored(Value::Str(text)) => Ok(Some(crate::parse_vec_f32(&text))),
+            Self::Stored(value @ Value::Embedding { .. }) => {
+                let _ = bit;
+                crate::blocks::embedding_value_f32(&value)
+                    .map(Some)
+                    .ok_or(())
+            }
             Self::Stored(_) => Err(()),
         }
     }
@@ -171,7 +183,18 @@ impl RowCells<'_> {
     fn cell_slot(&self, col: usize) -> Option<&[u8]> {
         match self {
             RowCells::Slots(slots) => slots.get(col).and_then(|s| s.as_deref()),
-            _ => None,
+            RowCells::Borrowed(values) => match values.get(col) {
+                Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            RowCells::Owned(values) => match values.get(col) {
+                Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            RowCells::BorrowedTyped { values, .. } => match values.get(col) {
+                Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                _ => None,
+            },
         }
     }
 
@@ -345,6 +368,9 @@ fn is_id_ordered(rows: &[(usize, Vec<Value>)]) -> bool {
 /// the index, and the row each document came from (in document order).
 type PlaidChunkBuild = (u32, usize, PlaidIndex, Vec<u64>);
 
+/// The cells of one block, in row order, as the block reader renders them.
+type BlockCellRows = Vec<(usize, Vec<String>)>;
+
 /// What a document walk asks for after handing one document to its callback.
 ///
 /// [`Engine::for_each_tensor_doc`] calls the callback with a document borrowed
@@ -407,6 +433,210 @@ impl Engine {
         } else {
             format!("{}.{}", self.current_db.lock().unwrap(), table)
         }
+    }
+
+    /// Where a column's trained `PQ`/`IVFPQ` codebook lives.
+    pub(crate) fn multivector_codebook_path(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+    ) -> PathBuf {
+        self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{table_id}/multivector_col_{column_id}.codebook"
+        ))
+    }
+
+    /// Reads a trained multivector codebook, through the per-engine cache.
+    ///
+    /// `Ok(None)` means the sidecar has not been written yet (the column has
+    /// never been checkpointed); a present file whose header disagrees with the
+    /// column type is an error rather than a silent fallback.
+    pub(crate) fn load_multivector_codebook(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+        codec: storage::definition::multivector::MultiVectorCodec,
+        dim: usize,
+    ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
+        if !codec.is_pq() {
+            return Ok(None);
+        }
+        let key = (db_id, table_id, column_id);
+        if let Some(cached) = self
+            .multivector_codebooks
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|cached| cached.matches(codec, dim))
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+        let path = self.multivector_codebook_path(db_id, table_id, column_id);
+        let bytes = match storage::chunk_store::read_file(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        let codebook = storage::definition::multivector::MultiVectorCodebook::from_codebook_bytes(
+            &bytes, codec, dim,
+        )?;
+        let codebook = Arc::new(codebook);
+        self.multivector_codebooks
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&codebook));
+        Ok(Some(codebook))
+    }
+
+    fn save_multivector_codebook(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+        codebook: Arc<storage::definition::multivector::MultiVectorCodebook>,
+    ) -> Result<()> {
+        let path = self.multivector_codebook_path(db_id, table_id, column_id);
+        if let Some(parent) = path.parent() {
+            storage::definition::format::create_dir_all_synced(parent)
+                .map_err(|e| Error::io(parent, e))?;
+        }
+        let bytes = codebook.codebook_bytes(codebook.dim as usize)?;
+        storage::chunk_store::write_file(&path, &bytes).map_err(|e| Error::io(&path, e))?;
+        self.multivector_codebooks
+            .lock()
+            .unwrap()
+            .insert((db_id, table_id, column_id), codebook);
+        Ok(())
+    }
+
+    /// Loads every column's trained codebook for a block encode/decode pass.
+    pub(crate) fn resolve_column_codebooks(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        ids: &[u64],
+        types: &[String],
+    ) -> Result<Vec<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>>> {
+        let mut out = Vec::with_capacity(types.len());
+        for (col, type_text) in types.iter().enumerate() {
+            if !type_text
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("MULTIVECTOR")
+            {
+                out.push(None);
+                continue;
+            }
+            let codec = storage::definition::multivector::codec_of_type_text(type_text)?;
+            if !codec.is_pq() {
+                out.push(None);
+                continue;
+            }
+            let dim = tensor_shape(type_text).map(|(_, dim, _)| dim).unwrap_or(0);
+            codec.validate_for_dim(dim)?;
+            let column_id = ids.get(col).copied().unwrap_or(col as u64);
+            out.push(self.load_multivector_codebook(db_id, table_id, column_id, codec, dim)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the cached codebook for one column, if the column is a trained
+    /// multivector column. Used by the single-column fast paths.
+    pub(crate) fn column_codebook(
+        &self,
+        meta: &catalog::TableMeta,
+        db_id: u64,
+        col: usize,
+        type_text: &str,
+    ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
+        if !type_text
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("MULTIVECTOR")
+        {
+            return Ok(None);
+        }
+        let codec = storage::definition::multivector::codec_of_type_text(type_text)?;
+        if !codec.is_pq() {
+            return Ok(None);
+        }
+        let dim = tensor_shape(type_text).map(|(_, dim, _)| dim).unwrap_or(0);
+        codec.validate_for_dim(dim)?;
+        let column_id = meta.ids.get(col).copied().unwrap_or(col as u64);
+        self.load_multivector_codebook(db_id, meta.id, column_id, codec, dim)
+    }
+
+    /// Loads a column's codebook, or trains and persists one from the rows
+    /// being encoded when this is the column's first block.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_column_codebook<S: CellSource>(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        column_id: u64,
+        col: usize,
+        codec: storage::definition::multivector::MultiVectorCodec,
+        dim: usize,
+        rows: &S,
+        row_count: usize,
+    ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
+        if !codec.is_pq() {
+            return Ok(None);
+        }
+        let key = (db_id, table_id, column_id);
+        // Serialize every writer that could create this column's sidecar. A
+        // checkpoint and a COPY do not otherwise exclude each other, and two
+        // trainers would race the same `.codebook` path with different
+        // codebooks. Re-check the cache/sidecar after taking the exclusion: the
+        // writer we waited behind may already have trained and saved one.
+        let gate = self
+            .multivector_codebook_locks
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone();
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(codebook) =
+            self.load_multivector_codebook(db_id, table_id, column_id, codec, dim)?
+        {
+            return Ok(Some(codebook));
+        }
+        let limit = codec.training_sample_limit(dim);
+        let mut samples: Vec<Vec<f32>> = Vec::new();
+        for row in 0..row_count {
+            if samples.len() >= limit {
+                break;
+            }
+            if rows.slot(row, col).is_some() {
+                continue;
+            }
+            let text = rows.cell(row, col);
+            if text.eq_ignore_ascii_case("null") {
+                continue;
+            }
+            for vector in storage::definition::format::parse_nested_f64(text.as_ref()) {
+                if samples.len() >= limit {
+                    break;
+                }
+                let mut token = Vec::with_capacity(dim);
+                for k in 0..dim {
+                    token.push(vector.get(k).copied().unwrap_or(0.0) as f32);
+                }
+                samples.push(token);
+            }
+        }
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        let codebook = Arc::new(
+            storage::definition::multivector::MultiVectorCodebook::train(codec, dim, &samples)?,
+        );
+        self.save_multivector_codebook(db_id, table_id, column_id, Arc::clone(&codebook))?;
+        Ok(Some(codebook))
     }
 
     /// The rows a mirror rewrite should write, in row-id order.
@@ -494,10 +724,17 @@ impl Engine {
                     // holds up to `fold_ts`: the cell is written into the file
                     // so the journal entry can be dropped. Cells newer than the
                     // watermark stay in the journal and are overlaid by readers.
-                    let decoded = Self::decode_rows_of_values(
+                    let codebooks = self.resolve_column_codebooks(
+                        id.db_id,
+                        id.table_id,
+                        &meta.ids,
+                        &meta.types,
+                    )?;
+                    let decoded = match Self::decode_rows_of_values(
                         &meta.ids,
                         &meta.types,
                         types,
+                        &codebooks,
                         id,
                         block.version(),
                         block.as_ref(),
@@ -505,12 +742,16 @@ impl Engine {
                         None,
                         None,
                         fold_patch,
-                    );
-                    decoded.ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "table '{table}': block {segment_id}.{block_index} could not be decoded"
-                        ))
-                    })?
+                    ) {
+                        Ok(rows) => rows,
+                        Err(DecodeFailure::Codebook(error)) => return Err(error),
+                        Err(DecodeFailure::Undecodable) => {
+                            return Err(Error::Invalid(format!(
+                                "table '{table}': block {segment_id}.{block_index} could not be decoded"
+                            )))
+                        }
+                    };
+                    decoded
                 }
                 Err(error) if version_file.exists() => {
                     return Err(Error::Storage(format!(
@@ -811,7 +1052,28 @@ impl Engine {
         root: &std::path::Path,
         segment_id: u32,
         block_id: u16,
-        rows: &[(usize, RowCells<'_>)],
+        rows: Vec<(usize, RowCells<'static>)>,
+    ) -> Result<()> {
+        // Encoding a block (including training a PQ/IVFPQ codebook on the
+        // column's first block) is CPU and file I/O, so the whole write runs on
+        // the blocking pool rather than on the COPY/import worker.
+        let engine = self.clone_owned();
+        let table = table.to_string();
+        let root = root.to_path_buf();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                engine.write_import_block_sync(&table, &root, segment_id, block_id, &rows)
+            })
+            .await
+    }
+
+    fn write_import_block_sync(
+        &self,
+        table: &str,
+        root: &std::path::Path,
+        segment_id: u32,
+        block_id: u16,
+        rows: &[(usize, RowCells<'static>)],
     ) -> Result<()> {
         let table = self.qualified_table(table);
         let meta = self
@@ -841,7 +1103,10 @@ impl Engine {
             .collect::<Result<_>>()?;
         // An import block's bitmap covers exactly its rows, as the reference's
         // imported `DataBlock` does (`ColumnBody::build_with`'s import rule).
+        let db_id = self.database_id_of(&table);
         let columns = self.encode_block_columns_rows(
+            db_id,
+            meta.id,
             &meta.types,
             &meta.ids,
             &types,
@@ -850,7 +1115,7 @@ impl Engine {
             Some(rows.len()),
         )?;
         let id = BlockId {
-            db_id: self.database_id_of(&table),
+            db_id,
             table_id: meta.id,
             segment_id,
             block_id,
@@ -867,26 +1132,20 @@ impl Engine {
             .filter(|(ty, _)| is_var_buffer_type(**ty))
             .map(|(_, id)| storage::format::column_outline_file(*id))
             .collect();
-        let root = root.to_owned();
-        crate::scheduler::scheduler()
-            .spawn_blocking(move || {
-                storage::format::create_dir_all_synced(&dir).map_err(|e| Error::io(&dir, e))?;
-                for col in &columns {
-                    storage::format::write_block_column_synced(&root, id, col, false)
-                        .map_err(|e| Error::io(&dir, e))?;
-                }
-                // Variable-length columns always have an outline, including when
-                // all values are inline and the outline is empty.
-                for name in outlines {
-                    let path = dir.join(name);
-                    if !path.exists() {
-                        storage::format::write_synced(&path, b"")
-                            .map_err(|e| Error::io(&path, e))?;
-                    }
-                }
-                Ok(())
-            })
-            .await
+        storage::format::create_dir_all_synced(&dir).map_err(|e| Error::io(&dir, e))?;
+        for col in &columns {
+            storage::format::write_block_column_synced(root, id, col, false)
+                .map_err(|e| Error::io(&dir, e))?;
+        }
+        // Variable-length columns always have an outline, including when
+        // all values are inline and the outline is empty.
+        for name in outlines {
+            let path = dir.join(name);
+            if !path.exists() {
+                storage::format::write_synced(&path, b"").map_err(|e| Error::io(&path, e))?;
+            }
+        }
+        Ok(())
     }
 
     /// One block's fast rough filter, read out of the block and never written
@@ -909,17 +1168,22 @@ impl Engine {
         meta: &catalog::TableMeta,
         types: &[i32],
         id: BlockId,
-    ) -> Option<crate::fast_rough_filter::Filters> {
+    ) -> Result<Option<crate::fast_rough_filter::Filters>> {
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
         let patch_handle = self.patch_handle(table);
         let patch_guard = patch_handle.read().unwrap();
         let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-        let block = self.block_map(table, &root, id).ok()?;
-        let rows = Self::decode_rows_of_values(
+        let Ok(block) = self.block_map(table, &root, id) else {
+            return Ok(None);
+        };
+        let codebooks =
+            self.resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)?;
+        let rows = match Self::decode_rows_of_values(
             &meta.ids,
             &meta.types,
             types,
+            &codebooks,
             id,
             block.version(),
             block.as_ref(),
@@ -927,12 +1191,16 @@ impl Engine {
             None,
             None,
             patch,
-        )?;
+        ) {
+            Ok(rows) => rows,
+            Err(DecodeFailure::Undecodable) => return Ok(None),
+            Err(DecodeFailure::Codebook(error)) => return Err(error),
+        };
         let mut filters = crate::fast_rough_filter::Filters::new(&meta.types);
         for (_, cells) in &rows {
             filters.add_row(cells);
         }
-        Some(filters)
+        Ok(Some(filters))
     }
 
     /// `full` rewrites every block; otherwise only the blocks this commit
@@ -1466,14 +1734,22 @@ impl Engine {
                             Some(filters) => Some(filters),
                             None => {
                                 let build_time = seg_create_ts.saturating_sub(1);
-                                self.block_filters_read_only(&table, &encode_meta, &types, block_id)
-                                    .inspect(|filters| {
+                                match self.block_filters_read_only(
+                                    &table,
+                                    &encode_meta,
+                                    &types,
+                                    block_id,
+                                )? {
+                                    Some(filters) => {
                                         let _ = self
                                             .storage
                                             .catalog
                                             .store()
                                             .put(key.as_bytes(), &filters.encode(build_time));
-                                    })
+                                        Some(filters)
+                                    }
+                                    None => None,
+                                }
                             }
                         };
                         // A block whose bytes cannot be read keeps no record; the
@@ -1571,6 +1847,8 @@ impl Engine {
                 // of 2048-dim vectors, held next to the decode and the packed
                 // columns at the peak of every checkpoint.
                 let block_columns = self.encode_block_columns_rows(
+                    db_id,
+                    encode_meta.id,
                     &encode_meta.types,
                     &encode_meta.ids,
                     &types,
@@ -2003,6 +2281,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_block_columns(
         &self,
+        db_id: u64,
+        table_id: u64,
         declared: &[String],
         column_ids: &[u64],
         types: &[i32],
@@ -2011,6 +2291,8 @@ impl Engine {
         bitmap_bits: Option<usize>,
     ) -> Result<Vec<BlockColumn>> {
         self.encode_block_columns_with(
+            db_id,
+            table_id,
             declared,
             column_ids,
             types,
@@ -2029,6 +2311,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_block_columns_rows(
         &self,
+        db_id: u64,
+        table_id: u64,
         declared: &[String],
         column_ids: &[u64],
         types: &[i32],
@@ -2037,6 +2321,8 @@ impl Engine {
         bitmap_bits: Option<usize>,
     ) -> Result<Vec<BlockColumn>> {
         self.encode_block_columns_with(
+            db_id,
+            table_id,
             declared,
             column_ids,
             types,
@@ -2051,6 +2337,8 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn encode_block_columns_with<S: CellSource>(
         &self,
+        db_id: u64,
+        table_id: u64,
         declared: &[String],
         column_ids: &[u64],
         types: &[i32],
@@ -2066,6 +2354,22 @@ impl Engine {
             // upper-cases the type string, so the per-cell call allocated
             // 16.7 M `String`s on an 8 M-row `COPY`.
             let shape = embedding_shape(&declared[col]);
+            let tensor = tensor_shape(&declared[col]);
+            let codec = if *column_type == 14 {
+                storage::definition::multivector::codec_of_type_text(&declared[col])?
+            } else {
+                storage::definition::multivector::MultiVectorCodec::raw()
+            };
+            let codebook = if codec.is_pq() {
+                let dim = tensor.map(|(_, dim, _)| dim).unwrap_or(0);
+                codec.validate_for_dim(dim)?;
+                let column_id = column_ids.get(col).copied().unwrap_or(col as u64);
+                self.ensure_column_codebook(
+                    db_id, table_id, column_id, col, codec, dim, &rows, row_count,
+                )?
+            } else {
+                None
+            };
             let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(row_count);
             // Self-outlining columns build their own outline; the generic
             // packer produces one for varchar/json.
@@ -2076,6 +2380,12 @@ impl Engine {
                 // packer copies, and re-deriving them from text would round
                 // the value through a `String` for nothing.
                 if let Some(slot) = rows.slot(row, col) {
+                    if codec.is_pq() && codebook.is_none() {
+                        return Err(Error::Invalid(format!(
+                            "multivector column '{}' has stored slots but no trained codebook",
+                            declared[col]
+                        )));
+                    }
                     slots.push(Some(slot.to_vec()));
                     continue;
                 }
@@ -2105,9 +2415,12 @@ impl Engine {
                 let text = rows.cell(row, col);
                 let text = text.as_ref();
                 match kind {
-                    OutlineKind::Tensor => {
-                        slots.push(encode_tensor_slot(&declared[col], text, &mut self_outline)?)
-                    }
+                    OutlineKind::Tensor => slots.push(encode_tensor_slot(
+                        &declared[col],
+                        text,
+                        codebook.as_deref(),
+                        &mut self_outline,
+                    )?),
                     OutlineKind::TensorArray => slots.push(encode_tensorarray_slot(
                         &declared[col],
                         text,
@@ -2298,7 +2611,9 @@ impl Engine {
                     let Some(value) = row.get(*column) else {
                         continue;
                     };
-                    let vector = crate::engine::state::parse_vec_f32(&mirror_cell_text(value));
+                    let vector = embedding_value_f32(value).unwrap_or_else(|| {
+                        crate::engine::state::parse_vec_f32(&mirror_cell_text(value))
+                    });
                     if !vector.is_empty() && tail.insert(*seq as u64, &vector).is_ok() {
                         held += 1;
                     }
@@ -4241,12 +4556,13 @@ impl Engine {
             // may describe a commit that reached the blocks before the crash
             // (a DDL rewrite logs its rows and then writes them), and buffering
             // it again would show the row twice.
-            let on_disk = on_disk_by_table.entry(table.clone()).or_insert_with(|| {
-                self.read_blocks_including_deleted(&table)
-                    .into_iter()
-                    .map(|(seq, _)| seq)
-                    .collect()
-            });
+            let on_disk = match on_disk_by_table.entry(table.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let rows = self.read_blocks_including_deleted(&table)?;
+                    entry.insert(rows.into_iter().map(|(seq, _)| seq).collect())
+                }
+            };
             // The cells are attributed to the ids the frame was written with,
             // **not** reordered onto the current schema: a cell whose column
             // was dropped since still belongs to that column, and a checkpoint
@@ -4276,8 +4592,7 @@ impl Engine {
                 .collect();
             let mut attributed: Vec<(usize, std::collections::BTreeMap<u64, Value>)> =
                 Vec::with_capacity(append.rows.len());
-            // The frame's typed vector cells, `(column id, row id, f32s)`;
-            // they join the buffer's side map with `attributed`.
+            // Typed FLOAT32 replay keeps the existing side-map fast path.
             let mut typed_vectors: Vec<(u64, usize, Vec<f32>)> = Vec::new();
             let declared_of = |id: &u64| -> String {
                 frame_types
@@ -4311,19 +4626,12 @@ impl Engine {
                         let wal_columns = block;
                         let block = &decoded;
                         let held = block.row_count();
-                        // The third flag is decided once per frame per column,
-                        // from BOTH sides: the WAL frame's own element type
-                        // before decoding and the declared type (what the blocks
-                        // store). A `f32` narrowed by the decoder must not be
-                        // re-widened into `EMBEDDING(DOUBLE, …)` or a
-                        // `FLOAT16`/`BFLOAT16` variant.
-                        let columns: Vec<(u64, bool, bool, bool)> = frame_ids
+                        let columns: Vec<(u64, String, bool)> = frame_ids
                             .iter()
                             .enumerate()
                             .take(block.column_count())
                             .map(|(at_wal, id)| {
                                 let declared = declared_of(id);
-                                let is_json = crate::engine::types::is_json_type(declared.trim());
                                 let wal_float32 = matches!(
                                     wal_columns[at_wal].data_type.type_info,
                                     storage::wal::ddl_def::TypeInfo::Embedding {
@@ -4332,15 +4640,12 @@ impl Engine {
                                         ..
                                     }
                                 );
-                                (
-                                    *id,
-                                    crate::blocks::keeps_cell_text(&declared),
+                                let embedding_float32 =
                                     crate::blocks::value_shape::embedding_shape(&declared)
                                         .map(|(_, code)| code == 6)
                                         .unwrap_or(false)
-                                        && wal_float32,
-                                    is_json,
-                                )
+                                        && wal_float32;
+                                (*id, declared, embedding_float32)
                             })
                             .collect();
                         let mut row = 0usize;
@@ -4357,28 +4662,31 @@ impl Engine {
                                 }
                                 let mut placed: std::collections::BTreeMap<u64, Value> =
                                     Default::default();
-                                for (at, (id, keeps, float32, is_json)) in
+                                for (at, (id, declared, embedding_float32)) in
                                     columns.iter().enumerate()
                                 {
                                     let cell = block.get_value(at, at_row);
-                                    let embedding_fast = *float32
-                                        && matches!(
-                                            cell,
-                                            Some(storage::data_block::BlockValue::Embedding(_))
-                                        );
-                                    if embedding_fast {
+                                    if *embedding_float32 {
                                         if let Some(storage::data_block::BlockValue::Embedding(v)) =
                                             cell
                                         {
                                             typed_vectors.push((*id, seq as usize, v));
                                             placed.insert(*id, Value::Null);
+                                        } else {
+                                            placed.insert(
+                                                *id,
+                                                Self::replay_cell_value(cell, declared),
+                                            );
                                         }
                                         continue;
                                     }
-                                    placed.insert(
-                                        *id,
-                                        Self::replay_cell_value(cell, *keeps, *is_json),
-                                    );
+                                    let value = Self::replay_embedding_cell(
+                                        &wal_columns[at],
+                                        at_row,
+                                        declared,
+                                    )
+                                    .unwrap_or_else(|| Self::replay_cell_value(cell, declared));
+                                    placed.insert(*id, value);
                                 }
                                 attributed.push((seq as usize, placed));
                             }
@@ -4404,9 +4712,6 @@ impl Engine {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(self.table_key(&table)).or_default();
                 entry.buffer_attributed_rows(attributed, &current_ids, &live_defaults);
-                // The frame's typed vectors, after the cells: the side map is
-                // keyed by row id, so the order does not matter - only that the
-                // cells they belong to are already buffered.
                 for (column_id, rows) in typed_vectors.into_iter().fold(
                     std::collections::BTreeMap::new(),
                     |mut acc, (id, seq, v)| {
@@ -4507,15 +4812,20 @@ impl Engine {
                     if col_index >= block.column_count() {
                         continue;
                     }
-                    let cell = block.get_value(col_index, row_index);
                     let declared_type = declared.get(col_index).map(String::as_str).unwrap_or("");
-                    let keeps = crate::blocks::keeps_cell_text(declared_type);
-                    let is_json = crate::engine::types::is_json_type(declared_type);
-                    cells.push((
-                        *row,
-                        column_id,
-                        Self::replay_cell_value(cell, keeps, is_json),
-                    ));
+                    let value = patch
+                        .block
+                        .get(col_index)
+                        .and_then(|column| {
+                            Self::replay_embedding_cell(column, row_index, declared_type)
+                        })
+                        .unwrap_or_else(|| {
+                            Self::replay_cell_value(
+                                block.get_value(col_index, row_index),
+                                declared_type,
+                            )
+                        });
+                    cells.push((*row, column_id, value));
                 }
             }
             self.note_patched_cells(&table, &cells, patch.commit_ts)?;
@@ -4532,20 +4842,82 @@ impl Engine {
         Ok(())
     }
 
+    /// A matching embedding slot from a WAL column's raw bytes, bypassing the
+    /// f32-narrowing `to_data_block` decode.
+    fn replay_embedding_cell(
+        column: &storage::wal::block::BlockColumn,
+        row: usize,
+        declared: &str,
+    ) -> Option<Value> {
+        let (dim, elem) = embedding_shape(declared)?;
+        let declared_type = crate::wal_bridge::data_type_of_text(declared)?;
+        if column.data_type.logical_type != storage::wal::ddl_def::LogicalType::Embedding
+            || column.data_type.type_info != declared_type.type_info
+        {
+            return None;
+        }
+        if column.nulls.contains(&(row as u32)) {
+            return Some(Value::Null);
+        }
+        let storage::wal::block::ColumnValues::Embedding { data } = &column.values else {
+            return None;
+        };
+        let width = storage::definition::format::embedding_size(elem, dim);
+        let start = row.checked_mul(width)?;
+        let bytes = data.get(start..start.checked_add(width)?)?;
+        Some(Value::Embedding {
+            dimension: dim,
+            element_type: elem,
+            bytes: bytes.to_vec(),
+        })
+    }
+
     /// One typed cell of a replayed frame as the `Value` the append buffer holds.
     ///
     /// Every arm has to be **exactly** what the old render-to-text-and-split
     /// round trip produced: the buffer is what a query sees before the next
     /// checkpoint, and what the checkpoint encodes back into the block.
-    fn replay_cell_value(
-        value: Option<storage::data_block::BlockValue>,
-        keeps: bool,
-        is_json: bool,
-    ) -> Value {
+    fn replay_cell_value(value: Option<storage::data_block::BlockValue>, declared: &str) -> Value {
         use storage::data_block::BlockValue;
         let Some(value) = value else {
             return Value::Null;
         };
+        if let Some((dimension, element_type)) = embedding_shape(declared) {
+            let column_type = column_type_of(declared).unwrap_or(10);
+            let encode_text = |text: &str| match encode_value_with_shape(
+                declared,
+                Some((dimension, element_type)),
+                column_type,
+                text,
+            ) {
+                Ok(Some(bytes)) => Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes,
+                },
+                Ok(None) => Value::Null,
+                Err(_) => Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes: vec![
+                        0u8;
+                        storage::definition::format::embedding_size(element_type, dimension,)
+                    ],
+                },
+            };
+            return match &value {
+                BlockValue::Null => Value::Null,
+                BlockValue::Embedding(vector) => Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes: encode_embedding_f32(dimension, element_type, vector),
+                },
+                BlockValue::Str(text) => encode_text(text),
+                other => encode_text(&txn::cell_text(other)),
+            };
+        }
+        let keeps = keeps_cell_text(declared);
+        let is_json = crate::engine::types::is_json_type(declared);
         if is_json {
             return match value {
                 BlockValue::Null => Value::Null,
@@ -4689,6 +5061,8 @@ impl Engine {
             .collect::<Result<_>>()?;
         let defaults = &meta.defaults;
         let columns = self.encode_block_columns(
+            id.db_id,
+            id.table_id,
             &missing
                 .iter()
                 .map(|i| meta.types[*i].clone())
@@ -4870,6 +5244,8 @@ impl Engine {
                     let chunk: Vec<Vec<String>> =
                         (0..*rows).map(|_| vec![cells[k].clone()]).collect();
                     let columns = self.encode_block_columns(
+                        db_id,
+                        meta.id,
                         &meta.types[i..i + 1],
                         &meta.ids[i..i + 1],
                         &types[i..i + 1],
@@ -5531,7 +5907,7 @@ impl Engine {
         types: &[i32],
         id: BlockId,
         wanted: Option<&[usize]>,
-    ) -> Option<Vec<(usize, Vec<String>)>> {
+    ) -> Result<Option<Vec<(usize, Vec<String>)>>> {
         // Ensure the mapping is in place first, off the worker; the sync call
         // below then finds it and does no I/O.
         let _ = self
@@ -5882,7 +6258,10 @@ impl Engine {
     /// The index mirrors are built from a column and keep deleted rows (the
     /// reference's chunks count every document a segment ever held), so this is
     /// the block counterpart of [`Engine::fetch_rows_including_deleted`].
-    pub(crate) fn read_blocks_including_deleted(&self, table: &str) -> Vec<(usize, Vec<String>)> {
+    pub(crate) fn read_blocks_including_deleted(
+        &self,
+        table: &str,
+    ) -> Result<Vec<(usize, Vec<String>)>> {
         self.read_blocks_including_deleted_from(table, 0)
     }
 
@@ -5895,9 +6274,8 @@ impl Engine {
         &self,
         table: &str,
         first: usize,
-    ) -> Vec<(usize, Vec<String>)> {
+    ) -> Result<Vec<(usize, Vec<String>)>> {
         self.read_blocks_including_deleted_wanted(table, first..usize::MAX, None)
-            .unwrap_or_default()
     }
 
     /// [`Self::read_blocks_including_deleted_from`] for a **column subset**.
@@ -5940,7 +6318,9 @@ impl Engine {
             {
                 continue;
             }
-            if let Some(cells) = self.decode_block_cells(&table, &root, &meta, &types, id, wanted) {
+            if let Some(cells) =
+                self.decode_block_cells(&table, &root, &meta, &types, id, wanted)?
+            {
                 out.extend(cells.into_iter().filter(|(seq, _)| rows.contains(seq)));
             }
         }
@@ -6027,22 +6407,31 @@ impl Engine {
         types: &[i32],
         id: BlockId,
         wanted: Option<&[usize]>,
-    ) -> Option<Vec<(usize, Vec<String>)>> {
+    ) -> Result<Option<BlockCellRows>> {
         let patch_handle = self.patch_handle(table);
         let patch_guard = patch_handle.read().unwrap();
         let patch =
             (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, crate::read_ts()));
-        let block = self.block_map(table, root, id).ok()?;
-        Self::decode_rows_of(
+        let Ok(block) = self.block_map(table, root, id) else {
+            return Ok(None);
+        };
+        let codebooks =
+            self.resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)?;
+        match Self::decode_rows_of(
             &meta.ids,
             &meta.types,
             types,
+            &codebooks,
             id,
             block.version(),
             block.as_ref(),
             wanted,
             patch,
-        )
+        ) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(DecodeFailure::Undecodable) => Ok(None),
+            Err(DecodeFailure::Codebook(error)) => Err(error),
+        }
     }
 
     /// One block's visible rows, as a scan step: map it, decode it, then drop
@@ -6071,9 +6460,15 @@ impl Engine {
         let Ok(block) = self.block_map(table, root, id) else {
             return BlockDecode::OpenFailed;
         };
+        let codebooks =
+            match self.resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types) {
+                Ok(codebooks) => codebooks,
+                Err(error) => return BlockDecode::Failed(error),
+            };
         Self::decode_block_visible_mapped(
             meta,
             types,
+            &codebooks,
             id,
             &block,
             wanted,
@@ -6096,6 +6491,7 @@ impl Engine {
     fn decode_block_visible_mapped(
         meta: &catalog::TableMeta,
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         id: BlockId,
         block: &storage::buffer::mapped_block::MappedBlock,
         wanted: Option<&[usize]>,
@@ -6105,10 +6501,11 @@ impl Engine {
         patch: Option<PatchRead<'_>>,
     ) -> BlockDecode {
         let version = block.version();
-        let Some(cells) = Self::decode_rows_of_values(
+        let cells = match Self::decode_rows_of_values(
             &meta.ids,
             &meta.types,
             types,
+            codebooks,
             id,
             version,
             block,
@@ -6116,8 +6513,10 @@ impl Engine {
             keep,
             rows_wanted,
             patch,
-        ) else {
-            return BlockDecode::DecodeFailed;
+        ) {
+            Ok(cells) => cells,
+            Err(DecodeFailure::Undecodable) => return BlockDecode::DecodeFailed,
+            Err(DecodeFailure::Codebook(error)) => return BlockDecode::Failed(error),
         };
         // A deleted slot keeps its cells in the block file (the reference hides
         // it with the version, it does not rewrite the block), so the scan
@@ -6152,20 +6551,20 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         id: BlockId,
         version: &storage::definition::format::BlockVersionFile,
         columns: &dyn BlockColumns,
         wanted: Option<&[usize]>,
         patch: Option<PatchRead<'_>>,
-    ) -> Option<Vec<(usize, Vec<String>)>> {
+    ) -> std::result::Result<Vec<(usize, Vec<String>)>, DecodeFailure> {
         let rows = Self::decode_rows_of_values(
-            ids, type_text, types, id, version, columns, wanted, None, None, patch,
+            ids, type_text, types, codebooks, id, version, columns, wanted, None, None, patch,
         )?;
-        Some(
-            rows.into_iter()
-                .map(|(seq, cells)| (seq, cells.iter().map(mirror_cell_text).collect()))
-                .collect(),
-        )
+        Ok(rows
+            .into_iter()
+            .map(|(seq, cells)| (seq, cells.iter().map(mirror_cell_text).collect()))
+            .collect())
     }
 
     /// The rows of one block, as the `Value`s the engine works with.
@@ -6181,6 +6580,7 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         id: BlockId,
         version: &storage::definition::format::BlockVersionFile,
         columns: &dyn BlockColumns,
@@ -6188,7 +6588,7 @@ impl Engine {
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         patch: Option<PatchRead<'_>>,
-    ) -> Option<DecodedRows> {
+    ) -> std::result::Result<DecodedRows, DecodeFailure> {
         let bounded = materialization::active();
         // The columns this table has an in-place patch for: computed once per
         // block so a table without patches pays one hash lookup per column and
@@ -6221,6 +6621,8 @@ impl Engine {
             outline: &'a [u8],
             shape: Option<(usize, i32)>,
             layout: ColumnLayout,
+            /// The `PQ`/`IVFPQ` codec for a compact multivector column.
+            pq_codec: Option<storage::definition::multivector::MultiVectorCodec>,
         }
         let mut prepared: Vec<Option<Prepared>> = Vec::with_capacity(types.len());
         for (col, column_type) in types.iter().enumerate() {
@@ -6231,14 +6633,25 @@ impl Engine {
                 }
             }
             let column_id = ids.get(col).copied().unwrap_or(col as u64);
-            let (body, outline) = columns.column(column_id)?;
-            let layout = layout_of(&type_text[col], *column_type)?;
+            let (body, outline) = columns
+                .column(column_id)
+                .ok_or(DecodeFailure::Undecodable)?;
+            let layout =
+                layout_of(&type_text[col], *column_type).ok_or(DecodeFailure::Undecodable)?;
             let (body_data, body_null) =
                 storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
             let kind = outline_kind(&type_text[col]);
             if bounded && kind != OutlineKind::None && row_count > 0 {
-                materialization::reserve(outline.len().saturating_mul(64)).ok()?;
+                materialization::reserve(outline.len().saturating_mul(64))
+                    .map_err(|_| DecodeFailure::Undecodable)?;
             }
+            let pq_codec = if kind == OutlineKind::Tensor {
+                storage::definition::multivector::codec_of_type_text(&type_text[col])
+                    .ok()
+                    .filter(|codec| codec.is_pq())
+            } else {
+                None
+            };
             prepared.push(Some(Prepared {
                 body_data,
                 body_null,
@@ -6246,6 +6659,7 @@ impl Engine {
                 outline,
                 shape: embedding_shape(&type_text[col]),
                 layout,
+                pq_codec,
             }));
         }
         // One row buffer for the whole block: a row the predicate rejects never
@@ -6253,7 +6667,8 @@ impl Engine {
         // its time allocating.
         let mut scratch: Vec<Value> = Vec::with_capacity(types.len());
         let count = rows_wanted.map_or(row_count, |rows| rows.len().min(row_count));
-        materialization::reserve(count.saturating_mul(size_of::<(usize, Vec<Value>)>())).ok()?;
+        materialization::reserve(count.saturating_mul(size_of::<(usize, Vec<Value>)>()))
+            .map_err(|_| DecodeFailure::Undecodable)?;
         let mut out = Vec::with_capacity(count);
         // The slots of this block the index kept, ascending. Row ids inside a
         // block are consecutive, so a cursor over a sorted list answers "is this
@@ -6310,7 +6725,8 @@ impl Engine {
             let seq = ((id.segment_id as usize) << 32)
                 | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + row);
             if bounded {
-                materialization::reserve(types.len().saturating_mul(64)).ok()?;
+                materialization::reserve(types.len().saturating_mul(64))
+                    .map_err(|_| DecodeFailure::Undecodable)?;
             }
             scratch.clear();
             let cells = &mut scratch;
@@ -6326,12 +6742,87 @@ impl Engine {
                 // miss a patch that replaces non-null text with NULL).
                 if patched_cols.as_ref().is_some_and(|cols| cols[col]) {
                     if let Some(value) = patch.and_then(|p| p.get(seq as u64, column_id)) {
-                        if bounded {
-                            if let Value::Str(text) = value {
-                                let factor = if *column_type == 22 { 64 } else { 2 };
-                                materialization::reserve(text.len().saturating_mul(factor)).ok()?;
+                        let owned;
+                        let value = if let Some((dim, elem)) = column.shape {
+                            match value {
+                                Value::Null => value,
+                                Value::Embedding { .. } => {
+                                    if bounded {
+                                        if let Value::Embedding { bytes, .. } = value {
+                                            materialization::reserve(
+                                                bytes.len().saturating_mul(64),
+                                            )
+                                            .map_err(|_| DecodeFailure::Undecodable)?;
+                                        }
+                                    }
+                                    value
+                                }
+                                other => {
+                                    let renders_null = matches!(
+                                        other,
+                                        Value::Str(text) if text.eq_ignore_ascii_case("null")
+                                    );
+                                    if bounded && !renders_null {
+                                        let width =
+                                            storage::definition::format::embedding_size(elem, dim);
+                                        materialization::reserve(width.saturating_mul(64))
+                                            .map_err(|_| DecodeFailure::Undecodable)?;
+                                    }
+                                    let rendered;
+                                    let text = match other {
+                                        Value::Str(text) => text.as_str(),
+                                        _ => {
+                                            rendered = other.to_slt_string();
+                                            rendered.as_str()
+                                        }
+                                    };
+                                    match encode_value_with_shape(
+                                        &type_text[col],
+                                        Some((dim, elem)),
+                                        *column_type,
+                                        text,
+                                    ) {
+                                        Ok(Some(bytes)) => {
+                                            owned = Value::Embedding {
+                                                dimension: dim,
+                                                element_type: elem,
+                                                bytes,
+                                            };
+                                        }
+                                        Ok(None) => owned = Value::Null,
+                                        Err(_) => {
+                                            owned = Value::Embedding {
+                                                dimension: dim,
+                                                element_type: elem,
+                                                bytes: vec![
+                                                    0u8;
+                                                    storage::definition::format::embedding_size(
+                                                        elem, dim,
+                                                    )
+                                                ],
+                                            };
+                                        }
+                                    }
+                                    &owned
+                                }
                             }
-                        }
+                        } else {
+                            if bounded {
+                                match value {
+                                    Value::Str(text) => {
+                                        let factor = if *column_type == 22 { 64 } else { 2 };
+                                        materialization::reserve(text.len().saturating_mul(factor))
+                                            .map_err(|_| DecodeFailure::Undecodable)?;
+                                    }
+                                    Value::Embedding { bytes, .. } => {
+                                        materialization::reserve(bytes.len().saturating_mul(64))
+                                            .map_err(|_| DecodeFailure::Undecodable)?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            value
+                        };
                         cells.push(value.clone());
                         continue;
                     }
@@ -6345,22 +6836,43 @@ impl Engine {
                     if column.kind == OutlineKind::None
                         && matches!(column.layout, ColumnLayout::VarLen(16))
                     {
-                        let bytes = varchar_slot_bytes(body_data, row, outline)?;
+                        let bytes = varchar_slot_bytes(body_data, row, outline)
+                            .ok_or(DecodeFailure::Undecodable)?;
                         let factor = if *column_type == 22 { 64 } else { 2 };
-                        materialization::reserve(bytes.len().saturating_mul(factor)).ok()?;
+                        materialization::reserve(bytes.len().saturating_mul(factor))
+                            .map_err(|_| DecodeFailure::Undecodable)?;
                         if *column_type == 9 {
-                            cells.push(Value::Str(std::str::from_utf8(bytes).ok()?.to_owned()));
+                            let text = std::str::from_utf8(bytes)
+                                .map_err(|_| DecodeFailure::Undecodable)?;
+                            cells.push(Value::Str(text.to_owned()));
                             continue;
                         }
                     } else if let (Some(_), ColumnLayout::Fixed(width)) =
                         (column.shape, column.layout)
                     {
-                        materialization::reserve(width.saturating_mul(64)).ok()?;
+                        materialization::reserve(width.saturating_mul(64))
+                            .map_err(|_| DecodeFailure::Undecodable)?;
                     }
                 }
                 let value =
                     if body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0 {
                         Value::Null
+                    } else if let Some((dim, elem)) = column.shape {
+                        // An embedding cell keeps its raw stored bytes all the
+                        // way to the Thrift writer, matching the C++ columnar
+                        // path. Rendering 1024 floats to decimal text here only
+                        // for the server to parse them back was the whole cost
+                        // of returning a vector column.
+                        let width = storage::definition::format::embedding_size(elem, dim);
+                        let at = row * width;
+                        match body_data.get(at..at + width) {
+                            Some(bytes) => Value::Embedding {
+                                dimension: dim,
+                                element_type: elem,
+                                bytes: bytes.to_vec(),
+                            },
+                            None => Value::Null,
+                        }
                     } else if column.kind == OutlineKind::None {
                         match column.layout {
                             ColumnLayout::CompactBit => {
@@ -6404,10 +6916,20 @@ impl Engine {
                         let text = match column.kind {
                             OutlineKind::Tensor => {
                                 let at = row * 8;
+                                let slot = body_data.get(at..at + 8).unwrap_or(&[]);
+                                if let Err(error) = check_multivector_codebook(
+                                    &type_text[col],
+                                    column.pq_codec,
+                                    tensor_slot_count(slot),
+                                    codebooks.get(col).and_then(|c| c.as_deref()),
+                                ) {
+                                    return Err(DecodeFailure::Codebook(error));
+                                }
                                 decode_tensor_value(
                                     &type_text[col],
-                                    body_data.get(at..at + 8).unwrap_or(&[]),
+                                    slot,
                                     outline,
+                                    codebooks.get(col).and_then(|c| c.as_deref()),
                                 )
                             }
                             OutlineKind::TensorArray => {
@@ -6454,7 +6976,7 @@ impl Engine {
                 }
             }
         }
-        Some(out)
+        Ok(out)
     }
 
     /// The embedding column of `rows_wanted` as `f32`, one block at a time.
@@ -6736,6 +7258,8 @@ impl Engine {
         let Some(&col_id) = order.get(idx) else {
             return Ok(Vec::new());
         };
+        let declared = self.column_types(table).unwrap_or_default();
+        let decl = declared.get(idx).map(String::as_str).unwrap_or("");
         let fill = self.fill_values(table, &order);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
@@ -6757,7 +7281,9 @@ impl Engine {
                         .or_else(|| fill.get(idx).map(std::borrow::Cow::Borrowed))
                         .unwrap_or(std::borrow::Cow::Borrowed(&Value::Null));
                     materialization::reserve_values([value.as_ref()])?;
-                    BufferedVectorCell::Stored(value.into_owned())
+                    let value = Self::pending_embedding_value(decl, value.as_ref())
+                        .unwrap_or_else(|| value.into_owned());
+                    BufferedVectorCell::Stored(value)
                 }
             };
             cells.push((seq, value));
@@ -6786,26 +7312,169 @@ impl Engine {
         self.collect_pending_rows(table, materialization::active())
     }
 
+    /// Converts a buffered embedding cell to its raw typed bytes so a query
+    /// result never has to render it as text. `declared` comes from the live
+    /// schema, aligned with the row's column position.
+    fn pending_embedding_value(declared: &str, value: &Value) -> Option<Value> {
+        let (dimension, element_type) = embedding_shape(declared)?;
+        match value {
+            Value::Null | Value::Embedding { .. } => None,
+            other => {
+                let rendered;
+                let text = match other {
+                    Value::Str(text) => text.as_str(),
+                    _ => {
+                        rendered = other.to_slt_string();
+                        rendered.as_str()
+                    }
+                };
+                let column_type = column_type_of(declared).unwrap_or(10);
+                match encode_value_with_shape(
+                    declared,
+                    Some((dimension, element_type)),
+                    column_type,
+                    text,
+                ) {
+                    Ok(Some(bytes)) => Some(Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes,
+                    }),
+                    Ok(None) => Some(Value::Null),
+                    Err(_) => Some(Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes: vec![
+                            0u8;
+                            storage::definition::format::embedding_size(
+                                element_type,
+                                dimension,
+                            )
+                        ],
+                    }),
+                }
+            }
+        }
+    }
+
+    fn pending_typed_embedding(declared: &str, vector: &[f32]) -> Value {
+        let (dimension, element_type) = embedding_shape(declared).unwrap_or((vector.len(), 6));
+        Value::Embedding {
+            dimension,
+            element_type,
+            bytes: encode_embedding_f32(dimension, element_type, vector),
+        }
+    }
+
+    fn pending_embedding_conversion_bytes(declared: &str, value: &Value) -> Option<usize> {
+        let (dimension, element_type) = embedding_shape(declared)?;
+        match value {
+            Value::Null | Value::Embedding { .. } => None,
+            Value::Str(text) if text.eq_ignore_ascii_case("null") => None,
+            _ => Some(storage::definition::format::embedding_size(
+                element_type,
+                dimension,
+            )),
+        }
+    }
+
+    fn pending_row_for_query(
+        pending: &crate::engine::state::PendingRows,
+        k: usize,
+        order: &[u64],
+        fill: &[Value],
+        declared: &[String],
+        wanted: Option<&[usize]>,
+        bounded: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        if k >= pending.len() {
+            return Ok(None);
+        }
+        let selected = |pos: usize| wanted.is_none_or(|wanted| wanted.contains(&pos));
+        if bounded {
+            let raw_cells = order.iter().enumerate().map(|(pos, id)| {
+                if !selected(pos) || pending.vector_at(k, *id).is_some() {
+                    return &Value::Null;
+                }
+                pending
+                    .raw_cell(k, *id)
+                    .or_else(|| fill.get(pos))
+                    .unwrap_or(&Value::Null)
+            });
+            materialization::reserve_values(raw_cells)?;
+            for (pos, id) in order.iter().enumerate() {
+                if !selected(pos) {
+                    continue;
+                }
+                if let Some(vector) = pending.vector_at(k, *id) {
+                    materialization::reserve(
+                        crate::engine::state::PendingRows::vector_text_bytes(vector),
+                    )?;
+                } else {
+                    let raw = pending
+                        .raw_cell(k, *id)
+                        .or_else(|| fill.get(pos))
+                        .unwrap_or(&Value::Null);
+                    let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                    if let Some(bytes) = Self::pending_embedding_conversion_bytes(decl, raw) {
+                        materialization::reserve(bytes)?;
+                        if !matches!(raw, Value::Str(_)) {
+                            materialization::reserve(64)?;
+                        }
+                    }
+                }
+            }
+        }
+        let mut row = Vec::with_capacity(order.len());
+        for (pos, id) in order.iter().enumerate() {
+            if !selected(pos) {
+                row.push(Value::Null);
+                continue;
+            }
+            if let Some(vector) = pending.vector_at(k, *id) {
+                let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                row.push(Self::pending_typed_embedding(decl, vector));
+                continue;
+            }
+            let raw = pending
+                .raw_cell(k, *id)
+                .or_else(|| fill.get(pos))
+                .unwrap_or(&Value::Null);
+            let value = declared
+                .get(pos)
+                .and_then(|decl| Self::pending_embedding_value(decl, raw))
+                .unwrap_or_else(|| raw.clone());
+            row.push(value);
+        }
+        Ok(Some(row))
+    }
+
     fn collect_pending_rows(&self, table: &str, bounded: bool) -> Result<DecodedRows> {
         let key = self.table_key(table);
         // A reader is positional against the table's **live** schema: that is
         // the `Vec<Value>` every caller of this method destructures by index.
         let order = self.table_schema_ids(table).unwrap_or_default();
         let fill = self.fill_values(table, &order);
+        let declared = self.column_types(table).unwrap_or_default();
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(Vec::new());
         };
         let mut rows = Vec::new();
         for k in 0..entry.pending_rows.len() {
-            let row = if bounded {
-                entry.pending_rows.read_row(k, &order, &fill)?
-            } else {
-                entry.pending_rows.row(k, &order, &fill)
+            let Some(row) = Self::pending_row_for_query(
+                &entry.pending_rows,
+                k,
+                &order,
+                &fill,
+                &declared,
+                None,
+                bounded,
+            )?
+            else {
+                continue;
             };
-            if let Some(row) = row {
-                rows.push((entry.pending_rows.row_id(k), row));
-            }
+            rows.push((entry.pending_rows.row_id(k), row));
         }
         Ok(rows)
     }
@@ -6841,6 +7510,11 @@ impl Engine {
         ids: &std::collections::HashSet<usize>,
     ) -> Result<std::collections::HashMap<usize, Vec<Value>>> {
         let key = self.table_key(table);
+        // The caller indexes the row by **position** against the live schema,
+        // so the cells are laid out in that order here - not the buffer's own.
+        let order = self.table_schema_ids(table).unwrap_or_default();
+        let fill = self.fill_values(table, &order);
+        let declared = self.column_types(table).unwrap_or_default();
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(Default::default());
@@ -6848,16 +7522,21 @@ impl Engine {
         if entry.pending_rows.is_empty() {
             return Ok(Default::default());
         }
-        // The caller indexes the row by **position** against the live schema,
-        // so the cells are laid out in that order here - not the buffer's own.
-        let order = self.table_schema_ids(table).unwrap_or_default();
-        let fill = self.fill_values(table, &order);
         let mut rows = std::collections::HashMap::new();
+        let bounded = materialization::active();
         for &seq in ids {
             let Some(k) = entry.pending_rows.index_of(seq) else {
                 continue;
             };
-            if let Some(values) = entry.pending_rows.read_row(k, &order, &fill)? {
+            if let Some(values) = Self::pending_row_for_query(
+                &entry.pending_rows,
+                k,
+                &order,
+                &fill,
+                &declared,
+                None,
+                bounded,
+            )? {
                 rows.insert(seq, values);
             }
         }
@@ -6961,6 +7640,7 @@ impl Engine {
         // live schema's column order.
         let order = self.table_schema_ids(&table).unwrap_or_default();
         let fill = self.fill_values(&table, &order);
+        let declared = self.column_types(&table).unwrap_or_default();
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(None);
@@ -6972,6 +7652,7 @@ impl Engine {
                 .saturating_mul(size_of::<(usize, Vec<Value>)>()),
         )?;
         let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(entry.pending_rows.len());
+        let bounded = materialization::active();
         for k in 0..entry.pending_rows.len() {
             let seq = entry.pending_rows.row_id(k);
             if dead.contains(seq as u64) {
@@ -6982,16 +7663,18 @@ impl Engine {
                     continue;
                 }
             }
-            let Some(mut values) = entry.pending_rows.read_row(k, &order, &fill)? else {
+            let Some(values) = Self::pending_row_for_query(
+                &entry.pending_rows,
+                k,
+                &order,
+                &fill,
+                &declared,
+                wanted,
+                bounded,
+            )?
+            else {
                 continue;
             };
-            if let Some(wanted) = wanted {
-                for (index, value) in values.iter_mut().enumerate() {
-                    if !wanted.contains(&index) {
-                        *value = Value::Null;
-                    }
-                }
-            }
             out.push((seq, values));
         }
         drop(tables);
@@ -7133,9 +7816,10 @@ impl Engine {
         table: &str,
         wanted: &[usize],
         bounds: Option<&ColumnBounds>,
-    ) -> Option<Batch> {
-        self.read_columns_with_limit(table, wanted, bounds, None, None)
-            .map(|(_, batch)| batch)
+    ) -> Result<Option<Batch>> {
+        Ok(self
+            .read_columns_with_limit(table, wanted, bounds, None, None)?
+            .map(|(_, batch)| batch))
     }
 
     /// Like [`Self::read_columns_batch`], also returning the row ids in the
@@ -7145,7 +7829,7 @@ impl Engine {
         &self,
         table: &str,
         wanted: &[usize],
-    ) -> Option<(Vec<usize>, Batch)> {
+    ) -> Result<Option<(Vec<usize>, Batch)>> {
         self.read_columns_with_limit(table, wanted, None, None, None)
     }
 
@@ -7157,7 +7841,7 @@ impl Engine {
         limit: &mut Materialization,
         page: Option<&BoundedPage<'_>>,
     ) -> Result<Option<Batch>> {
-        let result = self.read_columns_with_limit(table, wanted, bounds, Some(limit), page);
+        let result = self.read_columns_with_limit(table, wanted, bounds, Some(limit), page)?;
         limit.check()?;
         Ok(result.map(|(_, batch)| batch))
     }
@@ -7167,8 +7851,32 @@ impl Engine {
         table: &str,
         wanted: &[usize],
         bounds: Option<&ColumnBounds>,
+        limit: Option<&mut Materialization>,
+        page: Option<&BoundedPage<'_>>,
+    ) -> Result<Option<(Vec<usize>, Batch)>> {
+        let mut codebook_error = None;
+        let result = self.read_columns_with_limit_opt(
+            table,
+            wanted,
+            bounds,
+            limit,
+            page,
+            &mut codebook_error,
+        );
+        match codebook_error {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
+    }
+
+    fn read_columns_with_limit_opt(
+        &self,
+        table: &str,
+        wanted: &[usize],
+        bounds: Option<&ColumnBounds>,
         mut limit: Option<&mut Materialization>,
         page: Option<&BoundedPage<'_>>,
+        codebook_error: &mut Option<Error>,
     ) -> Option<(Vec<usize>, Batch)> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
@@ -7182,6 +7890,15 @@ impl Engine {
         let blocks = self.visible_block_ids(&table);
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
         let patch_handle = self.patch_handle(&table);
+        let db_id = self.database_id_of(&table);
+        let codebooks = match self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
+        {
+            Ok(codebooks) => codebooks,
+            Err(error) => {
+                *codebook_error = Some(error);
+                return None;
+            }
+        };
         let page_full = |rows| page.is_some_and(|page| rows >= page.end);
         let predicate = page.and_then(|page| {
             page.predicate
@@ -7255,10 +7972,11 @@ impl Engine {
                     if let Some((predicate, positions)) = predicate {
                         for &pos in positions {
                             let mut column = column_buffer(&meta.types[pos]);
-                            Self::decode_block_column_limited(
+                            match Self::decode_block_column_limited(
                                 &meta.ids,
                                 &meta.types,
                                 &types,
+                                &codebooks,
                                 block.as_ref(),
                                 pos,
                                 &[slot],
@@ -7267,7 +7985,14 @@ impl Engine {
                                 !filter_outlines_charged,
                                 seq_base,
                                 read_patch,
-                            )?;
+                            ) {
+                                Ok(Some(())) => {}
+                                Ok(None) => return None,
+                                Err(error) => {
+                                    *codebook_error = Some(error);
+                                    return None;
+                                }
+                            }
                             filter_row[pos] = column.value_at(0);
                         }
                         filter_outlines_charged = true;
@@ -7287,10 +8012,11 @@ impl Engine {
                 }
             }
             for (out, pos) in wanted.iter().enumerate() {
-                Self::decode_block_column_limited(
+                match Self::decode_block_column_limited(
                     &meta.ids,
                     &meta.types,
                     &types,
+                    &codebooks,
                     block.as_ref(),
                     *pos,
                     &shown_slots,
@@ -7300,7 +8026,14 @@ impl Engine {
                         || predicate.is_none_or(|(_, columns)| !columns.contains(pos)),
                     seq_base,
                     read_patch,
-                )?;
+                ) {
+                    Ok(Some(())) => {}
+                    Ok(None) => return None,
+                    Err(error) => {
+                        *codebook_error = Some(error);
+                        return None;
+                    }
+                }
             }
         }
         // Rows a commit appended since the last checkpoint live in the append
@@ -7310,6 +8043,7 @@ impl Engine {
         let view = self.append_view(&table, read_ts);
         let order = self.table_schema_ids(&table).unwrap_or_default();
         let fill = self.fill_values(&table, &order);
+        let declared = self.column_types(&table).unwrap_or_default();
         let buffered_empty = {
             let tables = self.tables.lock().unwrap();
             tables
@@ -7349,11 +8083,25 @@ impl Engine {
                             ))?;
                         }
                     }
-                    Some(
-                        col_id
-                            .and_then(|id| pending.cell(index, id))
-                            .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed)),
-                    )
+                    let value = col_id
+                        .and_then(|id| {
+                            if let Some(vector) = pending.vector_at(index, id) {
+                                let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                                return Some(std::borrow::Cow::Owned(
+                                    Self::pending_typed_embedding(decl, vector),
+                                ));
+                            }
+                            let raw = pending.cell(index, id)?;
+                            let converted = declared
+                                .get(pos)
+                                .and_then(|d| Self::pending_embedding_value(d, raw.as_ref()));
+                            Some(match converted {
+                                Some(value) => std::borrow::Cow::Owned(value),
+                                None => raw,
+                            })
+                        })
+                        .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed));
+                    Some(value)
                 };
                 if let Some((predicate, positions)) = predicate {
                     for &pos in positions {
@@ -7361,6 +8109,9 @@ impl Engine {
                         if let Some(limit) = limit.as_deref_mut() {
                             let bytes = match value.as_deref() {
                                 Some(Value::Str(value)) => value.len().saturating_mul(2),
+                                Some(Value::Embedding { bytes, .. }) => {
+                                    bytes.len().saturating_mul(2)
+                                }
                                 _ => 0,
                             };
                             limit.charge(32usize.saturating_add(bytes))?;
@@ -7386,6 +8137,7 @@ impl Engine {
                     if let Some(limit) = limit.as_deref_mut() {
                         let bytes = match value.as_deref() {
                             Some(Value::Str(value)) => value.len().saturating_mul(2),
+                            Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
                             _ => 0,
                         };
                         limit.charge(32usize.saturating_add(bytes))?;
@@ -7439,6 +8191,21 @@ impl Engine {
         table: &str,
         wanted: &[usize],
         rows: &[u64],
+    ) -> Result<Option<Batch>> {
+        let mut codebook_error = None;
+        let result = self.read_columns_batch_for_rows_opt(table, wanted, rows, &mut codebook_error);
+        match codebook_error {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
+    }
+
+    fn read_columns_batch_for_rows_opt(
+        &self,
+        table: &str,
+        wanted: &[usize],
+        rows: &[u64],
+        codebook_error: &mut Option<Error>,
     ) -> Option<Batch> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
@@ -7466,15 +8233,20 @@ impl Engine {
                     (0..entry.pending_rows.len())
                         .filter_map(|k| {
                             let seq = entry.pending_rows.row_id(k);
-                            requested.contains(&seq).then(|| {
-                                (
-                                    seq,
-                                    entry
-                                        .pending_rows
-                                        .row_or_null(k, &meta.ids)
-                                        .unwrap_or_default(),
-                                )
-                            })
+                            if !requested.contains(&seq) {
+                                return None;
+                            }
+                            let values = Self::pending_row_for_query(
+                                &entry.pending_rows,
+                                k,
+                                &meta.ids,
+                                &[],
+                                &meta.types,
+                                None,
+                                false,
+                            )
+                            .ok()??;
+                            Some((seq, values))
                         })
                         .collect()
                 }
@@ -7483,6 +8255,15 @@ impl Engine {
         };
         let blocks = self.visible_block_ids(&table);
         let patch_handle = self.patch_handle(&table);
+        let db_id = self.database_id_of(&table);
+        let codebooks = match self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
+        {
+            Ok(codebooks) => codebooks,
+            Err(error) => {
+                *codebook_error = Some(error);
+                return None;
+            }
+        };
 
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|i| rows[*i]);
@@ -7546,17 +8327,25 @@ impl Engine {
                     let seq_base = ((segment_id as u64) << 32)
                         | (u64::from(block_index) * DEFAULT_BLOCK_CAPACITY as u64);
                     for (o, pos) in wanted.iter().enumerate() {
-                        Self::decode_block_column(
+                        match Self::decode_block_column(
                             &meta.ids,
                             &meta.types,
                             &types,
+                            &codebooks,
                             block.as_ref(),
                             *pos,
                             &shown,
                             &mut cols[o],
                             seq_base,
                             read_patch,
-                        )?;
+                        ) {
+                            Ok(Some(())) => {}
+                            Ok(None) => return None,
+                            Err(error) => {
+                                *codebook_error = Some(error);
+                                return None;
+                            }
+                        }
                     }
                     Some((cols, shown))
                 });
@@ -7632,6 +8421,7 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
         columns: &dyn BlockColumns,
         pos: usize,
         // The block's slots to emit, ascending: every visible slot for a scan,
@@ -7641,9 +8431,9 @@ impl Engine {
         out: &mut ColumnData,
         seq_base: u64,
         patch: Option<PatchRead<'_>>,
-    ) -> Option<()> {
+    ) -> Result<Option<()>> {
         Self::decode_block_column_limited(
-            ids, type_text, types, columns, pos, slots, out, None, true, seq_base, patch,
+            ids, type_text, types, codebooks, columns, pos, slots, out, None, true, seq_base, patch,
         )
     }
 
@@ -7652,6 +8442,44 @@ impl Engine {
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
+        codebooks: &ColumnCodebooks,
+        columns: &dyn BlockColumns,
+        pos: usize,
+        slots: &[usize],
+        out: &mut ColumnData,
+        limit: Option<&mut Materialization>,
+        charge_outline: bool,
+        seq_base: u64,
+        patch: Option<PatchRead<'_>>,
+    ) -> Result<Option<()>> {
+        let mut codebook_error = None;
+        let result = Self::decode_block_column_limited_opt(
+            ids,
+            type_text,
+            types,
+            codebooks,
+            columns,
+            pos,
+            slots,
+            out,
+            limit,
+            charge_outline,
+            seq_base,
+            patch,
+            &mut codebook_error,
+        );
+        match codebook_error {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_column_limited_opt(
+        ids: &[u64],
+        type_text: &[String],
+        types: &[i32],
+        codebooks: &ColumnCodebooks,
         columns: &dyn BlockColumns,
         pos: usize,
         slots: &[usize],
@@ -7660,6 +8488,7 @@ impl Engine {
         charge_outline: bool,
         seq_base: u64,
         patch: Option<PatchRead<'_>>,
+        codebook_error: &mut Option<Error>,
     ) -> Option<()> {
         let column_type = types.get(pos)?;
         let column_id = ids.get(pos).copied().unwrap_or(pos as u64);
@@ -7670,6 +8499,13 @@ impl Engine {
             storage::definition::format::split_body_refs(raw_body, DEFAULT_BLOCK_CAPACITY, layout);
         let kind = outline_kind(&type_text[pos]);
         let shape = embedding_shape(&type_text[pos]);
+        let pq_codec = if kind == OutlineKind::Tensor {
+            storage::definition::multivector::codec_of_type_text(&type_text[pos])
+                .ok()
+                .filter(|codec| codec.is_pq())
+        } else {
+            None
+        };
         if charge_outline && kind != OutlineKind::None && !slots.is_empty() {
             if let Some(limit) = limit.as_deref_mut() {
                 limit.charge(raw_outline.len().saturating_mul(64))?;
@@ -7685,12 +8521,77 @@ impl Engine {
             // charges its payload exactly as a stored VARCHAR/JSON cell does.
             if let Some(p) = patch {
                 if let Some(value) = p.get(seq_base + row as u64, column_id) {
-                    if let Some(limit) = limit.as_deref_mut() {
-                        if let Value::Str(text) = value {
-                            let factor = if *column_type == 22 { 64 } else { 2 };
-                            limit.charge(text.len().saturating_mul(factor))?;
+                    let owned;
+                    let value = if let Some((dim, elem)) = shape {
+                        match value {
+                            Value::Null => value,
+                            Value::Embedding { .. } => {
+                                if let Some(limit) = limit.as_deref_mut() {
+                                    if let Value::Embedding { bytes, .. } = value {
+                                        limit.charge(bytes.len().saturating_mul(64))?;
+                                    }
+                                }
+                                value
+                            }
+                            other => {
+                                let renders_null = matches!(
+                                    other,
+                                    Value::Str(text) if text.eq_ignore_ascii_case("null")
+                                );
+                                let width = storage::definition::format::embedding_size(elem, dim);
+                                if let Some(limit) = limit.as_deref_mut() {
+                                    if !renders_null {
+                                        limit.charge(width.saturating_mul(64))?;
+                                    }
+                                }
+                                let rendered;
+                                let text = match other {
+                                    Value::Str(text) => text.as_str(),
+                                    _ => {
+                                        rendered = other.to_slt_string();
+                                        rendered.as_str()
+                                    }
+                                };
+                                match encode_value_with_shape(
+                                    &type_text[pos],
+                                    Some((dim, elem)),
+                                    *column_type,
+                                    text,
+                                ) {
+                                    Ok(Some(bytes)) => {
+                                        owned = Value::Embedding {
+                                            dimension: dim,
+                                            element_type: elem,
+                                            bytes,
+                                        };
+                                    }
+                                    Ok(None) => owned = Value::Null,
+                                    Err(_) => {
+                                        owned = Value::Embedding {
+                                            dimension: dim,
+                                            element_type: elem,
+                                            bytes: vec![0u8; width],
+                                        };
+                                    }
+                                }
+                                &owned
+                            }
                         }
-                    }
+                    } else {
+                        if let Some(limit) = limit.as_deref_mut() {
+                            match value {
+                                Value::Str(text) => {
+                                    let factor = if *column_type == 22 { 64 } else { 2 };
+                                    limit.charge(text.len().saturating_mul(factor))?;
+                                }
+                                Value::Embedding { bytes, .. } => {
+                                    limit.charge(bytes.len().saturating_mul(64))?;
+                                }
+                                _ => {}
+                            }
+                        }
+                        value
+                    };
                     out.push_value(value);
                     continue;
                 }
@@ -7721,6 +8622,15 @@ impl Engine {
                     }
                 }
             }
+            if let Some((dim, elem)) = shape {
+                let width = storage::definition::format::embedding_size(elem, dim);
+                let at = row * width;
+                match data.get(at..at + width) {
+                    Some(bytes) => out.push_embedding(dim, elem, bytes),
+                    None => out.push_null(),
+                }
+                continue;
+            }
             // A tensor / multivector / sparse / array cell is a slot into the
             // column's outline: the value exists only as text, and `Utf8` is the
             // buffer its declared type maps to (`column_buffer`). Declining the
@@ -7732,10 +8642,21 @@ impl Engine {
                 let text = match kind {
                     OutlineKind::Tensor => {
                         let at = row * 8;
+                        let slot = data.get(at..at + 8).unwrap_or(&[]);
+                        if let Err(error) = check_multivector_codebook(
+                            &type_text[pos],
+                            pq_codec,
+                            tensor_slot_count(slot),
+                            codebooks.get(pos).and_then(|c| c.as_deref()),
+                        ) {
+                            *codebook_error = Some(error);
+                            return None;
+                        }
                         decode_tensor_value(
                             &type_text[pos],
-                            data.get(at..at + 8).unwrap_or(&[]),
+                            slot,
                             raw_outline,
+                            codebooks.get(pos).and_then(|c| c.as_deref()),
                         )
                     }
                     OutlineKind::TensorArray => {
@@ -8041,6 +8962,8 @@ impl Engine {
                 let types_owned = types.clone();
                 let wanted_owned = wanted.map(|w| w.to_vec());
                 let rows_owned = rows_wanted.cloned();
+                let codebooks =
+                    self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)?;
                 let patch_handle = self.patch_handle(&table);
                 let decoded =
                     crate::fanout::map_cpu_bound(mapped, workers, move |(at, id, block)| {
@@ -8053,6 +8976,7 @@ impl Engine {
                                 Self::decode_block_visible_mapped(
                                     &meta_owned,
                                     &types_owned,
+                                    &codebooks,
                                     id,
                                     block,
                                     wanted_owned.as_deref(),
@@ -8080,6 +9004,7 @@ impl Engine {
         for ((at, _id), decoded) in candidates.into_iter().zip(decoded) {
             match decoded {
                 BlockDecode::Rows(cells) => rows.extend(cells),
+                BlockDecode::Failed(error) => return Err(error),
                 // The first block that cannot be opened is "no blocks for this
                 // table"; one that opened but did not decode, or any failure
                 // after the first block, ends the scan - exactly the split the
@@ -8192,11 +9117,10 @@ impl Engine {
                     continue;
                 }
             }
-            if let Some(Value::Str(s)) = row.get(col_idx) {
-                out.push((
-                    seq as u32,
-                    crate::parse_vec_str(s).iter().map(|x| *x as f32).collect(),
-                ));
+            if let Some(cell) = row.get(col_idx) {
+                if let Some(vector) = embedding_value_f32(cell) {
+                    out.push((seq as u32, vector));
+                }
             }
         }
         Ok(out)
@@ -8225,10 +9149,10 @@ impl Engine {
         &self,
         table: &str,
         column: usize,
-    ) -> Vec<(usize, String)> {
+    ) -> Result<Vec<(usize, String)>> {
         let table = self.qualified_table(table);
         let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(types) = meta
             .types
@@ -8236,14 +9160,14 @@ impl Engine {
             .map(|t| column_type_of(t))
             .collect::<Option<Vec<_>>>()
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let root = self.blocks_root();
         let wanted = [column];
         let mut out = Vec::new();
         for id in self.visible_block_ids(&table) {
             if let Some(cells) =
-                self.decode_block_cells(&table, &root, &meta, &types, id, Some(&wanted))
+                self.decode_block_cells(&table, &root, &meta, &types, id, Some(&wanted))?
             {
                 for (seq, mut cells) in cells {
                     let text = if column < cells.len() {
@@ -8261,7 +9185,7 @@ impl Engine {
             }
         }
         out.sort_by_key(|(seq, _)| *seq);
-        out
+        Ok(out)
     }
 
     /// Builds a C++ HNSW `chunk_0.idx` body for `column`'s vectors (task #70).
@@ -10932,11 +11856,11 @@ impl Engine {
         skip: usize,
         resume: Option<WalkCursor>,
         each: &'a mut (dyn FnMut(u64, &[&[f32]]) -> DocStep + Send),
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WalkEnd> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<WalkEnd>> + Send + 'a>> {
         Box::pin(async move {
             let table = self.qualified_table(table);
             let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-                return WalkEnd::Finished;
+                return Ok(WalkEnd::Finished);
             };
             let Some(types) = meta
                 .types
@@ -10944,18 +11868,37 @@ impl Engine {
                 .map(|t| column_type_of(t))
                 .collect::<Option<Vec<_>>>()
             else {
-                return WalkEnd::Finished;
+                return Ok(WalkEnd::Finished);
             };
             // One `Arc` lookup for the whole walk: `is_deleted` loads the set per
             // call, which would put a lock and a journal scan in the row loop.
             let dead = self.deleted_set(&table);
             let root = self.blocks_root();
             let wanted = [col];
-            // The element type decides the path: a `FLOAT` tensor borrows its
-            // tokens out of the outline, anything else (a `BIT` tensor) still has
-            // to be rendered.
-            let elem = tensor_shape(meta.types.get(col).map(String::as_str).unwrap_or(""))
-                .map(|(_, _, elem)| elem);
+            // A `MULTIVECTOR` column (any storage codec) and a raw `FLOAT`
+            // tensor borrow or decode their tokens straight out of the outline.
+            // Anything else (a `BIT`/integer tensor) still renders to text.
+            let column_type_text = meta.types.get(col).map(String::as_str).unwrap_or("");
+            let tensor_info = tensor_shape(column_type_text);
+            let elem = tensor_info.map(|(_, _, elem)| elem);
+            let direct_rows =
+                tensor_info.is_some_and(|(column_type, _, _)| column_type == 14) || elem == Some(6);
+            let db_id = self.database_id_of(&table);
+            let codebook = {
+                let engine = self.clone_owned();
+                let meta_owned = meta.clone();
+                let type_text = column_type_text.to_string();
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || {
+                        engine.column_codebook(&meta_owned, db_id, col, &type_text)
+                    })
+                    .await?
+            };
+            // Only a non-empty PQ/IVFPQ row needs the codebook; a NULL cell and
+            // an empty tensor stay readable without one.
+            let pq_codec = storage::definition::multivector::codec_of_type_text(column_type_text)
+                .ok()
+                .filter(|c| c.is_pq());
             // Rows per block, read once from the block metas. The watermark is a
             // **document** offset, so a block that ends before it contributes nothing
             // and must not be decoded: parsing every mirrored row on every dump is
@@ -11004,7 +11947,7 @@ impl Engine {
                         }
                     }
                 }
-                if elem == Some(6) {
+                if direct_rows {
                     // The one blocking call in the walk: opening and mapping a
                     // block file. Awaited here, before anything borrows the bytes,
                     // so the wait does not hold the worker.
@@ -11048,41 +11991,47 @@ impl Engine {
                         let word = u64::from_le_bytes(word);
                         let count = (word & 0xffff) as usize;
                         let offset = (word >> 16) as usize;
-                        let owned: Vec<Vec<f32>>;
-                        let rows: Vec<&[f32]> = if let Some(rows) =
-                            storage::definition::fixed_f32::tensor_rows_f32(
-                                outline, offset, count, dims,
-                            ) {
-                            rows
-                        } else {
-                            // A misaligned outline: decode instead of borrowing.
-                            owned = match storage::definition::fixed_f32::copy_tensor_rows(
-                                outline, offset, count, dims,
-                            ) {
-                                Some(rows) => rows,
-                                None => continue,
-                            };
-                            owned.iter().map(Vec::as_slice).collect()
+                        check_multivector_codebook(
+                            column_type_text,
+                            pq_codec,
+                            count,
+                            codebook.as_deref(),
+                        )?;
+                        let Some(decoded) = tensor_doc_rows(
+                            column_type_text,
+                            outline,
+                            offset,
+                            count,
+                            dims,
+                            codebook.as_deref(),
+                        ) else {
+                            continue;
+                        };
+                        let rows: Vec<&[f32]> = match &decoded {
+                            TensorDocRows::Borrowed(rows) => rows.clone(),
+                            TensorDocRows::Flat(flat) => flat.chunks_exact(dims).collect(),
                         };
                         seen += 1;
                         match each(seq, &rows) {
                             DocStep::Continue => {}
                             DocStep::Pause => {
-                                return WalkEnd::Paused(WalkCursor {
+                                return Ok(WalkEnd::Paused(WalkCursor {
                                     block: block_at,
                                     within: slot_at,
                                     seen,
-                                })
+                                }))
                             }
                         }
                     }
                     continue;
                 }
-                let Some(cells) = self
+                let cells = match self
                     .decode_block_cells_async(&table, &root, &meta, &types, id, Some(&wanted))
                     .await
-                else {
-                    continue;
+                {
+                    Ok(Some(cells)) => cells,
+                    Ok(None) => continue,
+                    Err(error) => return Err(error),
                 };
                 for (cell_at, (seq, cell)) in cells.into_iter().enumerate() {
                     if cell_at < skip_within {
@@ -11106,11 +12055,11 @@ impl Engine {
                         match each(seq as u64, &rows) {
                             DocStep::Continue => {}
                             DocStep::Pause => {
-                                return WalkEnd::Paused(WalkCursor {
+                                return Ok(WalkEnd::Paused(WalkCursor {
                                     block: block_at,
                                     within: cell_at,
                                     seen,
-                                })
+                                }))
                             }
                         }
                     }
@@ -11148,16 +12097,16 @@ impl Engine {
                     match each(seq as u64, &rows) {
                         DocStep::Continue => {}
                         DocStep::Pause => {
-                            return WalkEnd::Paused(WalkCursor {
+                            return Ok(WalkEnd::Paused(WalkCursor {
                                 block: block_ids.len(),
                                 within: row_at,
                                 seen,
-                            })
+                            }))
                         }
                     }
                 }
             }
-            WalkEnd::Finished
+            Ok(WalkEnd::Finished)
         })
     }
 
@@ -11289,7 +12238,7 @@ impl Engine {
                     }
                     DocStep::Continue
                 })
-                .await;
+                .await?;
             }
         }
         let mut index = match reuse {
@@ -11449,7 +12398,7 @@ impl Engine {
                             batch_tokens += doc.len();
                             DocStep::Continue
                         })
-                        .await;
+                        .await?;
                     // Insert what the walk accumulated, whether it paused or finished.
                     if !lens.is_empty() {
                         if !probed && reuse.is_some() {
@@ -12903,28 +13852,12 @@ fn round_half_elements(text: &str, bf16: bool) -> String {
             let r = if bf16 {
                 f32::from_bits((v.to_bits() >> 16) << 16)
             } else {
-                f16_bits_to_f32(::common::fp16::f32_to_f16_bits(v))
+                ::common::fp16::f16_bits_to_f32(::common::fp16::f32_to_f16_bits(v))
             };
             format!("{r}")
         })
         .collect();
     format!("[{}]", parts.join(","))
-}
-
-/// IEEE half -> f32 (the inverse of `common::fp16::f32_to_f16_bits`).
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let frac = u32::from(bits & 0x3ff);
-    if exp == 0 {
-        // Subnormal (or zero): value = frac * 2^-24
-        let v = frac as f32 * (2f32.powi(-24));
-        return if sign != 0 { -v } else { v };
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7f80_0000 | (frac << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
 }
 
 /// What `coerce_row` does to one column, decided once per column.
