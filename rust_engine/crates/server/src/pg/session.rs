@@ -60,49 +60,9 @@ impl Session {
             .await;
         if let Ok(postgres) = postgres {
             if self.allows_writes() && postgres.iter().any(is_autocommit_write) {
-                let [statement] = <[ast::Statement; 1]>::try_from(postgres).map_err(|_| {
-                    QueryError::new(
-                        "0A000",
-                        "PostgreSQL writes require a single-statement request",
-                    )
-                })?;
-                let plan = self
-                    .engine
-                    .bind_postgres(
-                        self.id,
-                        text,
-                        Some(statement),
-                        &[],
-                        self.connection.as_ref(),
-                    )
-                    .await?;
-                let result = self.execute_write(&plan, &[]).await?;
-                return Ok(vec![self.simple_result(Execution::Native(result), None)?]);
+                return self.execute_postgres_write(&text, postgres).await;
             }
-            let mut postgres_executable = true;
-            for statement in &postgres {
-                require_postgres_read_only(statement)?;
-                postgres_executable &= matches!(statement, ast::Statement::Query(_))
-                    || session_command(statement)?.is_some();
-            }
-            if postgres_executable {
-                self.requests.mark_read_only();
-                let mut results = Vec::with_capacity(postgres.len());
-                for statement in postgres {
-                    executor::pg_compat::check_cancellation()?;
-                    let plan = self
-                        .engine
-                        .bind_postgres(
-                            self.id,
-                            String::new(),
-                            Some(statement),
-                            &[],
-                            self.connection.as_ref(),
-                        )
-                        .await?;
-                    let result = self.execute_prepared(&plan, &[]).await?;
-                    results.push(self.simple_result(result, plan.columns)?);
-                }
+            if let Some(results) = self.execute_postgres_read_only(postgres).await? {
                 return Ok(results);
             }
         }
@@ -117,6 +77,64 @@ impl Session {
             .into_iter()
             .map(|result| self.simple_result(Execution::Native(result), None))
             .collect()
+    }
+
+    async fn execute_postgres_write(
+        &self,
+        text: &str,
+        postgres: Vec<ast::Statement>,
+    ) -> Result<Vec<SimpleResult>, QueryError> {
+        let [statement] = <[ast::Statement; 1]>::try_from(postgres).map_err(|_| {
+            QueryError::new(
+                "0A000",
+                "PostgreSQL writes require a single-statement request",
+            )
+        })?;
+        let plan = self
+            .engine
+            .bind_postgres(
+                self.id,
+                text.to_owned(),
+                Some(statement),
+                &[],
+                self.connection.as_ref(),
+            )
+            .await?;
+        let result = self.execute_write(&plan, &[]).await?;
+        Ok(vec![self.simple_result(Execution::Native(result), None)?])
+    }
+
+    async fn execute_postgres_read_only(
+        &self,
+        postgres: Vec<ast::Statement>,
+    ) -> Result<Option<Vec<SimpleResult>>, QueryError> {
+        let mut postgres_executable = true;
+        for statement in &postgres {
+            require_postgres_read_only(statement)?;
+            postgres_executable &= matches!(statement, ast::Statement::Query(_))
+                || session_command(statement)?.is_some();
+        }
+        if !postgres_executable {
+            return Ok(None);
+        }
+        self.requests.mark_read_only();
+        let mut results = Vec::with_capacity(postgres.len());
+        for statement in postgres {
+            executor::pg_compat::check_cancellation()?;
+            let plan = self
+                .engine
+                .bind_postgres(
+                    self.id,
+                    String::new(),
+                    Some(statement),
+                    &[],
+                    self.connection.as_ref(),
+                )
+                .await?;
+            let result = self.execute_prepared(&plan, &[]).await?;
+            results.push(self.simple_result(result, plan.columns)?);
+        }
+        Ok(Some(results))
     }
 
     fn simple_result(

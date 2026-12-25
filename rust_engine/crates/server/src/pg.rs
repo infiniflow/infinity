@@ -94,92 +94,7 @@ async fn write_simple_query(
             if results.is_empty() {
                 writer.write_all(&typed(b'I', b"")).await?;
             }
-            'results: for SimpleResult {
-                result,
-                description,
-                resident: _resident,
-            } in results
-            {
-                let result = match result {
-                    Execution::Native(result) => result,
-                    Execution::Command(tag) => {
-                        writer.write_all(&command_complete_frame(tag)).await?;
-                        continue;
-                    }
-                };
-                let tag = match result {
-                    QueryResult::Rows {
-                        mut columns, rows, ..
-                    } => {
-                        // Several legacy SHOW results carry anonymous columns.
-                        // The batch retains the column buffers even when names
-                        // were omitted from the native response.
-                        for index in columns.len()..rows.data.len() {
-                            columns.push(format!("c{index}"));
-                        }
-                        if columns.len() > i16::MAX as usize {
-                            writer
-                                .write_all(&error_frame(
-                                    "ERROR",
-                                    "54000",
-                                    "too many PostgreSQL result columns",
-                                ))
-                                .await?;
-                            break;
-                        }
-                        let description = description
-                            .filter(|description| description.len() == columns.len())
-                            .unwrap_or_else(|| {
-                                columns
-                                    .into_iter()
-                                    .map(|name| ResultColumn::expression(name, Type::Text, true))
-                                    .collect()
-                            });
-                        match row_description_frame(&description, &[]) {
-                            Ok(frame) => writer.write_all(&frame).await?,
-                            Err(error) => {
-                                writer
-                                    .write_all(&error_frame("ERROR", error.code, &error.message))
-                                    .await?;
-                                break;
-                            }
-                        }
-                        for row in 0..rows.len() {
-                            if let Err(error) = executor::pg_compat::check_cancellation() {
-                                let error = QueryError::from(error);
-                                writer
-                                    .write_all(&error_frame("ERROR", error.code, &error.message))
-                                    .await?;
-                                break 'results;
-                            }
-                            match data_row_frame(&rows, row, &description, &[]) {
-                                Ok(data) => writer.write_all(&data).await?,
-                                Err(error) => {
-                                    writer
-                                        .write_all(&error_frame(
-                                            "ERROR",
-                                            error.code,
-                                            &error.message,
-                                        ))
-                                        .await?;
-                                    break 'results;
-                                }
-                            }
-                        }
-                        format!("SELECT {}", rows.len())
-                    }
-                    QueryResult::Inserted { count } => format!("INSERT 0 {count}"),
-                    QueryResult::Deleted { count } => format!("DELETE {count}"),
-                    QueryResult::Updated { count } => format!("UPDATE {count}"),
-                    QueryResult::CreatedTable { .. } => "CREATE TABLE".to_owned(),
-                    QueryResult::CreatedDatabase { .. } => "CREATE DATABASE".to_owned(),
-                    QueryResult::DroppedDatabase { .. } => "DROP DATABASE".to_owned(),
-                    QueryResult::CreatedIndex { .. } => "CREATE INDEX".to_owned(),
-                    QueryResult::DroppedTable { .. } => "DROP TABLE".to_owned(),
-                    QueryResult::DroppedIndex { .. } => "DROP INDEX".to_owned(),
-                };
-                writer.write_all(&command_complete_frame(&tag)).await?;
-            }
+            write_simple_results(results, writer).await?;
         }
         Err(error) => {
             writer
@@ -189,6 +104,123 @@ async fn write_simple_query(
     }
     writer.write_all(&ready_frame()).await?;
     writer.flush().await
+}
+
+async fn write_simple_results(
+    results: Vec<SimpleResult>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    for SimpleResult {
+        result,
+        description,
+        resident: _resident,
+    } in results
+    {
+        let result = match result {
+            Execution::Native(result) => result,
+            Execution::Command(tag) => {
+                writer.write_all(&command_complete_frame(tag)).await?;
+                continue;
+            }
+        };
+        let Some(tag) = write_simple_result(result, description, writer).await? else {
+            break;
+        };
+        writer.write_all(&command_complete_frame(&tag)).await?;
+    }
+    Ok(())
+}
+
+async fn write_simple_result(
+    result: QueryResult,
+    description: Option<Vec<ResultColumn>>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> std::io::Result<Option<String>> {
+    match result {
+        QueryResult::Rows {
+            mut columns, rows, ..
+        } => write_rows_query(writer, &mut columns, &rows, description).await,
+        QueryResult::Inserted { count } => Ok(Some(format!("INSERT 0 {count}"))),
+        QueryResult::Deleted { count } => Ok(Some(format!("DELETE {count}"))),
+        QueryResult::Updated { count } => Ok(Some(format!("UPDATE {count}"))),
+        QueryResult::CreatedTable { .. } => Ok(Some("CREATE TABLE".to_owned())),
+        QueryResult::CreatedDatabase { .. } => Ok(Some("CREATE DATABASE".to_owned())),
+        QueryResult::DroppedDatabase { .. } => Ok(Some("DROP DATABASE".to_owned())),
+        QueryResult::CreatedIndex { .. } => Ok(Some("CREATE INDEX".to_owned())),
+        QueryResult::DroppedTable { .. } => Ok(Some("DROP TABLE".to_owned())),
+        QueryResult::DroppedIndex { .. } => Ok(Some("DROP INDEX".to_owned())),
+    }
+}
+
+async fn write_rows_query(
+    writer: &mut (impl AsyncWrite + Unpin),
+    columns: &mut Vec<String>,
+    rows: &executor::Batch,
+    description: Option<Vec<ResultColumn>>,
+) -> std::io::Result<Option<String>> {
+    // Several legacy SHOW results carry anonymous columns.
+    // The batch retains the column buffers even when names
+    // were omitted from the native response.
+    for index in columns.len()..rows.data.len() {
+        columns.push(format!("c{index}"));
+    }
+    if columns.len() > i16::MAX as usize {
+        writer
+            .write_all(&error_frame(
+                "ERROR",
+                "54000",
+                "too many PostgreSQL result columns",
+            ))
+            .await?;
+        return Ok(None);
+    }
+    let description = description
+        .filter(|description| description.len() == columns.len())
+        .unwrap_or_else(|| {
+            columns
+                .iter()
+                .map(|name| ResultColumn::expression(name.clone(), Type::Text, true))
+                .collect()
+        });
+    match row_description_frame(&description, &[]) {
+        Ok(frame) => writer.write_all(&frame).await?,
+        Err(error) => {
+            writer
+                .write_all(&error_frame("ERROR", error.code, &error.message))
+                .await?;
+            return Ok(None);
+        }
+    }
+    if !write_rows_data(writer, rows, &description).await? {
+        return Ok(None);
+    }
+    Ok(Some(format!("SELECT {}", rows.len())))
+}
+
+async fn write_rows_data(
+    writer: &mut (impl AsyncWrite + Unpin),
+    rows: &executor::Batch,
+    description: &[ResultColumn],
+) -> std::io::Result<bool> {
+    for row in 0..rows.len() {
+        if let Err(error) = executor::pg_compat::check_cancellation() {
+            let error = QueryError::from(error);
+            writer
+                .write_all(&error_frame("ERROR", error.code, &error.message))
+                .await?;
+            return Ok(false);
+        }
+        match data_row_frame(rows, row, description, &[]) {
+            Ok(data) => writer.write_all(&data).await?,
+            Err(error) => {
+                writer
+                    .write_all(&error_frame("ERROR", error.code, &error.message))
+                    .await?;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Bytes for the startup handshake (`AuthenticationOk`, the parameters, the

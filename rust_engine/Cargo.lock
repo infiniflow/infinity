@@ -3147,12 +3147,14 @@ dependencies = [
 name = "server"
 version = "0.1.0"
 dependencies = [
+ "catalog",
  "common",
  "executor",
  "expression",
  "getrandom 0.4.3",
  "parser",
  "pilota",
+ "storage",
  "tempfile",
  "thrift",
  "tokio",

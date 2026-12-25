@@ -331,46 +331,9 @@ impl Extended {
             .get_mut(name)
             .ok_or_else(|| missing_portal(name))?;
         cancellation_point()?;
-        let (batch, start, resident) =
-            match std::mem::replace(&mut portal.state, PortalState::Done(None)) {
-                PortalState::Bound(values) => {
-                    if portal.statement.statement.is_none() {
-                        writer.write_all(&typed(b'I', b"")).await?;
-                        return Ok(());
-                    }
-                    let rows = match session.execute_prepared(&portal.statement, &values).await? {
-                        Execution::Native(QueryResult::Rows { rows, .. }) => rows,
-                        Execution::Command(tag) => {
-                            portal.state = PortalState::Done(Some(tag));
-                            writer.write_all(&command_complete_frame(tag)).await?;
-                            return Ok(());
-                        }
-                        _ => {
-                            return Err(
-                                QueryError::new("XX000", "expected PostgreSQL query rows").into()
-                            )
-                        }
-                    };
-                    let resident = session.budget.hold(rows.allocated_bytes())?;
-                    (rows, 0, resident)
-                }
-                PortalState::Suspended {
-                    batch,
-                    next,
-                    resident,
-                } => (batch, next, resident),
-                PortalState::Done(tag) => {
-                    if portal.statement.statement.is_none() {
-                        writer.write_all(&typed(b'I', b"")).await?;
-                    } else {
-                        portal.state = PortalState::Done(tag);
-                        writer
-                            .write_all(&command_complete_frame(tag.unwrap_or("SELECT 0")))
-                            .await?;
-                    }
-                    return Ok(());
-                }
-            };
+        let Some((batch, start, resident)) = resume_portal(portal, session, writer).await? else {
+            return Ok(());
+        };
         let columns = portal
             .statement
             .columns
@@ -388,26 +351,110 @@ impl Extended {
         } else {
             start.saturating_add(max_rows).min(batch.len())
         };
-        for index in start..end {
-            cancellation_point()?;
-            writer
-                .write_all(&data_row_frame(&batch, index, columns, &portal.formats)?)
-                .await?;
-        }
-        if end < batch.len() {
-            portal.state = PortalState::Suspended {
-                batch,
-                next: end,
-                resident,
-            };
-            writer.write_all(&typed(b's', b"")).await?;
-        } else {
-            writer
-                .write_all(&command_complete_frame(&format!("SELECT {}", end - start)))
-                .await?;
-        }
+        write_portal_rows(writer, &batch, start, end, columns, &portal.formats).await?;
+        finish_portal_page(portal, batch, end, resident, start, writer).await?;
         Ok(())
     }
+}
+
+async fn resume_portal(
+    portal: &mut Portal,
+    session: &Session,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<Option<(Batch, usize, Charge)>, DispatchError> {
+    match std::mem::replace(&mut portal.state, PortalState::Done(None)) {
+        PortalState::Bound(values) => begin_bound_portal(portal, session, values, writer).await,
+        PortalState::Suspended {
+            batch,
+            next,
+            resident,
+        } => Ok(Some((batch, next, resident))),
+        PortalState::Done(tag) => {
+            finish_done_portal(portal, tag, writer).await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn begin_bound_portal(
+    portal: &mut Portal,
+    session: &Session,
+    values: Vec<Value>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<Option<(Batch, usize, Charge)>, DispatchError> {
+    if portal.statement.statement.is_none() {
+        writer.write_all(&typed(b'I', b"")).await?;
+        return Ok(None);
+    }
+    let rows = match session.execute_prepared(&portal.statement, &values).await? {
+        Execution::Native(QueryResult::Rows { rows, .. }) => rows,
+        Execution::Command(tag) => {
+            portal.state = PortalState::Done(Some(tag));
+            writer.write_all(&command_complete_frame(tag)).await?;
+            return Ok(None);
+        }
+        _ => {
+            return Err(QueryError::new("XX000", "expected PostgreSQL query rows").into());
+        }
+    };
+    let resident = session.budget.hold(rows.allocated_bytes())?;
+    Ok(Some((rows, 0, resident)))
+}
+
+async fn finish_done_portal(
+    portal: &mut Portal,
+    tag: Option<&'static str>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<(), DispatchError> {
+    if portal.statement.statement.is_none() {
+        writer.write_all(&typed(b'I', b"")).await?;
+    } else {
+        portal.state = PortalState::Done(tag);
+        writer
+            .write_all(&command_complete_frame(tag.unwrap_or("SELECT 0")))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn write_portal_rows(
+    writer: &mut (impl AsyncWrite + Unpin),
+    batch: &Batch,
+    start: usize,
+    end: usize,
+    columns: &[executor::pg_compat::ResultColumn],
+    formats: &[Format],
+) -> Result<(), DispatchError> {
+    for index in start..end {
+        cancellation_point()?;
+        writer
+            .write_all(&data_row_frame(batch, index, columns, formats)?)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn finish_portal_page(
+    portal: &mut Portal,
+    batch: Batch,
+    end: usize,
+    resident: Charge,
+    start: usize,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<(), DispatchError> {
+    if end < batch.len() {
+        portal.state = PortalState::Suspended {
+            batch,
+            next: end,
+            resident,
+        };
+        writer.write_all(&typed(b's', b"")).await?;
+    } else {
+        writer
+            .write_all(&command_complete_frame(&format!("SELECT {}", end - start)))
+            .await?;
+    }
+    Ok(())
 }
 
 fn cancellation_point() -> Result<(), QueryError> {

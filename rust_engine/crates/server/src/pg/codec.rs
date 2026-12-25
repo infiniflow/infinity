@@ -126,32 +126,34 @@ pub(super) fn decode_startup(payload: &[u8]) -> DecodeResult<StartupMessage> {
             pid: body.i32()?,
             secret: body.i32()?,
         },
-        V3 => {
-            let mut parameters = StartupParameters::default();
-            loop {
-                let name = body.string()?;
-                if name.is_empty() {
-                    break;
-                }
-                let value = body.string()?;
-                let slot = match name {
-                    "user" => &mut parameters.user,
-                    "database" => &mut parameters.database,
-                    "application_name" => &mut parameters.application_name,
-                    "client_encoding" => &mut parameters.client_encoding,
-                    "options" => &mut parameters.options,
-                    _ => return Err("unsupported PostgreSQL startup parameter"),
-                };
-                if slot.replace(value.to_owned()).is_some() {
-                    return Err("repeated PostgreSQL startup parameter");
-                }
-            }
-            StartupMessage::Connect(parameters)
-        }
+        V3 => StartupMessage::Connect(read_startup_parameters(&mut body)?),
         _ => return Err("unsupported PostgreSQL startup protocol version"),
     };
     body.finish()?;
     Ok(message)
+}
+
+fn read_startup_parameters(body: &mut Decoder<'_>) -> DecodeResult<StartupParameters> {
+    let mut parameters = StartupParameters::default();
+    loop {
+        let name = body.string()?;
+        if name.is_empty() {
+            break;
+        }
+        let value = body.string()?;
+        let slot = match name {
+            "user" => &mut parameters.user,
+            "database" => &mut parameters.database,
+            "application_name" => &mut parameters.application_name,
+            "client_encoding" => &mut parameters.client_encoding,
+            "options" => &mut parameters.options,
+            _ => return Err("unsupported PostgreSQL startup parameter"),
+        };
+        if slot.replace(value.to_owned()).is_some() {
+            return Err("repeated PostgreSQL startup parameter");
+        }
+    }
+    Ok(parameters)
 }
 
 pub(super) enum FrontendMessage<'a> {
@@ -191,83 +193,114 @@ pub(super) enum Target {
 pub(super) fn decode_message(kind: u8, payload: &[u8]) -> DecodeResult<FrontendMessage<'_>> {
     let mut body = Decoder::new(payload);
     let command = match kind {
-        b'Q' => FrontendMessage::Query(body.string()?),
-        b'P' => {
-            let name = body.string()?;
-            let sql = body.string()?;
-            let count = usize::from(body.u16()?);
-            let oids = body
-                .take(count * 4)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|oid| u32::from_be_bytes(*oid))
-                .collect();
-            FrontendMessage::Parse { name, sql, oids }
-        }
-        b'B' => {
-            let portal = body.string()?;
-            let statement = body.string()?;
-            let parameter_formats = body.formats()?;
-            let count = usize::from(body.u16()?);
-            if parameter_formats.len() > 1 && parameter_formats.len() != count {
-                return Err("Bind parameter format count does not match parameter count");
-            }
-            if count > body.remaining.len() / 4 {
-                return Err("truncated Bind parameter lengths");
-            }
-            let mut parameters = Vec::with_capacity(count);
-            for _ in 0..count {
-                parameters.push(match body.i32()? {
-                    -1 => None,
-                    length if length >= 0 => Some(body.take(length as usize)?),
-                    _ => return Err("invalid Bind parameter length"),
-                });
-            }
-            let result_formats = body.formats()?;
-            FrontendMessage::Bind(Bind {
-                portal,
-                statement,
-                parameter_formats,
-                parameters,
-                result_formats,
-            })
-        }
-        b'C' | b'D' => {
-            let target = match body.take(1)?[0] {
-                b'S' => Target::Statement,
-                b'P' => Target::Portal,
-                _ => return Err("invalid statement or portal target"),
-            };
-            let name = body.string()?;
-            if kind == b'C' {
-                FrontendMessage::Close(target, name)
-            } else {
-                FrontendMessage::Describe(target, name)
-            }
-        }
-        b'E' => {
-            let portal = body.string()?;
-            let max_rows =
-                usize::try_from(body.i32()?).map_err(|_| "negative Execute row limit")?;
-            FrontendMessage::Execute { portal, max_rows }
-        }
-        b'H' => FrontendMessage::Flush,
-        b'S' => FrontendMessage::Sync,
-        b'X' => FrontendMessage::Terminate,
-        b'd' => {
-            body.take(payload.len())?;
-            FrontendMessage::Copy
-        }
-        b'c' => FrontendMessage::Copy,
-        b'f' => {
-            body.string()?;
-            FrontendMessage::Copy
-        }
+        b'Q' | b'P' | b'B' | b'C' | b'D' | b'E' => decode_structured(kind, &mut body)?,
+        b'H' | b'S' | b'X' => decode_simple(kind)?,
+        b'd' | b'c' | b'f' => decode_copy(kind, &mut body, payload.len())?,
         _ => return Err("unknown PostgreSQL frontend message"),
     };
     body.finish()?;
     Ok(command)
+}
+
+fn decode_structured<'a>(kind: u8, body: &mut Decoder<'a>) -> DecodeResult<FrontendMessage<'a>> {
+    match kind {
+        b'Q' => Ok(FrontendMessage::Query(body.string()?)),
+        b'P' => decode_parse(body),
+        b'B' => decode_bind(body),
+        b'C' | b'D' => decode_close_or_describe(kind, body),
+        _ => decode_execute(body),
+    }
+}
+
+fn decode_simple(kind: u8) -> DecodeResult<FrontendMessage<'static>> {
+    Ok(match kind {
+        b'H' => FrontendMessage::Flush,
+        b'S' => FrontendMessage::Sync,
+        _ => FrontendMessage::Terminate,
+    })
+}
+
+fn decode_copy<'a>(
+    kind: u8,
+    body: &mut Decoder<'a>,
+    payload_len: usize,
+) -> DecodeResult<FrontendMessage<'a>> {
+    match kind {
+        b'd' => {
+            body.take(payload_len)?;
+        }
+        b'f' => {
+            body.string()?;
+        }
+        _ => {}
+    }
+    Ok(FrontendMessage::Copy)
+}
+
+fn decode_parse<'a>(body: &mut Decoder<'a>) -> DecodeResult<FrontendMessage<'a>> {
+    let name = body.string()?;
+    let sql = body.string()?;
+    let count = usize::from(body.u16()?);
+    let oids = body
+        .take(count * 4)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|oid| u32::from_be_bytes(*oid))
+        .collect();
+    Ok(FrontendMessage::Parse { name, sql, oids })
+}
+
+fn decode_bind<'a>(body: &mut Decoder<'a>) -> DecodeResult<FrontendMessage<'a>> {
+    let portal = body.string()?;
+    let statement = body.string()?;
+    let parameter_formats = body.formats()?;
+    let count = usize::from(body.u16()?);
+    if parameter_formats.len() > 1 && parameter_formats.len() != count {
+        return Err("Bind parameter format count does not match parameter count");
+    }
+    if count > body.remaining.len() / 4 {
+        return Err("truncated Bind parameter lengths");
+    }
+    let mut parameters = Vec::with_capacity(count);
+    for _ in 0..count {
+        parameters.push(match body.i32()? {
+            -1 => None,
+            length if length >= 0 => Some(body.take(length as usize)?),
+            _ => return Err("invalid Bind parameter length"),
+        });
+    }
+    let result_formats = body.formats()?;
+    Ok(FrontendMessage::Bind(Bind {
+        portal,
+        statement,
+        parameter_formats,
+        parameters,
+        result_formats,
+    }))
+}
+
+fn decode_close_or_describe<'a>(
+    kind: u8,
+    body: &mut Decoder<'a>,
+) -> DecodeResult<FrontendMessage<'a>> {
+    let target = match body.take(1)?[0] {
+        b'S' => Target::Statement,
+        b'P' => Target::Portal,
+        _ => return Err("invalid statement or portal target"),
+    };
+    let name = body.string()?;
+    if kind == b'C' {
+        Ok(FrontendMessage::Close(target, name))
+    } else {
+        Ok(FrontendMessage::Describe(target, name))
+    }
+}
+
+fn decode_execute<'a>(body: &mut Decoder<'a>) -> DecodeResult<FrontendMessage<'a>> {
+    let portal = body.string()?;
+    let max_rows = usize::try_from(body.i32()?).map_err(|_| "negative Execute row limit")?;
+    Ok(FrontendMessage::Execute { portal, max_rows })
 }
 
 struct Decoder<'a> {
