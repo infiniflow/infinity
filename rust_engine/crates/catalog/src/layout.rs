@@ -2164,69 +2164,96 @@ pub fn read_segments(store: &dyn MetaStore) -> Result<Vec<SegmentSet>> {
 /// The C++ reader derives a block's column files from the column ids and its
 /// row count from the block's `version` file (`ColumnMeta::FilePaths`,
 /// `GetBlockRowCount`), so there are no per-block column records to write.
-/// `drop|seg|{db}/{table}/{segment}` — the commit ts at which `segment` was
-/// deprecated by a compaction (`NewTxn::Compact` -> the WAL's deprecated
-/// segment list). A reader whose `begin_ts` is at or above it ignores the
-/// segment; the files and the catalog records stay until `Cleanup`.
-pub fn dropped_segment_key(db_id: &str, table_id: &str, segment_id: u32) -> String {
-    format!("drop|seg|{db_id}/{table_id}/{segment_id}")
+macro_rules! key_ss_u32 {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: &str, c: u32) -> String {
+            format!($fmt, a, b, c)
+        }
+    };
+}
+macro_rules! key_ss_u64_u32 {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: &str, c: u64, d: u32) -> String {
+            format!($fmt, a, b, c, d)
+        }
+    };
+}
+macro_rules! key_s_u64_s {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: u64, c: &str) -> String {
+            format!($fmt, a, b, c)
+        }
+    };
+}
+macro_rules! key_ss_u64_s {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: &str, c: u64, d: &str) -> String {
+            format!($fmt, a, b, c, d)
+        }
+    };
+}
+macro_rules! key_sss_u64_s {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: &str, c: &str, d: u64, e: &str) -> String {
+            format!($fmt, a, b, c, d, e)
+        }
+    };
+}
+macro_rules! key_sss_u32_u64 {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: &str, c: &str, d: u32, e: u64) -> String {
+            format!($fmt, a, b, c, d, e)
+        }
+    };
+}
+macro_rules! key_sss_u32 {
+    ($name:ident, $fmt:literal) => {
+        pub fn $name(a: &str, b: &str, c: &str, d: u32) -> String {
+            format!($fmt, a, b, c, d)
+        }
+    };
 }
 
-/// `drop|idx_seg|{db}/{table}/{index}/{segment}` — the same for one index's
-/// copy of a deprecated segment (`drop|idx_seg|1/0/1/0 = 32` in a probe of a
-/// four-segment table compacted at ts 32).
-pub fn dropped_index_segment_key(
-    db_id: &str,
-    table_id: &str,
-    index_id: u64,
-    segment_id: u32,
-) -> String {
-    format!("drop|idx_seg|{db_id}/{table_id}/{index_id}/{segment_id}")
-}
+// `drop|seg|{db}/{table}/{segment}` — the commit ts at which `segment` was
+// deprecated by a compaction (`NewTxn::Compact` -> the WAL's deprecated
+// segment list). A reader whose `begin_ts` is at or above it ignores the
+// segment; the files and the catalog records stay until `Cleanup`.
+key_ss_u32!(dropped_segment_key, "drop|seg|{}/{}/{}");
 
-/// `drop|db|{name}/{create_ts}/{db_id}` — the commit ts at which
-/// `DROP DATABASE` deprecated the database (`NewTxn::PrepareCommitDropDB` ->
-/// `KeyEncode::DropDBKey`).
-///
-/// The marker is the **whole** drop: the reference leaves `catalog|db|…` and
-/// every record below it in place and only writes this key, which is what makes
-/// `CatalogMeta::GetDBMeta` report the database as gone. `Cleanup` deletes the
-/// marker and the records it deprecated, in that order, so a directory that
-/// crashed between the two is still readable.
-pub fn dropped_db_key(db_name: &str, create_ts: u64, db_id: &str) -> String {
-    format!("drop|db|{db_name}/{create_ts}/{db_id}")
-}
+// `drop|idx_seg|{db}/{table}/{index}/{segment}` — the same for one index's
+// copy of a deprecated segment (`drop|idx_seg|1/0/1/0 = 32` in a probe of a
+// four-segment table compacted at ts 32).
+key_ss_u64_u32!(dropped_index_segment_key, "drop|idx_seg|{}/{}/{}/{}");
 
-/// `drop|tbl|{db}/{name}/{create_ts}/{table_id}` — the same for a table
-/// (`NewTxn::PrepareCommitDropTable`; `DBMeta::GetTableID` consults it after
-/// resolving the name to its newest `catalog|tbl|…` record).
-pub fn dropped_table_key(db_id: &str, table_name: &str, create_ts: u64, table_id: &str) -> String {
-    format!("drop|tbl|{db_id}/{table_name}/{create_ts}/{table_id}")
-}
+// `drop|db|{name}/{create_ts}/{db_id}` — the commit ts at which
+// `DROP DATABASE` deprecated the database (`NewTxn::PrepareCommitDropDB` ->
+// `KeyEncode::DropDBKey`).
+//
+// The marker is the **whole** drop: the reference leaves `catalog|db|…` and
+// every record below it in place and only writes this key, which is what makes
+// `CatalogMeta::GetDBMeta` report the database as gone. `Cleanup` deletes the
+// marker and the records it deprecated, in that order, so a directory that
+// crashed between the two is still readable.
+key_s_u64_s!(dropped_db_key, "drop|db|{}/{}/{}");
 
-/// `drop|tbl_name|{db}/{name}/{create_ts}/{table_id}` — the marker an
-/// `ALTER TABLE … RENAME TO` leaves on the **old** name
-/// (`KeyEncode::RenameTableKey`, `PrepareCommitRenameTable`).
-///
-/// The rename writes no new table id and touches no column, segment or index
-/// record: it adds the new name's `catalog|tbl|` record (same id) and this
-/// marker, which is what makes the old name stop resolving
-/// (`DBMeta::GetTableID` checks it next to `drop|tbl|`).
-pub fn renamed_table_key(db_id: &str, table_name: &str, create_ts: u64, table_id: &str) -> String {
-    format!("drop|tbl_name|{db_id}/{table_name}/{create_ts}/{table_id}")
-}
+// `drop|tbl|{db}/{name}/{create_ts}/{table_id}` — the same for a table
+// (`NewTxn::PrepareCommitDropTable`; `DBMeta::GetTableID` consults it after
+// resolving the name to its newest `catalog|tbl|…` record).
+key_ss_u64_s!(dropped_table_key, "drop|tbl|{}/{}/{}/{}");
 
-/// `drop|idx|{db}/{table}/{name}/{create_ts}/{index_id}` — the same for an
-/// index (`NewTxn::ReplayDropIndex`).
-pub fn dropped_index_key(
-    db_id: &str,
-    table_id: &str,
-    index_name: &str,
-    create_ts: u64,
-    index_id: &str,
-) -> String {
-    format!("drop|idx|{db_id}/{table_id}/{index_name}/{create_ts}/{index_id}")
-}
+// `drop|tbl_name|{db}/{name}/{create_ts}/{table_id}` — the marker an
+// `ALTER TABLE … RENAME TO` leaves on the **old** name
+// (`KeyEncode::RenameTableKey`, `PrepareCommitRenameTable`).
+//
+// The rename writes no new table id and touches no column, segment or index
+// record: it adds the new name's `catalog|tbl|` record (same id) and this
+// marker, which is what makes the old name stop resolving
+// (`DBMeta::GetTableID` checks it next to `drop|tbl|`).
+key_ss_u64_s!(renamed_table_key, "drop|tbl_name|{}/{}/{}/{}");
+
+// `drop|idx|{db}/{table}/{name}/{create_ts}/{index_id}` — the same for an
+// index (`NewTxn::ReplayDropIndex`).
+key_sss_u64_s!(dropped_index_key, "drop|idx|{}/{}/{}/{}/{}");
 
 /// Whether `key` (a `drop|…` record) is present.
 pub(crate) fn is_dropped(store: &dyn MetaStore, key: &str) -> Result<bool> {
@@ -3296,30 +3323,15 @@ pub fn read_index_coverage(
     Ok(Some(out))
 }
 
-/// `drop|idx_chunk|{db}|{tbl}|{idx}|{seg}|{chunk}` (`KeyEncode::DropChunkIndexKey`,
-/// `kv_code_impl.cpp:287`): the marker a commit writes for each chunk an
-/// optimize superseded. `Cleanup` deletes the chunk file and only then the
-/// marker, so a crash in between leaves the chunk invisible instead of
-/// resurrecting it.
-pub fn drop_index_chunk_key(
-    db_id: &str,
-    table_id: &str,
-    index_id: &str,
-    segment_id: u32,
-    chunk_id: u64,
-) -> String {
-    format!("drop|idx_chunk|{db_id}|{table_id}|{index_id}|{segment_id}|{chunk_id}")
-}
+// `drop|idx_chunk|{db}|{tbl}|{idx}|{seg}|{chunk}` (`KeyEncode::DropChunkIndexKey`,
+// `kv_code_impl.cpp:287`): the marker a commit writes for each chunk an
+// optimize superseded. `Cleanup` deletes the chunk file and only then the
+// marker, so a crash in between leaves the chunk invisible instead of
+// resurrecting it.
+key_sss_u32_u64!(drop_index_chunk_key, "drop|idx_chunk|{}|{}|{}|{}|{}");
 
-/// The prefix every marker of one segment index shares.
-pub fn drop_index_chunk_prefix(
-    db_id: &str,
-    table_id: &str,
-    index_id: &str,
-    segment_id: u32,
-) -> String {
-    format!("drop|idx_chunk|{db_id}|{table_id}|{index_id}|{segment_id}|")
-}
+// The prefix every marker of one segment index shares.
+key_sss_u32!(drop_index_chunk_prefix, "drop|idx_chunk|{}|{}|{}|{}|");
 
 /// Whatever an optimize merged away, in the reference's two steps: the chunk
 /// leaves the segment's chunk list now (`SegmentIndexMeta::RemoveChunkIDs`,

@@ -243,13 +243,17 @@ impl<T: Clone + Default> ColumnVector<T> {
         *self = other.clone();
     }
 
-    /// C++ `ColumnVector::Initialize(other, start_idx, end_idx)`.
-    pub fn initialize_slice(&mut self, other: &Self, start: usize, end: usize) {
+    fn initialize_from(
+        &mut self,
+        other: &Self,
+        capacity: usize,
+        rows: impl Iterator<Item = usize>,
+    ) {
         self.vector_type = ColumnVectorType::Flat;
-        self.capacity = end.saturating_sub(start);
+        self.capacity = capacity;
         self.data.clear();
         self.validity.clear();
-        for row in start..end {
+        for row in rows {
             self.data.push(other.get(row).cloned().unwrap_or_default());
             self.validity.push(other.get(row).is_some());
         }
@@ -257,18 +261,14 @@ impl<T: Clone + Default> ColumnVector<T> {
         self.constant = None;
     }
 
+    /// C++ `ColumnVector::Initialize(other, start_idx, end_idx)`.
+    pub fn initialize_slice(&mut self, other: &Self, start: usize, end: usize) {
+        self.initialize_from(other, end.saturating_sub(start), start..end);
+    }
+
     /// C++ `ColumnVector::Initialize(other, const Selection &)`.
     pub fn initialize_selection(&mut self, other: &Self, selection: &[usize]) {
-        self.vector_type = ColumnVectorType::Flat;
-        self.capacity = selection.len();
-        self.data.clear();
-        self.validity.clear();
-        for &row in selection {
-            self.data.push(other.get(row).cloned().unwrap_or_default());
-            self.validity.push(other.get(row).is_some());
-        }
-        self.size = self.data.len();
-        self.constant = None;
+        self.initialize_from(other, selection.len(), selection.iter().copied());
     }
 }
 
@@ -512,10 +512,20 @@ macro_rules! set_typed_block_value {
     }};
 }
 
+fn render_value_list<T: ToString>(values: &[T]) -> String {
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 impl Column {
-    /// The C++ logical type this column stores.
-    pub fn logical_type(&self) -> LogicalType {
-        if matches!(
+    fn is_low_column(&self) -> bool {
+        matches!(
             self,
             Column::Int(_)
                 | Column::Float(_)
@@ -528,7 +538,12 @@ impl Column {
                 | Column::HugeInt(_)
                 | Column::Float32(_)
                 | Column::Decimal(_)
-        ) {
+        )
+    }
+
+    /// The C++ logical type this column stores.
+    pub fn logical_type(&self) -> LogicalType {
+        if self.is_low_column() {
             return self.logical_type_low();
         }
         self.logical_type_high()
@@ -663,24 +678,8 @@ impl Column {
             Column::Uuid(c) => c
                 .get(row)
                 .map(|v| v.iter().map(|b| format!("{b:02x}")).collect::<String>()),
-            Column::Embedding(c) => c.get(row).map(|v| {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }),
-            Column::Array(c) => c.get(row).map(|v| {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }),
+            Column::Embedding(c) => c.get(row).map(|v| render_value_list(&v)),
+            Column::Array(c) => c.get(row).map(|v| render_value_list(&v)),
             Column::Mixed(c) => c.get(row).map(|v| v.text()),
             Column::Json(c) => c.get(row).map(|v| v.compact()),
             Column::RowId(c) => c
