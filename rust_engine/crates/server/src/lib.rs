@@ -773,6 +773,21 @@ fn read_string_request_bytes(mut reader: &[u8]) -> Result<(i64, HashMap<i16, Str
     read_string_request(&mut ip)
 }
 
+fn no_engine_response(session_id: i64) -> CommonResponse {
+    CommonResponse {
+        error_code: 1,
+        error_msg: "no engine bound".into(),
+        session_id,
+    }
+}
+
+fn finish_command<T>(result: Result<T>, session_id: i64) -> CommonResponse {
+    match result {
+        Ok(_) => ok_response(session_id),
+        Err(error) => error_response(&error, session_id),
+    }
+}
+
 fn read_sid_name_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
     let (mut sid, mut name) = (0i64, String::new());
     ip.read_request_fields(|ip, f| {
@@ -1168,11 +1183,7 @@ struct DbTableArgs {
 
 impl DbTableArgs {
     fn read(reader: &[u8]) -> Result<Self> {
-        let mut reader = reader;
-        let (sid, fields) = {
-            let mut ip = TwIn::new(&mut reader, true);
-            read_string_request(&mut ip)?
-        };
+        let (sid, fields) = read_string_request_bytes(reader)?;
         let get = |id: i16| fields.get(&id).cloned().unwrap_or_default();
         let conflict = [3i16, 4, 5]
             .iter()
@@ -1793,11 +1804,7 @@ dispatch_reader_arm!(dispatch_update, reader, engine, {
                 Ok(_) => ok_response(sid),
                 Err(e) => error_response(&e, sid),
             },
-            None => CommonResponse {
-                error_code: 1,
-                error_msg: "no engine bound".into(),
-                session_id: sid,
-            },
+            None => no_engine_response(sid),
         }
     };
     Ok(ArmResponse::Common(resp))
@@ -1890,11 +1897,7 @@ dispatch_reader_arm!(dispatch_insert, reader, engine, {
                         }
                     }
                 },
-                None => CommonResponse {
-                    error_code: 1,
-                    error_msg: "no engine bound".into(),
-                    session_id: sid,
-                },
+                None => no_engine_response(sid),
             };
         }
     }
@@ -2438,19 +2441,15 @@ dispatch_named_arm!(dispatch_maintenance, name, reader, engine, {
 dispatch_named_arm!(dispatch_flush_cleanup, name, reader, engine, {
     let (sid, _) = read_string_request_bytes(reader)?;
     let resp = match engine.as_ref() {
-        Some(eng) => match if name == "Cleanup" {
-            eng.cleanup().await
-        } else {
-            eng.flush().await
-        } {
-            Ok(()) => ok_response(sid),
-            Err(e) => error_response(&e, sid),
-        },
-        None => CommonResponse {
-            error_code: 1,
-            error_msg: "no engine bound".into(),
-            session_id: sid,
-        },
+        Some(eng) => {
+            let result = if name == "Cleanup" {
+                eng.cleanup().await
+            } else {
+                eng.flush().await
+            };
+            finish_command(result, sid)
+        }
+        None => no_engine_response(sid),
     };
     Ok(ArmResponse::Common(resp))
 });
@@ -2466,15 +2465,8 @@ dispatch_reader_arm!(dispatch_compact, reader, engine, {
     // `block_on`, which parks this worker for the whole merge. Same
     // reason as `insert_literals_inner` above.
     let resp = match engine.as_ref() {
-        Some(eng) => match eng.compact_table(&full).await {
-            Ok(()) => ok_response(sid),
-            Err(e) => error_response(&e, sid),
-        },
-        None => CommonResponse {
-            error_code: 1,
-            error_msg: "no engine bound".into(),
-            session_id: sid,
-        },
+        Some(eng) => finish_command(eng.compact_table(&full).await, sid),
+        None => no_engine_response(sid),
     };
     Ok(ArmResponse::Common(resp))
 });
@@ -2534,29 +2526,15 @@ dispatch_named_arm!(dispatch_misc_maintenance, name, reader, engine, {
         let (db, table, index_name) = (get(1), get(2), get(3));
         let full = full_table_name(&db, &table);
         match engine.as_ref() {
-            Some(eng) => match eng.dump_index_transaction(&full, &index_name).await {
-                Ok(()) => ok_response(sid),
-                Err(e) => error_response(&e, sid),
-            },
-            None => CommonResponse {
-                error_code: 1,
-                error_msg: "no engine bound".into(),
-                session_id: sid,
-            },
+            Some(eng) => finish_command(eng.dump_index_transaction(&full, &index_name).await, sid),
+            None => no_engine_response(sid),
         }
     } else if name == "Optimize" {
         // Merge the index chunks that earlier memory dumps left
         // behind, as the reference's optimize does.
         match engine.as_ref() {
-            Some(eng) => match eng.optimize_indexes_async().await {
-                Ok(()) => ok_response(sid),
-                Err(e) => error_response(&e, sid),
-            },
-            None => CommonResponse {
-                error_code: 1,
-                error_msg: "no engine bound".into(),
-                session_id: sid,
-            },
+            Some(eng) => finish_command(eng.optimize_indexes_async().await, sid),
+            None => no_engine_response(sid),
         }
     } else {
         ok_response(sid)
@@ -2587,24 +2565,18 @@ dispatch_reader_arm!(dispatch_set_config, reader, engine, {
         _ => {
             let sid2 = sid;
             match engine.as_ref() {
-                Some(eng) => match eng
-                    .execute_parsed(
+                Some(eng) => finish_command(
+                    eng.execute_parsed(
                         vec![Statement::SetConfig {
                             key: name.clone(),
                             value: value.clone(),
                         }],
                         "",
                     )
-                    .await
-                {
-                    Ok(_) => ok_response(sid2),
-                    Err(e) => error_response(&e, sid2),
-                },
-                None => CommonResponse {
-                    error_code: 1,
-                    error_msg: "no engine bound".into(),
-                    session_id: sid2,
-                },
+                    .await,
+                    sid2,
+                ),
+                None => no_engine_response(sid2),
             }
         }
     };
@@ -2637,10 +2609,7 @@ dispatch_named_arm!(dispatch_snapshot, name, reader, engine, {
     let mut reader = reader;
     match name {
         "CreateDatabaseSnapshot" | "CreateSystemSnapshot" | "RestoreSnapshot" => {
-            let (sid, fields) = {
-                let mut ip = TwIn::new(&mut reader, true);
-                read_string_request(&mut ip)?
-            };
+            let (sid, fields) = read_string_request_bytes(reader)?;
             let get = |id: i16| fields.get(&id).cloned().unwrap_or_default();
             let resp = match engine.as_ref() {
                 Some(eng) => {
@@ -2670,11 +2639,7 @@ dispatch_named_arm!(dispatch_snapshot, name, reader, engine, {
                         Err(e) => error_response(&e, sid),
                     }
                 }
-                None => CommonResponse {
-                    error_code: 1,
-                    error_msg: "no engine bound".into(),
-                    session_id: sid,
-                },
+                None => no_engine_response(sid),
             };
             Ok(ArmResponse::Common(resp))
         }
@@ -7736,7 +7701,7 @@ impl ValueLit {
 }
 
 /// The subset of `InsertRequest` needed to run `INSERT`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct InsertReq {
     pub db_name: String,
     pub table_name: String,
@@ -7983,12 +7948,7 @@ fn read_insert_field(ip: &mut TwIn<&mut impl Read>) -> Result<(Vec<String>, Vec<
 
 /// Reads the args of an `Insert` CALL (after the message head).
 pub fn read_insert_args(ip: &mut TwIn<&mut impl Read>) -> Result<InsertReq> {
-    let mut r = InsertReq {
-        db_name: String::new(),
-        table_name: String::new(),
-        rows: Vec::new(),
-        session_id: 0,
-    };
+    let mut r = InsertReq::default();
     ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
@@ -8059,17 +8019,25 @@ fn read_string_request_field(
     Ok(())
 }
 
+fn read_mapped_field<R: Read>(
+    ip: &mut TwIn<&mut R>,
+    id: Option<i16>,
+    strs: &mut HashMap<i16, String>,
+    mut read: impl FnMut(&mut TwIn<&mut R>) -> Result<String>,
+) -> Result<()> {
+    let value = read(ip)?;
+    if let Some(id) = id {
+        strs.insert(id, value);
+    }
+    Ok(())
+}
+
 fn read_string_field(
     ip: &mut TwIn<&mut impl Read>,
     id: Option<i16>,
     strs: &mut HashMap<i16, String>,
 ) -> Result<()> {
-    if let Some(id) = id {
-        strs.insert(id, ip.read_string()?);
-    } else {
-        let _ = ip.read_string()?;
-    }
-    Ok(())
+    read_mapped_field(ip, id, strs, |ip| ip.read_string())
 }
 
 fn read_i32_field(
@@ -8077,12 +8045,7 @@ fn read_i32_field(
     id: Option<i16>,
     strs: &mut HashMap<i16, String>,
 ) -> Result<()> {
-    if let Some(id) = id {
-        strs.insert(id, ip.read_i32()?.to_string());
-    } else {
-        let _ = ip.read_i32()?;
-    }
-    Ok(())
+    read_mapped_field(ip, id, strs, |ip| Ok(ip.read_i32()?.to_string()))
 }
 
 /// Reads the wrapper struct of a string request, storing an enum option.
@@ -8391,7 +8354,7 @@ fn read_snapshot_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
 }
 
 /// The subset of `DeleteRequest` needed to run `DELETE`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeleteReq {
     pub db_name: String,
     pub table_name: String,
@@ -8416,12 +8379,7 @@ impl DeleteReq {
 
 /// Reads the args of a `Delete` CALL (after the message head).
 pub fn read_delete_args(ip: &mut TwIn<&mut impl Read>) -> Result<DeleteReq> {
-    let mut r = DeleteReq {
-        db_name: String::new(),
-        table_name: String::new(),
-        where_pred: None,
-        session_id: 0,
-    };
+    let mut r = DeleteReq::default();
     ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
@@ -8462,7 +8420,7 @@ pub fn write_delete_response(
 // -------- Update --------
 
 /// The subset of `UpdateRequest` needed to run `UPDATE`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct UpdateReq {
     pub db_name: String,
     pub table_name: String,
@@ -8509,13 +8467,7 @@ fn read_update_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, ValueLit)>
 }
 
 pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
-    let mut r = UpdateReq {
-        db_name: String::new(),
-        table_name: String::new(),
-        where_pred: None,
-        assignments: Vec::new(),
-        session_id: 0,
-    };
+    let mut r = UpdateReq::default();
     ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
