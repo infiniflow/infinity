@@ -2193,6 +2193,180 @@ fn field_query_bm25_row_tokens(
     Ok(tokens)
 }
 
+struct ProjectionShape<'a> {
+    table: &'a str,
+    columns: &'a Vec<String>,
+    predicate: Option<&'a Expr>,
+    names: &'a Vec<String>,
+    indices: Vec<usize>,
+    pos: Vec<usize>,
+}
+
+fn projection_plan_shape<'a>(
+    plan: &'a LogicalPlan,
+    source_columns: Option<&Vec<String>>,
+) -> Option<ProjectionShape<'a>> {
+    let LogicalPlan::Projection {
+        input,
+        exprs,
+        names,
+    } = plan
+    else {
+        return None;
+    };
+    let indices = projection_column_indices(exprs)?;
+    // The indices are positions in the scan's column list. When the scan was
+    // lowered against a *pruned* list while the rows were materialised in the
+    // unpruned one, the two do not line up and the operators' remapping is what
+    // makes the answer right - leave such a plan to them.
+    let scan_columns = projection_scan_columns(input)?;
+    if indices.iter().any(|i| *i >= scan_columns.len()) {
+        return None;
+    }
+    let pos = projection_positions(scan_columns, source_columns);
+    let (table, columns, predicate) = projection_scan_source(input)?;
+    Some(ProjectionShape {
+        table,
+        columns,
+        predicate,
+        names,
+        indices,
+        pos,
+    })
+}
+
+fn projection_column_indices(exprs: &[Expr]) -> Option<Vec<usize>> {
+    let mut indices = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        match expr {
+            Expr::Column(i) => indices.push(*i),
+            _ => return None,
+        }
+    }
+    Some(indices)
+}
+
+fn projection_scan_columns<'a>(input: &'a LogicalPlan) -> Option<&'a Vec<String>> {
+    match input {
+        LogicalPlan::Scan { columns, .. } => Some(columns),
+        LogicalPlan::Filter { input, .. } => match &**input {
+            LogicalPlan::Scan { columns, .. } => Some(columns),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn projection_positions(
+    scan_columns: &[String],
+    source_columns: Option<&Vec<String>>,
+) -> Vec<usize> {
+    // The rows are laid out as `source_columns`; a name that `source_columns`
+    // does not hold means the rows are already in the scan's layout.
+    match source_columns {
+        Some(full) if full.as_slice() != scan_columns => scan_columns
+            .iter()
+            .map(|name| full.iter().position(|c| c == name))
+            .collect::<Option<Vec<usize>>>()
+            .unwrap_or_else(|| (0..scan_columns.len()).collect()),
+        _ => (0..scan_columns.len()).collect(),
+    }
+}
+
+fn projection_scan_source<'a>(
+    input: &'a LogicalPlan,
+) -> Option<(&'a str, &'a Vec<String>, Option<&'a Expr>)> {
+    match input {
+        LogicalPlan::Scan { table, columns } => Some((table.as_str(), columns, None)),
+        LogicalPlan::Filter { input, predicate } => match &**input {
+            LogicalPlan::Scan { table, columns } => {
+                Some((table.as_str(), columns, Some(predicate)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn direct_scan_positions(
+    columns: &[String],
+    source_columns: Option<&Vec<String>>,
+) -> Option<Vec<usize>> {
+    match source_columns {
+        Some(full) => columns
+            .iter()
+            .map(|name| full.iter().position(|c| c == name))
+            .collect::<Option<Vec<_>>>(),
+        None => Some((0..columns.len()).collect()),
+    }
+}
+
+fn take_identity_block(block: &mut Option<Batch>, width: usize, names: &[String]) -> Option<Batch> {
+    let mut projected = block.take()?;
+    if projected.width() == width {
+        projected.columns = names.to_vec();
+        return Some(projected);
+    }
+    *block = Some(projected);
+    None
+}
+
+fn projection_needed_columns(
+    indices: &[usize],
+    pos: &[usize],
+    predicate: Option<&Expr>,
+) -> Vec<usize> {
+    // The plan's indices are positions in the scan's (pruned) list; the reader
+    // wants positions in the table's.
+    let mut needed: Vec<usize> = indices
+        .iter()
+        .filter_map(|i| pos.get(*i).copied())
+        .collect();
+    if let Some(pred) = predicate {
+        let mut pred_cols = Vec::new();
+        predicate_columns(pred, &mut pred_cols);
+        needed.extend(pred_cols.iter().filter_map(|i| pos.get(*i).copied()));
+    }
+    needed.sort_unstable();
+    needed.dedup();
+    needed
+}
+
+fn remap_projection_rows(rows: Vec<Vec<Value>>, pos: &[usize]) -> Vec<Vec<Value>> {
+    if pos.iter().copied().eq(0..pos.len()) {
+        return rows;
+    }
+    rows.into_iter()
+        .map(|row| {
+            pos.iter()
+                .map(|p| row.get(*p).cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect()
+}
+
+fn filter_projection_rows(rows: &mut Vec<Vec<Value>>, pred: &Expr) {
+    rows.retain(|row| pred.eval_predicate(row));
+}
+
+fn select_projection_cells(rows: Vec<Vec<Value>>, indices: &[usize]) -> Vec<Vec<Value>> {
+    if indices.iter().copied().eq(0..indices.len()) {
+        let mut rows = rows;
+        for row in &mut rows {
+            row.truncate(indices.len());
+        }
+        return rows;
+    }
+    rows.into_iter()
+        .map(|row| {
+            indices
+                .iter()
+                .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect()
+}
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -7057,233 +7231,182 @@ impl Engine {
         // executor as a bare scan: the columns the scan names are the result, so
         // the block reader is the whole plan.
         if let LogicalPlan::Scan { table, columns } = plan {
-            if block.is_some() || rows.is_some() {
-                return Ok(None);
-            }
-            // Only the `SELECT *` shape: the scan names the table's leading
-            // columns in schema order. A reordered or widened list is a
-            // projection the operators must apply.
-            let Ok(schema) = self.table_schema(table) else {
-                return Ok(None);
-            };
-            if !columns
-                .iter()
-                .enumerate()
-                .all(|(i, name)| schema.get(i) == Some(name))
-            {
-                return Ok(None);
-            }
-            let Some(pos): Option<Vec<usize>> = (match source_columns {
-                Some(full) => columns
-                    .iter()
-                    .map(|name| full.iter().position(|c| c == name))
-                    .collect::<Option<Vec<_>>>(),
-                None => Some((0..columns.len()).collect()),
-            }) else {
-                return Ok(None);
-            };
-            let Some(mut batch) = self.read_columns_batch(table, &pos, None)? else {
-                return Ok(None);
-            };
-            batch.columns = columns.clone();
-            return Ok(Some((columns.clone(), batch)));
+            return self.direct_scan_star(
+                table,
+                columns,
+                rows.is_none() && block.is_none(),
+                source_columns,
+            );
         }
-        let LogicalPlan::Projection {
-            input,
-            exprs,
-            names,
-        } = plan
-        else {
+        let Some(shape) = projection_plan_shape(plan, source_columns) else {
             return Ok(None);
-        };
-        let mut indices = Vec::with_capacity(exprs.len());
-        for expr in exprs {
-            match expr {
-                Expr::Column(i) => indices.push(*i),
-                _ => return Ok(None),
-            }
-        }
-        // The indices are positions in the scan's column list. When the scan
-        // was lowered against a *pruned* list while the rows were materialised
-        // in the unpruned one (an index scan, a `LazyLoad` projection), the two
-        // do not line up and the operators' remapping is what makes the answer
-        // right - leave such a plan to them.
-        let scan_columns = match &**input {
-            LogicalPlan::Scan { columns, .. } => Some(columns),
-            LogicalPlan::Filter { input, .. } => match &**input {
-                LogicalPlan::Scan { columns, .. } => Some(columns),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(scan_columns) = scan_columns else {
-            return Ok(None);
-        };
-        if indices.iter().any(|i| *i >= scan_columns.len()) {
-            return Ok(None);
-        }
-        // The rows are laid out as `source_columns`; the plan's indices are
-        // positions in `scan_columns` (the lowerer prunes the ones the query
-        // does not read). Map one onto the other, and - when they differ -
-        // compact each row to the scan layout once, so the projection and the
-        // predicate index the same list.
-        // A name that `source_columns` does not hold means the rows are already
-        // in the scan's layout (a `SEARCH` appends hidden columns the table
-        // schema has no name for), so no remapping is needed.
-        let pos: Vec<usize> = match source_columns {
-            Some(full) if full != scan_columns => scan_columns
-                .iter()
-                .map(|name| full.iter().position(|c| c == name))
-                .collect::<Option<Vec<usize>>>()
-                .unwrap_or_else(|| (0..scan_columns.len()).collect()),
-            _ => (0..scan_columns.len()).collect(),
-        };
-        let (table, columns, predicate) = match &**input {
-            LogicalPlan::Scan { table, columns } => (table, columns, None),
-            LogicalPlan::Filter { input, predicate } => match &**input {
-                LogicalPlan::Scan { table, columns } => (table, columns, Some(predicate)),
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
         };
         // The block mirror already answered this projection: it holds exactly
         // the output columns, so the plan's projection is an identity over it.
-        if let Some(mut projected) = block.take() {
-            if projected.width() == indices.len() {
-                projected.columns = names.clone();
-                return Ok(Some((names.clone(), projected)));
-            }
-            *block = Some(projected);
+        if let Some(projected) = take_identity_block(block, shape.indices.len(), shape.names) {
+            return Ok(Some((shape.names.clone(), projected)));
         }
         // A select list that is nothing but columns, with no predicate, is a
         // column selection: the block reader fills the typed buffers of the
-        // columns the query names and the block is handed over as it is. No row
-        // is built, so nothing is decoded twice.
-        if predicate.is_none() && rows.is_none() {
-            let wanted: Vec<usize> = indices
-                .iter()
-                .filter_map(|i| pos.get(*i).copied())
-                .collect();
-            if wanted.len() == indices.len() {
-                if let Some(mut batch) = self.read_columns_batch(table, &wanted, None)? {
-                    if batch.data.len() == wanted.len() {
-                        batch.columns = names.clone();
-                        return Ok(Some((names.clone(), batch)));
-                    }
-                }
-            }
+        // columns the query names and the block is handed over as it is.
+        if let Some(batch) = self.try_column_selection_batch(
+            shape.table,
+            &shape.indices,
+            &shape.pos,
+            shape.names,
+            shape.predicate.is_none(),
+            rows.is_none(),
+        )? {
+            return Ok(Some((shape.names.clone(), batch)));
         }
         // Only now that the shape is known is the materialised row set taken:
         // it is the caller's, and a plan this function declines must keep it.
-        let mut filtered = false;
-        let mut rows = match rows.take() {
-            Some(rows) => rows,
-            None => {
-                let prune = predicate
-                    .map(|pred| prune_conditions(pred, columns))
-                    .unwrap_or_default();
-                // Decode only the columns the projection and the predicate
-                // read: on a wide row (an embedding, a tensor) the rest is not
-                // even looked at. The reader keeps the row width, so every
-                // index the plan carries still lines up.
-                // The plan's indices are positions in the scan's (pruned) list;
-                // the reader wants positions in the table's.
-                let mut needed: Vec<usize> = indices
-                    .iter()
-                    .filter_map(|i| pos.get(*i).copied())
-                    .collect();
-                if let Some(pred) = predicate {
-                    let mut pred_cols = Vec::new();
-                    predicate_columns(pred, &mut pred_cols);
-                    needed.extend(pred_cols.iter().filter_map(|i| pos.get(*i).copied()));
-                }
-                needed.sort_unstable();
-                needed.dedup();
-                // A predicate runs inside the reader, on the row buffer, so a
-                // row it rejects is never built: the plan's indices are in the
-                // scan's layout, so the predicate is rewritten to the row's.
-                // A predicate is only run inside the reader when it is expected
-                // to reject most rows (`=` against a constant): filtering there
-                // saves the rejected rows' buffers, while a predicate that
-                // matches everything would only add a copy of each row.
-                let narrowed = if self.wide_text_columns(table) {
-                    None
-                } else if let Some(pred) = predicate.filter(|pred| is_equality_predicate(pred)) {
-                    let predicate = remap_columns(pred, &pos);
-                    let read = self
-                        .read_blocks_filtered_values(table, &needed, &prune, &|row: &[Value]| {
-                            predicate.eval_predicate(row)
-                        })
-                        .await
-                        .ok();
-                    filtered = read.is_some();
-                    read
-                } else {
-                    self.read_blocks_pruned_values(table, &needed, &prune)
-                        .await
-                        .ok()
-                };
-                match narrowed {
-                    Some((_, rows)) => {
-                        // A delete reaches the block's `version` at the next
-                        // checkpoint; until then it lives in the table's delete
-                        // log. The block reader returns the tombstoned rows
-                        // (the count guards in `try_rows` expect them), so this
-                        // path - which does not run the row set through
-                        // `try_rows` - drops them here.
-                        let dead = self
-                            .tombstone_set_at(table, crate::read_ts())
-                            .unwrap_or_default();
-                        rows.into_iter()
-                            .filter(|(seq, _)| !dead.contains(*seq as u64))
-                            .map(|(_, cells)| cells)
-                            .collect()
-                    }
-                    None => match self
-                        .fetch_rows_pruned_wanted(table, &prune, Some(&needed))
-                        .await
-                        .ok()
-                    {
-                        Some(rows) => rows,
-                        None => return Ok(None),
-                    },
-                }
-            }
+        let (rows, filtered) = match rows.take() {
+            Some(rows) => (rows, false),
+            None => match self.load_projection_rows(&shape).await? {
+                Some((rows, filtered)) => (rows, filtered),
+                None => return Ok(None),
+            },
         };
-        if !pos.iter().copied().eq(0..pos.len()) {
-            rows = rows
-                .into_iter()
-                .map(|row| {
-                    pos.iter()
-                        .map(|p| row.get(*p).cloned().unwrap_or(Value::Null))
-                        .collect()
-                })
-                .collect();
-        }
-        if let (Some(pred), false) = (predicate, filtered) {
-            rows.retain(|row| pred.eval_predicate(row));
+        let mut rows = remap_projection_rows(rows, &shape.pos);
+        if let (Some(pred), false) = (shape.predicate, filtered) {
+            filter_projection_rows(&mut rows, pred);
         }
         // The scan already produced the selected columns in order: hand the rows
         // over instead of copying every cell out of them again.
-        let identity = indices.iter().copied().eq(0..indices.len());
-        let out = if identity {
-            for row in &mut rows {
-                row.truncate(indices.len());
-            }
-            rows
-        } else {
-            rows.into_iter()
-                .map(|row| {
-                    indices
-                        .iter()
-                        .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
-                        .collect()
-                })
-                .collect()
-        };
+        let out = select_projection_cells(rows, &shape.indices);
         let mut batch = Batch::from_rows(out);
-        batch.columns = names.clone();
-        Ok(Some((names.clone(), batch)))
+        batch.columns = shape.names.clone();
+        Ok(Some((shape.names.clone(), batch)))
+    }
+
+    fn direct_scan_star(
+        &self,
+        table: &str,
+        columns: &[String],
+        no_inputs: bool,
+        source_columns: Option<&Vec<String>>,
+    ) -> Result<Option<(Vec<String>, Batch)>> {
+        if !no_inputs {
+            return Ok(None);
+        }
+        // Only the `SELECT *` shape: the scan names the table's leading
+        // columns in schema order. A reordered or widened list is a projection
+        // the operators must apply.
+        let Ok(schema) = self.table_schema(table) else {
+            return Ok(None);
+        };
+        if !columns
+            .iter()
+            .enumerate()
+            .all(|(i, name)| schema.get(i) == Some(name))
+        {
+            return Ok(None);
+        }
+        let Some(pos) = direct_scan_positions(columns, source_columns) else {
+            return Ok(None);
+        };
+        let Some(mut batch) = self.read_columns_batch(table, &pos, None)? else {
+            return Ok(None);
+        };
+        batch.columns = columns.to_vec();
+        Ok(Some((columns.to_vec(), batch)))
+    }
+
+    fn try_column_selection_batch(
+        &self,
+        table: &str,
+        indices: &[usize],
+        pos: &[usize],
+        names: &[String],
+        no_predicate: bool,
+        no_rows: bool,
+    ) -> Result<Option<Batch>> {
+        if !no_predicate || !no_rows {
+            return Ok(None);
+        }
+        let wanted: Vec<usize> = indices
+            .iter()
+            .filter_map(|i| pos.get(*i).copied())
+            .collect();
+        if wanted.len() != indices.len() {
+            return Ok(None);
+        }
+        let Some(mut batch) = self.read_columns_batch(table, &wanted, None)? else {
+            return Ok(None);
+        };
+        if batch.data.len() != wanted.len() {
+            return Ok(None);
+        }
+        batch.columns = names.to_vec();
+        Ok(Some(batch))
+    }
+
+    async fn load_projection_rows(
+        &self,
+        shape: &ProjectionShape<'_>,
+    ) -> Result<Option<(Vec<Vec<Value>>, bool)>> {
+        let prune = shape
+            .predicate
+            .map(|pred| prune_conditions(pred, shape.columns))
+            .unwrap_or_default();
+        // Decode only the columns the projection and the predicate read: on a
+        // wide row (an embedding, a tensor) the rest is not even looked at.
+        let needed = projection_needed_columns(&shape.indices, &shape.pos, shape.predicate);
+        if !self.wide_text_columns(shape.table) {
+            if let Some(pred) = shape.predicate.filter(|pred| is_equality_predicate(pred)) {
+                // A predicate runs inside the reader, on the row buffer, so a
+                // row it rejects is never built.
+                let predicate = remap_columns(pred, &shape.pos);
+                if let Ok((_, rows)) = self
+                    .read_blocks_filtered_values(
+                        shape.table,
+                        &needed,
+                        &prune,
+                        &|row: &[Value]| predicate.eval_predicate(row),
+                    )
+                    .await
+                {
+                    return Ok(Some((
+                        self.filter_live_projection_rows(shape.table, rows),
+                        true,
+                    )));
+                }
+            } else if let Ok((_, rows)) = self
+                .read_blocks_pruned_values(shape.table, &needed, &prune)
+                .await
+            {
+                return Ok(Some((
+                    self.filter_live_projection_rows(shape.table, rows),
+                    false,
+                )));
+            }
+        }
+        match self
+            .fetch_rows_pruned_wanted(shape.table, &prune, Some(&needed))
+            .await
+            .ok()
+        {
+            Some(rows) => Ok(Some((rows, false))),
+            None => Ok(None),
+        }
+    }
+
+    fn filter_live_projection_rows(
+        &self,
+        table: &str,
+        rows: Vec<(usize, Vec<Value>)>,
+    ) -> Vec<Vec<Value>> {
+        // A delete reaches the block's `version` at the next checkpoint; until
+        // then it lives in the table's delete log. The block reader returns the
+        // tombstoned rows, so this path drops them here.
+        let dead = self
+            .tombstone_set_at(table, crate::read_ts())
+            .unwrap_or_default();
+        rows.into_iter()
+            .filter(|(seq, _)| !dead.contains(*seq as u64))
+            .map(|(_, cells)| cells)
+            .collect()
     }
 
     pub(crate) async fn fetch_rows(&self, table: &str) -> Result<Vec<Vec<Value>>> {
