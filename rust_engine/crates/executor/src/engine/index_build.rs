@@ -320,6 +320,30 @@ fn text_index_bound_matches_predicate(value: &Value) -> bool {
     matches!(value, Value::Str(_) | Value::Bool(_))
 }
 
+struct IndexRecovery {
+    mounted: bool,
+    filled_rows: usize,
+    vouched: bool,
+}
+
+impl IndexRecovery {
+    fn unvouched() -> Self {
+        Self {
+            mounted: false,
+            filled_rows: 0,
+            vouched: false,
+        }
+    }
+
+    fn mounted(filled_rows: usize) -> Self {
+        Self {
+            mounted: true,
+            filled_rows,
+            vouched: true,
+        }
+    }
+}
+
 impl Engine {
     /// Invalidates the vector caches before reading their mirrors again.
     pub(crate) fn invalidate_index_caches(&self, table: Option<&str>) {
@@ -961,370 +985,27 @@ impl Engine {
             let Some(ci) = table_meta.columns.iter().position(|c| c == &meta.column) else {
                 continue;
             };
-            // A multi-vector index's memory state is rebuilt from the **gap**
-            // between the blocks and its chunks - the same walk FULLTEXT uses -
-            // not registered empty and left for the first query to fill.
-            //
-            // Registering it empty made the load a read-path job: a query
-            // loaded the chunks and buffered the rows past them (measured: 248 s
-            // and 8.4 GiB for one query over 62 k units), and until then the
-            // table's rows were outside its memory index. That also meant the
-            // table-wide watermark could not cover a table with one of these -
-            // nothing here knew whether the rows were in it.
-            //
-            // `multivector_index_by_id` is that loader: it maps every chunk the
-            // catalog lists and puts exactly the rows no chunk covers into the
-            // tail. Calling it here makes the recovery do the work once, at
-            // open, for every table, instead of once per process per column on
-            // the first search.
-            if is_multivector_kind(kind) {
-                walked.entry(table.clone()).or_default().0 += 1;
-                if !self
-                    .recovery_prefixes(&meta, &table_meta, false)?
-                    .values()
-                    .all(Option::is_some)
-                {
-                    continue;
-                }
-                let Some(dims) = table_meta.types.get(ci).and_then(|ty| type_dim(ty)) else {
-                    continue;
-                };
-                if dims == 0 {
-                    // Not a decodable multi-vector column: nothing to index, and
-                    // no watermark - a writer must not skip rows this index can
-                    // never hold.
-                    continue;
-                }
-                Box::pin(self.multivector_index_by_id(&table, &meta.column, meta.id, dims)).await?;
-                mounted += 1;
-                walked.entry(table.clone()).or_default().1 += 1;
-                let elapsed = index_started.elapsed().as_millis();
-                if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    common::log_info!(
-                        "mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
-                        meta.name
-                    );
-                }
-                continue;
+            {
+                let entry = walked.entry(table.clone()).or_default();
+                entry.0 += 1;
             }
-            // A secondary index and a sparse one each map their chunks and put
-            // exactly the rows no chunk covers into their memory tail:
-            // `load_secondary_index` and `sparse_index_by_id` are that walk, and
-            // `rebuild_indexes` runs both before this one. Doing it again here
-            // would append the gap twice, so this walk only **vouches** for
-            // them - and only when the earlier walk left them cached, which is
-            // its record that it ran. A secondary index whose load failed leaves
-            // no entry, and then the table gets no watermark.
-            let sparse = kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE");
-            if is_secondary_kind(kind) || sparse {
-                walked.entry(table.clone()).or_default().0 += 1;
-                let cached = {
-                    let tables = self.tables.lock().unwrap();
-                    tables.get(&self.table_key(&table)).is_some_and(|entry| {
-                        if sparse {
-                            entry.sparse.contains_key(&meta.id)
-                        } else {
-                            entry.secondary.indexes.contains_key(&meta.id)
-                        }
-                    })
-                };
-                if cached {
-                    walked.entry(table.clone()).or_default().1 += 1;
-                }
-                continue;
-            }
-            walked.entry(table.clone()).or_default().0 += 1;
-            // A full-text index is built here **whether or not** its chunks
-            // already cover every row. `NewTxn::RecoverMemIndex` creates the
-            // segment's memory index at startup for every index it walks, and
-            // that object is what a later `AppendIndex` appends to: without it
-            // the write path finds no cached index, `update_text_indexes_batch`
-            // silently indexes nothing, and the next `DumpIndex` sees an empty
-            // tail and writes no chunk - so the rows written after the restart
-            // never reach a chunk (measured: 210 rows in the table, the only
-            // chunk still the 100 rows the first process dumped).
-            //
-            // `text_index_with_tokenizer_of_id` maps the sealed chunks and
-            // re-indexes only from the first row they do not cover, so this
-            // costs the gap and not the table. For a record with no sealed
-            // chunk, such as an index created on an empty table and not
-            // dumped since, the gap is the whole table.
-            if kind.eq_ignore_ascii_case("FULLTEXT") {
-                // By the record's id: a column may carry several `FULLTEXT`
-                // indexes, and resolving by column loaded, for each of them,
-                // the one a plain `MATCH` resolves to (the first by name that
-                // is not sparse-gram), so the others failed as "not loaded".
-                if !self
-                    .recovery_prefixes(&meta, &table_meta, false)?
-                    .values()
-                    .all(Option::is_some)
-                {
-                    continue;
-                }
-                let tokenizer = self.index_tokenizer(&table, &meta.column);
-                self.text_index_with_tokenizer_of_id(&table, meta.id, &meta.column, tokenizer)
-                    .await?;
-                mounted += 1;
-                walked.entry(table.clone()).or_default().1 += 1;
-                let elapsed = index_started.elapsed().as_millis();
-                if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    common::log_info!(
-                        "mem index recovery: {table}.{} (FULLTEXT) mounted and re-tokenised \
-                         its gap in {elapsed} ms",
-                        meta.name
-                    );
-                }
-                continue;
-            }
-            let prefixes = self.recovery_prefixes(&meta, &table_meta, true)?;
-            let valid = prefixes.values().all(Option::is_some);
-            if kind.eq_ignore_ascii_case("HNSW") {
-                let mut tables = self.tables.lock().unwrap();
-                let entry = tables.entry(self.table_key(&table)).or_default();
-                if valid {
-                    entry.invalid_hnsw_coverage.remove(&meta.id);
-                } else {
-                    entry.invalid_hnsw_coverage.insert(meta.id);
-                }
-            }
-            let rows = match table_rows.get(&table) {
-                Some(rows) => std::sync::Arc::clone(rows),
-                None => {
-                    let rows = std::sync::Arc::new(self.row_ids_including_deleted(&table)?);
-                    table_rows.insert(table.clone(), std::sync::Arc::clone(&rows));
-                    rows
-                }
-            };
-            let gap: Vec<usize> = rows
-                .iter()
-                .copied()
-                .filter(|&row| {
-                    let prefix = prefixes
-                        .get(&((row as u64 >> 32) as u32))
-                        .copied()
-                        .unwrap_or(Some(0));
-                    prefix.is_some_and(|end| u64::from(row as u32) >= end)
-                })
-                .collect();
-            if gap.is_empty() {
-                // Delta empty: the chunks already hold every block row, so this
-                // index covers the table. It counts towards the table-wide
-                // watermark, but only together with every other index of it.
-                walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                continue;
-            }
-            // Only the missing rows are read, and only this index's column:
-            // the recovery needs one vector per gap row, not the rows.
-            let declared = table_meta
-                .types
-                .get(ci)
-                .map(String::as_str)
-                .unwrap_or_default();
-            if kind.eq_ignore_ascii_case("HNSW") {
-                // Only this record's graph: the rows this index is missing are
-                // not necessarily missing from the other HNSW index on the
-                // column. The gap rows are read **one column at a time** and
-                // appended in batches, so a recovery costs the missing rows
-                // and not the table.
-                let segments = self.hnsw_mem_segments_of(&table, &meta.column, Some(meta.id))?;
-                let shape = crate::blocks::embedding_shape(declared);
-                let Some((dim, element_type)) = shape.filter(|(dim, _)| *dim > 0) else {
-                    // The same shape as SPANN's warning: without a decodable
-                    // vector there is nothing to insert, and the rows stay
-                    // outside the graph where every query scans them exactly.
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (HNSW) column {} is not stored \
-                         as a decodable vector; the {} uncovered row(s) wait for a rebuild",
-                        meta.name,
-                        meta.column,
-                        gap.len()
-                    );
-                    // Data the index can never hold: this is its final answer, and
-                    // holding the watermark back for it would make every write
-                    // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                    continue;
-                };
-                let mut cursor = self.block_cursor(&table)?;
-                let ids: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
-                let mut filled = 0usize;
-                // The cursor hands out batches through a **synchronous**
-                // callback, and `insert_batch` is async (its bucket fan-out is
-                // awaited on the blocking pool). Collect first, insert after -
-                // the same shape `build_hnsw_segment` uses.
-                let mut batches: Vec<Vec<(u64, Vec<f32>)>> = Vec::new();
-                // `only_rows` bounds the walk to the gap: without it the cursor
-                // reads every block of the column and the filter below throws all
-                // but the missing rows away (see `vectors_by_block_of_wanted`).
-                cursor.vectors_by_block_of_wanted(
+            let outcome = self
+                .recover_one_index(
+                    &meta,
+                    &table,
+                    &table_meta,
                     ci,
-                    dim,
-                    element_type,
-                    None,
-                    Some(&ids),
-                    &mut |batch| {
-                        let rows: Vec<(u64, Vec<f32>)> = batch
-                            .iter()
-                            .filter(|(_, v)| !v.is_empty())
-                            .map(|(seq, v)| (*seq, v.clone()))
-                            .collect();
-                        if !rows.is_empty() {
-                            filled += rows.len();
-                            batches.push(rows);
-                        }
-                        true
-                    },
-                )?;
-                for rows in batches {
-                    let mut by_segment: std::collections::HashMap<u32, Vec<_>> = Default::default();
-                    for row in rows {
-                        by_segment
-                            .entry((row.0 >> 32) as u32)
-                            .or_default()
-                            .push(row);
-                    }
-                    for mem in &segments {
-                        let mut graph = std::sync::Arc::clone(mem).lock_owned().await;
-                        let Some(mut fit) = by_segment.remove(&graph.segment) else {
-                            continue;
-                        };
-                        fit.retain(|(_, vector)| vector.len() == graph.dims);
-                        // Parallel buckets can strand nodes after reciprocal
-                        // links are pruned. Build each graph serially off the
-                        // runtime worker while other tables recover.
-                        crate::scheduler::scheduler()
-                            .spawn_blocking(move || graph.insert_recovery_batch(fit))
-                            .await;
-                    }
-                }
+                    kind,
+                    &mut table_rows,
+                    index_started,
+                )
+                .await?;
+            if outcome.mounted {
                 mounted += 1;
-                filled_rows += filled;
-                walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                let elapsed = index_started.elapsed().as_millis();
-                if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    common::log_info!(
-                        "mem index recovery: {table}.{} (HNSW) filled {filled} uncovered \
-                         row(s) in {elapsed} ms",
-                        meta.name
-                    );
-                }
-            } else if kind.eq_ignore_ascii_case("IVF") {
-                let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
-                if !recovered.is_empty() {
-                    let recovered_rows = recovered.len() as u64;
-                    let mut tables = self.tables.lock().unwrap();
-                    let entry = tables.entry(self.table_key(&table)).or_default();
-                    // The recovered rows are an index tail with no write behind
-                    // them, so nothing else raises the mark. Without it the
-                    // sweep skips this table (empty append buffer, every mark
-                    // zero) and the rows stay in memory outside the quota until
-                    // the table is written again.
-                    entry.bump_unsealed(meta.id, recovered_rows);
-                    entry.ivf_mem.entry(meta.id).or_default().extend(recovered);
-                    mounted += 1;
-                    filled_rows += recovered_rows as usize;
-                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                    let elapsed = index_started.elapsed().as_millis();
-                    if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                        common::log_info!(
-                            "mem index recovery: {table}.{} (IVF) filled {recovered_rows} \
-                             uncovered row(s) in {elapsed} ms",
-                            meta.name
-                        );
-                    }
-                } else {
-                    // Nothing decodable came back for rows the chunks do not
-                    // cover. Saying so is the difference between "recovered" and
-                    // "the tail is empty and every query scans these rows" - the
-                    // same reason SPANN's three ways out are warnings.
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (IVF) read no vector for the {} \
-                         uncovered row(s); they stay outside the index and are scanned exactly \
-                         per query",
-                        meta.name,
-                        gap.len()
-                    );
-                }
-            } else if kind.eq_ignore_ascii_case("SPANN") {
-                // The first query maps the chunk chain. Its tail must already
-                // cover the gap, including any rows just restored from the WAL.
-                let dims = type_dim(declared).unwrap_or(0);
-                if dims == 0 {
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (SPANN) cannot read column {} \
-                         as a vector of known width; the {} uncovered row(s) stay outside the \
-                         index and are scanned exactly per query",
-                        meta.name,
-                        meta.column,
-                        gap.len()
-                    );
-                    // Data the index can never hold: this is its final answer, and
-                    // holding the watermark back for it would make every write
-                    // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                    continue;
-                }
-                let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (SPANN) has options this build \
-                         cannot parse; the {} uncovered row(s) stay outside the index and are \
-                         scanned exactly per query",
-                        meta.name,
-                        gap.len()
-                    );
-                    // Data the index can never hold: this is its final answer, and
-                    // holding the watermark back for it would make every write
-                    // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                    continue;
-                };
-                let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
-                if recovered.is_empty() {
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (SPANN) read no vector for the \
-                         {} uncovered row(s); they stay outside the index and are scanned \
-                         exactly per query",
-                        meta.name,
-                        gap.len()
-                    );
-                    // Data the index can never hold: this is its final answer, and
-                    // holding the watermark back for it would make every write
-                    // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                    continue;
-                }
-                let mut tables = self.tables.lock().unwrap();
-                let entry = tables.entry(self.table_key(&table)).or_default();
-                let tail = entry.spann_mem.entry(meta.id).or_insert_with(|| {
-                    crate::spann_mem::SpannTail::new_with_source(
-                        dims,
-                        opts.clone(),
-                        table.clone(),
-                        ci,
-                    )
-                    .expect("a tail over a validated dimension")
-                });
-                let mut held = 0u64;
-                for (seq, vector) in &recovered {
-                    if tail.insert(*seq, vector).is_ok() {
-                        held += 1;
-                    }
-                }
-                // Same reason as IVF's mark: these rows are an index tail with
-                // no write behind them, and an empty mark would keep the table
-                // out of the sweep's candidate set.
-                entry.bump_unsealed(meta.id, held);
-                mounted += 1;
-                filled_rows += held as usize;
-                walked.entry(table.clone()).or_default().1 += usize::from(valid);
-                let elapsed = index_started.elapsed().as_millis();
-                if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    common::log_info!(
-                        "mem index recovery: {table}.{} (SPANN) filled {held} uncovered \
-                         row(s) in {elapsed} ms",
-                        meta.name
-                    );
-                }
+            }
+            filled_rows += outcome.filled_rows;
+            if outcome.vouched {
+                walked.entry(table.clone()).or_default().1 += 1;
             }
         }
         if mounted > 0 && std::env::var_os("INFINITY_PROFILE_OPEN").is_some() {
@@ -1346,6 +1027,491 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_one_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        table_meta: &catalog::TableMeta,
+        ci: usize,
+        kind: &str,
+        table_rows: &mut std::collections::HashMap<String, std::sync::Arc<Vec<usize>>>,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        if is_multivector_kind(kind) {
+            return self
+                .recover_multivector_index(meta, table, table_meta, ci, index_started)
+                .await;
+        }
+        // A secondary index and a sparse one each map their chunks and put
+        // exactly the rows no chunk covers into their memory tail:
+        // `load_secondary_index` and `sparse_index_by_id` are that walk, and
+        // `rebuild_indexes` runs both before this one. Doing it again here
+        // would append the gap twice, so this walk only **vouches** for
+        // them - and only when the earlier walk left them cached, which is
+        // its record that it ran. A secondary index whose load failed leaves
+        // no entry, and then the table gets no watermark.
+        let sparse = kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE");
+        if is_secondary_kind(kind) || sparse {
+            return Ok(self.recover_secondary_vouch(meta, table, sparse));
+        }
+        if kind.eq_ignore_ascii_case("FULLTEXT") {
+            return self
+                .recover_fulltext_index(meta, table, table_meta, index_started)
+                .await;
+        }
+        self.recover_vector_index(meta, table, table_meta, ci, kind, table_rows, index_started)
+            .await
+    }
+
+    async fn recover_multivector_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        table_meta: &catalog::TableMeta,
+        ci: usize,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        // A multi-vector index's memory state is rebuilt from the **gap**
+        // between the blocks and its chunks - the same walk FULLTEXT uses -
+        // not registered empty and left for the first query to fill.
+        //
+        // Registering it empty made the load a read-path job: a query
+        // loaded the chunks and buffered the rows past them (measured: 248 s
+        // and 8.4 GiB for one query over 62 k units), and until then the
+        // table's rows were outside its memory index. That also meant the
+        // table-wide watermark could not cover a table with one of these -
+        // nothing here knew whether the rows were in it.
+        //
+        // `multivector_index_by_id` is that loader: it maps every chunk the
+        // catalog lists and puts exactly the rows no chunk covers into the
+        // tail. Calling it here makes the recovery do the work once, at
+        // open, for every table, instead of once per process per column on
+        // the first search.
+        if !self
+            .recovery_prefixes(meta, table_meta, false)?
+            .values()
+            .all(Option::is_some)
+        {
+            return Ok(IndexRecovery::unvouched());
+        }
+        let Some(dims) = table_meta.types.get(ci).and_then(|ty| type_dim(ty)) else {
+            return Ok(IndexRecovery::unvouched());
+        };
+        if dims == 0 {
+            // Not a decodable multi-vector column: nothing to index, and
+            // no watermark - a writer must not skip rows this index can
+            // never hold.
+            return Ok(IndexRecovery::unvouched());
+        }
+        Box::pin(self.multivector_index_by_id(table, &meta.column, meta.id, dims)).await?;
+        let elapsed = index_started.elapsed().as_millis();
+        if elapsed >= SLOW_INDEX_RECOVERY_MS {
+            common::log_info!(
+                "mem index recovery: {table}.{} ({}) filled its gap in {elapsed} ms",
+                meta.name,
+                meta.index_type.trim()
+            );
+        }
+        Ok(IndexRecovery::mounted(0))
+    }
+
+    fn recover_secondary_vouch(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        sparse: bool,
+    ) -> IndexRecovery {
+        let cached = {
+            let tables = self.tables.lock().unwrap();
+            tables.get(&self.table_key(table)).is_some_and(|entry| {
+                if sparse {
+                    entry.sparse.contains_key(&meta.id)
+                } else {
+                    entry.secondary.indexes.contains_key(&meta.id)
+                }
+            })
+        };
+        IndexRecovery {
+            mounted: false,
+            filled_rows: 0,
+            vouched: cached,
+        }
+    }
+
+    async fn recover_fulltext_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        table_meta: &catalog::TableMeta,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        // A full-text index is built here **whether or not** its chunks
+        // already cover every row. `NewTxn::RecoverMemIndex` creates the
+        // segment's memory index at startup for every index it walks, and
+        // that object is what a later `AppendIndex` appends to: without it
+        // the write path finds no cached index, `update_text_indexes_batch`
+        // silently indexes nothing, and the next `DumpIndex` sees an empty
+        // tail and writes no chunk - so the rows written after the restart
+        // never reach a chunk (measured: 210 rows in the table, the only
+        // chunk still the 100 rows the first process dumped).
+        //
+        // `text_index_with_tokenizer_of_id` maps the sealed chunks and
+        // re-indexes only from the first row they do not cover, so this
+        // costs the gap and not the table. For a record with no sealed
+        // chunk, such as an index created on an empty table and not
+        // dumped since, the gap is the whole table.
+        if !self
+            .recovery_prefixes(meta, table_meta, false)?
+            .values()
+            .all(Option::is_some)
+        {
+            return Ok(IndexRecovery::unvouched());
+        }
+        // By the record's id: a column may carry several `FULLTEXT`
+        // indexes, and resolving by column loaded, for each of them,
+        // the one a plain `MATCH` resolves to (the first by name that
+        // is not sparse-gram), so the others failed as "not loaded".
+        let tokenizer = self.index_tokenizer(table, &meta.column);
+        self.text_index_with_tokenizer_of_id(table, meta.id, &meta.column, tokenizer)
+            .await?;
+        let elapsed = index_started.elapsed().as_millis();
+        if elapsed >= SLOW_INDEX_RECOVERY_MS {
+            common::log_info!(
+                "mem index recovery: {table}.{} (FULLTEXT) mounted and re-tokenised \
+                 its gap in {elapsed} ms",
+                meta.name
+            );
+        }
+        Ok(IndexRecovery::mounted(0))
+    }
+
+    async fn recover_vector_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        table_meta: &catalog::TableMeta,
+        ci: usize,
+        kind: &str,
+        table_rows: &mut std::collections::HashMap<String, std::sync::Arc<Vec<usize>>>,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        let prefixes = self.recovery_prefixes(meta, table_meta, true)?;
+        let valid = prefixes.values().all(Option::is_some);
+        if kind.eq_ignore_ascii_case("HNSW") {
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(self.table_key(table)).or_default();
+            if valid {
+                entry.invalid_hnsw_coverage.remove(&meta.id);
+            } else {
+                entry.invalid_hnsw_coverage.insert(meta.id);
+            }
+        }
+        let rows = match table_rows.get(table) {
+            Some(rows) => std::sync::Arc::clone(rows),
+            None => {
+                let rows = std::sync::Arc::new(self.row_ids_including_deleted(table)?);
+                table_rows.insert(table.to_string(), std::sync::Arc::clone(&rows));
+                rows
+            }
+        };
+        let gap: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&row| {
+                let prefix = prefixes
+                    .get(&((row as u64 >> 32) as u32))
+                    .copied()
+                    .unwrap_or(Some(0));
+                prefix.is_some_and(|end| u64::from(row as u32) >= end)
+            })
+            .collect();
+        if gap.is_empty() {
+            // Delta empty: the chunks already hold every block row, so this
+            // index covers the table. It counts towards the table-wide
+            // watermark, but only together with every other index of it.
+            return Ok(IndexRecovery {
+                mounted: false,
+                filled_rows: 0,
+                vouched: valid,
+            });
+        }
+        // Only the missing rows are read, and only this index's column:
+        // the recovery needs one vector per gap row, not the rows.
+        let declared = table_meta
+            .types
+            .get(ci)
+            .map(String::as_str)
+            .unwrap_or_default();
+        if kind.eq_ignore_ascii_case("HNSW") {
+            return self
+                .recover_hnsw_index(meta, table, ci, declared, &gap, valid, index_started)
+                .await;
+        }
+        if kind.eq_ignore_ascii_case("IVF") {
+            return self.recover_ivf_index(meta, table, ci, declared, &gap, valid, index_started);
+        }
+        if kind.eq_ignore_ascii_case("SPANN") {
+            return self.recover_spann_index(meta, table, ci, declared, &gap, valid, index_started);
+        }
+        Ok(IndexRecovery::unvouched())
+    }
+
+    async fn recover_hnsw_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        ci: usize,
+        declared: &str,
+        gap: &[usize],
+        valid: bool,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        // Only this record's graph: the rows this index is missing are
+        // not necessarily missing from the other HNSW index on the
+        // column. The gap rows are read **one column at a time** and
+        // appended in batches, so a recovery costs the missing rows
+        // and not the table.
+        let segments = self.hnsw_mem_segments_of(table, &meta.column, Some(meta.id))?;
+        let shape = crate::blocks::embedding_shape(declared);
+        let Some((dim, element_type)) = shape.filter(|(dim, _)| *dim > 0) else {
+            // The same shape as SPANN's warning: without a decodable
+            // vector there is nothing to insert, and the rows stay
+            // outside the graph where every query scans them exactly.
+            common::log_warn!(
+                "mem index recovery: {table}.{} (HNSW) column {} is not stored \
+                 as a decodable vector; the {} uncovered row(s) wait for a rebuild",
+                meta.name,
+                meta.column,
+                gap.len()
+            );
+            // Data the index can never hold: this is its final answer, and
+            // holding the watermark back for it would make every write
+            // re-feed the batch for ever.
+            return Ok(IndexRecovery {
+                mounted: false,
+                filled_rows: 0,
+                vouched: valid,
+            });
+        };
+        let mut cursor = self.block_cursor(table)?;
+        let ids: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
+        let mut filled = 0usize;
+        // The cursor hands out batches through a **synchronous**
+        // callback, and `insert_batch` is async (its bucket fan-out is
+        // awaited on the blocking pool). Collect first, insert after -
+        // the same shape `build_hnsw_segment` uses.
+        let mut batches: Vec<Vec<(u64, Vec<f32>)>> = Vec::new();
+        // `only_rows` bounds the walk to the gap: without it the cursor
+        // reads every block of the column and the filter below throws all
+        // but the missing rows away (see `vectors_by_block_of_wanted`).
+        cursor.vectors_by_block_of_wanted(
+            ci,
+            dim,
+            element_type,
+            None,
+            Some(&ids),
+            &mut |batch| {
+                let rows: Vec<(u64, Vec<f32>)> = batch
+                    .iter()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(seq, v)| (*seq, v.clone()))
+                    .collect();
+                if !rows.is_empty() {
+                    filled += rows.len();
+                    batches.push(rows);
+                }
+                true
+            },
+        )?;
+        for rows in batches {
+            let mut by_segment: std::collections::HashMap<u32, Vec<_>> = Default::default();
+            for row in rows {
+                by_segment
+                    .entry((row.0 >> 32) as u32)
+                    .or_default()
+                    .push(row);
+            }
+            for mem in &segments {
+                let mut graph = std::sync::Arc::clone(mem).lock_owned().await;
+                let Some(mut fit) = by_segment.remove(&graph.segment) else {
+                    continue;
+                };
+                fit.retain(|(_, vector)| vector.len() == graph.dims);
+                // Parallel buckets can strand nodes after reciprocal
+                // links are pruned. Build each graph serially off the
+                // runtime worker while other tables recover.
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || graph.insert_recovery_batch(fit))
+                    .await;
+            }
+        }
+        let elapsed = index_started.elapsed().as_millis();
+        if elapsed >= SLOW_INDEX_RECOVERY_MS {
+            common::log_info!(
+                "mem index recovery: {table}.{} (HNSW) filled {filled} uncovered \
+                 row(s) in {elapsed} ms",
+                meta.name
+            );
+        }
+        Ok(IndexRecovery {
+            mounted: true,
+            filled_rows: filled,
+            vouched: valid,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recover_ivf_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        ci: usize,
+        declared: &str,
+        gap: &[usize],
+        valid: bool,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        let recovered = self.read_vector_gap(table, ci, declared, gap)?;
+        if recovered.is_empty() {
+            // Nothing decodable came back for rows the chunks do not
+            // cover. Saying so is the difference between "recovered" and
+            // "the tail is empty and every query scans these rows" - the
+            // same reason SPANN's three ways out are warnings.
+            common::log_warn!(
+                "mem index recovery: {table}.{} (IVF) read no vector for the {} \
+                 uncovered row(s); they stay outside the index and are scanned exactly \
+                 per query",
+                meta.name,
+                gap.len()
+            );
+            return Ok(IndexRecovery::unvouched());
+        }
+        let recovered_rows = recovered.len() as u64;
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(self.table_key(table)).or_default();
+        // The recovered rows are an index tail with no write behind
+        // them, so nothing else raises the mark. Without it the
+        // sweep skips this table (empty append buffer, every mark
+        // zero) and the rows stay in memory outside the quota until
+        // the table is written again.
+        entry.bump_unsealed(meta.id, recovered_rows);
+        entry.ivf_mem.entry(meta.id).or_default().extend(recovered);
+        drop(tables);
+        let elapsed = index_started.elapsed().as_millis();
+        if elapsed >= SLOW_INDEX_RECOVERY_MS {
+            common::log_info!(
+                "mem index recovery: {table}.{} (IVF) filled {recovered_rows} \
+                 uncovered row(s) in {elapsed} ms",
+                meta.name
+            );
+        }
+        Ok(IndexRecovery {
+            mounted: true,
+            filled_rows: recovered_rows as usize,
+            vouched: valid,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recover_spann_index(
+        &self,
+        meta: &IndexMeta,
+        table: &str,
+        ci: usize,
+        declared: &str,
+        gap: &[usize],
+        valid: bool,
+        index_started: std::time::Instant,
+    ) -> Result<IndexRecovery> {
+        // The first query maps the chunk chain. Its tail must already
+        // cover the gap, including any rows just restored from the WAL.
+        let dims = type_dim(declared).unwrap_or(0);
+        if dims == 0 {
+            common::log_warn!(
+                "mem index recovery: {table}.{} (SPANN) cannot read column {} \
+                 as a vector of known width; the {} uncovered row(s) stay outside the \
+                 index and are scanned exactly per query",
+                meta.name,
+                meta.column,
+                gap.len()
+            );
+            // Data the index can never hold: this is its final answer, and
+            // holding the watermark back for it would make every write
+            // re-feed the batch for ever.
+            return Ok(IndexRecovery {
+                mounted: false,
+                filled_rows: 0,
+                vouched: valid,
+            });
+        }
+        let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
+            common::log_warn!(
+                "mem index recovery: {table}.{} (SPANN) has options this build \
+                 cannot parse; the {} uncovered row(s) stay outside the index and are \
+                 scanned exactly per query",
+                meta.name,
+                gap.len()
+            );
+            // Data the index can never hold: this is its final answer, and
+            // holding the watermark back for it would make every write
+            // re-feed the batch for ever.
+            return Ok(IndexRecovery {
+                mounted: false,
+                filled_rows: 0,
+                vouched: valid,
+            });
+        };
+        let recovered = self.read_vector_gap(table, ci, declared, gap)?;
+        if recovered.is_empty() {
+            common::log_warn!(
+                "mem index recovery: {table}.{} (SPANN) read no vector for the \
+                 {} uncovered row(s); they stay outside the index and are scanned \
+                 exactly per query",
+                meta.name,
+                gap.len()
+            );
+            // Data the index can never hold: this is its final answer, and
+            // holding the watermark back for it would make every write
+            // re-feed the batch for ever.
+            return Ok(IndexRecovery {
+                mounted: false,
+                filled_rows: 0,
+                vouched: valid,
+            });
+        }
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(self.table_key(table)).or_default();
+        let tail = entry.spann_mem.entry(meta.id).or_insert_with(|| {
+            crate::spann_mem::SpannTail::new_with_source(dims, opts.clone(), table.to_string(), ci)
+                .expect("a tail over a validated dimension")
+        });
+        let mut held = 0u64;
+        for (seq, vector) in &recovered {
+            if tail.insert(*seq, vector).is_ok() {
+                held += 1;
+            }
+        }
+        // Same reason as IVF's mark: these rows are an index tail with
+        // no write behind them, and an empty mark would keep the table
+        // out of the sweep's candidate set.
+        entry.bump_unsealed(meta.id, held);
+        drop(tables);
+        let elapsed = index_started.elapsed().as_millis();
+        if elapsed >= SLOW_INDEX_RECOVERY_MS {
+            common::log_info!(
+                "mem index recovery: {table}.{} (SPANN) filled {held} uncovered \
+                 row(s) in {elapsed} ms",
+                meta.name
+            );
+        }
+        Ok(IndexRecovery {
+            mounted: true,
+            filled_rows: held as usize,
+            vouched: valid,
+        })
     }
 
     /// One task per table, bounded by the startup budget. Each table keeps its

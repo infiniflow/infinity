@@ -216,6 +216,15 @@ impl IndexRows {
     }
 }
 
+struct PreparedInsert {
+    row_count: usize,
+    cells: Arc<Vec<Vec<String>>>,
+    canonical_values: Option<Arc<Vec<Vec<Value>>>>,
+    legacy_rows: Option<Arc<Vec<Vec<Literal>>>>,
+    types: Vec<String>,
+    uses_text_wal: bool,
+}
+
 impl Engine {
     /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
@@ -855,118 +864,19 @@ impl Engine {
             .catalog
             .get_table_by_name(&table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        let schema = meta.columns.clone();
-        // An explicit column list must name existing columns; the C++
-        // engine reports this as a syntax error.
-        if let Some(cols) = columns.as_deref() {
-            for c in cols {
-                if !schema.iter().any(|s| s == c) {
-                    return Err(Error::Invalid(format!(
-                        "syntax: column '{c}' does not exist in table '{table}'"
-                    )));
-                }
-            }
-        }
-        let mut rows = align_insert_rows(&schema, &meta.defaults, columns.as_deref(), &rows);
-        // An integer column truncates a fractional value, as the
-        // reference's implicit cast does (`-6.3` -> `-6`).
-        for row in rows.iter_mut() {
-            for (i, cell) in row.iter_mut().enumerate() {
-                let int_col = meta
-                    .types
-                    .get(i)
-                    .map(|t| {
-                        let t = t.trim().to_ascii_uppercase();
-                        t.starts_with("INT")
-                            || t.starts_with("TINYINT")
-                            || t.starts_with("SMALLINT")
-                            || t.starts_with("BIGINT")
-                    })
-                    .unwrap_or(false);
-                if !int_col {
-                    continue;
-                }
-                if let Literal::Float(f) = cell {
-                    *cell = Literal::Int(*f as i64);
-                }
-            }
-        }
-        // enforce NOT NULL
-        for row in &rows {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        schema.get(i).cloned().unwrap_or_default()
-                    )));
-                }
-            }
-        }
-        if rows.is_empty() {
+        let prepared = self.prepare_insert_payload(&table, columns.as_deref(), rows, &meta)?;
+        let row_count = prepared.row_count;
+        if row_count == 0 {
             return Ok(QueryResult::Inserted { count: 0 });
         }
-        // The row ids are taken inside the commit below, not here: the range has
-        // to be handed out in commit-ts order (`TxnAllocator::Process` ->
-        // `PrepareAppend` only ever runs after `GetWriteCommitTS`).
-        let types = self.column_types(&table)?;
-        let embedding_columns: Vec<bool> = types
-            .iter()
-            .map(|t| crate::blocks::embedding_shape(t).is_some())
-            .collect();
-        // Render each cell's display text **once** for the whole batch. It used
-        // to be rendered three times - for the check below, for the append/WAL
-        // text and again for the index hooks - and on a table with a 2048-dim
-        // vector that is three passes over 4096 floats per row (the profile put
-        // 40% of an insert in the first of them alone). Embedding columns keep
-        // an empty placeholder: their values are validated/encoded from the
-        // `Literal` bytes directly and indexed from `IndexRows`.
-        let cells: Vec<Vec<String>> = rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .enumerate()
-                    .map(|(i, cell)| {
-                        if embedding_columns.get(i).copied().unwrap_or(false) {
-                            String::new()
-                        } else {
-                            cell.to_slt_string()
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        // tensor-like values must match the declared dimension, and
-        // sparse values must be in range
-        for (r, row) in rows.iter().enumerate() {
-            for (i, lit) in row.iter().enumerate() {
-                if let Some(t) = types.get(i) {
-                    if embedding_columns.get(i).copied().unwrap_or(false) {
-                        validate_insert_embedding_literal(t, lit)?;
-                    } else if let Some(cell) = cells.get(r).and_then(|row| row.get(i)) {
-                        validate_insert_value(t, cell.trim())?;
-                    }
-                }
-            }
-        }
-        // Canonicalize rows once for the declaration-covered column set, before
-        // the commit: the typed WAL and the append buffer must see the same
-        // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
-        // legacy literal path unchanged.
-        let uses_text_wal = types
-            .iter()
-            .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
-        let canonical_values: Option<Arc<Vec<Vec<Value>>>> =
-            if crate::engine::state::typed_wal_canonical_types(&types) || uses_text_wal {
-                Some(Arc::new(crate::engine::state::literal_rows_to_values(
-                    &rows,
-                    &cells,
-                    &types,
-                    &meta.defaults,
-                )?))
-            } else {
-                None
-            };
-        let row_count = rows.len();
+        let PreparedInsert {
+            cells,
+            canonical_values,
+            legacy_rows,
+            types,
+            uses_text_wal,
+            ..
+        } = prepared;
         // A commit changes visible rows, so cached `SELECT` results and
         // timestamp-keyed `plan_cache` entries must not accumulate stale rows.
         self.result_cache.lock().unwrap().clear();
@@ -978,12 +888,6 @@ impl Engine {
         // whole statement. The batch is capped at `TEXT_BATCH_ROWS` so a big
         // `COPY` keeps the bounded shape (it tokenises a chunk at a time inside
         // the gate).
-        let cells = Arc::new(cells);
-        let legacy_rows: Option<Arc<Vec<Vec<Literal>>>> = if canonical_values.is_none() {
-            Some(Arc::new(rows))
-        } else {
-            None
-        };
         let mut prepared_text = if row_count <= Self::TEXT_BATCH_ROWS {
             self.prepare_text_terms(&table, &cells).await
         } else {
@@ -1008,74 +912,19 @@ impl Engine {
         });
         // Emit the reference `WalCmdAppendV2` (real typed columns) when the
         // table's types are covered; otherwise the transaction writes the
-        // text-column block through `build_commands`.
-        // A block that does not carry one row per row range makes an `Append`
-        // command replay cannot decode (`append_rows` needs row *n*); fall back
-        // to the text record in that case rather than write such a frame.
-        let typed = if let Some(values) = canonical_values.as_ref() {
-            let rows_len = values.len();
-            let block = if rows_len >= 16 {
-                let values_bg = Arc::clone(values);
-                let values_b = Arc::clone(&values_bg);
-                let types_bg = types.clone();
-                // `typed_append_block_values` is a pure-CPU leaf: it reads only
-                // the rows and declared types, so it needs no session or read_ts.
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
-                )]
-                let handle = tokio::task::spawn_blocking(move || {
-                    if uses_text_wal {
-                        crate::engine::state::text_columns_wal_block(&values_b, &types_bg)
-                    } else {
-                        typed_append_block_values(&values_b, &types_bg)
-                    }
-                });
-                handle.await.unwrap_or_else(|_| {
-                    if uses_text_wal {
-                        crate::engine::state::text_columns_wal_block(&values_bg, &types)
-                    } else {
-                        typed_append_block_values(&values_bg, &types)
-                    }
-                })
-            } else if uses_text_wal {
-                crate::engine::state::text_columns_wal_block(values, &types)
-            } else {
-                typed_append_block_values(values, &types)
-            };
-            #[cfg(test)]
-            let block = if self
-                .force_typed_wal_failure
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                None
-            } else {
-                block
-            };
-            if block.is_none() {
-                return Err(Error::Invalid(format!(
-                    "typed WAL encoder cannot encode row(s) for table '{table}'"
-                )));
-            }
-            block
-        } else {
-            let rows = legacy_rows.as_ref().expect("legacy rows");
-            if row_count >= 16 {
-                let rows_bg = Arc::clone(rows);
-                let types_bg = types.clone();
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
-                )]
-                let handle =
-                    tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
-                handle
-                    .await
-                    .unwrap_or_else(|_| typed_append_block(rows, &types))
-            } else {
-                typed_append_block(rows, &types)
-            }
-        };
+        // text-column block through `build_commands`. A block that does not
+        // carry one row per row range makes an `Append` command replay cannot
+        // decode (`append_rows` needs row *n*); fall back to the text record in
+        // that case rather than write such a frame.
+        let typed = self
+            .encode_insert_block(
+                &table,
+                canonical_values.as_ref(),
+                legacy_rows.as_ref(),
+                &types,
+                uses_text_wal,
+            )
+            .await?;
         // `GetWriteCommitTS` -> `SubmitForAllocation`: the range is allocated
         // inside the commit, after the conflict check, so the ids follow
         // commit-ts order and a transaction that loses the conflict never
@@ -1389,6 +1238,222 @@ impl Engine {
             Box::pin(engine.commit_with_deletes_owned(table, deletes, extra, txn))
         })
         .await
+    }
+
+    fn prepare_insert_payload(
+        &self,
+        table: &str,
+        columns: Option<&[String]>,
+        rows: Vec<Vec<Literal>>,
+        meta: &catalog::TableMeta,
+    ) -> Result<PreparedInsert> {
+        let schema = meta.columns.clone();
+        // An explicit column list must name existing columns; the C++
+        // engine reports this as a syntax error.
+        if let Some(cols) = columns {
+            for c in cols {
+                if !schema.iter().any(|s| s == c) {
+                    return Err(Error::Invalid(format!(
+                        "syntax: column '{c}' does not exist in table '{table}'"
+                    )));
+                }
+            }
+        }
+        let mut rows = align_insert_rows(&schema, &meta.defaults, columns, &rows);
+        // An integer column truncates a fractional value, as the
+        // reference's implicit cast does (`-6.3` -> `-6`).
+        for row in rows.iter_mut() {
+            for (i, cell) in row.iter_mut().enumerate() {
+                let int_col = meta
+                    .types
+                    .get(i)
+                    .map(|t| {
+                        let t = t.trim().to_ascii_uppercase();
+                        t.starts_with("INT")
+                            || t.starts_with("TINYINT")
+                            || t.starts_with("SMALLINT")
+                            || t.starts_with("BIGINT")
+                    })
+                    .unwrap_or(false);
+                if !int_col {
+                    continue;
+                }
+                if let Literal::Float(f) = cell {
+                    *cell = Literal::Int(*f as i64);
+                }
+            }
+        }
+        // enforce NOT NULL
+        for row in &rows {
+            for (i, nn) in meta.not_nulls.iter().enumerate() {
+                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
+                    return Err(Error::Invalid(format!(
+                        "null value in NOT NULL column '{}'",
+                        schema.get(i).cloned().unwrap_or_default()
+                    )));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Ok(PreparedInsert {
+                row_count: 0,
+                cells: Arc::new(Vec::new()),
+                canonical_values: None,
+                legacy_rows: None,
+                types: Vec::new(),
+                uses_text_wal: false,
+            });
+        }
+        // The row ids are taken inside the commit below, not here: the range has
+        // to be handed out in commit-ts order (`TxnAllocator::Process` ->
+        // `PrepareAppend` only ever runs after `GetWriteCommitTS`).
+        let types = self.column_types(table)?;
+        let embedding_columns: Vec<bool> = types
+            .iter()
+            .map(|t| crate::blocks::embedding_shape(t).is_some())
+            .collect();
+        // Render each cell's display text **once** for the whole batch. It used
+        // to be rendered three times - for the check below, for the append/WAL
+        // text and again for the index hooks - and on a table with a 2048-dim
+        // vector that is three passes over 4096 floats per row (the profile put
+        // 40% of an insert in the first of them alone). Embedding columns keep
+        // an empty placeholder: their values are validated/encoded from the
+        // `Literal` bytes directly and indexed from `IndexRows`.
+        let cells: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        if embedding_columns.get(i).copied().unwrap_or(false) {
+                            String::new()
+                        } else {
+                            cell.to_slt_string()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        // tensor-like values must match the declared dimension, and
+        // sparse values must be in range
+        for (r, row) in rows.iter().enumerate() {
+            for (i, lit) in row.iter().enumerate() {
+                if let Some(t) = types.get(i) {
+                    if embedding_columns.get(i).copied().unwrap_or(false) {
+                        validate_insert_embedding_literal(t, lit)?;
+                    } else if let Some(cell) = cells.get(r).and_then(|row| row.get(i)) {
+                        validate_insert_value(t, cell.trim())?;
+                    }
+                }
+            }
+        }
+        // Canonicalize rows once for the declaration-covered column set, before
+        // the commit: the typed WAL and the append buffer must see the same
+        // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
+        // legacy literal path unchanged.
+        let uses_text_wal = types
+            .iter()
+            .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
+        let canonical_values: Option<Arc<Vec<Vec<Value>>>> =
+            if crate::engine::state::typed_wal_canonical_types(&types) || uses_text_wal {
+                Some(Arc::new(crate::engine::state::literal_rows_to_values(
+                    &rows,
+                    &cells,
+                    &types,
+                    &meta.defaults,
+                )?))
+            } else {
+                None
+            };
+        let legacy_rows: Option<Arc<Vec<Vec<Literal>>>> = if canonical_values.is_none() {
+            Some(Arc::new(rows))
+        } else {
+            None
+        };
+        Ok(PreparedInsert {
+            row_count: cells.len(),
+            cells: Arc::new(cells),
+            canonical_values,
+            legacy_rows,
+            types,
+            uses_text_wal,
+        })
+    }
+
+    async fn encode_insert_block(
+        &self,
+        table: &str,
+        canonical_values: Option<&Arc<Vec<Vec<Value>>>>,
+        legacy_rows: Option<&Arc<Vec<Vec<Literal>>>>,
+        types: &[String],
+        uses_text_wal: bool,
+    ) -> Result<Option<Vec<storage::wal::block::BlockColumn>>> {
+        let block = if let Some(values) = canonical_values {
+            let rows_len = values.len();
+            let block = if rows_len >= 16 {
+                let values_bg = Arc::clone(values);
+                let values_b = Arc::clone(&values_bg);
+                let types_bg = types.to_vec();
+                // `typed_append_block_values` is a pure-CPU leaf: it reads only
+                // the rows and declared types, so it needs no session or read_ts.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+                )]
+                let handle = tokio::task::spawn_blocking(move || {
+                    if uses_text_wal {
+                        crate::engine::state::text_columns_wal_block(&values_b, &types_bg)
+                    } else {
+                        typed_append_block_values(&values_b, &types_bg)
+                    }
+                });
+                handle.await.unwrap_or_else(|_| {
+                    if uses_text_wal {
+                        crate::engine::state::text_columns_wal_block(&values_bg, types)
+                    } else {
+                        typed_append_block_values(&values_bg, types)
+                    }
+                })
+            } else if uses_text_wal {
+                crate::engine::state::text_columns_wal_block(values, types)
+            } else {
+                typed_append_block_values(values, types)
+            };
+            #[cfg(test)]
+            let block = if self
+                .force_typed_wal_failure
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                None
+            } else {
+                block
+            };
+            if block.is_none() {
+                return Err(Error::Invalid(format!(
+                    "typed WAL encoder cannot encode row(s) for table '{table}'"
+                )));
+            }
+            block
+        } else {
+            let rows = legacy_rows.expect("legacy rows");
+            let row_count = rows.len();
+            if row_count >= 16 {
+                let rows_bg = Arc::clone(rows);
+                let types_bg = types.to_vec();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+                )]
+                let handle =
+                    tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
+                handle
+                    .await
+                    .unwrap_or_else(|_| typed_append_block(rows, types))
+            } else {
+                typed_append_block(rows, types)
+            }
+        };
+        Ok(block)
     }
 
     async fn commit_with_deletes_owned(

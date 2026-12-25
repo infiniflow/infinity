@@ -1359,20 +1359,20 @@ fn validate_bmp_prefixes(
     Ok(())
 }
 
-fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError> {
-    let len = bytes.len();
-    let head_end = base
-        .checked_add(BMP_HEADER_BYTES)
-        .ok_or_else(|| FormatError::Invalid("BMP header offset overflow".into()))?;
-    if head_end > len {
-        return Err(FormatError::Truncated {
-            need: head_end,
-            got: len,
-        });
-    }
-    if &bytes[base..base + 8] != BMP_MAGIC {
-        return Err(FormatError::Invalid("bad BMP image magic".into()));
-    }
+struct BmpHeaderFields {
+    block_size: usize,
+    term_num: usize,
+    block_num: usize,
+    doc_num: usize,
+    post_count: usize,
+    score_bits: u8,
+    term_bits: u8,
+    block_bits: u8,
+    post_bits: u8,
+    has_negative: bool,
+}
+
+fn parse_bmp_header_fields(bytes: &[u8], base: usize) -> Result<BmpHeaderFields, FormatError> {
     let rd = |at: usize| -> Result<u32, FormatError> {
         read_u32_le(bytes, base + at)
             .ok_or_else(|| FormatError::Invalid("truncated BMP header".into()))
@@ -1393,6 +1393,25 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     {
         return Err(FormatError::Invalid("unsupported BMP width flags".into()));
     }
+    Ok(BmpHeaderFields {
+        block_size,
+        term_num,
+        block_num,
+        doc_num,
+        post_count,
+        score_bits,
+        term_bits,
+        block_bits,
+        post_bits,
+        has_negative,
+    })
+}
+
+fn read_bmp_section_table(
+    bytes: &[u8],
+    base: usize,
+    len: usize,
+) -> Result<[usize; 13], FormatError> {
     let mut sections = [0usize; 13];
     for (i, slot) in sections.iter_mut().enumerate() {
         let rel = read_u64_le(bytes, base + 32 + i * 8)
@@ -1408,18 +1427,28 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
             });
         }
     }
+    Ok(sections)
+}
+
+fn validate_bmp_sections(
+    bytes: &[u8],
+    sections: &[usize; 13],
+    len: usize,
+    fields: &BmpHeaderFields,
+) -> Result<(usize, usize), FormatError> {
     check_section(
         len,
         sections[0],
-        block_num
+        fields
+            .block_num
             .checked_add(1)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| FormatError::Invalid("BMP block term starts overflow".into()))?,
     )?;
-    let term_count = read_u32_le(bytes, sections[0] + block_num * 4)
+    let term_count = read_u32_le(bytes, sections[0] + fields.block_num * 4)
         .ok_or_else(|| FormatError::Invalid("truncated BMP term starts".into()))?
         as usize;
-    let term_bytes = usize::from(term_bits / 8);
+    let term_bytes = usize::from(fields.term_bits / 8);
     check_section(
         len,
         sections[1],
@@ -1431,13 +1460,14 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
         len,
         sections[2],
         term_count
-            .checked_mul(usize::from(post_bits / 8))
+            .checked_mul(usize::from(fields.post_bits / 8))
             .ok_or_else(|| FormatError::Invalid("BMP posting starts overflow".into()))?,
     )?;
     check_section(
         len,
         sections[11],
-        block_num
+        fields
+            .block_num
             .checked_add(1)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| FormatError::Invalid("BMP block post starts overflow".into()))?,
@@ -1445,30 +1475,33 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     check_section(
         len,
         sections[3],
-        block_num
+        fields
+            .block_num
             .checked_mul(16)
             .ok_or_else(|| FormatError::Invalid("BMP quant table overflow".into()))?,
     )?;
-    check_section(len, sections[4], post_count)?;
+    check_section(len, sections[4], fields.post_count)?;
     check_section(
         len,
         sections[5],
-        post_count
-            .checked_mul(usize::from(score_bits / 8))
+        fields
+            .post_count
+            .checked_mul(usize::from(fields.score_bits / 8))
             .ok_or_else(|| FormatError::Invalid("BMP values overflow".into()))?,
     )?;
     check_section(
         len,
         sections[6],
-        term_num
+        fields
+            .term_num
             .checked_add(1)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| FormatError::Invalid("BMP ivt prefix overflow".into()))?,
     )?;
-    let ivt_len = read_u32_le(bytes, sections[6] + term_num * 4)
+    let ivt_len = read_u32_le(bytes, sections[6] + fields.term_num * 4)
         .ok_or_else(|| FormatError::Invalid("truncated BMP ivt prefix".into()))?
         as usize;
-    let block_bytes = usize::from(block_bits / 8);
+    let block_bytes = usize::from(fields.block_bits / 8);
     check_section(
         len,
         sections[7],
@@ -1480,11 +1513,22 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     check_section(
         len,
         sections[9],
-        doc_num
+        fields
+            .doc_num
             .checked_mul(4)
             .ok_or_else(|| FormatError::Invalid("BMP doc ids overflow".into()))?,
     )?;
     check_section(len, sections[10], 4)?;
+    Ok((term_count, ivt_len))
+}
+
+fn validate_bmp_thresholds(
+    bytes: &[u8],
+    sections: &[usize; 13],
+    len: usize,
+    term_num: usize,
+    base: usize,
+) -> Result<(), FormatError> {
     let threshold_count = read_u32_le(bytes, sections[10])
         .ok_or_else(|| FormatError::Invalid("truncated BMP thresholds".into()))?
         as usize;
@@ -1530,6 +1574,14 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
             "BMP threshold section extent mismatch".into(),
         ));
     }
+    Ok(())
+}
+
+fn validate_bmp_dictionary(
+    bytes: &[u8],
+    sections: &[usize; 13],
+    len: usize,
+) -> Result<(), FormatError> {
     let dict_len = read_u32_le(bytes, sections[12])
         .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
         as usize;
@@ -1544,31 +1596,262 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
             "BMP term dictionary extent mismatch".into(),
         ));
     }
-    if dict_len > 0
-        && fst::Map::new(&bytes[dict_at..dict_end])
-            .map(|_| ())
-            .is_err()
-    {
+    if dict_len > 0 && fst::Map::new(&bytes[dict_at..dict_end]).is_err() {
         return Err(FormatError::Invalid("invalid BMP term dictionary".into()));
     }
+    Ok(())
+}
+
+fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError> {
+    let len = bytes.len();
+    let head_end = base
+        .checked_add(BMP_HEADER_BYTES)
+        .ok_or_else(|| FormatError::Invalid("BMP header offset overflow".into()))?;
+    if head_end > len {
+        return Err(FormatError::Truncated {
+            need: head_end,
+            got: len,
+        });
+    }
+    if &bytes[base..base + 8] != BMP_MAGIC {
+        return Err(FormatError::Invalid("bad BMP image magic".into()));
+    }
+    let fields = parse_bmp_header_fields(bytes, base)?;
+    let sections = read_bmp_section_table(bytes, base, len)?;
+    let (term_count, ivt_len) = validate_bmp_sections(bytes, &sections, len, &fields)?;
+    validate_bmp_thresholds(bytes, &sections, len, fields.term_num, base)?;
+    validate_bmp_dictionary(bytes, &sections, len)?;
     validate_bmp_prefixes(
-        bytes, &sections, block_num, term_num, term_count, ivt_len, post_count, post_bits,
-    )?;
-    Ok(BmpHeader {
-        block_size,
-        term_num,
-        block_num,
-        doc_num,
-        post_count,
+        bytes,
+        &sections,
+        fields.block_num,
+        fields.term_num,
         term_count,
         ivt_len,
-        score_bits,
-        term_bits,
-        block_bits,
-        post_bits,
-        has_negative,
+        fields.post_count,
+        fields.post_bits,
+    )?;
+    Ok(BmpHeader {
+        block_size: fields.block_size,
+        term_num: fields.term_num,
+        block_num: fields.block_num,
+        doc_num: fields.doc_num,
+        post_count: fields.post_count,
+        term_count,
+        ivt_len,
+        score_bits: fields.score_bits,
+        term_bits: fields.term_bits,
+        block_bits: fields.block_bits,
+        post_bits: fields.post_bits,
+        has_negative: fields.has_negative,
         sections,
     })
+}
+
+fn read_u32_sequence(
+    map: &[u8],
+    at: usize,
+    count: usize,
+    error: &str,
+) -> Result<Vec<u32>, FormatError> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(read_u32_le(map, at + i * 4).ok_or_else(|| FormatError::Invalid(error.into()))?);
+    }
+    Ok(out)
+}
+
+fn read_block_term_starts(
+    map: &[u8],
+    at: usize,
+    block_num: usize,
+) -> Result<Vec<u32>, FormatError> {
+    let mut out = Vec::with_capacity(block_num + 1);
+    for i in 0..=block_num {
+        out.push(
+            read_u32_le(
+                map,
+                at.checked_add(i * 4)
+                    .ok_or_else(|| FormatError::Invalid("block term start overflow".into()))?,
+            )
+            .ok_or_else(|| FormatError::Invalid("truncated block term starts".into()))?,
+        );
+    }
+    Ok(out)
+}
+
+fn read_term_ids(map: &[u8], at: usize, header: &BmpHeader) -> Result<Vec<i32>, FormatError> {
+    let term_bytes = usize::from(header.term_bits / 8);
+    let mut out = Vec::with_capacity(header.term_count);
+    for i in 0..header.term_count {
+        let pos = at + i * term_bytes;
+        let term = if header.term_bits == 16 {
+            i32::from(
+                read_u16_le(map, pos)
+                    .ok_or_else(|| FormatError::Invalid("truncated term ids".into()))?,
+            )
+        } else {
+            read_i32_le(map, pos)
+                .ok_or_else(|| FormatError::Invalid("truncated term ids".into()))?
+        };
+        out.push(term);
+    }
+    Ok(out)
+}
+
+fn read_term_post_starts(
+    map: &[u8],
+    at: usize,
+    header: &BmpHeader,
+) -> Result<Vec<u32>, FormatError> {
+    let post_bytes = usize::from(header.post_bits / 8);
+    let mut out = Vec::with_capacity(header.term_count);
+    for i in 0..header.term_count {
+        let pos = at + i * post_bytes;
+        let value = if header.post_bits == 16 {
+            u32::from(
+                read_u16_le(map, pos)
+                    .ok_or_else(|| FormatError::Invalid("truncated term post starts".into()))?,
+            )
+        } else {
+            read_u32_le(map, pos)
+                .ok_or_else(|| FormatError::Invalid("truncated term post starts".into()))?
+        };
+        out.push(value);
+    }
+    Ok(out)
+}
+
+fn read_block_quants(
+    map: &[u8],
+    at: usize,
+    block_num: usize,
+) -> Result<(Vec<BlockQuantView>, Vec<f32>), FormatError> {
+    let mut quants = Vec::with_capacity(block_num);
+    let mut block_abs_max = Vec::with_capacity(block_num);
+    for b in 0..block_num {
+        let pos = at + b * 16;
+        let quant = BlockQuantView {
+            base: read_f32_le(map, pos)
+                .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+            step: read_f32_le(map, pos + 4)
+                .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+            scale: read_f32_le(map, pos + 8)
+                .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+            abs_max: read_f32_le(map, pos + 12)
+                .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+        };
+        quants.push(quant);
+        block_abs_max.push(quant.abs_max);
+    }
+    Ok((quants, block_abs_max))
+}
+
+fn read_raw_post_values(
+    map: &[u8],
+    at: usize,
+    header: &BmpHeader,
+) -> Result<Vec<u16>, FormatError> {
+    let score_bytes = usize::from(header.score_bits / 8);
+    let mut raw = Vec::with_capacity(header.post_count);
+    for p in 0..header.post_count {
+        let pos = at + p * score_bytes;
+        let q = if header.score_bits == 8 {
+            u16::from(
+                *map.get(pos)
+                    .ok_or_else(|| FormatError::Invalid("truncated values".into()))?,
+            )
+        } else {
+            read_u16_le(map, pos).ok_or_else(|| FormatError::Invalid("truncated values".into()))?
+        };
+        raw.push(q);
+    }
+    Ok(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_post_values(
+    map: &[u8],
+    values_at: usize,
+    header: &BmpHeader,
+    block_term_starts: &[u32],
+    term_post_starts: &[u32],
+    block_post_starts: &[u32],
+    quants: &[BlockQuantView],
+    raw_values: &[u16],
+) -> Result<Vec<f32>, FormatError> {
+    let mut post_values = vec![0.0f32; header.post_count];
+    for b in 0..header.block_num {
+        let (lo, hi) = (
+            block_term_starts[b] as usize,
+            block_term_starts[b + 1] as usize,
+        );
+        let q = quants[b];
+        let base = block_post_starts[b] as usize;
+        let block_end = block_post_starts[b + 1] as usize;
+        for ti in lo..hi {
+            let ps = base + term_post_starts[ti] as usize;
+            let pe = if ti + 1 < hi {
+                base + term_post_starts[ti + 1] as usize
+            } else {
+                block_end
+            };
+            for p in ps..pe {
+                post_values[p] = if header.score_bits == 32 {
+                    read_f32_le(map, values_at + p * 4)
+                        .ok_or_else(|| FormatError::Invalid("truncated lossless values".into()))?
+                } else {
+                    decode_quant(raw_values[p], q.base, q.step, q.scale)
+                };
+            }
+        }
+    }
+    Ok(post_values)
+}
+
+fn read_ivt_block_ids(map: &[u8], at: usize, header: &BmpHeader) -> Result<Vec<i32>, FormatError> {
+    let block_bytes = usize::from(header.block_bits / 8);
+    let mut ids = Vec::with_capacity(header.ivt_len);
+    for i in 0..header.ivt_len {
+        let pos = at + i * block_bytes;
+        let id = if header.block_bits == 16 {
+            i32::from(
+                read_u16_le(map, pos)
+                    .ok_or_else(|| FormatError::Invalid("truncated ivt block ids".into()))?,
+            )
+        } else {
+            read_i32_le(map, pos)
+                .ok_or_else(|| FormatError::Invalid("truncated ivt block ids".into()))?
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn compute_ivt_max_scores(
+    map: &[u8],
+    at: usize,
+    ivt_block_ids: &[i32],
+    quants: &[BlockQuantView],
+    block_num: usize,
+) -> Result<Vec<f32>, FormatError> {
+    let mut scores = Vec::with_capacity(ivt_block_ids.len());
+    for (i, &block) in ivt_block_ids.iter().enumerate() {
+        let q = *map
+            .get(at + i)
+            .ok_or_else(|| FormatError::Invalid("truncated ivt maxima".into()))?;
+        let abs_max = if block >= 0 && (block as usize) < block_num {
+            quants[block as usize].abs_max
+        } else {
+            0.0
+        };
+        scores.push(if q == 0 {
+            0.0
+        } else {
+            abs_max * (f32::from(q) / 255.0) * (1.0 + 1e-6)
+        });
+    }
+    Ok(scores)
 }
 
 fn pack_ivt_max_q(q: u16) -> u8 {
@@ -1815,174 +2098,41 @@ impl BmpReader {
             .get(dict_at..dict_at + dict_len)
             .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
             .to_vec();
-        let block_num = header.block_num;
-        let doc_num = header.doc_num;
-        let term_num = header.term_num;
-        let term_count = header.term_count;
-        let post_count = header.post_count;
-        let ivt_len = header.ivt_len;
-        let term_bytes = usize::from(header.term_bits / 8);
-        let block_bytes = usize::from(header.block_bits / 8);
-        let score_bytes = usize::from(header.score_bits / 8);
-        let post_bytes = usize::from(header.post_bits / 8);
-
-        let mut block_term_starts = Vec::with_capacity(block_num + 1);
-        for i in 0..=block_num {
-            block_term_starts.push(
-                read_u32_le(
-                    map,
-                    sec[0]
-                        .checked_add(i * 4)
-                        .ok_or_else(|| FormatError::Invalid("block term start overflow".into()))?,
-                )
-                .ok_or_else(|| FormatError::Invalid("truncated block term starts".into()))?,
-            );
-        }
-        let mut term_ids = Vec::with_capacity(term_count);
-        for i in 0..term_count {
-            let at = sec[1] + i * term_bytes;
-            let term = if header.term_bits == 16 {
-                i32::from(
-                    read_u16_le(map, at)
-                        .ok_or_else(|| FormatError::Invalid("truncated term ids".into()))?,
-                )
-            } else {
-                read_i32_le(map, at)
-                    .ok_or_else(|| FormatError::Invalid("truncated term ids".into()))?
-            };
-            term_ids.push(term);
-        }
-        let mut term_post_starts = Vec::with_capacity(term_count);
-        for i in 0..term_count {
-            let at = sec[2] + i * post_bytes;
-            let v = if header.post_bits == 16 {
-                u32::from(
-                    read_u16_le(map, at)
-                        .ok_or_else(|| FormatError::Invalid("truncated term post starts".into()))?,
-                )
-            } else {
-                read_u32_le(map, at)
-                    .ok_or_else(|| FormatError::Invalid("truncated term post starts".into()))?
-            };
-            term_post_starts.push(v);
-        }
-        let mut block_post_starts = Vec::with_capacity(block_num + 1);
-        for i in 0..=block_num {
-            block_post_starts.push(
-                read_u32_le(map, sec[11] + i * 4)
-                    .ok_or_else(|| FormatError::Invalid("truncated block post starts".into()))?,
-            );
-        }
-        let post_offsets = map[sec[4]..sec[4] + post_count].to_vec();
-        let mut quants: Vec<BlockQuantView> = Vec::with_capacity(block_num);
-        let mut block_abs_max = Vec::with_capacity(block_num);
-        for b in 0..block_num {
-            let at = sec[3] + b * 16;
-            let q = BlockQuantView {
-                base: read_f32_le(map, at)
-                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
-                step: read_f32_le(map, at + 4)
-                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
-                scale: read_f32_le(map, at + 8)
-                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
-                abs_max: read_f32_le(map, at + 12)
-                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
-            };
-            quants.push(q);
-            block_abs_max.push(q.abs_max);
-        }
-        let mut raw_values = Vec::with_capacity(post_count);
-        for p in 0..post_count {
-            let at = sec[5] + p * score_bytes;
-            let q = if header.score_bits == 8 {
-                u16::from(
-                    *map.get(at)
-                        .ok_or_else(|| FormatError::Invalid("truncated values".into()))?,
-                )
-            } else {
-                read_u16_le(map, at)
-                    .ok_or_else(|| FormatError::Invalid("truncated values".into()))?
-            };
-            raw_values.push(q);
-        }
-        let mut post_values = vec![0.0f32; post_count];
-        for b in 0..block_num {
-            let (lo, hi) = (
-                block_term_starts[b] as usize,
-                block_term_starts[b + 1] as usize,
-            );
-            let q = quants[b];
-            let base = block_post_starts[b] as usize;
-            let block_end = block_post_starts[b + 1] as usize;
-            for ti in lo..hi {
-                let ps = base + term_post_starts[ti] as usize;
-                let pe = if ti + 1 < hi {
-                    base + term_post_starts[ti + 1] as usize
-                } else {
-                    block_end
-                };
-                for p in ps..pe {
-                    post_values[p] = if header.score_bits == 32 {
-                        read_f32_le(map, sec[5] + p * 4).ok_or_else(|| {
-                            FormatError::Invalid("truncated lossless values".into())
-                        })?
-                    } else {
-                        decode_quant(raw_values[p], q.base, q.step, q.scale)
-                    };
-                }
-            }
-        }
-        let mut term_block_starts = Vec::with_capacity(term_num + 1);
-        for i in 0..=term_num {
-            term_block_starts.push(
-                read_u32_le(map, sec[6] + i * 4)
-                    .ok_or_else(|| FormatError::Invalid("truncated ivt prefix".into()))?,
-            );
-        }
-        let mut ivt_block_ids = Vec::with_capacity(ivt_len);
-        for i in 0..ivt_len {
-            let at = sec[7] + i * block_bytes;
-            let id = if header.block_bits == 16 {
-                i32::from(
-                    read_u16_le(map, at)
-                        .ok_or_else(|| FormatError::Invalid("truncated ivt block ids".into()))?,
-                )
-            } else {
-                read_i32_le(map, at)
-                    .ok_or_else(|| FormatError::Invalid("truncated ivt block ids".into()))?
-            };
-            ivt_block_ids.push(id);
-        }
-        let mut ivt_max_scores = Vec::with_capacity(ivt_len);
-        for (i, &block) in ivt_block_ids.iter().enumerate() {
-            let q = *map
-                .get(sec[8] + i)
-                .ok_or_else(|| FormatError::Invalid("truncated ivt maxima".into()))?;
-            let abs_max = if block >= 0 && (block as usize) < block_num {
-                quants[block as usize].abs_max
-            } else {
-                0.0
-            };
-            ivt_max_scores.push(if q == 0 {
-                0.0
-            } else {
-                abs_max * (f32::from(q) / 255.0) * (1.0 + 1e-6)
-            });
-        }
-        let mut doc_ids = Vec::with_capacity(doc_num);
-        for i in 0..doc_num {
-            doc_ids.push(
-                read_u32_le(map, sec[9] + i * 4)
-                    .ok_or_else(|| FormatError::Invalid("truncated doc ids".into()))?,
-            );
-        }
-        let term_thresholds = read_thresholds(map, sec[10], term_num)?;
+        let block_term_starts = read_block_term_starts(map, sec[0], header.block_num)?;
+        let term_ids = read_term_ids(map, sec[1], &header)?;
+        let term_post_starts = read_term_post_starts(map, sec[2], &header)?;
+        let block_post_starts = read_u32_sequence(
+            map,
+            sec[11],
+            header.block_num + 1,
+            "truncated block post starts",
+        )?;
+        let post_offsets = map[sec[4]..sec[4] + header.post_count].to_vec();
+        let (quants, block_abs_max) = read_block_quants(map, sec[3], header.block_num)?;
+        let raw_values = read_raw_post_values(map, sec[5], &header)?;
+        let post_values = decode_post_values(
+            map,
+            sec[5],
+            &header,
+            &block_term_starts,
+            &term_post_starts,
+            &block_post_starts,
+            &quants,
+            &raw_values,
+        )?;
+        let term_block_starts =
+            read_u32_sequence(map, sec[6], header.term_num + 1, "truncated ivt prefix")?;
+        let ivt_block_ids = read_ivt_block_ids(map, sec[7], &header)?;
+        let ivt_max_scores =
+            compute_ivt_max_scores(map, sec[8], &ivt_block_ids, &quants, header.block_num)?;
+        let doc_ids = read_u32_sequence(map, sec[9], header.doc_num, "truncated doc ids")?;
+        let term_thresholds = read_thresholds(map, sec[10], header.term_num)?;
         Ok(Self {
             block_size: header.block_size,
             term_block_starts,
             ivt_block_ids,
             ivt_max_scores,
-            term_num,
+            term_num: header.term_num,
             term_thresholds,
             block_term_starts,
             term_ids,
@@ -2553,13 +2703,86 @@ where
         return Vec::new();
     }
     let topk = topk.min(mapped.doc_num);
-    let block_num = mapped.block_num;
     let block_size = mapped.block_size;
     let meta = mapped.metadata();
 
+    let q = normalize_mapped_query(query, options.beta);
+    let threshold_allowed =
+        !meta.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
+    let (bounds, threshold) = mapped_query_bounds(mapped, &q, threshold_allowed, topk);
+
+    let cutoff = if threshold > 0.0 {
+        threshold * (1.0 - 1e-6)
+    } else {
+        0.0
+    };
+    let order = order_blocks_by_bound(&bounds, cutoff);
+    let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
+    let mut scores = vec![0.0f32; block_size];
+    // The open path validated these sections; slicing once per query turns
+    // the per-posting hot path into unchecked contiguous reads.
+    let bytes = mapped.bytes();
+    let offsets = &bytes[mapped.offsets_at..mapped.offsets_at + mapped.post_count];
+    let values = &bytes[mapped.values_at
+        ..mapped.values_at + mapped.post_count * usize::from(mapped.score_bits / 8)];
+    let doc_ids = &bytes[mapped.doc_ids_at..mapped.doc_ids_at + mapped.doc_num * 4];
+    let doc_id_at = |doc: usize| -> Option<usize> {
+        let at = doc.checked_mul(4)?;
+        let b = doc_ids.get(at..at + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+
+    for (order_index, &(ub, block)) in order.iter().enumerate() {
+        if let Some(&(_, next_block)) = order.get(order_index + 1) {
+            prefetch_mapped_block(mapped, next_block);
+        }
+        scores.fill(0.0);
+        let Some((term_lo, term_hi)) = mapped.term_range(block) else {
+            continue;
+        };
+        let quant = mapped.quant_at(block);
+        if term_hi <= term_lo {
+            continue;
+        }
+        mapped_score_block(
+            mapped,
+            &q,
+            block,
+            offsets,
+            values,
+            term_lo,
+            term_hi,
+            quant,
+            &mut scores,
+        );
+        let base = block * block_size;
+        for (off, &score) in scores.iter().enumerate() {
+            let Some(doc_id) = doc_id_at(base + off) else {
+                break;
+            };
+            if allow(doc_id) {
+                push_topk(&mut best, score, doc_id, topk);
+            }
+        }
+        if best.len() == topk {
+            let min = best.peek().map(|x| (x.0).0).unwrap_or(0.0);
+            if ub * options.alpha < min * (1.0 - 1e-6) {
+                break;
+            }
+        }
+    }
+
+    fill_zero_bound_blocks(&bounds, block_size, doc_id_at, allow, topk, &mut best);
+
+    let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
+}
+
+fn normalize_mapped_query(query: &[(i32, f32)], beta: f32) -> Vec<(i32, f32)> {
     let mut q: Vec<(i32, f32)> = query.to_vec();
-    if options.beta < 1.0 {
-        let keep = ((query.len() as f32) * options.beta).ceil() as usize;
+    if beta < 1.0 {
+        let keep = ((query.len() as f32) * beta).ceil() as usize;
         q.sort_by(|a, b| b.1.total_cmp(&a.1));
         q.truncate(keep.max(1));
     }
@@ -2571,18 +2794,25 @@ where
             _ => merged.push((term, value)),
         }
     }
-    let q = merged;
+    merged
+}
 
+fn mapped_query_bounds(
+    mapped: &MappedReader,
+    q: &[(i32, f32)],
+    threshold_allowed: bool,
+    topk: usize,
+) -> (Vec<f32>, f32) {
+    let block_num = mapped.block_num;
     let mut bounds = vec![0.0f32; block_num];
     let mut threshold = 0.0f32;
-    let threshold_allowed =
-        !meta.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
+    let meta = mapped.metadata();
     let ivt_bytes = mapped.bytes();
     let ivt_block_width = usize::from(mapped.block_bits / 8);
     let ivt_blocks = &ivt_bytes
         [mapped.ivt_block_ids_at..mapped.ivt_block_ids_at + mapped.ivt_len * ivt_block_width];
     let ivt_max_q = &ivt_bytes[mapped.ivt_max_q_at..mapped.ivt_max_q_at + mapped.ivt_len];
-    for &(term, q_score) in &q {
+    for &(term, q_score) in q {
         if term < 0 {
             continue;
         }
@@ -2621,22 +2851,21 @@ where
             }
         }
     }
+    (bounds, threshold)
+}
 
-    let cutoff = if threshold > 0.0 {
-        threshold * (1.0 - 1e-6)
-    } else {
-        0.0
-    };
-    let order = order_blocks_by_bound(&bounds, cutoff);
-    let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
-    let mut scores = vec![0.0f32; block_size];
-    // The open path validated these sections; slicing once per query turns
-    // the per-posting hot path into unchecked contiguous reads.
-    let bytes = mapped.bytes();
-    let offsets = &bytes[mapped.offsets_at..mapped.offsets_at + mapped.post_count];
-    let values = &bytes[mapped.values_at
-        ..mapped.values_at + mapped.post_count * usize::from(mapped.score_bits / 8)];
-    let doc_ids = &bytes[mapped.doc_ids_at..mapped.doc_ids_at + mapped.doc_num * 4];
+#[allow(clippy::too_many_arguments)]
+fn mapped_score_block(
+    mapped: &MappedReader,
+    q: &[(i32, f32)],
+    block: usize,
+    offsets: &[u8],
+    values: &[u8],
+    term_lo: usize,
+    term_hi: usize,
+    quant: BlockQuantView,
+    scores: &mut [f32],
+) {
     let raw_q = |p: usize| -> u16 {
         if mapped.score_bits == 8 {
             u16::from(values[p])
@@ -2648,51 +2877,61 @@ where
         let at = p * 4;
         f32::from_le_bytes([values[at], values[at + 1], values[at + 2], values[at + 3]])
     };
-    let doc_id_at = |doc: usize| -> Option<usize> {
-        let at = doc.checked_mul(4)?;
-        let b = doc_ids.get(at..at + 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-    };
-
-    for (order_index, &(ub, block)) in order.iter().enumerate() {
-        if let Some(&(_, next_block)) = order.get(order_index + 1) {
-            prefetch_mapped_block(mapped, next_block);
-        }
-        scores.fill(0.0);
-        let Some((term_lo, term_hi)) = mapped.term_range(block) else {
-            continue;
-        };
-        let quant = mapped.quant_at(block);
-        let u = term_hi.saturating_sub(term_lo);
-        let decode_q = |q: u16| quant.base + quant.step * f32::from(q);
-        if u == 0 {
-            continue;
-        }
-        if q.len().saturating_mul(8) < u {
-            for &(term, q_score) in &q {
-                if term < 0 {
-                    continue;
-                }
-                let term = term as u32;
-                let (mut lo, mut hi) = (term_lo, term_hi);
-                let mut found = None;
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let Some(mid_term) = mapped.term_id_at(mid) else {
+    let decode_q = |q: u16| quant.base + quant.step * f32::from(q);
+    let u = term_hi.saturating_sub(term_lo);
+    if q.len().saturating_mul(8) < u {
+        for &(term, q_score) in q {
+            if term < 0 {
+                continue;
+            }
+            let term = term as u32;
+            let (mut lo, mut hi) = (term_lo, term_hi);
+            let mut found = None;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let Some(mid_term) = mapped.term_id_at(mid) else {
+                    break;
+                };
+                match mid_term.cmp(&term) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        found = Some(mid);
                         break;
-                    };
-                    match mid_term.cmp(&term) {
-                        std::cmp::Ordering::Less => lo = mid + 1,
-                        std::cmp::Ordering::Greater => hi = mid,
-                        std::cmp::Ordering::Equal => {
-                            found = Some(mid);
-                            break;
-                        }
                     }
                 }
-                let Some(ti) = found else {
-                    continue;
+            }
+            let Some(ti) = found else {
+                continue;
+            };
+            let Some((ps, pe)) = mapped.post_range(block, ti, term_hi) else {
+                continue;
+            };
+            for (p, &off) in offsets.iter().enumerate().take(pe).skip(ps) {
+                let value = if mapped.score_bits == 32 {
+                    value32(p)
+                } else {
+                    decode_q(raw_q(p))
                 };
+                if let Some(slot) = scores.get_mut(usize::from(off)) {
+                    *slot += q_score * value;
+                }
+            }
+        }
+    } else {
+        let mut qi = 0usize;
+        for ti in term_lo..term_hi {
+            let Some(term) = mapped.term_id_at(ti).map(|t| t as i32) else {
+                break;
+            };
+            while qi < q.len() && q[qi].0 < term {
+                qi += 1;
+            }
+            if qi == q.len() {
+                break;
+            }
+            if q[qi].0 == term {
+                let q_score = q[qi].1;
                 let Some((ps, pe)) = mapped.post_range(block, ti, term_hi) else {
                     continue;
                 };
@@ -2707,81 +2946,45 @@ where
                     }
                 }
             }
-        } else {
-            let mut qi = 0usize;
-            for ti in term_lo..term_hi {
-                let Some(term) = mapped.term_id_at(ti).map(|t| t as i32) else {
-                    break;
-                };
-                while qi < q.len() && q[qi].0 < term {
-                    qi += 1;
-                }
-                if qi == q.len() {
-                    break;
-                }
-                if q[qi].0 == term {
-                    let q_score = q[qi].1;
-                    let Some((ps, pe)) = mapped.post_range(block, ti, term_hi) else {
-                        continue;
-                    };
-                    for (p, &off) in offsets.iter().enumerate().take(pe).skip(ps) {
-                        let value = if mapped.score_bits == 32 {
-                            value32(p)
-                        } else {
-                            decode_q(raw_q(p))
-                        };
-                        if let Some(slot) = scores.get_mut(usize::from(off)) {
-                            *slot += q_score * value;
-                        }
-                    }
-                }
-            }
+        }
+    }
+}
+
+fn fill_zero_bound_blocks<F>(
+    bounds: &[f32],
+    block_size: usize,
+    doc_id_at: impl Fn(usize) -> Option<usize>,
+    allow: &mut F,
+    topk: usize,
+    best: &mut BinaryHeap<std::cmp::Reverse<HeapOrd>>,
+) where
+    F: FnMut(usize) -> bool,
+{
+    if best.len() >= topk {
+        return;
+    }
+    let mut full = false;
+    for (block, &bound) in bounds.iter().enumerate() {
+        if bound > 0.0 {
+            continue;
         }
         let base = block * block_size;
-        for (off, &score) in scores.iter().enumerate() {
+        for off in 0..block_size {
             let Some(doc_id) = doc_id_at(base + off) else {
                 break;
             };
             if allow(doc_id) {
-                push_topk(&mut best, score, doc_id, topk);
-            }
-        }
-        if best.len() == topk {
-            let min = best.peek().map(|x| (x.0).0).unwrap_or(0.0);
-            if ub * options.alpha < min * (1.0 - 1e-6) {
-                break;
-            }
-        }
-    }
-
-    if best.len() < topk {
-        let mut full = false;
-        for (block, &bound) in bounds.iter().enumerate() {
-            if bound > 0.0 {
-                continue;
-            }
-            let base = block * block_size;
-            for off in 0..block_size {
-                let Some(doc_id) = doc_id_at(base + off) else {
+                push_topk(best, 0.0, doc_id, topk);
+                if best.len() == topk {
+                    full = true;
                     break;
-                };
-                if allow(doc_id) {
-                    push_topk(&mut best, 0.0, doc_id, topk);
-                    if best.len() == topk {
-                        full = true;
-                        break;
-                    }
                 }
             }
-            if full {
-                break;
-            }
+        }
+        if full {
+            break;
         }
     }
-
-    let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    out
 }
 
 /// `HeapResultHandler::CompareMin`: larger score is better; on a tie the

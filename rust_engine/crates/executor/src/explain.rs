@@ -964,58 +964,12 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
         .unwrap_or("default_db");
 
     // 1. column ids, assigned bottom-up (filter, sort, project).
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    let mut filter_cols = Vec::new();
-    if let Some(w) = p.where_pred {
-        pred_cols(w, &mut filter_cols);
-    }
-    for c in &filter_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
-    let mut sort_cols: Vec<String> = Vec::new();
-    for k in p.order_by {
-        match &k.expr {
-            Some(e) if !matches!(e, ExprAst::Column(_)) => expr_cols(e, &mut sort_cols),
-            // `row_id()` sorts by the synthetic `__rowid`.
-            _ if k.column.eq_ignore_ascii_case("row_id") => {}
-            _ => add_col(&mut sort_cols, &k.column),
-        }
-    }
-    for c in &sort_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
-    let mut project_cols = Vec::new();
-    for it in p.items {
-        match it {
-            SelectItem::Star => {
-                for c in p.schema {
-                    add_col(&mut project_cols, c);
-                }
-            }
-            SelectItem::Column(c) => add_col(&mut project_cols, c),
-            SelectItem::Expr(e) => expr_cols(e, &mut project_cols),
-            _ => {}
-        }
-    }
-    for c in &project_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
-    // `ROW_ID()` / `ORDER BY row_id()` reference the synthetic `__rowid` column.
-    let uses_rowid = p.items.iter().any(
-        |it| matches!(it, SelectItem::Func { name, .. } if name.eq_ignore_ascii_case("row_id")),
-    ) || p
-        .order_by
-        .iter()
-        .any(|k| k.column.eq_ignore_ascii_case("row_id"));
-    if uses_rowid && !ids.contains_key("__rowid") {
-        ids.insert("__rowid".to_string(), ids.len());
-    }
+    let ExplainColumns {
+        ids,
+        filter_cols,
+        sort_cols,
+        project_cols,
+    } = explain_select_columns(p);
 
     // 2. the operator chain from the leaf upward.
     let has_filter = p.where_pred.is_some();
@@ -1073,110 +1027,214 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
         lines.push(header(d, op, node_id(i)));
         match *op {
             "SORT" | "TOP" => {
-                let top = *op == "TOP";
-                let keys: Vec<String> = p
-                    .order_by
-                    .iter()
-                    .map(|k| {
-                        // `ORDER BY row_id()` is the synthetic `__rowid` and
-                        // the reference prints it as `ROW_ID (#id)`. The parser
-                        // keeps the plain text of a non-column term in
-                        // `k.column`, so the func form must be recognised before
-                        // the generic expression branch takes it.
-                        let is_row_id = k.column.eq_ignore_ascii_case("row_id")
-                            || matches!(&k.expr,
-                                Some(ExprAst::Func { name, args })
-                                    if args.is_empty() && name.eq_ignore_ascii_case("row_id"));
-                        let col = if is_row_id {
-                            match ids.get("__rowid") {
-                                Some(id) => explain_format!("ROW_ID (#{id})"),
-                                None => "ROW_ID".to_string(),
-                            }
-                        } else {
-                            match &k.expr {
-                                Some(e) if !matches!(e, ExprAst::Column(_)) => {
-                                    render_expr_m(e, &ids, p.logical)
-                                }
-                                _ => match ids.get(&k.column) {
-                                    Some(id) => explain_format!("{} (#{id})", k.column),
-                                    None => k.column.clone(),
-                                },
-                            }
-                        };
-                        explain_format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
-                    })
-                    .collect();
-                let label = if top {
-                    "sort expressions"
-                } else {
-                    "expressions"
-                };
-                lines.push(attr(
-                    d,
-                    &explain_format!("{label}: [{}]", keys.join_plan_parts(", ")),
-                ));
-                if top {
-                    lines.push(attr(d, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
-                }
-                let mut out = scan_out.clone();
-                for c in &sort_cols {
-                    add_col(&mut out, c);
-                }
-                lines.push(attr(
-                    d,
-                    &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
-                ));
+                explain_append_sort(&mut lines, p, d, *op == "TOP", &scan_out, &sort_cols, &ids)
             }
-            "AGGREGATE" => {
-                lines.push(attr(d, "aggregate table index: #5"));
-                lines.push(attr(d, "aggregate: []"));
-                lines.push(attr(d, "group by table index: #5"));
-                let gb: Vec<String> = project_cols
-                    .iter()
-                    .map(|c| match ids.get(c) {
-                        Some(id) => explain_format!("{c} (#{id})"),
-                        None => c.clone(),
-                    })
-                    .collect();
-                lines.push(attr(
-                    d,
-                    &explain_format!("group by: [{}]", gb.join_plan_parts(", ")),
-                ));
-            }
-            "FILTER" => {
-                let f = p
-                    .where_pred
-                    .map(|w| render_pred_m(w, &ids, p.logical))
-                    .unwrap_or_default();
-                lines.push(attr(d, &explain_format!("filter: {f}")));
-                let mut out = scan_out.clone();
-                for c in &filter_cols {
-                    add_col(&mut out, c);
-                }
-                lines.push(attr(
-                    d,
-                    &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
-                ));
-            }
-            _ => {
-                lines.push(attr(
-                    d,
-                    &explain_format!("table name: {alias}({db}.{alias})"),
-                ));
-                lines.push(attr(d, "table index: #1"));
-                let key = if p.logical {
-                    "output columns"
-                } else {
-                    "output_columns"
-                };
-                lines.push(attr(
-                    d,
-                    &explain_format!("{key}: [{}]", scan_out.join_plan_parts(", ")),
-                ));
-            }
+            "AGGREGATE" => explain_append_aggregate(&mut lines, d, &project_cols, &ids),
+            "FILTER" => explain_append_filter(&mut lines, p, d, &scan_out, &filter_cols, &ids),
+            _ => explain_append_scan(&mut lines, p, d, alias, db, &scan_out),
         }
     }
     lines
+}
+
+struct ExplainColumns {
+    ids: HashMap<String, usize>,
+    filter_cols: Vec<String>,
+    sort_cols: Vec<String>,
+    project_cols: Vec<String>,
+}
+
+fn explain_select_columns(p: &SelectPlan) -> ExplainColumns {
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut filter_cols = Vec::new();
+    if let Some(w) = p.where_pred {
+        pred_cols(w, &mut filter_cols);
+    }
+    for c in &filter_cols {
+        if !ids.contains_key(c) {
+            ids.insert(c.clone(), ids.len());
+        }
+    }
+    let mut sort_cols: Vec<String> = Vec::new();
+    for k in p.order_by {
+        match &k.expr {
+            Some(e) if !matches!(e, ExprAst::Column(_)) => expr_cols(e, &mut sort_cols),
+            // `row_id()` sorts by the synthetic `__rowid`.
+            _ if k.column.eq_ignore_ascii_case("row_id") => {}
+            _ => add_col(&mut sort_cols, &k.column),
+        }
+    }
+    for c in &sort_cols {
+        if !ids.contains_key(c) {
+            ids.insert(c.clone(), ids.len());
+        }
+    }
+    let mut project_cols = Vec::new();
+    for it in p.items {
+        match it {
+            SelectItem::Star => {
+                for c in p.schema {
+                    add_col(&mut project_cols, c);
+                }
+            }
+            SelectItem::Column(c) => add_col(&mut project_cols, c),
+            SelectItem::Expr(e) => expr_cols(e, &mut project_cols),
+            _ => {}
+        }
+    }
+    for c in &project_cols {
+        if !ids.contains_key(c) {
+            ids.insert(c.clone(), ids.len());
+        }
+    }
+    // `ROW_ID()` / `ORDER BY row_id()` reference the synthetic `__rowid` column.
+    let uses_rowid = p.items.iter().any(
+        |it| matches!(it, SelectItem::Func { name, .. } if name.eq_ignore_ascii_case("row_id")),
+    ) || p
+        .order_by
+        .iter()
+        .any(|k| k.column.eq_ignore_ascii_case("row_id"));
+    if uses_rowid && !ids.contains_key("__rowid") {
+        ids.insert("__rowid".to_string(), ids.len());
+    }
+    ExplainColumns {
+        ids,
+        filter_cols,
+        sort_cols,
+        project_cols,
+    }
+}
+
+fn explain_sort_key(k: &OrderKey, ids: &HashMap<String, usize>, logical: bool) -> String {
+    // `ORDER BY row_id()` is the synthetic `__rowid` and
+    // the reference prints it as `ROW_ID (#id)`. The parser
+    // keeps the plain text of a non-column term in
+    // `k.column`, so the func form must be recognised before
+    // the generic expression branch takes it.
+    let is_row_id = k.column.eq_ignore_ascii_case("row_id")
+        || matches!(&k.expr,
+            Some(ExprAst::Func { name, args })
+                if args.is_empty() && name.eq_ignore_ascii_case("row_id"));
+    let col = if is_row_id {
+        match ids.get("__rowid") {
+            Some(id) => explain_format!("ROW_ID (#{id})"),
+            None => "ROW_ID".to_string(),
+        }
+    } else {
+        match &k.expr {
+            Some(e) if !matches!(e, ExprAst::Column(_)) => render_expr_m(e, ids, logical),
+            _ => match ids.get(&k.column) {
+                Some(id) => explain_format!("{} (#{id})", k.column),
+                None => k.column.clone(),
+            },
+        }
+    };
+    explain_format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
+}
+
+fn explain_append_sort(
+    lines: &mut Vec<String>,
+    p: &SelectPlan,
+    d: usize,
+    top: bool,
+    scan_out: &[String],
+    sort_cols: &[String],
+    ids: &HashMap<String, usize>,
+) {
+    let keys: Vec<String> = p
+        .order_by
+        .iter()
+        .map(|k| explain_sort_key(k, ids, p.logical))
+        .collect();
+    let label = if top {
+        "sort expressions"
+    } else {
+        "expressions"
+    };
+    lines.push(attr(
+        d,
+        &explain_format!("{label}: [{}]", keys.join_plan_parts(", ")),
+    ));
+    if top {
+        lines.push(attr(d, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
+    }
+    let mut out = scan_out.to_vec();
+    for c in sort_cols {
+        add_col(&mut out, c);
+    }
+    lines.push(attr(
+        d,
+        &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+    ));
+}
+
+fn explain_append_aggregate(
+    lines: &mut Vec<String>,
+    d: usize,
+    project_cols: &[String],
+    ids: &HashMap<String, usize>,
+) {
+    lines.push(attr(d, "aggregate table index: #5"));
+    lines.push(attr(d, "aggregate: []"));
+    lines.push(attr(d, "group by table index: #5"));
+    let gb: Vec<String> = project_cols
+        .iter()
+        .map(|c| match ids.get(c) {
+            Some(id) => explain_format!("{c} (#{id})"),
+            None => c.clone(),
+        })
+        .collect();
+    lines.push(attr(
+        d,
+        &explain_format!("group by: [{}]", gb.join_plan_parts(", ")),
+    ));
+}
+
+fn explain_append_filter(
+    lines: &mut Vec<String>,
+    p: &SelectPlan,
+    d: usize,
+    scan_out: &[String],
+    filter_cols: &[String],
+    ids: &HashMap<String, usize>,
+) {
+    let f = p
+        .where_pred
+        .map(|w| render_pred_m(w, ids, p.logical))
+        .unwrap_or_default();
+    lines.push(attr(d, &explain_format!("filter: {f}")));
+    let mut out = scan_out.to_vec();
+    for c in filter_cols {
+        add_col(&mut out, c);
+    }
+    lines.push(attr(
+        d,
+        &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+    ));
+}
+
+fn explain_append_scan(
+    lines: &mut Vec<String>,
+    p: &SelectPlan,
+    d: usize,
+    alias: &str,
+    db: &str,
+    scan_out: &[String],
+) {
+    lines.push(attr(
+        d,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
+    lines.push(attr(d, "table index: #1"));
+    let key = if p.logical {
+        "output columns"
+    } else {
+        "output_columns"
+    };
+    lines.push(attr(
+        d,
+        &explain_format!("{key}: [{}]", scan_out.join_plan_parts(", ")),
+    ));
 }
 
 fn project_exprs(

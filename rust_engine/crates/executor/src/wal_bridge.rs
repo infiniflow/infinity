@@ -839,20 +839,8 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
     // is skipped). A snapshot that no longer exists leaves the directory
     // readable with the restore's rows missing - refusing the whole open would
     // be worse.
-    match cmd {
-        WalCmd::RestoreTableSnapshot { snapshot_name, .. } => {
-            let _ = engine.apply_table_snapshot(snapshot_name, true).await;
-            return Ok(());
-        }
-        WalCmd::RestoreDatabaseSnapshot { snapshot_name, .. } => {
-            let _ = engine.apply_database_snapshot(snapshot_name, true).await;
-            return Ok(());
-        }
-        WalCmd::RestoreSystemSnapshot { snapshot_name, .. } => {
-            let _ = engine.apply_system_snapshot(snapshot_name, true).await;
-            return Ok(());
-        }
-        _ => {}
+    if replay_restore(engine, cmd).await? {
+        return Ok(());
     }
     let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = match cmd {
         WalCmd::CreateTable {
@@ -1068,170 +1056,7 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
             Vec::new()
         }
         _ => {
-            let ((), staged) = catalog.capture(|| -> CommonResult<()> {
-                match cmd {
-                    WalCmd::CreateDatabase { db_name, .. } => {
-                        catalog.create_database(db_name, true)?;
-                    }
-                    WalCmd::DropDatabase { db_name, .. } => {
-                        catalog.drop_database(db_name, true)?;
-                    }
-                    // A DDL that is already in the store must not fail the open.
-                    // The frame's floor is the *completed-commit* clock, while the
-                    // checkpoint flushes the store at the end, so a commit that
-                    // landed while the mirror ran is durable but sits above the
-                    // floor and is replayed once more. The reference re-applies
-                    // the recorded KV batch and is idempotent for that reason;
-                    // these arms recompute the layout, so they have to tolerate
-                    // the change they are about to make already being there.
-                    WalCmd::DropTable {
-                        db_name,
-                        table_name,
-                        ..
-                    } => {
-                        let full = qualified(db_name, table_name);
-                        if catalog.get_table_by_name(&full)?.is_some() {
-                            let _ = catalog.drop_table(&full)?;
-                        }
-                    }
-                    WalCmd::RenameTable {
-                        db_name,
-                        table_name,
-                        new_table_name,
-                        ..
-                    } => {
-                        let (from, to) = (
-                            qualified(db_name, table_name),
-                            qualified(db_name, new_table_name),
-                        );
-                        // Renamed already: the source is gone and the target
-                        // holds the table.
-                        if catalog.get_table_by_name(&from)?.is_some()
-                            && catalog.get_table_by_name(&to)?.is_none()
-                        {
-                            catalog.rename_table(&from, &to)?;
-                        }
-                    }
-                    WalCmd::DropColumns {
-                        db_name,
-                        table_name,
-                        column_names,
-                        column_ids,
-                        ..
-                    } => {
-                        let full = qualified(db_name, table_name);
-                        let blocks: Vec<(u32, u16)> = engine
-                            .visible_block_ids(&full)
-                            .into_iter()
-                            .map(|b| (b.segment_id, b.block_id))
-                            .collect();
-                        for (at, column) in column_names.iter().enumerate() {
-                            let Some(meta) = catalog.get_table_by_name(&full)? else {
-                                return Ok(());
-                            };
-                            // Only the column this frame dropped: the name may
-                            // have been added again afterwards, under a new id,
-                            // and dropping that one would lose a live column.
-                            let Some(position) = meta.columns.iter().position(|c| c == column)
-                            else {
-                                continue; // dropped already
-                            };
-                            if let Some(id) = column_ids.get(at) {
-                                if meta.ids.get(position).copied() != Some(u64::from(*id)) {
-                                    continue; // re-added under a new id
-                                }
-                            }
-                            catalog.drop_column(&full, column, &blocks)?;
-                        }
-                    }
-                    WalCmd::DropIndex {
-                        db_name,
-                        db_id,
-                        table_name,
-                        index_name,
-                        ..
-                    } => {
-                        // The same call the statement makes: a marker, not a
-                        // delete. Dropping the record outright left the
-                        // index directory with nothing for Cleanup to find it
-                        // by after a crash (the marker had not reached an
-                        // SST), so the files stayed for ever. Only the
-                        // entry's table: another table's index of the same
-                        // name was not part of the statement.
-                        //
-                        // The database comes from the entry's id, as in
-                        // `NewTxn::ReplayDropIndex`: older builds wrote
-                        // `default_db` as every table's database name. The
-                        // table comes from its name, as the other arms do: a
-                        // replayed restore re-creates a table under a new id.
-                        //
-                        // Upgrade caveat: earlier builds dropped by name across
-                        // every table but logged only one record of that name
-                        // (sometimes a stale one), while this replay drops only
-                        // on the table the entry names. An unreplayed
-                        // `DROP INDEX` WAL entry written by an earlier build can
-                        // therefore bring back an index that build had dropped;
-                        // open the directory once (replay and checkpoint) with
-                        // the earlier build before upgrading to avoid it.
-                        let db = match db_id.parse::<u64>() {
-                            Ok(id) => catalog.database_name_of_id(id)?,
-                            Err(_) => None,
-                        }
-                        .unwrap_or_else(|| db_name.clone());
-                        let _ = catalog.drop_index(&qualified(&db, table_name), index_name)?;
-                    }
-                    WalCmd::CreateIndex {
-                        db_name,
-                        table_name,
-                        index_base,
-                        ..
-                    } => {
-                        let full = qualified(db_name, table_name);
-                        let base = match index_base {
-                            storage::wal::index_def::IndexDef::Secondary { base, .. }
-                            | storage::wal::index_def::IndexDef::FullText { base, .. }
-                            | storage::wal::index_def::IndexDef::Bmp { base, .. }
-                            | storage::wal::index_def::IndexDef::Hnsw { base, .. }
-                            | storage::wal::index_def::IndexDef::Emvb { base, .. }
-                            | storage::wal::index_def::IndexDef::Plaid { base, .. }
-                            | storage::wal::index_def::IndexDef::Smve { base, .. }
-                            | storage::wal::index_def::IndexDef::Ivf { base, .. } => base,
-                        };
-                        if catalog.index_by_name(&full, &base.index_name)?.is_none() {
-                            let column = base.column_names.first().cloned().unwrap_or_default();
-                            catalog.create_index_typed(
-                                &base.index_name,
-                                &full,
-                                &column,
-                                index_type_text(base.index_type),
-                                &index_options(index_base),
-                            )?;
-                        }
-                    }
-                    WalCmd::Append { .. } | WalCmd::Delete { .. } => {}
-                    // `ALTER INDEX … WITH (…)` rewrites the index record's own
-                    // options. The reference applies the parameters to the
-                    // segment indexes and, for a compression request, replaces
-                    // the record's `IndexBase` (`AlterIndexByParams`,
-                    // `new_txn_index_impl.cpp:590`). Replaying it as "nothing
-                    // to do" left an index re-optimised after the last
-                    // checkpoint with its old configuration. `AlterInfo` has no
-                    // payload at all, so it really is a no-op.
-                    WalCmd::AlterIndex {
-                        db_name,
-                        table_name,
-                        index_name,
-                        params,
-                        ..
-                    } => {
-                        let full = qualified(db_name, table_name);
-                        apply_alter_index(catalog, &full, index_name, params)?;
-                    }
-                    WalCmd::AlterInfo => {}
-                    _ => {}
-                }
-                Ok(())
-            })?;
+            let ((), staged) = catalog.capture(|| replay_catalog_cmd(engine, catalog, cmd))?;
             staged
         }
     };
@@ -1240,47 +1065,243 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
     }
     Catalog::restamp(&mut batch, commit_ts);
     catalog.store().atomic_batch(&batch)?;
-    // `PrepareCommitCreateIndex` publishes the first chunk of a populated
-    // table inside the create-index transaction (`PopulateIndex`), so the
-    // replay has to publish it too - with this frame's commit ts, which is the
-    // one that transaction had.
-    if let WalCmd::CreateIndex {
+    replay_publish_create_index(engine, catalog, cmd, commit_ts).await?;
+    Ok(())
+}
+
+/// The catalog's index-kind spelling for an IndexType.
+
+async fn replay_restore(engine: &Engine, cmd: &WalCmd) -> CommonResult<bool> {
+    match cmd {
+        WalCmd::RestoreTableSnapshot { snapshot_name, .. } => {
+            let _ = engine.apply_table_snapshot(snapshot_name, true).await;
+            Ok(true)
+        }
+        WalCmd::RestoreDatabaseSnapshot { snapshot_name, .. } => {
+            let _ = engine.apply_database_snapshot(snapshot_name, true).await;
+            Ok(true)
+        }
+        WalCmd::RestoreSystemSnapshot { snapshot_name, .. } => {
+            let _ = engine.apply_system_snapshot(snapshot_name, true).await;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn index_def_base(def: &storage::wal::index_def::IndexDef) -> &storage::wal::index_def::IndexBase {
+    use storage::wal::index_def::IndexDef;
+    match def {
+        IndexDef::Secondary { base, .. }
+        | IndexDef::FullText { base, .. }
+        | IndexDef::Bmp { base, .. }
+        | IndexDef::Hnsw { base, .. }
+        | IndexDef::Emvb { base, .. }
+        | IndexDef::Plaid { base, .. }
+        | IndexDef::Smve { base, .. }
+        | IndexDef::Ivf { base, .. } => base,
+    }
+}
+
+fn replay_catalog_cmd(engine: &Engine, catalog: &Catalog, cmd: &WalCmd) -> CommonResult<()> {
+    match cmd {
+        WalCmd::CreateDatabase { db_name, .. } => {
+            catalog.create_database(db_name, true)?;
+        }
+        WalCmd::DropDatabase { db_name, .. } => {
+            catalog.drop_database(db_name, true)?;
+        }
+        // A DDL that is already in the store must not fail the open.
+        // The frame's floor is the *completed-commit* clock, while the
+        // checkpoint flushes the store at the end, so a commit that
+        // landed while the mirror ran is durable but sits above the
+        // floor and is replayed once more. The reference re-applies
+        // the recorded KV batch and is idempotent for that reason;
+        // these arms recompute the layout, so they have to tolerate
+        // the change they are about to make already being there.
+        WalCmd::DropTable {
+            db_name,
+            table_name,
+            ..
+        } => {
+            let full = qualified(db_name, table_name);
+            if catalog.get_table_by_name(&full)?.is_some() {
+                let _ = catalog.drop_table(&full)?;
+            }
+        }
+        WalCmd::RenameTable {
+            db_name,
+            table_name,
+            new_table_name,
+            ..
+        } => {
+            let (from, to) = (
+                qualified(db_name, table_name),
+                qualified(db_name, new_table_name),
+            );
+            // Renamed already: the source is gone and the target
+            // holds the table.
+            if catalog.get_table_by_name(&from)?.is_some()
+                && catalog.get_table_by_name(&to)?.is_none()
+            {
+                catalog.rename_table(&from, &to)?;
+            }
+        }
+        WalCmd::DropColumns {
+            db_name,
+            table_name,
+            column_names,
+            column_ids,
+            ..
+        } => {
+            let full = qualified(db_name, table_name);
+            let blocks: Vec<(u32, u16)> = engine
+                .visible_block_ids(&full)
+                .into_iter()
+                .map(|b| (b.segment_id, b.block_id))
+                .collect();
+            for (at, column) in column_names.iter().enumerate() {
+                let Some(meta) = catalog.get_table_by_name(&full)? else {
+                    return Ok(());
+                };
+                // Only the column this frame dropped: the name may
+                // have been added again afterwards, under a new id,
+                // and dropping that one would lose a live column.
+                let Some(position) = meta.columns.iter().position(|c| c == column) else {
+                    continue; // dropped already
+                };
+                if let Some(id) = column_ids.get(at) {
+                    if meta.ids.get(position).copied() != Some(u64::from(*id)) {
+                        continue; // re-added under a new id
+                    }
+                }
+                catalog.drop_column(&full, column, &blocks)?;
+            }
+        }
+        WalCmd::DropIndex {
+            db_name,
+            db_id,
+            table_name,
+            index_name,
+            ..
+        } => {
+            // The same call the statement makes: a marker, not a
+            // delete. Dropping the record outright left the
+            // index directory with nothing for Cleanup to find it
+            // by after a crash (the marker had not reached an
+            // SST), so the files stayed for ever. Only the
+            // entry's table: another table's index of the same
+            // name was not part of the statement.
+            //
+            // The database comes from the entry's id, as in
+            // `NewTxn::ReplayDropIndex`: older builds wrote
+            // `default_db` as every table's database name. The
+            // table comes from its name, as the other arms do: a
+            // replayed restore re-creates a table under a new id.
+            //
+            // Upgrade caveat: earlier builds dropped by name across
+            // every table but logged only one record of that name
+            // (sometimes a stale one), while this replay drops only
+            // on the table the entry names. An unreplayed
+            // `DROP INDEX` WAL entry written by an earlier build can
+            // therefore bring back an index that build had dropped;
+            // open the directory once (replay and checkpoint) with
+            // the earlier build before upgrading to avoid it.
+            let db = match db_id.parse::<u64>() {
+                Ok(id) => catalog.database_name_of_id(id)?,
+                Err(_) => None,
+            }
+            .unwrap_or_else(|| db_name.clone());
+            let _ = catalog.drop_index(&qualified(&db, table_name), index_name)?;
+        }
+        WalCmd::CreateIndex {
+            db_name,
+            table_name,
+            index_base,
+            ..
+        } => {
+            let full = qualified(db_name, table_name);
+            let base = match index_base {
+                storage::wal::index_def::IndexDef::Secondary { base, .. }
+                | storage::wal::index_def::IndexDef::FullText { base, .. }
+                | storage::wal::index_def::IndexDef::Bmp { base, .. }
+                | storage::wal::index_def::IndexDef::Hnsw { base, .. }
+                | storage::wal::index_def::IndexDef::Emvb { base, .. }
+                | storage::wal::index_def::IndexDef::Plaid { base, .. }
+                | storage::wal::index_def::IndexDef::Smve { base, .. }
+                | storage::wal::index_def::IndexDef::Ivf { base, .. } => base,
+            };
+            if catalog.index_by_name(&full, &base.index_name)?.is_none() {
+                let column = base.column_names.first().cloned().unwrap_or_default();
+                catalog.create_index_typed(
+                    &base.index_name,
+                    &full,
+                    &column,
+                    index_type_text(base.index_type),
+                    &index_options(index_base),
+                )?;
+            }
+        }
+        WalCmd::Append { .. } | WalCmd::Delete { .. } => {}
+        // `ALTER INDEX … WITH (…)` rewrites the index record's own
+        // options. The reference applies the parameters to the
+        // segment indexes and, for a compression request, replaces
+        // the record's `IndexBase` (`AlterIndexByParams`,
+        // `new_txn_index_impl.cpp:590`). Replaying it as "nothing
+        // to do" left an index re-optimised after the last
+        // checkpoint with its old configuration. `AlterInfo` has no
+        // payload at all, so it really is a no-op.
+        WalCmd::AlterIndex {
+            db_name,
+            table_name,
+            index_name,
+            params,
+            ..
+        } => {
+            let full = qualified(db_name, table_name);
+            apply_alter_index(catalog, &full, index_name, params)?;
+        }
+        WalCmd::AlterInfo => {}
+        _ => {}
+    }
+
+    Ok(())
+}
+
+async fn replay_publish_create_index(
+    engine: &Engine,
+    catalog: &Catalog,
+    cmd: &WalCmd,
+    commit_ts: u64,
+) -> CommonResult<()> {
+    let WalCmd::CreateIndex {
         db_name,
         table_name,
         index_base,
         ..
     } = cmd
+    else {
+        return Ok(());
+    };
+    let full = qualified(db_name, table_name);
+    let name = index_def_base(index_base).index_name.clone();
+    if !engine
+        .block_segment_row_counts(&engine.table_key(&full))
+        .is_empty()
     {
-        let full = qualified(db_name, table_name);
-        let name = match index_base {
-            storage::wal::index_def::IndexDef::Secondary { base, .. }
-            | storage::wal::index_def::IndexDef::FullText { base, .. }
-            | storage::wal::index_def::IndexDef::Bmp { base, .. }
-            | storage::wal::index_def::IndexDef::Hnsw { base, .. }
-            | storage::wal::index_def::IndexDef::Emvb { base, .. }
-            | storage::wal::index_def::IndexDef::Plaid { base, .. }
-            | storage::wal::index_def::IndexDef::Smve { base, .. }
-            | storage::wal::index_def::IndexDef::Ivf { base, .. } => base.index_name.clone(),
-        };
-        if !engine
-            .block_segment_row_counts(&engine.table_key(&full))
-            .is_empty()
-        {
-            if let Ok(Some(meta)) = catalog.get_table_by_name(&full) {
-                // Awaited like every other step of the replay: the publish's
-                // suspension point is the PLAID chunk write, and the replay is
-                // a future of its own now (`replay_commands`), so there is
-                // nothing to park.
-                let _ = engine
-                    .publish_index_chunks(&full, meta.id, (name.as_str(), commit_ts))
-                    .await;
-            }
+        if let Ok(Some(meta)) = catalog.get_table_by_name(&full) {
+            // Awaited like every other step of the replay: the publish's
+            // suspension point is the PLAID chunk write, and the replay is
+            // a future of its own now (`replay_commands`), so there is
+            // nothing to park.
+            let _ = engine
+                .publish_index_chunks(&full, meta.id, (name.as_str(), commit_ts))
+                .await;
         }
     }
     Ok(())
 }
 
-/// The catalog's index-kind spelling for an IndexType.
 pub(crate) fn index_type_text(t: storage::wal::index_def::IndexType) -> &'static str {
     use storage::wal::index_def::IndexType;
     match t {

@@ -130,71 +130,15 @@ pub(super) fn evaluate(
                     .map_or(Value::Null, Value::Str)
             },
         ),
-        Builtin::CurrentSchemas => match args[0] {
-            Value::Bool(implicit) => {
-                let visible = connection.map_or_else(
-                    || {
-                        if implicit {
-                            vec!["pg_catalog".into(), "public".into()]
-                        } else {
-                            vec!["public".into()]
-                        }
-                    },
-                    |info| info.current_schemas(implicit),
-                );
-                Value::Str(name_array(&visible))
-            }
-            Value::Null => Value::Null,
-            _ => {
-                return Err(QueryError::new(
-                    "42883",
-                    "current_schemas requires a boolean",
-                ))
-            }
-        },
+        Builtin::CurrentSchemas => current_schemas_value(args, connection)?,
         Builtin::Version => Value::Str(format!(
             "Infinity {} (PostgreSQL {SERVER_VERSION} compatibility)",
             common::INFINITY_VERSION
         )),
-        Builtin::Host => match &args[0] {
-            Value::Null => Value::Null,
-            Value::Str(value) => {
-                let (address, _) = parse_inet(value)
-                    .ok_or_else(|| QueryError::new("22P02", "invalid inet argument"))?;
-                Value::Str(address.to_string())
-            }
-            _ => return Err(QueryError::new("42883", "host requires an inet argument")),
-        },
+        Builtin::Host => host_value(&args[0])?,
         Builtin::CurrentSetting => return current_setting(args, connection),
-        Builtin::Length => match &args[0] {
-            Value::Null => Value::Null,
-            Value::Str(value) => Value::Int(value.chars().count() as i64),
-            _ => return Err(QueryError::new("42883", "length requires a text argument")),
-        },
-        Builtin::Left => match args {
-            [Value::Null, _] | [_, Value::Null] => Value::Null,
-            [Value::Str(text), Value::Int(count)] => {
-                let count = if *count < 0 {
-                    text.chars()
-                        .count()
-                        .saturating_sub(usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX))
-                } else {
-                    usize::try_from(*count).unwrap_or(usize::MAX)
-                };
-                let end = text
-                    .char_indices()
-                    .nth(count)
-                    .map_or(text.len(), |(index, _)| index);
-                reserve_row(&mut scope.materialization.borrow_mut(), 0, end)?;
-                Value::Str(text[..end].to_owned())
-            }
-            _ => {
-                return Err(QueryError::new(
-                    "42883",
-                    "left requires text and an integer count",
-                ))
-            }
-        },
+        Builtin::Length => length_value(&args[0])?,
+        Builtin::Left => left_value(args, scope)?,
         Builtin::TableIsVisible => match args[0] {
             Value::Null => Value::Null,
             Value::Int(oid) => {
@@ -229,23 +173,7 @@ pub(super) fn evaluate(
                 ))
             }
         },
-        Builtin::QuoteIdent => match &args[0] {
-            Value::Null => Value::Null,
-            Value::Str(text) => {
-                reserve_row(
-                    &mut scope.materialization.borrow_mut(),
-                    0,
-                    text.len().saturating_mul(2).saturating_add(2),
-                )?;
-                Value::Str(quote_identifier(text))
-            }
-            _ => {
-                return Err(QueryError::new(
-                    "42883",
-                    "quote_ident requires a text argument",
-                ))
-            }
-        },
+        Builtin::QuoteIdent => quote_ident_value(&args[0], scope)?,
         Builtin::Concat => {
             let mut output = String::new();
             for value in args.iter().filter(|value| !matches!(value, Value::Null)) {
@@ -270,6 +198,95 @@ pub(super) fn evaluate(
         }
         Builtin::Coalesce => unreachable!("COALESCE must evaluate only the selected arm"),
     })
+}
+
+fn current_schemas_value(
+    args: &[Value],
+    connection: Option<&ConnectionInfo>,
+) -> Result<Value, QueryError> {
+    match &args[0] {
+        Value::Bool(implicit) => {
+            let visible = connection.map_or_else(
+                || {
+                    if *implicit {
+                        vec!["pg_catalog".into(), "public".into()]
+                    } else {
+                        vec!["public".into()]
+                    }
+                },
+                |info| info.current_schemas(*implicit),
+            );
+            Ok(Value::Str(name_array(&visible)))
+        }
+        Value::Null => Ok(Value::Null),
+        _ => Err(QueryError::new(
+            "42883",
+            "current_schemas requires a boolean",
+        )),
+    }
+}
+
+fn host_value(arg: &Value) -> Result<Value, QueryError> {
+    match arg {
+        Value::Null => Ok(Value::Null),
+        Value::Str(value) => {
+            let (address, _) = parse_inet(value)
+                .ok_or_else(|| QueryError::new("22P02", "invalid inet argument"))?;
+            Ok(Value::Str(address.to_string()))
+        }
+        _ => Err(QueryError::new("42883", "host requires an inet argument")),
+    }
+}
+
+fn length_value(arg: &Value) -> Result<Value, QueryError> {
+    match arg {
+        Value::Null => Ok(Value::Null),
+        Value::Str(value) => Ok(Value::Int(value.chars().count() as i64)),
+        _ => Err(QueryError::new("42883", "length requires a text argument")),
+    }
+}
+
+fn left_value(args: &[Value], scope: &Scalars<'_>) -> Result<Value, QueryError> {
+    match args {
+        [Value::Null, _] | [_, Value::Null] => Ok(Value::Null),
+        [Value::Str(text), Value::Int(count)] => {
+            let count = if *count < 0 {
+                text.chars()
+                    .count()
+                    .saturating_sub(usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX))
+            } else {
+                usize::try_from(*count).unwrap_or(usize::MAX)
+            };
+            let end = text
+                .char_indices()
+                .nth(count)
+                .map_or(text.len(), |(index, _)| index);
+            reserve_row(&mut scope.materialization.borrow_mut(), 0, end)?;
+            Ok(Value::Str(text[..end].to_owned()))
+        }
+        _ => Err(QueryError::new(
+            "42883",
+            "left requires text and an integer count",
+        )),
+    }
+}
+
+fn quote_ident_value(arg: &Value, scope: &Scalars<'_>) -> Result<Value, QueryError> {
+    match arg {
+        Value::Null => Ok(Value::Null),
+        Value::Str(text) => {
+            reserve_row(
+                &mut scope.materialization.borrow_mut(),
+                0,
+                text.len().saturating_mul(2).saturating_add(2),
+            )?;
+            Ok(Value::Str(quote_identifier(text)))
+        }
+        _ => Err(QueryError::new(
+            "42883",
+            "quote_ident requires a text argument",
+        )),
+    }
 }
 
 fn pg_text(value: &Value) -> std::borrow::Cow<'_, str> {

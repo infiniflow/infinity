@@ -475,6 +475,13 @@ fn describe_leaf_expression(
             describe(inner)?;
             Ok(ResultColumn::expression("?column?", Type::Bool, false))
         }
+        Expr::InList { expr, list, .. } => {
+            let mut nullable = describe(expr)?.nullable;
+            for item in list {
+                nullable |= describe(item)?.nullable;
+            }
+            Ok(ResultColumn::expression("?column?", Type::Bool, nullable))
+        }
         Expr::Exists { .. } => Ok(ResultColumn::expression("exists", Type::Bool, false)),
         Expr::CompoundFieldAccess { root, access_chain }
             if matches!(
