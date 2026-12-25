@@ -139,34 +139,7 @@ impl CopyEvidence {
         if header != format!("COPY1 {:08x}", storage::crc32_ieee(body.as_bytes())) {
             return Err(invalid());
         }
-        let mut records = HashMap::new();
-        for line in body.lines() {
-            let mut fields = line.split_ascii_whitespace();
-            let mut number = || {
-                fields
-                    .next()
-                    .and_then(|field| field.parse::<u64>().ok())
-                    .ok_or_else(invalid)
-            };
-            let key = (
-                number()?,
-                number()?,
-                u32::try_from(number()?).map_err(|_| invalid())?,
-            );
-            let checkpoint = number()?;
-            let creation = match number()? {
-                0 => None,
-                ts => Some(ts),
-            };
-            let evidence = Self {
-                checkpoint,
-                creation,
-            };
-            if fields.next().is_some() || records.insert(key, evidence).is_some() {
-                return Err(invalid());
-            }
-        }
-        Ok(records)
+        parse_copy_evidence_records(body, &invalid)
     }
 
     async fn save(path: PathBuf, records: HashMap<SegmentKey, Self>) -> Result<()> {
@@ -191,6 +164,260 @@ impl CopyEvidence {
     }
 }
 
+fn csr_row_literal(
+    bytes: &[u8],
+    row: usize,
+    offsets_at: usize,
+    indices_at: usize,
+    values_at: usize,
+    nnz: usize,
+) -> Result<Literal> {
+    let start = i64::from_le_bytes(
+        bytes[offsets_at + row * 8..offsets_at + row * 8 + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let end = i64::from_le_bytes(
+        bytes[offsets_at + (row + 1) * 8..offsets_at + (row + 1) * 8 + 8]
+            .try_into()
+            .unwrap(),
+    );
+    if start < 0 || end < start || end as usize > nnz {
+        return Err(Error::Invalid(
+            "import: the csr row offsets are invalid".into(),
+        ));
+    }
+    let mut parts = Vec::with_capacity((end - start) as usize);
+    for at in start as usize..end as usize {
+        let index = i32::from_le_bytes(
+            bytes[indices_at + at * 4..indices_at + at * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let value = f32::from_le_bytes(
+            bytes[values_at + at * 4..values_at + at * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        // Six decimals, like the reference's `SparseT::ToString`: the
+        // stored text is what a `SELECT` prints, and rounding here is
+        // the same rounding `%.6f` applies to the f32 value.
+        parts.push(format!("{index}:{value:.6}"));
+    }
+    Ok(Literal::Str(format!("[{}]", parts.join(","))))
+}
+
+fn json_row_cells(
+    schema: &[String],
+    types: &[String],
+    defaults: &[Option<String>],
+    fields: &[(String, expression::json::Json)],
+) -> Vec<Literal> {
+    use expression::json::Json;
+    let mut cells: Vec<Literal> = Vec::with_capacity(schema.len());
+    for (i, name) in schema.iter().enumerate() {
+        let ty = types.get(i).cloned().unwrap_or_default();
+        let value = fields.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        let cell = match value {
+            Some(Json::Obj(pairs)) if is_sparse_type(&ty) => json_sparse_obj_literal(pairs),
+            Some(Json::Arr(items)) if is_sparse_type(&ty) => json_sparse_arr_literal(items),
+            // an absent / null field takes the column default
+            Some(Json::Null) | None => defaults
+                .get(i)
+                .and_then(|d| d.as_deref())
+                .map(default_literal)
+                .unwrap_or(Literal::Null),
+            Some(other) => Literal::Str(json_scalar_text(other)),
+        };
+        cells.push(cell);
+    }
+    cells
+}
+
+fn json_sparse_obj_literal(pairs: &[(String, expression::json::Json)]) -> Literal {
+    use expression::json::Json;
+    let mut ps: Vec<(i64, f64)> = pairs
+        .iter()
+        .filter_map(|(k, v)| {
+            let idx = k.trim().parse::<i64>().ok()?;
+            let val = match v {
+                Json::Int(x) => *x as f64,
+                Json::Float(x) => *x,
+                _ => return None,
+            };
+            Some((idx, val))
+        })
+        .collect();
+    ps.sort_by_key(|(i, _)| *i);
+    let body: Vec<String> = ps.iter().map(|(i, v)| format!("{i}:{v:.6}")).collect();
+    Literal::Str(format!("[{}]", body.join(",")))
+}
+
+fn json_sparse_arr_literal(items: &[expression::json::Json]) -> Literal {
+    use expression::json::Json;
+    let idx: Vec<String> = items
+        .iter()
+        .filter_map(|x| match x {
+            Json::Int(i) => Some(i.to_string()),
+            Json::Float(f) => Some((*f as i64).to_string()),
+            _ => None,
+        })
+        .collect();
+    Literal::Str(format!("[{}]", idx.join(",")))
+}
+
+fn validate_json_row_cells(cells: &[Literal], types: &[String]) -> Result<()> {
+    // validate each typed cell (sparse range, tensor dimension)
+    for (i, cell) in cells.iter().enumerate() {
+        if let Some(ty) = types.get(i) {
+            validate_insert_value(ty, cell.to_slt_string().trim())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_parquet_schema(file_schema: &arrow_schema::Schema, types: &[String]) -> Result<()> {
+    if file_schema.fields().len() != types.len() {
+        return Err(Error::Invalid(format!(
+            "import: the file has {} columns but the table has {}",
+            file_schema.fields().len(),
+            types.len()
+        )));
+    }
+    for (field, ty) in file_schema.fields().iter().zip(types.iter()) {
+        if !parquet_type_matches(field.data_type(), ty) {
+            return Err(Error::Invalid(format!(
+                "import: column '{}' is {} in the file but '{ty}' in the table",
+                field.name(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_csv_header(fields: &[String], types_for_scan: &[String]) -> Result<()> {
+    // The reference requires the header to have exactly the
+    // table's column count and then drops it without counting
+    // it as a row. Its cell-by-cell name comparison is
+    // inverted (`!strcmp` aborts on *equal* names) under a
+    // comment that says the names are not checked; that is a
+    // bug, so only the count is enforced here.
+    if fields.len() != types_for_scan.len() {
+        return Err(Error::Invalid(format!(
+            "import: the header has {} columns but the table has {}",
+            fields.len(),
+            types_for_scan.len()
+        )));
+    }
+    Ok(())
+}
+
+fn prepare_csv_cells(
+    fields: Vec<String>,
+    types_for_scan: &[String],
+    defaults: &[Option<String>],
+) -> Result<Vec<String>> {
+    // A text cell keeps the file's bytes (the reference stores the
+    // raw `string_view`), so only a parsed type is trimmed. One
+    // allocation per cell, not two: `normalize_cell_cow` hands the
+    // field back unchanged for the plain numeric/text cells that
+    // make up most of a `COPY`.
+    let mut cells: Vec<String> = fields
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let trim = types_for_scan
+                .get(i)
+                .is_none_or(|t| !super::types::is_text_type(t));
+            let normalize_vector = types_for_scan
+                .get(i)
+                .is_none_or(|t| !super::types::is_text_type(t) && !super::types::is_json_type(t));
+            match super::state::normalize_csv_cell_cow(&f, trim, normalize_vector) {
+                std::borrow::Cow::Borrowed(_) => f,
+                std::borrow::Cow::Owned(o) => o,
+            }
+        })
+        .collect();
+    if cells.len() > types_for_scan.len() {
+        return Err(Error::Invalid(format!(
+            "import: the file has {} columns but the table has {}",
+            cells.len(),
+            types_for_scan.len()
+        )));
+    }
+    for (i, c) in cells.iter_mut().enumerate() {
+        if c.is_empty() {
+            if let Some(Some(d)) = defaults.get(i) {
+                *c = d.clone();
+            }
+        }
+    }
+    for (i, c) in cells.iter_mut().enumerate() {
+        if let Some(t) = types_for_scan.get(i) {
+            validate_insert_value(t, c.trim()).map_err(|e| match e {
+                Error::Invalid(m) if m.starts_with("parser:") => Error::Invalid(m),
+                other => Error::Invalid(format!("import: {other}")),
+            })?;
+            // `AppendByStringView` reads an integer cell with
+            // `std::from_chars` into the column's own type. An
+            // out-of-range cell consumes every digit, so the
+            // reference's `ptr != end` check passes and the value
+            // keeps its initial 0 - it is neither an error nor a
+            // wrapped value.
+            if let Some(zeroed) = zero_out_of_range_int(t, c) {
+                *c = zeroed;
+            }
+        }
+    }
+    Ok(cells)
+}
+
+fn parse_copy_evidence_records(
+    body: &str,
+    invalid: &impl Fn() -> Error,
+) -> Result<HashMap<SegmentKey, CopyEvidence>> {
+    let mut records = HashMap::new();
+    for line in body.lines() {
+        let (key, evidence) = parse_copy_evidence_line(line, invalid)?;
+        if records.insert(key, evidence).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(records)
+}
+
+fn parse_copy_evidence_line(
+    line: &str,
+    invalid: &impl Fn() -> Error,
+) -> Result<(SegmentKey, CopyEvidence)> {
+    let mut fields = line.split_ascii_whitespace();
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|field| field.parse::<u64>().ok())
+            .ok_or_else(|| invalid())
+    };
+    let key = (
+        number()?,
+        number()?,
+        u32::try_from(number()?).map_err(|_| invalid())?,
+    );
+    let checkpoint = number()?;
+    let creation = match number()? {
+        0 => None,
+        ts => Some(ts),
+    };
+    let evidence = CopyEvidence {
+        checkpoint,
+        creation,
+    };
+    if fields.next().is_some() {
+        return Err(invalid());
+    }
+    Ok((key, evidence))
+}
+
 impl Engine {
     pub(super) async fn recover_import_staging(
         &self,
@@ -212,41 +439,9 @@ impl Engine {
         for meta in self.storage.catalog.list_tables()? {
             let db = self.database_id_of(&meta.name);
             let table = format!("db_{db}/tbl_{}", meta.id);
-            let mut candidates: HashMap<u32, Vec<PathBuf>> = HashMap::new();
-            let mut incomplete = staging.is_err();
-            for &txn_id in staging.iter().flatten() {
-                let dir = self.import_staging_root(txn_id).join(&table);
-                match numbered_directories(&dir, "seg_").await {
-                    Ok(ids) => {
-                        for id in ids.into_iter().filter_map(|id| u32::try_from(id).ok()) {
-                            candidates
-                                .entry(id)
-                                .or_default()
-                                .push(dir.join(format!("seg_{id}")));
-                        }
-                    }
-                    Err(err) => {
-                        common::log_warn!("COPY staging scan failed for {table}: {err}");
-                        incomplete = true;
-                    }
-                }
-            }
-            // An incomplete list cannot prove a block belongs to a COPY. Keep
-            // every verifiable segment available and defer the ambiguous ones.
-            if incomplete {
-                for segment in
-                    numbered_directories(&self.blocks_root().join(&table), "seg_").await?
-                {
-                    if let Ok(id) = u32::try_from(segment) {
-                        candidates.entry(id).or_default();
-                    }
-                }
-            }
-            for &(database, owner, id) in previous.keys() {
-                if (database, owner) == (db, meta.id) {
-                    candidates.entry(id).or_default();
-                }
-            }
+            let (candidates, incomplete) = self
+                .import_segment_candidates(&table, db, meta.id, &staging, &previous)
+                .await?;
             for (id, dirs) in candidates {
                 let key = (db, meta.id, id);
                 let evidence = previous.get(&key).copied().unwrap_or(CopyEvidence {
@@ -299,30 +494,9 @@ impl Engine {
         incomplete: bool,
     ) -> Result<()> {
         let scheduler = crate::scheduler::scheduler();
-        let mut rollback = false;
-        for dir in dirs {
-            let marker = dir.join("rollback");
-            rollback |= tokio::fs::try_exists(&marker)
-                .await
-                .map_err(|e| Error::io(&marker, e))?;
-        }
-        if !rollback {
-            match tokio::fs::read(version).await {
-                Ok(bytes) => {
-                    let block = storage::format::BlockVersionFile::decode(&bytes)
-                        .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
-                    if let Some(first) = block.created.get(0) {
-                        self.txn.observe_recovered_ts(first.create_ts);
-                        rollback = !evidence.covers(first.create_ts);
-                    }
-                }
-                Err(err) if !incomplete && err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(Error::io(version, err)),
-            }
-        }
-        if incomplete && rollback {
-            return Err(Error::Storage("incomplete COPY staging scan".into()));
-        }
+        let rollback = self
+            .import_segment_rollback(dirs, version, evidence, incomplete)
+            .await?;
         if rollback {
             let dir = dirs
                 .first()
@@ -349,6 +523,84 @@ impl Engine {
                 .map_err(|e| Error::io(dir, e))?;
         }
         Ok(())
+    }
+
+    async fn import_segment_candidates(
+        &self,
+        table: &str,
+        db: u64,
+        table_id: u64,
+        staging: &Result<Vec<u64>>,
+        previous: &HashMap<SegmentKey, CopyEvidence>,
+    ) -> Result<(HashMap<u32, Vec<PathBuf>>, bool)> {
+        let mut candidates: HashMap<u32, Vec<PathBuf>> = HashMap::new();
+        let mut incomplete = staging.is_err();
+        for &txn_id in staging.iter().flatten() {
+            let dir = self.import_staging_root(txn_id).join(table);
+            match numbered_directories(&dir, "seg_").await {
+                Ok(ids) => {
+                    for id in ids.into_iter().filter_map(|id| u32::try_from(id).ok()) {
+                        candidates
+                            .entry(id)
+                            .or_default()
+                            .push(dir.join(format!("seg_{id}")));
+                    }
+                }
+                Err(err) => {
+                    common::log_warn!("COPY staging scan failed for {table}: {err}");
+                    incomplete = true;
+                }
+            }
+        }
+        // An incomplete list cannot prove a block belongs to a COPY. Keep
+        // every verifiable segment available and defer the ambiguous ones.
+        if incomplete {
+            for segment in numbered_directories(&self.blocks_root().join(table), "seg_").await? {
+                if let Ok(id) = u32::try_from(segment) {
+                    candidates.entry(id).or_default();
+                }
+            }
+        }
+        for &(database, owner, id) in previous.keys() {
+            if (database, owner) == (db, table_id) {
+                candidates.entry(id).or_default();
+            }
+        }
+        Ok((candidates, incomplete))
+    }
+
+    async fn import_segment_rollback(
+        &self,
+        dirs: &[PathBuf],
+        version: &Path,
+        evidence: CopyEvidence,
+        incomplete: bool,
+    ) -> Result<bool> {
+        let mut rollback = false;
+        for dir in dirs {
+            let marker = dir.join("rollback");
+            rollback |= tokio::fs::try_exists(&marker)
+                .await
+                .map_err(|e| Error::io(&marker, e))?;
+        }
+        if !rollback {
+            match tokio::fs::read(version).await {
+                Ok(bytes) => {
+                    let block = storage::format::BlockVersionFile::decode(&bytes)
+                        .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
+                    if let Some(first) = block.created.get(0) {
+                        self.txn.observe_recovered_ts(first.create_ts);
+                        rollback = !evidence.covers(first.create_ts);
+                    }
+                }
+                Err(err) if !incomplete && err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(Error::io(version, err)),
+            }
+        }
+        if incomplete && rollback {
+            return Err(Error::Storage("incomplete COPY staging scan".into()));
+        }
+        Ok(rollback)
     }
 
     pub(crate) fn import_gate(&self, table: &str) -> Arc<tokio::sync::RwLock<()>> {
@@ -533,39 +785,15 @@ impl Engine {
             .iter()
             .find(|(k, _)| k == "FORMAT")
             .map(|(_, v)| v.to_ascii_uppercase());
-        // The whole file is only read for the formats that need it in one
-        // piece (the JSON forms). CSV streams, and so does every binary vector
-        // format: a 3.8 GB fvecs read with `std::fs::read` held the bytes, the
-        // text rows, the published values and the append buffer at once.
-        let whole_file = async || {
-            self.read_import_source(async {
-                tokio::fs::read(&resolved)
-                    .await
-                    .map_err(|e| Error::io(&resolved, e))
-            })
-            .await
-        };
         // The binary formats parse into the same literal rows the CSV path
         // builds, then commit them the same way. A file that cannot be opened
         // is an error here just as it is on the CSV path - an empty import
         // would make a missing fixture look like an empty file.
-        let elem_width = match format.as_deref() {
-            Some("FVECS") => Some(4usize),
-            Some("BVECS") => Some(1usize),
-            _ => None,
-        };
-        if let Some(elem_width) = elem_width {
-            return self
-                .copy_from_binary_vectors(table, &resolved, elem_width)
-                .await;
-        }
-        let rows = match format.as_deref() {
-            Some("CSR") => Some(self.csr_sparse_rows(table, &whole_file().await?)?),
-            Some("PARQUET") => return self.copy_from_parquet(table, &resolved).await,
-            _ => None,
-        };
-        if let Some(rows) = rows {
-            return self.import_literal_rows(table, rows).await;
+        if let Some(result) = self
+            .try_copy_special_format(table, &resolved, format.as_deref())
+            .await?
+        {
+            return Ok(result);
         }
         let delim = opts
             .iter()
@@ -574,26 +802,13 @@ impl Engine {
             .unwrap_or(',');
         let types_for_scan = self.column_types(table)?;
         let defaults = self.table_defaults(table)?;
-        let format_of = |name: &str| {
-            opts.iter()
-                .any(|(k, v)| k == "FORMAT" && v.eq_ignore_ascii_case(name))
-        };
         // `FORMAT JSONL` (one object per line) and `FORMAT JSON` (one array)
         // are small in practice; the CSV path streams.
-        if format_of("JSONL") || format_of("JSON") {
-            // Same rule as CSV: an unreadable file is an error, not an empty
-            // import (the reference fails the statement). The `Error::io` keeps
-            // the original cause - a permission error is not a missing file.
-            let bytes_in = whole_file().await?;
-            let text = String::from_utf8_lossy(&bytes_in).into_owned();
-            if format_of("JSONL") {
-                return self
-                    .copy_from_jsonl(table, &text, &types_for_scan, &defaults)
-                    .await;
-            }
-            return self
-                .copy_from_json(table, &text, &types_for_scan, &defaults)
-                .await;
+        if let Some(result) = self
+            .copy_from_json_format(table, &resolved, opts, &types_for_scan, &defaults)
+            .await?
+        {
+            return Ok(result);
         }
         // CSV: read line by line and commit in blocks, so an 8-million-row
         // import does not hold the file and its parsed rows in memory.
@@ -609,11 +824,105 @@ impl Engine {
         // empty table, which is indistinguishable from "the file had no rows":
         // three `.slt` files reported a *query mismatch* when the only problem
         // was that their 20k-row CSV had not been generated.
+        let pending_header = opts
+            .iter()
+            .any(|(k, v)| k == "HEADER" && v.eq_ignore_ascii_case("true"));
+        self.copy_csv_stream(
+            table,
+            &resolved,
+            delim,
+            &types_for_scan,
+            &defaults,
+            pending_header,
+        )
+        .await
+    }
+
+    async fn read_whole_import_source(&self, resolved: &std::path::Path) -> Result<Vec<u8>> {
+        // The whole file is only read for the formats that need it in one
+        // piece (the JSON forms). CSV streams, and so does every binary vector
+        // format: a 3.8 GB fvecs read with `std::fs::read` held the bytes, the
+        // text rows, the published values and the append buffer at once.
+        self.read_import_source(async {
+            tokio::fs::read(resolved)
+                .await
+                .map_err(|e| Error::io(resolved, e))
+        })
+        .await
+    }
+
+    async fn try_copy_special_format(
+        &self,
+        table: &str,
+        resolved: &std::path::Path,
+        format: Option<&str>,
+    ) -> Result<Option<QueryResult>> {
+        let elem_width = match format {
+            Some("FVECS") => Some(4usize),
+            Some("BVECS") => Some(1usize),
+            _ => None,
+        };
+        if let Some(elem_width) = elem_width {
+            return Ok(Some(
+                self.copy_from_binary_vectors(table, resolved, elem_width)
+                    .await?,
+            ));
+        }
+        match format {
+            Some("CSR") => {
+                let bytes = self.read_whole_import_source(resolved).await?;
+                let rows = self.csr_sparse_rows(table, &bytes)?;
+                Ok(Some(self.import_literal_rows(table, rows).await?))
+            }
+            Some("PARQUET") => Ok(Some(self.copy_from_parquet(table, resolved).await?)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn copy_from_json_format(
+        &self,
+        table: &str,
+        resolved: &std::path::Path,
+        opts: &[(String, String)],
+        types_for_scan: &[String],
+        defaults: &[Option<String>],
+    ) -> Result<Option<QueryResult>> {
+        let format_of = |name: &str| {
+            opts.iter()
+                .any(|(k, v)| k == "FORMAT" && v.eq_ignore_ascii_case(name))
+        };
+        if !(format_of("JSONL") || format_of("JSON")) {
+            return Ok(None);
+        }
+        // Same rule as CSV: an unreadable file is an error, not an empty
+        // import (the reference fails the statement). The `Error::io` keeps
+        // the original cause - a permission error is not a missing file.
+        let bytes_in = self.read_whole_import_source(resolved).await?;
+        let text = String::from_utf8_lossy(&bytes_in).into_owned();
+        let result = if format_of("JSONL") {
+            self.copy_from_jsonl(table, &text, types_for_scan, defaults)
+                .await?
+        } else {
+            self.copy_from_json(table, &text, types_for_scan, defaults)
+                .await?
+        };
+        Ok(Some(result))
+    }
+
+    async fn copy_csv_stream(
+        &self,
+        table: &str,
+        resolved: &std::path::Path,
+        delim: char,
+        types_for_scan: &[String],
+        defaults: &[Option<String>],
+        mut pending_header: bool,
+    ) -> Result<QueryResult> {
         let file = self
             .read_import_source(async {
-                tokio::fs::File::open(&resolved)
+                tokio::fs::File::open(resolved)
                     .await
-                    .map_err(|e| Error::io(&resolved, e))
+                    .map_err(|e| Error::io(resolved, e))
             })
             .await?;
         let mut shutdown = self.shutdown_requested.subscribe();
@@ -621,12 +930,6 @@ impl Engine {
         tokio::pin!(stopping);
         let mut reader = tokio::io::BufReader::new(file);
         let txn = self.txn.begin();
-        // `HEADER true` makes the first line a header: the reference validates
-        // its column count against the table and then drops it without counting
-        // it as a row (`PhysicalImport::NewCSVHeaderHandler`).
-        let mut pending_header = opts
-            .iter()
-            .any(|(k, v)| k == "HEADER" && v.eq_ignore_ascii_case("true"));
         // `NewTxn::Import`: the reference stages the whole statement into one
         // transaction and only populates the indexes at its end, so nothing
         // dumps from the staging loop. Marking the table for the duration keeps
@@ -651,7 +954,7 @@ impl Engine {
                             break;
                         }
                         Ok(_) => {}
-                        Err(e) => return Err(Error::io(&resolved, e)),
+                        Err(e) => return Err(Error::io(resolved, e)),
                     }
                     let line = line.trim_end_matches(['\n', '\r']);
                     if line.is_empty() {
@@ -660,77 +963,14 @@ impl Engine {
                     let fields: Vec<String> = csv_fields(line, delim);
                     if pending_header {
                         pending_header = false;
-                        // The reference requires the header to have exactly the
-                        // table's column count and then drops it without counting
-                        // it as a row. Its cell-by-cell name comparison is
-                        // inverted (`!strcmp` aborts on *equal* names) under a
-                        // comment that says the names are not checked; that is a
-                        // bug, so only the count is enforced here.
-                        if fields.len() != types_for_scan.len() {
-                            return Err(Error::Invalid(format!(
-                                "import: the header has {} columns but the table has {}",
-                                fields.len(),
-                                types_for_scan.len()
-                            )));
-                        }
+                        check_csv_header(&fields, types_for_scan)?;
                         continue;
                     }
-                    // A text cell keeps the file's bytes (the reference stores the
-                    // raw `string_view`), so only a parsed type is trimmed. One
-                    // allocation per cell, not two: `normalize_cell_cow` hands the
-                    // field back unchanged for the plain numeric/text cells that
-                    // make up most of a `COPY`.
-                    let mut cells: Vec<String> = fields
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let trim = types_for_scan
-                                .get(i)
-                                .is_none_or(|t| !super::types::is_text_type(t));
-                            let normalize_vector = types_for_scan.get(i).is_none_or(|t| {
-                                !super::types::is_text_type(t) && !super::types::is_json_type(t)
-                            });
-                            match super::state::normalize_csv_cell_cow(&f, trim, normalize_vector) {
-                                std::borrow::Cow::Borrowed(_) => f,
-                                std::borrow::Cow::Owned(o) => o,
-                            }
-                        })
-                        .collect();
-                    if cells.len() > types_for_scan.len() {
-                        return Err(Error::Invalid(format!(
-                            "import: the file has {} columns but the table has {}",
-                            cells.len(),
-                            types_for_scan.len()
-                        )));
-                    }
-                    for (i, c) in cells.iter_mut().enumerate() {
-                        if c.is_empty() {
-                            if let Some(Some(d)) = defaults.get(i) {
-                                *c = d.clone();
-                            }
-                        }
-                    }
-                    for (i, c) in cells.iter_mut().enumerate() {
-                        if let Some(t) = types_for_scan.get(i) {
-                            validate_insert_value(t, c.trim()).map_err(|e| match e {
-                                Error::Invalid(m) if m.starts_with("parser:") => Error::Invalid(m),
-                                other => Error::Invalid(format!("import: {other}")),
-                            })?;
-                            // `AppendByStringView` reads an integer cell with
-                            // `std::from_chars` into the column's own type. An
-                            // out-of-range cell consumes every digit, so the
-                            // reference's `ptr != end` check passes and the value
-                            // keeps its initial 0 - it is neither an error nor a
-                            // wrapped value.
-                            if let Some(zeroed) = zero_out_of_range_int(t, c) {
-                                *c = zeroed;
-                            }
-                        }
-                    }
+                    let cells = prepare_csv_cells(fields, types_for_scan, defaults)?;
                     batch.push(cells.into_iter().map(Literal::Str).collect());
                 }
                 if !batch.is_empty() {
-                    self.stage_import_batch(table, &batch, &[], &types_for_scan, &mut staging)
+                    self.stage_import_batch(table, &batch, &[], types_for_scan, &mut staging)
                         .await?;
                     self.seal_text_over_capacity(table).await;
                 }
@@ -808,60 +1048,11 @@ impl Engine {
         types: &[String],
         defaults: &[Option<String>],
     ) -> Result<QueryResult> {
-        use expression::json::Json;
         let schema = self.table_schema(table)?;
         let mut rows: Vec<Vec<Literal>> = Vec::new();
         for fields in objects {
-            let mut cells: Vec<Literal> = Vec::with_capacity(schema.len());
-            for (i, name) in schema.iter().enumerate() {
-                let ty = types.get(i).cloned().unwrap_or_default();
-                let value = fields.iter().find(|(k, _)| k == name).map(|(_, v)| v);
-                let cell = match value {
-                    Some(Json::Obj(pairs)) if is_sparse_type(&ty) => {
-                        let mut ps: Vec<(i64, f64)> = pairs
-                            .iter()
-                            .filter_map(|(k, v)| {
-                                let idx = k.trim().parse::<i64>().ok()?;
-                                let val = match v {
-                                    Json::Int(x) => *x as f64,
-                                    Json::Float(x) => *x,
-                                    _ => return None,
-                                };
-                                Some((idx, val))
-                            })
-                            .collect();
-                        ps.sort_by_key(|(i, _)| *i);
-                        let body: Vec<String> =
-                            ps.iter().map(|(i, v)| format!("{i}:{v:.6}")).collect();
-                        Literal::Str(format!("[{}]", body.join(",")))
-                    }
-                    Some(Json::Arr(items)) if is_sparse_type(&ty) => {
-                        let idx: Vec<String> = items
-                            .iter()
-                            .filter_map(|x| match x {
-                                Json::Int(i) => Some(i.to_string()),
-                                Json::Float(f) => Some((*f as i64).to_string()),
-                                _ => None,
-                            })
-                            .collect();
-                        Literal::Str(format!("[{}]", idx.join(",")))
-                    }
-                    // an absent / null field takes the column default
-                    Some(Json::Null) | None => defaults
-                        .get(i)
-                        .and_then(|d| d.as_deref())
-                        .map(default_literal)
-                        .unwrap_or(Literal::Null),
-                    Some(other) => Literal::Str(json_scalar_text(other)),
-                };
-                cells.push(cell);
-            }
-            // validate each typed cell (sparse range, tensor dimension)
-            for (i, cell) in cells.iter().enumerate() {
-                if let Some(ty) = types.get(i) {
-                    validate_insert_value(ty, cell.to_slt_string().trim())?;
-                }
-            }
+            let cells = json_row_cells(&schema, types, defaults, fields);
+            validate_json_row_cells(&cells, types)?;
             rows.push(cells);
         }
         if rows.is_empty() {
@@ -950,38 +1141,19 @@ impl Engine {
                 .stage_complete_slot_blocks(table, done, take, base, slots, &staging.root)
                 .await?;
             let slot_staged: std::collections::HashSet<usize> = slot_staged.into_iter().collect();
-            let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(take);
-            for (k, row) in batch[done..done + take].iter().enumerate() {
-                if slot_staged.contains(&(base + k)) {
-                    continue;
-                }
-                // A record that arrived as bytes (`fvecs`) has no literal row;
-                // its cell text comes from the slot, which is the same text the
-                // block writer stores. Everything else (CSV) already has one.
-                let encoded = if row.is_empty() {
-                    match slots.get(done + k).and_then(|s| s.as_ref()) {
-                        Some(slot_bytes) => slot_to_cell_text(types_for_scan, slot_bytes),
-                        None => String::new(),
-                    }
-                } else {
-                    self.encode_row_stored(table, row, types_for_scan)?
-                };
-                let values = match self.parse_stored_row(
-                    table,
-                    &defaults,
-                    types_for_scan,
-                    encoded.as_bytes(),
-                ) {
-                    Ok(values) => values,
-                    // Never drop a row because its text form would not parse:
-                    // the cells are that text, which is what the writer stores.
-                    Err(_) => common::row_text::split(&encoded)
-                        .into_iter()
-                        .map(|c| Value::Str(c.into_owned()))
-                        .collect(),
-                };
-                published.push((base + k, values));
-            }
+            // A record that arrived as bytes (`fvecs`) has no literal row;
+            // its cell text comes from the slot, which is the same text the
+            // block writer stores. Everything else (CSV) already has one.
+            let published = self.build_published_rows(
+                table,
+                &defaults,
+                types_for_scan,
+                &batch[done..done + take],
+                slots,
+                done,
+                base,
+                &slot_staged,
+            )?;
             // One buffer call for the batch: the hook resolves the schema,
             // the coercions and the append log once per call, and paying that
             // per row made the staging loop's own bookkeeping quadratic.
@@ -1009,58 +1181,125 @@ impl Engine {
             // Both hooks take a lock and allocate per row; on a table with no
             // secondary index or no text/vector index they find nothing eight
             // million times over.
-            let secondary_targets = if self.has_secondary_indexes(table) {
-                self.secondary_targets(table, &schema)
-            } else {
-                Vec::new()
-            };
-            let needs_texts = self.has_text_or_vector_indexes(table);
-            let mut texts_by_row: Vec<(usize, Vec<String>)> = Vec::with_capacity(take);
-            staging.note((0..take).map(|k| base + k));
-            for (k, row) in batch[done..done + take].iter().enumerate() {
-                self.insert_secondary_keys(&secondary_targets, base + k, row)?;
-                if needs_texts {
-                    let cells = if row.is_empty() {
-                        slots
-                            .get(done + k)
-                            .and_then(Option::as_ref)
-                            .map(|values| {
-                                common::row_text::split(&slot_to_cell_text(types_for_scan, values))
-                                    .into_iter()
-                                    .map(|cell| cell.into_owned())
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        row.iter().map(|v| v.to_slt_string()).collect()
-                    };
-                    texts_by_row.push((base + k, cells));
-                }
-            }
-            if needs_texts {
-                // One batch for the full-text columns: tokenise without the
-                // column lock, insert under it once.
-                let text_batch: Vec<(usize, &[String])> = texts_by_row
-                    .iter()
-                    .map(|(seq, cells)| (*seq, cells.as_slice()))
-                    .collect();
-                self.update_text_indexes_batch_async(table, &text_batch, &schema, None)
-                    .await;
-                // The HNSW graphs take the whole run at once: `insert_batch`
-                // is what carries the bucket fan-out (`InsertVecs` in the
-                // reference), and feeding it row by row made a 1M-row import a
-                // single-core graph build.
-                let vector_batch: Vec<(usize, &[String])> = texts_by_row
-                    .iter()
-                    .map(|(seq, cells)| (*seq, cells.as_slice()))
-                    .collect();
-                self.note_hnsw_insert_batch(table, &vector_batch, None)
-                    .await;
-                for (seq, texts) in &texts_by_row {
-                    self.note_ivf_insert(table, *seq as u64, texts);
-                }
-            }
+            self.apply_import_batch_indexes(
+                table,
+                &schema,
+                &batch[done..done + take],
+                slots,
+                types_for_scan,
+                done,
+                base,
+                staging,
+            )
+            .await?;
             done += take;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_published_rows(
+        &self,
+        table: &str,
+        defaults: &[Option<String>],
+        types_for_scan: &[String],
+        batch: &[Vec<Literal>],
+        slots: &[Option<Vec<Option<Vec<u8>>>>],
+        done: usize,
+        base: usize,
+        slot_staged: &std::collections::HashSet<usize>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(batch.len());
+        for (k, row) in batch.iter().enumerate() {
+            if slot_staged.contains(&(base + k)) {
+                continue;
+            }
+            let encoded = if row.is_empty() {
+                match slots.get(done + k).and_then(|s| s.as_ref()) {
+                    Some(slot_bytes) => slot_to_cell_text(types_for_scan, slot_bytes),
+                    None => String::new(),
+                }
+            } else {
+                self.encode_row_stored(table, row, types_for_scan)?
+            };
+            let values =
+                match self.parse_stored_row(table, defaults, types_for_scan, encoded.as_bytes()) {
+                    Ok(values) => values,
+                    // Never drop a row because its text form would not parse:
+                    // the cells are that text, which is what the writer stores.
+                    Err(_) => common::row_text::split(&encoded)
+                        .into_iter()
+                        .map(|c| Value::Str(c.into_owned()))
+                        .collect(),
+                };
+            published.push((base + k, values));
+        }
+        Ok(published)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_import_batch_indexes(
+        &self,
+        table: &str,
+        schema: &[String],
+        batch: &[Vec<Literal>],
+        slots: &[Option<Vec<Option<Vec<u8>>>>],
+        types_for_scan: &[String],
+        done: usize,
+        base: usize,
+        staging: &mut ImportStaging<'_>,
+    ) -> Result<()> {
+        let take = batch.len();
+        let secondary_targets = if self.has_secondary_indexes(table) {
+            self.secondary_targets(table, schema)
+        } else {
+            Vec::new()
+        };
+        let needs_texts = self.has_text_or_vector_indexes(table);
+        let mut texts_by_row: Vec<(usize, Vec<String>)> = Vec::with_capacity(take);
+        staging.note((0..take).map(|k| base + k));
+        for (k, row) in batch.iter().enumerate() {
+            self.insert_secondary_keys(&secondary_targets, base + k, row)?;
+            if needs_texts {
+                let cells = if row.is_empty() {
+                    slots
+                        .get(done + k)
+                        .and_then(Option::as_ref)
+                        .map(|values| {
+                            common::row_text::split(&slot_to_cell_text(types_for_scan, values))
+                                .into_iter()
+                                .map(|cell| cell.into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    row.iter().map(|v| v.to_slt_string()).collect()
+                };
+                texts_by_row.push((base + k, cells));
+            }
+        }
+        if needs_texts {
+            // One batch for the full-text columns: tokenise without the
+            // column lock, insert under it once.
+            let text_batch: Vec<(usize, &[String])> = texts_by_row
+                .iter()
+                .map(|(seq, cells)| (*seq, cells.as_slice()))
+                .collect();
+            self.update_text_indexes_batch_async(table, &text_batch, schema, None)
+                .await;
+            // The HNSW graphs take the whole run at once: `insert_batch`
+            // is what carries the bucket fan-out (`InsertVecs` in the
+            // reference), and feeding it row by row made a 1M-row import a
+            // single-core graph build.
+            let vector_batch: Vec<(usize, &[String])> = texts_by_row
+                .iter()
+                .map(|(seq, cells)| (*seq, cells.as_slice()))
+                .collect();
+            self.note_hnsw_insert_batch(table, &vector_batch, None)
+                .await;
+            for (seq, texts) in &texts_by_row {
+                self.note_ivf_insert(table, *seq as u64, texts);
+            }
         }
         Ok(())
     }
@@ -1195,39 +1434,9 @@ impl Engine {
         }
         let mut rows = Vec::with_capacity(nrow);
         for row in 0..nrow {
-            let start = i64::from_le_bytes(
-                bytes[offsets_at + row * 8..offsets_at + row * 8 + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            let end = i64::from_le_bytes(
-                bytes[offsets_at + (row + 1) * 8..offsets_at + (row + 1) * 8 + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            if start < 0 || end < start || end as usize > nnz {
-                return Err(Error::Invalid(
-                    "import: the csr row offsets are invalid".into(),
-                ));
-            }
-            let mut parts = Vec::with_capacity((end - start) as usize);
-            for at in start as usize..end as usize {
-                let index = i32::from_le_bytes(
-                    bytes[indices_at + at * 4..indices_at + at * 4 + 4]
-                        .try_into()
-                        .unwrap(),
-                );
-                let value = f32::from_le_bytes(
-                    bytes[values_at + at * 4..values_at + at * 4 + 4]
-                        .try_into()
-                        .unwrap(),
-                );
-                // Six decimals, like the reference's `SparseT::ToString`: the
-                // stored text is what a `SELECT` prints, and rounding here is
-                // the same rounding `%.6f` applies to the f32 value.
-                parts.push(format!("{index}:{value:.6}"));
-            }
-            rows.push(vec![Literal::Str(format!("[{}]", parts.join(",")))]);
+            rows.push(vec![csr_row_literal(
+                bytes, row, offsets_at, indices_at, values_at, nnz,
+            )?]);
         }
         Ok(rows)
     }
@@ -1250,22 +1459,7 @@ impl Engine {
         // `CheckParquetColumns`: the file has one column per table column and
         // each one has the Arrow type the column declares.
         let file_schema = builder.schema().clone();
-        if file_schema.fields().len() != types.len() {
-            return Err(Error::Invalid(format!(
-                "import: the file has {} columns but the table has {}",
-                file_schema.fields().len(),
-                types.len()
-            )));
-        }
-        for (field, ty) in file_schema.fields().iter().zip(types.iter()) {
-            if !parquet_type_matches(field.data_type(), ty) {
-                return Err(Error::Invalid(format!(
-                    "import: column '{}' is {} in the file but '{ty}' in the table",
-                    field.name(),
-                    field.data_type()
-                )));
-            }
-        }
+        validate_parquet_schema(&file_schema, &types)?;
         let mut stream = builder
             .with_batch_size(Self::COPY_BATCH_ROWS)
             .build()
@@ -1301,26 +1495,50 @@ impl Engine {
                         })
                         .await;
                     group = reader;
-                    let Some(mut rows) = decoded? else { break };
-                    let room = Self::COPY_BATCH_ROWS - pending.len();
-                    if rows.len() < room {
-                        pending.append(&mut rows);
-                        continue;
-                    }
-                    pending.extend(rows.drain(..room));
-                    self.stage_import_batch(table, &pending, &[], &types, &mut staging)
+                    let Some(rows) = decoded? else { break };
+                    self.stage_parquet_rows(table, &types, &mut staging, &mut pending, rows)
                         .await?;
-                    pending = rows;
                 }
             }
-            if !pending.is_empty() {
-                self.stage_import_batch(table, &pending, &[], &types, &mut staging)
-                    .await?;
-            }
-            Ok(())
+            self.flush_parquet_pending(table, &types, &mut staging, &pending)
+                .await
         }
         .await;
         self.finish_copy_staging(txn, staged, staging).await
+    }
+
+    async fn stage_parquet_rows(
+        &self,
+        table: &str,
+        types: &[String],
+        staging: &mut ImportStaging<'_>,
+        pending: &mut Vec<Vec<Literal>>,
+        mut rows: Vec<Vec<Literal>>,
+    ) -> Result<()> {
+        let room = Self::COPY_BATCH_ROWS - pending.len();
+        if rows.len() < room {
+            pending.append(&mut rows);
+            return Ok(());
+        }
+        pending.extend(rows.drain(..room));
+        self.stage_import_batch(table, pending, &[], types, staging)
+            .await?;
+        *pending = rows;
+        Ok(())
+    }
+
+    async fn flush_parquet_pending(
+        &self,
+        table: &str,
+        types: &[String],
+        staging: &mut ImportStaging<'_>,
+        pending: &[Vec<Literal>],
+    ) -> Result<()> {
+        if !pending.is_empty() {
+            self.stage_import_batch(table, pending, &[], types, staging)
+                .await?;
+        }
+        Ok(())
     }
 
     fn decode_parquet_batch(
@@ -1363,8 +1581,30 @@ fn parquet_cell_text(array: &dyn arrow_array::Array, row: usize) -> Option<Strin
     if array.is_null(row) {
         return None;
     }
-    let any = array.as_any();
     match array.data_type() {
+        DataType::FixedSizeList(_, _) => {
+            let any = array.as_any();
+            let list = any.downcast_ref::<FixedSizeListArray>()?;
+            parquet_list_text(list.value(row).as_ref())
+        }
+        DataType::List(_) => {
+            let any = array.as_any();
+            let list = any.downcast_ref::<ListArray>()?;
+            parquet_list_text(list.value(row).as_ref())
+        }
+        other => parquet_scalar_cell_text(array, row, other),
+    }
+}
+
+fn parquet_scalar_cell_text(
+    array: &dyn arrow_array::Array,
+    row: usize,
+    data_type: &arrow_schema::DataType,
+) -> Option<String> {
+    use arrow_array::*;
+    use arrow_schema::DataType;
+    let any = array.as_any();
+    match data_type {
         DataType::Boolean => Some(any.downcast_ref::<BooleanArray>()?.value(row).to_string()),
         DataType::Int8 => Some(any.downcast_ref::<Int8Array>()?.value(row).to_string()),
         DataType::Int16 => Some(any.downcast_ref::<Int16Array>()?.value(row).to_string()),
@@ -1382,14 +1622,6 @@ fn parquet_cell_text(array: &dyn arrow_array::Array, row: usize) -> Option<Strin
                 .value(row)
                 .to_string(),
         ),
-        DataType::FixedSizeList(_, _) => {
-            let list = any.downcast_ref::<FixedSizeListArray>()?;
-            parquet_list_text(list.value(row).as_ref())
-        }
-        DataType::List(_) => {
-            let list = any.downcast_ref::<ListArray>()?;
-            parquet_list_text(list.value(row).as_ref())
-        }
         _ => None,
     }
 }
@@ -1477,10 +1709,24 @@ fn parquet_list_values(
 /// (`CheckParquetColumns`). A compound column also accepts `Utf8`: that is the
 /// literal text this engine's own export writes.
 fn parquet_type_matches(file: &arrow_schema::DataType, type_text: &str) -> bool {
-    use arrow_schema::DataType;
     let upper = type_text.trim().to_ascii_uppercase();
     let head = upper.split(['(', ',', ' ']).next().unwrap_or("").trim();
     let dim = type_dim(&upper).unwrap_or(0);
+    match head {
+        "BOOLEAN" | "BOOL" | "TINYINT" | "INT8" | "SMALLINT" | "INT16" | "INT" | "INTEGER"
+        | "INT32" | "BIGINT" | "INT64" | "FLOAT" | "DOUBLE" | "VARCHAR" => {
+            parquet_scalar_matches(file, head)
+        }
+        "EMBEDDING" | "VECTOR" => parquet_embedding_matches(file, dim),
+        "MULTIVECTOR" | "TENSOR" => parquet_tensor_matches(file, dim),
+        "TENSORARRAY" => parquet_tensor_array_matches(file, dim),
+        "SPARSE" => parquet_sparse_matches(file, &upper),
+        _ => true,
+    }
+}
+
+fn parquet_scalar_matches(file: &arrow_schema::DataType, head: &str) -> bool {
+    use arrow_schema::DataType;
     match head {
         "BOOLEAN" | "BOOL" => matches!(file, DataType::Boolean),
         "TINYINT" | "INT8" => matches!(file, DataType::Int8),
@@ -1490,42 +1736,58 @@ fn parquet_type_matches(file: &arrow_schema::DataType, type_text: &str) -> bool 
         "FLOAT" => matches!(file, DataType::Float32),
         "DOUBLE" => matches!(file, DataType::Float64),
         "VARCHAR" => matches!(file, DataType::Utf8 | DataType::LargeUtf8),
-        "EMBEDDING" | "VECTOR" => match file {
-            DataType::Utf8 => true,
-            DataType::FixedSizeList(_, size) => *size as usize == dim,
-            DataType::List(_) => true,
+        _ => false,
+    }
+}
+
+fn parquet_embedding_matches(file: &arrow_schema::DataType, dim: usize) -> bool {
+    use arrow_schema::DataType;
+    match file {
+        DataType::Utf8 => true,
+        DataType::FixedSizeList(_, size) => *size as usize == dim,
+        DataType::List(_) => true,
+        _ => false,
+    }
+}
+
+fn parquet_tensor_matches(file: &arrow_schema::DataType, dim: usize) -> bool {
+    use arrow_schema::DataType;
+    match file {
+        DataType::Utf8 => true,
+        DataType::List(field) => fixed_list_dim(field.data_type()) == Some(dim),
+        _ => false,
+    }
+}
+
+fn parquet_tensor_array_matches(file: &arrow_schema::DataType, dim: usize) -> bool {
+    use arrow_schema::DataType;
+    match file {
+        DataType::Utf8 => true,
+        DataType::List(field) => match field.data_type() {
+            DataType::List(inner) => fixed_list_dim(inner.data_type()) == Some(dim),
             _ => false,
         },
-        "MULTIVECTOR" | "TENSOR" => match file {
-            DataType::Utf8 => true,
-            DataType::List(field) => fixed_list_dim(field.data_type()) == Some(dim),
-            _ => false,
-        },
-        "TENSORARRAY" => match file {
-            DataType::Utf8 => true,
-            DataType::List(field) => match field.data_type() {
-                DataType::List(inner) => fixed_list_dim(inner.data_type()) == Some(dim),
-                _ => false,
-            },
-            _ => false,
-        },
-        // A sparse cell is `struct<index, value>`; the value list's element
-        // type is the column's (`SPARSE(DOUBLE, …)` does not take a
-        // `list<float>` file).
-        "SPARSE" => match file {
-            DataType::Utf8 => true,
-            DataType::Struct(fields) => {
-                let Some(value) = fields.iter().find(|f| f.name() == "value") else {
-                    return false;
-                };
-                let Some(elem) = list_elem(value.data_type()) else {
-                    return false;
-                };
-                *elem == parquet_scalar_type(sparse_value_type(&upper))
-            }
-            _ => false,
-        },
-        _ => true,
+        _ => false,
+    }
+}
+
+fn parquet_sparse_matches(file: &arrow_schema::DataType, type_text: &str) -> bool {
+    use arrow_schema::DataType;
+    // A sparse cell is `struct<index, value>`; the value list's element
+    // type is the column's (`SPARSE(DOUBLE, …)` does not take a
+    // `list<float>` file).
+    match file {
+        DataType::Utf8 => true,
+        DataType::Struct(fields) => {
+            let Some(value) = fields.iter().find(|f| f.name() == "value") else {
+                return false;
+            };
+            let Some(elem) = list_elem(value.data_type()) else {
+                return false;
+            };
+            *elem == parquet_scalar_type(sparse_value_type(type_text))
+        }
+        _ => false,
     }
 }
 
