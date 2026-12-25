@@ -729,14 +729,35 @@ def _is_sequence(value):
     return isinstance(value, (list, tuple))
 
 
+def _all_ints(items):
+    return all(isinstance(x, int) for x in items)
+
+
+def _all_numbers(items):
+    return all(isinstance(x, (int, float)) for x in items)
+
+
+def _all_nonempty_rows(value):
+    return all(_is_sequence(row) and len(row) > 0 for row in value)
+
+
+def _all_nonempty_tensors(value):
+    return all(
+        _is_sequence(row)
+        and len(row) > 0
+        and all(_is_sequence(tensor) and len(tensor) > 0 for tensor in row)
+        for row in value
+    )
+
+
 def _list_constant_expr(value):
     if not value:
         return None
-    if all(isinstance(x, int) for x in value):
+    if _all_ints(value):
         return ttypes.ConstantExpr(
             literal_type=ttypes.LiteralType.IntegerArray, i64_array_value=value
         )
-    if all(isinstance(x, (int, float)) for x in value):
+    if _all_numbers(value):
         # Any float in the list: store as a double array. Dispatching on
         # the first element alone would label [1, 2.5] an integer array
         # and lose the fractional part.
@@ -744,55 +765,29 @@ def _list_constant_expr(value):
             literal_type=ttypes.LiteralType.DoubleArray,
             f64_array_value=[float(x) for x in value],
         )
-    if all(
-        _is_sequence(row) and len(row) > 0 and all(isinstance(x, int) for x in row)
-        for row in value
-    ):
-        return ttypes.ConstantExpr(
-            literal_type=ttypes.LiteralType.IntegerTensor, i64_tensor_value=value
-        )
-    if all(
-        _is_sequence(row)
-        and len(row) > 0
-        and all(isinstance(x, (int, float)) for x in row)
-        for row in value
-    ):
-        return ttypes.ConstantExpr(
-            literal_type=ttypes.LiteralType.DoubleTensor,
-            f64_tensor_value=[[float(x) for x in row] for row in value],
-        )
-    if all(
-        _is_sequence(row)
-        and len(row) > 0
-        and all(
-            _is_sequence(tensor)
-            and len(tensor) > 0
-            and all(isinstance(x, int) for x in tensor)
-            for tensor in row
-        )
-        for row in value
-    ):
-        return ttypes.ConstantExpr(
-            literal_type=ttypes.LiteralType.IntegerTensorArray,
-            i64_tensor_array_value=value,
-        )
-    if all(
-        _is_sequence(row)
-        and len(row) > 0
-        and all(
-            _is_sequence(tensor)
-            and len(tensor) > 0
-            and all(isinstance(x, (int, float)) for x in tensor)
-            for tensor in row
-        )
-        for row in value
-    ):
-        return ttypes.ConstantExpr(
-            literal_type=ttypes.LiteralType.DoubleTensorArray,
-            f64_tensor_array_value=[
-                [[float(x) for x in tensor] for tensor in row] for row in value
-            ],
-        )
+    if _all_nonempty_rows(value):
+        if all(_all_ints(row) for row in value):
+            return ttypes.ConstantExpr(
+                literal_type=ttypes.LiteralType.IntegerTensor, i64_tensor_value=value
+            )
+        if all(_all_numbers(row) for row in value):
+            return ttypes.ConstantExpr(
+                literal_type=ttypes.LiteralType.DoubleTensor,
+                f64_tensor_value=[[float(x) for x in row] for row in value],
+            )
+    if _all_nonempty_tensors(value):
+        if all(_all_ints(tensor) for row in value for tensor in row):
+            return ttypes.ConstantExpr(
+                literal_type=ttypes.LiteralType.IntegerTensorArray,
+                i64_tensor_array_value=value,
+            )
+        if all(_all_numbers(tensor) for row in value for tensor in row):
+            return ttypes.ConstantExpr(
+                literal_type=ttypes.LiteralType.DoubleTensorArray,
+                f64_tensor_array_value=[
+                    [[float(x) for x in tensor] for tensor in row] for row in value
+                ],
+            )
     return None
 
 

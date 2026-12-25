@@ -31,6 +31,10 @@ from infinity.common import (
 from infinity.errors import ErrorCode
 from infinity.index import IndexInfo
 from infinity.remote_thrift.infinity_thrift_rpc import ttypes
+from infinity.remote_thrift.protocol_helpers import (
+    to_create_conflict,
+    to_drop_conflict,
+)
 from infinity.remote_thrift.query_builder import (
     ExplainQuery,
     InfinityThriftQueryBuilder,
@@ -167,17 +171,7 @@ class RemoteTable:
 
         index_info_to_use = index_info.to_ttype()
 
-        create_index_conflict: ttypes.CreateConflict
-        if conflict_type == ConflictType.Error:
-            create_index_conflict = ttypes.CreateConflict.Error
-        elif conflict_type == ConflictType.Ignore:
-            create_index_conflict = ttypes.CreateConflict.Ignore
-        elif conflict_type == ConflictType.Replace:
-            create_index_conflict = ttypes.CreateConflict.Replace
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_CONFLICT_TYPE, "Invalid conflict type"
-            )
+        create_index_conflict = to_create_conflict(conflict_type)
 
         res = self._conn.create_index(
             db_name=self._db_name,
@@ -197,15 +191,7 @@ class RemoteTable:
     def drop_index(
         self, index_name: str, conflict_type: ConflictType = ConflictType.Error
     ):
-        drop_index_conflict: ttypes.DropConflict
-        if conflict_type == ConflictType.Error:
-            drop_index_conflict = ttypes.DropConflict.Error
-        elif conflict_type == ConflictType.Ignore:
-            drop_index_conflict = ttypes.DropConflict.Ignore
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_CONFLICT_TYPE, "Invalid conflict type"
-            )
+        drop_index_conflict = to_drop_conflict(conflict_type)
 
         res = self._conn.drop_index(
             db_name=self._db_name,

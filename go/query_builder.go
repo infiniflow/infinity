@@ -40,6 +40,150 @@ func NewQueryBuilder() *QueryBuilder {
 	return &QueryBuilder{}
 }
 
+var knnDistanceTypeMap = map[string]thriftapi.KnnDistanceType{
+	"l2":      thriftapi.KnnDistanceType_L2,
+	"cosine":  thriftapi.KnnDistanceType_Cosine,
+	"cos":     thriftapi.KnnDistanceType_Cosine,
+	"ip":      thriftapi.KnnDistanceType_InnerProduct,
+	"hamming": thriftapi.KnnDistanceType_Hamming,
+}
+
+func parseKnnDistanceType(distanceType string) (thriftapi.KnnDistanceType, error) {
+	distType, ok := knnDistanceTypeMap[strings.ToLower(distanceType)]
+	if !ok {
+		return 0, NewInfinityException(int(ErrorCodeInvalidKNNDistanceType), fmt.Sprintf("Invalid distance type: %s", distanceType))
+	}
+	return distType, nil
+}
+
+func parseKnnOptParams(knnParams map[string]string) ([]*thriftapi.InitParameter, *thriftapi.ParsedExpr, error) {
+	var knnOptParams []*thriftapi.InitParameter
+	if knnParams == nil {
+		return nil, nil, nil
+	}
+	optionalFilter, err := getSearchOptionalFilterFromOptParams(knnParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	for k, v := range knnParams {
+		if strings.ToLower(k) == "filter" {
+			continue
+		}
+		param := thriftapi.NewInitParameter()
+		param.ParamName = strings.ToLower(k)
+		param.ParamValue = strings.ToLower(v)
+		knnOptParams = append(knnOptParams, param)
+	}
+	return knnOptParams, optionalFilter, nil
+}
+
+func parseIntParsedExpr(value int) *thriftapi.ParsedExpr {
+	literal := int64(value)
+	return &thriftapi.ParsedExpr{
+		Type: &thriftapi.ParsedExprType{
+			ConstantExpr: &thriftapi.ConstantExpr{
+				LiteralType: thriftapi.LiteralType_Int64,
+				I64Value:    &literal,
+			},
+		},
+	}
+}
+
+func int16Values(dataSlice []float64) []int16 {
+	out := make([]int16, len(dataSlice))
+	for i, v := range dataSlice {
+		out[i] = int16(v)
+	}
+	return out
+}
+
+func parseDenseVectorData(embeddingData interface{}) ([]float64, error) {
+	switch v := embeddingData.(type) {
+	case []float64:
+		return v, nil
+	case []float32:
+		dataSlice := make([]float64, len(v))
+		for i, val := range v {
+			dataSlice[i] = float64(val)
+		}
+		return dataSlice, nil
+	case Float64Vector:
+		return []float64(v), nil
+	case Float32Vector:
+		dataSlice := make([]float64, len(v))
+		for i, val := range v {
+			dataSlice[i] = float64(val)
+		}
+		return dataSlice, nil
+	default:
+		return nil, NewInfinityException(int(ErrorCodeInvalidDataType), fmt.Sprintf("Invalid embedding data, type should be vector, but got %T", embeddingData))
+	}
+}
+
+func packBitEmbedding(dataSlice []float64) ([]float64, error) {
+	if len(dataSlice)%8 != 0 {
+		return nil, NewInfinityException(int(ErrorCodeInvalidEmbeddingDataType), "Embeddings with data bit must have dimension of times of 8!")
+	}
+	dimensions := len(dataSlice) / 8
+	newData := make([]float64, dimensions)
+	for i := 0; i < dimensions; i++ {
+		bitunit := 0
+		for bitIdx := 0; bitIdx < 8; bitIdx++ {
+			if dataSlice[i*8+bitIdx] > 0 {
+				bitunit |= (1 << bitIdx)
+			}
+		}
+		newData[i] = float64(bitunit)
+	}
+	return newData, nil
+}
+
+func buildEmbeddingData(dataSlice []float64, embeddingDataType string) (*thriftapi.EmbeddingData, thriftapi.ElementType, error) {
+	data := thriftapi.NewEmbeddingData()
+	switch strings.ToLower(embeddingDataType) {
+	case "bit":
+		data.U8ArrayValue = int16Values(dataSlice)
+		return data, thriftapi.ElementType_ElementBit, nil
+	case "uint8":
+		data.U8ArrayValue = int16Values(dataSlice)
+		return data, thriftapi.ElementType_ElementUInt8, nil
+	case "int8":
+		data.I8ArrayValue = int16Values(dataSlice)
+		return data, thriftapi.ElementType_ElementInt8, nil
+	case "int16":
+		data.I16ArrayValue = int16Values(dataSlice)
+		return data, thriftapi.ElementType_ElementInt16, nil
+	case "int", "int32":
+		arr := make([]int32, len(dataSlice))
+		for i, v := range dataSlice {
+			arr[i] = int32(v)
+		}
+		data.I32ArrayValue = arr
+		return data, thriftapi.ElementType_ElementInt32, nil
+	case "int64":
+		arr := make([]int64, len(dataSlice))
+		for i, v := range dataSlice {
+			arr[i] = int64(v)
+		}
+		data.I64ArrayValue = arr
+		return data, thriftapi.ElementType_ElementInt64, nil
+	case "float", "float32":
+		data.F32ArrayValue = dataSlice
+		return data, thriftapi.ElementType_ElementFloat32, nil
+	case "double", "float64":
+		data.F64ArrayValue = dataSlice
+		return data, thriftapi.ElementType_ElementFloat64, nil
+	case "float16":
+		data.F16ArrayValue = dataSlice
+		return data, thriftapi.ElementType_ElementFloat16, nil
+	case "bfloat16":
+		data.Bf16ArrayValue = dataSlice
+		return data, thriftapi.ElementType_ElementBFloat16, nil
+	default:
+		return nil, 0, NewInfinityException(int(ErrorCodeInvalidEmbeddingDataType), fmt.Sprintf("Invalid embedding data type: %s", embeddingDataType))
+	}
+}
+
 // Reset resets all query builder fields to their initial state
 func (qb *QueryBuilder) Reset() *QueryBuilder {
 	qb.columns = nil
@@ -77,141 +221,27 @@ func (qb *QueryBuilder) MatchDense(
 		return qb.handleFDEMatchDense(vectorColumnName, fde, embeddingDataType, distanceType, topn, knnParams)
 	}
 
-	// Convert embedding data to slice
-	var dataSlice []float64
-	switch v := embeddingData.(type) {
-	case []float64:
-		dataSlice = v
-	case []float32:
-		dataSlice = make([]float64, len(v))
-		for i, val := range v {
-			dataSlice[i] = float64(val)
-		}
-	case Float64Vector:
-		dataSlice = []float64(v)
-	case Float32Vector:
-		dataSlice = make([]float64, len(v))
-		for i, val := range v {
-			dataSlice[i] = float64(val)
-		}
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidDataType), fmt.Sprintf("Invalid embedding data, type should be vector, but got %T", embeddingData))
+	dataSlice, err := parseDenseVectorData(embeddingData)
+	if err != nil {
+		return nil, err
 	}
-
-	// Handle bit type special case
-	if embeddingDataType == "bit" {
-		if len(dataSlice)%8 != 0 {
-			return nil, NewInfinityException(int(ErrorCodeInvalidEmbeddingDataType), "Embeddings with data bit must have dimension of times of 8!")
-		}
-		dimensions := len(dataSlice) / 8
-		newData := make([]float64, dimensions)
-		for i := 0; i < dimensions; i++ {
-			bitunit := 0
-			for bitIdx := 0; bitIdx < 8; bitIdx++ {
-				if dataSlice[i*8+bitIdx] > 0 {
-					bitunit |= (1 << bitIdx)
-				}
-			}
-			newData[i] = float64(bitunit)
-		}
-		dataSlice = newData
-	}
-
-	// Convert to appropriate type based on embeddingDataType
-	var elemType thriftapi.ElementType
-	data := thriftapi.NewEmbeddingData()
-
-	switch strings.ToLower(embeddingDataType) {
-	case "bit":
-		elemType = thriftapi.ElementType_ElementBit
-		u8Array := make([]int16, len(dataSlice))
-		for i, v := range dataSlice {
-			u8Array[i] = int16(v)
-		}
-		data.U8ArrayValue = u8Array
-	case "uint8":
-		elemType = thriftapi.ElementType_ElementUInt8
-		u8Array := make([]int16, len(dataSlice))
-		for i, v := range dataSlice {
-			u8Array[i] = int16(v)
-		}
-		data.U8ArrayValue = u8Array
-	case "int8":
-		elemType = thriftapi.ElementType_ElementInt8
-		i8Array := make([]int16, len(dataSlice))
-		for i, v := range dataSlice {
-			i8Array[i] = int16(v)
-		}
-		data.I8ArrayValue = i8Array
-	case "int16":
-		elemType = thriftapi.ElementType_ElementInt16
-		i16Array := make([]int16, len(dataSlice))
-		for i, v := range dataSlice {
-			i16Array[i] = int16(v)
-		}
-		data.I16ArrayValue = i16Array
-	case "int", "int32":
-		elemType = thriftapi.ElementType_ElementInt32
-		i32Array := make([]int32, len(dataSlice))
-		for i, v := range dataSlice {
-			i32Array[i] = int32(v)
-		}
-		data.I32ArrayValue = i32Array
-	case "int64":
-		elemType = thriftapi.ElementType_ElementInt64
-		i64Array := make([]int64, len(dataSlice))
-		for i, v := range dataSlice {
-			i64Array[i] = int64(v)
-		}
-		data.I64ArrayValue = i64Array
-	case "float", "float32":
-		elemType = thriftapi.ElementType_ElementFloat32
-		data.F32ArrayValue = dataSlice
-	case "double", "float64":
-		elemType = thriftapi.ElementType_ElementFloat64
-		data.F64ArrayValue = dataSlice
-	case "float16":
-		elemType = thriftapi.ElementType_ElementFloat16
-		data.F16ArrayValue = dataSlice
-	case "bfloat16":
-		elemType = thriftapi.ElementType_ElementBFloat16
-		data.Bf16ArrayValue = dataSlice
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidEmbeddingDataType), fmt.Sprintf("Invalid embedding data type: %s", embeddingDataType))
-	}
-
-	// Convert distance type
-	var distType thriftapi.KnnDistanceType
-	switch strings.ToLower(distanceType) {
-	case "l2":
-		distType = thriftapi.KnnDistanceType_L2
-	case "cosine", "cos":
-		distType = thriftapi.KnnDistanceType_Cosine
-	case "ip":
-		distType = thriftapi.KnnDistanceType_InnerProduct
-	case "hamming":
-		distType = thriftapi.KnnDistanceType_Hamming
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidKNNDistanceType), fmt.Sprintf("Invalid distance type: %s", distanceType))
-	}
-
-	// Handle optional parameters
-	var knnOptParams []*thriftapi.InitParameter
-	var optionalFilter *thriftapi.ParsedExpr
-	if knnParams != nil {
-		var err error
-		if optionalFilter, err = getSearchOptionalFilterFromOptParams(knnParams); err != nil {
+	if strings.ToLower(embeddingDataType) == "bit" {
+		dataSlice, err = packBitEmbedding(dataSlice)
+		if err != nil {
 			return nil, err
 		}
-		for k, v := range knnParams {
-			if strings.ToLower(k) == "filter" {
-				continue
-			}
-			param := thriftapi.NewInitParameter()
-			param.ParamName = strings.ToLower(k)
-			param.ParamValue = strings.ToLower(v)
-			knnOptParams = append(knnOptParams, param)
-		}
+	}
+	data, elemType, err := buildEmbeddingData(dataSlice, embeddingDataType)
+	if err != nil {
+		return nil, err
+	}
+	distType, err := parseKnnDistanceType(distanceType)
+	if err != nil {
+		return nil, err
+	}
+	knnOptParams, optionalFilter, err := parseKnnOptParams(knnParams)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create KnnExpr
@@ -273,53 +303,26 @@ func (qb *QueryBuilder) handleFDEMatchDense(
 
 	fdeFunction.Arguments = []*thriftapi.ParsedExpr{tensorParsedExpr, targetDimParsedExpr}
 
-	// Convert distance type
-	var distType thriftapi.KnnDistanceType
-	switch strings.ToLower(distanceType) {
-	case "l2":
-		distType = thriftapi.KnnDistanceType_L2
-	case "cosine", "cos":
-		distType = thriftapi.KnnDistanceType_Cosine
-	case "ip":
-		distType = thriftapi.KnnDistanceType_InnerProduct
-	case "hamming":
-		distType = thriftapi.KnnDistanceType_Hamming
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidKNNDistanceType), fmt.Sprintf("Invalid distance type: %s", distanceType))
+	distType, err := parseKnnDistanceType(distanceType)
+	if err != nil {
+		return nil, err
 	}
 
-	// Convert embedding data type
-	var elemType thriftapi.ElementType
-	switch strings.ToLower(embeddingDataType) {
-	case "float", "float32":
-		elemType = thriftapi.ElementType_ElementFloat32
-	case "double", "float64":
-		elemType = thriftapi.ElementType_ElementFloat64
-	case "float16":
-		elemType = thriftapi.ElementType_ElementFloat16
-	case "bfloat16":
-		elemType = thriftapi.ElementType_ElementBFloat16
-	default:
+	fdeElementTypes := map[string]thriftapi.ElementType{
+		"float":    thriftapi.ElementType_ElementFloat32,
+		"float32":  thriftapi.ElementType_ElementFloat32,
+		"double":   thriftapi.ElementType_ElementFloat64,
+		"float64":  thriftapi.ElementType_ElementFloat64,
+		"float16":  thriftapi.ElementType_ElementFloat16,
+		"bfloat16": thriftapi.ElementType_ElementBFloat16,
+	}
+	elemType, ok := fdeElementTypes[strings.ToLower(embeddingDataType)]
+	if !ok {
 		return nil, NewInfinityException(int(ErrorCodeInvalidEmbeddingDataType), fmt.Sprintf("Invalid embedding data type: %s", embeddingDataType))
 	}
-
-	// Handle optional parameters
-	var knnOptParams []*thriftapi.InitParameter
-	var optionalFilter *thriftapi.ParsedExpr
-	if knnParams != nil {
-		var err error
-		if optionalFilter, err = getSearchOptionalFilterFromOptParams(knnParams); err != nil {
-			return nil, err
-		}
-		for k, v := range knnParams {
-			if strings.ToLower(k) == "filter" {
-				continue
-			}
-			param := thriftapi.NewInitParameter()
-			param.ParamName = strings.ToLower(k)
-			param.ParamValue = strings.ToLower(v)
-			knnOptParams = append(knnOptParams, param)
-		}
+	knnOptParams, optionalFilter, err := parseKnnOptParams(knnParams)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create KnnExpr with FDE function as query_embedding_expr
@@ -504,45 +507,29 @@ func (qb *QueryBuilder) Fusion(
 	return qb, nil
 }
 
-// Filter applies a filter condition
-func (qb *QueryBuilder) Filter(where string) (*QueryBuilder, error) {
-	whereExpr, err := ParseFilter(where)
+func (qb *QueryBuilder) applyFilter(target **thriftapi.ParsedExpr, expr string) (*QueryBuilder, error) {
+	parsed, err := ParseFilter(expr)
 	if err != nil {
 		return nil, err
 	}
-	qb.filter = whereExpr
+	*target = parsed
 	return qb, nil
+}
+
+// Filter applies a filter condition
+func (qb *QueryBuilder) Filter(where string) (*QueryBuilder, error) {
+	return qb.applyFilter(&qb.filter, where)
 }
 
 // Limit sets the limit
 func (qb *QueryBuilder) Limit(limit int) *QueryBuilder {
-	constantExp := &thriftapi.ConstantExpr{
-		LiteralType: thriftapi.LiteralType_Int64,
-		I64Value:    &[]int64{int64(limit)}[0],
-	}
-	exprType := &thriftapi.ParsedExprType{
-		ConstantExpr: constantExp,
-	}
-	limitExpr := &thriftapi.ParsedExpr{
-		Type: exprType,
-	}
-	qb.limit = limitExpr
+	qb.limit = parseIntParsedExpr(limit)
 	return qb
 }
 
 // Offset sets the offset
 func (qb *QueryBuilder) Offset(offset int) *QueryBuilder {
-	constantExp := &thriftapi.ConstantExpr{
-		LiteralType: thriftapi.LiteralType_Int64,
-		I64Value:    &[]int64{int64(offset)}[0],
-	}
-	exprType := &thriftapi.ParsedExprType{
-		ConstantExpr: constantExp,
-	}
-	offsetExpr := &thriftapi.ParsedExpr{
-		Type: exprType,
-	}
-	qb.offset = offsetExpr
+	qb.offset = parseIntParsedExpr(offset)
 	return qb
 }
 
@@ -575,12 +562,7 @@ func (qb *QueryBuilder) GroupBy(columns interface{}) (*QueryBuilder, error) {
 
 // Having applies having clause
 func (qb *QueryBuilder) Having(having string) (*QueryBuilder, error) {
-	havingExpr, err := ParseFilter(having)
-	if err != nil {
-		return nil, err
-	}
-	qb.having = havingExpr
-	return qb, nil
+	return qb.applyFilter(&qb.having, having)
 }
 
 // Output specifies output columns

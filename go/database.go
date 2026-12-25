@@ -56,61 +56,15 @@ func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, 
 	}
 
 	// Convert ConflictType to CreateConflict
-	var createConflict thriftapi.CreateConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		createConflict = thriftapi.CreateConflict_Ignore
-	case ConflictTypeError:
-		createConflict = thriftapi.CreateConflict_Error
-	case ConflictTypeReplace:
-		createConflict = thriftapi.CreateConflict_Replace
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type")
+	createConflict, err := toCreateConflict(conflictType)
+	if err != nil {
+		return nil, err
 	}
 
 	// Convert column definitions to thrift ColumnDefs
-	columnDefs := make([]*thriftapi.ColumnDef, 0, len(columnsDefinition))
-	for index, columnInfo := range columnsDefinition {
-		colDef := thriftapi.NewColumnDef()
-		colDef.ID = int32(index)
-		colDef.Name = columnInfo.Name
-		colDef.Comment = columnInfo.Comment
-
-		// Parse data type
-		dataType, err := parseDataType(columnInfo.DataType)
-		if err != nil {
-			return nil, NewInfinityException(int(ErrorCodeInvalidDataType), fmt.Sprintf("Invalid data type for column %s: %v", columnInfo.Name, err))
-		}
-		colDef.DataType = dataType
-
-		// Convert constraints
-		constraints := make([]thriftapi.Constraint, 0, len(columnInfo.Constraints))
-		for _, constraint := range columnInfo.Constraints {
-			var thriftConstraint thriftapi.Constraint
-			switch constraint {
-			case ConstraintPrimaryKey:
-				thriftConstraint = thriftapi.Constraint_PrimaryKey
-			case ConstraintNotNull:
-				thriftConstraint = thriftapi.Constraint_NotNull
-			case ConstraintNull:
-				thriftConstraint = thriftapi.Constraint_Null
-			case ConstraintUnique:
-				thriftConstraint = thriftapi.Constraint_Unique
-			default:
-				return nil, NewInfinityException(int(ErrorCodeInvalidConstraintType), fmt.Sprintf("Invalid constraint type: %s", constraint))
-			}
-			constraints = append(constraints, thriftConstraint)
-		}
-		colDef.Constraints = constraints
-
-		// Handle default value if provided
-		constExpr, err := ParseConstantValue(columnInfo.Default)
-		if err != nil {
-			return nil, NewInfinityException(int(ErrorCodeInvalidParameterValue), fmt.Sprintf("Invalid default value for column %s: %v", columnInfo.Name, err))
-		}
-		colDef.ConstantExpr = constExpr
-
-		columnDefs = append(columnDefs, colDef)
+	columnDefs, err := buildColumnDefs(columnsDefinition)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -151,14 +105,9 @@ func (d *Database) DropTable(tableName string, conflictType ConflictType) (inter
 	}
 
 	// Convert ConflictType to DropConflict
-	var dropConflict thriftapi.DropConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		dropConflict = thriftapi.DropConflict_Ignore
-	case ConflictTypeError:
-		dropConflict = thriftapi.DropConflict_Error
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type for drop")
+	dropConflict, err := toDropConflict(conflictType, "Invalid conflict type for drop")
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request

@@ -113,6 +113,74 @@ def _make_order_by_expr(order_by: ParsedExpr, asc: bool) -> OrderByExpr:
     return OrderByExpr(expr=order_by, asc=asc)
 
 
+_EMBEDDING_TYPE_FIELDS = {
+    "bit": (ElementType.ElementBit, "u8_array_value"),
+    "uint8": (ElementType.ElementUInt8, "u8_array_value"),
+    "int8": (ElementType.ElementInt8, "i8_array_value"),
+    "int16": (ElementType.ElementInt16, "i16_array_value"),
+    "int": (ElementType.ElementInt32, "i32_array_value"),
+    "int32": (ElementType.ElementInt32, "i32_array_value"),
+    "int64": (ElementType.ElementInt64, "i64_array_value"),
+    "float": (ElementType.ElementFloat32, "f32_array_value"),
+    "float32": (ElementType.ElementFloat32, "f32_array_value"),
+    "double": (ElementType.ElementFloat64, "f64_array_value"),
+    "float64": (ElementType.ElementFloat64, "f64_array_value"),
+    "float16": (ElementType.ElementFloat16, "f16_array_value"),
+    "bfloat16": (ElementType.ElementBFloat16, "bf16_array_value"),
+}
+
+
+def _pack_bit_embedding(embedding_data):
+    if len(embedding_data) % 8 != 0:
+        raise InfinityException(
+            ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
+            "Embeddings with data bit must have dimension of times of 8!",
+        )
+    new_embedding_data = []
+    for i in range(int(len(embedding_data) / 8)):
+        bitunit = 0
+        for bit_idx in range(8):
+            if embedding_data[i * 8 + bit_idx] > 0:
+                bitunit |= 1 << bit_idx
+        new_embedding_data.append(bitunit)
+    return new_embedding_data
+
+
+def _build_embedding_data(embedding_data, embedding_data_type):
+    if isinstance(embedding_data, (list, tuple)):
+        pass
+    elif isinstance(embedding_data, np.ndarray):
+        embedding_data = embedding_data.tolist()
+    else:
+        raise InfinityException(
+            ErrorCode.INVALID_DATA_TYPE,
+            f"Invalid embedding data, type should be embedded, but get {type(embedding_data)}",
+        )
+    if embedding_data_type == "bit":
+        embedding_data = _pack_bit_embedding(embedding_data)
+    if embedding_data_type in ("uint8", "int8", "int16", "int32", "int", "int64"):
+        embedding_data = [int(x) for x in embedding_data]
+    if embedding_data_type in (
+        "float",
+        "float32",
+        "double",
+        "float64",
+        "float16",
+        "bfloat16",
+    ):
+        embedding_data = [float(x) for x in embedding_data]
+    spec = _EMBEDDING_TYPE_FIELDS.get(embedding_data_type)
+    if spec is None:
+        raise InfinityException(
+            ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
+            f"Invalid embedding {embedding_data[0]} type",
+        )
+    elem_type, field = spec
+    data = EmbeddingData()
+    setattr(data, field, embedding_data)
+    return data, elem_type
+
+
 class Query(ABC):
     def __init__(
         self,
@@ -149,6 +217,9 @@ class ExplainQuery(Query):
 class InfinityThriftQueryBuilder(ABC):
     def __init__(self, table):
         self._table = table
+        self._reset_fields()
+
+    def _reset_fields(self):
         self._columns = None
         self._highlight = None
         self._search = None
@@ -161,16 +232,7 @@ class InfinityThriftQueryBuilder(ABC):
         self._total_hits_count = None
 
     def reset(self):
-        self._columns = None
-        self._highlight = None
-        self._search = None
-        self._filter = None
-        self._groupby = None
-        self._having = None
-        self._limit = None
-        self._offset = None
-        self._sort = None
-        self._total_hits_count = None
+        self._reset_fields()
 
     def match_dense(
         self,
@@ -205,87 +267,8 @@ class InfinityThriftQueryBuilder(ABC):
                 knn_params,
             )
 
-        # type casting for regular embedding data
-        if isinstance(embedding_data, list) or isinstance(embedding_data, tuple):
-            embedding_data = embedding_data
-        elif isinstance(embedding_data, np.ndarray):
-            embedding_data = embedding_data.tolist()
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_DATA_TYPE,
-                f"Invalid embedding data, type should be embedded, but get {type(embedding_data)}",
-            )
-
-        if embedding_data_type == "bit":
-            if len(embedding_data) % 8 != 0:
-                raise InfinityException(
-                    ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
-                    "Embeddings with data bit must have dimension of times of 8!",
-                )
-            else:
-                new_embedding_data = []
-                dimesions = int(len(embedding_data) / 8)
-                for i in range(dimesions):
-                    bitunit = 0
-                    for bit_idx in range(8):
-                        if embedding_data[i * 8 + bit_idx] > 0:
-                            bitunit |= 1 << bit_idx
-                    new_embedding_data.append(bitunit)
-                embedding_data = new_embedding_data
-
-        if embedding_data_type in ["uint8", "int8", "int16", "int32", "int", "int64"]:
-            embedding_data = [int(x) for x in embedding_data]
-
-        if embedding_data_type in [
-            "float",
-            "float32",
-            "double",
-            "float64",
-            "float16",
-            "bfloat16",
-        ]:
-            embedding_data = [float(x) for x in embedding_data]
-
-        data = EmbeddingData()
-        elem_type = ElementType.ElementFloat32
-        if embedding_data_type == "bit":
-            elem_type = ElementType.ElementBit
-            data.u8_array_value = embedding_data
-        elif embedding_data_type == "uint8":
-            elem_type = ElementType.ElementUInt8
-            data.u8_array_value = embedding_data
-        elif embedding_data_type == "int8":
-            elem_type = ElementType.ElementInt8
-            data.i8_array_value = embedding_data
-        elif embedding_data_type == "int16":
-            elem_type = ElementType.ElementInt16
-            data.i16_array_value = embedding_data
-        elif embedding_data_type in ["int", "int32"]:
-            elem_type = ElementType.ElementInt32
-            data.i32_array_value = embedding_data
-        elif embedding_data_type == "int64":
-            elem_type = ElementType.ElementInt64
-            data.i64_array_value = embedding_data
-        elif embedding_data_type in ["float", "float32"]:
-            elem_type = ElementType.ElementFloat32
-            data.f32_array_value = embedding_data
-        elif embedding_data_type in ["double", "float64"]:
-            elem_type = ElementType.ElementFloat64
-            data.f64_array_value = embedding_data
-        elif embedding_data_type == "float16":
-            elem_type = ElementType.ElementFloat16
-            data.f16_array_value = embedding_data
-        elif embedding_data_type == "bfloat16":
-            elem_type = ElementType.ElementBFloat16
-            data.bf16_array_value = embedding_data
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
-                f"Invalid embedding {embedding_data[0]} type",
-            )
-
+        data, elem_type = _build_embedding_data(embedding_data, embedding_data_type)
         dist_type = _parse_knn_distance_type(distance_type)
-
         knn_opt_params, optional_filter = _parse_knn_opt_params(knn_params)
 
         knn_expr = KnnExpr(
@@ -425,19 +408,15 @@ class InfinityThriftQueryBuilder(ABC):
         self._filter = where_expr
         return self
 
-    def limit(self, limit: int | None) -> InfinityThriftQueryBuilder:
-        if limit is None:
-            self._limit = None
-            return self
-        self._limit = _int_parsed_expr(limit)
+    def _set_int_clause(self, attr: str, value: int | None):
+        setattr(self, attr, None if value is None else _int_parsed_expr(value))
         return self
 
+    def limit(self, limit: int | None) -> InfinityThriftQueryBuilder:
+        return self._set_int_clause("_limit", limit)
+
     def offset(self, offset: int | None) -> InfinityThriftQueryBuilder:
-        if offset is None:
-            self._offset = None
-            return self
-        self._offset = _int_parsed_expr(offset)
-        return self
+        return self._set_int_clause("_offset", offset)
 
     def group_by(self, columns: list[str] | str) -> InfinityThriftQueryBuilder:
         if columns is None:

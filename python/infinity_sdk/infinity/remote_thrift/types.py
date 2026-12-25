@@ -36,55 +36,37 @@ from infinity.remote_thrift.infinity_thrift_rpc.ttypes import (
     ParsedExpr,
 )
 
+_LOGIC_TYPE_TO_DTYPE = {
+    ttypes.LogicType.Boolean: "boolean",
+    ttypes.LogicType.TinyInt: "Int8",
+    ttypes.LogicType.SmallInt: "Int16",
+    ttypes.LogicType.Integer: "Int32",
+    ttypes.LogicType.BigInt: "Int64",
+    ttypes.LogicType.Float: "Float32",
+    ttypes.LogicType.Double: "Float64",
+    ttypes.LogicType.Float16: "Float32",
+    ttypes.LogicType.BFloat16: "Float32",
+    ttypes.LogicType.Varchar: "string",
+    ttypes.LogicType.Json: "string",
+    ttypes.LogicType.Embedding: object,
+    ttypes.LogicType.MultiVector: object,
+    ttypes.LogicType.Tensor: object,
+    ttypes.LogicType.TensorArray: object,
+    ttypes.LogicType.Sparse: object,
+    ttypes.LogicType.Date: object,
+    ttypes.LogicType.Time: object,
+    ttypes.LogicType.DateTime: object,
+    ttypes.LogicType.Interval: object,
+    ttypes.LogicType.Timestamp: object,
+    ttypes.LogicType.Array: object,
+}
+
 
 def logic_type_to_dtype(ttype: ttypes.DataType):
-    match ttype.logic_type:
-        case ttypes.LogicType.Boolean:
-            return "boolean"
-        case ttypes.LogicType.TinyInt:
-            return "Int8"
-        case ttypes.LogicType.SmallInt:
-            return "Int16"
-        case ttypes.LogicType.Integer:
-            return "Int32"
-        case ttypes.LogicType.BigInt:
-            return "Int64"
-        case ttypes.LogicType.Float:
-            return "Float32"
-        case ttypes.LogicType.Double:
-            return "Float64"
-        case ttypes.LogicType.Float16:
-            return "Float32"
-        case ttypes.LogicType.BFloat16:
-            return "Float32"
-        case ttypes.LogicType.Varchar:
-            return "string"
-        case ttypes.LogicType.Json:
-            return "string"
-        case ttypes.LogicType.Embedding:
-            return object
-        case ttypes.LogicType.MultiVector:
-            return object
-        case ttypes.LogicType.Tensor:
-            return object
-        case ttypes.LogicType.TensorArray:
-            return object
-        case ttypes.LogicType.Sparse:
-            return object
-        case ttypes.LogicType.Date:
-            return object
-        case ttypes.LogicType.Time:
-            return object
-        case ttypes.LogicType.DateTime:
-            return object
-        case ttypes.LogicType.Interval:
-            return object
-        case ttypes.LogicType.Timestamp:
-            return object
-        case ttypes.LogicType.Array:
-            return object
-        case _:
-            raise NotImplementedError(f"Unsupported type {ttype}")
+    result = _LOGIC_TYPE_TO_DTYPE.get(ttype.logic_type)
+    if result is None:
+        raise NotImplementedError(f"Unsupported type {ttype}")
+    return result
 
 
 def bf16_bytes_to_float32_list(column_vector):
@@ -399,12 +381,15 @@ def parse_bytes(bytes_data):
     return results
 
 
-def parse_single_str_bytes(_, bytes_data, offset):
+def _read_len_prefixed_bytes(bytes_data, offset):
     length = struct.unpack("I", bytes_data[offset : offset + 4])[0]
     offset += 4
-    string_data = bytes_data[offset : offset + length].decode("utf-8")
-    offset += length
-    return string_data, offset
+    return bytes_data[offset : offset + length], offset + length
+
+
+def parse_single_str_bytes(_, bytes_data, offset):
+    chunk, offset = _read_len_prefixed_bytes(bytes_data, offset)
+    return chunk.decode("utf-8"), offset
 
 
 def parse_tensor_bytes(column_data_type: ttypes.DataType, bytes_data):
@@ -419,11 +404,8 @@ def parse_tensor_bytes(column_data_type: ttypes.DataType, bytes_data):
 
 
 def parse_single_tensor_bytes(column_data_type: ttypes.DataType, bytes_data, offset):
-    length = struct.unpack("I", bytes_data[offset : offset + 4])[0]
-    offset += 4
-    tensor_data = tensor_to_list(column_data_type, bytes_data[offset : offset + length])
-    offset += length
-    return tensor_data, offset
+    chunk, offset = _read_len_prefixed_bytes(bytes_data, offset)
+    return tensor_to_list(column_data_type, chunk), offset
 
 
 def parse_tensorarray_bytes(column_data_type: ttypes.DataType, bytes_data):
@@ -491,16 +473,7 @@ def parse_single_sparse_bytes(column_data_type: ttypes.DataType, column_vector, 
     if element_type == ttypes.ElementType.ElementBFloat16:
         values = bf16_bytes_to_float32_list(column_vector[offset : offset + nnz * 2])
     else:
-        value_spec = {
-            ttypes.ElementType.ElementUInt8: ("B", 1),
-            ttypes.ElementType.ElementInt8: ("b", 1),
-            ttypes.ElementType.ElementInt16: ("h", 2),
-            ttypes.ElementType.ElementInt32: ("i", 4),
-            ttypes.ElementType.ElementInt64: ("q", 8),
-            ttypes.ElementType.ElementFloat32: ("f", 4),
-            ttypes.ElementType.ElementFloat64: ("d", 8),
-            ttypes.ElementType.ElementFloat16: ("e", 2),
-        }.get(element_type)
+        value_spec = _EMBEDDING_UNPACK.get(element_type)
         if value_spec is None:
             raise NotImplementedError(f"Unsupported type {element_type}")
         fmt, size = value_spec

@@ -18,6 +18,9 @@ from infinity.common import ConflictType, InfinityException
 from infinity.db import Database
 from infinity.errors import ErrorCode
 from infinity.remote_thrift.infinity_thrift_rpc import ttypes
+from infinity.remote_thrift.protocol_helpers import (
+    to_create_conflict,
+)
 from infinity.remote_thrift.table import RemoteTable
 from infinity.remote_thrift.utils import (
     check_valid_name,
@@ -58,17 +61,7 @@ class RemoteDatabase(Database, ABC):
             check_valid_name(column_name, "Column")
             get_ordinary_info(column_info, column_defs, column_name, index)
 
-        create_table_conflict: ttypes.CreateConflict
-        if conflict_type == ConflictType.Error:
-            create_table_conflict = ttypes.CreateConflict.Error
-        elif conflict_type == ConflictType.Ignore:
-            create_table_conflict = ttypes.CreateConflict.Ignore
-        elif conflict_type == ConflictType.Replace:
-            create_table_conflict = ttypes.CreateConflict.Replace
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_CONFLICT_TYPE, "Invalid conflict type"
-            )
+        create_table_conflict = to_create_conflict(conflict_type)
 
         res = self._conn.create_table(
             db_name=self._db_name,

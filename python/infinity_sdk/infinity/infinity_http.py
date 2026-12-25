@@ -94,6 +94,18 @@ def _python_scalar(value):
     return int(value) if isinstance(value, np.integer) else float(value)
 
 
+def _drop_option(conflict_type):
+    if not isinstance(conflict_type, (list, dict, tuple)):
+        return baseDropOptions.get(conflict_type, conflict_type)
+    return conflict_type
+
+
+def _create_option(conflict_type):
+    if not isinstance(conflict_type, (list, dict, tuple)):
+        return baseCreateOptions.get(conflict_type, conflict_type)
+    return conflict_type
+
+
 def _declared_is_varchar(col_name, col_types):
     declared_type = col_types.get(col_name)
     if declared_type is None:
@@ -650,11 +662,7 @@ class database_http:
         columns_definition={},
         conflict_type=ConflictType.Error,
     ):
-        copt = conflict_type
-        if not isinstance(conflict_type, (list, dict, tuple)):
-            exists = baseCreateOptions.get(conflict_type, None)
-            if exists is not None:
-                copt = baseCreateOptions[conflict_type]
+        copt = _create_option(conflict_type)
 
         # parser
         try:
@@ -689,11 +697,7 @@ class database_http:
         table_name,
         conflict_type=ConflictType.Error,
     ):
-        copt = conflict_type
-        if not isinstance(conflict_type, (list, dict, tuple)):
-            exists = baseDropOptions.get(conflict_type, None)
-            if exists is not None:
-                copt = baseDropOptions[conflict_type]
+        copt = _drop_option(conflict_type)
 
         url = f"databases/{self.database_name}/tables/{table_name}"
         h = self.net.set_up_header(["accept", "content-type"])
@@ -819,11 +823,7 @@ class table_http:
         conflict_type=ConflictType.Error,
         index_comment: str = "",
     ):
-        copt = conflict_type
-        if not isinstance(conflict_type, (list, dict, tuple)):
-            exists = baseCreateOptions.get(conflict_type, None)
-            if exists is not None:
-                copt = baseCreateOptions[conflict_type]
+        copt = _create_option(conflict_type)
 
         fields = []
         create_index_info = {}
@@ -862,11 +862,7 @@ class table_http:
         index_name,
         conflict_type=ConflictType.Error,
     ):
-        copt = conflict_type
-        if not isinstance(conflict_type, (list, dict, tuple)):
-            exists = baseDropOptions.get(conflict_type, None)
-            if exists is not None:
-                copt = baseDropOptions[conflict_type]
+        copt = _drop_option(conflict_type)
 
         url = f"databases/{self.database_name}/tables/{self.table_name}/indexes/{index_name}"
 
