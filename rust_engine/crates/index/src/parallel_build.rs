@@ -239,13 +239,7 @@ impl<'a> Builder<'a> {
     /// closure only reads memory and computes distances: it takes no other
     /// lock, so a writer waiting for this vertex cannot block the holder.
     fn with_neighbors<R>(&self, layer: usize, node: usize, f: impl FnOnce(&[u32]) -> R) -> R {
-        match self.links.get(layer).and_then(|l| l.get(node)) {
-            Some(cell) => {
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                f(&list)
-            }
-            None => f(&[]),
-        }
+        crate::vector::with_locked_neighbors(self.links, layer, node, f)
     }
 
     /// `Build(vertex_i)`: the vertex is already stored and levelled.
@@ -301,16 +295,13 @@ impl<'a> Builder<'a> {
         if list.contains(&(node as u32)) {
             return;
         }
-        if list.len() < max_m {
-            list.push(node as u32);
+        let Some(cands) =
+            crate::vector::neighbor_candidates(target, node, &mut list, max_m, |a, b| {
+                self.distance_nodes(a, b)
+            })
+        else {
             return;
-        }
-        let mut cands: Vec<(f32, usize)> = Vec::with_capacity(list.len() + 1);
-        cands.push((self.distance_nodes(target, node), node));
-        for &nb in list.iter() {
-            let nb = nb as usize;
-            cands.push((self.distance_nodes(target, nb), nb));
-        }
+        };
         let kept = self.select_neighbors(&cands, max_m, select);
         list.clear();
         list.extend(kept.iter().map(|&n| n as u32));
@@ -447,7 +438,7 @@ impl<'a> Builder<'a> {
                     }
                     let d = self.distance_to(q, Some(self_id), nb);
                     let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
-                    if result.len() < ef || d <= worst {
+                    if crate::vector::candidate_within(d, worst, result.len(), ef) {
                         candidate.push(Reverse(Cand(d, nb)));
                         if result.len() == ef {
                             if result.peek().is_some_and(|top| Cand(d, nb) < *top) {

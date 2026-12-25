@@ -80,17 +80,23 @@ pub fn tensorarray_shape(type_text: &str) -> Option<(i32, usize, i32)> {
 /// three-component form is what the C++ catalog and the REST physical type
 /// carry, and there the width is the *declared* one — a `sparse,8,float,int`
 /// column stores 4-byte indices even though a bound of 8 would imply int8.
-pub fn sparse_shape(type_text: &str) -> Option<(i32, i32, usize)> {
-    let up = type_text.trim().to_ascii_uppercase();
-    let rest = up.strip_prefix("SPARSE(")?;
-    let inner = rest.trim_end_matches(')');
+pub fn sparse_shape_parts(inner: &str) -> Option<(&str, Option<&str>, &str)> {
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    let elem = element_code(parts.first()?)?;
+    let elem = *parts.first()?;
     let (explicit_index, bound_text) = if parts.len() >= 3 {
         (Some(parts[1]), parts[2])
     } else {
         (None, *parts.get(1)?)
     };
+    Some((elem, explicit_index, bound_text))
+}
+
+pub fn sparse_shape(type_text: &str) -> Option<(i32, i32, usize)> {
+    let up = type_text.trim().to_ascii_uppercase();
+    let rest = up.strip_prefix("SPARSE(")?;
+    let inner = rest.trim_end_matches(')');
+    let (elem_text, explicit_index, bound_text) = sparse_shape_parts(inner)?;
+    let elem = element_code(elem_text)?;
     let bound: u64 = bound_text.parse().unwrap_or(0);
     let (index_type, width) = match explicit_index.and_then(sparse_index_kind) {
         Some(kind) => kind,

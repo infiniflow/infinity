@@ -121,8 +121,8 @@ fn lex_quoted_identifier(sql: &str, bytes: &[u8], i: usize, out: &mut Vec<Token>
 
 fn lex_string(sql: &str, bytes: &[u8], i: usize, out: &mut Vec<Token>) -> Result<usize> {
     let len = bytes.len();
-    let start = i + 1;
-    let mut j = start;
+    let mut j = i + 1;
+    let start = j;
     let mut escaped: Option<String> = None;
     let mut seg_start = start;
     loop {

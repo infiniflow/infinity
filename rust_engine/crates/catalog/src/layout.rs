@@ -528,13 +528,7 @@ fn multivector_type_text(column_type: &expression::json::Json, text: String) -> 
             .unwrap_or(8),
         coarse_centroids: value_format::type_info_int(column_type, "coarse_centroids")
             .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or_else(|| {
-                if storage == storage::definition::multivector::MultiVectorStorage::IvfPq {
-                    64
-                } else {
-                    0
-                }
-            }),
+            .unwrap_or_else(|| value_format::multivector_coarse_centroids_default(storage)),
         norms: value_format::type_info_bool(column_type, "norms").unwrap_or(false),
         train_tokens: value_format::type_info_int(column_type, "train_tokens")
             .and_then(|n| u32::try_from(n).ok())
@@ -543,6 +537,16 @@ fn multivector_type_text(column_type: &expression::json::Json, text: String) -> 
     Some(storage::definition::multivector::append_type_suffix(
         &text, codec,
     ))
+}
+
+fn column_default_json(defaults: &[Option<String>], i: usize) -> expression::json::Json {
+    defaults
+        .get(i)
+        .cloned()
+        .flatten()
+        .as_deref()
+        .and_then(default_constant_expr)
+        .unwrap_or_else(|| value_format::constant_expr_json(value_format::literal::NULL, None))
 }
 
 /// The `ConstantExpr::Serialize()` object for an engine default literal
@@ -1148,17 +1152,7 @@ fn write_table_layout_record(
         if t.not_nulls.get(i).copied().unwrap_or(false) {
             value.constraints = vec![1]; // ConstraintType::kNotNull
         }
-        value.default = Some(
-            t.defaults
-                .get(i)
-                .cloned()
-                .flatten()
-                .as_deref()
-                .and_then(default_constant_expr)
-                .unwrap_or_else(|| {
-                    value_format::constant_expr_json(value_format::literal::NULL, None)
-                }),
-        );
+        value.default = Some(column_default_json(&t.defaults, i));
         store.put(
             key::table_column_key(&db_str, &tbl_str, col, ts).as_bytes(),
             &value_format::column_def_bytes(&value),
@@ -1882,17 +1876,7 @@ fn push_column_records(
         if meta.not_nulls.get(i).copied().unwrap_or(false) {
             value.constraints = vec![1]; // ConstraintType::kNotNull
         }
-        value.default = Some(
-            meta.defaults
-                .get(i)
-                .cloned()
-                .flatten()
-                .as_deref()
-                .and_then(default_constant_expr)
-                .unwrap_or_else(|| {
-                    value_format::constant_expr_json(value_format::literal::NULL, None)
-                }),
-        );
+        value.default = Some(column_default_json(&meta.defaults, i));
         batch.push((
             key::table_column_key(db_str, tbl_str, col, ts).into_bytes(),
             Some(value_format::column_def_bytes(&value)),
@@ -2679,17 +2663,8 @@ fn prepare_segment_chunk_prefix(
     // publish is supposed to preserve has already been deleted and the counter
     // falls back to "one past the highest surviving chunk", handing a retired
     // id to the next dump.
-    let next_key = key::catalog_index_segment_tag_key(
-        &set.db_id,
-        &set.table_id,
-        &idx_str,
-        index.segment_id,
-        "next_chunk_id",
-    );
-    let previous_next = store
-        .get(next_key.as_bytes())?
-        .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
-        .unwrap_or(0);
+    let (next_key, previous_next) =
+        segment_next_chunk_state(store, set, &idx_str, index.segment_id)?;
     for (k, _) in store.scan_prefix(format!("{seg_key}|").as_bytes())? {
         store.delete(&k)?;
     }
@@ -2992,6 +2967,26 @@ pub fn append_index_chunk(
 /// the merged chunk joins it. The sources' **files** are not touched - the
 /// reference removes them in `Cleanup` (`CleanChunkIndex`), which is what keeps
 /// a failed merge recoverable.
+fn segment_next_chunk_state(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    idx_str: &str,
+    segment: u32,
+) -> Result<(String, u32)> {
+    let next_key = key::catalog_index_segment_tag_key(
+        &set.db_id,
+        &set.table_id,
+        idx_str,
+        segment,
+        "next_chunk_id",
+    );
+    let previous = store
+        .get(next_key.as_bytes())?
+        .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
+        .unwrap_or(0);
+    Ok((next_key, previous))
+}
+
 pub fn replace_segment_chunks(
     store: &dyn MetaStore,
     set: &SegmentSet,
@@ -3012,17 +3007,7 @@ pub fn replace_segment_chunks(
     // The ids the sources held are **retired**: `GetAndSetNextChunkID` never
     // hands one out twice, so the tag is raised past the highest id this
     // segment has ever seen before the new chunks are appended.
-    let next_key = key::catalog_index_segment_tag_key(
-        &set.db_id,
-        &set.table_id,
-        &idx_str,
-        segment,
-        "next_chunk_id",
-    );
-    let previous_next = store
-        .get(next_key.as_bytes())?
-        .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
-        .unwrap_or(0);
+    let (next_key, previous_next) = segment_next_chunk_state(store, set, &idx_str, segment)?;
     // `AddSegmentIndexID1`: the index/segment pair exists from the moment a
     // chunk does.
     let seg_key = key::catalog_index_segment_key(&set.db_id, &set.table_id, &idx_str, segment);

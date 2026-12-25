@@ -71,53 +71,9 @@ pub enum LogicalType {
 }
 
 impl LogicalType {
-    /// Infallible discriminant -> variant (unknown -> `Invalid`), for callers
-    /// outside this crate that rebuild a `DataType` from the catalog JSON.
-    pub fn from_discriminant(v: i8) -> Self {
-        Self::from_i8(v).unwrap_or(Self::Invalid)
-    }
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Boolean,
-            1 => Self::TinyInt,
-            2 => Self::SmallInt,
-            3 => Self::Integer,
-            4 => Self::BigInt,
-            5 => Self::HugeInt,
-            6 => Self::Decimal,
-            7 => Self::Float,
-            8 => Self::Double,
-            9 => Self::Varchar,
-            10 => Self::Date,
-            11 => Self::Time,
-            12 => Self::DateTime,
-            13 => Self::Timestamp,
-            14 => Self::Interval,
-            15 => Self::Array,
-            16 => Self::Tuple,
-            17 => Self::Point,
-            18 => Self::Line,
-            19 => Self::LineSeg,
-            20 => Self::Box,
-            21 => Self::Circle,
-            22 => Self::Uuid,
-            23 => Self::Embedding,
-            24 => Self::RowId,
-            25 => Self::Mixed,
-            26 => Self::Null,
-            27 => Self::Missing,
-            28 => Self::Tensor,
-            29 => Self::TensorArray,
-            30 => Self::Sparse,
-            31 => Self::EmptyArray,
-            32 => Self::Float16,
-            33 => Self::BFloat16,
-            34 => Self::MultiVector,
-            35 => Self::Json,
-            36 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad LogicalType {v}"))),
-        })
-    }
+    // Infallible discriminant -> variant (unknown -> Invalid).
+    discriminant_ctor!();
+    repr_enum_from!(from_i8, i8, "LogicalType", 0 => Boolean, 1 => TinyInt, 2 => SmallInt, 3 => Integer, 4 => BigInt, 5 => HugeInt, 6 => Decimal, 7 => Float, 8 => Double, 9 => Varchar, 10 => Date, 11 => Time, 12 => DateTime, 13 => Timestamp, 14 => Interval, 15 => Array, 16 => Tuple, 17 => Point, 18 => Line, 19 => LineSeg, 20 => Box, 21 => Circle, 22 => Uuid, 23 => Embedding, 24 => RowId, 25 => Mixed, 26 => Null, 27 => Missing, 28 => Tensor, 29 => TensorArray, 30 => Sparse, 31 => EmptyArray, 32 => Float16, 33 => BFloat16, 34 => MultiVector, 35 => Json, 36 => Invalid);
 }
 
 /// `EmbeddingDataType` (`parser/type/complex/embedding_type.h:33`, `int8_t`).
@@ -138,25 +94,8 @@ pub enum EmbeddingDataType {
 }
 
 impl EmbeddingDataType {
-    pub fn from_discriminant(v: i8) -> Self {
-        Self::from_i8(v).unwrap_or(Self::Invalid)
-    }
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Bit,
-            1 => Self::Int8,
-            2 => Self::Int16,
-            3 => Self::Int32,
-            4 => Self::Int64,
-            5 => Self::Float,
-            6 => Self::Double,
-            7 => Self::UInt8,
-            8 => Self::Float16,
-            9 => Self::BFloat16,
-            10 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad EmbeddingDataType {v}"))),
-        })
-    }
+    discriminant_ctor!();
+    repr_enum_from!(from_i8, i8, "EmbeddingDataType", 0 => Bit, 1 => Int8, 2 => Int16, 3 => Int32, 4 => Int64, 5 => Float, 6 => Double, 7 => UInt8, 8 => Float16, 9 => BFloat16, 10 => Invalid);
 }
 
 /// `SparseStoreType` (`parser/type/info/sparse_info.h:29`, `int8_t`).
@@ -169,17 +108,8 @@ pub enum SparseStoreType {
 }
 
 impl SparseStoreType {
-    pub fn from_discriminant(v: i8) -> Self {
-        Self::from_i8(v).unwrap_or(Self::Invalid)
-    }
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Sort,
-            1 => Self::Sorted,
-            2 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad SparseStoreType {v}"))),
-        })
-    }
+    discriminant_ctor!();
+    repr_enum_from!(from_i8, i8, "SparseStoreType", 0 => Sort, 1 => Sorted, 2 => Invalid);
 }
 
 /// `ConstraintType` (`parser/definition/column_def.h:37`, `char`).
@@ -194,16 +124,7 @@ pub enum ConstraintType {
 }
 
 impl ConstraintType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Null,
-            1 => Self::NotNull,
-            2 => Self::PrimaryKey,
-            3 => Self::Unique,
-            4 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad ConstraintType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "ConstraintType", 0 => Null, 1 => NotNull, 2 => PrimaryKey, 3 => Unique, 4 => Invalid);
 }
 
 /// `LiteralType` (`parser/expr/constant_expr.h:34`, `int32_t`).
@@ -231,29 +152,7 @@ pub enum LiteralType {
 }
 
 impl LiteralType {
-    fn from_i32(v: i32) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Boolean,
-            1 => Self::Double,
-            2 => Self::String,
-            3 => Self::Integer,
-            4 => Self::Null,
-            5 => Self::Date,
-            6 => Self::Time,
-            7 => Self::DateTime,
-            8 => Self::Timestamp,
-            9 => Self::IntegerArray,
-            10 => Self::DoubleArray,
-            11 => Self::SubArrayArray,
-            12 => Self::Interval,
-            13 => Self::LongSparseArray,
-            14 => Self::DoubleSparseArray,
-            15 => Self::EmptyArray,
-            16 => Self::CurlyBracketsArray,
-            17 => Self::Json,
-            _ => return Err(Error::Storage(format!("bad LiteralType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i32, i32, "LiteralType", 0 => Boolean, 1 => Double, 2 => String, 3 => Integer, 4 => Null, 5 => Date, 6 => Time, 7 => DateTime, 8 => Timestamp, 9 => IntegerArray, 10 => DoubleArray, 11 => SubArrayArray, 12 => Interval, 13 => LongSparseArray, 14 => DoubleSparseArray, 15 => EmptyArray, 16 => CurlyBracketsArray, 17 => Json);
 }
 
 // ---------------------------------------------------------------------------

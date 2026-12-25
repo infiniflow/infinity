@@ -665,6 +665,17 @@ impl Default for IvfCentroid {
     }
 }
 
+/// The default `coarse_centroids` for a multi-vector storage codec.
+pub fn multivector_coarse_centroids_default(
+    storage: storage::definition::multivector::MultiVectorStorage,
+) -> u32 {
+    if storage == storage::definition::multivector::MultiVectorStorage::IvfPq {
+        64
+    } else {
+        0
+    }
+}
+
 /// `BMPCompressType` ordinals (`bmp_util.cppm:28-32`).
 pub mod bmp_compress {
     pub const RAW: i64 = 0;

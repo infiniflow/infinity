@@ -1643,13 +1643,7 @@ fn type_text(column: &Json) -> Result<String> {
                             .map(json_int)
                             .and_then(|n| u32::try_from(n).ok())
                             .unwrap_or_else(|| {
-                                if storage
-                                    == storage::definition::multivector::MultiVectorStorage::IvfPq
-                                {
-                                    64
-                                } else {
-                                    0
-                                }
+                                catalog::value_format::multivector_coarse_centroids_default(storage)
                             });
                         let norms = json_get(info, "norms").map(json_bool).unwrap_or(false);
                         let train_tokens = json_get(info, "train_tokens")

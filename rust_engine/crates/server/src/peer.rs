@@ -205,7 +205,7 @@ impl fmt::Display for NodeType {
             Self::Learner => "learner",
             Self::Invalid => "invalid",
         };
-        f.write_str(name)
+        write!(f, "{name}")
     }
 }
 
@@ -626,6 +626,42 @@ struct ReaderInit<'a> {
     now_secs: u64,
 }
 
+macro_rules! node_task_new {
+    ($response:ty) => {
+        pub fn new(
+            node_name: impl Into<String>,
+            node_role: NodeRole,
+            node_ip: impl Into<String>,
+            node_port: i64,
+            txn_ts: i64,
+        ) -> Self {
+            let (node_name, node_role, node_ip, node_port, txn_ts, completion) =
+                peer_task_identity(node_name, node_role, node_ip, node_port, txn_ts);
+            Self {
+                node_name,
+                node_role,
+                node_ip,
+                node_port,
+                txn_ts,
+                completion,
+                response: Mutex::new(<$response>::default()),
+            }
+        }
+    };
+}
+
+macro_rules! node_request {
+    ($ty:ident, $this:ident) => {
+        $ty {
+            node_name: $this.node_name.clone(),
+            node_type: NodeType::from_role($this.node_role),
+            node_ip: $this.node_ip.clone(),
+            node_port: $this.node_port,
+            txn_timestamp: $this.txn_ts,
+        }
+    };
+}
+
 fn peer_task_identity(
     node_name: impl Into<String>,
     node_role: NodeRole,
@@ -644,26 +680,7 @@ fn peer_task_identity(
 }
 
 impl RegisterPeerTask {
-    pub fn new(
-        node_name: impl Into<String>,
-        node_role: NodeRole,
-        node_ip: impl Into<String>,
-        node_port: i64,
-        txn_ts: i64,
-    ) -> Self {
-        let (node_name, node_role, node_ip, node_port, txn_ts, completion) =
-            peer_task_identity(node_name, node_role, node_ip, node_port, txn_ts);
-        Self {
-            node_name,
-            node_role,
-            node_ip,
-            node_port,
-            txn_ts,
-            completion,
-            response: Mutex::new(RegisterResponse::default()),
-        }
-    }
-
+    node_task_new!(RegisterResponse);
     pub fn response(&self) -> RegisterResponse {
         lock(&self.response).clone()
     }
@@ -684,13 +701,7 @@ impl PeerTask for RegisterPeerTask {
     }
 
     fn execute(&self, transport: &dyn PeerTransport) -> Result<(), PeerError> {
-        let request = RegisterRequest {
-            node_name: self.node_name.clone(),
-            node_type: NodeType::from_role(self.node_role),
-            node_ip: self.node_ip.clone(),
-            node_port: self.node_port,
-            txn_timestamp: self.txn_ts,
-        };
+        let request = node_request!(RegisterRequest, self);
         match transport.register(&request) {
             Ok(response) => {
                 self.set_response(response);
@@ -774,26 +785,7 @@ pub struct HeartBeatPeerTask {
 }
 
 impl HeartBeatPeerTask {
-    pub fn new(
-        node_name: impl Into<String>,
-        node_role: NodeRole,
-        node_ip: impl Into<String>,
-        node_port: i64,
-        txn_ts: i64,
-    ) -> Self {
-        let (node_name, node_role, node_ip, node_port, txn_ts, completion) =
-            peer_task_identity(node_name, node_role, node_ip, node_port, txn_ts);
-        Self {
-            node_name,
-            node_role,
-            node_ip,
-            node_port,
-            txn_ts,
-            completion,
-            response: Mutex::new(HeartBeatResponse::default()),
-        }
-    }
-
+    node_task_new!(HeartBeatResponse);
     pub fn response(&self) -> HeartBeatResponse {
         lock(&self.response).clone()
     }
@@ -811,13 +803,7 @@ impl PeerTask for HeartBeatPeerTask {
     }
 
     fn execute(&self, transport: &dyn PeerTransport) -> Result<(), PeerError> {
-        let request = HeartBeatRequest {
-            node_name: self.node_name.clone(),
-            node_type: NodeType::from_role(self.node_role),
-            node_ip: self.node_ip.clone(),
-            node_port: self.node_port,
-            txn_timestamp: self.txn_ts,
-        };
+        let request = node_request!(HeartBeatRequest, self);
         match transport.heartbeat(&request) {
             Ok(mut response) => {
                 // The C++ client drops its own entry from the leader's node list.
@@ -1157,6 +1143,32 @@ impl Default for ClusterManager {
     }
 }
 
+macro_rules! reader_init_ctor {
+    ($name:ident, $role:expr) => {
+        pub fn $name(
+            &self,
+            node_name: &str,
+            node_ip: &str,
+            node_port: i64,
+            leader_ip: &str,
+            leader_port: i64,
+            now_secs: u64,
+        ) -> Result<(), PeerError> {
+            self.init_reader(
+                $role,
+                &ReaderInit {
+                    node_name,
+                    node_ip,
+                    node_port,
+                    leader_ip,
+                    leader_port,
+                    now_secs,
+                },
+            )
+        }
+    };
+}
+
 impl ClusterManager {
     pub fn new() -> Self {
         Self {
@@ -1251,49 +1263,8 @@ impl ClusterManager {
         Ok(())
     }
 
-    pub fn init_as_follower(
-        &self,
-        node_name: &str,
-        node_ip: &str,
-        node_port: i64,
-        leader_ip: &str,
-        leader_port: i64,
-        now_secs: u64,
-    ) -> Result<(), PeerError> {
-        self.init_reader(
-            NodeRole::Follower,
-            &ReaderInit {
-                node_name,
-                node_ip,
-                node_port,
-                leader_ip,
-                leader_port,
-                now_secs,
-            },
-        )
-    }
-
-    pub fn init_as_learner(
-        &self,
-        node_name: &str,
-        node_ip: &str,
-        node_port: i64,
-        leader_ip: &str,
-        leader_port: i64,
-        now_secs: u64,
-    ) -> Result<(), PeerError> {
-        self.init_reader(
-            NodeRole::Learner,
-            &ReaderInit {
-                node_name,
-                node_ip,
-                node_port,
-                leader_ip,
-                leader_port,
-                now_secs,
-            },
-        )
-    }
+    reader_init_ctor!(init_as_follower, NodeRole::Follower);
+    reader_init_ctor!(init_as_learner, NodeRole::Learner);
 
     fn init_reader(&self, role: NodeRole, init: &ReaderInit<'_>) -> Result<(), PeerError> {
         self.init_single(
@@ -1812,6 +1783,34 @@ fn cluster_node_role_any(node_type: NodeType) -> std::result::Result<NodeRole, N
     }
 }
 
+fn resolve_peer_node_role(node_type: NodeType, allow_any: bool) -> Result<NodeRole, String> {
+    let parsed = if allow_any {
+        cluster_node_role_any(node_type)
+    } else {
+        cluster_node_role(node_type)
+    };
+    parsed.map_err(|other| format!("Invalid node type: {other}"))
+}
+
+fn node_from_request(
+    node_role: NodeRole,
+    node_name: &str,
+    node_ip: &str,
+    node_port: i64,
+    txn_ts: i64,
+    now_secs: u64,
+) -> NodeInfo {
+    NodeInfo::new(
+        node_role,
+        NodeStatus::Alive,
+        node_name,
+        node_ip,
+        node_port,
+        txn_ts,
+        now_secs,
+    )
+}
+
 pub struct PeerServerThriftService {
     cluster: Arc<ClusterManager>,
     log_sink: Arc<dyn LogSyncSink>,
@@ -1833,19 +1832,18 @@ impl PeerServerThriftService {
             response.error_msg = "Attempt to register with a non-leader node".to_string();
             return response;
         }
-        let node_role = match cluster_node_role(request.node_type) {
+        let node_role = match resolve_peer_node_role(request.node_type, false) {
             Ok(role) => role,
-            Err(other) => {
+            Err(msg) => {
                 response.error_code = error_code::INVALID_NODE_ROLE;
-                response.error_msg = format!("Invalid node type: {other}");
+                response.error_msg = msg;
                 return response;
             }
         };
-        let node = NodeInfo::new(
+        let node = node_from_request(
             node_role,
-            NodeStatus::Alive,
-            request.node_name.clone(),
-            request.node_ip.clone(),
+            &request.node_name,
+            &request.node_ip,
             request.node_port,
             request.txn_timestamp,
             now_secs,
@@ -1897,19 +1895,18 @@ impl PeerServerThriftService {
             );
             return response;
         }
-        let node_role = match cluster_node_role_any(request.node_type) {
+        let node_role = match resolve_peer_node_role(request.node_type, true) {
             Ok(role) => role,
-            Err(other) => {
+            Err(msg) => {
                 response.error_code = error_code::INVALID_NODE_ROLE;
-                response.error_msg = format!("Invalid node type: {other}");
+                response.error_msg = msg;
                 return response;
             }
         };
-        let node = NodeInfo::new(
+        let node = node_from_request(
             node_role,
-            NodeStatus::Alive,
-            request.node_name.clone(),
-            request.node_ip.clone(),
+            &request.node_name,
+            &request.node_ip,
             request.node_port,
             request.txn_timestamp,
             now_secs,

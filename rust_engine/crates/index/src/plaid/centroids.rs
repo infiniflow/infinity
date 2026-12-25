@@ -75,14 +75,7 @@ pub fn kmeans_l2(
 
     let mut partition_id = vec![0u32; training_num];
     let mut previous_total = f32::MAX;
-    let threads = std::env::var("INF_KMEANS_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        });
+    let threads = super::plaid_kmeans_threads();
     for _ in 0..iteration_max {
         // Assign every training vector to its nearest centroid.
         //
@@ -538,10 +531,13 @@ impl PlaidGlobalCentroids {
     /// C++: `PlaidGlobalCentroids::Save` / `SaveToPtr`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&self.embedding_dimension.to_le_bytes());
-        out.extend_from_slice(&self.nbits.to_le_bytes());
-        out.extend_from_slice(&self.n_centroids.to_le_bytes());
-        out.push(u8::from(self.quantizer.is_some()));
+        super::push_plaid_centroid_header(
+            &mut out,
+            self.embedding_dimension,
+            self.nbits,
+            self.n_centroids,
+            self.quantizer.is_some(),
+        );
         for v in &self.centroids_data {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -563,12 +559,8 @@ impl PlaidGlobalCentroids {
     ) -> Result<(Self, usize)> {
         let mut this = Self::new(embedding_dimension, nbits, colbertsar_mode)?;
         let mut at = 0usize;
-        let read_u32 = |at: &mut usize| -> Result<u32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?;
-            *at += 4;
-            Ok(u32::from_le_bytes(v.try_into().unwrap()))
+        let read_u32 = |at: &mut usize| {
+            super::read_u32_le_at(bytes, at, "PlaidGlobalCentroids::Load: truncated")
         };
         let stored_dim = read_u32(&mut at)?;
         let stored_nbits = read_u32(&mut at)?;

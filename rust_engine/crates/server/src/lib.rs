@@ -45,7 +45,7 @@ mod generated {
 }
 pub use generated::volo_gen;
 
-use executor::blocks::value_shape::parse_sparse_literal;
+use executor::blocks::value_shape::{parse_sparse_literal, sparse_shape_parts};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -2575,19 +2575,11 @@ dispatch_named_arm!(dispatch_snapshot, name, reader, engine, {
 
 /// The `ElementType` name the engine expects inside `EMBEDDING(<elem>,<dim>)`.
 fn element_type_name(elem: i32) -> &'static str {
-    match elem {
-        0 => "BIT",
-        1 => "UINT8",
-        2 => "INT8",
-        3 => "INT16",
-        4 => "INT32",
-        5 => "INT64",
-        6 => "FLOAT",
-        7 => "FLOAT64",
-        8 => "FLOAT16",
-        9 => "BFLOAT16",
-        _ => "FLOAT",
-    }
+    const NAMES: [&str; 10] = [
+        "BIT", "UINT8", "INT8", "INT16", "INT32", "INT64", "FLOAT", "FLOAT64", "FLOAT16",
+        "BFLOAT16",
+    ];
+    NAMES.get(elem as usize).copied().unwrap_or("FLOAT")
 }
 
 const LOGIC_TYPE_NAMES: [(&str, &str); 24] = [
@@ -2875,14 +2867,24 @@ pub async fn connect(addr: &str, client_version: i64) -> Result<CommonResponse> 
     .await
 }
 
-/// A client-side `Disconnect` for the given session.
-pub async fn disconnect(addr: &str, session_id: i64) -> Result<CommonResponse> {
+/// A client-side `CommonRequest` call that reads a `CommonResponse` reply.
+async fn call_common_response(
+    addr: &str,
+    method: &'static str,
+    seq: i32,
+    session_id: i64,
+) -> Result<CommonResponse> {
     call_once(
         addr,
-        move |buf| write_common_call(buf, "Disconnect", 2, session_id),
+        move |buf| write_common_call(buf, method, seq, session_id),
         read_connect_reply,
     )
     .await
+}
+
+/// A client-side `Disconnect` for the given session.
+pub async fn disconnect(addr: &str, session_id: i64) -> Result<CommonResponse> {
+    call_common_response(addr, "Disconnect", 2, session_id).await
 }
 
 /// A client-side `ShowCurrentNode`.
@@ -3096,13 +3098,8 @@ fn sparse_info(type_text: &str) -> Option<(i64, i32, i32)> {
         return None;
     }
     let inner = up.split_once('(')?.1.trim_end_matches(')');
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    let elem = (*parts.first()?).to_string();
-    let (explicit_index, bound_text) = if parts.len() >= 3 {
-        (Some(parts[1]), parts[2])
-    } else {
-        (None, *parts.get(1)?)
-    };
+    let (elem, explicit_index, bound_text) = sparse_shape_parts(inner)?;
+    let elem = elem.to_string();
     let bound: u64 = bound_text.parse().unwrap_or(0);
     let derived_index = if bound <= 127 {
         2 // ElementInt8
@@ -5195,8 +5192,7 @@ fn read_cast_pexpr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
 fn logic_type_name(logic: i32) -> String {
     LOGIC_TYPE_NAMES
         .get(logic as usize)
-        .map_or("Varchar", |&(name, _)| name)
-        .to_string()
+        .map_or_else(|| "Varchar".to_string(), |&(name, _)| name.to_string())
 }
 
 fn read_search_expr(ip: &mut TwIn<&mut impl Read>) -> Result<Option<SearchClause>> {
@@ -6404,7 +6400,7 @@ fn read_select_field(
     match f.id {
         Some(1..=3) => read_select_basic_field(ip, f, r),
         Some(4 | 5 | 8 | 12) => read_select_projection_field(ip, f, r, bad),
-        Some(6 | 7 | 9) => read_select_filter_field(ip, f, r, bad),
+        Some(6 | 7 | 9) => read_select_filter_field(ip, r, f, bad),
         Some(10 | 11 | 13) => read_select_scalar_field(ip, f, r),
         _ => {
             ip.skip(f.field_type)?;
@@ -6477,8 +6473,8 @@ fn read_group_by_exprs(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<ExprAst>> {
 
 fn read_select_filter_field(
     ip: &mut TwIn<&mut impl Read>,
-    f: &TFieldIdentifier,
     r: &mut SelectReq,
+    f: &TFieldIdentifier,
     bad: &mut Vec<String>,
 ) -> Result<()> {
     match (f.id, f.field_type) {
@@ -8713,3 +8709,23 @@ fn read_import_option(ip: &mut TwIn<&mut impl Read>, args: &mut ImportArgs) -> R
 #[allow(clippy::disallowed_methods)]
 #[path = "lib_tests_ut.rs"]
 mod tests;
+
+/// Opens a fresh temporary engine for a wire-protocol harness binary.
+pub async fn open_temp_engine(tag: &str) -> executor::Engine {
+    let dir = std::env::temp_dir().join(format!("infinity-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    executor::Engine::open_async(&dir, Default::default())
+        .await
+        .expect("open engine")
+}
+
+/// The two-column, two-row selection both emit harnesses encode.
+pub fn select_wire_fixture() -> (Vec<String>, Vec<Vec<String>>) {
+    (
+        vec!["id".to_string(), "name".to_string()],
+        vec![
+            vec!["1".to_string(), "a".to_string()],
+            vec!["2".to_string(), "NULL".to_string()],
+        ],
+    )
+}

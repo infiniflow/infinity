@@ -241,6 +241,16 @@ pub struct PlaidIndex {
     colbertsar_mode: bool,
 }
 
+fn resolved_centroid(cid: u32, map: Option<&[u32]>) -> Option<usize> {
+    match map {
+        Some(map) => match map.get(cid as usize) {
+            Some(&i) if i != u32::MAX => Some(i as usize),
+            _ => None,
+        },
+        None => Some(cid as usize),
+    }
+}
+
 impl PlaidIndex {
     /// C++: `PlaidIndex(start_segment_offset, embedding_dimension, nbits,
     /// n_centroids, colbertsar_mode)`.
@@ -315,11 +325,13 @@ impl PlaidIndex {
     /// (`n` f32) and, when present, `PlaidQuantizer::Save`.
     pub fn save_plaid_centroids(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&self.embedding_dimension.to_le_bytes());
-        out.extend_from_slice(&self.nbits.to_le_bytes());
-        out.extend_from_slice(&self.n_centroids.to_le_bytes());
-        // C++ `bool`, one byte.
-        out.push(u8::from(self.quantizer.is_some()));
+        super::push_plaid_centroid_header(
+            &mut out,
+            self.embedding_dimension,
+            self.nbits,
+            self.n_centroids,
+            self.quantizer.is_some(),
+        );
         for value in self.centroids_data() {
             out.extend_from_slice(&value.to_le_bytes());
         }
@@ -718,14 +730,7 @@ impl PlaidIndex {
         }
         self.compute_centroid_norms();
 
-        let threads = std::env::var("INF_KMEANS_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            });
+        let threads = super::plaid_kmeans_threads();
         let batch_size = batch_size.max(1) as usize;
         // Working copies: the kernels read plain slices instead of going through
         // `MappedSlice` per element, and one batch's buffers are reused by every
@@ -1207,12 +1212,8 @@ impl PlaidIndex {
             for q in 0..n_query_tokens {
                 let mut best = f32::MIN;
                 for &cid in doc_centroid_ids {
-                    let at = match map {
-                        Some(map) => match map.get(cid as usize) {
-                            Some(&i) if i != u32::MAX => i as usize,
-                            _ => continue,
-                        },
-                        None => cid as usize,
+                    let Some(at) = resolved_centroid(cid, map) else {
+                        continue;
                     };
                     best = best.max(scores[at * stride + q]);
                 }
@@ -1224,12 +1225,8 @@ impl PlaidIndex {
         }
         let mut acc = [f32x8::splat(f32::MIN); MAX_LANES];
         for &cid in doc_centroid_ids {
-            let at = match map {
-                Some(map) => match map.get(cid as usize) {
-                    Some(&i) if i != u32::MAX => i as usize,
-                    _ => continue,
-                },
-                None => cid as usize,
+            let Some(at) = resolved_centroid(cid, map) else {
+                continue;
             };
             let row = &scores[at * stride..(at + 1) * stride];
             for (lane, chunk) in acc.iter_mut().zip(row.as_chunks::<8>().0) {
@@ -1576,6 +1573,23 @@ impl PlaidIndex {
             .expect("unmetered PLAID Gather search does not reject allocations")
     }
 
+    fn search_query_ready(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        reject_empty_tokens: bool,
+    ) -> Option<usize> {
+        if self.n_docs == 0 || self.n_centroids == 0 || (reject_empty_tokens && n_query_tokens == 0)
+        {
+            return None;
+        }
+        let dim = self.embedding_dimension as usize;
+        if query.len() < n_query_tokens.saturating_mul(dim) {
+            return None;
+        }
+        Some(dim)
+    }
+
     /// Gather-based PLAID search: routes each query token to its top `n_ivf_probe`
     /// centroids (by inner product), accumulates coarse document scores directly
     /// from those centroids' IVF posting lists (honouring `bitmask`), and either
@@ -1589,13 +1603,9 @@ impl PlaidIndex {
         config: PlaidGatherConfig,
         reserve: impl Fn(usize) -> Result<()>,
     ) -> Result<PlaidQueryResult> {
-        if self.n_docs == 0 || self.n_centroids == 0 || n_query_tokens == 0 {
+        let Some(dim) = self.search_query_ready(query, n_query_tokens, true) else {
             return Ok(PlaidQueryResult::default());
-        }
-        let dim = self.embedding_dimension as usize;
-        if query.len() < n_query_tokens.saturating_mul(dim) {
-            return Ok(PlaidQueryResult::default());
-        }
+        };
 
         // Per-token top-k centroids by inner product, computed in centroid blocks
         // so a large K never materialises an `n_query_tokens * K` score matrix.
@@ -1722,13 +1732,9 @@ impl PlaidIndex {
         n_full_scores: usize,
         reserve: impl Fn(usize) -> Result<()>,
     ) -> Result<PlaidQueryResult> {
-        if self.n_docs == 0 || self.n_centroids == 0 {
+        let Some(_dim) = self.search_query_ready(query, n_query_tokens, false) else {
             return Ok(PlaidQueryResult::default());
-        }
-        let dim = self.embedding_dimension as usize;
-        if query.len() < n_query_tokens.saturating_mul(dim) {
-            return Ok(PlaidQueryResult::default());
-        }
+        };
         if self.n_centroids > self.centroid_batch_size {
             return self.search_batched(
                 query,
@@ -2323,13 +2329,15 @@ impl PlaidIndex {
     pub fn write_to<W: std::io::Write + ?Sized>(&self, w: &mut W) -> std::io::Result<()> {
         /// Little-endian `u32`s, one write per run rather than one per value:
         /// a `centroid_ids` run is `n_total_embeddings` long.
-        fn write_u32s<W: std::io::Write + ?Sized>(
+        fn write_le_chunks<W: std::io::Write + ?Sized>(
             w: &mut W,
-            values: &[u32],
+            values: impl IntoIterator<Item = [u8; 4]>,
+            len: usize,
         ) -> std::io::Result<()> {
             let mut chunk = Vec::with_capacity(16 * 1024);
-            for value in values {
-                chunk.extend_from_slice(&value.to_le_bytes());
+            let _ = len;
+            for bytes in values {
+                chunk.extend_from_slice(&bytes);
                 if chunk.len() >= 16 * 1024 {
                     w.write_all(&chunk)?;
                     chunk.clear();
@@ -2337,19 +2345,17 @@ impl PlaidIndex {
             }
             w.write_all(&chunk)
         }
+        fn write_u32s<W: std::io::Write + ?Sized>(
+            w: &mut W,
+            values: &[u32],
+        ) -> std::io::Result<()> {
+            write_le_chunks(w, values.iter().map(|v| v.to_le_bytes()), values.len())
+        }
         fn write_f32s<W: std::io::Write + ?Sized>(
             w: &mut W,
             values: &[f32],
         ) -> std::io::Result<()> {
-            let mut chunk = Vec::with_capacity(16 * 1024);
-            for value in values {
-                chunk.extend_from_slice(&value.to_le_bytes());
-                if chunk.len() >= 16 * 1024 {
-                    w.write_all(&chunk)?;
-                    chunk.clear();
-                }
-            }
-            w.write_all(&chunk)
+            write_le_chunks(w, values.iter().map(|v| v.to_le_bytes()), values.len())
         }
 
         let format_version: u32 = u32::from(self.colbertsar_mode) + 1;
@@ -2442,13 +2448,8 @@ impl PlaidIndex {
         mapped: Option<&common::ByteBacking>,
     ) -> Result<(Self, usize)> {
         let mut at = 0usize;
-        let read_u32 = |at: &mut usize| -> Result<u32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("PlaidIndex::Load: truncated".into()))?;
-            *at += 4;
-            Ok(u32::from_le_bytes(v.try_into().unwrap()))
-        };
+        let read_u32 =
+            |at: &mut usize| super::read_u32_le_at(bytes, at, "PlaidIndex::Load: truncated");
         let format_version = read_u32(&mut at)?;
         let stored_start = read_u32(&mut at)?;
         let stored_dim = read_u32(&mut at)?;

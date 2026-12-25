@@ -249,8 +249,8 @@ impl QueryNode {
             // An `OR` is either all negations (rewritten to `not (and ...)`) or
             // all positives; mixing them is invalid, as in the reference.
             QueryNode::Or(children) => {
-                let mut or_list: Vec<QueryNode> = Vec::new();
-                let mut not_list: Vec<QueryNode> = Vec::new();
+                let (mut or_list, mut not_list): (Vec<QueryNode>, Vec<QueryNode>) =
+                    (Vec::new(), Vec::new());
                 for child in children {
                     let child = QueryNode::optimize_child(child)?;
                     match child {
@@ -626,26 +626,32 @@ impl MinimumShouldMatchIterator {
     }
 }
 
-impl DocIterator for MinimumShouldMatchIterator {
-    fn next(&mut self, doc_id: u64) -> bool {
-        while self.index < self.hits.len() && self.hits[self.index].0 < doc_id {
-            self.index += 1;
-        }
-        match self.hits.get(self.index) {
-            Some(hit) => {
-                self.doc_id = hit.0;
-                true
+macro_rules! single_hit_doc_iterator_methods {
+    () => {
+        fn next(&mut self, doc_id: u64) -> bool {
+            while self.index < self.hits.len() && self.hits[self.index].0 < doc_id {
+                self.index += 1;
             }
-            None => {
-                self.doc_id = INVALID_DOC_ID;
-                false
+            match self.hits.get(self.index) {
+                Some(hit) => {
+                    self.doc_id = hit.0;
+                    true
+                }
+                None => {
+                    self.doc_id = INVALID_DOC_ID;
+                    false
+                }
             }
         }
-    }
 
-    fn doc_id(&self) -> u64 {
-        self.doc_id
-    }
+        fn doc_id(&self) -> u64 {
+            self.doc_id
+        }
+    };
+}
+
+impl DocIterator for MinimumShouldMatchIterator {
+    single_hit_doc_iterator_methods!();
 
     fn iterator_type(&self) -> DocIteratorType {
         DocIteratorType::MinimumShouldMatchIterator
@@ -698,25 +704,7 @@ impl BmwIterator {
 }
 
 impl DocIterator for BmwIterator {
-    fn next(&mut self, doc_id: u64) -> bool {
-        while self.index < self.hits.len() && self.hits[self.index].0 < doc_id {
-            self.index += 1;
-        }
-        match self.hits.get(self.index) {
-            Some(hit) => {
-                self.doc_id = hit.0;
-                true
-            }
-            None => {
-                self.doc_id = INVALID_DOC_ID;
-                false
-            }
-        }
-    }
-
-    fn doc_id(&self) -> u64 {
-        self.doc_id
-    }
+    single_hit_doc_iterator_methods!();
 
     fn iterator_type(&self) -> DocIteratorType {
         DocIteratorType::BmwIterator
@@ -735,6 +723,14 @@ impl DocIterator for BmwIterator {
 /// `kBM25K1` / `kBM25B` (`bm25_ranker_impl.cpp:25-34`). Each iterator carries
 /// its own copy so `bm25_param_k1` / `bm25_param_b` can override them
 /// (`bound_select_statement_impl.cpp:239-252`).
+fn bm25_avg_len(total_len: u64, n_docs: usize) -> f64 {
+    if n_docs == 0 {
+        1.0
+    } else {
+        (total_len as f64 / n_docs as f64).max(1e-9)
+    }
+}
+
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
@@ -942,13 +938,12 @@ impl PhrasePostings {
     }
 
     pub fn positions(&self, at: usize) -> &[u32] {
-        match self.docs.get(at) {
-            Some((_, start, count)) => self
-                .positions
-                .get(*start as usize..(*start + *count) as usize)
-                .unwrap_or(&[]),
-            None => &[],
-        }
+        let Some((_, start, count)) = self.docs.get(at) else {
+            return &[];
+        };
+        let lo = *start as usize;
+        let hi = lo + *count as usize;
+        self.positions.get(lo..hi).unwrap_or(&[])
     }
 }
 
@@ -989,6 +984,7 @@ impl PhraseDocIterator {
         delta: f64,
     ) -> Self {
         let cursors = vec![0; postings.len()];
+        let avg_len = bm25_avg_len(total_len, n_docs);
         Self {
             terms,
             postings,
@@ -1000,11 +996,7 @@ impl PhraseDocIterator {
             slop,
             doc_lens,
             n_docs,
-            avg_len: if n_docs == 0 {
-                1.0
-            } else {
-                (total_len as f64 / n_docs as f64).max(1e-9)
-            },
+            avg_len,
             weight,
             delta,
             k1: K1,
@@ -1269,17 +1261,23 @@ pub struct AndIterator {
     doc_id: u64,
 }
 
-impl AndIterator {
-    pub fn new(children: Vec<Box<dyn DocIterator>>) -> Self {
-        Self {
-            children,
-            doc_id: INVALID_DOC_ID,
+macro_rules! multi_child_iterator_methods {
+    () => {
+        pub fn new(children: Vec<Box<dyn DocIterator>>) -> Self {
+            Self {
+                children,
+                doc_id: INVALID_DOC_ID,
+            }
         }
-    }
 
-    pub fn children(&self) -> &[Box<dyn DocIterator>] {
-        &self.children
-    }
+        pub fn children(&self) -> &[Box<dyn DocIterator>] {
+            &self.children
+        }
+    };
+}
+
+impl AndIterator {
+    multi_child_iterator_methods!();
 }
 
 impl DocIterator for AndIterator {
@@ -1429,16 +1427,7 @@ pub struct AndNotIterator {
 }
 
 impl AndNotIterator {
-    pub fn new(children: Vec<Box<dyn DocIterator>>) -> Self {
-        Self {
-            children,
-            doc_id: INVALID_DOC_ID,
-        }
-    }
-
-    pub fn children(&self) -> &[Box<dyn DocIterator>] {
-        &self.children
-    }
+    multi_child_iterator_methods!();
 }
 
 impl DocIterator for AndNotIterator {

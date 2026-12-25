@@ -17,7 +17,6 @@
 //!   cargo run -q -p infinity-server --bin handle-update < call.bin > reply.bin
 use std::io::Write;
 
-use executor::Engine;
 use server::{read_update_call, write_reply_common, CommonResponse};
 
 fn main() {
@@ -25,11 +24,7 @@ fn main() {
 }
 
 async fn run() {
-    let dir = std::env::temp_dir().join(format!("infinity-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let engine = Engine::open_async(&dir, Default::default())
-        .await
-        .expect("open engine");
+    let engine = server::open_temp_engine("update").await;
     let (seq, req) = read_update_call(&mut std::io::stdin()).expect("decode Update call");
     let t = &req.table_name;
     let _ = engine

@@ -48,9 +48,10 @@ pub enum FieldType {
 
 impl FieldType {
     pub fn width(self) -> usize {
-        match self {
-            FieldType::U32 => 4,
-            FieldType::U16 => 2,
+        if self == FieldType::U32 {
+            4
+        } else {
+            2
         }
     }
 }
@@ -144,9 +145,10 @@ impl Row {
     }
 
     fn write_u16(&mut self, at: usize, value: u16) {
-        match &mut self.slots {
-            RowData::U16(v) => v[at] = value,
-            RowData::U32(_) => panic!("push_back_u16 on a u32 row"),
+        if let RowData::U16(v) = &mut self.slots {
+            v[at] = value;
+        } else {
+            panic!("push_back_u16 on a u32 row");
         }
     }
 }
@@ -281,10 +283,10 @@ impl PostingBuffer {
     }
 
     pub fn row_u16(&self, row: usize) -> &[u16] {
-        match &self.rows[row].slots {
-            RowData::U16(v) => v.get(..usize::from(self.size)).expect("row fits capacity"),
-            RowData::U32(_) => panic!("row_u16 on a u32 row"),
-        }
+        let RowData::U16(v) = &self.rows[row].slots else {
+            panic!("row_u16 on a u32 row");
+        };
+        v.get(..usize::from(self.size)).expect("row fits capacity")
     }
 
     pub fn get_size_in_bytes(&self) -> usize {
@@ -653,7 +655,7 @@ impl ReaderState {
     }
 
     /// `PostingByteSliceReader::Decode<u16>`: `None` is the C++ `false`.
-    pub fn decode_u16(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u16>> {
+    pub fn decode_u16(&mut self, count: usize, slice: &PostingByteSlice) -> Option<Vec<u16>> {
         let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
             let buffer_size = slice.buffer_size();
@@ -1081,7 +1083,7 @@ impl SkipListReader {
                     let Some(bm) = state.decode_u32(slice, decode_count) else {
                         return false;
                     };
-                    let Some(pct) = state.decode_u16(slice, decode_count) else {
+                    let Some(pct) = state.decode_u16(decode_count, slice) else {
                         return false;
                     };
                     out.block_max_tf = bm;
@@ -1209,10 +1211,8 @@ impl SkipListReader {
     }
 
     pub fn get_last_key_in_buffer(&self) -> u32 {
-        Self::extend_last(
-            self.current_doc_id,
-            &self.doc_id_buffer[self.current_cursor..self.num_in_buffer],
-        )
+        let slice = &self.doc_id_buffer[self.current_cursor..self.num_in_buffer];
+        Self::extend_last(self.current_doc_id, slice)
     }
 
     pub fn get_skipped_item_count(&self) -> i32 {

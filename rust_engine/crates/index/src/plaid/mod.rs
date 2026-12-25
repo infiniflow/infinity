@@ -30,3 +30,42 @@ pub use merger::{
     PlaidMergeSizeInfo,
 };
 pub use quantizer::PlaidQuantizer;
+
+/// Reads one little-endian `u32` from a sectioned buffer, advancing `at`.
+pub(crate) fn read_u32_le_at(
+    bytes: &[u8],
+    at: &mut usize,
+    truncated: &str,
+) -> ::common::Result<u32> {
+    let v = bytes
+        .get(*at..*at + 4)
+        .ok_or_else(|| ::common::Error::Invalid(truncated.into()))?;
+    *at += 4;
+    Ok(u32::from_le_bytes(v.try_into().unwrap()))
+}
+
+/// Pushes the shared PLAID centroid header fields.
+pub(crate) fn push_plaid_centroid_header(
+    out: &mut Vec<u8>,
+    embedding_dimension: u32,
+    nbits: u32,
+    n_centroids: u32,
+    has_quantizer: bool,
+) {
+    out.extend_from_slice(&embedding_dimension.to_le_bytes());
+    out.extend_from_slice(&nbits.to_le_bytes());
+    out.extend_from_slice(&n_centroids.to_le_bytes());
+    out.push(u8::from(has_quantizer));
+}
+
+/// Worker count for the parallel PLAID k-means.
+pub(crate) fn plaid_kmeans_threads() -> usize {
+    std::env::var("INF_KMEANS_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+}

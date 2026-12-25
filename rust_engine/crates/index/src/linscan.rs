@@ -158,13 +158,8 @@ impl LinScan {
     /// C++: `LinScan::Load` (`ReadAdv`'s duplicate/ordering checks included).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut at = 0usize;
-        let read_u32 = |at: &mut usize| -> Result<u32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
-            *at += 4;
-            Ok(u32::from_le_bytes(v.try_into().unwrap()))
-        };
+        let read_u32 =
+            |at: &mut usize| crate::plaid::read_u32_le_at(bytes, at, "LinScan: truncated");
         let read_u64 = |at: &mut usize| -> Result<u64> {
             let v = bytes
                 .get(*at..*at + 8)

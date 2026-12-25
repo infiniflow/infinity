@@ -45,22 +45,7 @@ pub enum IndexType {
 }
 
 impl IndexType {
-    fn from_i32(v: i32) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Ivf,
-            1 => Self::Hnsw,
-            2 => Self::Bmp,
-            3 => Self::FullText,
-            4 => Self::Secondary,
-            5 => Self::SecondaryFunctional,
-            6 => Self::Emvb,
-            7 => Self::Plaid,
-            8 => Self::Smve,
-            9 => Self::Invalid,
-            10 => Self::DiskAnn,
-            _ => return Err(Error::Storage(format!("bad IndexType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i32, i32, "IndexType", 0 => Ivf, 1 => Hnsw, 2 => Bmp, 3 => FullText, 4 => Secondary, 5 => SecondaryFunctional, 6 => Emvb, 7 => Plaid, 8 => Smve, 9 => Invalid, 10 => DiskAnn);
 }
 
 /// `MetricType` (`storage/definition/index_base.cppm:32`, `int8_t`).
@@ -74,15 +59,7 @@ pub enum MetricType {
 }
 
 impl MetricType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Cosine,
-            1 => Self::InnerProduct,
-            2 => Self::L2,
-            3 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad MetricType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "MetricType", 0 => Cosine, 1 => InnerProduct, 2 => L2, 3 => Invalid);
 }
 
 /// `HnswEncodeType` (`storage/definition/index_hnsw.cppm:28`).
@@ -96,15 +73,7 @@ pub enum HnswEncodeType {
 }
 
 impl HnswEncodeType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Plain,
-            1 => Self::Lvq,
-            2 => Self::Rabitq,
-            3 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad HnswEncodeType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "HnswEncodeType", 0 => Plain, 1 => Lvq, 2 => Rabitq, 3 => Invalid);
 }
 
 /// `HnswBuildType` (`storage/definition/index_hnsw.cppm:39`).
@@ -117,14 +86,7 @@ pub enum HnswBuildType {
 }
 
 impl HnswBuildType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Plain,
-            1 => Self::Lsg,
-            2 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad HnswBuildType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "HnswBuildType", 0 => Plain, 1 => Lsg, 2 => Invalid);
 }
 
 /// `IndexIVFStorageOption::Type` (`storage/definition/index_ivf.cppm:39`, `i8`).
@@ -137,14 +99,7 @@ pub enum IvfStorageType {
 }
 
 impl IvfStorageType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Plain,
-            1 => Self::ScalarQuantization,
-            2 => Self::ProductQuantization,
-            _ => return Err(Error::Storage(format!("bad IVF storage type {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "IVF storage type", 0 => Plain, 1 => ScalarQuantization, 2 => ProductQuantization);
 }
 
 /// The base every index shares (`IndexBase::WriteAdv`).

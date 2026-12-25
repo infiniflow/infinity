@@ -303,6 +303,30 @@ fn cmp_operand_m(
     }
 }
 
+pub(crate) fn render_is_null(
+    e: &ExprAst,
+    neg: bool,
+    render: &dyn Fn(&ExprAst) -> String,
+) -> String {
+    explain_format!("{} IS {}NULL", render(e), if neg { "NOT " } else { "" })
+}
+
+pub(crate) fn render_regex_call(
+    args: &[ExprAst],
+    annotate: &dyn Fn(&str) -> String,
+    fallback: &dyn Fn(&ExprAst) -> String,
+) -> String {
+    let col = match &args[0] {
+        ExprAst::Column(c) => annotate(c),
+        other => fallback(other),
+    };
+    let pat = match &args[1] {
+        ExprAst::Literal(Literal::Str(s)) => explain_format!("{s}"),
+        other => fallback(other),
+    };
+    explain_format!("{col} regex {pat}")
+}
+
 pub(crate) fn render_pred_m(p: &Predicate, ids: &HashMap<String, usize>, logical: bool) -> String {
     match p {
         Predicate::Cmp(a, op, b) => explain_format!(
@@ -318,11 +342,7 @@ pub(crate) fn render_pred_m(p: &Predicate, ids: &HashMap<String, usize>, logical
             wrap_bool_operand(b, render_pred_m(b, ids, logical))
         ),
         Predicate::Not(a) => explain_format!("NOT({})", render_pred_m(a, ids, logical)),
-        Predicate::IsNull(e, neg) => explain_format!(
-            "{} IS {}NULL",
-            render_expr_m(e, ids, logical),
-            if *neg { "NOT " } else { "" }
-        ),
+        Predicate::IsNull(e, neg) => render_is_null(e, *neg, &|e| render_expr_m(e, ids, logical)),
         Predicate::IsTrue(ExprAst::Func { name, args })
             if name.eq_ignore_ascii_case("regex") && args.len() == 2 =>
         {
@@ -1545,15 +1565,7 @@ fn idx_pred(
         Predicate::IsTrue(ExprAst::Func { name, args })
             if name.eq_ignore_ascii_case("regex") && args.len() == 2 =>
         {
-            let col = match &args[0] {
-                ExprAst::Column(c) => ann(c),
-                other => render_expr(other, &HashMap::new()),
-            };
-            let pat = match &args[1] {
-                ExprAst::Literal(Literal::Str(s)) => explain_format!("{s}"),
-                other => render_expr(other, &HashMap::new()),
-            };
-            explain_format!("{col} regex {pat}")
+            render_regex_call(args, ann, &|e| render_expr(e, &HashMap::new()))
         }
         Predicate::IsTrue(e) => {
             if let ExprAst::Func { args, .. } = e {

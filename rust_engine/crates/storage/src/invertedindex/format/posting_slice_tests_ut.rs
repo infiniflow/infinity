@@ -232,7 +232,7 @@ fn posting_byte_slice_test1() {
         Some(vec![1, 2])
     );
     assert_eq!(
-        reader.decode_u16(&slice, MAX_DOC_PER_RECORD),
+        reader.decode_u16(MAX_DOC_PER_RECORD, &slice),
         Some(vec![2, 3])
     );
 }
@@ -275,7 +275,7 @@ fn posting_byte_slice_test3() {
     let mut payload = Vec::new();
     for _ in 0..3 {
         buffer.extend(reader.decode_u32(&slice, decode_len).unwrap());
-        payload.extend(reader.decode_u16(&slice, decode_len).unwrap());
+        payload.extend(reader.decode_u16(decode_len, &slice).unwrap());
     }
     for i in 0..count {
         assert_eq!(i, buffer[i as usize]);
@@ -360,14 +360,14 @@ fn posting_byte_slice_reader_test2() {
         let doc = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
         assert_eq!(flush_size, doc.len());
         assert_eq!((block * flush_size + 4) as u32, doc[4]);
-        let payload = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
+        let payload = reader.decode_u16(MAX_DOC_PER_RECORD, &slice).unwrap();
         assert_eq!(flush_size, payload.len());
         assert_eq!(((block * flush_size + 4) * 2) as u16, payload[4]);
     }
     let doc = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
     assert_eq!(3, doc.len());
     assert_eq!(32, doc[2]);
-    let payload = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
+    let payload = reader.decode_u16(MAX_DOC_PER_RECORD, &slice).unwrap();
     assert_eq!(3, payload.len());
     assert_eq!(64, payload[2]);
 }
@@ -384,7 +384,7 @@ fn check_decode(doc_count: usize, flush_count: usize) {
         let docs = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
         assert_eq!(docs.len(), flush_count);
         doc_buffer.extend(docs);
-        let payloads = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
+        let payloads = reader.decode_u16(MAX_DOC_PER_RECORD, &slice).unwrap();
         assert_eq!(payloads.len(), flush_count);
         payload_buffer.extend(payloads);
         i += 1;
@@ -393,12 +393,12 @@ fn check_decode(doc_count: usize, flush_count: usize) {
         let docs = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
         assert_eq!(docs.len(), doc_count % flush_count);
         doc_buffer.extend(docs);
-        let payloads = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
+        let payloads = reader.decode_u16(MAX_DOC_PER_RECORD, &slice).unwrap();
         assert_eq!(payloads.len(), doc_count % flush_count);
         payload_buffer.extend(payloads);
     }
     assert!(reader.decode_u32(&slice, MAX_DOC_PER_RECORD).is_none());
-    assert!(reader.decode_u16(&slice, MAX_DOC_PER_RECORD).is_none());
+    assert!(reader.decode_u16(MAX_DOC_PER_RECORD, &slice).is_none());
 
     assert_eq!(doc_buffer, doc_id);
     assert_eq!(payload_buffer, payload);

@@ -17,7 +17,7 @@
 //!   cargo run -q -p infinity-server --bin handle-delete < call.bin > reply.bin
 use std::io::Write;
 
-use executor::{Engine, QueryResult};
+use executor::QueryResult;
 use server::{read_delete_call, write_delete_response};
 
 fn main() {
@@ -25,11 +25,7 @@ fn main() {
 }
 
 async fn run() {
-    let dir = std::env::temp_dir().join(format!("infinity-delete-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let engine = Engine::open_async(&dir, Default::default())
-        .await
-        .expect("open engine");
+    let engine = server::open_temp_engine("delete").await;
     let (seq, req) = read_delete_call(&mut std::io::stdin()).expect("decode Delete call");
     let t = &req.table_name;
     let _ = engine

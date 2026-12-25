@@ -346,9 +346,9 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMap<K, V> {
 
     fn empty() -> Self {
         Self {
-            read_map: RwLock::new(Arc::new(BTreeMap::new())),
-            dirty_map: Mutex::new(BTreeMap::new()),
             miss_time: Mutex::new(0),
+            dirty_map: Mutex::new(BTreeMap::new()),
+            read_map: RwLock::new(Arc::new(BTreeMap::new())),
             deleted_values: Mutex::new(Vec::new()),
             deleted_maps: Mutex::new(Vec::new()),
         }
@@ -374,12 +374,12 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMap<K, V> {
         if total < 100 || *miss < total * 3 {
             return Some(out);
         }
-        let published = dirty.clone();
+        let published = Arc::new(dirty.clone());
         drop(miss);
         drop(dirty);
         let old = {
             let mut read = self.read_map.write().unwrap();
-            std::mem::replace(&mut *read, Arc::new(published))
+            std::mem::replace(&mut *read, published)
         };
         self.deleted_maps.lock().unwrap().push(RcuMapDeleted {
             _map: old,

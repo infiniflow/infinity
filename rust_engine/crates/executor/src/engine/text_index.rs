@@ -16,6 +16,16 @@ use super::*;
 use crate::engine::pg_compat::materialization;
 use storage::invertedindex::chunk_manifest::ChunkManifest;
 
+fn emit_term_payload(
+    term: &str,
+    hits: &[storage::invertedindex::disk_segment_reader::PostingEntry],
+    table: &std::collections::BTreeMap<u64, u16>,
+    emit: &mut storage::invertedindex::disk_segment_reader::TermSink<'_>,
+) {
+    let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
+    emit(term, hits, &payload);
+}
+
 /// Sorts a posting list by row id and collapses repeated rows, keeping the
 /// **first** entry of each row. An UPDATE appends the rewritten row's terms
 /// without removing the old entry (the old one must keep counting toward `df`
@@ -601,8 +611,7 @@ impl MemoryIndexer {
             None,
             &mut |emit| {
                 self.for_each_tail_term(|term, hits, table| {
-                    let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
-                    emit(term, hits, &payload);
+                    emit_term_payload(term, hits, table, emit);
                 });
             },
         )
@@ -991,13 +1000,11 @@ impl MemoryIndexer {
             &mut |emit| {
                 if realtime {
                     self.for_each_tail_term(|term, hits, table| {
-                        let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
-                        emit(term, hits, &payload);
+                        emit_term_payload(term, hits, table, emit);
                     });
                 } else {
                     self.for_each_merged_term(|term, hits, table| {
-                        let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
-                        emit(term, hits, &payload);
+                        emit_term_payload(term, hits, table, emit);
                     });
                 }
             },
@@ -1522,13 +1529,11 @@ impl SealJob {
             &mut |emit| {
                 if realtime {
                     mem.for_each_tail_term(|term, hits, table| {
-                        let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
-                        emit(term, hits, &payload);
+                        emit_term_payload(term, hits, table, emit);
                     });
                 } else {
                     mem.for_each_merged_term(|term, hits, table| {
-                        let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
-                        emit(term, hits, &payload);
+                        emit_term_payload(term, hits, table, emit);
                     });
                 }
             },

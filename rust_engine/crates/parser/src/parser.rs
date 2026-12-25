@@ -2059,15 +2059,7 @@ impl Parser {
     fn atom_aggregate_expr(&mut self, s: String) -> Result<ExprAst> {
         let agg = self.aggregate_name(s)?;
         let star = agg.args.is_empty() && agg.arg_exprs.is_empty();
-        let args: Vec<ExprAst> = agg
-            .args
-            .iter()
-            .zip(agg.arg_exprs.iter())
-            .map(|(text, expr)| match expr {
-                Some(e) => e.clone(),
-                None => ExprAst::Column(text.clone()),
-            })
-            .collect();
+        let args = aggregate_arg_exprs(&agg.args, &agg.arg_exprs);
         Ok(ExprAst::Agg {
             func: agg.func,
             args,
@@ -2203,18 +2195,7 @@ impl Parser {
 
     fn parse_search_query_clause(&mut self, out: &mut SearchClause) -> Result<()> {
         self.advance();
-        self.expect(Token::LParen)?;
-        let column = match self.expr()? {
-            ExprAst::Column(c) => c,
-            ExprAst::Literal(Literal::Str(s)) => s,
-            _ => return self.err("expected query text"),
-        };
-        let mut args = Vec::new();
-        while self.peek() == &Token::Comma {
-            self.advance();
-            args.push(self.expr()?);
-        }
-        self.expect(Token::RParen)?;
+        let (column, args, _) = self.parse_search_match_parens("query text", false)?;
         out.matches.push(MatchClause {
             kind: "QUERY".into(),
             column,
@@ -2224,20 +2205,24 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_search_match_clause(&mut self, out: &mut SearchClause) -> Result<()> {
-        self.expect_kw("MATCH")?;
-        let kind = self.expect_ident()?.to_ascii_uppercase();
+    fn parse_search_match_parens(
+        &mut self,
+        label: &str,
+        allow_filter: bool,
+    ) -> Result<(String, Vec<ExprAst>, Option<Predicate>)> {
         self.expect(Token::LParen)?;
         let column = match self.expr()? {
             ExprAst::Column(c) => c,
             ExprAst::Literal(Literal::Str(s)) => s,
-            _ => return self.err("expected match column"),
+            _ => return self.err(&format!("expected {label}")),
         };
         let mut args = Vec::new();
         let mut filter = None;
         while self.peek() == &Token::Comma {
             self.advance();
-            if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("WHERE")) {
+            if allow_filter
+                && matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("WHERE"))
+            {
                 self.advance();
                 filter = Some(self.predicate()?);
                 break;
@@ -2245,6 +2230,13 @@ impl Parser {
             args.push(self.expr()?);
         }
         self.expect(Token::RParen)?;
+        Ok((column, args, filter))
+    }
+
+    fn parse_search_match_clause(&mut self, out: &mut SearchClause) -> Result<()> {
+        self.expect_kw("MATCH")?;
+        let kind = self.expect_ident()?.to_ascii_uppercase();
+        let (column, args, filter) = self.parse_search_match_parens("match column", true)?;
         Self::validate_search_match_args(&kind, &args)?;
         out.matches.push(MatchClause {
             kind,
@@ -3049,15 +3041,7 @@ fn select_item_to_expr(item: &SelectItem) -> Option<ExprAst> {
         // column named `(c1Add1)`.
         SelectItem::Aggregate(a) => Some(ExprAst::Agg {
             func: a.func,
-            args: a
-                .args
-                .iter()
-                .zip(a.arg_exprs.iter())
-                .map(|(text, expr)| match expr {
-                    Some(e) => e.clone(),
-                    None => ExprAst::Column(text.clone()),
-                })
-                .collect(),
+            args: aggregate_arg_exprs(&a.args, &a.arg_exprs),
             distinct: a.distinct,
             star: a.args.is_empty() && a.arg_exprs.is_empty(),
         }),
@@ -3594,6 +3578,16 @@ fn unqualified(name: &str) -> String {
 
 fn is_agg_name(name: &str) -> bool {
     agg_func(name).is_some()
+}
+
+fn aggregate_arg_exprs(args: &[String], arg_exprs: &[Option<ExprAst>]) -> Vec<ExprAst> {
+    args.iter()
+        .zip(arg_exprs.iter())
+        .map(|(text, expr)| match expr {
+            Some(e) => e.clone(),
+            None => ExprAst::Column(text.clone()),
+        })
+        .collect()
 }
 
 fn agg_func(name: &str) -> Option<AggFunc> {

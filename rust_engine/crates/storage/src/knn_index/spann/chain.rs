@@ -38,7 +38,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common::RowMask;
-use index::spann::search::{self, SearchSet};
+use index::spann::search::SearchSet;
 use index::spann::{Member, Options, PartitionKey, SpannError, ROOT_KEY};
 use index::vector::Metric;
 
@@ -387,6 +387,13 @@ impl ChunkChain {
     /// the failure a truncated delta produces (an edge into a page no chunk
     /// holds), which is the one the publisher has to refuse.
     pub fn dangling(&self) -> Vec<PartitionKey> {
+        let mut out = self.dangling_children();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn dangling_children(&self) -> Vec<PartitionKey> {
         let mut out = Vec::new();
         for (key, _) in &self.owners {
             let Some(meta) = self.meta(*key) else {
@@ -398,8 +405,6 @@ impl ChunkChain {
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
         out
     }
 
@@ -424,16 +429,7 @@ impl ChunkChain {
         // Every edge, from every node the chain can reach or name, must land on
         // some layer: an edge to a missing key is what a truncated delta looks
         // like.
-        for (key, _) in &self.owners {
-            let Some(meta) = self.meta(*key) else {
-                continue;
-            };
-            for child in meta.children {
-                if self.owner(child).is_none() {
-                    out.dangling.push(child);
-                }
-            }
-        }
+        out.dangling.extend(self.dangling_children());
         out.dangling.sort_unstable();
         out.dangling.dedup();
         out
@@ -472,65 +468,28 @@ impl ChunkChain {
             return SearchSet::new(1, 0);
         }
         let metric = self.metric();
-        let prepared = if metric == Metric::Cos {
-            index::vector::cosine_unit(q)
-        } else {
-            std::borrow::Cow::Borrowed(q)
-        };
-        let q = prepared.as_ref();
-        let q_norm = search::query_metric_norm(q, metric);
         let budget = beam.unwrap_or(self.beam).max(1);
-        let mut set = SearchSet::with_default_capacity(k);
-        let mut queue: std::collections::BinaryHeap<search::Candidate> =
-            std::collections::BinaryHeap::new();
-        queue.push(search::Candidate {
-            bound: 0.0,
-            lower: f32::NEG_INFINITY,
-            key: u64::from(self.root),
-        });
-        let mut scanned = 0usize;
-        while let Some(node) = queue.pop() {
-            if let Some(kth) = set.kth_upper() {
-                if !search::score_can_beat(node.lower, kth) {
-                    continue;
+        index::spann::best_first_search(
+            q,
+            k,
+            budget,
+            allowed,
+            metric,
+            u64::from(self.root),
+            |key| self.meta(key).map(|meta| meta.level <= 1),
+            |key, set| match self.owner(key) {
+                Some(layer) => self.layers[layer].scan_leaf_into(key, q, allowed, set),
+                None => 0,
+            },
+            |key, emit| {
+                for child in self.children(key) {
+                    if let Some(centroid) = self.centroid(child) {
+                        let radius = self.meta(child).map(|meta| meta.radius).unwrap_or(0.0);
+                        emit(child, &centroid, radius);
+                    }
                 }
-            }
-            let key = node.key as PartitionKey;
-            let Some(meta) = self.meta(key) else {
-                continue;
-            };
-            if meta.level <= 1 {
-                // The budget is checked **before** the scan, so `beam = 1`
-                // scans exactly one leaf. Only a leaf that admits at least one
-                // row is charged: a leaf the mask rejects cannot contribute, and
-                // charging it made a selective filter come back short.
-                if scanned >= budget {
-                    break;
-                }
-                let admitted = match self.owner(key) {
-                    Some(layer) => self.layers[layer].scan_leaf_into(key, q, allowed, &mut set),
-                    None => 0,
-                };
-                if admitted > 0 || allowed.is_none() {
-                    scanned += 1;
-                }
-                continue;
-            }
-            for child in meta.children {
-                let Some(centroid) = self.centroid(child) else {
-                    continue;
-                };
-                let radius = self.meta(child).map(|meta| meta.radius).unwrap_or(0.0);
-                let priority = search::partition_priority(q, &centroid, metric);
-                let lower = search::partition_score_lower(q, q_norm, &centroid, radius, metric);
-                queue.push(search::Candidate {
-                    bound: priority,
-                    lower,
-                    key: u64::from(child),
-                });
-            }
-        }
-        set
+            },
+        )
     }
 }
 impl index::spann::page_tree::PageSource for ChunkChain {

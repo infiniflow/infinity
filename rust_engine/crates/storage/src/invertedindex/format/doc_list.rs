@@ -489,7 +489,7 @@ impl InMemDocListDecoder {
         let Some(buffer) = &self.doc_list_buffer else {
             return false;
         };
-        match self.doc_list_reader.decode_u16(buffer, MAX_DOC_PER_RECORD) {
+        match self.doc_list_reader.decode_u16(MAX_DOC_PER_RECORD, buffer) {
             Some(values) => {
                 payload.clear();
                 payload.extend_from_slice(&values);

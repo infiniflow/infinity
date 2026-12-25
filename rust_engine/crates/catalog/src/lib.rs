@@ -1344,13 +1344,13 @@ impl Catalog {
             self.create_table_typed_resolved(
                 &qualified,
                 existing.as_ref(),
-                true,
                 columns,
                 defaults,
                 not_nulls,
                 types,
                 comments,
                 sparse_stores,
+                true,
             )
         }
     );
@@ -1377,13 +1377,13 @@ impl Catalog {
         self.create_table_typed_resolved(
             name,
             existing,
-            true,
             columns,
             defaults,
             not_nulls,
             types,
             comments,
             sparse_stores,
+            true,
         )
     }
 
@@ -1394,13 +1394,13 @@ impl Catalog {
         &self,
         name: &str,
         existing: Option<&TableMeta>,
-        resolved: bool,
         columns: &[String],
         defaults: &[Option<String>],
         not_nulls: &[bool],
         types: &[String],
         comments: &[Option<String>],
         sparse_stores: &[Option<SparseStore>],
+        resolved: bool,
     ) -> Result<TableMeta> {
         let _ddl = self.begin_ddl();
         // The `CREATE TABLE … PROPERTIES (bloom_filter_columns = …)` flag is
@@ -1727,12 +1727,16 @@ impl Catalog {
 
     /// Runs `f` on the cached `TableMeta` for `name` without cloning the
     /// whole metadata struct (column lists, types, indexes).
+    fn captures_ddl(&self) -> bool {
+        THREAD_DDL_DEPTH.with(|d| d.get() > 0)
+    }
+
     pub fn with_cached_table<R>(
         &self,
         name: &str,
         f: impl FnOnce(&TableMeta) -> R,
     ) -> Result<Option<R>> {
-        if THREAD_DDL_DEPTH.with(|d| d.get() > 0) {
+        if self.captures_ddl() {
             return Ok(self.get_table_by_name_uncached(name)?.as_ref().map(f));
         }
         let epoch = self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst);
@@ -1755,7 +1759,7 @@ impl Catalog {
         // transaction's own uncommitted DDL, so a cached record would answer
         // from before that DDL. Captures are DDL-only and short, so they simply
         // bypass the cache.
-        if THREAD_DDL_DEPTH.with(|d| d.get() > 0) {
+        if self.captures_ddl() {
             return self.get_table_by_name_uncached(name);
         }
         let epoch = self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst);

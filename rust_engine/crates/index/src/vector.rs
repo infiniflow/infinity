@@ -107,7 +107,7 @@ impl FlatIndex {
     pub fn new(dims: usize) -> Self {
         Self {
             dims,
-            data: Vec::new(),
+            data: Default::default(),
         }
     }
 
@@ -973,6 +973,45 @@ impl FlatLayer {
 }
 
 /// Approximate kNN via a multi-layer navigable graph.
+pub(crate) fn with_locked_neighbors<R>(
+    links: &[Vec<std::sync::RwLock<Vec<u32>>>],
+    layer: usize,
+    node: usize,
+    f: impl FnOnce(&[u32]) -> R,
+) -> R {
+    match links.get(layer).and_then(|l| l.get(node)) {
+        Some(cell) => {
+            let list = cell.read().unwrap_or_else(|e| e.into_inner());
+            f(&list)
+        }
+        None => f(&[]),
+    }
+}
+
+pub(crate) fn neighbor_candidates(
+    target: usize,
+    node: usize,
+    list: &mut Vec<u32>,
+    max_m: usize,
+    mut distance: impl FnMut(usize, usize) -> f32,
+) -> Option<Vec<(f32, usize)>> {
+    if list.len() < max_m {
+        list.push(node as u32);
+        return None;
+    }
+    let mut cands: Vec<(f32, usize)> = Vec::with_capacity(list.len() + 1);
+    cands.push((distance(target, node), node));
+    for &nb in list.iter() {
+        let nb = nb as usize;
+        cands.push((distance(target, nb), nb));
+    }
+    Some(cands)
+}
+
+pub(crate) fn candidate_within(d: f32, worst: f32, len: usize, ef: usize) -> bool {
+    len < ef || d <= worst
+}
+
 pub struct HnswIndex {
     dims: usize,
     m: usize,
@@ -1239,13 +1278,7 @@ impl HnswIndex {
         // The building graph keeps its neighbour lists as `u32` behind a lock;
         // only this path needs a contiguous copy, and it is never the one a
         // loaded index takes (`flat_links` is, above).
-        match self.links.get(layer).and_then(|l| l.get(node)) {
-            Some(cell) => {
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                f(&list)
-            }
-            None => f(&[]),
-        }
+        with_locked_neighbors(&self.links, layer, node, f)
     }
 
     /// The stored (decompressed) vector of `node`.
@@ -1608,6 +1641,10 @@ impl HnswIndex {
         self.flat_links = GraphLinks::Owned(Vec::new());
     }
 
+    fn decompressed_vectors(&self) -> Vec<Vec<f32>> {
+        (0..self.len()).map(|i| self.store.decompress(i)).collect()
+    }
+
     /// C++ `KnnHnsw::CompressToLVQ`: re-encode the stored vectors with an LVQ
     /// store trained on them, keeping the graph and labels unchanged.
     ///
@@ -1618,7 +1655,7 @@ impl HnswIndex {
         if matches!(self.store, Store::SparseIp { .. }) {
             return;
         }
-        let vectors: Vec<Vec<f32>> = (0..self.len()).map(|i| self.store.decompress(i)).collect();
+        let vectors = self.decompressed_vectors();
         let metric = crate::lvq::Metric::from(self.store.metric());
         let mut store =
             crate::lvq::LvqStore::new(self.dims, metric, metric == crate::lvq::Metric::Cos);
@@ -1635,7 +1672,7 @@ impl HnswIndex {
         if matches!(self.store, Store::Rabitq(_) | Store::SparseIp { .. }) {
             return;
         }
-        let vectors: Vec<Vec<f32>> = (0..self.len()).map(|i| self.store.decompress(i)).collect();
+        let vectors = self.decompressed_vectors();
         let metric = crate::rabitq::Metric::from(self.store.metric());
         let mut store = crate::rabitq::RabitqStore::new(self.dims, metric, 0x5EED);
         store.build(&vectors);
@@ -1906,16 +1943,11 @@ impl HnswIndex {
         let mut list = self.links[layer][target]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if list.len() < max_m {
-            list.push(node as u32);
+        let Some(cands) = neighbor_candidates(target, node, &mut list, max_m, |a, b| {
+            self.distance_nodes(a, b)
+        }) else {
             return;
-        }
-        let mut cands: Vec<(f32, usize)> = Vec::with_capacity(list.len() + 1);
-        cands.push((self.distance_nodes(target, node), node));
-        for &nb in list.iter() {
-            let nb = nb as usize;
-            cands.push((self.distance_nodes(target, nb), nb));
-        }
+        };
         let kept = self.select_neighbors_heuristic(&cands, max_m);
         // Rewrite in place: `ensure` reserved `2M`/`M` slots, so replacing the
         // vector (as the reference's in-slab write does not) would throw that
@@ -2220,41 +2252,44 @@ impl HnswIndex {
                 return cur;
             }
             loop {
-                let mut changed = false;
-                if let Some(list) = self.flat_links.get(layer, cur) {
-                    for &nb in list.iter().rev() {
-                        let nb = nb as usize;
-                        let d = self.distance_query(q, self_id, nb);
-                        if d < cur_d {
-                            cur = nb;
-                            cur_d = d;
-                            changed = true;
-                        }
-                    }
-                }
+                let changed = match self.flat_links.get(layer, cur) {
+                    Some(list) => self.tighten_nearest(q, self_id, list, &mut cur, &mut cur_d),
+                    None => false,
+                };
                 if !changed {
                     return cur;
                 }
             }
         }
         loop {
-            let mut changed = false;
-            if let Some(cell) = self.links.get(layer).and_then(|l| l.get(cur)) {
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                for &nb in list.iter().rev() {
-                    let nb = nb as usize;
-                    let d = self.distance_query(q, self_id, nb);
-                    if d < cur_d {
-                        cur = nb;
-                        cur_d = d;
-                        changed = true;
-                    }
-                }
-            }
+            let changed = with_locked_neighbors(&self.links, layer, cur, |list| {
+                self.tighten_nearest(q, self_id, list, &mut cur, &mut cur_d)
+            });
             if !changed {
                 return cur;
             }
         }
+    }
+
+    fn tighten_nearest(
+        &self,
+        q: &HnswQuery<'_>,
+        self_id: Option<usize>,
+        list: &[u32],
+        cur: &mut usize,
+        cur_d: &mut f32,
+    ) -> bool {
+        let mut changed = false;
+        for &nb in list.iter().rev() {
+            let nb = nb as usize;
+            let d = self.distance_query(q, self_id, nb);
+            if d < *cur_d {
+                *cur = nb;
+                *cur_d = d;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn search_layer(
@@ -2383,7 +2418,7 @@ impl HnswIndex {
                 }
                 let d = self.distance_query(q, self_id, nb);
                 let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
-                if result.len() < ef || d <= worst {
+                if candidate_within(d, worst, result.len(), ef) {
                     candidate.push(Reverse(Cand(d, nb)));
                     if allowed(nb) {
                         // `HeapResultHandler::AddResult`: replace the root when

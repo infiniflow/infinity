@@ -114,6 +114,68 @@ macro_rules! spann_search_methods {
     };
 }
 
+/// Best-first SPANN traversal shared by the in-memory tree and chunk chains.
+#[allow(clippy::too_many_arguments)]
+pub fn best_first_search(
+    q: &[f32],
+    k: usize,
+    budget: usize,
+    allowed: Option<&RowMask>,
+    metric: Metric,
+    root_key: u64,
+    mut node_is_leaf: impl FnMut(PartitionKey) -> Option<bool>,
+    mut scan_leaf: impl FnMut(PartitionKey, &mut SearchSet) -> usize,
+    mut for_each_child: impl FnMut(PartitionKey, &mut dyn FnMut(PartitionKey, &[f32], f32)),
+) -> SearchSet {
+    let prepared = if metric == Metric::Cos {
+        crate::vector::cosine_unit(q)
+    } else {
+        std::borrow::Cow::Borrowed(q)
+    };
+    let q = prepared.as_ref();
+    let q_norm = search::query_metric_norm(q, metric);
+    let mut set = SearchSet::with_default_capacity(k);
+    let mut queue: std::collections::BinaryHeap<search::Candidate> =
+        std::collections::BinaryHeap::new();
+    queue.push(search::Candidate {
+        bound: 0.0,
+        lower: f32::NEG_INFINITY,
+        key: root_key,
+    });
+    let mut scanned = 0usize;
+    while let Some(node) = queue.pop() {
+        if let Some(kth) = set.kth_upper() {
+            if !search::score_can_beat(node.lower, kth) {
+                continue;
+            }
+        }
+        let key = node.key as PartitionKey;
+        let Some(is_leaf) = node_is_leaf(key) else {
+            continue;
+        };
+        if is_leaf {
+            if scanned >= budget {
+                break;
+            }
+            let admitted = scan_leaf(key, &mut set);
+            if admitted > 0 || allowed.is_none() {
+                scanned += 1;
+            }
+            continue;
+        }
+        for_each_child(key, &mut |child, centroid, radius| {
+            let priority = search::partition_priority(q, centroid, metric);
+            let lower = search::partition_score_lower(q, q_norm, centroid, radius, metric);
+            queue.push(search::Candidate {
+                bound: priority,
+                lower,
+                key: u64::from(child),
+            });
+        });
+    }
+    set
+}
+
 /// Partition identifier. `u32` because the metadata table is 64 B per partition
 /// and the root is fixed at 0.
 pub type PartitionKey = u32;
@@ -483,84 +545,38 @@ impl SpannIndex {
         if k == 0 || q.len() != self.dim {
             return SearchSet::new(1, 0);
         }
-        let Some(root) = self.store.partition(self.store.root()) else {
+        let root = self.store.root();
+        if self.store.partition(root).is_none() {
             return SearchSet::new(1, 0);
-        };
+        }
         let metric = self.opts.metric;
-        let prepared = if metric == Metric::Cos {
-            crate::vector::cosine_unit(q)
-        } else {
-            std::borrow::Cow::Borrowed(q)
-        };
-        let q = prepared.as_ref();
-        let q_norm = search::query_metric_norm(q, metric);
-        // `beam` is the leaf-scan budget (`cspann`'s `beamSize`): how many
-        // partitions a query may probe, *not* how wide each level is. A tree that
-        // grows by 2-way splits ends up ~log2(rows/CAP) levels deep - height 9 at
-        // 100k x 1536d - and a per-level width of 32 reaches the leaves with
-        // 32 / 2^height of the space, measured at 0.23 recall. Best-first spends
-        // the same budget on the most promising partitions wherever they sit.
         let budget = beam.unwrap_or(self.opts.base_beam).max(1);
-        let mut set = SearchSet::with_default_capacity(k);
-        let mut queue: std::collections::BinaryHeap<search::Candidate> =
-            std::collections::BinaryHeap::new();
-        queue.push(search::Candidate {
-            bound: 0.0,
-            lower: f32::NEG_INFINITY,
-            key: root.key as u64,
-        });
-        let mut scanned = 0usize;
-        while let Some(node) = queue.pop() {
-            // Radius pruning skips a subtree whose *every* row is worse than
-            // the incumbent k-th upper bound. `node.lower` is already a valid
-            // lower bound in the pending metric's score units.
-            if let Some(kth) = set.kth_upper() {
-                if !search::score_can_beat(node.lower, kth) {
-                    continue;
-                }
-            }
-            let Some(part) = self.store.partition(node.key as PartitionKey) else {
-                continue;
-            };
-            if part.is_leaf() {
-                // The budget is checked **before** the scan, so `beam = 1` scans
-                // exactly one leaf. Only a leaf that admits at least one row is
-                // charged; a leaf the mask rejects cannot contribute, and
-                // charging it made a selective filter spend its budget on
-                // partitions that add nothing and answer short.
-                //
-                // The admitted count comes from `search_into`, not from the
-                // growth of `set`: the set prunes at its capacity, so a
-                // replacement leaves its length unchanged although the leaf did
-                // admit rows.
-                // `beam` is a work bound for every query, not only a filtered
-                // one: `allowed` is `None` when there is no mask, and gating
-                // the check on it turned an unfiltered SPANN search into a
-                // full leaf scan (`nprobe`/`beam` had no effect).
-                if scanned >= budget {
-                    break;
-                }
+        best_first_search(
+            q,
+            k,
+            budget,
+            allowed,
+            metric,
+            root as u64,
+            |key| self.store.partition(key).map(|part| part.is_leaf()),
+            |key, set| {
+                let Some(part) = self.store.partition(key) else {
+                    return 0;
+                };
                 let query = part.make_query(&self.rotation, q);
-                let admitted = part.search_into(&query, q, metric, &mut set, allowed);
-                if admitted > 0 || allowed.is_none() {
-                    scanned += 1;
-                }
-            } else {
+                part.search_into(&query, q, metric, set, allowed)
+            },
+            |key, emit| {
+                let Some(part) = self.store.partition(key) else {
+                    return;
+                };
                 for child in &part.children {
                     if let Some(c) = self.store.partition(*child) {
-                        let priority = search::partition_priority(q, &c.centroid, metric);
-                        let lower =
-                            search::partition_score_lower(q, q_norm, &c.centroid, c.radius, metric);
-                        queue.push(search::Candidate {
-                            bound: priority,
-                            lower,
-                            key: *child as u64,
-                        });
+                        emit(*child, c.centroid.as_slice(), c.radius);
                     }
                 }
-            }
-        }
-        set
+            },
+        )
     }
 
     /// The statement path: `ef` is the candidate budget the executor asks for.
