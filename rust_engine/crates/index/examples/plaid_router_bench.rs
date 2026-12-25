@@ -361,13 +361,11 @@ fn bench_search_sweeps(index: &PlaidIndex, query: &[f32], per_row: usize, mask: 
     // Sweeping the probe count separates the two: the intercept is the router.
     let run = |probe: usize, n_doc: usize, n_full: usize| {
         for _ in 0..2 {
-            let _ =
-                index.search_with_bitmask(query, per_row, 10, &mask, probe, -0.1, n_doc, n_full);
+            let _ = index.search_with_bitmask(query, per_row, 10, mask, probe, -0.1, n_doc, n_full);
         }
         let t = Instant::now();
         for _ in 0..e2e_reps {
-            let _ =
-                index.search_with_bitmask(query, per_row, 10, &mask, probe, -0.1, n_doc, n_full);
+            let _ = index.search_with_bitmask(query, per_row, 10, mask, probe, -0.1, n_doc, n_full);
         }
         t.elapsed().as_secs_f64() * 1000.0 / e2e_reps as f64
     };
@@ -838,7 +836,7 @@ fn bench_recall(rows: usize, per_row: usize, dim: usize, index: &PlaidIndex, mas
         for (qi, want) in truth.iter().enumerate() {
             let q = query_of(qi);
             let t = Instant::now();
-            let r = index.search_with_bitmask(&q, per_row, 10, &mask, nprobe, 0.0, n_doc, n_full);
+            let r = index.search_with_bitmask(&q, per_row, 10, mask, nprobe, 0.0, n_doc, n_full);
             ms += t.elapsed().as_secs_f64() * 1000.0;
             hit += want.iter().filter(|w| r.ids.contains(w)).count() as f64 / want.len() as f64;
         }
@@ -869,12 +867,12 @@ fn bench_recall(rows: usize, per_row: usize, dim: usize, index: &PlaidIndex, mas
     // asserts. If this fails too, the answer is about the pipeline, not the
     // noise or the approximation.
     let exact_q = &flat[..per_row * dim];
-    let exact = index.search_with_bitmask(exact_q, per_row, 10, &mask, 8, 0.0, 1000, 100);
+    let exact = index.search_with_bitmask(exact_q, per_row, 10, mask, 8, 0.0, 1000, 100);
     println!(
         "  doc 0's own tokens -> {:?} (want 0..{DUPLICATE_GROUP})",
         exact.ids
     );
-    let noisy = index.search_with_bitmask(&q, per_row, 10, &mask, 8, 0.0, 1000, 100);
+    let noisy = index.search_with_bitmask(&q, per_row, 10, mask, 8, 0.0, 1000, 100);
     let mut got: Vec<(f32, u32)> = noisy.ids.iter().map(|&d| (true_score(d), d)).collect();
     got.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!(

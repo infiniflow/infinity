@@ -660,8 +660,8 @@ impl Column {
             Column::Uuid(c) => c
                 .get(row)
                 .map(|v| v.iter().map(|b| format!("{b:02x}")).collect::<String>()),
-            Column::Embedding(c) => c.get(row).map(|v| render_value_list(&v)),
-            Column::Array(c) => c.get(row).map(|v| render_value_list(&v)),
+            Column::Embedding(c) => c.get(row).map(|v| render_value_list(v)),
+            Column::Array(c) => c.get(row).map(|v| render_value_list(v)),
             Column::Mixed(c) => c.get(row).map(|v| v.text()),
             Column::Json(c) => c.get(row).map(|v| v.compact()),
             Column::RowId(c) => c

@@ -1779,6 +1779,13 @@ fn project_aggregate_items(
     Ok((plan, names))
 }
 
+type ProjectionPlan = (
+    LogicalPlan,
+    Vec<String>,
+    Option<(usize, Vec<String>)>,
+    HashMap<String, usize>,
+);
+
 fn plan_select_projection(
     items: &[SelectItem],
     schema: &[String],
@@ -1786,12 +1793,7 @@ fn plan_select_projection(
     mut plan: LogicalPlan,
     order_by: &[OrderKey],
     is_star: bool,
-) -> Result<(
-    LogicalPlan,
-    Vec<String>,
-    Option<(usize, Vec<String>)>,
-    HashMap<String, usize>,
-)> {
+) -> Result<ProjectionPlan> {
     let mut exprs = Vec::new();
     let mut names = Vec::new();
     let mut qualified_order = HashMap::new();

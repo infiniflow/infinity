@@ -1074,7 +1074,7 @@ fn decimal_text(value: i128, scale: i64) -> String {
     )
 }
 
-/// `fmt_num` of the insert path: whole numbers lose their `.0`.
+// `fmt_num` of the insert path: whole numbers lose their `.0`.
 
 /// `TensorType` / `MultiVectorType` rows as `[[..],[..]]`
 /// (`TensorType::Tensor2String`), which is what the insert path stores.

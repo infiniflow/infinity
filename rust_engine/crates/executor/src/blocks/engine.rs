@@ -43,6 +43,11 @@ pub(crate) type DecodedRows = Vec<(usize, Vec<Value>)>;
 /// Same as [`BlockRows`], with the cells already decoded to `Value`.
 pub(crate) type BlockValueRows = (Vec<String>, DecodedRows);
 
+type EncodedColumnSlots = (Vec<Option<Vec<u8>>>, Vec<u8>);
+type TypedRowValues = std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>;
+type BmpRemapRequest = (String, u64, u32, Vec<(u32, std::path::PathBuf)>);
+type PlaidTailDocs = Vec<(u64, Vec<Vec<f32>>)>;
+
 /// A row predicate: `true` keeps the row.
 ///
 /// `Sync` because the read that takes it is an `async fn`: when its future has
@@ -123,7 +128,7 @@ fn encode_column_slots<S: CellSource>(
     codec: storage::definition::multivector::MultiVectorCodec,
     codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
     row_count: usize,
-) -> Result<(Vec<Option<Vec<u8>>>, Vec<u8>)> {
+) -> Result<EncodedColumnSlots> {
     let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(row_count);
     // Self-outlining columns build their own outline; the generic packer
     // produces one for varchar/json.
@@ -178,7 +183,7 @@ fn encode_cell_slot<S: CellSource>(
         if let Some(value) = rows.varchar(row, col) {
             // JSON has the same ambiguity: the JSON scalar `null` is a value,
             // only a missing cell is SQL NULL.
-            return Ok(crate::blocks::encode_json_cell(value)?);
+            return crate::blocks::encode_json_cell(value);
         }
     }
     // An embedding the append buffer kept typed: written from the `f32`s.
@@ -1068,7 +1073,7 @@ pub(crate) struct WalkCursor {
 #[derive(Default)]
 struct ChunkPublishOutputs {
     published: Vec<IndexSegment>,
-    bmp_remap_requests: Vec<(String, u64, u32, Vec<(u32, std::path::PathBuf)>)>,
+    bmp_remap_requests: Vec<BmpRemapRequest>,
     spann_ready: Vec<u64>,
     spann_tails: std::collections::HashMap<(u64, u32), Arc<crate::spann_mem::SpannTail>>,
     spann_install: Vec<(u64, u32, Arc<crate::spann_mem::FileChain>)>,
@@ -1266,8 +1271,7 @@ struct PlaidSampleBuilder {
 
 impl PlaidSampleBuilder {
     fn new(sample_limit: usize, dims: usize) -> Self {
-        let mut sample = Vec::new();
-        sample.reserve(sample_limit * dims);
+        let sample = Vec::with_capacity(sample_limit * dims);
         Self {
             total: 0,
             sampled: 0,
@@ -2688,13 +2692,9 @@ impl Engine {
         tkey: &str,
         encode_meta: &catalog::TableMeta,
         encode_defaults: &[Value],
-    ) -> (
-        Vec<(usize, Vec<Value>)>,
-        std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
-    ) {
-        let mut typed_by_row: std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>> =
-            Default::default();
-        let buffered: Vec<(usize, Vec<Value>)> = {
+    ) -> (DecodedRows, TypedRowValues) {
+        let mut typed_by_row: TypedRowValues = Default::default();
+        let buffered: DecodedRows = {
             let tables = self.tables.lock().unwrap();
             match tables.get(tkey) {
                 Some(e) => (0..e.pending_rows.len())
@@ -4771,6 +4771,7 @@ impl Engine {
         }]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_spann_segment(
         &self,
         ctx: &IndexChunkContext<'_>,
@@ -5454,10 +5455,7 @@ impl Engine {
 
     /// Installs mapped BMP readers only after every chunk record has landed in
     /// the catalog.
-    async fn install_pending_bmp_readers(
-        &self,
-        requests: Vec<(String, u64, u32, Vec<(u32, std::path::PathBuf)>)>,
-    ) {
+    async fn install_pending_bmp_readers(&self, requests: Vec<BmpRemapRequest>) {
         for (key, index_id, segment, paths) in requests {
             let shared = {
                 let tables = self.tables.lock().unwrap();
@@ -7250,6 +7248,7 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_mirrored_block_rows(
         &self,
         table: &str,
@@ -8072,15 +8071,12 @@ impl Engine {
         // walks *those* slots instead of the block's whole window.
         let mut all_at = 0usize;
         let mut kept_at = 0usize;
-        loop {
-            let Some(row) = Self::next_decode_row(
-                wanted_slots.as_deref(),
-                &mut kept_at,
-                &mut all_at,
-                row_count,
-            ) else {
-                break;
-            };
+        while let Some(row) = Self::next_decode_row(
+            wanted_slots.as_deref(),
+            &mut kept_at,
+            &mut all_at,
+            row_count,
+        ) {
             let seq = ((id.segment_id as usize) << 32)
                 | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + row);
             if bounded {
@@ -9454,7 +9450,6 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn read_columns_blocks(
         &self,
         ctx: &ReadColumnsCtx<'_>,
@@ -9778,7 +9773,7 @@ impl Engine {
         limit: &mut Option<&mut ColumnBudget<'_>>,
         index: usize,
     ) -> Option<()> {
-        if index % DEFAULT_BLOCK_CAPACITY != 0 {
+        if !index.is_multiple_of(DEFAULT_BLOCK_CAPACITY) {
             return Some(());
         }
         if let Some(limit) = limit.as_deref_mut() {
@@ -13065,13 +13060,7 @@ impl Engine {
             0
         };
         let (count, chunk) = self
-            .ivf_chunk_from(
-                &table,
-                &column,
-                &options,
-                Some(segment),
-                u64::from(from)..rows,
-            )
+            .ivf_chunk_from(table, column, options, Some(segment), u64::from(from)..rows)
             .await?;
         let base_offset = from;
         let dir = self.blocks_root().join(format!(
@@ -13121,13 +13110,13 @@ impl Engine {
             };
             self.storage
                 .catalog
-                .append_index_chunk(&set, &layer, &record)?;
+                .append_index_chunk(set, &layer, &record)?;
             let end = record.base_row_id + record.row_count;
             if let Some(pending) = self
                 .tables
                 .lock()
                 .unwrap()
-                .get_mut(&self.table_key(&table))
+                .get_mut(&self.table_key(table))
                 .and_then(|entry| entry.ivf_mem.get_mut(&(index_id as u64)))
             {
                 pending.retain(|(seq, _)| !(record.base_row_id..end).contains(seq));
@@ -13138,7 +13127,7 @@ impl Engine {
             // the segment's whole vector set, so a second record would
             // describe the same rows twice.
             let _ = self.storage.catalog.replace_segment_chunks(
-                &set,
+                set,
                 index_id as u64,
                 segment,
                 std::slice::from_ref(&record),
@@ -13542,6 +13531,7 @@ impl Engine {
         Some(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_tensor_block_seqs(
         &self,
         table: &str,
@@ -15565,7 +15555,7 @@ impl Engine {
         col: usize,
         skip: usize,
         rewrite: bool,
-    ) -> Result<Option<Vec<(u64, Vec<Vec<f32>>)>>> {
+    ) -> Result<Option<PlaidTailDocs>> {
         if rewrite {
             return Ok(None);
         }

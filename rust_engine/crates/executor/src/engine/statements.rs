@@ -23,6 +23,17 @@ fn sort_scored_desc<T: Ord>(scored: &mut [(T, f64)]) {
 }
 use crate::engine::pg_compat::materialization;
 
+type FusionScores = (
+    HashMap<i64, Vec<f64>>,
+    HashMap<i64, Vec<bool>>,
+    HashMap<i64, Vec<Value>>,
+    Vec<i64>,
+);
+type SmveSelection = (Vec<(storage::mapped::MappedFile, usize, usize)>, Vec<f32>);
+type TextIndexLoad = ((usize, Option<String>), SharedTextIndex, TextTokenizer);
+type SparseSegments = HashMap<u64, Vec<(u64, Vec<(i32, f32)>)>>;
+type CountStarResult = Option<(Vec<String>, Batch, Option<usize>)>;
+
 #[cfg(test)]
 thread_local! {
     /// Forces the fusion children to run on the inline (serial) path so a test
@@ -1145,10 +1156,7 @@ fn run_stream_loop(
     let mut scored: Vec<(usize, f64)> = Vec::new();
     // Reused per document: each phrase unit's terms' positions.
     let mut phrase_positions: Vec<Vec<u32>> = Vec::new();
-    loop {
-        let Some(doc) = next_stream_doc(fields) else {
-            break;
-        };
+    while let Some(doc) = next_stream_doc(fields) {
         match filter_stream_doc(fields, filter, doc) {
             FilterAction::Stop => break,
             FilterAction::Skip => continue,
@@ -1280,12 +1288,7 @@ fn collect_fusion_scores(
     columns: &[String],
     num_children: usize,
     method: &str,
-) -> (
-    HashMap<i64, Vec<f64>>,
-    HashMap<i64, Vec<bool>>,
-    HashMap<i64, Vec<Value>>,
-    Vec<i64>,
-) {
+) -> FusionScores {
     let mut scores: HashMap<i64, Vec<f64>> = HashMap::new();
     let mut masks: HashMap<i64, Vec<bool>> = HashMap::new();
     let mut values_map: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -2082,7 +2085,7 @@ fn select_smve_chunk_files(
     topk: u32,
     dims: usize,
     reserved: usize,
-) -> Option<(Vec<(storage::mapped::MappedFile, usize, usize)>, Vec<f32>)> {
+) -> Option<SmveSelection> {
     let mut files: Vec<(storage::mapped::MappedFile, usize, usize)> = Vec::new();
     let mut first_projection: Option<Vec<u8>> = None;
     let mut projection: Vec<f32> = Vec::new();
@@ -2352,7 +2355,7 @@ fn projection_column_indices(exprs: &[Expr]) -> Option<Vec<usize>> {
     Some(indices)
 }
 
-fn projection_scan_columns<'a>(input: &'a LogicalPlan) -> Option<&'a Vec<String>> {
+fn projection_scan_columns(input: &LogicalPlan) -> Option<&Vec<String>> {
     match input {
         LogicalPlan::Scan { columns, .. } => Some(columns),
         LogicalPlan::Filter { input, .. } => match &**input {
@@ -2379,9 +2382,7 @@ fn projection_positions(
     }
 }
 
-fn projection_scan_source<'a>(
-    input: &'a LogicalPlan,
-) -> Option<(&'a str, &'a Vec<String>, Option<&'a Expr>)> {
+fn projection_scan_source(input: &LogicalPlan) -> Option<(&str, &Vec<String>, Option<&Expr>)> {
     match input {
         LogicalPlan::Scan { table, columns } => Some((table.as_str(), columns, None)),
         LogicalPlan::Filter { input, predicate } => match &**input {
@@ -2480,6 +2481,7 @@ struct VectorProbeMeta {
     adaptive_beam: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vector_probe_guard(
     m: &MatchClause,
     types: &[String],
@@ -2676,7 +2678,7 @@ fn apply_named_fulltext_terms(
 async fn lock_text_index_guards<'a>(
     table: &str,
     columns: &[String],
-    loaded: &'a [((usize, Option<String>), SharedTextIndex, TextTokenizer)],
+    loaded: &'a [TextIndexLoad],
 ) -> Result<(
     Vec<(
         (usize, Option<String>),
@@ -2859,11 +2861,8 @@ fn pruned_wanted_columns(wanted_cols: Option<&[usize]>, schema_len: usize) -> Ve
     }
 }
 
-fn sparse_row_segments(
-    rows: &[(usize, Vec<Value>)],
-    col_idx: usize,
-) -> Result<HashMap<u64, Vec<(u64, Vec<(i32, f32)>)>>> {
-    let mut segments: HashMap<u64, Vec<(u64, Vec<(i32, f32)>)>> = HashMap::new();
+fn sparse_row_segments(rows: &[(usize, Vec<Value>)], col_idx: usize) -> Result<SparseSegments> {
+    let mut segments: SparseSegments = HashMap::new();
     for (seq, row) in rows {
         let Some(Value::Str(v)) = row.get(col_idx) else {
             continue;
@@ -6812,17 +6811,14 @@ impl Engine {
         single_table: bool,
         limit_value: Option<u64>,
         offset_value: Option<u64>,
-    ) -> Result<Option<(Vec<String>, Batch, Option<usize>)>> {
+    ) -> Result<CountStarResult> {
         if !is_count_star_shape(stmt, cte_scope, single_table, limit_value, offset_value) {
             return Ok(None);
         }
         self.count_star_result(stmt)
     }
 
-    fn count_star_result(
-        &self,
-        stmt: &Statement,
-    ) -> Result<Option<(Vec<String>, Batch, Option<usize>)>> {
+    fn count_star_result(&self, stmt: &Statement) -> Result<CountStarResult> {
         let Statement::Select {
             from,
             items,
@@ -6905,11 +6901,11 @@ impl Engine {
     async fn expand_unnest(
         &self,
         from: Option<&String>,
-        items: &mut Vec<SelectItem>,
+        items: &mut [SelectItem],
         aliases: &[Option<String>],
         where_pred: &mut Option<Predicate>,
         having: &mut Option<Box<Predicate>>,
-        group_by: &mut Vec<ExprAst>,
+        group_by: &mut [ExprAst],
     ) -> Result<Option<(String, Vec<Vec<Value>>)>> {
         // `SELECT … UNNEST(col) …`: expand an array/JSON column into one row
         // per element, then let the normal planner handle WHERE, GROUP BY and
@@ -7268,7 +7264,7 @@ impl Engine {
         };
         // An ORDER BY key that names a select alias is rewritten to the
         // corresponding output label.
-        let order_keys = order_keys_with_aliases(&order_by, aliases, items);
+        let order_keys = order_keys_with_aliases(order_by, aliases, items);
         override_rows = unnest_rows.or(override_rows);
         // The dependent join's value columns belong to the scanned relation.
         append_dependent_columns(relations.dependent.as_ref(), &mut tables);
@@ -7504,6 +7500,7 @@ impl Engine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fulltext_terms_rows(
         &self,
         table: &str,
@@ -10687,6 +10684,7 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rebuild_multivector_index(
         &self,
         table: &str,
@@ -14456,8 +14454,6 @@ impl Engine {
     /// and length, `k1 = 1.2`, `b = 0.75`, and the leaf's `^boost` weight.
     #[allow(clippy::type_complexity)]
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::type_complexity)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn search_field_query_bm25(
         &self,
         table: &str,
@@ -15469,7 +15465,7 @@ impl Engine {
             if let Some(index) = index {
                 let empty_dead = common::RowBitmap::new();
                 let dead = tombstones.map(|t| t.as_ref()).unwrap_or(&empty_dead);
-                let bmp_options = parse_bmp_search_options(with_opts, &params);
+                let bmp_options = parse_bmp_search_options(with_opts, params);
                 let hits = index.read().unwrap().search(
                     &qv,
                     topn.max(1),
@@ -15477,7 +15473,7 @@ impl Engine {
                     bmp_options,
                     allowed.map(|m| m.as_ref()),
                 )?;
-                let out = self.materialize_index_hits(table, &hits, threshold, columns, &schema)?;
+                let out = self.materialize_index_hits(table, &hits, threshold, columns, schema)?;
                 return Ok(Some(out));
             }
         }
@@ -16522,6 +16518,7 @@ impl Engine {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_vector_match<'a>(
         &self,
         table: &str,

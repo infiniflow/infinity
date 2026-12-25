@@ -2586,7 +2586,7 @@ fn parse_fulltext_query(
         .split(';')
         .any(|p| p.trim().eq_ignore_ascii_case("operator=and"));
     let wanted_index = crate::fulltext_index_option(options);
-    let analyzed = find_fulltext_analysis(catalog, column, text, wanted_index.as_deref());
+    let analyzed = find_fulltext_analysis(catalog, column, text, wanted_index);
     let effective_index = match analyzed {
         Some(ft) => ft.index.clone(),
         None => wanted_index.map(str::to_owned),

@@ -708,7 +708,7 @@ fn decode_fixed_cell(column_type: i32, body: &[u8], row: usize, width: usize) ->
     let slot = body.get(at..at + width)?;
     match column_type {
         1..=8 => decode_fixed_numeric(column_type, slot),
-        16 | 17 | 18 => decode_fixed_temporal(column_type, slot),
+        16..=18 => decode_fixed_temporal(column_type, slot),
         _ => None,
     }
 }

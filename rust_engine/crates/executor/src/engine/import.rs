@@ -396,7 +396,7 @@ fn parse_copy_evidence_line(
         fields
             .next()
             .and_then(|field| field.parse::<u64>().ok())
-            .ok_or_else(|| invalid())
+            .ok_or_else(invalid)
     };
     let key = (
         number()?,

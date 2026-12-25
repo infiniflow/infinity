@@ -1069,8 +1069,6 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
     Ok(())
 }
 
-/// The catalog's index-kind spelling for an IndexType.
-
 async fn replay_restore(engine: &Engine, cmd: &WalCmd) -> CommonResult<bool> {
     match cmd {
         WalCmd::RestoreTableSnapshot { snapshot_name, .. } => {

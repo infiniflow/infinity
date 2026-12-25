@@ -1083,26 +1083,21 @@ fn make_segmentation_float<K: FloatKey>(
     input: &dyn Fn(usize) -> K,
     out: &mut dyn FnMut(CanonicalFloatSegment<K>),
 ) -> usize {
-    make_segmentation_generic(
-        n,
-        start,
-        end,
-        epsilon,
-        input,
-        out,
-        FloatModel::new(epsilon),
-        |key| key.next_after(),
-    )
+    make_segmentation_generic(n, start, end, input, out, FloatModel::new(epsilon), |key| {
+        key.next_after()
+    })
 }
 
 trait SegmentWithKey<K> {
     fn key_of(&self) -> K;
 }
 
+type BuildLevelFn<K, Seg> = fn(&mut Vec<Seg>, usize, u64, &dyn Fn(usize) -> K, K) -> usize;
+
 fn build_pgm_levels<K: Copy, Seg>(
     keys: &[K],
     key_after_last: K,
-    build_level: fn(&mut Vec<Seg>, usize, u64, &dyn Fn(usize) -> K, K) -> usize,
+    build_level: BuildLevelFn<K, Seg>,
 ) -> (Vec<Seg>, Vec<u64>)
 where
     Seg: SegmentWithKey<K>,
@@ -1387,7 +1382,6 @@ fn make_segmentation<X: IntegralKey>(
         n,
         start,
         end,
-        epsilon,
         input,
         out,
         OptimalModel::new(epsilon),
@@ -1440,7 +1434,6 @@ fn make_segmentation_generic<K, M, Seg>(
     n: usize,
     start: usize,
     end: usize,
-    epsilon: u64,
     input: &dyn Fn(usize) -> K,
     out: &mut dyn FnMut(Seg),
     mut model: M,
@@ -1450,7 +1443,6 @@ where
     K: Copy + PartialOrd,
     M: SegmentModel<K, Seg>,
 {
-    let _ = epsilon;
     let mut c = 0usize;
     push_segmentation_point(&mut model, out, &mut c, input(start), start as u64);
     for i in start + 1..end - 1 {

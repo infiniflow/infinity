@@ -1075,8 +1075,8 @@ fn eval_numeric_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> 
             Value::Float(f) => Value::Float(f.abs()),
             _ => Value::Null,
         },
-        "ROUND" => eval_round_func(args, a0(), || a1()),
-        "TRUNC" | "TRUNCATE" => eval_trunc_func(a0(), || a1()),
+        "ROUND" => eval_round_func(args, a0(), a1),
+        "TRUNC" | "TRUNCATE" => eval_trunc_func(a0(), a1),
         _ => return None,
     })
 }

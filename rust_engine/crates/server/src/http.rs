@@ -1336,10 +1336,9 @@ fn docs_parse_err(e: common::Error) -> (u16, String) {
     err_response(3013, &e.to_string())
 }
 
-fn docs_projection(
-    body: &Json,
-) -> std::result::Result<(Vec<SelectItem>, Vec<Option<String>>, Vec<(String, String)>), (u16, String)>
-{
+type DocsProjection = (Vec<SelectItem>, Vec<Option<String>>, Vec<(String, String)>);
+
+fn docs_projection(body: &Json) -> std::result::Result<DocsProjection, (u16, String)> {
     let output: Vec<String> = body
         .get("output")
         .and_then(Json::as_arr)
@@ -1669,7 +1668,7 @@ fn docs_order_by(body: &Json) -> std::result::Result<Vec<OrderKey>, (u16, String
     Ok(order_by)
 }
 
-fn order_sort_pair<'a>(x: &'a Json) -> Option<(&'a str, &'a str)> {
+fn order_sort_pair(x: &Json) -> Option<(&str, &str)> {
     if let Some(a) = x.as_arr() {
         let col = a.first().and_then(Json::as_str).unwrap_or("");
         let dir = a.get(1).and_then(Json::as_str).unwrap_or("asc");
@@ -3021,10 +3020,12 @@ fn meta_column_type(meta: &catalog::TableMeta, name: &str) -> String {
         .unwrap_or_default()
 }
 
+type DocsInsertRows = Vec<(Vec<String>, Vec<Literal>)>;
+
 fn prepare_docs_insert(
     meta: &catalog::TableMeta,
     rows: &[Json],
-) -> std::result::Result<Vec<(Vec<String>, Vec<Literal>)>, (u16, String)> {
+) -> std::result::Result<DocsInsertRows, (u16, String)> {
     let mut prepared = Vec::with_capacity(rows.len());
     for row in rows {
         prepared.push(prepare_docs_insert_row(meta, row)?);

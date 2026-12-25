@@ -162,6 +162,7 @@ impl<W: Write> TwOut<W> {
     fn string_field(&mut self, name: &str, id: i16, v: &str) -> Result<()> {
         self.field(name, TType::String, id, |o| o.write_string(v))
     }
+    #[allow(clippy::too_many_arguments)]
     fn begin_rpc(
         &mut self,
         method: &str,
@@ -791,9 +792,9 @@ fn read_list<T, R: Read>(
     Ok(out)
 }
 
-fn read_bytes_with<T>(
-    reader: &mut &[u8],
-    read: impl FnOnce(&mut TwIn<&mut &[u8]>) -> Result<T>,
+fn read_bytes_with<T, R: Read>(
+    reader: &mut R,
+    read: impl FnOnce(&mut TwIn<&mut R>) -> Result<T>,
 ) -> Result<T> {
     let mut ip = TwIn::new(reader, true);
     read(&mut ip)
@@ -970,24 +971,9 @@ pub(crate) enum ArmResponse {
     },
 }
 
-/// Runs one RPC against the engine.
-///
-/// `reader` is the request as the wire carries it: the caller re-encodes the
-/// struct it just decoded, so the SQL rendering below (filters, search
-/// expressions, literals) has exactly one implementation for both the async
-/// front end and the harnesses.
-#[allow(clippy::too_many_lines)]
-/// Runs one RPC against the engine.
-///
-/// `reader` is the request as the wire carries it: the caller re-encodes the
-/// struct it just decoded, so the SQL rendering below (filters, search
-/// expressions, literals) has exactly one implementation for both the async
-/// front end and the harnesses.
-///
-/// The arms live in one function per family (`dispatch_catalog`,
-/// `dispatch_write`, …) so that adding an RPC grows a family rather than this
-/// dispatcher; the name sets are disjoint, so the order does not matter.
-
+// The arms live in one function per family (`dispatch_catalog`,
+// `dispatch_write`, …) so that adding an RPC grows a family rather than a
+// monolith dispatcher; the name sets are disjoint, so the order does not matter.
 macro_rules! dispatch_reader_arm {
     ($name:ident, $reader:ident, $engine:ident, $body:block) => {
         async fn $name($reader: &[u8], $engine: Option<Arc<Engine>>) -> Result<ArmResponse> $body
@@ -1054,7 +1040,7 @@ async fn dispatch_session(
     let mut reader = reader;
     match name {
         "Connect" => {
-            let cv = read_bytes_with(&mut reader, |ip| read_connect_args(ip))?;
+            let cv = read_bytes_with(&mut reader, read_connect_args)?;
             let sid = match engine.as_ref() {
                 // The engine owns the session's current database, so
                 // two clients that USE different databases do not
@@ -1096,7 +1082,7 @@ async fn dispatch_session(
             Ok(ArmResponse::Common(resp))
         }
         "Disconnect" => {
-            let sid = read_bytes_with(&mut reader, |ip| read_common_args(ip))?;
+            let sid = read_bytes_with(&mut reader, read_common_args)?;
             // A session that is already gone still answers OK: the
             // reference's Disconnect is idempotent.
             release_session(sessions, engine.as_ref(), sid);
@@ -1135,7 +1121,7 @@ async fn dispatch_catalog(
 dispatch_reader_arm!(dispatch_create_table, reader, engine, {
     let mut reader = reader;
 
-    let req = read_bytes_with(&mut reader, |ip| read_create_table_args(ip))?;
+    let req = read_bytes_with(&mut reader, read_create_table_args)?;
     let resp = run_create_table(engine.as_deref(), &req).await;
     Ok(ArmResponse::Common(resp))
 });
@@ -1143,7 +1129,7 @@ dispatch_reader_arm!(dispatch_create_table, reader, engine, {
 dispatch_reader_arm!(dispatch_list_database, reader, engine, {
     let mut reader = reader;
 
-    let _sid = read_bytes_with(&mut reader, |ip| read_list_database_args(ip))?;
+    let _sid = read_bytes_with(&mut reader, read_list_database_args)?;
     // Kept on the worker on purpose, unlike the catalog sweeps below.
     // The list is a prefix scan over a handful of `db:` records (~30 us
     // measured), while a `spawn_blocking` round trip costs 10-20 us:
@@ -1161,7 +1147,7 @@ dispatch_reader_arm!(dispatch_list_database, reader, engine, {
 dispatch_reader_arm!(dispatch_show_table, reader, engine, {
     let mut reader = reader;
 
-    let (db, table, _sid) = read_bytes_with(&mut reader, |ip| read_show_table_args(ip))?;
+    let (db, table, _sid) = read_bytes_with(&mut reader, read_show_table_args)?;
     let full = full_table_name(&db, &table);
     // Same reason as `ListDatabase`: a catalog read plus a row count is
     // store I/O.
@@ -1363,7 +1349,7 @@ async fn drop_index_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonRe
 dispatch_reader_arm!(dispatch_add_columns, reader, engine, {
     let mut reader = reader;
 
-    let (db, table, cols, sid) = read_bytes_with(&mut reader, |ip| read_alter_add_args(ip))?;
+    let (db, table, cols, sid) = read_bytes_with(&mut reader, read_alter_add_args)?;
     let full = full_table_name(&db, &table);
     let defs: Vec<parser::ColumnDef> = cols.iter().map(column_def_of_wire).collect();
     let resp = run_statement(
@@ -1381,7 +1367,7 @@ dispatch_reader_arm!(dispatch_add_columns, reader, engine, {
 dispatch_reader_arm!(dispatch_drop_columns, reader, engine, {
     let mut reader = reader;
 
-    let (db, table, names, sid) = read_bytes_with(&mut reader, |ip| read_alter_drop_args(ip))?;
+    let (db, table, names, sid) = read_bytes_with(&mut reader, read_alter_drop_args)?;
     let full = full_table_name(&db, &table);
     let mut resp = ok_response(sid);
     for name in names {
@@ -1404,7 +1390,7 @@ dispatch_reader_arm!(dispatch_drop_columns, reader, engine, {
 dispatch_reader_arm!(dispatch_show_segments, reader, engine, {
     let mut reader = reader;
 
-    let (sid, db, table) = read_bytes_with(&mut reader, |ip| read_table_args(ip))?;
+    let (sid, db, table) = read_bytes_with(&mut reader, read_table_args)?;
     // The request names its database; the handler used to ignore it and
     // resolve the bare table against the session's current database, so
     // a request for another database answered that database's same-named
@@ -1424,7 +1410,7 @@ dispatch_reader_arm!(dispatch_show_segments, reader, engine, {
 dispatch_reader_arm!(dispatch_show_blocks, reader, engine, {
     let mut reader = reader;
 
-    let (sid, db, table, segment) = read_bytes_with(&mut reader, |ip| read_block_args(ip))?;
+    let (sid, db, table, segment) = read_bytes_with(&mut reader, read_block_args)?;
     let _ = sid;
     let table = qualify(&db, &table);
     // Same reason as `ListDatabase`.
@@ -1526,8 +1512,7 @@ dispatch_named_arm!(dispatch_index, name, reader, engine, {
 
 dispatch_reader_arm!(dispatch_show_index, reader, engine, {
     let mut reader = reader;
-    let (db, table, index_name, _sid) =
-        read_bytes_with(&mut reader, |ip| read_show_index_args(ip))?;
+    let (db, table, index_name, _sid) = read_bytes_with(&mut reader, read_show_index_args)?;
     let full = full_table_name(&db, &table);
     // Same reason as `ListDatabase`: these are catalog reads.
     let probe = full.clone();
@@ -1714,7 +1699,7 @@ dispatch_named_arm!(dispatch_write, name, reader, engine, {
 dispatch_reader_arm!(dispatch_delete, reader, engine, {
     let mut reader = reader;
 
-    let req = read_bytes_with(&mut reader, |ip| read_delete_args(ip))?;
+    let req = read_bytes_with(&mut reader, read_delete_args)?;
     let (code, msg, deleted) = match &engine {
         Some(eng) => {
             match eng.execute_parsed(vec![req.into_statement()], "").await {
@@ -1747,7 +1732,7 @@ dispatch_reader_arm!(dispatch_delete, reader, engine, {
 dispatch_reader_arm!(dispatch_update, reader, engine, {
     let mut reader = reader;
 
-    let req = read_bytes_with(&mut reader, |ip| read_update_args(ip))?;
+    let req = read_bytes_with(&mut reader, read_update_args)?;
     let resp = {
         let sid = req.session_id;
         match &engine {
@@ -1764,7 +1749,7 @@ dispatch_reader_arm!(dispatch_update, reader, engine, {
 dispatch_reader_arm!(dispatch_insert, reader, engine, {
     let mut reader = reader;
 
-    let req = read_bytes_with(&mut reader, |ip| read_insert_args(ip))?;
+    let req = read_bytes_with(&mut reader, read_insert_args)?;
     let sid = req.session_id;
     let table = if req.db_name.is_empty() {
         req.table_name.clone()
@@ -1854,7 +1839,7 @@ dispatch_reader_arm!(dispatch_insert, reader, engine, {
 
 dispatch_reader_arm!(dispatch_export, reader, engine, {
     let mut reader = reader;
-    let req = read_bytes_with(&mut reader, |ip| read_export_args(ip))?;
+    let req = read_bytes_with(&mut reader, read_export_args)?;
     let full = full_table_name(&req.db, &req.table);
     let format = copy_format_name(req.file_type);
     // `limit` is the total number of rows, `row_limit` the size
@@ -1965,7 +1950,7 @@ pub(crate) fn export_written_rows(rs: Vec<QueryResult>) -> i64 {
 dispatch_reader_arm!(dispatch_import, reader, engine, {
     let mut reader = reader;
 
-    let req = read_bytes_with(&mut reader, |ip| read_import_args(ip))?;
+    let req = read_bytes_with(&mut reader, read_import_args)?;
     let table = if req.db.is_empty() {
         req.table.clone()
     } else {
@@ -2060,7 +2045,7 @@ dispatch_named_arm!(dispatch_query, name, reader, engine, {
 dispatch_reader_arm!(dispatch_select, reader, engine, {
     let rpc_started = std::time::Instant::now();
     let req = match decode_select_request(reader) {
-        Ok(SelectDecoded::Request(r)) => r,
+        Ok(SelectDecoded::Request(r)) => *r,
         Ok(SelectDecoded::Reply(resp)) => return Ok(ArmResponse::Select(resp)),
         Err(e) => {
             let resp = select_error_wire(e.status_code(), e.to_string());
@@ -2072,7 +2057,7 @@ dispatch_reader_arm!(dispatch_select, reader, engine, {
 });
 
 enum SelectDecoded {
-    Request(SelectReq),
+    Request(Box<SelectReq>),
     Reply(SelectResponseWire),
 }
 
@@ -2084,7 +2069,7 @@ fn decode_select_request(reader: &[u8]) -> Result<SelectDecoded> {
             7012,
             bad[0].clone(),
         ))),
-        Ok((r, _)) => Ok(SelectDecoded::Request(r)),
+        Ok((r, _)) => Ok(SelectDecoded::Request(Box::new(r))),
         Err(e) => Ok(SelectDecoded::Reply(select_error_wire(
             e.status_code(),
             e.to_string(),
@@ -2124,7 +2109,7 @@ async fn execute_select_request(
     let debug_items = std::env::var_os("INF_DEBUG_SQL").map(|_| req.items.clone());
     let statement = req.into_statement();
     let direct_eligible =
-        matches!(&engine, Some(_)) && matches!(&statement, Statement::Select { search: None, .. });
+        engine.is_some() && matches!(&statement, Statement::Select { search: None, .. });
     let (statement, display, req_table, req_names, batch_resp) = if direct_eligible {
         let eng = engine.as_ref().expect("checked above");
         match direct_select_response(
@@ -2318,7 +2303,7 @@ fn encode_select_results(
 dispatch_reader_arm!(dispatch_explain, reader, engine, {
     let mut reader = reader;
 
-    let (req, etype) = read_bytes_with(&mut reader, |ip| read_explain_args(ip))?;
+    let (req, etype) = read_bytes_with(&mut reader, read_explain_args)?;
     let kind = match etype {
         6 => parser::ExplainKind::Fragment,
         _ => parser::ExplainKind::Physical,
@@ -2467,7 +2452,7 @@ dispatch_named_arm!(dispatch_misc_maintenance, name, reader, engine, {
 dispatch_reader_arm!(dispatch_set_config, reader, engine, {
     let mut reader = reader;
 
-    let (sid, name, value, kind) = read_bytes_with(&mut reader, |ip| read_set_config_args(ip))?;
+    let (sid, name, value, kind) = read_bytes_with(&mut reader, read_set_config_args)?;
     let resp = match name.to_ascii_lowercase().as_str() {
         // read-only knobs reject any assignment
         "mem_index_capacity" => CommonResponse {
@@ -2505,7 +2490,7 @@ dispatch_reader_arm!(dispatch_set_config, reader, engine, {
 dispatch_reader_arm!(dispatch_show_config, reader, engine, {
     let mut reader = reader;
 
-    let (_sid, name) = read_bytes_with(&mut reader, |ip| read_show_config_args(ip))?;
+    let (_sid, name) = read_bytes_with(&mut reader, read_show_config_args)?;
     let value = engine
         .as_ref()
         .and_then(|e| e.config_get(&name))
@@ -2563,7 +2548,7 @@ dispatch_named_arm!(dispatch_snapshot, name, reader, engine, {
         // maintenance that the in-memory engine has nothing to do for, so
         // they report success rather than `unknown method`.
         "ShowSnapshot" => {
-            let (sid, name) = read_bytes_with(&mut reader, |ip| read_snapshot_args(ip))?;
+            let (sid, name) = read_bytes_with(&mut reader, read_snapshot_args)?;
             let _ = sid;
             let known = engine
                 .as_ref()
@@ -3729,7 +3714,7 @@ fn make_column_field(
     }
 }
 
-fn row_cell<'a>(r: &'a [Value], ci: usize, exclude_embedding: bool) -> Option<&'a Value> {
+fn row_cell(r: &[Value], ci: usize, exclude_embedding: bool) -> Option<&Value> {
     r.get(ci).filter(|v| {
         !matches!(v, Value::Null) && !(exclude_embedding && matches!(v, Value::Embedding { .. }))
     })
@@ -5269,14 +5254,14 @@ fn read_search_expr_field(
 }
 
 fn read_match_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<MatchClause>> {
-    Ok(read_list(ip, |ip| read_generic_match(ip))?
+    Ok(read_list(ip, read_generic_match)?
         .into_iter()
         .flatten()
         .collect())
 }
 
 fn read_fusion_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, String)>> {
-    Ok(read_list(ip, |ip| read_fusion_expr(ip))?
+    Ok(read_list(ip, read_fusion_expr)?
         .into_iter()
         .flatten()
         .collect())
@@ -7581,7 +7566,7 @@ fn read_constant_field(
 ) -> Result<()> {
     match fd.id {
         Some(1..=5) => read_constant_scalar(ip, fd, f)?,
-        Some(6..=11 | 12) => read_constant_numbers(ip, fd, f)?,
+        Some(6..=12) => read_constant_numbers(ip, fd, f)?,
         Some(13) => f.brackets = read_constant_expr_list(ip)?,
         _ => ip.skip(fd.field_type)?,
     }
@@ -7671,7 +7656,7 @@ fn constant_collection_value(f: ConstantFields) -> ValueLit {
 
 /// Reads a `list<ConstantExpr>` (the brace-bracketed `Array(...)` payload).
 fn read_constant_expr_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<ValueLit>> {
-    read_list(ip, |ip| read_constant_expr(ip))
+    read_list(ip, read_constant_expr)
 }
 
 /// Reads a `list<i64>`.
@@ -7686,22 +7671,22 @@ fn read_f64_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<f64>> {
 
 /// Reads a `list<list<i64>>`.
 fn read_i64_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<i64>>> {
-    read_list(ip, |ip| read_i64_list(ip))
+    read_list(ip, read_i64_list)
 }
 
 /// Reads a `list<list<double>>`.
 fn read_f64_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<f64>>> {
-    read_list(ip, |ip| read_f64_list(ip))
+    read_list(ip, read_f64_list)
 }
 
 /// Reads a `list<list<list<i64>>>` (tensor array).
 fn read_i64_list_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<Vec<i64>>>> {
-    read_list(ip, |ip| read_i64_list_list(ip))
+    read_list(ip, read_i64_list_list)
 }
 
 /// Reads a `list<list<list<double>>>` (tensor array).
 fn read_f64_list_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<Vec<f64>>>> {
-    read_list(ip, |ip| read_f64_list_list(ip))
+    read_list(ip, read_f64_list_list)
 }
 
 /// The SDK flattens its tensor before encoding the two FDE arguments on the wire.
@@ -7979,7 +7964,7 @@ fn read_index_info_field(
 }
 
 fn read_index_params(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, String)>> {
-    read_list(ip, |ip| read_init_parameter(ip))
+    read_list(ip, read_init_parameter)
 }
 
 fn read_index_function(ip: &mut TwIn<&mut impl Read>, out: &mut CreateIndexReq) -> Result<()> {
@@ -8355,7 +8340,7 @@ pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
 }
 
 fn read_update_assignments(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, ValueLit)>> {
-    read_list(ip, |ip| read_update_expr(ip))
+    read_list(ip, read_update_expr)
 }
 
 pub fn read_update_call(r: &mut impl Read) -> Result<(i32, UpdateReq)> {

@@ -1188,6 +1188,7 @@ impl Engine {
         Ok(IndexRecovery::mounted(0))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn recover_vector_index(
         &self,
         meta: &IndexMeta,
@@ -1259,6 +1260,7 @@ impl Engine {
         Ok(IndexRecovery::unvouched())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn recover_hnsw_index(
         &self,
         meta: &IndexMeta,

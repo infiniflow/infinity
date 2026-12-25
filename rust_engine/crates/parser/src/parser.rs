@@ -145,6 +145,9 @@ struct Parser {
     pos: usize,
 }
 
+type StatementParser = for<'a> fn(&'a mut Parser) -> Result<Statement>;
+type LimitOffset = (Option<u64>, Option<ExprAst>, Option<u64>, Option<ExprAst>);
+
 impl Parser {
     fn peek(&self) -> &Token {
         &self.toks[self.pos]
@@ -505,7 +508,7 @@ impl Parser {
         {
             return self.parse_set_config_stmt();
         }
-        let dispatch: &[(&str, for<'a> fn(&'a mut Self) -> Result<Statement>)] = &[
+        let dispatch: &[(&str, StatementParser)] = &[
             ("CREATE", Self::parse_create_stmt),
             ("DROP", Self::parse_drop_stmt),
             ("RESTORE", Self::parse_restore_stmt),
@@ -1319,9 +1322,7 @@ impl Parser {
         Ok(keys)
     }
 
-    fn parse_select_limit_offset(
-        &mut self,
-    ) -> Result<(Option<u64>, Option<ExprAst>, Option<u64>, Option<ExprAst>)> {
+    fn parse_select_limit_offset(&mut self) -> Result<LimitOffset> {
         let mut limit = None;
         let mut limit_expr = None;
         let mut offset = None;

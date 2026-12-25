@@ -2791,6 +2791,8 @@ fn finish_index_segment(
     Ok(written)
 }
 
+type ChunkWriteResult = (usize, Vec<u32>, Vec<(u64, ChunkInfo)>);
+
 fn write_index_chunk_records(
     store: &dyn MetaStore,
     set: &SegmentSet,
@@ -2798,7 +2800,7 @@ fn write_index_chunk_records(
     segment_id: u32,
     chunks: &[IndexChunk],
     previous: &std::collections::HashMap<Vec<u8>, Vec<u8>>,
-) -> Result<(usize, Vec<u32>, Vec<(u64, ChunkInfo)>)> {
+) -> Result<ChunkWriteResult> {
     let mut written = 0usize;
     let mut recorded: Vec<u32> = Vec::new();
     // The digest of the records this publish keeps, for [`index_coverage_key`].
@@ -3641,7 +3643,7 @@ pub(crate) fn index_def_for_cached(
     index_def_from(im, table_name, None, None, col_is_json)
 }
 
-fn table_with_column<'a>(def: &IndexDefValue, tables: &'a [TableLayout]) -> Option<String> {
+fn table_with_column(def: &IndexDefValue, tables: &[TableLayout]) -> Option<String> {
     def.base.column_names.first().and_then(|c| {
         tables
             .iter()

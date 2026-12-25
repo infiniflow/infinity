@@ -412,19 +412,7 @@ fn bmp_score_section(scores: &BmpScoreSection<'_>, score_bits: u8, post_count: u
     sec
 }
 
-fn finalize_bmp_image(
-    block_size: usize,
-    term_num: usize,
-    block_num: usize,
-    doc_num: usize,
-    post_count: usize,
-    score_bits: u8,
-    term_bits: u8,
-    block_bits: u8,
-    post_bits: u8,
-    has_negative: bool,
-    sections: &[Vec<u8>],
-) -> Vec<u8> {
+fn finalize_bmp_image(fields: &BmpHeaderFields, sections: &[Vec<u8>]) -> Vec<u8> {
     let mut out = vec![0u8; BMP_HEADER_BYTES];
     let mut section_offsets: [u64; 13] = [0; 13];
     for (i, sec) in sections.iter().enumerate() {
@@ -433,15 +421,15 @@ fn finalize_bmp_image(
         out.extend_from_slice(sec);
     }
     out[0..8].copy_from_slice(BMP_MAGIC);
-    out[8..12].copy_from_slice(&(block_size as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(term_num as u32).to_le_bytes());
-    out[16..20].copy_from_slice(&(block_num as u32).to_le_bytes());
-    out[20..24].copy_from_slice(&(doc_num as u32).to_le_bytes());
-    out[24..28].copy_from_slice(&(post_count as u32).to_le_bytes());
-    out[28] = score_bits;
-    out[29] = term_bits;
-    out[30] = block_bits;
-    out[31] = u8::from(has_negative) | (u8::from(post_bits == 32) << 1);
+    out[8..12].copy_from_slice(&(fields.block_size as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(fields.term_num as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(fields.block_num as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&(fields.doc_num as u32).to_le_bytes());
+    out[24..28].copy_from_slice(&(fields.post_count as u32).to_le_bytes());
+    out[28] = fields.score_bits;
+    out[29] = fields.term_bits;
+    out[30] = fields.block_bits;
+    out[31] = u8::from(fields.has_negative) | (u8::from(fields.post_bits == 32) << 1);
     for (i, off) in section_offsets.iter().enumerate() {
         out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
     }
@@ -494,19 +482,19 @@ fn build_bmp_image(
         bmp_u32_section(block_post_starts),
         vec![0u8; 4],
     ];
-    finalize_bmp_image(
+    let fields = BmpHeaderFields {
         block_size,
         term_num,
         block_num,
-        doc_ids.len(),
+        doc_num: doc_ids.len(),
         post_count,
         score_bits,
         term_bits,
         block_bits,
         post_bits,
         has_negative,
-        &sections,
-    )
+    };
+    finalize_bmp_image(&fields, &sections)
 }
 
 pub fn encode_bmp_lossless(
@@ -1313,16 +1301,15 @@ fn read_bmp_starts(
 fn validate_bmp_prefixes(
     bytes: &[u8],
     sec: &[usize; 13],
-    block_num: usize,
-    term_num: usize,
+    fields: &BmpHeaderFields,
     term_count: usize,
     ivt_len: usize,
-    post_count: usize,
-    post_bits: u8,
 ) -> Result<(), FormatError> {
-    let _ = read_bmp_starts(bytes, sec[6], term_num, ivt_len)?;
+    let block_num = fields.block_num;
+    let _ = read_bmp_starts(bytes, sec[6], fields.term_num, ivt_len)?;
     let term_starts = read_bmp_starts(bytes, sec[0], block_num, term_count)?;
-    let post_starts = read_bmp_starts(bytes, sec[11], block_num, post_count)?;
+    let post_starts = read_bmp_starts(bytes, sec[11], block_num, fields.post_count)?;
+    let post_bits = fields.post_bits;
     let width = usize::from(post_bits / 8);
     for block in 0..block_num {
         let (lo, hi) = (term_starts[block], term_starts[block + 1]);
@@ -1691,16 +1678,7 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     let (term_count, ivt_len) = validate_bmp_sections(bytes, &sections, len, &fields)?;
     validate_bmp_thresholds(bytes, &sections, len, fields.term_num, base)?;
     validate_bmp_dictionary(bytes, &sections, len)?;
-    validate_bmp_prefixes(
-        bytes,
-        &sections,
-        fields.block_num,
-        fields.term_num,
-        term_count,
-        ivt_len,
-        fields.post_count,
-        fields.post_bits,
-    )?;
+    validate_bmp_prefixes(bytes, &sections, &fields, term_count, ivt_len)?;
     Ok(BmpHeader {
         block_size: fields.block_size,
         term_num: fields.term_num,

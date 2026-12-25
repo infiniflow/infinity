@@ -15,6 +15,8 @@
 use super::*;
 use crate::engine::pg_compat::materialization;
 
+type TailDocRefs<'a> = (Vec<(u32, &'a [Vec<f32>])>, Vec<u64>);
+
 #[cfg(test)]
 thread_local! {
     /// Rows whose text a `MATCH` path tokenised, so a test can prove the
@@ -5558,9 +5560,7 @@ impl MultiVectorIndex {
         }
     }
 
-    fn collect_tail_docs(
-        tail: &std::collections::BTreeMap<u64, Vec<Vec<f32>>>,
-    ) -> (Vec<(u32, &[Vec<f32>])>, Vec<u64>) {
+    fn collect_tail_docs(tail: &std::collections::BTreeMap<u64, Vec<Vec<f32>>>) -> TailDocRefs<'_> {
         let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(tail.len());
         let mut seqs = Vec::with_capacity(tail.len());
         for (i, (seq, doc)) in tail.iter().enumerate() {
@@ -6219,6 +6219,7 @@ fn search_plaid_one(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plaid_search_hits(
     index: &index::plaid::PlaidIndex,
     flat: &[f32],

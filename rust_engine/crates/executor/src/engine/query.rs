@@ -4653,6 +4653,7 @@ impl Engine {
         Ok(crate::operator::scan::SourceSpec::CrossProduct { columns, factors })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_plan(
         &self,
         plan: LogicalPlan,

@@ -506,7 +506,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     // index/leftover filter lines (shared by MATCH and MatchTensorScan).
     let indexed_any = !is_regex && filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
     let (index_filter, leftover_filter) =
-        search_filter_strings(filter_src, indexed_any, &p.schema, &ids);
+        search_filter_strings(filter_src, indexed_any, p.schema, &ids);
 
     // A multi-segment table wraps the MatchTensorScan in a `MERGE MatchTensor`.
     if p.multi && kind == "TENSOR" {
@@ -589,7 +589,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
         &leaf_out,
         &index_filter,
         &leftover_filter,
-        search_knn_filter(filter_src, indexed_any, &p.schema, &ids),
+        search_knn_filter(filter_src, indexed_any, p.schema, &ids),
         p.schema,
         p.types,
         2,
@@ -746,8 +746,8 @@ fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
 
     let indexed_any = filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
     let (index_filter, leftover_filter) =
-        search_filter_strings(p.where_pred, indexed_any, &p.schema, &ids);
-    let knn_filter = search_knn_filter(p.where_pred, indexed_any, &p.schema, &ids);
+        search_filter_strings(p.where_pred, indexed_any, p.schema, &ids);
+    let knn_filter = search_knn_filter(p.where_pred, indexed_any, p.schema, &ids);
 
     let fusion_name = p.search.fusion.as_deref().unwrap_or_default();
     let fusion_params = canonical_fusion_params(p.search.fusion_params.as_deref().unwrap_or(""));
@@ -880,8 +880,8 @@ pub fn fragment_lines(p: &SearchPlan) -> Option<Vec<String>> {
 
     let indexed_any = filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
     let (index_filter, leftover_filter) =
-        search_filter_strings(p.where_pred, indexed_any, &p.schema, &ids);
-    let knn_filter = search_knn_filter(p.where_pred, indexed_any, &p.schema, &ids);
+        search_filter_strings(p.where_pred, indexed_any, p.schema, &ids);
+    let knn_filter = search_knn_filter(p.where_pred, indexed_any, p.schema, &ids);
 
     let has_limit = p.limit.is_some();
     let leaf_base = 2u64;
