@@ -31,67 +31,11 @@ pub enum Metric {
     Cos,
 }
 
-/// Where a record's `i8` code lives.
-///
-/// `Owned` while a store is being built (compressed one vector at a time);
-/// `Mapped` once it is loaded, where the codes are already `i8` bytes inside the
-/// chunk mapping and copying them out means one `Vec` per vector - 8.34M
-/// allocations on the L scenario, for data that never changes.
-///
-/// The `Arc` is the same device `vector::MappedFloats` uses: an index is shared
-/// by `Arc<Store>` across build tasks and held for a segment's lifetime, so a
-/// borrowed slice would need a lifetime parameter on every type that mentions
-/// an index, while the `Arc` states "the file outlives me" and costs a refcount.
-#[derive(Clone, Debug)]
-pub enum Code {
-    Owned(Vec<i8>),
-    Mapped(CodeMapper),
-}
-
-impl Default for Code {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl PartialEq for Code {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Code {
-    pub fn as_slice(&self) -> &[i8] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m.as_slice(),
-        }
-    }
-}
+/// Where a record's `i8` code lives: owned while building, a window once loaded.
+pub type Code = crate::mapped::OwnedMapped<i8, CodeMapper>;
 
 /// The mean vector: owned while building, a window once loaded.
-#[derive(Clone, Debug)]
-pub enum MeanVec {
-    Owned(Vec<f64>),
-    Mapped(MappedF64s),
-}
-
-impl PartialEq for MeanVec {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl std::ops::Deref for MeanVec {
-    type Target = [f64];
-
-    fn deref(&self) -> &[f64] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m,
-        }
-    }
-}
+pub type MeanVec = crate::mapped::OwnedMapped<f64, MappedF64s>;
 
 /// A `f64` array window into a mapping that outlives its owner.
 pub type MappedF64s = crate::mapped::MappedSlice<f64>;
@@ -100,47 +44,14 @@ pub type MappedF64s = crate::mapped::MappedSlice<f64>;
 pub type MappedF32s = crate::mapped::MappedSlice<f32>;
 
 /// RaBitQ's sign bits: one `u8` per eight dimensions.
-///
-/// Owned while a store is built; a window into the chunk mapping once loaded -
-/// the bits need no decoding, so that is the whole cost of a load.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CodeBytes {
-    Owned(Vec<u8>),
-    Mapped(CodeByteWindow),
-}
-
-impl Default for CodeBytes {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl std::ops::Deref for CodeBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl CodeBytes {
-    pub fn owned(bytes: Vec<u8>) -> Self {
-        Self::Owned(bytes)
-    }
-
-    pub fn mapped(owner: common::ByteBacking, bytes: &[u8]) -> Self {
-        Self::Mapped(CodeByteWindow::from_raw(owner, bytes.as_ptr(), bytes.len()))
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m.as_slice(),
-        }
-    }
-}
+pub type CodeBytes = crate::mapped::OwnedMapped<u8, CodeByteWindow>;
 
 pub type CodeByteWindow = crate::mapped::MappedSlice<u8>;
+
+/// Builds a mapped bit-code window over `bytes`.
+pub fn mapped_code_bytes(owner: common::ByteBacking, bytes: &[u8]) -> CodeBytes {
+    CodeBytes::Mapped(CodeByteWindow::from_raw(owner, bytes.as_ptr(), bytes.len()))
+}
 
 /// An `i8` window into a mapping that outlives the store.
 ///

@@ -99,6 +99,42 @@ unsafe impl<T: Sync> Send for MappedSlice<T> {}
 #[allow(unsafe_code)]
 unsafe impl<T: Sync> Sync for MappedSlice<T> {}
 
+/// A `Vec` while building, a typed window once loaded.
+#[derive(Clone, Debug)]
+pub enum OwnedMapped<T: 'static, M> {
+    Owned(Vec<T>),
+    Mapped(M),
+}
+
+impl<T: 'static, M> Default for OwnedMapped<T, M> {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl<T: 'static + PartialEq, M: std::ops::Deref<Target = [T]>> PartialEq for OwnedMapped<T, M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: 'static, M: std::ops::Deref<Target = [T]>> OwnedMapped<T, M> {
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(m) => m,
+        }
+    }
+}
+
+impl<T: 'static, M: std::ops::Deref<Target = [T]>> std::ops::Deref for OwnedMapped<T, M> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 /// A mapping-backed record table whose record `i` is read on demand.
 pub trait MappedRecordsSource<T> {
     fn mapped_len(&self) -> usize;

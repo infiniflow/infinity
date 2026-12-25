@@ -138,36 +138,7 @@ pub struct RabitqStore {
 }
 
 /// A `f32` array that is either owned or a window into a chunk mapping.
-///
-/// `Deref<Target = [f32]>`, so every reader is unchanged.
-#[derive(Clone, Debug)]
-pub enum LvqVec {
-    Owned(Vec<f32>),
-    Mapped(crate::lvq::MappedF32s),
-}
-
-impl Default for LvqVec {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl PartialEq for LvqVec {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl std::ops::Deref for LvqVec {
-    type Target = [f32];
-
-    fn deref(&self) -> &[f32] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m,
-        }
-    }
-}
+pub type LvqVec = crate::mapped::OwnedMapped<f32, crate::lvq::MappedF32s>;
 
 /// The compressed records of a store: owned while building, addressed by offset
 /// once loaded.
@@ -216,7 +187,7 @@ impl MappedRecords {
             norm: read(4),
             sum: read(8),
             error: read(12),
-            code: crate::lvq::CodeBytes::mapped(std::sync::Arc::clone(&self.owner), code_bytes),
+            code: crate::lvq::mapped_code_bytes(std::sync::Arc::clone(&self.owner), code_bytes),
         })
     }
 }
@@ -369,7 +340,7 @@ impl RabitqStore {
             norm,
             sum,
             error,
-            code: crate::lvq::CodeBytes::owned(code),
+            code: crate::lvq::CodeBytes::Owned(code),
         };
         match &mut self.data {
             Records::Owned(v) => {
@@ -602,7 +573,7 @@ impl RabitqStore {
                 norm: read(4),
                 sum: read(8),
                 error: read(12),
-                code: crate::lvq::CodeBytes::owned(
+                code: crate::lvq::CodeBytes::Owned(
                     records[at + 16..at + 16 + self.dim / 8].to_vec(),
                 ),
             };
