@@ -95,6 +95,71 @@ def bf16_bytes_to_float32_list(column_vector):
     return list(view_float32)
 
 
+_POD_UNPACK = {
+    ttypes.ColumnType.ColumnInt32: ("i", 4),
+    ttypes.ColumnType.ColumnInt64: ("q", 8),
+    ttypes.ColumnType.ColumnFloat32: ("f", 4),
+    ttypes.ColumnType.ColumnFloat64: ("d", 8),
+    ttypes.ColumnType.ColumnFloat16: ("e", 2),
+    ttypes.ColumnType.ColumnBool: ("?", 1),
+    ttypes.ColumnType.ColumnInt8: ("b", 1),
+    ttypes.ColumnType.ColumnInt16: ("h", 2),
+}
+
+_EMBEDDING_UNPACK = {
+    ttypes.ElementType.ElementUInt8: ("B", 1),
+    ttypes.ElementType.ElementInt8: ("b", 1),
+    ttypes.ElementType.ElementInt16: ("h", 2),
+    ttypes.ElementType.ElementInt32: ("i", 4),
+    ttypes.ElementType.ElementInt64: ("q", 8),
+    ttypes.ElementType.ElementFloat32: ("f", 4),
+    ttypes.ElementType.ElementFloat64: ("d", 8),
+    ttypes.ElementType.ElementFloat16: ("e", 2),
+}
+
+
+def _with_null_bitmap(data, null_bitmap):
+    if null_bitmap and len(null_bitmap) == len(data):
+        return [
+            value if is_valid else pd.NA for value, is_valid in zip(data, null_bitmap)
+        ]
+    return data
+
+
+def _unpack_pod(column_vector, fmt, size):
+    return list(struct.unpack(f"<{len(column_vector) // size}{fmt}", column_vector))
+
+
+def _split_chunks(data, dimension):
+    return [data[i : i + dimension] for i in range(0, len(data), dimension)]
+
+
+def _decode_bit_embedding(column_vector, dimension):
+    all_list = list(struct.unpack(f"<{len(column_vector)}B", column_vector))
+    if dimension % 8 != 0:
+        raise ValueError(f"Unsupported dimension {dimension}")
+    sub_dim: int = dimension // 8
+    result = []
+    for i in range(0, len(all_list), sub_dim):
+        mid_res = all_list[i : i + sub_dim]
+        mid_res_int: int = 0
+        for j in reversed(mid_res):
+            mid_res_int = mid_res_int * 256 + j
+        result.append([f"\u007b0:0{dimension}b\u007d".format(mid_res_int)[::-1]])
+    return result
+
+
+def _decode_embedding_values(column_vector, element_type, dimension):
+    if element_type in _EMBEDDING_UNPACK:
+        fmt, size = _EMBEDDING_UNPACK[element_type]
+        return _split_chunks(_unpack_pod(column_vector, fmt, size), dimension)
+    if element_type == ttypes.ElementType.ElementBFloat16:
+        return _split_chunks(bf16_bytes_to_float32_list(column_vector), dimension)
+    if element_type == ttypes.ElementType.ElementBit:
+        return _decode_bit_embedding(column_vector, dimension)
+    raise NotImplementedError(f"Unsupported type {element_type}")
+
+
 def column_vector_to_list(
     column_type: ttypes.ColumnType,
     column_data_type: ttypes.DataType,
@@ -102,280 +167,43 @@ def column_vector_to_list(
     null_bitmap: list[bool] = None,
 ) -> list[Any, ...]:
     column_vector = b"".join(column_vectors)
-    match column_type:
-        case ttypes.ColumnType.ColumnInt32:
-            if null_bitmap and len(null_bitmap) == len(column_vector) // 4:
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector) // 4}i", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(
-                    struct.unpack(f"<{len(column_vector) // 4}i", column_vector)
-                )
-            return data
-        case ttypes.ColumnType.ColumnInt64:
-            if null_bitmap and len(null_bitmap) == len(column_vector) // 8:
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector) // 8}q", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(
-                    struct.unpack(f"<{len(column_vector) // 8}q", column_vector)
-                )
-            return data
-        case ttypes.ColumnType.ColumnFloat32:
-            if null_bitmap and len(null_bitmap) == len(column_vector) // 4:
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector) // 4}f", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(
-                    struct.unpack(f"<{len(column_vector) // 4}f", column_vector)
-                )
-            return data
-        case ttypes.ColumnType.ColumnFloat64:
-            if null_bitmap and len(null_bitmap) == len(column_vector) // 8:
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector) // 8}d", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(
-                    struct.unpack(f"<{len(column_vector) // 8}d", column_vector)
-                )
-            return data
-        case ttypes.ColumnType.ColumnFloat16:
-            if null_bitmap and len(null_bitmap) == len(column_vector) // 2:
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector) // 2}e", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(
-                    struct.unpack(f"<{len(column_vector) // 2}e", column_vector)
-                )
-            return data
-        case ttypes.ColumnType.ColumnBFloat16:
-            data = bf16_bytes_to_float32_list(column_vector)
-            if null_bitmap and len(null_bitmap) == len(data):
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(data, null_bitmap)
-                ]
-            return data
-        case ttypes.ColumnType.ColumnVarchar:
-            data = list(parse_bytes(column_vector))
-            if null_bitmap and len(null_bitmap) == len(data):
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(data, null_bitmap)
-                ]
-            return data
-        case ttypes.ColumnType.ColumnJson:
-            data = list(parse_bytes(column_vector))
-            if null_bitmap and len(null_bitmap) == len(data):
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(data, null_bitmap)
-                ]
-            return data
-        case ttypes.ColumnType.ColumnBool:
-            if null_bitmap and len(null_bitmap) == len(column_vector):
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector)}?", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(struct.unpack(f"<{len(column_vector)}?", column_vector))
-            return data
-        case ttypes.ColumnType.ColumnInt8:
-            if null_bitmap and len(null_bitmap) == len(column_vector):
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector)}b", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(struct.unpack(f"<{len(column_vector)}b", column_vector))
-            return data
-        case ttypes.ColumnType.ColumnInt16:
-            if null_bitmap and len(null_bitmap) == len(column_vector) // 2:
-                data = [
-                    value if is_valid else pd.NA
-                    for value, is_valid in zip(
-                        struct.unpack(f"<{len(column_vector) // 2}h", column_vector),
-                        null_bitmap,
-                    )
-                ]
-            else:
-                data = list(
-                    struct.unpack(f"<{len(column_vector) // 2}h", column_vector)
-                )
-            return data
-        case ttypes.ColumnType.ColumnRowID:
-            return list(struct.unpack(f"<{len(column_vector) // 8}q", column_vector))
-        case ttypes.ColumnType.ColumnEmbedding:
-            dimension = column_data_type.physical_type.embedding_type.dimension
-            if (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementUInt8
-            ):
-                all_list = list(struct.unpack(f"<{len(column_vector)}B", column_vector))
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementInt8
-            ):
-                all_list = list(struct.unpack(f"<{len(column_vector)}b", column_vector))
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementInt16
-            ):
-                all_list = list(
-                    struct.unpack(f"<{len(column_vector) // 2}h", column_vector)
-                )
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementInt32
-            ):
-                all_list = list(
-                    struct.unpack(f"<{len(column_vector) // 4}i", column_vector)
-                )
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementInt64
-            ):
-                all_list = list(
-                    struct.unpack(f"<{len(column_vector) // 8}q", column_vector)
-                )
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementFloat32
-            ):
-                all_list = list(
-                    struct.unpack(f"<{len(column_vector) // 4}f", column_vector)
-                )
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementFloat64
-            ):
-                all_list = list(
-                    struct.unpack(f"<{len(column_vector) // 8}d", column_vector)
-                )
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementFloat16
-            ):
-                all_list = list(
-                    struct.unpack(f"<{len(column_vector) // 2}e", column_vector)
-                )
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementBFloat16
-            ):
-                all_list = bf16_bytes_to_float32_list(column_vector)
-                return [
-                    all_list[i : i + dimension]
-                    for i in range(0, len(all_list), dimension)
-                ]
-            elif (
-                column_data_type.physical_type.embedding_type.element_type
-                == ttypes.ElementType.ElementBit
-            ):
-                all_list = list(struct.unpack(f"<{len(column_vector)}B", column_vector))
-                result = []
-                if dimension % 8 != 0:
-                    raise ValueError(f"Unsupported dimension {dimension}")
-                sub_dim: int = dimension // 8
-                for i in range(0, len(all_list), sub_dim):
-                    mid_res = all_list[i : i + sub_dim]
-                    mid_res_int: int = 0
-                    for j in reversed(mid_res):
-                        mid_res_int = mid_res_int * 256 + j
-                    result.append(
-                        [f"\u007b0:0{dimension}b\u007d".format(mid_res_int)[::-1]]
-                    )
-                return result
-            else:
-                raise NotImplementedError(
-                    f"Unsupported type {column_data_type.physical_type.embedding_type.element_type}"
-                )
-        case ttypes.ColumnType.ColumnMultiVector:
-            return parse_tensor_bytes(column_data_type, column_vector)
-        case ttypes.ColumnType.ColumnTensor:
-            return parse_tensor_bytes(column_data_type, column_vector)
-        case ttypes.ColumnType.ColumnTensorArray:
-            return parse_tensorarray_bytes(column_data_type, column_vector)
-        case ttypes.ColumnType.ColumnSparse:
-            return parse_sparse_bytes(column_data_type, column_vector)
-        case ttypes.ColumnType.ColumnDate:
-            return parse_date_bytes(column_vector, null_bitmap)
-        case ttypes.ColumnType.ColumnTime:
-            return parse_time_bytes(column_vector, null_bitmap)
-        case ttypes.ColumnType.ColumnDateTime:
-            return parse_datetime_bytes(column_vector, null_bitmap)
-        case ttypes.ColumnType.ColumnTimestamp:
-            return parse_datetime_bytes(column_vector, null_bitmap)
-        case ttypes.ColumnType.ColumnInterval:
-            return parse_interval_bytes(column_vector, null_bitmap)
-        case ttypes.ColumnType.ColumnArray:
-            return parse_array_bytes(column_data_type, column_vector)
-        case _:
-            raise NotImplementedError(f"Unsupported type {column_type}")
+    if column_type in _POD_UNPACK:
+        fmt, size = _POD_UNPACK[column_type]
+        return _with_null_bitmap(_unpack_pod(column_vector, fmt, size), null_bitmap)
+    if column_type == ttypes.ColumnType.ColumnRowID:
+        return _unpack_pod(column_vector, "q", 8)
+    if column_type == ttypes.ColumnType.ColumnBFloat16:
+        return _with_null_bitmap(bf16_bytes_to_float32_list(column_vector), null_bitmap)
+    if column_type in (ttypes.ColumnType.ColumnVarchar, ttypes.ColumnType.ColumnJson):
+        return _with_null_bitmap(list(parse_bytes(column_vector)), null_bitmap)
+    if column_type == ttypes.ColumnType.ColumnEmbedding:
+        embedding_type = column_data_type.physical_type.embedding_type
+        return _decode_embedding_values(
+            column_vector, embedding_type.element_type, embedding_type.dimension
+        )
+    if column_type in (
+        ttypes.ColumnType.ColumnMultiVector,
+        ttypes.ColumnType.ColumnTensor,
+    ):
+        return parse_tensor_bytes(column_data_type, column_vector)
+    if column_type == ttypes.ColumnType.ColumnTensorArray:
+        return parse_tensorarray_bytes(column_data_type, column_vector)
+    if column_type == ttypes.ColumnType.ColumnSparse:
+        return parse_sparse_bytes(column_data_type, column_vector)
+    if column_type == ttypes.ColumnType.ColumnDate:
+        return parse_date_bytes(column_vector, null_bitmap)
+    if column_type == ttypes.ColumnType.ColumnTime:
+        return parse_time_bytes(column_vector, null_bitmap)
+    if column_type in (
+        ttypes.ColumnType.ColumnDateTime,
+        ttypes.ColumnType.ColumnTimestamp,
+    ):
+        return parse_datetime_bytes(column_vector, null_bitmap)
+    if column_type == ttypes.ColumnType.ColumnInterval:
+        return parse_interval_bytes(column_vector, null_bitmap)
+    if column_type == ttypes.ColumnType.ColumnArray:
+        return parse_array_bytes(column_data_type, column_vector)
+    raise NotImplementedError(f"Unsupported type {column_type}")
 
 
 # The server sends NULL cells of these types as zero vectors or empty values
@@ -470,6 +298,51 @@ def parse_array_bytes(column_data_type: ttypes.DataType, bytes_data):
     return results
 
 
+_ARRAY_POD_TYPES = {
+    ttypes.LogicType.Boolean: (ttypes.ColumnType.ColumnBool, 1),
+    ttypes.LogicType.TinyInt: (ttypes.ColumnType.ColumnInt8, 1),
+    ttypes.LogicType.SmallInt: (ttypes.ColumnType.ColumnInt16, 2),
+    ttypes.LogicType.Integer: (ttypes.ColumnType.ColumnInt32, 4),
+    ttypes.LogicType.BigInt: (ttypes.ColumnType.ColumnInt64, 8),
+    ttypes.LogicType.Float: (ttypes.ColumnType.ColumnFloat32, 4),
+    ttypes.LogicType.Double: (ttypes.ColumnType.ColumnFloat64, 8),
+    ttypes.LogicType.Float16: (ttypes.ColumnType.ColumnFloat16, 2),
+    ttypes.LogicType.BFloat16: (ttypes.ColumnType.ColumnBFloat16, 2),
+    ttypes.LogicType.Date: (ttypes.ColumnType.ColumnDate, 4),
+    ttypes.LogicType.Time: (ttypes.ColumnType.ColumnTime, 4),
+    ttypes.LogicType.DateTime: (ttypes.ColumnType.ColumnDateTime, 8),
+    ttypes.LogicType.Timestamp: (ttypes.ColumnType.ColumnTimestamp, 8),
+    ttypes.LogicType.Interval: (ttypes.ColumnType.ColumnInterval, 4),
+}
+
+
+def _embedding_element_byte_size(element_type, dimension):
+    if element_type == ttypes.ElementType.ElementBit:
+        return dimension // 8
+    if element_type in (
+        ttypes.ElementType.ElementUInt8,
+        ttypes.ElementType.ElementInt8,
+    ):
+        return dimension
+    if element_type in (
+        ttypes.ElementType.ElementInt16,
+        ttypes.ElementType.ElementFloat16,
+        ttypes.ElementType.ElementBFloat16,
+    ):
+        return dimension * 2
+    if element_type in (
+        ttypes.ElementType.ElementInt32,
+        ttypes.ElementType.ElementFloat32,
+    ):
+        return dimension * 4
+    if element_type in (
+        ttypes.ElementType.ElementInt64,
+        ttypes.ElementType.ElementFloat64,
+    ):
+        return dimension * 8
+    return None
+
+
 def parse_single_array_bytes(column_data_type: ttypes.DataType, bytes_data, offset):
     assert column_data_type.logic_type == ttypes.LogicType.Array
     element_data_type: ttypes.DataType = (
@@ -477,97 +350,16 @@ def parse_single_array_bytes(column_data_type: ttypes.DataType, bytes_data, offs
     )
     array_element_cnt = struct.unpack("I", bytes_data[offset : offset + 4])[0]
     offset += 4
-    tmp_column_type = None
-    single_pod_element_size = 0
-    parse_single_element_func = None
-    # TODO: RowID is always converted to BigInt, check src/function/builtin_functions.cpp
-    match element_data_type.logic_type:
-        case ttypes.LogicType.Boolean:
-            tmp_column_type = ttypes.ColumnType.ColumnBool
-            single_pod_element_size = 1
-        case ttypes.LogicType.TinyInt:
-            tmp_column_type = ttypes.ColumnType.ColumnInt8
-            single_pod_element_size = 1
-        case ttypes.LogicType.SmallInt:
-            tmp_column_type = ttypes.ColumnType.ColumnInt16
-            single_pod_element_size = 2
-        case ttypes.LogicType.Integer:
-            tmp_column_type = ttypes.ColumnType.ColumnInt32
-            single_pod_element_size = 4
-        case ttypes.LogicType.BigInt:
-            tmp_column_type = ttypes.ColumnType.ColumnInt64
-            single_pod_element_size = 8
-        case ttypes.LogicType.Float:
-            tmp_column_type = ttypes.ColumnType.ColumnFloat32
-            single_pod_element_size = 4
-        case ttypes.LogicType.Double:
-            tmp_column_type = ttypes.ColumnType.ColumnFloat64
-            single_pod_element_size = 8
-        case ttypes.LogicType.Float16:
-            tmp_column_type = ttypes.ColumnType.ColumnFloat16
-            single_pod_element_size = 2
-        case ttypes.LogicType.BFloat16:
-            tmp_column_type = ttypes.ColumnType.ColumnBFloat16
-            single_pod_element_size = 2
-        case ttypes.LogicType.Embedding:
-            tmp_column_type = ttypes.ColumnType.ColumnEmbedding
-            embedding_dimension = (
-                element_data_type.physical_type.embedding_type.dimension
-            )
-            match element_data_type.physical_type.embedding_type.element_type:
-                case ttypes.ElementType.ElementBit:
-                    single_pod_element_size = embedding_dimension // 8
-                case ttypes.ElementType.ElementUInt8:
-                    single_pod_element_size = embedding_dimension
-                case ttypes.ElementType.ElementInt8:
-                    single_pod_element_size = embedding_dimension
-                case ttypes.ElementType.ElementInt16:
-                    single_pod_element_size = embedding_dimension * 2
-                case ttypes.ElementType.ElementInt32:
-                    single_pod_element_size = embedding_dimension * 4
-                case ttypes.ElementType.ElementInt64:
-                    single_pod_element_size = embedding_dimension * 8
-                case ttypes.ElementType.ElementFloat32:
-                    single_pod_element_size = embedding_dimension * 4
-                case ttypes.ElementType.ElementFloat64:
-                    single_pod_element_size = embedding_dimension * 8
-                case ttypes.ElementType.ElementFloat16:
-                    single_pod_element_size = embedding_dimension * 2
-                case ttypes.ElementType.ElementBFloat16:
-                    single_pod_element_size = embedding_dimension * 2
-                case _:
-                    raise NotImplementedError(f"Unsupported type {element_data_type}")
-        case ttypes.LogicType.Date:
-            tmp_column_type = ttypes.ColumnType.ColumnDate
-            single_pod_element_size = 4
-        case ttypes.LogicType.Time:
-            tmp_column_type = ttypes.ColumnType.ColumnTime
-            single_pod_element_size = 4
-        case ttypes.LogicType.DateTime:
-            tmp_column_type = ttypes.ColumnType.ColumnDateTime
-            single_pod_element_size = 8
-        case ttypes.LogicType.Timestamp:
-            tmp_column_type = ttypes.ColumnType.ColumnTimestamp
-            single_pod_element_size = 8
-        case ttypes.LogicType.Interval:
-            tmp_column_type = ttypes.ColumnType.ColumnInterval
-            single_pod_element_size = 4
-        case ttypes.LogicType.Varchar:
-            parse_single_element_func = parse_single_str_bytes
-        case ttypes.LogicType.Json:
-            parse_single_element_func = parse_single_str_bytes
-        case ttypes.LogicType.MultiVector:
-            parse_single_element_func = parse_single_tensor_bytes
-        case ttypes.LogicType.Tensor:
-            parse_single_element_func = parse_single_tensor_bytes
-        case ttypes.LogicType.TensorArray:
-            parse_single_element_func = parse_single_tensorarray_bytes
-        case ttypes.LogicType.Sparse:
-            parse_single_element_func = parse_single_sparse_bytes
-        case ttypes.LogicType.Array:
-            parse_single_element_func = parse_single_array_bytes
-        case _:
-            raise NotImplementedError(f"Unexpected type {element_data_type}")
+    logic_type = element_data_type.logic_type
+    parse_single_element_func = {
+        ttypes.LogicType.Varchar: parse_single_str_bytes,
+        ttypes.LogicType.Json: parse_single_str_bytes,
+        ttypes.LogicType.MultiVector: parse_single_tensor_bytes,
+        ttypes.LogicType.Tensor: parse_single_tensor_bytes,
+        ttypes.LogicType.TensorArray: parse_single_tensorarray_bytes,
+        ttypes.LogicType.Sparse: parse_single_sparse_bytes,
+        ttypes.LogicType.Array: parse_single_array_bytes,
+    }.get(logic_type)
     if parse_single_element_func is not None:
         array_data = []
         for _ in range(array_element_cnt):
@@ -576,13 +368,26 @@ def parse_single_array_bytes(column_data_type: ttypes.DataType, bytes_data, offs
             )
             array_data.append(element_data)
         return array_data, offset
-    assert tmp_column_type is not None
+
+    if logic_type == ttypes.LogicType.Embedding:
+        embedding_type = element_data_type.physical_type.embedding_type
+        single_pod_element_size = _embedding_element_byte_size(
+            embedding_type.element_type, embedding_type.dimension
+        )
+        if single_pod_element_size is None:
+            raise NotImplementedError(f"Unsupported type {element_data_type}")
+        tmp_column_type = ttypes.ColumnType.ColumnEmbedding
+    else:
+        pod = _ARRAY_POD_TYPES.get(logic_type)
+        if pod is None:
+            raise NotImplementedError(f"Unexpected type {element_data_type}")
+        tmp_column_type, single_pod_element_size = pod
+
     bytes_len = array_element_cnt * single_pod_element_size
     array_data = column_vector_to_list(
         tmp_column_type, element_data_type, [bytes_data[offset : offset + bytes_len]]
     )
-    offset += bytes_len
-    return array_data, offset
+    return array_data, offset + bytes_len
 
 
 def parse_bytes(bytes_data):
@@ -647,81 +452,10 @@ def parse_single_tensorarray_bytes(
 
 
 def tensor_to_list(column_data_type: ttypes.DataType, binary_data) -> list[list[Any]]:
-    dimension = column_data_type.physical_type.embedding_type.dimension
-    if (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementBit
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data)}B", binary_data))
-        result = []
-        if dimension % 8 != 0:
-            raise ValueError(f"Unsupported dimension {dimension}")
-        sub_dim: int = dimension // 8
-        for i in range(0, len(all_list), sub_dim):
-            mid_res = all_list[i : i + sub_dim]
-            mid_res_int: int = 0
-            for j in reversed(mid_res):
-                mid_res_int = mid_res_int * 256 + j
-            result.append([f"\u007b0:0{dimension}b\u007d".format(mid_res_int)[::-1]])
-        return result
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementUInt8
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data)}B", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementInt8
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data)}b", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementInt16
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data) // 2}h", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementInt32
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data) // 4}i", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementInt64
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data) // 8}q", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementFloat32
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data) // 4}f", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementFloat64
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data) // 8}d", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementFloat16
-    ):
-        all_list = list(struct.unpack(f"<{len(binary_data) // 2}e", binary_data))
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    elif (
-        column_data_type.physical_type.embedding_type.element_type
-        == ttypes.ElementType.ElementBFloat16
-    ):
-        all_list = bf16_bytes_to_float32_list(binary_data)
-        return [all_list[i : i + dimension] for i in range(0, len(all_list), dimension)]
-    else:
-        raise NotImplementedError(
-            f"Unsupported type {column_data_type.physical_type.embedding_type.element_type}"
-        )
+    embedding_type = column_data_type.physical_type.embedding_type
+    return _decode_embedding_values(
+        binary_data, embedding_type.element_type, embedding_type.dimension
+    )
 
 
 def parse_sparse_bytes(column_data_type: ttypes.DataType, column_vector):
@@ -737,77 +471,43 @@ def parse_sparse_bytes(column_data_type: ttypes.DataType, column_vector):
 
 
 def parse_single_sparse_bytes(column_data_type: ttypes.DataType, column_vector, offset):
-    element_type = column_data_type.physical_type.sparse_type.element_type
-    index_type = column_data_type.physical_type.sparse_type.index_type
+    sparse_type = column_data_type.physical_type.sparse_type
+    element_type = sparse_type.element_type
+    index_type = sparse_type.index_type
     nnz = struct.unpack("I", column_vector[offset : offset + 4])[0]
     offset += 4
-    # print(nnz)
-    match index_type:
-        case ttypes.ElementType.ElementInt8:
-            indices = struct.unpack(f"<{nnz}b", column_vector[offset : offset + nnz])
-            offset += nnz
-        case ttypes.ElementType.ElementInt16:
-            indices = struct.unpack(
-                f"<{nnz}h", column_vector[offset : offset + nnz * 2]
-            )
-            offset += nnz * 2
-        case ttypes.ElementType.ElementInt32:
-            indices = struct.unpack(
-                f"<{nnz}i", column_vector[offset : offset + nnz * 4]
-            )
-            offset += nnz * 4
-        case ttypes.ElementType.ElementInt64:
-            indices = struct.unpack(
-                f"<{nnz}q", column_vector[offset : offset + nnz * 8]
-            )
-            offset += nnz * 8
-        case _:
-            raise NotImplementedError(f"Unsupported type {index_type}")
-    match element_type:
-        case ttypes.ElementType.ElementUInt8:
-            values = struct.unpack(f"<{nnz}B", column_vector[offset : offset + nnz])
-            offset += nnz
-        case ttypes.ElementType.ElementInt8:
-            values = struct.unpack(f"<{nnz}b", column_vector[offset : offset + nnz])
-            offset += nnz
-        case ttypes.ElementType.ElementInt16:
-            values = struct.unpack(f"<{nnz}h", column_vector[offset : offset + nnz * 2])
-            offset += nnz * 2
-        case ttypes.ElementType.ElementInt32:
-            values = struct.unpack(f"<{nnz}i", column_vector[offset : offset + nnz * 4])
-            offset += nnz * 4
-        case ttypes.ElementType.ElementInt64:
-            values = struct.unpack(f"<{nnz}q", column_vector[offset : offset + nnz * 8])
-            offset += nnz * 8
-        case ttypes.ElementType.ElementFloat32:
-            values = struct.unpack(f"<{nnz}f", column_vector[offset : offset + nnz * 4])
-            offset += nnz * 4
-        case ttypes.ElementType.ElementFloat64:
-            values = struct.unpack(f"<{nnz}d", column_vector[offset : offset + nnz * 8])
-            offset += nnz * 8
-        case ttypes.ElementType.ElementFloat16:
-            values = struct.unpack(f"<{nnz}e", column_vector[offset : offset + nnz * 2])
-            offset += nnz * 2
-        case ttypes.ElementType.ElementBFloat16:
-            values = bf16_bytes_to_float32_list(
-                column_vector[offset : offset + nnz * 2]
-            )
-            offset += nnz * 2
-        case ttypes.ElementType.ElementBit:
+    index_spec = {
+        ttypes.ElementType.ElementInt8: ("b", 1),
+        ttypes.ElementType.ElementInt16: ("h", 2),
+        ttypes.ElementType.ElementInt32: ("i", 4),
+        ttypes.ElementType.ElementInt64: ("q", 8),
+    }.get(index_type)
+    if index_spec is None:
+        raise NotImplementedError(f"Unsupported type {index_type}")
+    fmt, size = index_spec
+    indices = struct.unpack(f"<{nnz}{fmt}", column_vector[offset : offset + nnz * size])
+    offset += nnz * size
+
+    if element_type == ttypes.ElementType.ElementBFloat16:
+        values = bf16_bytes_to_float32_list(column_vector[offset : offset + nnz * 2])
+    else:
+        value_spec = {
+            ttypes.ElementType.ElementUInt8: ("B", 1),
+            ttypes.ElementType.ElementInt8: ("b", 1),
+            ttypes.ElementType.ElementInt16: ("h", 2),
+            ttypes.ElementType.ElementInt32: ("i", 4),
+            ttypes.ElementType.ElementInt64: ("q", 8),
+            ttypes.ElementType.ElementFloat32: ("f", 4),
+            ttypes.ElementType.ElementFloat64: ("d", 8),
+            ttypes.ElementType.ElementFloat16: ("e", 2),
+        }.get(element_type)
+        if value_spec is None:
             raise NotImplementedError(f"Unsupported type {element_type}")
-        case _:
-            raise NotImplementedError(f"Unsupported type {element_type}")
-    # print("indices: {}, values: {}".format(indices, values))
+        fmt, size = value_spec
+        values = struct.unpack(
+            f"<{nnz}{fmt}", column_vector[offset : offset + nnz * size]
+        )
     return SparseVector(list(indices), list(values)).to_dict(), offset
-
-
-def find_data_type(
-    column_name: str, column_defs: list[ttypes.ColumnDef]
-) -> ttypes.DataType:
-    for column_def in column_defs:
-        if column_def.name == column_name:
-            return column_def.data_type
-    raise KeyError(f"column name {column_name} not found in column defs")
 
 
 def build_result(
@@ -908,16 +608,7 @@ def make_match_tensor_expr(
     return match_tensor_expr
 
 
-def make_match_sparse_expr(
-    vector_column_name: str,
-    sparse_data: SparseVector | dict,
-    metric_type: str,
-    topn: int,
-    opt_params: dict | None = None,
-    filter_expr: ParsedExpr | None = None,
-):
-    column_expr = ColumnExpr(column_name=[vector_column_name], star=False)
-
+def _sparse_constant_expr(sparse_data):
     query_sparse_expr = ConstantExpr()
 
     match sparse_data:
@@ -939,38 +630,53 @@ def make_match_sparse_expr(
                 "No values! Sparse data does not support bool value type now",
             )
         case dict():
-            if len(sparse_data) == 0:
-                raise InfinityException(
-                    ErrorCode.INVALID_EXPRESSION, "Empty sparse vector"
-                )
-            sparse_values = list(sparse_data.values())
-            if all(isinstance(vv, int) for vv in sparse_values):
-                query_sparse_expr.literal_type = LiteralType.SparseIntegerArray
-                query_sparse_expr.i64_array_idx = [int(kk) for kk in sparse_data.keys()]
-                query_sparse_expr.i64_array_value = [int(vv) for vv in sparse_values]
-            elif all(isinstance(vv, (int, float)) for vv in sparse_values):
-                # Any float among the values: store as a double sparse array.
-                # Dispatching on the first value alone truncated floats via int(vv).
-                query_sparse_expr.literal_type = LiteralType.SparseDoubleArray
-                query_sparse_expr.i64_array_idx = [int(kk) for kk in sparse_data.keys()]
-                query_sparse_expr.f64_array_value = [float(vv) for vv in sparse_values]
-            else:
-                raise InfinityException(
-                    ErrorCode.INVALID_EXPRESSION,
-                    f"Invalid sparse vector value type: {type(next(iter(sparse_data.values())))}",
-                )
+            _fill_sparse_dict_constant(query_sparse_expr, sparse_data)
         case _:
             raise InfinityException(
                 ErrorCode.INVALID_CONSTANT_TYPE,
                 f"Invalid sparse data type {type(sparse_data)}",
             )
+    return query_sparse_expr
+
+
+def _fill_sparse_dict_constant(query_sparse_expr, sparse_data):
+    if len(sparse_data) == 0:
+        raise InfinityException(ErrorCode.INVALID_EXPRESSION, "Empty sparse vector")
+    sparse_values = list(sparse_data.values())
+    if all(isinstance(vv, int) for vv in sparse_values):
+        query_sparse_expr.literal_type = LiteralType.SparseIntegerArray
+        query_sparse_expr.i64_array_idx = [int(kk) for kk in sparse_data.keys()]
+        query_sparse_expr.i64_array_value = [int(vv) for vv in sparse_values]
+    elif all(isinstance(vv, (int, float)) for vv in sparse_values):
+        # Any float among the values: store as a double sparse array.
+        # Dispatching on the first value alone truncated floats via int(vv).
+        query_sparse_expr.literal_type = LiteralType.SparseDoubleArray
+        query_sparse_expr.i64_array_idx = [int(kk) for kk in sparse_data.keys()]
+        query_sparse_expr.f64_array_value = [float(vv) for vv in sparse_values]
+    else:
+        raise InfinityException(
+            ErrorCode.INVALID_EXPRESSION,
+            f"Invalid sparse vector value type: {type(next(iter(sparse_data.values())))}",
+        )
+
+
+def make_match_sparse_expr(
+    vector_column_name: str,
+    sparse_data: SparseVector | dict,
+    metric_type: str,
+    topn: int,
+    opt_params: dict | None = None,
+    filter_expr: ParsedExpr | None = None,
+):
+    column_expr = ColumnExpr(column_name=[vector_column_name], star=False)
+    query_sparse_expr = _sparse_constant_expr(sparse_data)
 
     match_sparse_options = []
     if opt_params is not None:
         for k, v in opt_params.items():
             match_sparse_options.append(InitParameter(param_name=k, param_value=v))
 
-    match_sparse_expr = MatchSparseExpr(
+    return MatchSparseExpr(
         column_expr=column_expr,
         query_sparse_expr=query_sparse_expr,
         metric_type=metric_type,
@@ -978,4 +684,3 @@ def make_match_sparse_expr(
         opt_params=match_sparse_options,
         filter_expr=filter_expr,
     )
-    return match_sparse_expr

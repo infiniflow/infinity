@@ -94,6 +94,153 @@ def _python_scalar(value):
     return int(value) if isinstance(value, np.integer) else float(value)
 
 
+def _declared_is_varchar(col_name, col_types):
+    declared_type = col_types.get(col_name)
+    if declared_type is None:
+        return _parse_cast_target_type(col_name) == "string"
+    return declared_type.lower() == "varchar"
+
+
+def _coerce_bool_value(v, col_name, col_types):
+    col_type = col_types.get(col_name)
+    if col_type is None:
+        cast_dtype = _parse_cast_target_type(col_name)
+        coerce_bool = cast_dtype is None or cast_dtype == "boolean"
+    else:
+        coerce_bool = col_type.lower() in ("bool", "boolean")
+    if not coerce_bool:
+        return v
+    lower = v.lower()
+    if lower == "true":
+        return True
+    if lower == "false":
+        return False
+    if lower == "none":
+        return None
+    return v
+
+
+def _parse_cell_value(col_name, v, col_types):
+    # A varchar cell, or a CAST(... AS VARCHAR) result, is text: never parse it
+    # as a list or a sparse vector, whatever it looks like.
+    if (
+        v is None
+        or isinstance(v, (int, float))
+        or _declared_is_varchar(col_name, col_types)
+    ):
+        return v
+    if (
+        is_bit_embedding_type(col_types.get(col_name))
+        and v.startswith("[")
+        and v.endswith("]")
+    ):
+        # "[01000000]" is a bit string, not a number; keep it like the thrift client does
+        return [v[1:-1]]
+    if is_list(v) and not is_json_function(col_name):
+        # Don't parse lists for JSON extraction functions - keep them as strings
+        return ast.literal_eval(v)
+    if is_date(v) or is_time(v) or is_datetime(v):
+        return v
+    if is_sparse(v):
+        return str2sparse(v)
+    # The HTTP server serializes boolean columns as the strings
+    # "true"/"false". Only coerce when the column is actually boolean
+    # (or has no declared type, e.g. an expression), so varchar cells
+    # that happen to contain "true"/"false"/"None" are not corrupted.
+    return _coerce_bool_value(v, col_name, col_types)
+
+
+def _infer_expression_type(k, col_types):
+    k1 = k
+    for char in "()+-,":
+        k1 = k1.replace(char, " ")
+    cols = [col for col in k1.split(" ") if col != ""]
+    function_name = ""
+    df_type = None
+    for col in cols:
+        col_s = col.strip()
+        if col_s in col_types:
+            df_type = function_return_type(
+                function_name, type_to_dtype(col_types[col_s])
+            )
+        elif col_s.isdigit() and df_type != "Float64":
+            df_type = function_return_type(function_name, "Int32")
+        elif is_float(col_s):
+            df_type = function_return_type(function_name, "Float64")
+        elif col == "/":
+            return "Float64"
+        else:
+            function_name = col_s.lower()
+            if function_name in functions:
+                df_type = function_return_type(function_name, None)
+            if function_name in bool_functions:
+                return "boolean"
+    return df_type
+
+
+def _infer_df_type(k, col_types):
+    cast_dtype = _parse_cast_target_type(k)
+    if cast_dtype is not None:
+        return cast_dtype
+    df_type = None
+    if k in col_types:
+        df_type = type_to_dtype(col_types[k])
+    if k in ("DISTANCE", "SCORE", "SIMILARITY"):
+        df_type = "Float32"
+    expression_type = _infer_expression_type(k, col_types)
+    if expression_type is not None:
+        df_type = expression_type
+    return df_type
+
+
+def _http_get_json(net, url, key=None, headers=("accept",), with_data=True):
+    h = net.set_up_header(list(headers))
+    if with_data:
+        r = net.request(url, "get", h, {})
+    else:
+        r = net.request(url, "get", h)
+    net.raise_exception(r)
+    data = r.json()
+    return data[key] if key is not None else data
+
+
+def _snapshot_post(net, url, snapshot_name):
+    h = net.set_up_header(["accept", "content-type"])
+    d = {"snapshot_name": snapshot_name}
+    r = net.request(url, "post", h, d)
+    net.raise_exception(r)
+    return database_result()
+
+
+def _file_options_payload(data_path, options, extra_keys=()):
+    data = {
+        "file_path": data_path,
+        "file_type": "csv",
+        "header": False,
+        "delimiter": ",",
+    }
+    if options is not None:
+        for key in ("file_type", "header", "delimiter", *extra_keys):
+            if key in options:
+                data[key] = options[key]
+    return data
+
+
+def _send_table_payload(net, url, method, payload):
+    h = net.set_up_header(["accept", "content-type"])
+    d = net.set_up_data([], payload)
+    r = net.request(url, method, h, d)
+    net.raise_exception(r)
+    return database_result()
+
+
+def _put_no_data(net, url, headers=("accept",)):
+    h = net.set_up_header(list(headers))
+    r = net.request(url, "put", h)
+    net.raise_exception(r)
+    return database_result()
+
+
 class http_network_util:
     header_dict = baseHeader
     response_dict = baseResponse
@@ -248,53 +395,42 @@ class infinity_http:
         else:
             self.net = http_network_util(default_url)
 
+    def _set_role(self, role, name=None, address=None, return_result=False):
+        payload = {"role": role}
+        if name is not None:
+            payload["name"] = name
+        if address is not None:
+            payload["address"] = address
+        h = self.net.set_up_header(["accept", "content-type"])
+        d = self.net.set_up_data([], payload)
+        r = self.net.request("admin/node/current", "post", h, d)
+        self.net.raise_exception(r)
+        if return_result:
+            return database_result()
+
     def disconnect(self):
         print("disconnect")
         return database_result()
 
     def set_role_standalone(self, node_name):
-        url = "admin/node/current"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data([], {"role": "standalone", "name": node_name})
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
+        self._set_role("standalone", name=node_name)
 
     def set_role_admin(self):
-        url = "admin/node/current"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data([], {"role": "admin"})
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
+        self._set_role("admin")
 
     def set_role_leader(self, node_name):
-        url = "admin/node/current"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data([], {"role": "leader", "name": node_name})
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return self._set_role("leader", name=node_name, return_result=True)
 
     def set_role_follower(self, node_name, leader_addr):
-        url = "admin/node/current"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data(
-            [], {"role": "follower", "name": node_name, "address": leader_addr}
+        return self._set_role(
+            "follower", name=node_name, address=leader_addr, return_result=True
         )
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
 
     def set_role_learner(self, node_name, leader_addr):
-        url = "admin/node/current"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data(
-            [], {"role": "learner", "name": node_name, "address": leader_addr}
+        return self._set_role(
+            "learner", name=node_name, address=leader_addr, return_result=True
         )
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
 
-    # database
     def create_database(self, db_name, opt=ConflictType.Error):
         # The Thrift adapter validates the name client-side before sending the
         # request; the server would otherwise only answer with a bare 404.
@@ -358,17 +494,12 @@ class infinity_http:
 
     def show_database(self, db_name):
         url = f"databases/{db_name}"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(database_name=r.json()["database_name"])
+        return database_result(
+            database_name=_http_get_json(self.net, url, "database_name")
+        )
 
     def show_nodes(self):
-        url = "admin/nodes"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(nodes=r.json()["nodes"])
+        return database_result(nodes=_http_get_json(self.net, "admin/nodes", "nodes"))
 
     def remove_node(self, node_name):
         url = f"admin/node/{node_name}"
@@ -424,45 +555,22 @@ class infinity_http:
 
     def show_config(self, config_name: str):
         url = f"configs/{config_name}"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(config_value=r.json()[config_name])
+        return database_result(config_value=_http_get_json(self.net, url, config_name))
 
     def show_admin_variables(self):
-        url = "admin/variables"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(data=r.json()["role"])
+        return database_result(data=_http_get_json(self.net, "admin/variables", "role"))
 
     def show_admin_configs(self):
-        url = "admin/configs"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(data=r.json())
+        return database_result(data=_http_get_json(self.net, "admin/configs"))
 
     def show_admin_catalogs(self):
-        url = "admin/catalogs"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(data=r.json())
+        return database_result(data=_http_get_json(self.net, "admin/catalogs"))
 
     def show_admin_logs(self):
-        url = "admin/logs"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(data=r.json())
+        return database_result(data=_http_get_json(self.net, "admin/logs"))
 
     def list_nodes(self):
-        url = "admin/nodes"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "get", h, {})
-        self.net.raise_exception(r)
-        return database_result(data=r.json()["nodes"])
+        return database_result(data=_http_get_json(self.net, "admin/nodes", "nodes"))
 
     def list_snapshots(self):
         """List all snapshots via HTTP API"""
@@ -507,30 +615,15 @@ class infinity_http:
 
     def restore_database_snapshot(self, snapshot_name):
         """Restore a database from a snapshot"""
-        url = "snapshots/database/restore"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = {"snapshot_name": snapshot_name}
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return _snapshot_post(self.net, "snapshots/database/restore", snapshot_name)
 
     def create_system_snapshot(self, snapshot_name):
         """Create a system-wide snapshot"""
-        url = "snapshots/system"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = {"snapshot_name": snapshot_name}
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return _snapshot_post(self.net, "snapshots/system", snapshot_name)
 
     def restore_system_snapshot(self, snapshot_name):
         """Restore system from a snapshot"""
-        url = "snapshots/system/restore"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = {"snapshot_name": snapshot_name}
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return _snapshot_post(self.net, "snapshots/system/restore", snapshot_name)
 
     def drop_snapshot(self, snapshot_name):
         """Drop a snapshot"""
@@ -671,12 +764,7 @@ class database_http:
 
     def restore_table_snapshot(self, snapshot_name):
         """Restore a table from a snapshot"""
-        url = "snapshots/restore"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = {"snapshot_name": snapshot_name}
-        r = self.net.request(url, "post", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return _snapshot_post(self.net, "snapshots/restore", snapshot_name)
 
 
 class table_http:
@@ -722,12 +810,8 @@ class table_http:
 
     def compact(self):
         url = f"databases/{self.database_name}/tables/{self.table_name}/compact"
-        h = self.net.set_up_header(["accept", "content-type"])
-        r = self.net.request(url, "put", h)
-        self.net.raise_exception(r)
-        return database_result()
+        return _put_no_data(self.net, url, ["accept", "content-type"])
 
-    # index
     def create_index(
         self,
         index_name,
@@ -817,17 +901,11 @@ class table_http:
 
     def dump_index(self, index_name):
         url = f"databases/{self.database_name}/tables/{self.table_name}/indexes/{index_name}/dump"
-        h = self.net.set_up_header(["accept"])
-        r = self.net.request(url, "put", h)
-        self.net.raise_exception(r)
-        return database_result()
+        return _put_no_data(self.net, url)
 
     def optimize(self):
         url = f"databases/{self.database_name}/tables/{self.table_name}/optimize"
-        h = self.net.set_up_header(["accept", "content-type"])
-        r = self.net.request(url, "put", h)
-        self.net.raise_exception(r)
-        return database_result()
+        return _put_no_data(self.net, url, ["accept", "content-type"])
 
     def alter_index(self, index_name="", alter_index_options={}):
         url = f"databases/{self.database_name}/tables/{self.table_name}/indexes/{index_name}"
@@ -895,53 +973,17 @@ class table_http:
         data_path="/home/infiniflow/Documents/development/infinity/test/data/csv/pysdk_test.csv",
         import_options={},
     ):
-        data = {}
-        data["file_path"] = data_path
-        data["file_type"] = "csv"
-        data["header"] = False
-        data["delimiter"] = ","
-        if import_options is not None:
-            if "file_type" in import_options:
-                data["file_type"] = import_options["file_type"]
-            if "header" in import_options:
-                data["header"] = import_options["header"]
-            if "delimiter" in import_options:
-                data["delimiter"] = import_options["delimiter"]
-
+        data = _file_options_payload(data_path, import_options)
         url = f"databases/{self.database_name}/tables/{self.table_name}"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data([], data)
-        r = self.net.request(url, "put", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return _send_table_payload(self.net, url, "put", data)
 
     def export_data(self, data_path="", export_options={}, columns=[]):
-        data = {}
-        data["file_path"] = data_path
-        data["file_type"] = "csv"
-        data["header"] = False
-        data["delimiter"] = ","
-        if "file_type" in export_options:
-            data["file_type"] = export_options["file_type"]
-        if "header" in export_options:
-            data["header"] = export_options["header"]
-        if "delimiter" in export_options:
-            data["delimiter"] = export_options["delimiter"]
-        if "offset" in export_options:
-            data["offset"] = export_options["offset"]
-        if "limit" in export_options:
-            data["limit"] = export_options["limit"]
-        if "row_limit" in export_options:
-            data["row_limit"] = export_options["row_limit"]
-
+        data = _file_options_payload(
+            data_path, export_options, ("offset", "limit", "row_limit")
+        )
         data["columns"] = columns
-
         url = f"databases/{self.database_name}/table/{self.table_name}"
-        h = self.net.set_up_header(["accept", "content-type"])
-        d = self.net.set_up_data([], data)
-        r = self.net.request(url, "get", h, d)
-        self.net.raise_exception(r)
-        return database_result()
+        return _send_table_payload(self.net, url, "get", data)
 
     def add_columns(self, columns_definition={}):
         url = f"databases/{self.database_name}/tables/{self.table_name}/columns"
@@ -1021,9 +1063,7 @@ class table_http_result:
         self._offset = None
         self._option = None
 
-    def select(self):
-        url = f"databases/{self.table_http.database_name}/tables/{self.table_http.table_name}/docs"
-        h = self.table_http.net.set_up_header(["accept", "content-type"])
+    def _query_params(self, limit_as_str: bool = False) -> dict:
         tmp = {}
         if len(self._filter):
             tmp["filter"] = self._filter
@@ -1040,11 +1080,17 @@ class table_http_result:
         if len(self._having):
             tmp["having"] = self._having
         if self._limit is not None:
-            tmp["limit"] = str(self._limit)
+            tmp["limit"] = str(self._limit) if limit_as_str else self._limit
         if self._offset is not None:
-            tmp["offset"] = str(self._offset)
+            tmp["offset"] = str(self._offset) if limit_as_str else self._offset
         if self._option is not None:
             tmp["option"] = self._option
+        return tmp
+
+    def select(self):
+        url = f"databases/{self.table_http.database_name}/tables/{self.table_http.table_name}/docs"
+        h = self.table_http.net.set_up_header(["accept", "content-type"])
+        tmp = self._query_params(limit_as_str=True)
         # print(tmp)
         d = self.table_http.net.set_up_data([], tmp)
 
@@ -1094,28 +1140,7 @@ class table_http_result:
     def explain(self, ExplainType=ExplainType.Physical):
         url = f"databases/{self.table_http.database_name}/tables/{self.table_http.table_name}/meta"
         h = self.table_http.net.set_up_header(["accept", "content-type"])
-        tmp = {}
-        if len(self._filter):
-            tmp["filter"] = self._filter
-        if len(self._search_exprs):
-            tmp["search"] = self._search_exprs
-        if len(self._output):
-            tmp["output"] = self._output
-        if len(self._highlight):
-            tmp["highlight"] = self._highlight
-        if len(self._sort):
-            tmp["sort"] = self._sort
-        if len(self._group_by):
-            tmp["group_by"] = self._group_by
-        if len(self._having):
-            tmp["having"] = self._having
-        if self._limit is not None:
-            tmp["limit"] = self._limit
-        if self._offset is not None:
-            tmp["offset"] = self._offset
-        if self._option is not None:
-            tmp["option"] = self._option
-
+        tmp = self._query_params(limit_as_str=False)
         tmp["explain_type"] = ExplainType_transfrom(ExplainType)
         # print(tmp)
         d = self.table_http.net.set_up_data([], tmp)
@@ -1311,6 +1336,37 @@ class table_http_result:
         self._search_exprs.append(tmp_fusion_expr)
         return self
 
+    def _initial_df_dict(self, col_types):
+        df_dict = {}
+        for output_col in self._output:
+            if output_col in col_types:
+                df_dict[output_col] = ()
+        # when output["*"] and output_res is empty
+        for output_col in self._output:
+            if output_col == "*":
+                for col in col_types:
+                    df_dict[col] = ()
+        return df_dict
+
+    def _parse_output_rows(self, df_dict, col_types):
+        line_i = 0
+        for res in self.output_res:
+            for col in res:
+                col_name = next(iter(col))
+                v = col[col_name]
+                bitmap_value = col.get(col_name + "_bitmap")
+                if bitmap_value is not None and not bitmap_value:
+                    v = None
+                if col_name not in df_dict:
+                    df_dict[col_name] = ()
+                tup = df_dict[col_name]
+                if len(tup) == line_i + 1:
+                    continue
+                parsed = _parse_cell_value(col_name, v, col_types)
+                df_dict[col_name] = tup + (parsed,)
+            line_i += 1
+        return df_dict
+
     def to_result(self):
         import time
 
@@ -1320,85 +1376,8 @@ class table_http_result:
         # Time the data processing
         start_process = time.perf_counter()
 
-        df_dict = {}
         col_types = self.table_http.show_columns_type()
-        for output_col in self._output:
-            if output_col in col_types:
-                df_dict[output_col] = ()
-        # when output["*"] and output_res is empty
-        for output_col in self._output:
-            if output_col == "*":
-                for col in col_types:
-                    df_dict[col] = ()
-
-        line_i = 0
-        for res in self.output_res:
-            for col in res:
-                col_name = next(iter(col))
-                v = col[col_name]
-
-                bitmap = col_name + "_bitmap"
-                bitmap_value = col.get(bitmap)
-                if bitmap_value is not None and not bitmap_value:
-                    v = None
-
-                if col_name not in df_dict:
-                    df_dict[col_name] = ()
-                tup = df_dict[col_name]
-                if len(tup) == line_i + 1:
-                    continue
-
-                # A varchar cell, or a CAST(... AS VARCHAR) result, is text: never parse it
-                # as a list or a sparse vector, whatever it looks like.
-                declared_type = col_types.get(col_name)
-                if declared_type is None:
-                    is_varchar = _parse_cast_target_type(col_name) == "string"
-                else:
-                    is_varchar = declared_type.lower() == "varchar"
-                if v is None or isinstance(v, (int, float)) or is_varchar:
-                    new_tup = tup + (v,)
-                elif (
-                    is_bit_embedding_type(col_types.get(col_name))
-                    and v.startswith("[")
-                    and v.endswith("]")
-                ):
-                    # "[01000000]" is a bit string, not a number; keep it like the thrift client does
-                    new_tup = tup + ([v[1:-1]],)
-                elif is_list(v) and not is_json_function(col_name):
-                    # Don't parse lists for JSON extraction functions - keep them as strings
-                    new_tup = tup + (ast.literal_eval(v),)
-                elif is_date(v) or is_time(v) or is_datetime(v):
-                    new_tup = tup + (v,)
-                elif is_sparse(v):  # sparse vector
-                    sparse_vec = str2sparse(v)
-                    new_tup = tup + (sparse_vec,)
-                else:
-                    # The HTTP server serializes boolean columns as the strings
-                    # "true"/"false". Only coerce when the column is actually boolean
-                    # (or has no declared type, e.g. an expression), so varchar cells
-                    # that happen to contain "true"/"false"/"None" are not corrupted.
-                    col_type = col_types.get(col_name)
-                    if col_type is None:
-                        # No declared type: an expression column. An explicit
-                        # CAST pins the result type (e.g. CAST(c1 AS VARCHAR)
-                        # must stay a string), so only coerce when the cast
-                        # target is boolean or there is no cast at all.
-                        cast_dtype = _parse_cast_target_type(col_name)
-                        coerce_bool = cast_dtype is None or cast_dtype == "boolean"
-                    else:
-                        coerce_bool = col_type.lower() in ("bool", "boolean")
-                    if coerce_bool:
-                        if v.lower() == "true":
-                            v = True
-                        elif v.lower() == "false":
-                            v = False
-                        elif (
-                            v.lower() == "none"
-                        ):  # Convert string "None" to Python None
-                            v = None
-                    new_tup = tup + (v,)
-                df_dict[col_name] = new_tup
-            line_i += 1
+        df_dict = self._parse_output_rows(self._initial_df_dict(col_types), col_types)
         # print(self.output_res)
         # print(df_dict)
         extra_result = None
@@ -1408,46 +1387,9 @@ class table_http_result:
 
         df_type = {}
         for k in df_dict:
-            # Check if it's a CAST expression first
-            cast_dtype = _parse_cast_target_type(k)
-            if cast_dtype is not None:
-                df_type[k] = cast_dtype
-                continue
-
-            if k in col_types:  # might be object
-                df_type[k] = type_to_dtype(col_types[k])
-            if k in ["DISTANCE", "SCORE", "SIMILARITY"]:
-                df_type[k] = "Float32"
-            # "(c1 + c2)", "sqrt(c1), round(c1)"
-            k1 = k.replace("(", " ")
-            k1 = k1.replace(")", " ")
-            k1 = k1.replace("+", " ")
-            k1 = k1.replace("-", " ")
-            k1 = k1.replace(",", " ")
-            cols = k1.split(" ")
-            cols = [col for col in cols if col != ""]
-
-            function_name = ""
-            for col in cols:
-                if col.strip() in col_types:
-                    df_type[k] = type_to_dtype(col_types[col.strip()])
-                    df_type[k] = function_return_type(function_name, df_type[k])
-                elif col.strip().isdigit() and df_type.get(k) != "Float64":
-                    df_type[k] = "Int32"
-                    df_type[k] = function_return_type(function_name, df_type[k])
-                elif is_float(col.strip()):
-                    df_type[k] = "Float64"
-                    df_type[k] = function_return_type(function_name, df_type[k])
-                elif col == "/":
-                    df_type[k] = "Float64"
-                    break
-                else:
-                    function_name = col.strip().lower()
-                    if function_name in functions:
-                        df_type[k] = function_return_type(function_name, None)
-                    if function_name in bool_functions:
-                        df_type[k] = "boolean"
-                        break
+            inferred = _infer_df_type(k, col_types)
+            if inferred is not None:
+                df_type[k] = inferred
 
         end_process = time.perf_counter()
         process_time = (end_process - start_process) * 1000

@@ -51,6 +51,66 @@ from infinity.remote_thrift.utils import (
 from infinity.table import ExplainType
 from infinity.utils import deprecated_api
 
+_COPY_FILE_TYPES = {
+    "csv": ttypes.CopyFileType.CSV,
+    "json": ttypes.CopyFileType.JSON,
+    "jsonl": ttypes.CopyFileType.JSONL,
+    "fvecs": ttypes.CopyFileType.FVECS,
+    "csr": ttypes.CopyFileType.CSR,
+    "bvecs": ttypes.CopyFileType.BVECS,
+}
+
+_EXPORT_COPY_FILE_TYPES = {
+    "csv": ttypes.CopyFileType.CSV,
+    "jsonl": ttypes.CopyFileType.JSONL,
+    "fvecs": ttypes.CopyFileType.FVECS,
+}
+
+
+def _parse_copy_file_type(v, kind):
+    file_type = v.lower()
+    types = _COPY_FILE_TYPES if kind == "import" else _EXPORT_COPY_FILE_TYPES
+    result = types.get(file_type)
+    if result is None:
+        raise InfinityException(
+            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
+            f"Unrecognized {kind} file type: {file_type}",
+        )
+    return result
+
+
+def _parse_delimiter(v, kind):
+    if not isinstance(v, str):
+        raise InfinityException(
+            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
+            f"Unrecognized {kind} file delimiter: {v!r}",
+        )
+    delimiter = v.lower()
+    if len(delimiter) != 1:
+        raise InfinityException(
+            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
+            f"Unrecognized {kind} file delimiter: {delimiter}",
+        )
+    return delimiter[0]
+
+
+def _parse_header(v):
+    if isinstance(v, bool):
+        return v
+    raise InfinityException(
+        ErrorCode.IMPORT_FILE_FORMAT_ERROR,
+        "Boolean value is expected in header field",
+    )
+
+
+def _parse_optional_int(v, field):
+    if isinstance(v, int):
+        return v
+    raise InfinityException(
+        ErrorCode.IMPORT_FILE_FORMAT_ERROR,
+        f"Integer value is expected in '{field}' field",
+    )
+
 
 class RemoteTable:
     def __init__(self, conn, db_name, table_name):
@@ -299,45 +359,11 @@ class RemoteTable:
             for k, v in import_options.items():
                 key = k.lower()
                 if key == "file_type":
-                    file_type = v.lower()
-                    if file_type == "csv":
-                        options.copy_file_type = ttypes.CopyFileType.CSV
-                    elif file_type == "json":
-                        options.copy_file_type = ttypes.CopyFileType.JSON
-                    elif file_type == "jsonl":
-                        options.copy_file_type = ttypes.CopyFileType.JSONL
-                    elif file_type == "fvecs":
-                        options.copy_file_type = ttypes.CopyFileType.FVECS
-                    elif file_type == "csr":
-                        options.copy_file_type = ttypes.CopyFileType.CSR
-                    elif file_type == "bvecs":
-                        options.copy_file_type = ttypes.CopyFileType.BVECS
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            f"Unrecognized import file type: {file_type}",
-                        )
+                    options.copy_file_type = _parse_copy_file_type(v, "import")
                 elif key == "delimiter":
-                    if not isinstance(v, str):
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            f"Unrecognized import file delimiter: {v!r}",
-                        )
-                    delimiter = v.lower()
-                    if len(delimiter) != 1:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            f"Unrecognized import file delimiter: {delimiter}",
-                        )
-                    options.delimiter = delimiter[0]
+                    options.delimiter = _parse_delimiter(v, "import")
                 elif key == "header":
-                    if isinstance(v, bool):
-                        options.has_header = v
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            "Boolean value is expected in header field",
-                        )
+                    options.has_header = _parse_header(v)
                 else:
                     raise InfinityException(
                         ErrorCode.IMPORT_FILE_FORMAT_ERROR,
@@ -370,63 +396,17 @@ class RemoteTable:
             for k, v in export_options.items():
                 key = k.lower()
                 if key == "file_type":
-                    file_type = v.lower()
-                    if file_type == "csv":
-                        options.copy_file_type = ttypes.CopyFileType.CSV
-                    elif file_type == "jsonl":
-                        options.copy_file_type = ttypes.CopyFileType.JSONL
-                    elif file_type == "fvecs":
-                        options.copy_file_type = ttypes.CopyFileType.FVECS
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            f"Unrecognized export file type: {file_type}",
-                        )
+                    options.copy_file_type = _parse_copy_file_type(v, "export")
                 elif key == "delimiter":
-                    if not isinstance(v, str):
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            f"Unrecognized export file delimiter: {v!r}",
-                        )
-                    delimiter = v.lower()
-                    if len(delimiter) != 1:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            f"Unrecognized export file delimiter: {delimiter}",
-                        )
-                    options.delimiter = delimiter[0]
+                    options.delimiter = _parse_delimiter(v, "export")
                 elif key == "header":
-                    if isinstance(v, bool):
-                        options.has_header = v
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            "Boolean value is expected in header field",
-                        )
+                    options.has_header = _parse_header(v)
                 elif key == "offset":
-                    if isinstance(v, int):
-                        options.offset = v
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            "Integer value is expected in 'offset' field",
-                        )
+                    options.offset = _parse_optional_int(v, "offset")
                 elif key == "limit":
-                    if isinstance(v, int):
-                        options.limit = v
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            "Integer value is expected in 'limit' field",
-                        )
+                    options.limit = _parse_optional_int(v, "limit")
                 elif key == "row_limit":
-                    if isinstance(v, int):
-                        options.row_limit = v
-                    else:
-                        raise InfinityException(
-                            ErrorCode.IMPORT_FILE_FORMAT_ERROR,
-                            "Integer value is expected in 'row_limit' field",
-                        )
+                    options.row_limit = _parse_optional_int(v, "row_limit")
                 else:
                     raise InfinityException(
                         ErrorCode.IMPORT_FILE_FORMAT_ERROR,
@@ -699,22 +679,26 @@ class RemoteTable:
 
         return json.dumps(res)
 
+    def _query_args(self, query):
+        return {
+            "db_name": self._db_name,
+            "table_name": self._table_name,
+            "select_list": query.columns,
+            "highlight_list": query.highlight,
+            "search_expr": query.search,
+            "where_expr": query.filter,
+            "group_by_list": query.groupby,
+            "having_expr": query.having,
+            "limit_expr": query.limit,
+            "offset_expr": query.offset,
+        }
+
     def _execute_query(
         self, query: Query
     ) -> tuple[dict[str, list[Any]], dict[str, Any]]:
-
         # execute the query
         res = self._conn.select(
-            db_name=self._db_name,
-            table_name=self._table_name,
-            select_list=query.columns,
-            highlight_list=query.highlight,
-            search_expr=query.search,
-            where_expr=query.filter,
-            group_by_list=query.groupby,
-            having_expr=query.having,
-            limit_expr=query.limit,
-            offset_expr=query.offset,
+            **self._query_args(query),
             order_by_list=query.sort,
             total_hits_count=query.total_hits_count,
         )
@@ -727,16 +711,7 @@ class RemoteTable:
 
     def _explain_query(self, query: ExplainQuery) -> Any:
         res = self._conn.explain(
-            db_name=self._db_name,
-            table_name=self._table_name,
-            select_list=query.columns,
-            highlight_list=query.highlight,
-            search_expr=query.search,
-            where_expr=query.filter,
-            group_by_list=query.groupby,
-            having_expr=query.having,
-            limit_expr=query.limit,
-            offset_expr=query.offset,
+            **self._query_args(query),
             sort_list=query.sort,
             explain_type=query.explain_type.to_ttype(),
         )

@@ -465,53 +465,27 @@ class RagTokenizer:
     def _tradi2simp(self, line):
         return HanziConv.toSimplified(line)
 
-    def dfs_(self, chars, s, preTks, tkslist, _depth=0, _memo=None):
-        if _memo is None:
-            _memo = {}
-        MAX_DEPTH = 10
-        if _depth > MAX_DEPTH:
-            if s < len(chars):
-                copy_pretks = copy.deepcopy(preTks)
-                remaining = "".join(chars[s:])
-                copy_pretks.append((remaining, (-12, "")))
-                tkslist.append(copy_pretks)
-            return s
+    def _append_token(self, res, t, missing=(0, "")):
+        k = self.key_(t)
+        if k in self.trie_:
+            res.append((t, self.trie_[k]))
+        else:
+            res.append((t, missing))
 
-        state_key = (s, tuple(tk[0] for tk in preTks)) if preTks else (s, None)
-        if state_key in _memo:
-            return _memo[state_key]
+    @staticmethod
+    def _repetitive_prefix_end(chars, s):
+        if s >= len(chars) - 4:
+            return None
+        char_to_check = chars[s]
+        for i in range(1, 5):
+            if s + i >= len(chars) or chars[s + i] != char_to_check:
+                return None
+        end = s
+        while end < len(chars) and chars[end] == char_to_check:
+            end += 1
+        return end
 
-        res = s
-        if s >= len(chars):
-            tkslist.append(preTks)
-            _memo[state_key] = s
-            return s
-        if s < len(chars) - 4:
-            is_repetitive = True
-            char_to_check = chars[s]
-            for i in range(1, 5):
-                if s + i >= len(chars) or chars[s + i] != char_to_check:
-                    is_repetitive = False
-                    break
-            if is_repetitive:
-                end = s
-                while end < len(chars) and chars[end] == char_to_check:
-                    end += 1
-                mid = s + min(10, end - s)
-                t = "".join(chars[s:mid])
-                k = self.key_(t)
-                copy_pretks = copy.deepcopy(preTks)
-                if k in self.trie_:
-                    copy_pretks.append((t, self.trie_[k]))
-                else:
-                    copy_pretks.append((t, (-12, "")))
-                next_res = self.dfs_(
-                    chars, mid, copy_pretks, tkslist, _depth + 1, _memo
-                )
-                res = max(res, next_res)
-                _memo[state_key] = res
-                return res
-
+    def _next_token_start(self, chars, s, preTks):
         S = s + 1
         if s + 2 <= len(chars):
             t1 = "".join(chars[s : s + 1])
@@ -529,7 +503,41 @@ class RagTokenizer:
             t1 = preTks[-1][0] + "".join(chars[s : s + 1])
             if self.trie_.has_keys_with_prefix(self.key_(t1)):
                 S = s + 2
+        return S
 
+    def dfs_(self, chars, s, preTks, tkslist, _depth=0, _memo=None):
+        if _memo is None:
+            _memo = {}
+        MAX_DEPTH = 10
+        if _depth > MAX_DEPTH:
+            if s < len(chars):
+                copy_pretks = copy.deepcopy(preTks)
+                remaining = "".join(chars[s:])
+                copy_pretks.append((remaining, (-12, "")))
+                tkslist.append(copy_pretks)
+            return s
+
+        state_key = (s, tuple(tk[0] for tk in preTks)) if preTks else (s, None)
+        if state_key in _memo:
+            return _memo[state_key]
+
+        if s >= len(chars):
+            tkslist.append(preTks)
+            _memo[state_key] = s
+            return s
+        end = self._repetitive_prefix_end(chars, s)
+        if end is not None:
+            mid = s + min(10, end - s)
+            t = "".join(chars[s:mid])
+            copy_pretks = copy.deepcopy(preTks)
+            self._append_token(copy_pretks, t, (-12, ""))
+            next_res = self.dfs_(chars, mid, copy_pretks, tkslist, _depth + 1, _memo)
+            res = max(s, next_res)
+            _memo[state_key] = res
+            return res
+
+        res = s
+        S = self._next_token_start(chars, s, preTks)
         for e in range(S, len(chars) + 1):
             t = "".join(chars[s:e])
             k = self.key_(t)
@@ -545,12 +553,8 @@ class RagTokenizer:
             return res
 
         t = "".join(chars[s : s + 1])
-        k = self.key_(t)
         copy_pretks = copy.deepcopy(preTks)
-        if k in self.trie_:
-            copy_pretks.append((t, self.trie_[k]))
-        else:
-            copy_pretks.append((t, (-12, "")))
+        self._append_token(copy_pretks, t, (-12, ""))
         result = self.dfs_(chars, s + 1, copy_pretks, tkslist, _depth + 1, _memo)
         _memo[state_key] = result
         return result
@@ -618,10 +622,7 @@ class RagTokenizer:
                 e -= 1
                 t = line[s:e]
 
-            if self.key_(t) in self.trie_:
-                res.append((t, self.trie_[self.key_(t)]))
-            else:
-                res.append((t, (0, "")))
+            self._append_token(res, t)
 
             s = e
 
@@ -641,10 +642,7 @@ class RagTokenizer:
                 s += 1
                 t = line[s:e]
 
-            if self.key_(t) in self.trie_:
-                res.append((t, self.trie_[self.key_(t)]))
-            else:
-                res.append((t, (0, "")))
+            self._append_token(res, t)
 
             s -= 1
 
@@ -692,6 +690,69 @@ class RagTokenizer:
             txt_lang_pairs.append((a[s:e], zh))
         return txt_lang_pairs
 
+    def _tokenize_lang(self, L):
+        res = []
+        # use maxforward for the first time
+        tks, s = self._max_forward(L)
+        tks1, s1 = self._max_backward(L)
+        if self.DEBUG:
+            logging.debug(f"[FW] {tks} {s}")
+            logging.debug(f"[BW] {tks1} {s1}")
+
+        i, j, _i, _j = 0, 0, 0, 0
+        same = 0
+        while (
+            i + same < len(tks1)
+            and j + same < len(tks)
+            and tks1[i + same] == tks[j + same]
+        ):
+            same += 1
+        if same > 0:
+            res.append(" ".join(tks[j : j + same]))
+        _i = i + same
+        _j = j + same
+        j = _j + 1
+        i = _i + 1
+
+        while i < len(tks1) and j < len(tks):
+            tk1, tk = "".join(tks1[_i:i]), "".join(tks[_j:j])
+            if tk1 != tk:
+                if len(tk1) > len(tk):
+                    j += 1
+                else:
+                    i += 1
+                continue
+
+            if tks1[i] != tks[j]:
+                i += 1
+                j += 1
+                continue
+            # backward tokens from_i to i are different from forward tokens from _j to j.
+            tkslist = []
+            self.dfs_("".join(tks[_j:j]), 0, [], tkslist)
+            res.append(" ".join(self._sort_tokens(tkslist)[0][0]))
+
+            same = 1
+            while (
+                i + same < len(tks1)
+                and j + same < len(tks)
+                and tks1[i + same] == tks[j + same]
+            ):
+                same += 1
+            res.append(" ".join(tks[j : j + same]))
+            _i = i + same
+            _j = j + same
+            j = _j + 1
+            i = _i + 1
+
+        if _i < len(tks1):
+            assert _j < len(tks)
+            assert "".join(tks1[_i:]) == "".join(tks[_j:])
+            tkslist = []
+            self.dfs_("".join(tks[_j:]), 0, [], tkslist)
+            res.append(" ".join(self._sort_tokens(tkslist)[0][0]))
+        return res
+
     def tokenize(self, line: str) -> str:
         # Compose decomposed (NFD) text first, as the C++ analyzer and its Rust
         # port do.
@@ -711,66 +772,7 @@ class RagTokenizer:
             if len(L) < 2 or re.match(r"[a-z\.-]+$", L) or re.match(r"[0-9\.-]+$", L):
                 res.append(L)
                 continue
-
-            # use maxforward for the first time
-            tks, s = self._max_forward(L)
-            tks1, s1 = self._max_backward(L)
-            if self.DEBUG:
-                logging.debug(f"[FW] {tks} {s}")
-                logging.debug(f"[BW] {tks1} {s1}")
-
-            i, j, _i, _j = 0, 0, 0, 0
-            same = 0
-            while (
-                i + same < len(tks1)
-                and j + same < len(tks)
-                and tks1[i + same] == tks[j + same]
-            ):
-                same += 1
-            if same > 0:
-                res.append(" ".join(tks[j : j + same]))
-            _i = i + same
-            _j = j + same
-            j = _j + 1
-            i = _i + 1
-
-            while i < len(tks1) and j < len(tks):
-                tk1, tk = "".join(tks1[_i:i]), "".join(tks[_j:j])
-                if tk1 != tk:
-                    if len(tk1) > len(tk):
-                        j += 1
-                    else:
-                        i += 1
-                    continue
-
-                if tks1[i] != tks[j]:
-                    i += 1
-                    j += 1
-                    continue
-                # backward tokens from_i to i are different from forward tokens from _j to j.
-                tkslist = []
-                self.dfs_("".join(tks[_j:j]), 0, [], tkslist)
-                res.append(" ".join(self._sort_tokens(tkslist)[0][0]))
-
-                same = 1
-                while (
-                    i + same < len(tks1)
-                    and j + same < len(tks)
-                    and tks1[i + same] == tks[j + same]
-                ):
-                    same += 1
-                res.append(" ".join(tks[j : j + same]))
-                _i = i + same
-                _j = j + same
-                j = _j + 1
-                i = _i + 1
-
-            if _i < len(tks1):
-                assert _j < len(tks)
-                assert "".join(tks1[_i:]) == "".join(tks[_j:])
-                tkslist = []
-                self.dfs_("".join(tks[_j:]), 0, [], tkslist)
-                res.append(" ".join(self._sort_tokens(tkslist)[0][0]))
+            res.extend(self._tokenize_lang(L))
 
         res = " ".join(res)
         logging.debug(f"[TKS] {self.merge_(res)}")
@@ -818,24 +820,15 @@ class RagTokenizer:
 
 
 def is_chinese(s):
-    if s >= "\u4e00" and s <= "\u9fa5":
-        return True
-    else:
-        return False
+    return "\u4e00" <= s <= "\u9fa5"
 
 
 def is_number(s):
-    if s >= "\u0030" and s <= "\u0039":
-        return True
-    else:
-        return False
+    return "\u0030" <= s <= "\u0039"
 
 
 def is_alphabet(s):
-    if ("\u0041" <= s <= "\u005a") or ("\u0061" <= s <= "\u007a"):
-        return True
-    else:
-        return False
+    return ("\u0041" <= s <= "\u005a") or ("\u0061" <= s <= "\u007a")
 
 
 def naive_qie(txt):

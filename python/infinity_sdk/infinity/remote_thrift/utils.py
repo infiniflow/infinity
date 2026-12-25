@@ -84,96 +84,77 @@ def column_expr_to_string(column_expr: ttypes.ColumnExpr) -> str:
     return ""
 
 
+def _constant_to_string(constant):
+    if constant.literal_type == ttypes.LiteralType.String:
+        return constant.str_value
+    field = {
+        ttypes.LiteralType.Boolean: "bool_value",
+        ttypes.LiteralType.Int64: "i64_value",
+        ttypes.LiteralType.Double: "f64_value",
+        ttypes.LiteralType.IntegerArray: "i64_array_value",
+        ttypes.LiteralType.DoubleArray: "f64_array_value",
+        ttypes.LiteralType.IntegerTensor: "i64_tensor_value",
+        ttypes.LiteralType.DoubleTensor: "f64_tensor_value",
+        ttypes.LiteralType.IntegerTensorArray: "i64_tensor_array_value",
+        ttypes.LiteralType.DoubleTensorArray: "f64_tensor_array_value",
+        ttypes.LiteralType.SparseIntegerArray: "i64_array_idx",
+    }.get(constant.literal_type)
+    if field is None:
+        return None
+    return str(getattr(constant, field))
+
+
+def _function_to_string(function_expr):
+    arguments_str = ", ".join(
+        parsed_expression_to_string(argument) for argument in function_expr.arguments
+    )
+    return f"{function_expr.function_name}({arguments_str})"
+
+
+def _between_to_string(between_expr):
+    value_str = parsed_expression_to_string(between_expr.value)
+    upper_bound_str = parsed_expression_to_string(between_expr.upper_bound)
+    lower_bound_str = parsed_expression_to_string(between_expr.lower_bound)
+    return f"between({value_str}, {lower_bound_str}, {upper_bound_str})"
+
+
+def _in_to_string(in_expr):
+    arguments_str = ", ".join(
+        parsed_expression_to_string(argument) for argument in in_expr.arguments
+    )
+    left_expr_str = parsed_expression_to_string(in_expr.left_operand)
+    operator = "IN" if in_expr.in_type else "NOT IN"
+    return f"{left_expr_str} {operator} ({arguments_str})"
+
+
 def parsed_expression_to_string(expr: ttypes.ParsedExpr) -> str:
     if expr is None:
         return ""
-
     expr_type = expr.type
     if expr_type.constant_expr:
-        # The value lives on the constant expression, not on the expression type.
-        constant = expr_type.constant_expr
-        match constant.literal_type:
-            case ttypes.LiteralType.Boolean:
-                return str(constant.bool_value)
-            case ttypes.LiteralType.Int64:
-                return str(constant.i64_value)
-            case ttypes.LiteralType.Double:
-                return str(constant.f64_value)
-            case ttypes.LiteralType.String:
-                return constant.str_value
-            case ttypes.LiteralType.IntegerArray:
-                return str(constant.i64_array_value)
-            case ttypes.LiteralType.DoubleArray:
-                return str(constant.f64_array_value)
-            case ttypes.LiteralType.IntegerTensor:
-                return str(constant.i64_tensor_value)
-            case ttypes.LiteralType.DoubleTensor:
-                return str(constant.f64_tensor_value)
-            case ttypes.LiteralType.IntegerTensorArray:
-                return str(constant.i64_tensor_array_value)
-            case ttypes.LiteralType.DoubleTensorArray:
-                return str(constant.f64_tensor_array_value)
-            case ttypes.LiteralType.SparseIntegerArray:
-                return str(constant.i64_array_idx)
-
+        text = _constant_to_string(expr_type.constant_expr)
+        if text is not None:
+            return text
     if expr_type.column_expr:
-        if expr_type.column_expr.column_name:
-            return str(".".join(expr_type.column_expr.column_name))
-        if expr_type.column_expr.star:
-            return "*"
-
+        return column_expr_to_string(expr_type.column_expr)
     if expr_type.function_expr:
-        function_name = expr_type.function_expr.function_name
-        arguments_str = ", ".join(
-            parsed_expression_to_string(argument)
-            for argument in expr_type.function_expr.arguments
-        )
-        return f"{function_name}({arguments_str})"
-
+        return _function_to_string(expr_type.function_expr)
     if expr_type.between_expr:
-        value_str = parsed_expression_to_string(expr_type.between_expr.value)
-        upper_bound_str = parsed_expression_to_string(
-            expr_type.between_expr.upper_bound
-        )
-        lower_bound_str = parsed_expression_to_string(
-            expr_type.between_expr.lower_bound
-        )
-        return f"between({value_str}, {lower_bound_str}, {upper_bound_str})"
-
+        return _between_to_string(expr_type.between_expr)
     if expr_type.knn_expr:
-        column_expr_str = column_expr_to_string(expr_type.knn_expr.column_expr)
-        return f"match_dense(column={column_expr_str}, top={expr_type.knn_expr.topn})"
-
+        return f"match_dense(column={column_expr_to_string(expr_type.knn_expr.column_expr)}, top={expr_type.knn_expr.topn})"
     if expr_type.match_sparse_expr:
-        column_expr_str = column_expr_to_string(expr_type.match_sparse_expr.column_expr)
-        return f"match_sparse(column={column_expr_str}, top={expr_type.match_sparse_expr.topn})"
-
+        return f"match_sparse(column={column_expr_to_string(expr_type.match_sparse_expr.column_expr)}, top={expr_type.match_sparse_expr.topn})"
     if expr_type.match_tensor_expr:
-        column_expr_str = column_expr_to_string(expr_type.match_tensor_expr.column_expr)
-        return f"match_tensor(column={column_expr_str}, top={expr_type.match_tensor_expr.topn})"
-
+        return f"match_tensor(column={column_expr_to_string(expr_type.match_tensor_expr.column_expr)}, top={expr_type.match_tensor_expr.topn})"
     if expr_type.match_expr:
-        column_expr_str = column_expr_to_string(expr_type.match_expr.column_expr)
-        return f"match_text(column={column_expr_str}, top={expr_type.match_expr.topn})"
-
+        return f"match_text(column={column_expr_to_string(expr_type.match_expr.column_expr)}, top={expr_type.match_expr.topn})"
     if expr_type.fusion_expr:
         return f"fusion(method={expr_type.fusion_expr.method}, options={expr_type.fusion_expr.options_text})"
-
     if expr_type.search_expr:
         return "search()"
-
     if expr_type.in_expr:
-        arguments_str = ", ".join(
-            parsed_expression_to_string(argument)
-            for argument in expr_type.in_expr.arguments
-        )
-
-        left_expr_str = parsed_expression_to_string(expr_type.in_expr.left_operand)
-        if expr_type.in_expr.in_type:
-            return f"{left_expr_str} IN ({arguments_str})"
-        else:
-            return f"{left_expr_str} NOT IN ({arguments_str})"
-
+        return _in_to_string(expr_type.in_expr)
     return ""
 
 
@@ -256,44 +237,66 @@ def _make_escape_expr(escape_char=None):
     return escape_expr
 
 
-def _parse_like(like_node, escape_char=None):
-    """Parse a Like node into a ParsedExpr."""
-    parsed_expr = ttypes.ParsedExpr()
-    function_expr = ttypes.FunctionExpr()
-    # sqlglot >= 30.x parses NOT LIKE as a Like node with negate=True instead
-    # of wrapping it in a Not node, so the negation must be read off the node.
-    function_expr.function_name = binary_exp_to_paser_exp(
-        "notlike" if like_node.args.get("negate") else "like"
+def _function_parsed_expr(function_name: str, arguments) -> ttypes.ParsedExpr:
+    function_expr = ttypes.FunctionExpr(
+        function_name=function_name, arguments=arguments
+    )
+    return ttypes.ParsedExpr(type=ttypes.ParsedExprType(function_expr=function_expr))
+
+
+def _constant_parsed_expr(constant: ttypes.ConstantExpr) -> ttypes.ParsedExpr:
+    return ttypes.ParsedExpr(type=ttypes.ParsedExprType(constant_expr=constant))
+
+
+def _parse_like_expr(function_name, like_node, escape_char):
+    return _function_parsed_expr(
+        function_name,
+        [
+            parse_expr(like_node.args["this"]),
+            parse_expr(like_node.args["expression"]),
+            _make_escape_expr(escape_char),
+        ],
     )
 
-    left_expr = parse_expr(like_node.args["this"])
-    pattern_expr = parse_expr(like_node.args["expression"])
 
-    escape_expr = _make_escape_expr(escape_char)
-
-    function_expr.arguments = [left_expr, pattern_expr, escape_expr]
-    parser_expr_type = ttypes.ParsedExprType()
-    parser_expr_type.function_expr = function_expr
-    parsed_expr.type = parser_expr_type
-    return parsed_expr
+def _parse_like(like_node, escape_char=None):
+    """Parse a Like node into a ParsedExpr."""
+    # sqlglot >= 30.x parses NOT LIKE as a Like node with negate=True instead
+    # of wrapping it in a Not node, so the negation must be read off the node.
+    function_name = binary_exp_to_paser_exp(
+        "notlike" if like_node.args.get("negate") else "like"
+    )
+    return _parse_like_expr(function_name, like_node, escape_char)
 
 
 def _parse_not_like(like_node, escape_char=None):
     """Parse a NOT LIKE node into a ParsedExpr."""
-    parsed_expr = ttypes.ParsedExpr()
-    function_expr = ttypes.FunctionExpr()
-    function_expr.function_name = binary_exp_to_paser_exp("notlike")
+    return _parse_like_expr(binary_exp_to_paser_exp("notlike"), like_node, escape_char)
 
-    left_expr = parse_expr(like_node.args["this"])
-    pattern_expr = parse_expr(like_node.args["expression"])
 
-    escape_expr = _make_escape_expr(escape_char)
-
-    function_expr.arguments = [left_expr, pattern_expr, escape_expr]
-    parser_expr_type = ttypes.ParsedExprType()
-    parser_expr_type.function_expr = function_expr
-    parsed_expr.type = parser_expr_type
-    return parsed_expr
+def _json_path_to_string(path):
+    result = ""
+    for part in path.expressions:
+        if isinstance(part, exp.JSONPathRoot):
+            result += "$"
+        elif isinstance(part, exp.JSONPathKey):
+            key = part.this
+            if (
+                not isinstance(key, str)
+                or not key
+                or any(char in key for char in ".[]")
+            ):
+                return None
+            result += "." + key
+        elif (
+            isinstance(part, exp.JSONPathSubscript)
+            and type(part.this) is int
+            and part.this >= 0
+        ):
+            result += f"[{part.this}]"
+        else:
+            return None
+    return result if result.startswith("$") else None
 
 
 def _json_operator_path(path):
@@ -310,452 +313,311 @@ def _json_operator_path(path):
         if key:
             return key if key.startswith("$") else "$." + key
     elif isinstance(path, exp.JSONPath):
-        result = ""
-        for part in path.expressions:
-            if isinstance(part, exp.JSONPathRoot):
-                result += "$"
-            elif isinstance(part, exp.JSONPathKey):
-                key = part.this
-                if (
-                    not isinstance(key, str)
-                    or not key
-                    or any(char in key for char in ".[]")
-                ):
-                    break
-                result += "." + key
-            elif (
-                isinstance(part, exp.JSONPathSubscript)
-                and type(part.this) is int
-                and part.this >= 0
-            ):
-                result += f"[{part.this}]"
-            else:
-                break
-        else:
-            if result.startswith("$"):
-                return result
+        result = _json_path_to_string(path)
+        if result is not None:
+            return result
     raise InfinityException(
         ErrorCode.INVALID_EXPRESSION, "Unsupported JSON operator path"
     )
 
 
-def traverse_conditions(cons: exp.Condition, fn=None) -> ttypes.ParsedExpr:
-    if isinstance(cons, exp.Alias):
-        expr = traverse_conditions(cons.args["this"])
-        expr.alias_name = cons.alias
-        return expr
+_SPECIAL_COLUMN_FUNCTIONS = {
+    "_row_id": "row_id",
+    "_create_timestamp": "create_timestamp",
+    "_delete_timestamp": "delete_timestamp",
+    "_score": "score",
+    "_similarity": "similarity",
+    "_distance": "distance",
+    "_score_factors": "score_factors",
+    "_similarity_factors": "similarity_factors",
+    "_distance_factors": "distance_factors",
+}
 
+
+def _condition_child(node, fn):
+    return fn(node) if fn else traverse_conditions(node)
+
+
+def _handle_alias(cons, fn):
+    if not isinstance(cons, exp.Alias):
+        return None
+    expr = traverse_conditions(cons.args["this"])
+    expr.alias_name = cons.alias
+    return expr
+
+
+def _handle_like(cons, fn):
     if isinstance(cons, exp.Escape):
-        # Handle LIKE with explicit ESCAPE clause: LIKE 'pattern' ESCAPE '!'
-        # SQLGlot 30.8.0+ wraps Like node in Escape wrapper when ESCAPE is present
-        like_node = cons.args["this"]
-        escape_char = cons.args.get("expression")
-        return _parse_like(like_node, escape_char)
-    elif isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.Escape):
-        # Handle NOT LIKE with explicit ESCAPE clause
+        return _parse_like(cons.args["this"], cons.args.get("expression"))
+    if isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.Escape):
         raw_escape = cons.args["this"]
-        like_node = raw_escape.args["this"]
-        escape_char = raw_escape.args.get("expression")
-        return _parse_not_like(like_node, escape_char)
-    elif isinstance(cons, exp.Like):
+        return _parse_not_like(
+            raw_escape.args["this"], raw_escape.args.get("expression")
+        )
+    if isinstance(cons, exp.Like):
         return _parse_like(cons, None)
-    elif isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.Like):
+    if isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.Like):
         return _parse_not_like(cons.args["this"], None)
-    elif isinstance(cons, exp.Is):
-        # Handle IS [NOT] NULL / IS [NOT] TRUE / IS [NOT] FALSE / IS [NOT] UNKNOWN.
-        # sqlglot parses all of these as exp.Is nodes.
-        # Only IS NULL and IS NOT NULL are supported; others must be rejected.
+    return None
+
+
+def _unsupported_is(cons):
+    raise InfinityException(
+        ErrorCode.INVALID_EXPRESSION,
+        f"Unsupported IS expression: {cons}. Only IS NULL / IS NOT NULL are supported.",
+    )
+
+
+def _handle_is(cons, fn):
+    if isinstance(cons, exp.Is):
         if not isinstance(cons.args.get("expression"), exp.Null):
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION,
-                f"Unsupported IS expression: {cons}. Only IS NULL / IS NOT NULL are supported.",
-            )
-        # Handle IS NULL: exp.Is(this=col, expression=Null())
-        parsed_expr = ttypes.ParsedExpr()
-        function_expr = ttypes.FunctionExpr()
-        function_expr.function_name = "is_null"
-        arguments = []
-        if fn:
-            expr = fn(cons.this)
-        else:
-            expr = traverse_conditions(cons.this)
-        arguments.append(expr)
-        function_expr.arguments = arguments
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.function_expr = function_expr
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
-    elif isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.Is):
-        # Handle IS NOT NULL / IS NOT TRUE / IS NOT FALSE / IS NOT UNKNOWN.
-        # Only IS NOT NULL is supported; others must be rejected.
+            _unsupported_is(cons)
+        return _function_parsed_expr("is_null", [_condition_child(cons.this, fn)])
+    if isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.Is):
         inner_is = cons.args["this"]
         if not isinstance(inner_is.args.get("expression"), exp.Null):
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION,
-                f"Unsupported IS expression: {cons}. Only IS NULL / IS NOT NULL are supported.",
-            )
-        # Handle IS NOT NULL: exp.Not(this=exp.Is(this=col, expression=Null()))
-        parsed_expr = ttypes.ParsedExpr()
-        function_expr = ttypes.FunctionExpr()
-        function_expr.function_name = "is_not_null"
-        arguments = []
-        if fn:
-            expr = fn(inner_is.this)
-        else:
-            expr = traverse_conditions(inner_is.this)
-        arguments.append(expr)
-        function_expr.arguments = arguments
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.function_expr = function_expr
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
-    elif isinstance(cons, (exp.JSONExtract, exp.JSONExtractScalar)):
-        # JSON operators -> and ->>. sqlglot parses the right side as a
-        # JSONPath node; the server functions take the path as a string.
-        function_expr = ttypes.FunctionExpr()
-        function_expr.function_name = (
-            "json_extract_string"
-            if isinstance(cons, exp.JSONExtractScalar)
-            else "json_extract"
+            _unsupported_is(cons)
+        return _function_parsed_expr(
+            "is_not_null", [_condition_child(inner_is.this, fn)]
         )
+    return None
 
-        path_sql = _json_operator_path(cons.args["expression"])
-        json_source = cons.args["this"]
-        while isinstance(json_source, exp.JSONExtract) and not isinstance(
-            json_source, exp.JSONExtractScalar
-        ):
-            path_sql = (
-                _json_operator_path(json_source.args["expression"]) + path_sql[1:]
-            )
-            json_source = json_source.args["this"]
-        if isinstance(json_source, exp.JSONExtractScalar):
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION, "Cannot extract JSON from a scalar result"
-            )
-        json_expr = parse_expr(json_source)
-        path_expr = ttypes.ParsedExpr()
-        path_constant = ttypes.ConstantExpr()
-        path_constant.literal_type = ttypes.LiteralType.String
-        path_constant.str_value = path_sql
-        path_expr_type = ttypes.ParsedExprType()
-        path_expr_type.constant_expr = path_constant
-        path_expr.type = path_expr_type
 
-        function_expr.arguments = [json_expr, path_expr]
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.function_expr = function_expr
-        parsed_expr = ttypes.ParsedExpr()
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
-    elif isinstance(cons, exp.Binary):
-        parsed_expr = ttypes.ParsedExpr()
-        function_expr = ttypes.FunctionExpr()
-        function_expr.function_name = binary_exp_to_paser_exp(
-            cons.key.lower()
-        )  # key is the function name cover to >, <, >=, <=, =, and, or, etc.
-
-        arguments = []
-        if fn:
-            expr = fn(cons.left)
-        else:
-            expr = traverse_conditions(cons.left)
-        arguments.append(expr)
-
-        if fn:
-            expr = fn(cons.right)
-        else:
-            expr = traverse_conditions(cons.right)
-        arguments.append(expr)
-
-        function_expr.arguments = arguments
-
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.function_expr = function_expr
-
-        parsed_expr.type = parser_expr_type
-
-        return parsed_expr
-    elif isinstance(cons, exp.Not) and not isinstance(cons.args["this"], exp.In):
-        parsed_expr = ttypes.ParsedExpr()
-        function_expr = ttypes.FunctionExpr()
-        function_expr.function_name = "not"
-        arguments = []
-        if fn:
-            expr = fn(cons.this)
-        else:
-            expr = traverse_conditions(cons.this)
-        arguments.append(expr)
-        function_expr.arguments = arguments
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.function_expr = function_expr
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
-    elif isinstance(cons, exp.Column):
-        match cons.alias_or_name:
-            case "_row_id":
-                func_expr = ttypes.FunctionExpr(function_name="row_id", arguments=[])
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_create_timestamp":
-                func_expr = ttypes.FunctionExpr(
-                    function_name="create_timestamp", arguments=[]
-                )
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_delete_timestamp":
-                func_expr = ttypes.FunctionExpr(
-                    function_name="delete_timestamp", arguments=[]
-                )
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_score":
-                func_expr = ttypes.FunctionExpr(function_name="score", arguments=[])
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_similarity":
-                func_expr = ttypes.FunctionExpr(
-                    function_name="similarity", arguments=[]
-                )
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_distance":
-                func_expr = ttypes.FunctionExpr(function_name="distance", arguments=[])
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_score_factors":
-                func_expr = ttypes.FunctionExpr(
-                    function_name="score_factors", arguments=[]
-                )
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_similarity_factors":
-                func_expr = ttypes.FunctionExpr(
-                    function_name="similarity_factors", arguments=[]
-                )
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case "_distance_factors":
-                func_expr = ttypes.FunctionExpr(
-                    function_name="distance_factors", arguments=[]
-                )
-                expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-                parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                return parsed_expr
-            case _:
-                parsed_expr = ttypes.ParsedExpr()
-                column_expr = ttypes.ColumnExpr()
-                column_name = [cons.alias_or_name.lower()]
-                if cons.alias_or_name == "*":
-                    column_expr.star = True
-                else:
-                    column_expr.star = False
-                column_expr.column_name = column_name
-
-                parser_expr_type = ttypes.ParsedExprType()
-                parser_expr_type.column_expr = column_expr
-
-                parsed_expr.type = parser_expr_type
-                return parsed_expr
-
-    elif isinstance(cons, exp.Boolean):
-        parsed_expr = ttypes.ParsedExpr()
-        constant_expr = ttypes.ConstantExpr()
-        constant_expr.literal_type = ttypes.LiteralType.Boolean
-        constant_expr.bool_value = cons.this
-
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.constant_expr = constant_expr
-
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
-
-    elif isinstance(cons, exp.Literal):
-        parsed_expr = ttypes.ParsedExpr()
-        constant_expr = ttypes.ConstantExpr()
-
-        if cons.is_int:
-            constant_expr.literal_type = ttypes.LiteralType.Int64
-            constant_expr.i64_value = int(cons.output_name)
-        elif cons.is_number:
-            constant_expr.literal_type = ttypes.LiteralType.Double
-            constant_expr.f64_value = float(cons.output_name)
-        elif cons.is_string:
-            constant_expr.literal_type = ttypes.LiteralType.String
-            constant_expr.str_value = cons.output_name
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION, f"Unknown literal type: {cons}"
-            )
-
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.constant_expr = constant_expr
-
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
-
-    elif isinstance(cons, exp.Paren):
-        return traverse_conditions(cons.this)
-    elif isinstance(cons, exp.Cast):
-        # Handle CAST expressions: CAST(expr AS type)
-        # Must check before exp.Func since exp.Cast is a subclass of exp.Func
-
-        # Parse the expression being cast
-        expr_arg = parse_expr(cons.args["this"])
-
-        # Get the target type
-        target_type = cons.args["to"]
-        type_name = target_type.this
-        if hasattr(type_name, "name"):
-            type_name = type_name.name
-
-        # Map sqlglot type to Infinity LogicType
-        data_type = map_sqlglot_type_to_infinity_type(type_name)
-
-        # Create CastExpr
-        cast_expr = ttypes.CastExpr(expr=expr_arg, data_type=data_type)
-
-        expr_type = ttypes.ParsedExprType(cast_expr=cast_expr)
-        parsed_expr = ttypes.ParsedExpr(type=expr_type)
-        return parsed_expr
-    elif isinstance(cons, exp.Neg):
-        func_expr = ttypes.FunctionExpr(
-            function_name="-", arguments=[parse_expr(cons.args["this"])]
+def _handle_json_extract(cons, fn):
+    if not isinstance(cons, (exp.JSONExtract, exp.JSONExtractScalar)):
+        return None
+    function_name = (
+        "json_extract_string"
+        if isinstance(cons, exp.JSONExtractScalar)
+        else "json_extract"
+    )
+    path_sql = _json_operator_path(cons.args["expression"])
+    json_source = cons.args["this"]
+    while isinstance(json_source, exp.JSONExtract) and not isinstance(
+        json_source, exp.JSONExtractScalar
+    ):
+        path_sql = _json_operator_path(json_source.args["expression"]) + path_sql[1:]
+        json_source = json_source.args["this"]
+    if isinstance(json_source, exp.JSONExtractScalar):
+        raise InfinityException(
+            ErrorCode.INVALID_EXPRESSION, "Cannot extract JSON from a scalar result"
         )
-        expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-        parsed_expr = ttypes.ParsedExpr(type=expr_type)
-        return parsed_expr
-    elif isinstance(cons, exp.Anonymous):
-        arguments = []
-        for arg in cons.args["expressions"]:
-            if arg:
-                arguments.append(parse_expr(arg))
-        func_expr = ttypes.FunctionExpr(
-            function_name=cons.args["this"], arguments=arguments
-        )
-        expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-        parsed_expr = ttypes.ParsedExpr(type=expr_type)
-        return parsed_expr
-    elif isinstance(cons, exp.Func):
-        arguments = []
-        func_name = ""
-        if isinstance(cons, exp.Substring):
-            func_name = cons.key
-            this_arg = parse_expr(cons.args["this"])
-            arguments.append(this_arg)
-            start_arg = parse_expr(cons.args["start"])
-            arguments.append(start_arg)
-            length_arg = parse_expr(cons.args["length"])
-            arguments.append(length_arg)
-        elif isinstance(cons, exp.Trim):
-            position = cons.args["position"]
-            if position == "LEADING":
-                func_name = "ltrim"
-            elif position == "TRAILING":
-                func_name = "rtrim"
-            else:
-                func_name = "trim"
-            arg = parse_expr(cons.args["this"])
-            arguments.append(arg)
-        elif isinstance(cons, exp.Unnest):
-            func_name = cons.key
-            for arg in cons.args["expressions"]:
-                arguments.append(parse_expr(arg))
-        elif isinstance(cons, exp.Length):
-            func_name = "char_length"
-            this_arg = parse_expr(cons.args["this"])
-            arguments.append(this_arg)
-        else:
-            func_name = cons.key
-            for arg_key in cons.arg_types:
-                if arg_key in cons.args and cons.args[arg_key] is not None:
-                    arg_value = cons.args[arg_key]
-                    if isinstance(arg_value, list):
-                        for arg in arg_value:
-                            if isinstance(arg, exp.Expression):
-                                arguments.append(parse_expr(arg))
-                    elif isinstance(arg_value, exp.Expression):
-                        arguments.append(parse_expr(arg_value))
+    path_expr = _constant_parsed_expr(
+        ttypes.ConstantExpr(literal_type=ttypes.LiteralType.String, str_value=path_sql)
+    )
+    return _function_parsed_expr(function_name, [parse_expr(json_source), path_expr])
 
-            if len(arguments) == 0:
-                if cons.alias_or_name == "*":
-                    column_expr = ttypes.ColumnExpr(star=True, column_name=[])
-                    expr_type = ttypes.ParsedExprType(column_expr=column_expr)
-                    parsed_expr = ttypes.ParsedExpr(type=expr_type)
-                    arguments.append(parsed_expr)
-                else:
-                    arguments.append(parse_expr(cons.args["this"]))
 
-        func_expr = ttypes.FunctionExpr(function_name=func_name, arguments=arguments)
-        expr_type = ttypes.ParsedExprType(function_expr=func_expr)
-        parsed_expr = ttypes.ParsedExpr(type=expr_type)
-        return parsed_expr
-    # in
-    elif isinstance(cons, exp.Between):
-        # the query wire format has no between expression for where clauses, so
-        # rewrite "x BETWEEN a AND b" as "x >= a AND x <= b" (NOT BETWEEN is
-        # handled by the exp.Not arm above, which recurses into this one);
-        # BETWEEN SYMMETRIC accepts the bounds in either order
-        def within(low, high):
-            return exp.And(
-                this=exp.GTE(this=cons.this.copy(), expression=low.copy()),
-                expression=exp.LTE(this=cons.this.copy(), expression=high.copy()),
-            )
+def _handle_binary(cons, fn):
+    if not isinstance(cons, exp.Binary):
+        return None
+    function_name = binary_exp_to_paser_exp(cons.key.lower())
+    return _function_parsed_expr(
+        function_name,
+        [_condition_child(cons.left, fn), _condition_child(cons.right, fn)],
+    )
 
-        if cons.args.get("symmetric"):
-            return traverse_conditions(
-                exp.Or(
-                    this=within(cons.args["low"], cons.args["high"]),
-                    expression=within(cons.args["high"], cons.args["low"]),
-                )
-            )
-        return traverse_conditions(within(cons.args["low"], cons.args["high"]))
-    elif isinstance(cons, exp.In):
-        left_operand = parse_expr(cons.args["this"])
-        arguments = []
-        for arg in cons.args["expressions"]:
-            if arg:
-                arguments.append(parse_expr(arg))
-        in_expr = ttypes.InExpr(
-            left_operand=left_operand, arguments=arguments, in_type=True
+
+def _handle_not(cons, fn):
+    if isinstance(cons, exp.Not) and not isinstance(cons.args["this"], exp.In):
+        return _function_parsed_expr("not", [_condition_child(cons.this, fn)])
+    return None
+
+
+def _handle_column(cons, fn):
+    if not isinstance(cons, exp.Column):
+        return None
+    name = cons.alias_or_name
+    func_name = _SPECIAL_COLUMN_FUNCTIONS.get(name)
+    if func_name is not None:
+        return _function_parsed_expr(func_name, [])
+    column_expr = ttypes.ColumnExpr(star=name == "*", column_name=[name.lower()])
+    return ttypes.ParsedExpr(type=ttypes.ParsedExprType(column_expr=column_expr))
+
+
+def _handle_boolean(cons, fn):
+    if not isinstance(cons, exp.Boolean):
+        return None
+    return _constant_parsed_expr(
+        ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.Boolean, bool_value=cons.this
         )
-        expr_type = ttypes.ParsedExprType(in_expr=in_expr)
-        parsed_expr = ttypes.ParsedExpr(type=expr_type)
-        return parsed_expr
-    # not in
-    elif isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.In):
-        raw_in = cons.this
-        left_operand = parse_expr(raw_in.args["this"])
-        arguments = []
-        for arg in raw_in.args["expressions"]:
-            if arg:
-                arguments.append(parse_expr(arg))
-        in_expr = ttypes.InExpr(
-            left_operand=left_operand, arguments=arguments, in_type=False
-        )
-        expr_type = ttypes.ParsedExprType(in_expr=in_expr)
-        parsed_expr = ttypes.ParsedExpr(type=expr_type)
-        return parsed_expr
-    elif isinstance(cons, exp.Star):
-        parsed_expr = ttypes.ParsedExpr()
-        column_expr = ttypes.ColumnExpr()
-        column_expr.star = True
-        column_expr.column_name = []
-        parser_expr_type = ttypes.ParsedExprType()
-        parser_expr_type.column_expr = column_expr
-        parsed_expr.type = parser_expr_type
-        return parsed_expr
+    )
+
+
+def _handle_literal(cons, fn):
+    if not isinstance(cons, exp.Literal):
+        return None
+    constant_expr = ttypes.ConstantExpr()
+    if cons.is_int:
+        constant_expr.literal_type = ttypes.LiteralType.Int64
+        constant_expr.i64_value = int(cons.output_name)
+    elif cons.is_number:
+        constant_expr.literal_type = ttypes.LiteralType.Double
+        constant_expr.f64_value = float(cons.output_name)
+    elif cons.is_string:
+        constant_expr.literal_type = ttypes.LiteralType.String
+        constant_expr.str_value = cons.output_name
     else:
         raise InfinityException(
-            ErrorCode.INVALID_EXPRESSION, f"unknown expression type: {cons}"
+            ErrorCode.INVALID_EXPRESSION, f"Unknown literal type: {cons}"
         )
+    return _constant_parsed_expr(constant_expr)
+
+
+def _handle_paren(cons, fn):
+    if not isinstance(cons, exp.Paren):
+        return None
+    return traverse_conditions(cons.this)
+
+
+def _handle_cast(cons, fn):
+    if not isinstance(cons, exp.Cast):
+        return None
+    expr_arg = parse_expr(cons.args["this"])
+    target_type = cons.args["to"]
+    type_name = target_type.this
+    if hasattr(type_name, "name"):
+        type_name = type_name.name
+    data_type = map_sqlglot_type_to_infinity_type(type_name)
+    cast_expr = ttypes.CastExpr(expr=expr_arg, data_type=data_type)
+    return ttypes.ParsedExpr(type=ttypes.ParsedExprType(cast_expr=cast_expr))
+
+
+def _handle_neg(cons, fn):
+    if not isinstance(cons, exp.Neg):
+        return None
+    return _function_parsed_expr("-", [parse_expr(cons.args["this"])])
+
+
+def _handle_anonymous(cons, fn):
+    if not isinstance(cons, exp.Anonymous):
+        return None
+    arguments = [parse_expr(arg) for arg in cons.args["expressions"] if arg]
+    return _function_parsed_expr(cons.args["this"], arguments)
+
+
+def _func_name_and_args(cons):
+    if isinstance(cons, exp.Substring):
+        return cons.key, [
+            parse_expr(cons.args["this"]),
+            parse_expr(cons.args["start"]),
+            parse_expr(cons.args["length"]),
+        ]
+    if isinstance(cons, exp.Trim):
+        func_name = {"LEADING": "ltrim", "TRAILING": "rtrim"}.get(
+            cons.args["position"], "trim"
+        )
+        return func_name, [parse_expr(cons.args["this"])]
+    if isinstance(cons, exp.Unnest):
+        return cons.key, [parse_expr(arg) for arg in cons.args["expressions"]]
+    if isinstance(cons, exp.Length):
+        return "char_length", [parse_expr(cons.args["this"])]
+    arguments = []
+    for arg_key in cons.arg_types:
+        arg_value = cons.args.get(arg_key)
+        if arg_value is None:
+            continue
+        if isinstance(arg_value, list):
+            arguments.extend(
+                parse_expr(arg) for arg in arg_value if isinstance(arg, exp.Expression)
+            )
+        elif isinstance(arg_value, exp.Expression):
+            arguments.append(parse_expr(arg_value))
+    if len(arguments) == 0:
+        if cons.alias_or_name == "*":
+            star_expr = ttypes.ParsedExpr(
+                type=ttypes.ParsedExprType(
+                    column_expr=ttypes.ColumnExpr(star=True, column_name=[])
+                )
+            )
+            arguments.append(star_expr)
+        else:
+            arguments.append(parse_expr(cons.args["this"]))
+    return cons.key, arguments
+
+
+def _handle_func(cons, fn):
+    if not isinstance(cons, exp.Func):
+        return None
+    function_name, arguments = _func_name_and_args(cons)
+    return _function_parsed_expr(function_name, arguments)
+
+
+def _between_bound(cons, low, high):
+    return exp.And(
+        this=exp.GTE(this=cons.this.copy(), expression=low.copy()),
+        expression=exp.LTE(this=cons.this.copy(), expression=high.copy()),
+    )
+
+
+def _handle_between(cons, fn):
+    if not isinstance(cons, exp.Between):
+        return None
+    low, high = cons.args["low"], cons.args["high"]
+    if cons.args.get("symmetric"):
+        return traverse_conditions(
+            exp.Or(
+                this=_between_bound(cons, low, high),
+                expression=_between_bound(cons, high, low),
+            )
+        )
+    return traverse_conditions(_between_bound(cons, low, high))
+
+
+def _in_parsed_expr(raw_in, in_type):
+    left_operand = parse_expr(raw_in.args["this"])
+    arguments = [parse_expr(arg) for arg in raw_in.args["expressions"] if arg]
+    in_expr = ttypes.InExpr(
+        left_operand=left_operand, arguments=arguments, in_type=in_type
+    )
+    return ttypes.ParsedExpr(type=ttypes.ParsedExprType(in_expr=in_expr))
+
+
+def _handle_in(cons, fn):
+    if isinstance(cons, exp.In):
+        return _in_parsed_expr(cons, True)
+    if isinstance(cons, exp.Not) and isinstance(cons.args["this"], exp.In):
+        return _in_parsed_expr(cons.this, False)
+    return None
+
+
+def _handle_star(cons, fn):
+    if not isinstance(cons, exp.Star):
+        return None
+    column_expr = ttypes.ColumnExpr(star=True, column_name=[])
+    return ttypes.ParsedExpr(type=ttypes.ParsedExprType(column_expr=column_expr))
+
+
+_CONDITION_HANDLERS = (
+    _handle_alias,
+    _handle_like,
+    _handle_is,
+    _handle_json_extract,
+    _handle_binary,
+    _handle_not,
+    _handle_column,
+    _handle_boolean,
+    _handle_literal,
+    _handle_paren,
+    _handle_cast,
+    _handle_neg,
+    _handle_anonymous,
+    _handle_func,
+    _handle_between,
+    _handle_in,
+    _handle_star,
+)
+
+
+def traverse_conditions(cons: exp.Condition, fn=None) -> ttypes.ParsedExpr:
+    for handler in _CONDITION_HANDLERS:
+        expr = handler(cons, fn)
+        if expr is not None:
+            return expr
+    raise InfinityException(
+        ErrorCode.INVALID_EXPRESSION, f"unknown expression type: {cons}"
+    )
 
 
 def parse_expr(expr) -> ttypes.ParsedExpr:
@@ -834,202 +696,234 @@ def get_remote_function_expr_from_fde(fde_obj) -> ttypes.FunctionExpr:
     return function_expr
 
 
-def get_remote_constant_expr_from_python_value(value) -> ttypes.ConstantExpr:
+def _normalize_python_value(value):
     # convert numpy types
     if isinstance(value, np.integer):
-        value = int(value)
-    elif isinstance(value, np.floating):
-        value = float(value)
-    elif isinstance(value, list) and value and isinstance(value[0], np.ndarray):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, list) and value and isinstance(value[0], np.ndarray):
         if value[0].ndim <= 2:
-            value = [x.tolist() for x in value]
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION,
-                f"Invalid list member type: {type(value[0])}, ndarray dimension > 2",
-            )
-    elif isinstance(value, list) and len(value) > 0:
+            return [x.tolist() for x in value]
+        raise InfinityException(
+            ErrorCode.INVALID_EXPRESSION,
+            f"Invalid list member type: {type(value[0])}, ndarray dimension > 2",
+        )
+    if isinstance(value, list) and len(value) > 0:
         # Normalize numpy scalars in list to native Python types (element-wise check)
-        value = [
+        return [
             x.item() if isinstance(x, (np.integer, np.floating, np.longdouble)) else x
             for x in value
         ]
-    elif isinstance(value, np.ndarray):
+    if isinstance(value, np.ndarray):
         if value.ndim <= 2:
-            value = value.tolist()
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION,
-                f"Invalid list type: {type(value)}, ndarray dimension > 2",
-            )
-    # match ConstantExpr
-    match value:
-        case str():
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.String, str_value=value
-            )
-        case None:
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.Null
-            )
-        case bool():
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.Boolean, bool_value=value
-            )
-        case int():
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.Int64, i64_value=value
-            )
-        case float():
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.Double, f64_value=value
-            )
-        case [int(), *_] if all(isinstance(x, int) for x in value):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.IntegerArray, i64_array_value=value
-            )
-        case [_, *_] if all(isinstance(x, (int, float)) for x in value):
-            # Any float in the list: store as a double array. Dispatching on
-            # the first element alone would label [1, 2.5] an integer array
-            # and lose the fractional part.
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.DoubleArray,
-                f64_array_value=[float(x) for x in value],
-            )
-        case [[int(), *_], *_] if all(isinstance(x, int) for row in value for x in row):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.IntegerTensor, i64_tensor_value=value
-            )
-        case [[_, *_], *_] if all(
-            isinstance(x, (int, float)) for row in value for x in row
-        ):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.DoubleTensor,
-                f64_tensor_value=[[float(x) for x in row] for row in value],
-            )
-        case [[[int(), *_], *_], *_] if all(
-            isinstance(x, int) for row in value for tensor in row for x in tensor
-        ):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.IntegerTensorArray,
-                i64_tensor_array_value=value,
-            )
-        case [[[_, *_], *_], *_] if all(
-            isinstance(x, (int, float))
-            for row in value
+            return value.tolist()
+        raise InfinityException(
+            ErrorCode.INVALID_EXPRESSION,
+            f"Invalid list type: {type(value)}, ndarray dimension > 2",
+        )
+    return value
+
+
+def _is_sequence(value):
+    return isinstance(value, (list, tuple))
+
+
+def _list_constant_expr(value):
+    if not value:
+        return None
+    if all(isinstance(x, int) for x in value):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.IntegerArray, i64_array_value=value
+        )
+    if all(isinstance(x, (int, float)) for x in value):
+        # Any float in the list: store as a double array. Dispatching on
+        # the first element alone would label [1, 2.5] an integer array
+        # and lose the fractional part.
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.DoubleArray,
+            f64_array_value=[float(x) for x in value],
+        )
+    if all(
+        _is_sequence(row) and len(row) > 0 and all(isinstance(x, int) for x in row)
+        for row in value
+    ):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.IntegerTensor, i64_tensor_value=value
+        )
+    if all(
+        _is_sequence(row)
+        and len(row) > 0
+        and all(isinstance(x, (int, float)) for x in row)
+        for row in value
+    ):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.DoubleTensor,
+            f64_tensor_value=[[float(x) for x in row] for row in value],
+        )
+    if all(
+        _is_sequence(row)
+        and len(row) > 0
+        and all(
+            _is_sequence(tensor)
+            and len(tensor) > 0
+            and all(isinstance(x, int) for x in tensor)
             for tensor in row
-            for x in tensor
-        ):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.DoubleTensorArray,
-                f64_tensor_array_value=[
-                    [[float(x) for x in tensor] for tensor in row] for row in value
-                ],
-            )
-        case SparseVector([int(), *_] as indices, [*values]) if values and all(
-            isinstance(v, int) for v in values
-        ):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.SparseIntegerArray,
-                i64_array_idx=indices,
-                i64_array_value=values,
-            )
-        case SparseVector([int(), *_] as indices, [*values]) if values and all(
-            isinstance(v, (int, float)) for v in values
-        ):
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.SparseDoubleArray,
-                i64_array_idx=indices,
-                f64_array_value=[float(v) for v in values],
-            )
-        case dict() if value and all(
+        )
+        for row in value
+    ):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.IntegerTensorArray,
+            i64_tensor_array_value=value,
+        )
+    if all(
+        _is_sequence(row)
+        and len(row) > 0
+        and all(
+            _is_sequence(tensor)
+            and len(tensor) > 0
+            and all(isinstance(x, (int, float)) for x in tensor)
+            for tensor in row
+        )
+        for row in value
+    ):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.DoubleTensorArray,
+            f64_tensor_array_value=[
+                [[float(x) for x in tensor] for tensor in row] for row in value
+            ],
+        )
+    return None
+
+
+def _sparse_indices_ok(indices):
+    return _is_sequence(indices) and len(indices) > 0 and isinstance(indices[0], int)
+
+
+def _sparse_vector_constant(value):
+    indices = value.indices
+    values = value.values
+    if not _sparse_indices_ok(indices):
+        return None
+    if values is None:
+        raise InfinityException(
+            ErrorCode.INVALID_CONSTANT_TYPE,
+            "No values! Sparse data does not support bool value type now",
+        )
+    if not _is_sequence(values) or len(values) == 0:
+        return None
+    if all(isinstance(v, int) for v in values):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.SparseIntegerArray,
+            i64_array_idx=indices,
+            i64_array_value=values,
+        )
+    if all(isinstance(v, (int, float)) for v in values):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.SparseDoubleArray,
+            i64_array_idx=indices,
+            f64_array_value=[float(v) for v in values],
+        )
+    return None
+
+
+def _dict_sparse_constant(value):
+    # A sparse vector may also be written as {index: value}, which is
+    # the form it comes back in from a query; accept it on the way in
+    # too instead of rejecting the SDK's own output.
+    if not (
+        value
+        and all(
             str(index).isdigit() and isinstance(v, (int, float))
             for index, v in value.items()
-        ):
-            # A sparse vector may also be written as {index: value}, which is
-            # the form it comes back in from a query; accept it on the way in
-            # too instead of rejecting the SDK's own output.
-            indices = [int(index) for index in value]
-            values = list(value.values())
-            if all(isinstance(v, int) for v in values):
-                constant_expression = ttypes.ConstantExpr(
-                    literal_type=ttypes.LiteralType.SparseIntegerArray,
-                    i64_array_idx=indices,
-                    i64_array_value=values,
-                )
-            else:
-                constant_expression = ttypes.ConstantExpr(
-                    literal_type=ttypes.LiteralType.SparseDoubleArray,
-                    i64_array_idx=indices,
-                    f64_array_value=[float(v) for v in values],
-                )
-        case Array():
-            children_list = [
+        )
+    ):
+        return None
+    indices = [int(index) for index in value]
+    values = list(value.values())
+    if all(isinstance(v, int) for v in values):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.SparseIntegerArray,
+            i64_array_idx=indices,
+            i64_array_value=values,
+        )
+    return ttypes.ConstantExpr(
+        literal_type=ttypes.LiteralType.SparseDoubleArray,
+        i64_array_idx=indices,
+        f64_array_value=[float(v) for v in values],
+    )
+
+
+def get_remote_constant_expr_from_python_value(value) -> ttypes.ConstantExpr:
+    value = _normalize_python_value(value)
+    if isinstance(value, str):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.String, str_value=value
+        )
+    if value is None:
+        return ttypes.ConstantExpr(literal_type=ttypes.LiteralType.Null)
+    if isinstance(value, bool):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.Boolean, bool_value=value
+        )
+    if isinstance(value, int):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.Int64, i64_value=value
+        )
+    if isinstance(value, float):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.Double, f64_value=value
+        )
+    if isinstance(value, SparseVector):
+        constant = _sparse_vector_constant(value)
+    elif isinstance(value, dict):
+        constant = _dict_sparse_constant(value)
+    elif isinstance(value, Array):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.CurlyBracketsArray,
+            curly_brackets_array=[
                 get_remote_constant_expr_from_python_value(child)
                 for child in value.elements
-            ]
-            constant_expression = ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.CurlyBracketsArray,
-                curly_brackets_array=children_list,
-            )
-        case _:
-            raise InfinityException(
-                ErrorCode.INVALID_EXPRESSION, f"Invalid constant type: {type(value)}"
-            )
-    return constant_expression
+            ],
+        )
+    elif _is_sequence(value):
+        constant = _list_constant_expr(value)
+    else:
+        constant = None
+    if constant is None:
+        raise InfinityException(
+            ErrorCode.INVALID_EXPRESSION, f"Invalid constant type: {type(value)}"
+        )
+    return constant
 
 
-# invalid_name_array = [
-#     [],
-#     (),
-#     {},
-#     1,
-#     1.1,
-#     '',
-#     ' ',
-#     '12',
-#     'name-12',
-#     '12name',
-#     '数据库名',
-#     ''.join('x' for i in range(identifier_limit + 1)),
-#     None,
-# ]
 identifier_limit = 65536
+
+
+def _raise_invalid_name(name_type, error_msg):
+    error_code = {
+        "Table": ErrorCode.INVALID_TABLE_NAME,
+        "Index": ErrorCode.INVALID_INDEX_NAME,
+        "Column": ErrorCode.INVALID_COLUMN_NAME,
+    }.get(name_type, ErrorCode.INVALID_IDENTIFIER_NAME)
+    raise InfinityException(error_code, error_msg)
 
 
 def check_valid_name(name, name_type: str = "Table"):
     if not isinstance(name, str):
-        error_msg = f"{name_type} name must be a string, got {type(name)}"
-        if name_type == "Table":
-            raise InfinityException(ErrorCode.INVALID_TABLE_NAME, error_msg)
-        elif name_type == "Index":
-            raise InfinityException(ErrorCode.INVALID_INDEX_NAME, error_msg)
-        elif name_type == "Column":
-            raise InfinityException(ErrorCode.INVALID_COLUMN_NAME, error_msg)
-        else:
-            raise InfinityException(ErrorCode.INVALID_IDENTIFIER_NAME, error_msg)
-
+        _raise_invalid_name(
+            name_type, f"{name_type} name must be a string, got {type(name)}"
+        )
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]*$", name):
-        error_msg = f"{name_type} name '{name}' is not valid. It should start with a letter and can contain only letters, numbers and underscores"
-        if name_type == "Table":
-            raise InfinityException(ErrorCode.INVALID_TABLE_NAME, error_msg)
-        elif name_type == "Index":
-            raise InfinityException(ErrorCode.INVALID_INDEX_NAME, error_msg)
-        elif name_type == "Column":
-            raise InfinityException(ErrorCode.INVALID_COLUMN_NAME, error_msg)
-        else:
-            raise InfinityException(ErrorCode.INVALID_IDENTIFIER_NAME, error_msg)
-
+        _raise_invalid_name(
+            name_type,
+            f"{name_type} name '{name}' is not valid. It should start with a letter and can contain only letters, numbers and underscores",
+        )
     if len(name) > identifier_limit:
-        error_msg = f"{name_type} name '{name}' is too long, maximum length is {identifier_limit}"
-        if name_type == "Table":
-            raise InfinityException(ErrorCode.INVALID_TABLE_NAME, error_msg)
-        elif name_type == "Index":
-            raise InfinityException(ErrorCode.INVALID_INDEX_NAME, error_msg)
-        elif name_type == "Column":
-            raise InfinityException(ErrorCode.INVALID_COLUMN_NAME, error_msg)
-        else:
-            raise InfinityException(ErrorCode.INVALID_IDENTIFIER_NAME, error_msg)
+        _raise_invalid_name(
+            name_type,
+            f"{name_type} name '{name}' is too long, maximum length is {identifier_limit}",
+        )
 
 
 def name_validity_check(arg_name: str, name_type: str = "Table"):
@@ -1225,84 +1119,77 @@ def get_data_type(column_info: dict) -> ttypes.DataType:
     return get_data_type_from_column_big_info(column_big_info)
 
 
+_PLAIN_LOGIC_TYPES = {
+    "int8": ttypes.LogicType.TinyInt,
+    "int16": ttypes.LogicType.SmallInt,
+    "integer": ttypes.LogicType.Integer,
+    "int32": ttypes.LogicType.Integer,
+    "int": ttypes.LogicType.Integer,
+    "json": ttypes.LogicType.Json,
+    "int64": ttypes.LogicType.BigInt,
+    "int128": ttypes.LogicType.HugeInt,
+    "float": ttypes.LogicType.Float,
+    "float32": ttypes.LogicType.Float,
+    "double": ttypes.LogicType.Double,
+    "float64": ttypes.LogicType.Double,
+    "float16": ttypes.LogicType.Float16,
+    "bfloat16": ttypes.LogicType.BFloat16,
+    "varchar": ttypes.LogicType.Varchar,
+    "bool": ttypes.LogicType.Boolean,
+    "date": ttypes.LogicType.Date,
+    "time": ttypes.LogicType.Time,
+    "datetime": ttypes.LogicType.DateTime,
+    "timestamp": ttypes.LogicType.Timestamp,
+    "interval": ttypes.LogicType.Interval,
+}
+
+
+def _plain_data_type(first_str):
+    logic_type = _PLAIN_LOGIC_TYPES.get(first_str)
+    if logic_type is None:
+        raise InfinityException(
+            ErrorCode.INVALID_DATA_TYPE, f"Unknown datatype: {first_str}"
+        )
+    proto_column_type = ttypes.DataType(logic_type=logic_type)
+    if logic_type == ttypes.LogicType.Varchar:
+        # `physical_type` is a union: assigning the payload struct
+        # directly sends an empty union, which a strict decoder
+        # rejects (volo/pilota) and which the reference's field-id
+        # reader silently ignores.
+        proto_column_type.physical_type = ttypes.PhysicalType(
+            varchar_type=ttypes.VarcharType()
+        )
+    return proto_column_type
+
+
+def _array_data_type(column_big_info):
+    if len(column_big_info) < 2:
+        raise InfinityException(
+            ErrorCode.INVALID_DATA_TYPE, "No element type for array!"
+        )
+    array_type = ttypes.DataType(logic_type=ttypes.LogicType.Array)
+    array_type.physical_type = ttypes.PhysicalType(
+        array_type=ttypes.ArrayType(
+            element_data_type=get_data_type_from_column_big_info(column_big_info[1:])
+        )
+    )
+    return array_type
+
+
 def get_data_type_from_column_big_info(column_big_info: list) -> ttypes.DataType:
-    column_big_info_first_str = column_big_info[0]
-    match column_big_info_first_str:
-        case "vector" | "multivector" | "tensor" | "tensorarray":
-            embedding_type = get_embedding_type(column_big_info)
-            return embedding_type
-            # return get_embedding_info(column_info, column_defs, column_name, index)
-        case "sparse":
-            sparse_type = get_sparse_type(column_big_info)
-            return sparse_type
-            # return get_sparse_info(column_info, column_defs, column_name, index)
-        case "array":
-            if len(column_big_info) < 2:
-                raise InfinityException(
-                    ErrorCode.INVALID_DATA_TYPE, "No element type for array!"
-                )
-            array_type = ttypes.DataType()
-            array_type.logic_type = ttypes.LogicType.Array
-            array_type.physical_type = ttypes.PhysicalType()
-            array_type.physical_type.array_type = ttypes.ArrayType()
-            array_type.physical_type.array_type.element_data_type = (
-                get_data_type_from_column_big_info(column_big_info[1:])
-            )
-            return array_type
-        case _:
-            if len(column_big_info) > 1:
-                raise InfinityException(
-                    ErrorCode.INVALID_DATA_TYPE,
-                    f"Unknown datatype: {column_big_info}, too many arguments",
-                )
-            proto_column_type = ttypes.DataType()
-            match column_big_info_first_str:
-                case "int8":
-                    proto_column_type.logic_type = ttypes.LogicType.TinyInt
-                case "int16":
-                    proto_column_type.logic_type = ttypes.LogicType.SmallInt
-                case "integer" | "int32" | "int":
-                    proto_column_type.logic_type = ttypes.LogicType.Integer
-                case "json":
-                    proto_column_type.logic_type = ttypes.LogicType.Json
-                case "int64":
-                    proto_column_type.logic_type = ttypes.LogicType.BigInt
-                case "int128":
-                    proto_column_type.logic_type = ttypes.LogicType.HugeInt
-                case "float" | "float32":
-                    proto_column_type.logic_type = ttypes.LogicType.Float
-                case "double" | "float64":
-                    proto_column_type.logic_type = ttypes.LogicType.Double
-                case "float16":
-                    proto_column_type.logic_type = ttypes.LogicType.Float16
-                case "bfloat16":
-                    proto_column_type.logic_type = ttypes.LogicType.BFloat16
-                case "varchar":
-                    proto_column_type.logic_type = ttypes.LogicType.Varchar
-                    # `physical_type` is a union: assigning the payload struct
-                    # directly sends an empty union, which a strict decoder
-                    # rejects (volo/pilota) and which the reference's field-id
-                    # reader silently ignores.
-                    proto_column_type.physical_type = ttypes.PhysicalType()
-                    proto_column_type.physical_type.varchar_type = ttypes.VarcharType()
-                case "bool":
-                    proto_column_type.logic_type = ttypes.LogicType.Boolean
-                case "date":
-                    proto_column_type.logic_type = ttypes.LogicType.Date
-                case "time":
-                    proto_column_type.logic_type = ttypes.LogicType.Time
-                case "datetime":
-                    proto_column_type.logic_type = ttypes.LogicType.DateTime
-                case "timestamp":
-                    proto_column_type.logic_type = ttypes.LogicType.Timestamp
-                case "interval":
-                    proto_column_type.logic_type = ttypes.LogicType.Interval
-                case _:
-                    raise InfinityException(
-                        ErrorCode.INVALID_DATA_TYPE,
-                        f"Unknown datatype: {column_big_info_first_str}",
-                    )
-            return proto_column_type
+    first = column_big_info[0]
+    if first in ("vector", "multivector", "tensor", "tensorarray"):
+        return get_embedding_type(column_big_info)
+    if first == "sparse":
+        return get_sparse_type(column_big_info)
+    if first == "array":
+        return _array_data_type(column_big_info)
+    if len(column_big_info) > 1:
+        raise InfinityException(
+            ErrorCode.INVALID_DATA_TYPE,
+            f"Unknown datatype: {column_big_info}, too many arguments",
+        )
+    return _plain_data_type(first)
 
 
 def get_ordinary_info(column_info_, column_defs, column_name, index):

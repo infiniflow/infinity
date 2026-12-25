@@ -72,67 +72,59 @@ functions = [
 bool_functions = ["filter_text", "filter_fulltext", "or", "and", "not", "regex"]
 
 
+_SIMPLE_RETURN_TYPES = {
+    "sqrt": "Float64",
+    "trunc": "string",
+    "datepart": "Int64",
+    "char_length": "Int32",
+    "count": "Int64",
+    "avg": "Float64",
+    "json_extract": "string",
+    "json_extract_string": "string",
+    "json_extract_int": "Int64",
+    "json_extract_double": "Float64",
+    **{
+        name: "boolean"
+        for name in [
+            "filter_text",
+            "filter_fulltext",
+            "or",
+            "and",
+            "not",
+            "regex",
+            "json_extract_bool",
+            "json_extract_isnull",
+            "json_exists_path",
+            "json_contains",
+        ]
+    },
+    **{
+        name: "string"
+        for name in [
+            "substring",
+            "upper",
+            "lower",
+            "trim",
+            "ltrim",
+            "rtrim",
+            "reverse",
+        ]
+    },
+}
+
+
 def function_return_type(function_name, param_type):
-    if function_name == "sqrt":
-        return "Float64"
-    elif function_name in ["round", "ceil", "floor"]:
-        if param_type in ["Int8", "Int16", "Int32", "Int64"]:
+    if function_name in ("round", "ceil", "floor"):
+        if param_type in ("Int8", "Int16", "Int32", "Int64"):
             return param_type
-        else:
-            return "Float64"
-    elif function_name in [
-        "filter_text",
-        "filter_fulltext",
-        "or",
-        "and",
-        "not",
-        "regex",
-    ]:
-        return "boolean"
-    elif function_name == "trunc":
-        return "string"
-    elif function_name == "datepart":
-        return "Int64"
-    elif function_name == "char_length":
-        return "Int32"
-    elif function_name == "sum":
-        if param_type in ["Int8", "Int16", "Int32", "Int64"]:
+        return "Float64"
+    if function_name == "sum":
+        if param_type in ("Int8", "Int16", "Int32", "Int64"):
             return "Int64"
-        else:
-            return "Float64"
-    elif function_name in ["min", "max"]:
-        return param_type
-    elif function_name == "count":
-        return "Int64"
-    elif function_name == "avg":
         return "Float64"
-    # JSON function return types
-    elif function_name in ["json_extract", "json_extract_string"]:
-        return "string"
-    elif function_name == "json_extract_int":
-        return "Int64"
-    elif function_name == "json_extract_double":
-        return "Float64"
-    elif function_name in [
-        "json_extract_bool",
-        "json_extract_isnull",
-        "json_exists_path",
-        "json_contains",
-    ]:
-        return "boolean"
-    # String function return types
-    elif function_name in [
-        "substring",
-        "upper",
-        "lower",
-        "trim",
-        "ltrim",
-        "rtrim",
-        "reverse",
-    ]:
-        return "string"
-    else:
+    if function_name in ("min", "max"):
         return param_type
+    return _SIMPLE_RETURN_TYPES.get(function_name, param_type)
 
 
 unsupport_output = ["_similarity", "_row_id", "_score", "_distance"]
@@ -158,42 +150,28 @@ type_transfrom = {
 }
 
 
+_TYPE_TO_DTYPE = {
+    "bool": "boolean",
+    "boolean": "boolean",
+    "tinyint": "Int8",
+    "smallint": "Int16",
+    "integer": "Int32",
+    "int": "Int32",
+    "int32": "Int32",
+    "bigint": "Int64",
+    "float": "Float32",
+    "float32": "Float32",
+    "float64": "Float64",
+    "float16": "Float32",
+    "bfloat16": "Float32",
+    "double": "Float64",
+    "varchar": "string",
+    "json": "string",
+}
+
+
 def type_to_dtype(type):
-    match type.lower():
-        case "bool":
-            return "boolean"
-        case "boolean":
-            return "boolean"
-        case "tinyint":
-            return "Int8"
-        case "smallint":
-            return "Int16"
-        case "integer":
-            return "Int32"
-        case "int":
-            return "Int32"
-        case "int32":
-            return "Int32"
-        case "bigint":
-            return "Int64"
-        case "float":
-            return "Float32"
-        case "float32":
-            return "Float32"
-        case "float64":
-            return "Float64"
-        case "float16":
-            return "Float32"
-        case "bfloat16":
-            return "Float32"
-        case "double":
-            return "Float64"
-        case "varchar":
-            return "string"
-        case "json":
-            return "string"
-        case _:
-            return object
+    return _TYPE_TO_DTYPE.get(type.lower(), object)
 
 
 def ExplainType_transfrom(explain_type):
