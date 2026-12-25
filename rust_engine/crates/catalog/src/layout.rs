@@ -138,24 +138,7 @@ pub fn data_type_of_text(type_text: &str) -> Option<Json> {
 
 /// [`data_type_of_text`] with an explicit sparse storage hint.
 pub fn data_type_of_text_with_store(type_text: &str, store: Option<SparseStore>) -> Option<Json> {
-    // A `MULTIVECTOR` type may carry a trailing `WITH (STORAGE=…)` codec
-    // suffix. Split it off before the type is uppercased and parsed.
-    let (type_text, multivector_codec) = if type_text
-        .trim_start()
-        .to_ascii_uppercase()
-        .starts_with("MULTIVECTOR")
-    {
-        let (bare, options) = storage::definition::multivector::split_type_options(type_text);
-        match options {
-            Some(inner) => (
-                bare,
-                Some(storage::definition::multivector::parse_type_options(inner).ok()?),
-            ),
-            None => (type_text, None),
-        }
-    } else {
-        (type_text, None)
-    };
+    let (type_text, multivector_codec) = split_multivector_type(type_text)?;
     let (type_text, store) = match split_sparse_store_suffix(type_text) {
         (bare, Some(hint)) => (bare, store.or(Some(hint))),
         (bare, None) => (bare, store),
@@ -164,105 +147,166 @@ pub fn data_type_of_text_with_store(type_text: &str, store: Option<SparseStore>)
     let up = expand_declaration(&up);
     let up = up.as_str();
     let base = up.split('(').next().unwrap_or("").trim();
-    let plain = |lt: i64| Some(data_type_json(lt, None));
+    if let Some(lt) = plain_logical(base) {
+        return Some(data_type_json(lt, None));
+    }
     match base {
-        "BOOL" | "BOOLEAN" => plain(logical::BOOLEAN),
-        "TINYINT" | "INT8" => plain(logical::TINYINT),
-        "SMALLINT" | "INT16" => plain(logical::SMALLINT),
-        "INT" | "INTEGER" | "INT32" => plain(logical::INTEGER),
-        "BIGINT" | "INT64" => plain(logical::BIGINT),
-        "HUGEINT" | "INT128" => plain(logical::HUGEINT),
-        "FLOAT" | "REAL" | "FLOAT32" => plain(logical::FLOAT),
-        "DOUBLE" | "FLOAT64" => plain(logical::DOUBLE),
-        "FLOAT16" => plain(logical::FLOAT16),
-        "BFLOAT16" => plain(logical::BFLOAT16),
-        "VARCHAR" | "TEXT" | "STRING" => plain(logical::VARCHAR),
-        "JSON" => plain(logical::JSON),
-        "DATE" => plain(logical::DATE),
-        "TIME" => plain(logical::TIME),
-        "DATETIME" => plain(logical::DATETIME),
-        "TIMESTAMP" => plain(logical::TIMESTAMP),
-        "UUID" => plain(logical::UUID),
-        "DECIMAL" => {
-            // `DECIMAL(p,s)`; the engine's type text carries the parameters.
-            let inner = up.split_once('(')?.1.trim_end_matches(')');
-            let mut parts = inner.split(',');
-            let p: i64 = parts.next()?.trim().parse().ok()?;
-            let s: i64 = parts.next()?.trim().parse().ok()?;
-            Some(data_type_json(
-                logical::DECIMAL,
-                Some(value_format::decimal_type_info(p, s)),
-            ))
-        }
+        "DECIMAL" => parse_decimal_type(up),
         "EMBEDDING" | "VECTOR" | "TENSOR" | "TENSORARRAY" | "MULTIVECTOR" => {
-            let lt = match base {
-                "EMBEDDING" | "VECTOR" => logical::EMBEDDING,
-                "TENSOR" => logical::TENSOR,
-                "TENSORARRAY" => logical::TENSORARRAY,
-                _ => logical::MULTIVECTOR,
-            };
-            let inner = up.split_once('(')?.1.trim_end_matches(')');
-            let mut parts = inner.split(',');
-            let first = parts.next()?.trim().to_string();
-            // `EMBEDDING(2)` is the port's own shorthand (the reference insists
-            // on `EMBEDDING(FLOAT, 2)`): one numeric component means "float of
-            // that dimension".
-            let (elem, dim) = match parts.next() {
-                Some(dim) => (first, dim.trim().parse::<i64>().ok()?),
-                None => ("FLOAT".to_string(), first.parse::<i64>().ok()?),
-            };
-            let info = match (lt, multivector_codec) {
-                (logical::MULTIVECTOR, Some(codec)) => {
-                    value_format::multivector_type_info(element_code(&elem)?, dim, codec)
-                }
-                _ => embedding_type_info(element_code(&elem)?, dim),
-            };
-            Some(data_type_json(lt, Some(info)))
+            parse_vector_type(base, up, multivector_codec)
         }
-        "ARRAY" => {
-            let inner = up
-                .split_once('(')?
-                .1
-                .trim_end_matches(')')
-                .trim()
-                .to_string();
-            let element = data_type_of_text(&inner)?;
-            Some(data_type_json(
-                logical::ARRAY,
-                Some(array_type_info(element)),
-            ))
-        }
-        "SPARSE" => {
-            // `SPARSE(<elem>,<bound>)` or `SPARSE(<elem>,<index>,<bound>)` ->
-            // `SparseInfo::Serialize()` (`sparse_info.cpp:103-110`,
-            // `GetIndexType` `:44-58`). The three-component form carries the
-            // index width the column was declared with; without it the width is
-            // derived from the bound.
-            let inner = up.split_once('(')?.1.trim_end_matches(')');
-            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-            let elem = (*parts.first()?).to_string();
-            let (explicit_index, bound) = if parts.len() >= 3 {
-                (Some(parts[1]), parts[2])
-            } else {
-                (None, *parts.get(1)?)
-            };
-            let dim: i64 = bound.parse().ok()?;
-            let index_type = match explicit_index.and_then(index_element_code) {
-                Some(code) => code,
-                None => value_format::sparse_index_type(dim),
-            };
-            Some(data_type_json(
-                logical::SPARSE,
-                Some(value_format::sparse_type_info(
-                    element_code(&elem)?,
-                    index_type,
-                    dim,
-                    store.unwrap_or(SparseStore::Sort).as_i64(),
-                )),
-            ))
-        }
+        "ARRAY" => parse_array_type(up),
+        "SPARSE" => parse_sparse_type(up, store),
         _ => None,
     }
+}
+
+/// Splits the `MULTIVECTOR … WITH (STORAGE=…)` codec suffix off a declared type.
+fn split_multivector_type(
+    type_text: &str,
+) -> Option<(
+    &str,
+    Option<storage::definition::multivector::MultiVectorCodec>,
+)> {
+    if !type_text
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("MULTIVECTOR")
+    {
+        return Some((type_text, None));
+    }
+    let (bare, options) = storage::definition::multivector::split_type_options(type_text);
+    match options {
+        Some(inner) => Some((
+            bare,
+            Some(storage::definition::multivector::parse_type_options(inner).ok()?),
+        )),
+        None => Some((type_text, None)),
+    }
+}
+
+fn plain_logical(base: &str) -> Option<i64> {
+    let types = [
+        ("BOOL", logical::BOOLEAN),
+        ("BOOLEAN", logical::BOOLEAN),
+        ("TINYINT", logical::TINYINT),
+        ("INT8", logical::TINYINT),
+        ("SMALLINT", logical::SMALLINT),
+        ("INT16", logical::SMALLINT),
+        ("INT", logical::INTEGER),
+        ("INTEGER", logical::INTEGER),
+        ("INT32", logical::INTEGER),
+        ("BIGINT", logical::BIGINT),
+        ("INT64", logical::BIGINT),
+        ("HUGEINT", logical::HUGEINT),
+        ("INT128", logical::HUGEINT),
+        ("FLOAT", logical::FLOAT),
+        ("REAL", logical::FLOAT),
+        ("FLOAT32", logical::FLOAT),
+        ("DOUBLE", logical::DOUBLE),
+        ("FLOAT64", logical::DOUBLE),
+        ("FLOAT16", logical::FLOAT16),
+        ("BFLOAT16", logical::BFLOAT16),
+        ("VARCHAR", logical::VARCHAR),
+        ("TEXT", logical::VARCHAR),
+        ("STRING", logical::VARCHAR),
+        ("JSON", logical::JSON),
+        ("DATE", logical::DATE),
+        ("TIME", logical::TIME),
+        ("DATETIME", logical::DATETIME),
+        ("TIMESTAMP", logical::TIMESTAMP),
+        ("UUID", logical::UUID),
+    ];
+    types
+        .iter()
+        .find(|(alias, _)| *alias == base)
+        .map(|(_, lt)| *lt)
+}
+
+fn parse_decimal_type(up: &str) -> Option<Json> {
+    // `DECIMAL(p,s)`; the engine's type text carries the parameters.
+    let inner = up.split_once('(')?.1.trim_end_matches(')');
+    let mut parts = inner.split(',');
+    let p: i64 = parts.next()?.trim().parse().ok()?;
+    let s: i64 = parts.next()?.trim().parse().ok()?;
+    Some(data_type_json(
+        logical::DECIMAL,
+        Some(value_format::decimal_type_info(p, s)),
+    ))
+}
+
+fn parse_vector_type(
+    base: &str,
+    up: &str,
+    multivector_codec: Option<storage::definition::multivector::MultiVectorCodec>,
+) -> Option<Json> {
+    let lt = match base {
+        "EMBEDDING" | "VECTOR" => logical::EMBEDDING,
+        "TENSOR" => logical::TENSOR,
+        "TENSORARRAY" => logical::TENSORARRAY,
+        _ => logical::MULTIVECTOR,
+    };
+    let inner = up.split_once('(')?.1.trim_end_matches(')');
+    let mut parts = inner.split(',');
+    let first = parts.next()?.trim().to_string();
+    // `EMBEDDING(2)` is the port's own shorthand (the reference insists
+    // on `EMBEDDING(FLOAT, 2)`): one numeric component means "float of
+    // that dimension".
+    let (elem, dim) = match parts.next() {
+        Some(dim) => (first, dim.trim().parse::<i64>().ok()?),
+        None => ("FLOAT".to_string(), first.parse::<i64>().ok()?),
+    };
+    let info = match (lt, multivector_codec) {
+        (logical::MULTIVECTOR, Some(codec)) => {
+            value_format::multivector_type_info(element_code(&elem)?, dim, codec)
+        }
+        _ => embedding_type_info(element_code(&elem)?, dim),
+    };
+    Some(data_type_json(lt, Some(info)))
+}
+
+fn parse_array_type(up: &str) -> Option<Json> {
+    let inner = up
+        .split_once('(')?
+        .1
+        .trim_end_matches(')')
+        .trim()
+        .to_string();
+    let element = data_type_of_text(&inner)?;
+    Some(data_type_json(
+        logical::ARRAY,
+        Some(array_type_info(element)),
+    ))
+}
+
+fn parse_sparse_type(up: &str, store: Option<SparseStore>) -> Option<Json> {
+    // `SPARSE(<elem>,<bound>)` or `SPARSE(<elem>,<index>,<bound>)` ->
+    // `SparseInfo::Serialize()` (`sparse_info.cpp:103-110`,
+    // `GetIndexType` `:44-58`). The three-component form carries the
+    // index width the column was declared with; without it the width is
+    // derived from the bound.
+    let inner = up.split_once('(')?.1.trim_end_matches(')');
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let elem = (*parts.first()?).to_string();
+    let (explicit_index, bound) = if parts.len() >= 3 {
+        (Some(parts[1]), parts[2])
+    } else {
+        (None, *parts.get(1)?)
+    };
+    let dim: i64 = bound.parse().ok()?;
+    let index_type = match explicit_index.and_then(index_element_code) {
+        Some(code) => code,
+        None => value_format::sparse_index_type(dim),
+    };
+    Some(data_type_json(
+        logical::SPARSE,
+        Some(value_format::sparse_type_info(
+            element_code(&elem)?,
+            index_type,
+            dim,
+            store.unwrap_or(SparseStore::Sort).as_i64(),
+        )),
+    ))
 }
 
 /// An `int8`/`int16`/`int32`/`int64` index name -> its `EmbeddingDataType`
@@ -299,31 +343,32 @@ fn expand_declaration(up: &str) -> String {
 
 /// Element type name -> `EmbeddingDataType` ordinal.
 fn element_code(elem: &str) -> Option<i64> {
-    Some(
-        if elem.contains("UINT8")
-            || (elem.contains("UNSIGNED") && (elem.contains("TINYINT") || elem.contains("INT8")))
-        {
-            value_format::element::UINT8
-        } else if elem.contains("INT8") || elem.contains("TINYINT") {
-            value_format::element::INT8
-        } else if elem.contains("INT16") {
-            value_format::element::INT16
-        } else if elem.contains("INT32") || elem == "INT" {
-            value_format::element::INT32
-        } else if elem.contains("INT64") {
-            value_format::element::INT64
-        } else if elem.contains("FLOAT64") || elem.contains("DOUBLE") {
-            value_format::element::FLOAT64
-        } else if elem.contains("BFLOAT16") {
-            value_format::element::BFLOAT16
-        } else if elem.contains("FLOAT16") {
-            value_format::element::FLOAT16
-        } else if elem.contains("BIT") {
-            value_format::element::BIT
-        } else {
-            value_format::element::FLOAT32
-        },
-    )
+    if elem.contains("UINT8")
+        || (elem.contains("UNSIGNED") && (elem.contains("TINYINT") || elem.contains("INT8")))
+    {
+        return Some(value_format::element::UINT8);
+    }
+    if elem == "INT" {
+        return Some(value_format::element::INT32);
+    }
+    let types = [
+        ("INT8", value_format::element::INT8),
+        ("TINYINT", value_format::element::INT8),
+        ("INT16", value_format::element::INT16),
+        ("INT32", value_format::element::INT32),
+        ("INT64", value_format::element::INT64),
+        ("FLOAT64", value_format::element::FLOAT64),
+        ("DOUBLE", value_format::element::FLOAT64),
+        ("BFLOAT16", value_format::element::BFLOAT16),
+        ("FLOAT16", value_format::element::FLOAT16),
+        ("BIT", value_format::element::BIT),
+    ];
+    let code = types
+        .iter()
+        .find(|(needle, _)| elem.contains(needle))
+        .map(|(_, code)| *code)
+        .unwrap_or(value_format::element::FLOAT32);
+    Some(code)
 }
 
 /// `EmbeddingDataType` ordinal -> the element name `data_type_of_text` accepts
@@ -352,28 +397,31 @@ fn element_name(code: i64) -> Option<&'static str> {
 /// The `LogicalType` ordinal -> the type name `data_type_of_text` accepts
 /// (the inverse of the plain-type half of [`data_type_of_text`]).
 fn logical_name(code: i64) -> Option<&'static str> {
-    Some(match code {
-        value_format::logical::BOOLEAN => "BOOLEAN",
-        value_format::logical::TINYINT => "TINYINT",
-        value_format::logical::SMALLINT => "SMALLINT",
-        value_format::logical::INTEGER => "INTEGER",
-        value_format::logical::BIGINT => "BIGINT",
-        value_format::logical::HUGEINT => "HUGEINT",
-        value_format::logical::FLOAT => "FLOAT",
-        value_format::logical::DOUBLE => "DOUBLE",
-        value_format::logical::FLOAT16 => "FLOAT16",
-        value_format::logical::BFLOAT16 => "BFLOAT16",
-        value_format::logical::TIMESTAMP => "TIMESTAMP",
-        value_format::logical::INTERVAL => "INTERVAL",
-        value_format::logical::VARCHAR => "VARCHAR",
-        value_format::logical::JSON => "JSON",
-        value_format::logical::DATE => "DATE",
-        value_format::logical::TIME => "TIME",
-        value_format::logical::DATETIME => "DATETIME",
-        value_format::logical::UUID => "UUID",
-        value_format::logical::TUPLE => "TUPLE",
-        _ => return None,
-    })
+    let names = [
+        (value_format::logical::BOOLEAN, "BOOLEAN"),
+        (value_format::logical::TINYINT, "TINYINT"),
+        (value_format::logical::SMALLINT, "SMALLINT"),
+        (value_format::logical::INTEGER, "INTEGER"),
+        (value_format::logical::BIGINT, "BIGINT"),
+        (value_format::logical::HUGEINT, "HUGEINT"),
+        (value_format::logical::FLOAT, "FLOAT"),
+        (value_format::logical::DOUBLE, "DOUBLE"),
+        (value_format::logical::FLOAT16, "FLOAT16"),
+        (value_format::logical::BFLOAT16, "BFLOAT16"),
+        (value_format::logical::TIMESTAMP, "TIMESTAMP"),
+        (value_format::logical::INTERVAL, "INTERVAL"),
+        (value_format::logical::VARCHAR, "VARCHAR"),
+        (value_format::logical::JSON, "JSON"),
+        (value_format::logical::DATE, "DATE"),
+        (value_format::logical::TIME, "TIME"),
+        (value_format::logical::DATETIME, "DATETIME"),
+        (value_format::logical::UUID, "UUID"),
+        (value_format::logical::TUPLE, "TUPLE"),
+    ];
+    names
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, name)| *name)
 }
 
 /// The engine's declared-type text for a serialized C++ `DataType` — the
@@ -384,118 +432,117 @@ pub fn type_text_of(column_type: &expression::json::Json) -> Option<String> {
         return Some(name.to_string());
     }
     match code {
-        value_format::logical::DECIMAL => {
-            let p = value_format::type_info_int(column_type, "precision")?;
-            let s = value_format::type_info_int(column_type, "scale")?;
-            Some(format!("DECIMAL({p},{s})"))
-        }
-        value_format::logical::ARRAY => {
-            // The ARRAY `type_info` is the element's whole DataType object.
-            let inner = match column_type {
-                expression::json::Json::Obj(entries) => entries
-                    .iter()
-                    .find(|(k, _)| k == "type_info")
-                    .map(|(_, v)| v)?,
-                _ => return None,
-            };
-            Some(format!("ARRAY({})", type_text_of(inner)?))
-        }
+        value_format::logical::DECIMAL => decimal_type_text(column_type),
+        value_format::logical::ARRAY => array_type_text(column_type),
         value_format::logical::EMBEDDING
         | value_format::logical::TENSOR
         | value_format::logical::TENSORARRAY
         | value_format::logical::MULTIVECTOR
-        | value_format::logical::SPARSE => {
-            let (base, elem_key) = match code {
-                value_format::logical::EMBEDDING => ("EMBEDDING", "embedding_type"),
-                value_format::logical::TENSOR => ("TENSOR", "embedding_type"),
-                value_format::logical::TENSORARRAY => ("TENSORARRAY", "embedding_type"),
-                value_format::logical::MULTIVECTOR => ("MULTIVECTOR", "embedding_type"),
-                // A SPARSE `type_info` *is* the SparseInfo object, whose
-                // `data_type` field is the element.
-                _ => ("SPARSE", "data_type"),
-            };
-            let elem = match value_format::type_info_int(column_type, elem_key) {
-                Some(code) => code,
-                // A SPARSE element that the record does not name reads as
-                // `kElemBit` (0) through `SparseInfo::Deserialize`.
-                None if code == value_format::logical::SPARSE => 0,
-                None => return None,
-            };
-            // `SparseInfo::Deserialize` casts `doc["dimension"].get<size_t>()`
-            // straight through, so a record that does not carry the field
-            // yields 0 rather than failing - the same for the index width
-            // (`kElemBit` = 0). A SPARSE column from an older writer therefore
-            // still renders (`Sparse(bit,bit,0)`), as the reference prints it.
-            let dim = value_format::type_info_int(column_type, "dimension").unwrap_or(0);
-            // A SPARSE record also stores the index width, which is *not* a
-            // function of the bound (`sparse,8,float,int` is an int32 index
-            // over a bound of 8), so keep it in the text.
-            let text = if code == value_format::logical::SPARSE {
-                let index = value_format::type_info_int(column_type, "index_type").unwrap_or(0);
-                format!(
-                    "{base}({},{},{})",
-                    element_name(elem)?,
-                    element_name(index)?,
-                    dim
-                )
-            } else {
-                format!("{base}({},{})", element_name(elem)?, dim)
-            };
-            // Keep the sparse storage hint in the text: the C++ record carries
-            // it as `"sort": 1`, and `create_table_typed_with_sparse_stores`
-            // splits it back out.
-            if code == value_format::logical::SPARSE
-                && value_format::type_info_int(column_type, "sort")
-                    == Some(SparseStore::Sorted.as_i64())
-            {
-                return Some(format!("{text} WITH (SORTED)"));
-            }
-            if code == value_format::logical::MULTIVECTOR {
-                if let Some(storage_name) = value_format::type_info_str(column_type, "storage") {
-                    let storage =
-                        storage::definition::multivector::MultiVectorStorage::parse(storage_name)?;
-                    let min =
-                        value_format::type_info_float(column_type, "min").unwrap_or(-1.0) as f32;
-                    let max =
-                        value_format::type_info_float(column_type, "max").unwrap_or(1.0) as f32;
-                    let codec = storage::definition::multivector::MultiVectorCodec {
-                        storage,
-                        min,
-                        max,
-                        subspaces: value_format::type_info_int(column_type, "subspaces")
-                            .and_then(|n| u16::try_from(n).ok())
-                            .unwrap_or(8),
-                        bits: value_format::type_info_int(column_type, "bits")
-                            .and_then(|bits| u8::try_from(bits).ok())
-                            .unwrap_or(8),
-                        coarse_centroids: value_format::type_info_int(
-                            column_type,
-                            "coarse_centroids",
-                        )
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or_else(|| {
-                            if storage
-                                == storage::definition::multivector::MultiVectorStorage::IvfPq
-                            {
-                                64
-                            } else {
-                                0
-                            }
-                        }),
-                        norms: value_format::type_info_bool(column_type, "norms").unwrap_or(false),
-                        train_tokens: value_format::type_info_int(column_type, "train_tokens")
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(65536),
-                    };
-                    return Some(storage::definition::multivector::append_type_suffix(
-                        &text, codec,
-                    ));
-                }
-            }
-            Some(text)
-        }
+        | value_format::logical::SPARSE => vector_type_text(column_type, code),
         _ => None,
     }
+}
+
+fn decimal_type_text(column_type: &expression::json::Json) -> Option<String> {
+    let p = value_format::type_info_int(column_type, "precision")?;
+    let s = value_format::type_info_int(column_type, "scale")?;
+    Some(format!("DECIMAL({p},{s})"))
+}
+
+fn array_type_text(column_type: &expression::json::Json) -> Option<String> {
+    // The ARRAY `type_info` is the element's whole DataType object.
+    let inner = match column_type {
+        expression::json::Json::Obj(entries) => entries
+            .iter()
+            .find(|(k, _)| k == "type_info")
+            .map(|(_, v)| v)?,
+        _ => return None,
+    };
+    Some(format!("ARRAY({})", type_text_of(inner)?))
+}
+
+fn vector_type_text(column_type: &expression::json::Json, code: i64) -> Option<String> {
+    let (base, elem_key) = match code {
+        value_format::logical::EMBEDDING => ("EMBEDDING", "embedding_type"),
+        value_format::logical::TENSOR => ("TENSOR", "embedding_type"),
+        value_format::logical::TENSORARRAY => ("TENSORARRAY", "embedding_type"),
+        value_format::logical::MULTIVECTOR => ("MULTIVECTOR", "embedding_type"),
+        // A SPARSE `type_info` *is* the SparseInfo object, whose
+        // `data_type` field is the element.
+        _ => ("SPARSE", "data_type"),
+    };
+    let elem = match value_format::type_info_int(column_type, elem_key) {
+        Some(code) => code,
+        // A SPARSE element that the record does not name reads as
+        // `kElemBit` (0) through `SparseInfo::Deserialize`.
+        None if code == value_format::logical::SPARSE => 0,
+        None => return None,
+    };
+    // `SparseInfo::Deserialize` casts `doc["dimension"].get<size_t>()`
+    // straight through, so a record that does not carry the field
+    // yields 0 rather than failing - the same for the index width
+    // (`kElemBit` = 0). A SPARSE column from an older writer therefore
+    // still renders (`Sparse(bit,bit,0)`), as the reference prints it.
+    let dim = value_format::type_info_int(column_type, "dimension").unwrap_or(0);
+    // A SPARSE record also stores the index width, which is *not* a
+    // function of the bound (`sparse,8,float,int` is an int32 index
+    // over a bound of 8), so keep it in the text.
+    let text = if code == value_format::logical::SPARSE {
+        let index = value_format::type_info_int(column_type, "index_type").unwrap_or(0);
+        format!(
+            "{base}({},{},{})",
+            element_name(elem)?,
+            element_name(index)?,
+            dim
+        )
+    } else {
+        format!("{base}({},{})", element_name(elem)?, dim)
+    };
+    if code == value_format::logical::SPARSE
+        && value_format::type_info_int(column_type, "sort") == Some(SparseStore::Sorted.as_i64())
+    {
+        return Some(format!("{text} WITH (SORTED)"));
+    }
+    if code == value_format::logical::MULTIVECTOR {
+        return multivector_type_text(column_type, text);
+    }
+    Some(text)
+}
+
+fn multivector_type_text(column_type: &expression::json::Json, text: String) -> Option<String> {
+    let Some(storage_name) = value_format::type_info_str(column_type, "storage") else {
+        return Some(text);
+    };
+    let storage = storage::definition::multivector::MultiVectorStorage::parse(storage_name)?;
+    let min = value_format::type_info_float(column_type, "min").unwrap_or(-1.0) as f32;
+    let max = value_format::type_info_float(column_type, "max").unwrap_or(1.0) as f32;
+    let codec = storage::definition::multivector::MultiVectorCodec {
+        storage,
+        min,
+        max,
+        subspaces: value_format::type_info_int(column_type, "subspaces")
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(8),
+        bits: value_format::type_info_int(column_type, "bits")
+            .and_then(|bits| u8::try_from(bits).ok())
+            .unwrap_or(8),
+        coarse_centroids: value_format::type_info_int(column_type, "coarse_centroids")
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_else(|| {
+                if storage == storage::definition::multivector::MultiVectorStorage::IvfPq {
+                    64
+                } else {
+                    0
+                }
+            }),
+        norms: value_format::type_info_bool(column_type, "norms").unwrap_or(false),
+        train_tokens: value_format::type_info_int(column_type, "train_tokens")
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(65536),
+    };
+    Some(storage::definition::multivector::append_type_suffix(
+        &text, codec,
+    ))
 }
 
 /// The `ConstantExpr::Serialize()` object for an engine default literal
@@ -631,191 +678,226 @@ fn ivf_element_code(text: &str) -> i64 {
 }
 
 pub(crate) fn index_def_for(im: &IndexMeta, table: &TableLayout) -> Option<IndexDefValue> {
-    // A functional index (`CREATE INDEX … (sqrt(c1))`) names an *expression*, so
-    // there is no such column; the `SECONDARY` arm below turns it into a
-    // `SECONDARYFUNCTIONAL` record instead of dropping it.
     let col = table.columns.iter().find(|c| c.column_name == im.column);
-    let opt = |k: &str| -> Option<String> {
-        im.options
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.clone())
+    index_def_from(im, &table.table_name, Some(table), col, None)
+}
+
+/// Shared builder for [`index_def_for`] and [`index_def_for_cached`]. The cached
+/// path already knows whether the column is JSON but has no `TableLayout`, so
+/// the variant-specific inputs are optional and only required by the arms that
+/// actually inspect them.
+fn index_def_opt(im: &IndexMeta, k: &str) -> Option<String> {
+    im.options
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(k))
+        .map(|(_, v)| v.clone())
+}
+
+fn index_def_word(im: &IndexMeta, k: &str, default: &str) -> String {
+    index_def_opt(im, k)
+        .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn index_def_num(im: &IndexMeta, k: &str, default: i64) -> i64 {
+    index_def_opt(im, k)
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn index_def_secondary(
+    im: &IndexMeta,
+    table_name: &str,
+    col: Option<&ColumnDefValue>,
+    col_is_json: Option<bool>,
+) -> Option<IndexDefValue> {
+    let (is_json, explicit_json) = match col {
+        Some(col) => (
+            value_format::data_type_code(&col.column_type) == Some(value_format::logical::JSON),
+            true,
+        ),
+        None => match col_is_json {
+            Some(is_json) => (is_json, true),
+            None => (false, false),
+        },
     };
-    let opt_word = |k: &str, default: &str| -> String {
-        opt(k)
-            .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-            .unwrap_or_else(|| default.to_string())
+    if !explicit_json {
+        return None;
+    }
+    // `IndexSecondary` forces `kLowCardinality` for a JSON column
+    // (`index_secondary.cppm:56`), so the record says `low` whether or not the
+    // statement asked for it.
+    let low = is_json
+        || index_def_opt(im, "CARDINALITY")
+            .map(|v| v.eq_ignore_ascii_case("low"))
+            .unwrap_or(false);
+    Some(IndexDefValue::secondary(
+        &im.name, table_name, &im.column, low, is_json,
+    ))
+}
+
+fn index_def_ivf(
+    im: &IndexMeta,
+    table_name: &str,
+    col: Option<&ColumnDefValue>,
+) -> Option<IndexDefValue> {
+    let col = col?;
+    let elem = value_format::type_info_int(&col.column_type, "embedding_type")
+        .unwrap_or(value_format::element::FLOAT32);
+    // `IndexIVF::Make` + `CheckIndexIVFStorageOption`: only the fields the
+    // storage type uses are filled, so a quantized index keeps the plain
+    // element type at `kElemInvalid` and an unset plain type follows the column
+    // (i8/u8 keep theirs, any float becomes f32).
+    let storage = index_def_word(im, "STORAGE_TYPE", "plain");
+    let (storage_type, plain, sq, pqn, pqb) = if storage.eq_ignore_ascii_case("scalar_quantization")
+    {
+        (
+            value_format::ivf_storage::SCALAR_QUANTIZATION,
+            value_format::element::INVALID,
+            index_def_num(im, "SCALAR_QUANTIZATION_BITS", 0),
+            0,
+            0,
+        )
+    } else if storage.eq_ignore_ascii_case("product_quantization") {
+        (
+            value_format::ivf_storage::PRODUCT_QUANTIZATION,
+            value_format::element::INVALID,
+            0,
+            index_def_num(im, "PRODUCT_QUANTIZATION_SUBSPACE_NUM", 0),
+            index_def_num(im, "PRODUCT_QUANTIZATION_SUBSPACE_BITS", 0),
+        )
+    } else {
+        let plain = index_def_opt(im, "PLAIN_STORAGE_DATA_TYPE")
+            .map(|v| ivf_element_code(&v))
+            .unwrap_or(match elem {
+                value_format::element::INT8 | value_format::element::UINT8 => elem,
+                value_format::element::FLOAT32
+                | value_format::element::FLOAT64
+                | value_format::element::FLOAT16
+                | value_format::element::BFLOAT16 => value_format::element::FLOAT32,
+                other => other,
+            });
+        (value_format::ivf_storage::PLAIN, plain, 0, 0, 0)
     };
-    let opt_num = |k: &str, default: i64| -> i64 {
-        opt(k)
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
-    };
+    Some(IndexDefValue::ivf(
+        &im.name,
+        table_name,
+        &im.column,
+        value_format::metric_code_of(&index_def_word(im, "METRIC", "l2")),
+        value_format::IvfCentroid {
+            num_ratio: index_def_opt(im, "CENTROIDS_NUM_RATIO")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(1.0),
+            min_points: index_def_num(im, "MIN_POINTS_PER_CENTROID", 32),
+            max_points: index_def_num(im, "MAX_POINTS_PER_CENTROID", 256),
+        },
+        storage_type,
+        plain,
+        sq,
+        pqn,
+        pqb,
+    ))
+}
+
+fn index_def_bmp(im: &IndexMeta, table_name: &str) -> Option<IndexDefValue> {
+    Some(IndexDefValue::bmp(
+        &im.name,
+        table_name,
+        &im.column,
+        // `IndexBMP::block_size_` is the block size the index was built with;
+        // the reference reads it back when it opens a chunk (`BMPHandler::Load`,
+        // which sizes its result vector by it), so a 0 here makes every scan
+        // read an empty buffer.
+        index_def_num(im, "BLOCK_SIZE", 16),
+        if index_def_word(im, "COMPRESS_TYPE", "compressed").eq_ignore_ascii_case("raw") {
+            value_format::bmp_compress::RAW
+        } else {
+            value_format::bmp_compress::COMPRESSED
+        },
+    ))
+}
+
+fn index_def_from(
+    im: &IndexMeta,
+    table_name: &str,
+    table: Option<&TableLayout>,
+    col: Option<&ColumnDefValue>,
+    col_is_json: Option<bool>,
+) -> Option<IndexDefValue> {
     match im.index_type.as_str() {
         "HNSW" => Some(IndexDefValue::hnsw(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
-            value_format::metric_name_of(&opt_word("METRIC", "l2")),
-            value_format::hnsw_encode_name_of(&opt_word("ENCODE", "plain")),
-            value_format::hnsw_build_name_of(&opt_word("BUILD_TYPE", "plain")),
-            opt_num("M", value_format::HNSW_M),
-            opt_num("EF_CONSTRUCTION", value_format::HNSW_EF_CONSTRUCTION),
-            opt_num("BLOCK_SIZE", value_format::HNSW_BLOCK_SIZE),
-            opt("LSG_CONFIG"),
+            value_format::metric_name_of(&index_def_word(im, "METRIC", "l2")),
+            value_format::hnsw_encode_name_of(&index_def_word(im, "ENCODE", "plain")),
+            value_format::hnsw_build_name_of(&index_def_word(im, "BUILD_TYPE", "plain")),
+            index_def_num(im, "M", value_format::HNSW_M),
+            index_def_num(im, "EF_CONSTRUCTION", value_format::HNSW_EF_CONSTRUCTION),
+            index_def_num(im, "BLOCK_SIZE", value_format::HNSW_BLOCK_SIZE),
+            index_def_opt(im, "LSG_CONFIG"),
         )),
         // The port's own cluster-based vector index (`docs/SPANN_DESIGN.md`
         // §13): a **new** `index_type` value, so a C++ reader refuses the record
         // instead of decoding it as HNSW.
         "SPANN" => Some(IndexDefValue::spann(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
             &im.options,
         )),
         "FULLTEXT" => Some(IndexDefValue::full_text(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
-            &opt_word("ANALYZER", "standard"),
+            &index_def_word(im, "ANALYZER", "standard"),
         )),
         // A functional index names an expression, not a column: the record
         // carries the expression, its base column and the return type
         // (`IndexSecondaryFunctional::Serialize`).
-        "SECONDARYFUNCTIONAL" => functional_index_def(im, table),
+        "SECONDARYFUNCTIONAL" => functional_index_def(im, table?),
         // An index with no `USING` kind is the C++ default, a secondary index.
-        "SECONDARY" | "" => match col {
-            Some(col) => {
-                let is_json = value_format::data_type_code(&col.column_type)
-                    == Some(value_format::logical::JSON);
-                // `IndexSecondary` forces `kLowCardinality` for a JSON column
-                // (`index_secondary.cppm:56`), so the record says `low` whether
-                // or not the statement asked for it.
-                let low = is_json
-                    || opt("CARDINALITY")
-                        .map(|v| v.eq_ignore_ascii_case("low"))
-                        .unwrap_or(false);
-                Some(IndexDefValue::secondary(
-                    &im.name,
-                    &table.table_name,
-                    &im.column,
-                    low,
-                    is_json,
-                ))
-            }
-            // No column of that name: a functional secondary index.
-            None => functional_index_def(im, table),
-        },
-        "IVF" | "FLAT" => {
-            let col = col?;
-            let elem = value_format::type_info_int(&col.column_type, "embedding_type")
-                .unwrap_or(value_format::element::FLOAT32);
-            // `IndexIVF::Make` + `CheckIndexIVFStorageOption`: only the fields
-            // the storage type uses are filled, so a quantized index keeps the
-            // plain element type at `kElemInvalid` and an unset plain type
-            // follows the column (i8/u8 keep theirs, any float becomes f32).
-            let storage = opt_word("STORAGE_TYPE", "plain");
-            let (storage_type, plain, sq, pqn, pqb) =
-                if storage.eq_ignore_ascii_case("scalar_quantization") {
-                    (
-                        value_format::ivf_storage::SCALAR_QUANTIZATION,
-                        value_format::element::INVALID,
-                        opt_num("SCALAR_QUANTIZATION_BITS", 0),
-                        0,
-                        0,
-                    )
-                } else if storage.eq_ignore_ascii_case("product_quantization") {
-                    (
-                        value_format::ivf_storage::PRODUCT_QUANTIZATION,
-                        value_format::element::INVALID,
-                        0,
-                        opt_num("PRODUCT_QUANTIZATION_SUBSPACE_NUM", 0),
-                        opt_num("PRODUCT_QUANTIZATION_SUBSPACE_BITS", 0),
-                    )
-                } else {
-                    let plain = opt("PLAIN_STORAGE_DATA_TYPE")
-                        .map(|v| ivf_element_code(&v))
-                        .unwrap_or(match elem {
-                            value_format::element::INT8 | value_format::element::UINT8 => elem,
-                            value_format::element::FLOAT32
-                            | value_format::element::FLOAT64
-                            | value_format::element::FLOAT16
-                            | value_format::element::BFLOAT16 => value_format::element::FLOAT32,
-                            other => other,
-                        });
-                    (value_format::ivf_storage::PLAIN, plain, 0, 0, 0)
-                };
-            Some(IndexDefValue::ivf(
-                &im.name,
-                &table.table_name,
-                &im.column,
-                value_format::metric_code_of(&opt_word("METRIC", "l2")),
-                value_format::IvfCentroid {
-                    num_ratio: opt("CENTROIDS_NUM_RATIO")
-                        .and_then(|v| v.trim().parse::<f64>().ok())
-                        .unwrap_or(1.0),
-                    min_points: opt_num("MIN_POINTS_PER_CENTROID", 32),
-                    max_points: opt_num("MAX_POINTS_PER_CENTROID", 256),
-                },
-                storage_type,
-                plain,
-                sq,
-                pqn,
-                pqb,
-            ))
-        }
-        "BMP" => Some(IndexDefValue::bmp(
-            &im.name,
-            &table.table_name,
-            &im.column,
-            // `IndexBMP::block_size_` is the block size the index was built
-            // with; the reference reads it back when it opens a chunk
-            // (`BMPHandler::Load`, which sizes its result vector by it), so a 0
-            // here makes every scan read an empty buffer.
-            opt_num("BLOCK_SIZE", 16),
-            if opt_word("COMPRESS_TYPE", "compressed").eq_ignore_ascii_case("raw") {
-                value_format::bmp_compress::RAW
-            } else {
-                value_format::bmp_compress::COMPRESSED
-            },
-        )),
+        "SECONDARY" | "" => index_def_secondary(im, table_name, col, col_is_json)
+            .or_else(|| functional_index_def(im, table?)),
+        "IVF" | "FLAT" => index_def_ivf(im, table_name, col),
+        "BMP" => index_def_bmp(im, table_name),
         "SMVE" => Some(IndexDefValue::smve(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
-            opt_num("WIDTH", 2048),
-            opt_num("TOPK", 8),
+            index_def_num(im, "WIDTH", 2048),
+            index_def_num(im, "TOPK", 8),
         )),
         "PLAID" => Some(IndexDefValue::plaid(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
-            opt_num("NBITS", 4),
+            index_def_num(im, "NBITS", 4),
             // `centroids` is the option the statement spells
             // (`CREATE INDEX … WITH (centroids = 4096)`); the record's field is
             // `n_centroids`, which a record read back from disk carries instead.
-            opt_num("CENTROIDS", 0).max(opt_num("N_CENTROIDS", 0)),
-            opt("COLBERTSAR_MODE")
+            index_def_num(im, "CENTROIDS", 0).max(index_def_num(im, "N_CENTROIDS", 0)),
+            index_def_opt(im, "COLBERTSAR_MODE")
                 .map(|v| v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
         )),
         "EMVB" => Some(IndexDefValue::emvb(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
-            opt_num("PQ_SUBSPACE_NUM", 0),
-            opt_num("PQ_SUBSPACE_BITS", 0),
+            index_def_num(im, "PQ_SUBSPACE_NUM", 0),
+            index_def_num(im, "PQ_SUBSPACE_BITS", 0),
         )),
         "DISKANN" => Some(IndexDefValue::diskann(
             &im.name,
-            &table.table_name,
+            table_name,
             &im.column,
-            value_format::metric_name_of(&opt_word("METRIC", "l2")),
-            value_format::diskann_encode_name_of(&opt_word("ENCODE", "plain")),
-            opt_num("R", 0),
-            opt_num("L", 0),
-            opt_num("NUM_PQ_CHUNKS", 0),
-            opt_num("NUM_PARTS", 0),
+            value_format::metric_name_of(&index_def_word(im, "METRIC", "l2")),
+            value_format::diskann_encode_name_of(&index_def_word(im, "ENCODE", "plain")),
+            index_def_num(im, "R", 0),
+            index_def_num(im, "L", 0),
+            index_def_num(im, "NUM_PQ_CHUNKS", 0),
+            index_def_num(im, "NUM_PARTS", 0),
         )),
         _ => None,
     }
@@ -876,6 +958,349 @@ fn functional_index_def(im: &IndexMeta, table: &TableLayout) -> Option<IndexDefV
     ))
 }
 
+fn ts_for_id(ts_source: &dyn MetaStore, prefix: &str, id: &str) -> Result<Option<u64>> {
+    let mut newest = None;
+    for (k, v) in ts_source.scan_prefix(prefix.as_bytes())? {
+        if String::from_utf8_lossy(&v) != id {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&k).to_string();
+        if let Some(ts) = text.rsplit('|').next().and_then(|t| t.parse::<u64>().ok()) {
+            newest = Some(newest.map_or(ts, |n: u64| n.max(ts)));
+        }
+    }
+    Ok(newest)
+}
+
+/// The id a database name resolves to while writing a layout: the recorded
+/// native `db:{name}` tag, then the newest live catalog record, then the
+/// monotonic counter, then its position in `dbs`. A re-created name must take
+/// the counter's id, never a dropped record's, or the new record lands on the
+/// old key and its marker keeps hiding it.
+fn db_id_of(name: &str, dbs: &[String], ts_source: &dyn MetaStore, store: &dyn MetaStore) -> u64 {
+    let records = |store: &dyn MetaStore| -> Vec<(u64, u64)> {
+        store
+            .scan_prefix(format!("catalog|db|{name}|").as_bytes())
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|(k, v)| {
+                        let ts = String::from_utf8_lossy(&k)
+                            .rsplit('|')
+                            .next()?
+                            .parse::<u64>()
+                            .ok()?;
+                        let id = String::from_utf8_lossy(&v).parse::<u64>().ok()?;
+                        (id > 0).then_some((ts, id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let newest_live = |store: &dyn MetaStore| -> Option<u64> {
+        records(store)
+            .into_iter()
+            .filter(|(ts, id)| {
+                !is_dropped(
+                    store,
+                    &crate::layout::dropped_db_key(name, *ts, &id.to_string()),
+                )
+                .unwrap_or(false)
+            })
+            .max()
+            .map(|(_, id)| id)
+    };
+    let counter = |store: &dyn MetaStore| -> Option<u64> {
+        store
+            .get(b"next_database_id")
+            .ok()
+            .flatten()
+            .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+    };
+    let any_record = !records(ts_source).is_empty() || !records(store).is_empty();
+    ts_source
+        .get(format!("db:{name}").as_bytes())
+        .ok()
+        .flatten()
+        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+        .filter(|id| *id > 0)
+        .or_else(|| newest_live(ts_source))
+        .or_else(|| newest_live(store))
+        .or_else(|| counter(ts_source).filter(|_| any_record))
+        .unwrap_or_else(|| dbs.iter().position(|d| d == name).unwrap_or(0) as u64 + 1)
+}
+
+fn write_db_layout_record(
+    store: &dyn MetaStore,
+    ts_source: &dyn MetaStore,
+    dbs: &[String],
+    tables: &[TableMeta],
+    db: &str,
+) -> Result<usize> {
+    let db_str = db_id_of(db, dbs, ts_source, store).to_string();
+    let ts = ts_for_id(ts_source, &format!("catalog|db|{db}|"), &db_str)?
+        .unwrap_or(crate::DDL_TS_SENTINEL);
+    // The counter is **per database** and monotonic (`TableMeta::next_table_id_`):
+    // a `DROP TABLE` must not rewind it, or the next table reuses the dropped
+    // table's id and its block directory. Read through `ts_source`, not the sink
+    // this layout is being recorded into. `DBMeta::InitSet` starts the tag at
+    // "0" and `GetNextTableID` hands that value out, so an empty database's
+    // first table is **0**, not 1.
+    let previous: u64 = ts_source
+        .get(key::catalog_db_tag_key(&db_str, "next_table_id").as_bytes())?
+        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+        .unwrap_or(0);
+    let surviving = tables
+        .iter()
+        .filter(|t| db_of(&t.name) == db)
+        .map(|t| t.id)
+        .max()
+        .map_or(0, |id| id + 1);
+    let next_table_id = previous.max(surviving);
+    store.put(key::catalog_db_key(db, ts).as_bytes(), db_str.as_bytes())?;
+    store.put(
+        key::catalog_db_tag_key(&db_str, "next_table_id").as_bytes(),
+        next_table_id.to_string().as_bytes(),
+    )?;
+    Ok(2)
+}
+
+struct LayoutTableEntry {
+    db_str: String,
+    tbl_str: String,
+    layout: TableLayout,
+}
+
+fn write_table_layout_record(
+    store: &dyn MetaStore,
+    ts_source: &dyn MetaStore,
+    db_id: u64,
+    db_name: &str,
+    t: &TableMeta,
+    indexes: &[IndexMeta],
+    segments: &[SegmentSet],
+) -> Result<(LayoutTableEntry, usize)> {
+    let mut written = 0usize;
+    let db_str = db_id.to_string();
+    let tbl_str = t.id.to_string();
+    let name = table_of(&t.name);
+    let ts = ts_for_id(
+        ts_source,
+        &format!("catalog|tbl|{db_str}|{name}|"),
+        &tbl_str,
+    )?
+    .unwrap_or(crate::DDL_TS_SENTINEL);
+
+    store.put(
+        key::catalog_table_key(&db_str, name, ts).as_bytes(),
+        tbl_str.as_bytes(),
+    )?;
+    // `next_index_id` is the **last** id handed out (`TableMeta::GetNextIndexID`
+    // increments and returns the new value), and it has to survive a rewrite:
+    // `DROP INDEX` keeps the index's records, so an index re-created under the
+    // old id would inherit the dropped record's key - and its marker.
+    let counter_tag = key::catalog_table_tag_key(&db_str, &tbl_str, "next_index_id");
+    let previous_index_id: u64 = ts_source
+        .get(counter_tag.as_bytes())?
+        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+        .unwrap_or(0);
+    let live_index_max = indexes
+        .iter()
+        .filter(|i| i.table == t.name || table_of(&i.table) == name)
+        .map(|i| i.id)
+        .max()
+        .unwrap_or(0);
+    let next_index_id = previous_index_id.max(live_index_max);
+    // `next_column_id` is a counter too (`TableMeta::GetNextColumnID` returns
+    // the stored value and `AddColumns` advances it): reusing a dropped column's
+    // id would hand the new column the old one's files. The tag only moves
+    // forward, so take the larger of it and the live ids.
+    let previous_column_id: u64 = ts_source
+        .get(key::catalog_table_tag_key(&db_str, &tbl_str, "next_column_id").as_bytes())?
+        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+        .unwrap_or(0);
+    let next_column_id = previous_column_id.max(t.ids.iter().copied().max().map_or(0, |v| v + 1));
+    for (tag, value) in [
+        ("next_column_id", next_column_id),
+        ("next_segment_id", 0),
+        // `unsealed_segment_id` is **not** a creation-time tag: the reference
+        // writes it when a segment is opened for appends and removes it when
+        // the segment is sealed (`NewTxn::SetSealedSegment`), so a table that
+        // never took a row does not have it. `write_segments` writes it below.
+        ("next_index_id", next_index_id),
+    ] {
+        store.put(
+            key::catalog_table_tag_key(&db_str, &tbl_str, tag).as_bytes(),
+            value.to_string().as_bytes(),
+        )?;
+        written += 1;
+    }
+    written += 1;
+
+    let mut columns = Vec::new();
+    for (i, col) in t.columns.iter().enumerate() {
+        let type_text = t.types.get(i).cloned().unwrap_or_default();
+        let sparse_store = t.sparse_stores.get(i).copied().flatten();
+        let Some(data_type) = data_type_of_text_with_store(&type_text, sparse_store) else {
+            return Err(Error::Catalog(format!(
+                "column '{col}' of '{}' has a type the C++ catalog encoding \
+                 does not cover yet: '{type_text}'",
+                t.name
+            )));
+        };
+        let column_id = t.ids.get(i).copied().unwrap_or(i as u64) as i64;
+        let mut value = ColumnDefValue::new(data_type, column_id, col.clone());
+        value.column_comment = t.comments.get(i).cloned().flatten();
+        // The C++ records NOT NULL as the `kNotNull` constraint and a default
+        // as a `ConstantExpr::Serialize()` object. A column *without* a default
+        // still records one: the reference's `ColumnDef` replaces a missing
+        // default with a null constant (`column_def.cpp:122-124`), so the record
+        // always has the `{"type": 4}` (`LiteralType::kNull`) object.
+        if t.not_nulls.get(i).copied().unwrap_or(false) {
+            value.constraints = vec![1]; // ConstraintType::kNotNull
+        }
+        value.default = Some(
+            t.defaults
+                .get(i)
+                .cloned()
+                .flatten()
+                .as_deref()
+                .and_then(default_constant_expr)
+                .unwrap_or_else(|| {
+                    value_format::constant_expr_json(value_format::literal::NULL, None)
+                }),
+        );
+        store.put(
+            key::table_column_key(&db_str, &tbl_str, col, ts).as_bytes(),
+            &value_format::column_def_bytes(&value),
+        )?;
+        written += 1;
+        columns.push(value);
+    }
+    // The segment/block records of this table's block mirror. Table ids are
+    // **per database**, so two databases can hold a table with the same id: the
+    // set has to be matched on both, or `d2.x` would be handed
+    // `default_db.kb`'s segment layer.
+    let table_id_str = t.id.to_string();
+    let set = segments
+        .iter()
+        .find(|s| s.db_id == db_id.to_string() && s.table_id == table_id_str);
+    if let Some(set) = set {
+        let mut set = set.clone();
+        set.db_id = db_id.to_string();
+        written += write_segments(store, &set)?;
+    }
+    let entry = LayoutTableEntry {
+        db_str,
+        tbl_str,
+        layout: TableLayout {
+            db_name: db_name.to_string(),
+            db_id,
+            table_name: name.to_string(),
+            table_id: t.id,
+            columns,
+            next_column_id,
+        },
+    };
+    Ok((entry, written))
+}
+
+fn write_index_layout_records(
+    store: &dyn MetaStore,
+    ts_source: &dyn MetaStore,
+    indexes: &[IndexMeta],
+    resolved: &[LayoutTableEntry],
+) -> Result<usize> {
+    let mut written = 0usize;
+    // Index records: `idx|{db}|{tbl}|{name}|{ts}` -> index_id (a per-table
+    // counter starting at 1, as the C++ engine hands out), plus an `index_base`
+    // tag holding the C++ `IndexBase::Serialize()` JSON
+    // (`table_index_meta_impl.cpp:90-97`).
+    for im in indexes {
+        let im_table = table_of(&im.table);
+        let im_db = db_of(&im.table);
+        let Some(entry) = resolved
+            .iter()
+            .find(|e| e.layout.table_name == im_table && e.layout.db_name == im_db)
+        else {
+            continue; // the index's table is not in the written layout
+        };
+        let Some(def) = index_def_for(im, &entry.layout) else {
+            continue;
+        };
+        // Ids are assigned at CREATE INDEX and never reused; a record read back
+        // without an id falls back to its 1-based position.
+        let index_id = if im.id > 0 {
+            im.id
+        } else {
+            indexes
+                .iter()
+                .filter(|o| table_of(&o.table) == im_table && db_of(&o.table) == im_db)
+                .position(|o| o.name == im.name)
+                .map_or(1, |p| p + 1) as u64
+        };
+        let index_str = index_id.to_string();
+        store.put(
+            key::catalog_index_key(
+                &entry.db_str,
+                &entry.tbl_str,
+                &im.name,
+                ts_for_id(
+                    ts_source,
+                    &format!(
+                        "catalog|idx|{}|{}|{}|",
+                        entry.db_str, entry.tbl_str, im.name
+                    ),
+                    &index_str,
+                )?
+                .unwrap_or(crate::DDL_TS_SENTINEL),
+            )
+            .as_bytes(),
+            index_str.as_bytes(),
+        )?;
+        store.put(
+            key::catalog_index_tag_key(&entry.db_str, &entry.tbl_str, &index_str, "index_base")
+                .as_bytes(),
+            &value_format::index_def_bytes(&def),
+        )?;
+        written += 2;
+    }
+    Ok(written)
+}
+
+fn write_name_only_index_records(
+    store: &dyn MetaStore,
+    indexes: &[IndexMeta],
+    resolved: &[LayoutTableEntry],
+) -> Result<usize> {
+    let mut written = 0usize;
+    // An index whose target is an expression this engine does not materialise
+    // (`CREATE INDEX … (c1 + 5)`) has an **empty** `column`, so there is no C++
+    // `IndexBase` to write. Record just its name under a table tag, so it still
+    // exists in the C++ key space (and can be dropped); the C++ engine ignores
+    // an unknown tag.
+    for entry in resolved {
+        let cpp = &entry.layout;
+        let names: Vec<&str> = indexes
+            .iter()
+            .filter(|im| {
+                im.column.is_empty()
+                    && table_of(&im.table) == cpp.table_name
+                    && db_of(&im.table) == cpp.db_name
+            })
+            .map(|im| im.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            store.put(
+                key::catalog_table_tag_key(&entry.db_str, &entry.tbl_str, "rust_name_only_indexes")
+                    .as_bytes(),
+                names.join(",").as_bytes(),
+            )?;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
 impl Catalog {
     /// Writes every database, table and column into `store` using the C++
     /// key space and value encoding, returning how many records were written.
@@ -928,363 +1353,36 @@ impl Catalog {
         segments: &[SegmentSet],
     ) -> Result<usize> {
         let mut written = 0usize;
-        // Every catalog record is keyed by the commit timestamp of the
-        // transaction that created it (`KeyEncode::CatalogDbKey`). A record
-        // that already exists keeps its timestamp; a record this DDL creates
-        // gets the placeholder the caller replaces with the transaction's
-        // commit timestamp.
-        // The timestamp a record keeps, but only for the **same** entity: a
-        // re-created name has a new id, so the dropped record's ts belongs to a
-        // different instance and must not be reused - reusing it would write
-        // the new record over the old key and leave `Cleanup` deleting a live
-        // table.
-        let ts_of_id = |prefix: &str, id: &str| -> Result<Option<u64>> {
-            let mut newest = None;
-            for (k, v) in ts_source.scan_prefix(prefix.as_bytes())? {
-                if String::from_utf8_lossy(&v) != id {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&k).to_string();
-                if let Some(ts) = text.rsplit('|').next().and_then(|t| t.parse::<u64>().ok()) {
-                    newest = Some(newest.map_or(ts, |n: u64| n.max(ts)));
-                }
-            }
-            Ok(newest)
-        };
-
-        // The reference hands out **1-based** database ids (`CreateDatabase`
-        // applies `next_database_id_ + 1`, and the block mirror names its
-        // directory `db_{db_id}`), so the first database is 1, not 0.
-        // The id the database was created with, as `CREATE DATABASE` recorded
-        // it; a database the caller only implied falls back to its position.
-        //
-        // The record is authoritative: a name that was dropped and created
-        // again must not fall back to a position, which the dropped record
-        // (kept until `Cleanup`) would still be holding.
-        let db_id_of = |name: &str| -> u64 {
-            let records = |store: &dyn MetaStore| -> Vec<(u64, u64)> {
-                store
-                    .scan_prefix(format!("catalog|db|{name}|").as_bytes())
-                    .map(|rows| {
-                        rows.into_iter()
-                            .filter_map(|(k, v)| {
-                                let ts = String::from_utf8_lossy(&k)
-                                    .rsplit('|')
-                                    .next()?
-                                    .parse::<u64>()
-                                    .ok()?;
-                                let id = String::from_utf8_lossy(&v).parse::<u64>().ok()?;
-                                (id > 0).then_some((ts, id))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            // Only a record a `drop|db|…` marker does **not** deprecate names
-            // the live database: a re-created name has to take the id the
-            // counter hands out, not the dropped record's, or the new record
-            // lands on the old key and the old marker keeps hiding it.
-            let newest_live = |store: &dyn MetaStore| -> Option<u64> {
-                records(store)
-                    .into_iter()
-                    .filter(|(ts, id)| {
-                        !is_dropped(
-                            store,
-                            &crate::layout::dropped_db_key(name, *ts, &id.to_string()),
-                        )
-                        .unwrap_or(false)
-                    })
-                    .max()
-                    .map(|(_, id)| id)
-            };
-            // The native `db:{name}` tag is the id `CREATE DATABASE` recorded
-            // (native catalogs only), then the live record, then the counter
-            // (`CREATE DATABASE` bumps it before the rewrite, so a name whose
-            // records are all deprecated is the one it just re-created), then
-            // the position.
-            let counter = |store: &dyn MetaStore| -> Option<u64> {
-                store
-                    .get(b"next_database_id")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-            };
-            let any_record = !records(ts_source).is_empty() || !records(store).is_empty();
-            ts_source
-                .get(format!("db:{name}").as_bytes())
-                .ok()
-                .flatten()
-                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                .filter(|id| *id > 0)
-                .or_else(|| newest_live(ts_source))
-                .or_else(|| newest_live(store))
-                .or_else(|| counter(ts_source).filter(|_| any_record))
-                .unwrap_or_else(|| dbs.iter().position(|d| d == name).unwrap_or(0) as u64 + 1)
-        };
-
-        for db in dbs.iter() {
-            let db_str = db_id_of(db).to_string();
-            let ts =
-                ts_of_id(&format!("catalog|db|{db}|"), &db_str)?.unwrap_or(crate::DDL_TS_SENTINEL);
-            // The counter is **per database** and monotonic
-            // (`TableMeta::next_table_id_`): a `DROP TABLE` must not rewind it,
-            // or the next table reuses the dropped table's id and its block
-            // directory. Keep the larger of what the store already had and what
-            // the surviving tables imply.
-            //
-            // Read through `ts_source`, not the sink this layout is being
-            // recorded into: the tag was written by an earlier transaction, and
-            // the sink is empty. (Reading the sink reset the counter to the live
-            // tables on every rewrite, so dropping the newest table handed its
-            // id out again.)
-            let previous: u64 = ts_source
-                .get(key::catalog_db_tag_key(&db_str, "next_table_id").as_bytes())?
-                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                .unwrap_or(0);
-            let surviving = tables
-                .iter()
-                .filter(|t| db_of(&t.name) == *db)
-                .map(|t| t.id)
-                .max()
-                .map_or(0, |id| id + 1);
-            // `DBMeta::InitSet` starts the tag at "0" (`SetNextTableID("0")`)
-            // and `GetNextTableID` hands that value out, so an empty database's
-            // first table is **0**, not 1.
-            let next_table_id = previous.max(surviving);
-            store.put(key::catalog_db_key(db, ts).as_bytes(), db_str.as_bytes())?;
-            store.put(
-                key::catalog_db_tag_key(&db_str, "next_table_id").as_bytes(),
-                next_table_id.to_string().as_bytes(),
-            )?;
-            written += 2;
+        for db in dbs {
+            written += write_db_layout_record(store, ts_source, dbs, tables, db)?;
         }
-
         // Resolved table layout, kept so the index pass below can reach each
         // table's db id, table id and column types.
-        let mut resolved: Vec<(String, String, u64, TableLayout)> = Vec::new();
-
+        let mut resolved: Vec<LayoutTableEntry> = Vec::new();
         for t in tables {
             let db_name = db_of(&t.name);
             if !dbs.iter().any(|d| d == db_name) {
                 continue; // unknown database: nothing to hang the table under
             }
-            let db_id = db_id_of(db_name);
-            let db_str = db_id.to_string();
-            let tbl_str = t.id.to_string();
-            let name = table_of(&t.name);
-            let ts = ts_of_id(&format!("catalog|tbl|{db_str}|{name}|"), &tbl_str)?
-                .unwrap_or(crate::DDL_TS_SENTINEL);
-
-            store.put(
-                key::catalog_table_key(&db_str, name, ts).as_bytes(),
-                tbl_str.as_bytes(),
-            )?;
-            // `next_index_id` is the **last** id handed out
-            // (`TableMeta::GetNextIndexID` increments and returns the new
-            // value), and it has to survive a rewrite: `DROP INDEX` keeps the
-            // index's records, so an index re-created under the old id would
-            // inherit the dropped record's key - and its marker.
-            let counter_tag = key::catalog_table_tag_key(&db_str, &tbl_str, "next_index_id");
-            let previous_index_id: u64 = ts_source
-                .get(counter_tag.as_bytes())?
-                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                .unwrap_or(0);
-            let live_index_max = indexes
-                .iter()
-                .filter(|i| i.table == t.name || table_of(&i.table) == name)
-                .map(|i| i.id)
-                .max()
-                .unwrap_or(0);
-            let next_index_id = previous_index_id.max(live_index_max);
-            // `next_column_id` is a counter too (`TableMeta::GetNextColumnID`
-            // increments and returns the new value): `DROP COLUMN c; ADD COLUMN c`
-            // must not hand the new column the dropped one's id, or it inherits
-            // that column's files. Take the larger of the tag and the live ids.
-            // `next_column_id` is a counter too (`TableMeta::GetNextColumnID`
-            // returns the stored value and `AddColumns` advances it): reusing a
-            // dropped column's id would hand the new column the old one's files.
-            // The tag only moves forward, so take the larger of it and the live
-            // ids (`live+1` covers a directory that predates the tag).
-            let previous_column_id: u64 = ts_source
-                .get(key::catalog_table_tag_key(&db_str, &tbl_str, "next_column_id").as_bytes())?
-                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                .unwrap_or(0);
-            let next_column_id =
-                previous_column_id.max(t.ids.iter().copied().max().map_or(0, |v| v + 1));
-            for (tag, value) in [
-                ("next_column_id", next_column_id),
-                ("next_segment_id", 0),
-                // `unsealed_segment_id` is **not** a creation-time tag: the
-                // reference writes it when a segment is opened for appends and
-                // removes it when the segment is sealed
-                // (`NewTxn::SetSealedSegment`), so a table that never took a row
-                // does not have it. `write_segments` writes it below.
-                ("next_index_id", next_index_id),
-            ] {
-                store.put(
-                    key::catalog_table_tag_key(&db_str, &tbl_str, tag).as_bytes(),
-                    value.to_string().as_bytes(),
-                )?;
-                written += 1;
-            }
-            written += 1;
-
-            let mut columns = Vec::new();
-            for (i, col) in t.columns.iter().enumerate() {
-                let type_text = t.types.get(i).cloned().unwrap_or_default();
-                let sparse_store = t.sparse_stores.get(i).copied().flatten();
-                let Some(data_type) = data_type_of_text_with_store(&type_text, sparse_store) else {
-                    return Err(Error::Catalog(format!(
-                        "column '{col}' of '{}' has a type the C++ catalog encoding \
-                         does not cover yet: '{type_text}'",
-                        t.name
-                    )));
-                };
-                let column_id = t.ids.get(i).copied().unwrap_or(i as u64) as i64;
-                let mut value = ColumnDefValue::new(data_type, column_id, col.clone());
-                value.column_comment = t.comments.get(i).cloned().flatten();
-                // The C++ records NOT NULL as the `kNotNull` constraint and a
-                // default as a `ConstantExpr::Serialize()` object, so carry
-                // both across. A column *without* a default still records
-                // one: the reference's `ColumnDef` replaces a missing default
-                // with a null constant
-                // (`column_def.cpp:122-124`), so the record always has the
-                // `{"type": 4}` (`LiteralType::kNull`) object.
-                if t.not_nulls.get(i).copied().unwrap_or(false) {
-                    value.constraints = vec![1]; // ConstraintType::kNotNull
-                }
-                value.default = Some(
-                    t.defaults
-                        .get(i)
-                        .cloned()
-                        .flatten()
-                        .as_deref()
-                        .and_then(default_constant_expr)
-                        .unwrap_or_else(|| {
-                            value_format::constant_expr_json(value_format::literal::NULL, None)
-                        }),
-                );
-                store.put(
-                    key::table_column_key(&db_str, &tbl_str, col, ts).as_bytes(),
-                    &value_format::column_def_bytes(&value),
-                )?;
-                written += 1;
-                columns.push(value);
-            }
-            resolved.push((
-                db_str,
-                tbl_str,
-                ts,
-                TableLayout {
-                    db_name: db_name.to_string(),
-                    db_id,
-                    table_name: name.to_string(),
-                    table_id: t.id,
-                    columns,
-                    next_column_id,
-                },
-            ));
-            // The segment/block records of this table's block mirror. Written
-            // after the table tags so the real `next_segment_id` /
-            // `unsealed_segment_id` replace the 0 defaults above.
-            //
-            // Table ids are **per database**, so two databases can hold a table
-            // with the same id: the set has to be matched on both, or `d2.x`
-            // would be handed `default_db.kb`'s segment layer.
-            let table_id_str = t.id.to_string();
-            let set = segments
-                .iter()
-                .find(|s| s.db_id == db_id.to_string() && s.table_id == table_id_str);
-            if let Some(set) = set {
-                let mut set = set.clone();
-                set.db_id = db_id.to_string();
-                written += write_segments(store, &set)?;
-            }
+            let db_id = db_id_of(db_name, dbs, ts_source, store);
+            let (entry, count) =
+                write_table_layout_record(store, ts_source, db_id, db_name, t, indexes, segments)?;
+            written += count;
+            resolved.push(entry);
         }
+        written += write_index_layout_records(store, ts_source, indexes, &resolved)?;
+        written += write_name_only_index_records(store, indexes, &resolved)?;
 
-        // Index records: `idx|{db}|{tbl}|{name}|{ts}` -> index_id (a per-table
-        // counter starting at 1, as the C++ engine hands out), plus an
-        // `index_base` tag holding the C++
-        // `IndexBase::Serialize()` JSON (`table_index_meta_impl.cpp:90-97`).
-        for im in indexes {
-            let im_table = table_of(&im.table);
-            let im_db = db_of(&im.table);
-            let Some((db_str, tbl_str, _table_ts, cpp)) = resolved
-                .iter()
-                .find(|(_, _, _, c)| c.table_name == im_table && c.db_name == im_db)
-            else {
-                continue; // the index's table is not in the written layout
-            };
-            let Some(def) = index_def_for(im, cpp) else {
-                continue;
-            };
-            // Ids are assigned at CREATE INDEX and never reused; a record read
-            // back without an id falls back to its 1-based position.
-            let index_id = if im.id > 0 {
-                im.id
-            } else {
-                indexes
-                    .iter()
-                    .filter(|o| table_of(&o.table) == im_table && db_of(&o.table) == im_db)
-                    .position(|o| o.name == im.name)
-                    .map_or(1, |p| p + 1) as u64
-            };
-            let index_str = index_id.to_string();
-            store.put(
-                key::catalog_index_key(
-                    db_str,
-                    tbl_str,
-                    &im.name,
-                    ts_of_id(
-                        &format!("catalog|idx|{db_str}|{tbl_str}|{}|", im.name),
-                        &index_str,
-                    )?
-                    .unwrap_or(crate::DDL_TS_SENTINEL),
-                )
-                .as_bytes(),
-                index_str.as_bytes(),
-            )?;
-            store.put(
-                key::catalog_index_tag_key(db_str, tbl_str, &index_str, "index_base").as_bytes(),
-                &value_format::index_def_bytes(&def),
-            )?;
-            written += 2;
-        }
-        // An index whose target is an expression this engine does not
-        // materialise (`CREATE INDEX … (c1 + 5)`) has an **empty** `column`, so
-        // there is no C++ `IndexBase` to write. Record just its name under a
-        // table tag, so it still exists in the C++ key space (and can be
-        // dropped); the C++ engine ignores an unknown tag.
-        for (db_str, tbl_str, _, cpp) in &resolved {
-            let names: Vec<&str> = indexes
-                .iter()
-                .filter(|im| {
-                    im.column.is_empty()
-                        && table_of(&im.table) == cpp.table_name
-                        && db_of(&im.table) == cpp.db_name
-                })
-                .map(|im| im.name.as_str())
-                .collect();
-            if !names.is_empty() {
-                store.put(
-                    key::catalog_table_tag_key(db_str, tbl_str, "rust_name_only_indexes")
-                        .as_bytes(),
-                    names.join(",").as_bytes(),
-                )?;
-                written += 1;
-            }
-        }
-
-        // The system tag the reference reads on startup
-        // (`MetaTree::RestoreSystemCache`, `meta_tree_impl.cpp:577`). The
-        // *table* id counter is a per-database tag (`db|{db_id}|next_table_id`,
+        // The system tag the reference reads on startup (MetaTree::RestoreSystemCache).
+        // The *table* id counter is a per-database tag (`db|{db_id}|next_table_id`,
         // written above), not a system tag - the reference has no top-level
-        // `next_table_id`.
-        // The tag is the *last id handed out*, and the reference only ever
-        // raises it (`CreateDatabase` merges +1), so a drop must not lower it:
-        // the highest id the layout holds and the value already stored both
-        // count, and a rewrite keeps whichever is larger.
-        let highest_db_id = dbs.iter().map(|d| db_id_of(d)).max().unwrap_or(0);
+        // `next_table_id`. The tag is the *last id handed out*: a rewrite keeps
+        // whichever is larger of the layout's highest id and the stored value.
+        let highest_db_id = dbs
+            .iter()
+            .map(|d| db_id_of(d, dbs, ts_source, store))
+            .max()
+            .unwrap_or(0);
         let stored_next = ts_source
             .get(key::NEXT_DATABASE_ID.as_bytes())?
             .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
@@ -1314,11 +1412,11 @@ impl Catalog {
     /// The `(key, value)` pairs [`Catalog::write_layout_from`] would write,
     /// without writing them.
     ///
-    /// A DDL publishes the whole C++ layout at once (`rewrite_catalog`), and it must
-    /// reach the store as a single `MetaStore::atomic_batch`: a crash between
-    /// the prefix deletes and the rewrite is exactly the half-written catalog
-    /// the C++ engine would read. Going through the same writer keeps the bytes
-    /// identical to the direct path.
+    /// A DDL publishes the whole C++ layout at once (`rewrite_catalog`), and it
+    /// must reach the store as a single `MetaStore::atomic_batch`: a crash
+    /// between the prefix deletes and the rewrite is exactly the half-written
+    /// catalog the C++ engine would read. Going through the same writer keeps
+    /// the bytes identical to the direct path.
     pub fn write_layout_batch(
         &self,
         dbs: &[String],
@@ -1363,6 +1461,71 @@ impl Catalog {
 /// A record the `drop|tbl_col|{db}/{table}/{name}/{ts}` marker names is not
 /// live: the C++ key space never removes it, so this filter is the only thing
 /// that keeps a dropped column out of the schema.
+fn key_timestamp(key: &str) -> u64 {
+    key.rsplit('|')
+        .next()
+        .and_then(|t| t.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn scan_column_entries(
+    store: &dyn MetaStore,
+    db_id: u64,
+    table_id: u64,
+    only_column: Option<&str>,
+) -> Result<Vec<(ColumnDefValue, u64)>> {
+    let prefix = key::table_column_prefix(&db_id.to_string(), &table_id.to_string());
+    let needle = only_column.filter(|s| s.is_ascii()).map(str::as_bytes);
+    let mut entries = Vec::new();
+    for (k, cv) in store.scan_prefix(prefix.as_bytes())? {
+        if let Some(n) = needle {
+            if !cv.windows(n.len()).any(|w| w == n) {
+                continue;
+            }
+        }
+        let ts = key_timestamp(&String::from_utf8_lossy(&k));
+        let Some(col) = value_format::column_def_from_bytes(&cv) else {
+            continue;
+        };
+        if let Some(target) = only_column {
+            if col.column_name != target {
+                continue;
+            }
+        }
+        entries.push((col, ts));
+    }
+    Ok(entries)
+}
+
+fn scan_column_drops(
+    store: &dyn MetaStore,
+    db_id: u64,
+    table_id: u64,
+) -> Result<Vec<(String, u64, u64)>> {
+    let drop_prefix = format!("drop|tbl_col|{db_id}/{table_id}/");
+    let mut drops = Vec::new();
+    for (k, v) in store.scan_prefix(drop_prefix.as_bytes())? {
+        let key = String::from_utf8_lossy(&k).to_string();
+        let Some(tail) = key.strip_prefix(&drop_prefix) else {
+            continue;
+        };
+        let Some((name, create)) = tail.rsplit_once('/') else {
+            continue;
+        };
+        let (Ok(create_ts), Ok(drop_ts)) = (
+            create.parse::<u64>(),
+            String::from_utf8_lossy(&v).parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if drop_ts == crate::DDL_TS_SENTINEL {
+            continue; // the DROP never committed
+        }
+        drops.push((name.to_string(), create_ts, drop_ts));
+    }
+    Ok(drops)
+}
+
 fn read_columns(
     store: &dyn MetaStore,
     db_id: u64,
@@ -1377,30 +1540,10 @@ fn read_columns_filtered(
     table_id: u64,
     only_column: Option<&str>,
 ) -> Result<(Vec<ColumnDefValue>, u64)> {
-    let col_prefix = key::table_column_prefix(&db_id.to_string(), &table_id.to_string());
+    let entries = scan_column_entries(store, db_id, table_id, only_column)?;
     let mut newest_column: std::collections::HashMap<String, (u64, ColumnDefValue)> =
         std::collections::HashMap::new();
-    let needle = only_column.filter(|s| s.is_ascii()).map(str::as_bytes);
-    for (k, cv) in store.scan_prefix(col_prefix.as_bytes())? {
-        if let Some(n) = needle {
-            if !cv.windows(n.len()).any(|w| w == n) {
-                continue;
-            }
-        }
-        let key = String::from_utf8_lossy(&k).to_string();
-        let ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        let Some(col) = value_format::column_def_from_bytes(&cv) else {
-            continue;
-        };
-        if let Some(target) = only_column {
-            if col.column_name != target {
-                continue;
-            }
-        }
+    for (col, ts) in entries {
         match newest_column.entry(col.column_name.clone()) {
             std::collections::hash_map::Entry::Occupied(mut slot) if ts >= slot.get().0 => {
                 slot.insert((ts, col));
@@ -1447,46 +1590,15 @@ pub fn column_timeline(
     db_id: u64,
     table_id: u64,
 ) -> Result<Vec<(u64, Vec<u64>)>> {
-    let db = db_id.to_string();
-    let table = table_id.to_string();
-    let prefix = key::table_column_prefix(&db, &table);
-    // `(name, create ts, id)` per incarnation.
     let mut records: Vec<(String, u64, u64)> = Vec::new();
     let mut boundaries: Vec<u64> = Vec::new();
-    for (k, v) in store.scan_prefix(prefix.as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let create_ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        let Some(col) = value_format::column_def_from_bytes(&v) else {
-            continue;
-        };
+    for (col, create_ts) in scan_column_entries(store, db_id, table_id, None)? {
         boundaries.push(create_ts);
         records.push((col.column_name.clone(), create_ts, col.column_id as u64));
     }
-    let drop_prefix = format!("drop|tbl_col|{db}/{table}/");
-    let mut drops: Vec<(String, u64, u64)> = Vec::new();
-    for (k, v) in store.scan_prefix(drop_prefix.as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let Some(tail) = key.strip_prefix(&drop_prefix) else {
-            continue;
-        };
-        let Some((name, create)) = tail.rsplit_once('/') else {
-            continue;
-        };
-        let (Ok(create_ts), Ok(drop_ts)) = (
-            create.parse::<u64>(),
-            String::from_utf8_lossy(&v).parse::<u64>(),
-        ) else {
-            continue;
-        };
-        if drop_ts == crate::DDL_TS_SENTINEL {
-            continue; // the DROP never committed
-        }
-        boundaries.push(drop_ts);
-        drops.push((name.to_string(), create_ts, drop_ts));
+    let drops = scan_column_drops(store, db_id, table_id)?;
+    for (_, _, drop_ts) in &drops {
+        boundaries.push(*drop_ts);
     }
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -1550,48 +1662,11 @@ pub fn schema_at(
     table_id: u64,
     ts: u64,
 ) -> Result<Vec<ColumnDefValue>> {
-    let db = db_id.to_string();
-    let table = table_id.to_string();
-    let prefix = key::table_column_prefix(&db, &table);
-    // `(record value, create ts)` per incarnation.
-    let mut records: Vec<(ColumnDefValue, u64)> = Vec::new();
-    for (k, v) in store.scan_prefix(prefix.as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let create_ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        if create_ts > ts {
-            continue;
-        }
-        let Some(col) = value_format::column_def_from_bytes(&v) else {
-            continue;
-        };
-        records.push((col, create_ts));
-    }
-    let drop_prefix = format!("drop|tbl_col|{db}/{table}/");
-    // `(name, create ts) -> drop ts`, only for the wins that ended a record.
-    let mut drops: Vec<(String, u64, u64)> = Vec::new();
-    for (k, v) in store.scan_prefix(drop_prefix.as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let Some(tail) = key.strip_prefix(&drop_prefix) else {
-            continue;
-        };
-        let Some((name, create)) = tail.rsplit_once('/') else {
-            continue;
-        };
-        let (Ok(create_ts), Ok(drop_ts)) = (
-            create.parse::<u64>(),
-            String::from_utf8_lossy(&v).parse::<u64>(),
-        ) else {
-            continue;
-        };
-        if drop_ts == crate::DDL_TS_SENTINEL {
-            continue;
-        }
-        drops.push((name.to_string(), create_ts, drop_ts));
-    }
+    let records: Vec<(ColumnDefValue, u64)> = scan_column_entries(store, db_id, table_id, None)?
+        .into_iter()
+        .filter(|(_, create_ts)| *create_ts <= ts)
+        .collect();
+    let drops = scan_column_drops(store, db_id, table_id)?;
     // The newest incarnation of each name wins; the others are superseded.
     let newest: std::collections::HashMap<String, u64> = records
         .iter()
@@ -1677,20 +1752,7 @@ fn read_table_impl(
         return Ok(None);
     }
     let prefix = key::catalog_db_table_prefix(&db_id.to_string()) + table_name + "|";
-    let mut newest: Option<(u64, u64)> = None;
-    for (k, v) in store.scan_prefix(prefix.as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        let id = String::from_utf8_lossy(&v).parse::<u64>().unwrap_or(0);
-        if newest.is_none_or(|(seen, _)| ts >= seen) {
-            newest = Some((ts, id));
-        }
-    }
-    let Some((ts, table_id)) = newest else {
+    let Some((table_id, ts)) = newest_record(store, &prefix)? else {
         return Ok(None);
     };
     if is_dropped(
@@ -2260,6 +2322,18 @@ pub(crate) fn is_dropped(store: &dyn MetaStore, key: &str) -> Result<bool> {
     Ok(store.get(key.as_bytes())?.is_some())
 }
 
+fn newest_record(store: &dyn MetaStore, prefix: &str) -> Result<Option<(u64, u64)>> {
+    let mut newest: Option<(u64, u64)> = None;
+    for (k, v) in store.scan_prefix(prefix.as_bytes())? {
+        let ts = key_timestamp(&String::from_utf8_lossy(&k));
+        let id = String::from_utf8_lossy(&v).parse::<u64>().unwrap_or(0);
+        if newest.is_none_or(|(_, t)| ts >= t) {
+            newest = Some((id, ts));
+        }
+    }
+    Ok(newest)
+}
+
 /// The newest `catalog|tbl|{db}/{name}/{ts}` record of a table:
 /// `(table_id, create_ts)`. Ignoring the drop markers is deliberate - a `DROP`
 /// needs the record it is about to deprecate.
@@ -2268,38 +2342,12 @@ pub fn table_record(
     db_id: &str,
     table_name: &str,
 ) -> Result<Option<(u64, u64)>> {
-    let mut newest: Option<(u64, u64)> = None;
-    for (k, v) in store.scan_prefix(key::catalog_table_prefix(db_id, table_name).as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        let id = String::from_utf8_lossy(&v).parse().unwrap_or(0);
-        if newest.is_none_or(|(_, t)| ts >= t) {
-            newest = Some((id, ts));
-        }
-    }
-    Ok(newest)
+    newest_record(store, &key::catalog_table_prefix(db_id, table_name))
 }
 
 /// The newest `catalog|db|{name}/{ts}` record: `(db_id, create_ts)`.
 pub fn db_record(store: &dyn MetaStore, db_name: &str) -> Result<Option<(u64, u64)>> {
-    let mut newest: Option<(u64, u64)> = None;
-    for (k, v) in store.scan_prefix(key::catalog_db_prefix(db_name).as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        let id = String::from_utf8_lossy(&v).parse().unwrap_or(0);
-        if newest.is_none_or(|(_, t)| ts >= t) {
-            newest = Some((id, ts));
-        }
-    }
-    Ok(newest)
+    newest_record(store, &key::catalog_db_prefix(db_name))
 }
 
 /// The newest `catalog|idx|{db}/{table}/{name}/{ts}` record:
@@ -2311,20 +2359,7 @@ pub fn index_record(
     index_name: &str,
 ) -> Result<Option<(u64, u64)>> {
     let prefix = format!("catalog|idx|{db_id}|{table_id}|{index_name}|");
-    let mut newest: Option<(u64, u64)> = None;
-    for (k, v) in store.scan_prefix(prefix.as_bytes())? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        let ts = key
-            .rsplit('|')
-            .next()
-            .and_then(|t| t.parse::<u64>().ok())
-            .unwrap_or(0);
-        let id = String::from_utf8_lossy(&v).parse().unwrap_or(0);
-        if newest.is_none_or(|(_, t)| ts >= t) {
-            newest = Some((id, ts));
-        }
-    }
-    Ok(newest)
+    newest_record(store, &prefix)
 }
 
 /// `drop|{kind}|…` records, split into their fields: `(kind, fields)`, where
@@ -2493,19 +2528,11 @@ pub fn dropped_segments_with_ts(
     Ok(out)
 }
 
-pub fn write_segments(store: &dyn MetaStore, set: &SegmentSet) -> Result<usize> {
-    let mut written = 0usize;
-    // A mirror rewrite can leave fewer blocks (or segments) than the previous
-    // one, so the previous layer has to go - except for the segments a
-    // compaction deprecated, whose records the reference keeps until `Cleanup`
-    // (the `drop|seg|` record is what makes a reader ignore them).
-    //
-    // It goes **after** the new records are in, not before. Deleting first
-    // opened a window in which the table had a segment and no blocks at all, and
-    // a query landing in it read the table as missing (`no blocks for table`)
-    // even though every row was committed. Publishing first means a reader sees
-    // the old layer or the new one, never neither.
-    let dropped = dropped_segments(store, &set.db_id, &set.table_id)?;
+fn stale_segment_keys(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    dropped: &[u32],
+) -> Result<Vec<Vec<u8>>> {
     let mut stale: Vec<Vec<u8>> = Vec::new();
     for prefix in [
         key::catalog_segment_prefix(&set.db_id, &set.table_id),
@@ -2521,8 +2548,14 @@ pub fn write_segments(store: &dyn MetaStore, set: &SegmentSet) -> Result<usize> 
             stale.push(k);
         }
     }
-    // The keys this write publishes, so the sweep below cannot delete a record
-    // it just wrote.
+    Ok(stale)
+}
+
+fn put_segment_records(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+) -> Result<(usize, std::collections::HashSet<Vec<u8>>)> {
+    let mut written = 0usize;
     let mut fresh: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     for seg in &set.segments {
         let segment_key =
@@ -2548,6 +2581,25 @@ pub fn write_segments(store: &dyn MetaStore, set: &SegmentSet) -> Result<usize> 
             written += 1;
         }
     }
+    Ok((written, fresh))
+}
+
+pub fn write_segments(store: &dyn MetaStore, set: &SegmentSet) -> Result<usize> {
+    // A mirror rewrite can leave fewer blocks (or segments) than the previous
+    // one, so the previous layer has to go - except for the segments a
+    // compaction deprecated, whose records the reference keeps until `Cleanup`
+    // (the `drop|seg|` record is what makes a reader ignore them).
+    //
+    // It goes **after** the new records are in, not before. Deleting first
+    // opened a window in which the table had a segment and no blocks at all, and
+    // a query landing in it read the table as missing (`no blocks for table`)
+    // even though every row was committed. Publishing first means a reader sees
+    // the old layer or the new one, never neither.
+    let dropped = dropped_segments(store, &set.db_id, &set.table_id)?;
+    let stale = stale_segment_keys(store, set, &dropped)?;
+    // The keys this write publishes, so the sweep below cannot delete a record
+    // it just wrote.
+    let (mut written, fresh) = put_segment_records(store, set)?;
     for k in stale {
         if fresh.contains(&k) {
             continue;
@@ -2593,177 +2645,226 @@ pub fn write_index_segments(
 ) -> Result<usize> {
     let mut written = 0usize;
     for index in indexes {
-        let idx_str = index.index_id.to_string();
-        let seg_prefix = format!(
-            "idx_chunk|{}|{}|{}|{}|",
-            set.db_id, set.table_id, idx_str, index.segment_id
-        );
-        // The records this publish replaces. A chunk record's value is the
-        // commit ts of the transaction whose dump sealed it, and a checkpoint
-        // computes no such ts - so the value an earlier publish (or the dump
-        // itself) wrote is what the record keeps.
-        let mut previous = std::collections::HashMap::new();
-        for (k, v) in store.scan_prefix(seg_prefix.as_bytes())? {
-            previous.insert(k.clone(), v);
-            store.delete(&k)?;
-        }
-        let seg_key =
-            key::catalog_index_segment_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
-        // `next_chunk_id` lives under this same prefix, and `GetAndSetNextChunkID`
-        // only ever moves forward: read it **before** the sweep, or the value
-        // this publish is supposed to preserve has already been deleted and the
-        // counter falls back to "one past the highest surviving chunk", handing
-        // a retired id to the next dump.
-        let next_key = key::catalog_index_segment_tag_key(
-            &set.db_id,
-            &set.table_id,
-            &idx_str,
-            index.segment_id,
-            "next_chunk_id",
-        );
-        let previous_next = store
-            .get(next_key.as_bytes())?
-            .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
-            .unwrap_or(0);
-        for (k, _) in store.scan_prefix(format!("{seg_key}|").as_bytes())? {
-            store.delete(&k)?;
-        }
-        if index.chunks.is_empty() {
-            store.delete(seg_key.as_bytes())?;
-            // The counter stays: an emptied segment still must not reissue the
-            // ids its retired chunks held.
-            if previous_next > 0 {
-                store.put(next_key.as_bytes(), previous_next.to_string().as_bytes())?;
-                written += 1;
-            }
-            continue;
-        }
-        // `idx_seg|…` holds the commit ts of the transaction that first paired
-        // this index with this segment (`TableIndexMeta::AddSegmentIndexID1`,
-        // `src/storage/catalog/meta/table_index_meta_impl.cpp:138`). That is
-        // either the append that opened the segment — which adds a segment
-        // entry for every index the table already has — or the `CREATE INDEX`
-        // when the segment already existed; whichever came later.
-        let index_ts = index_create_ts(store, &set.db_id, &set.table_id, index.index_id)?;
-        let segment_ts = segment_create_ts(store, &set.db_id, &set.table_id, index.segment_id)?;
-        let paired_ts = match (index_ts, segment_ts) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => CPP_MIRROR_TS,
-        };
-        store.put(seg_key.as_bytes(), paired_ts.to_string().as_bytes())?;
-        written += 1;
-        let mut recorded: Vec<u32> = Vec::new();
-        // The digest of the records this publish keeps, for
-        // [`index_coverage_key`]. It has to be the ones **written**, not the
-        // ones offered: a chunk whose ts cannot be named gets no record, so it
-        // covers nothing a reader could see.
-        let mut recorded_chunks: Vec<(u64, ChunkInfo)> = Vec::new();
-        for chunk in &index.chunks {
-            // The chunk **id** key (`idx_chunk|…|{chunk_id}`, value = the
-            // commit ts) is what the reference enumerates to learn a
-            // segment's chunks (`SegmentIndexMeta::LoadChunkIDs1`,
-            // `src/storage/catalog/meta/segment_index_meta_impl.cpp:236`): it
-            // takes the numeric suffix of every key under the prefix and skips
-            // the tagged ones. Without it the reference sees no chunk at all,
-            // treats every row of the segment as an index gap and rebuilds the
-            // index from the table's rows.
-            //
-            // The key may only be published for a chunk whose files the
-            // reference can read - with the key present it reads the files
-            // instead of rebuilding, so a chunk it cannot decode would make
-            // it answer with nothing. Every chunk the port mirrors is in the
-            // reference's own byte layout, so all of them qualify.
-            //
-            // The value is the commit ts of the transaction whose memory
-            // dump produced the chunk (`SegmentIndexMeta::AddChunkIndexID1`,
-            // `segment_index_meta_impl.cpp:129`). `chunk.commit_ts` carries it:
-            // the executor records the ts of the `DumpIndex` that sealed the
-            // index and hands it to the mirror.
-            let id_key = key::catalog_index_chunk_key(
-                &set.db_id,
-                &set.table_id,
-                &idx_str,
-                index.segment_id,
-                chunk.chunk_id as u64,
-            );
-            // A chunk keeps the ts of the transaction that sealed it, and only
-            // a dump can name one. With neither a dump of its own nor a record
-            // from an earlier publish the reference has no key here at all - its
-            // checkpoint writes only blocks - and a stray "0" would make the
-            // reference's replay skip the dump that later names the chunk
-            // (`LoadFlushedChunkIndex1` adds only an absent id).
-            let Some(value) = previous
-                .get(id_key.as_bytes())
-                .filter(|v| v.as_slice() != b"0" && !v.is_empty())
-                .cloned()
-                .or_else(|| {
-                    (chunk.commit_ts != 0).then(|| chunk.commit_ts.to_string().into_bytes())
-                })
-            else {
-                continue;
-            };
-            recorded.push(chunk.chunk_id);
-            recorded_chunks.push((
-                chunk.chunk_id as u64,
-                ChunkInfo {
-                    base_name: chunk.base_name.clone(),
-                    base_row_id: chunk.base_row_id,
-                    row_count: chunk.row_count,
-                    term_count: chunk.term_count,
-                    index_size: chunk.index_size,
-                },
-            ));
-            store.put(id_key.as_bytes(), &value)?;
-            written += 1;
-            let key = key::catalog_index_chunk_tag_key(
-                &set.db_id,
-                &set.table_id,
-                &idx_str,
-                index.segment_id,
-                chunk.chunk_id as u64,
-                "chunk_info",
-            );
-            // The reference's `nlohmann::json::dump()` writes an object's
-            // keys in **sorted** order, so the record's bytes depend on the
-            // order: `base_name`, `base_row_id`, `index_size`, `row_count`,
-            // `term_count`.
-            let value = format!(
-                "{{\"base_name\":{},\"base_row_id\":{},\"index_size\":{},\"row_count\":{},\"term_count\":{}}}",
-                json_string(&chunk.base_name),
-                chunk.base_row_id,
-                chunk.index_size,
-                chunk.row_count,
-                chunk.term_count
-            );
-            store.put(key.as_bytes(), value.as_bytes())?;
-            written += 1;
-        }
-        // `next_chunk_id` only ever moves forward
-        // (`SegmentIndexMeta::GetAndSetNextChunkID`): a chunk id is never
-        // reused, not even after `Cleanup` dropped the chunk that held it. This
-        // publish keeps the larger of the value read before the sweep and what
-        // the chunks it just wrote imply.
-        let from_records = recorded.iter().max().map(|id| id + 1).unwrap_or(0);
-        let next_chunk = previous_next.max(from_records);
-        if next_chunk > 0 {
-            store.put(next_key.as_bytes(), next_chunk.to_string().as_bytes())?;
-            written += 1;
-        }
-        // The digest a restart reads instead of every `chunk_info` record. The
-        // sweep above already removed the old one, so this is a plain put - and
-        // `recorded_chunks` is empty exactly when the segment lists no chunk,
-        // which is the state the record must not claim to cover.
-        if !recorded_chunks.is_empty() {
-            store.put(
-                index_coverage_key(&set.db_id, &set.table_id, &idx_str, index.segment_id)
-                    .as_bytes(),
-                encode_index_coverage(&recorded_chunks).as_bytes(),
-            )?;
-            written += 1;
-        }
+        written += write_one_index_segment(store, set, index)?;
     }
     Ok(written)
+}
+
+struct SegmentChunkPrefix {
+    idx_str: String,
+    seg_key: String,
+    next_key: String,
+    previous: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+    previous_next: u32,
+}
+
+fn prepare_segment_chunk_prefix(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    index: &IndexSegment,
+) -> Result<SegmentChunkPrefix> {
+    let idx_str = index.index_id.to_string();
+    let seg_prefix = format!(
+        "idx_chunk|{}|{}|{}|{}|",
+        set.db_id, set.table_id, idx_str, index.segment_id
+    );
+    // The records this publish replaces. A chunk record's value is the commit
+    // ts of the transaction whose dump sealed it, and a checkpoint computes no
+    // such ts - so the value an earlier publish (or the dump itself) wrote is
+    // what the record keeps.
+    let mut previous: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+        std::collections::HashMap::new();
+    for (k, v) in store.scan_prefix(seg_prefix.as_bytes())? {
+        previous.insert(k.clone(), v);
+        store.delete(&k)?;
+    }
+    let seg_key =
+        key::catalog_index_segment_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
+    // `next_chunk_id` lives under this same prefix, and `GetAndSetNextChunkID`
+    // only ever moves forward: read it **before** the sweep, or the value this
+    // publish is supposed to preserve has already been deleted and the counter
+    // falls back to "one past the highest surviving chunk", handing a retired
+    // id to the next dump.
+    let next_key = key::catalog_index_segment_tag_key(
+        &set.db_id,
+        &set.table_id,
+        &idx_str,
+        index.segment_id,
+        "next_chunk_id",
+    );
+    let previous_next = store
+        .get(next_key.as_bytes())?
+        .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
+        .unwrap_or(0);
+    for (k, _) in store.scan_prefix(format!("{seg_key}|").as_bytes())? {
+        store.delete(&k)?;
+    }
+    Ok(SegmentChunkPrefix {
+        idx_str,
+        seg_key,
+        next_key,
+        previous,
+        previous_next,
+    })
+}
+
+fn write_one_index_segment(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    index: &IndexSegment,
+) -> Result<usize> {
+    let prefix = prepare_segment_chunk_prefix(store, set, index)?;
+    if index.chunks.is_empty() {
+        store.delete(prefix.seg_key.as_bytes())?;
+        // The counter stays: an emptied segment still must not reissue the ids
+        // its retired chunks held.
+        if prefix.previous_next > 0 {
+            store.put(
+                prefix.next_key.as_bytes(),
+                prefix.previous_next.to_string().as_bytes(),
+            )?;
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    // `idx_seg|…` holds the commit ts of the transaction that first paired
+    // this index with this segment (`TableIndexMeta::AddSegmentIndexID1`,
+    // `src/storage/catalog/meta/table_index_meta_impl.cpp:138`). That is
+    // either the append that opened the segment — which adds a segment
+    // entry for every index the table already has — or the `CREATE INDEX`
+    // when the segment already existed; whichever came later.
+    let paired_ts = paired_index_segment_ts(
+        store,
+        &set.db_id,
+        &set.table_id,
+        index.index_id,
+        index.segment_id,
+    )?;
+    store.put(prefix.seg_key.as_bytes(), paired_ts.to_string().as_bytes())?;
+    let (chunk_written, recorded, recorded_chunks) = write_index_chunk_records(
+        store,
+        set,
+        &prefix.idx_str,
+        index.segment_id,
+        &index.chunks,
+        &prefix.previous,
+    )?;
+    let tail = finish_index_segment(
+        store,
+        set,
+        &prefix,
+        index.segment_id,
+        &recorded,
+        &recorded_chunks,
+    )?;
+    Ok(1 + chunk_written + tail)
+}
+
+fn finish_index_segment(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    prefix: &SegmentChunkPrefix,
+    segment_id: u32,
+    recorded: &[u32],
+    recorded_chunks: &[(u64, ChunkInfo)],
+) -> Result<usize> {
+    let mut written = 0usize;
+    // `next_chunk_id` only ever moves forward
+    // (`SegmentIndexMeta::GetAndSetNextChunkID`): a chunk id is never reused,
+    // not even after `Cleanup` dropped the chunk that held it. This publish
+    // keeps the larger of the value read before the sweep and what the chunks
+    // it just wrote imply.
+    let from_records = recorded.iter().max().map(|id| id + 1).unwrap_or(0);
+    let next_chunk = prefix.previous_next.max(from_records);
+    if next_chunk > 0 {
+        store.put(
+            prefix.next_key.as_bytes(),
+            next_chunk.to_string().as_bytes(),
+        )?;
+        written += 1;
+    }
+    // The digest a restart reads instead of every `chunk_info` record. The
+    // sweep above already removed the old one, so this is a plain put - and
+    // `recorded_chunks` is empty exactly when the segment lists no chunk, which
+    // is the state the record must not claim to cover.
+    if !recorded_chunks.is_empty() {
+        store.put(
+            index_coverage_key(&set.db_id, &set.table_id, &prefix.idx_str, segment_id).as_bytes(),
+            encode_index_coverage(recorded_chunks).as_bytes(),
+        )?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn write_index_chunk_records(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    idx_str: &str,
+    segment_id: u32,
+    chunks: &[IndexChunk],
+    previous: &std::collections::HashMap<Vec<u8>, Vec<u8>>,
+) -> Result<(usize, Vec<u32>, Vec<(u64, ChunkInfo)>)> {
+    let mut written = 0usize;
+    let mut recorded: Vec<u32> = Vec::new();
+    // The digest of the records this publish keeps, for [`index_coverage_key`].
+    // It has to be the ones **written**, not the ones offered: a chunk whose ts
+    // cannot be named gets no record, so it covers nothing a reader could see.
+    let mut recorded_chunks: Vec<(u64, ChunkInfo)> = Vec::new();
+    for chunk in chunks {
+        // The chunk **id** key (`idx_chunk|…|{chunk_id}`, value = the commit ts)
+        // is what the reference enumerates to learn a segment's chunks
+        // (`SegmentIndexMeta::LoadChunkIDs1`): it takes the numeric suffix of
+        // every key under the prefix and skips the tagged ones. Without it the
+        // reference sees no chunk at all, treats every row of the segment as an
+        // index gap and rebuilds the index from the table's rows.
+        //
+        // The value is the commit ts of the transaction whose memory dump
+        // produced the chunk (`SegmentIndexMeta::AddChunkIndexID1`). A chunk
+        // with neither a dump of its own nor a record from an earlier publish
+        // gets no key at all - a stray "0" would make the reference's replay
+        // skip the dump that later names the chunk.
+        let id_key = key::catalog_index_chunk_key(
+            &set.db_id,
+            &set.table_id,
+            idx_str,
+            segment_id,
+            chunk.chunk_id as u64,
+        );
+        let Some(value) = previous
+            .get(id_key.as_bytes())
+            .filter(|v| v.as_slice() != b"0" && !v.is_empty())
+            .cloned()
+            .or_else(|| (chunk.commit_ts != 0).then(|| chunk.commit_ts.to_string().into_bytes()))
+        else {
+            continue;
+        };
+        recorded.push(chunk.chunk_id);
+        recorded_chunks.push((
+            chunk.chunk_id as u64,
+            ChunkInfo {
+                base_name: chunk.base_name.clone(),
+                base_row_id: chunk.base_row_id,
+                row_count: chunk.row_count,
+                term_count: chunk.term_count,
+                index_size: chunk.index_size,
+            },
+        ));
+        store.put(id_key.as_bytes(), &value)?;
+        written += 1;
+        let key = key::catalog_index_chunk_tag_key(
+            &set.db_id,
+            &set.table_id,
+            idx_str,
+            segment_id,
+            chunk.chunk_id as u64,
+            "chunk_info",
+        );
+        let value = chunk_info_json(chunk);
+        store.put(key.as_bytes(), value.as_bytes())?;
+        written += 1;
+    }
+    Ok((written, recorded, recorded_chunks))
 }
 
 /// Appends **one** chunk record to a segment (`NewCatalog::AddNewChunkIndex1`,
@@ -2773,6 +2874,39 @@ pub fn write_index_segments(
 /// the segment already lists - [`write_index_segments`] rewrites the whole
 /// layer, which is what a checkpoint or a compaction wants but not what an
 /// incremental seal does.
+fn coverage_update_entry(
+    store: &dyn MetaStore,
+    set: &SegmentSet,
+    idx_str: &str,
+    segment_id: u32,
+    chunk: &IndexChunk,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let coverage_key = index_coverage_key(&set.db_id, &set.table_id, idx_str, segment_id);
+    let mut covered: Vec<(u64, ChunkInfo)> = store
+        .get(coverage_key.as_bytes())?
+        .as_deref()
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .and_then(decode_index_coverage)
+        .map(|(_, _, chunks)| chunks)
+        .unwrap_or_default();
+    covered.retain(|(id, _)| *id != chunk.chunk_id as u64);
+    covered.push((
+        chunk.chunk_id as u64,
+        ChunkInfo {
+            base_name: chunk.base_name.clone(),
+            base_row_id: chunk.base_row_id,
+            row_count: chunk.row_count,
+            term_count: chunk.term_count,
+            index_size: chunk.index_size,
+        },
+    ));
+    covered.sort_unstable_by_key(|(id, _)| *id);
+    Ok((
+        coverage_key.into_bytes(),
+        Some(encode_index_coverage(&covered).into_bytes()),
+    ))
+}
+
 pub fn append_index_chunk(
     store: &dyn MetaStore,
     set: &SegmentSet,
@@ -2785,13 +2919,13 @@ pub fn append_index_chunk(
     let seg_key =
         key::catalog_index_segment_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
     if store.get(seg_key.as_bytes())?.is_none() {
-        let index_ts = index_create_ts(store, &set.db_id, &set.table_id, index.index_id)?;
-        let segment_ts = segment_create_ts(store, &set.db_id, &set.table_id, index.segment_id)?;
-        let paired_ts = match (index_ts, segment_ts) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => CPP_MIRROR_TS,
-        };
+        let paired_ts = paired_index_segment_ts(
+            store,
+            &set.db_id,
+            &set.table_id,
+            index.index_id,
+            index.segment_id,
+        )?;
         batch.push((
             seg_key.into_bytes(),
             Some(paired_ts.to_string().into_bytes()),
@@ -2830,14 +2964,7 @@ pub fn append_index_chunk(
         chunk.chunk_id as u64,
         "chunk_info",
     );
-    let value = format!(
-        "{{\"base_name\":{},\"base_row_id\":{},\"index_size\":{},\"row_count\":{},\"term_count\":{}}}",
-        json_string(&chunk.base_name),
-        chunk.base_row_id,
-        chunk.index_size,
-        chunk.row_count,
-        chunk.term_count
-    );
+    let value = chunk_info_json(chunk);
     batch.push((key.into_bytes(), Some(value.into_bytes())));
     // `GetAndSetNextChunkID`: only ever moves forward.
     let next_key = key::catalog_index_segment_tag_key(
@@ -2859,30 +2986,13 @@ pub fn append_index_chunk(
     }
     // Finish reading the digest before publishing anything. An error on this
     // read or the final write leaves the whole chunk available for retry.
-    let coverage_key = index_coverage_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
-    let mut covered: Vec<(u64, ChunkInfo)> = store
-        .get(coverage_key.as_bytes())?
-        .as_deref()
-        .and_then(|text| std::str::from_utf8(text).ok())
-        .and_then(decode_index_coverage)
-        .map(|(_, _, chunks)| chunks)
-        .unwrap_or_default();
-    covered.retain(|(id, _)| *id != chunk.chunk_id as u64);
-    covered.push((
-        chunk.chunk_id as u64,
-        ChunkInfo {
-            base_name: chunk.base_name.clone(),
-            base_row_id: chunk.base_row_id,
-            row_count: chunk.row_count,
-            term_count: chunk.term_count,
-            index_size: chunk.index_size,
-        },
-    ));
-    covered.sort_unstable_by_key(|(id, _)| *id);
-    batch.push((
-        coverage_key.into_bytes(),
-        Some(encode_index_coverage(&covered).into_bytes()),
-    ));
+    batch.push(coverage_update_entry(
+        store,
+        set,
+        &idx_str,
+        index.segment_id,
+        chunk,
+    )?);
     store.atomic_batch(&batch)?;
     Ok(batch.len())
 }
@@ -2929,13 +3039,8 @@ pub fn replace_segment_chunks(
     // chunk does.
     let seg_key = key::catalog_index_segment_key(&set.db_id, &set.table_id, &idx_str, segment);
     if store.get(seg_key.as_bytes())?.is_none() {
-        let index_ts = index_create_ts(store, &set.db_id, &set.table_id, index_id)?;
-        let segment_ts = segment_create_ts(store, &set.db_id, &set.table_id, segment)?;
-        let paired_ts = match (index_ts, segment_ts) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => CPP_MIRROR_TS,
-        };
+        let paired_ts =
+            paired_index_segment_ts(store, &set.db_id, &set.table_id, index_id, segment)?;
         batch.push((
             seg_key.into_bytes(),
             Some(paired_ts.to_string().into_bytes()),
@@ -2964,14 +3069,7 @@ pub fn replace_segment_chunks(
             chunk.chunk_id as u64,
             "chunk_info",
         );
-        let value = format!(
-            "{{\"base_name\":{},\"base_row_id\":{},\"index_size\":{},\"row_count\":{},\"term_count\":{}}}",
-            json_string(&chunk.base_name),
-            chunk.base_row_id,
-            chunk.index_size,
-            chunk.row_count,
-            chunk.term_count
-        );
+        let value = chunk_info_json(chunk);
         batch.push((tag_key.into_bytes(), Some(value.into_bytes())));
     }
     let next = previous_next.max(chunk_floor(chunks));
@@ -2987,6 +3085,20 @@ pub fn replace_segment_chunks(
     let written = batch.len();
     store.atomic_batch(&batch)?;
     Ok(written)
+}
+
+fn chunk_info_json(chunk: &IndexChunk) -> String {
+    // The reference's `nlohmann::json::dump()` writes an object's keys in
+    // **sorted** order, so the record's bytes depend on the order: `base_name`,
+    // `base_row_id`, `index_size`, `row_count`, `term_count`.
+    format!(
+        "{{\"base_name\":{},\"base_row_id\":{},\"index_size\":{},\"row_count\":{},\"term_count\":{}}}",
+        json_string(&chunk.base_name),
+        chunk.base_row_id,
+        chunk.index_size,
+        chunk.row_count,
+        chunk.term_count
+    )
 }
 
 /// One past the highest id `chunks` uses, so a caller can keep its counter
@@ -3197,6 +3309,47 @@ impl ChunkInfo {
 /// chunk info)])`.
 pub type SegmentIndex = (u32, Vec<(u64, ChunkInfo)>);
 
+fn segment_ids_for_index(
+    store: &dyn MetaStore,
+    db_id: &str,
+    table_id: &str,
+    index_id: &str,
+) -> Result<Vec<u32>> {
+    let prefix = format!("idx_seg|{db_id}|{table_id}|{index_id}|");
+    let mut ids: Vec<u32> = Vec::new();
+    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
+        let text = String::from_utf8_lossy(&key);
+        if let Some(suffix) = text.strip_prefix(&prefix) {
+            if let Ok(id) = suffix.parse::<u32>() {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn chunk_ids_for_segment(
+    store: &dyn MetaStore,
+    db_id: &str,
+    table_id: &str,
+    index_id: &str,
+    segment_id: u32,
+) -> Result<Vec<u64>> {
+    let prefix = key::catalog_index_chunk_prefix(db_id, table_id, index_id, segment_id);
+    let mut ids: Vec<u64> = Vec::new();
+    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
+        let text = String::from_utf8_lossy(&key);
+        if let Some(suffix) = text.strip_prefix(&prefix) {
+            if let Ok(id) = suffix.parse::<u64>() {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 /// `TableIndexMeta::MapMetaToSnapShotInfo`'s segment layer
 /// (`table_index_meta_impl.cpp:294`): the segments this index has chunk records
 /// for — `GetTableIndexSegments`, numerically sorted — each with its chunks in
@@ -3207,32 +3360,10 @@ pub fn read_index_chunks(
     table_id: &str,
     index_id: &str,
 ) -> Result<Vec<SegmentIndex>> {
-    let mut segment_ids: Vec<u32> = Vec::new();
-    let prefix = format!("idx_seg|{db_id}|{table_id}|{index_id}|");
-    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
-        let text = String::from_utf8_lossy(&key).to_string();
-        if let Some(suffix) = text.strip_prefix(&prefix) {
-            if let Ok(id) = suffix.parse::<u32>() {
-                segment_ids.push(id);
-            }
-        }
-    }
-    segment_ids.sort_unstable();
+    let segment_ids = segment_ids_for_index(store, db_id, table_id, index_id)?;
     let mut out = Vec::new();
     for segment_id in segment_ids {
-        let mut chunk_ids: Vec<u64> = Vec::new();
-        for (key, _) in store.scan_prefix(
-            key::catalog_index_chunk_prefix(db_id, table_id, index_id, segment_id).as_bytes(),
-        )? {
-            let text = String::from_utf8_lossy(&key).to_string();
-            let prefix = key::catalog_index_chunk_prefix(db_id, table_id, index_id, segment_id);
-            if let Some(suffix) = text.strip_prefix(&prefix) {
-                if let Ok(id) = suffix.parse::<u64>() {
-                    chunk_ids.push(id);
-                }
-            }
-        }
-        chunk_ids.sort_unstable();
+        let chunk_ids = chunk_ids_for_segment(store, db_id, table_id, index_id, segment_id)?;
         let mut chunks = Vec::new();
         for chunk_id in chunk_ids {
             let record = key::catalog_index_chunk_tag_key(
@@ -3275,34 +3406,15 @@ pub fn read_index_coverage(
     table_id: &str,
     index_id: &str,
 ) -> Result<Option<Vec<SegmentIndex>>> {
-    let prefix = format!("idx_seg|{db_id}|{table_id}|{index_id}|");
-    let mut segment_ids: Vec<u32> = Vec::new();
-    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
-        let text = String::from_utf8_lossy(&key).to_string();
-        if let Some(suffix) = text.strip_prefix(&prefix) {
-            if let Ok(id) = suffix.parse::<u32>() {
-                segment_ids.push(id);
-            }
-        }
-    }
+    let segment_ids = segment_ids_for_index(store, db_id, table_id, index_id)?;
     if segment_ids.is_empty() {
         // No segment index, so nothing is published and the records agree: an
         // empty list is the honest answer, not a missing digest.
         return Ok(Some(Vec::new()));
     }
-    segment_ids.sort_unstable();
     let mut out = Vec::with_capacity(segment_ids.len());
     for segment_id in segment_ids {
-        let chunk_prefix = key::catalog_index_chunk_prefix(db_id, table_id, index_id, segment_id);
-        let mut chunk_ids: Vec<u64> = Vec::new();
-        for (key, _) in store.scan_prefix(chunk_prefix.as_bytes())? {
-            let text = String::from_utf8_lossy(&key).to_string();
-            if let Some(suffix) = text.strip_prefix(&chunk_prefix) {
-                if let Ok(id) = suffix.parse::<u64>() {
-                    chunk_ids.push(id);
-                }
-            }
-        }
+        let chunk_ids = chunk_ids_for_segment(store, db_id, table_id, index_id, segment_id)?;
         let Some(text) =
             store.get(index_coverage_key(db_id, table_id, index_id, segment_id).as_bytes())?
         else {
@@ -3453,6 +3565,25 @@ pub fn reclaim_index_chunks(
     Ok(reclaimed)
 }
 
+/// `idx_seg|…` holds the commit ts of the transaction that first paired this
+/// index with this segment (`TableIndexMeta::AddSegmentIndexID1`): either the
+/// append that opened the segment or the `CREATE INDEX`, whichever came later.
+fn paired_index_segment_ts(
+    store: &dyn MetaStore,
+    db_id: &str,
+    table_id: &str,
+    index_id: u64,
+    segment_id: u32,
+) -> Result<u64> {
+    let index_ts = index_create_ts(store, db_id, table_id, index_id)?;
+    let segment_ts = segment_create_ts(store, db_id, table_id, segment_id)?;
+    Ok(match (index_ts, segment_ts) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => CPP_MIRROR_TS,
+    })
+}
+
 /// The commit ts of the transaction that created `index_id`
 /// (`catalog|idx|{db}|{table}|{name}|{ts}` → the index id).
 fn index_create_ts(
@@ -3515,72 +3646,17 @@ pub(crate) fn index_def_for_cached(
     table_name: &str,
     col_type: Option<&str>,
 ) -> Option<IndexDefValue> {
-    let opt = |k: &str| -> Option<String> {
-        im.options
+    let col_is_json = col_type.map(|ty| ty.trim().eq_ignore_ascii_case("JSON"));
+    index_def_from(im, table_name, None, None, col_is_json)
+}
+
+fn table_with_column<'a>(def: &IndexDefValue, tables: &'a [TableLayout]) -> Option<String> {
+    def.base.column_names.first().and_then(|c| {
+        tables
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.clone())
-    };
-    let opt_word = |k: &str, default: &str| -> String {
-        opt(k)
-            .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-            .unwrap_or_else(|| default.to_string())
-    };
-    let opt_num = |k: &str, default: i64| -> i64 {
-        opt(k)
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
-    };
-    match im.index_type.as_str() {
-        "HNSW" => Some(IndexDefValue::hnsw(
-            &im.name,
-            table_name,
-            &im.column,
-            value_format::metric_name_of(&opt_word("METRIC", "l2")),
-            value_format::hnsw_encode_name_of(&opt_word("ENCODE", "plain")),
-            value_format::hnsw_build_name_of(&opt_word("BUILD_TYPE", "plain")),
-            opt_num("M", value_format::HNSW_M),
-            opt_num("EF_CONSTRUCTION", value_format::HNSW_EF_CONSTRUCTION),
-            opt_num("BLOCK_SIZE", value_format::HNSW_BLOCK_SIZE),
-            opt("LSG_CONFIG"),
-        )),
-        "SPANN" => Some(IndexDefValue::spann(
-            &im.name,
-            table_name,
-            &im.column,
-            &im.options,
-        )),
-        "FULLTEXT" => Some(IndexDefValue::full_text(
-            &im.name,
-            table_name,
-            &im.column,
-            &opt_word("ANALYZER", "standard"),
-        )),
-        "SECONDARY" | "" => {
-            let ty = col_type?;
-            let is_json = ty.trim().eq_ignore_ascii_case("JSON");
-            let low = is_json
-                || opt("CARDINALITY")
-                    .map(|v| v.eq_ignore_ascii_case("low"))
-                    .unwrap_or(false);
-            Some(IndexDefValue::secondary(
-                &im.name, table_name, &im.column, low, is_json,
-            ))
-        }
-        "BMP" | "SMVE" | "PLAID" | "EMVB" | "DISKANN" => {
-            // Fall through to index_def_for via empty TableLayout.
-            let empty = TableLayout {
-                db_name: String::new(),
-                db_id: 0,
-                table_name: table_name.to_string(),
-                table_id: 0,
-                columns: Vec::new(),
-                next_column_id: 0,
-            };
-            index_def_for(im, &empty)
-        }
-        _ => None,
-    }
+            .find(|t| t.columns.iter().any(|col| &col.column_name == c))
+            .map(|t| format!("{}.{}", t.db_name, t.table_name))
+    })
 }
 
 /// Maps a C++ index record onto the engine's `IndexMeta`, resolving the owning
@@ -3595,12 +3671,7 @@ pub fn index_meta_of(def: &IndexDefValue, tables: &[TableLayout]) -> Option<Inde
             .iter()
             .find(|t| t.db_id.to_string() == *db_id && t.table_id.to_string() == *table_id)
             .map(|t| format!("{}.{}", t.db_name, t.table_name)),
-        None => def.base.column_names.first().and_then(|c| {
-            tables
-                .iter()
-                .find(|t| t.columns.iter().any(|col| &col.column_name == c))
-                .map(|t| format!("{}.{}", t.db_name, t.table_name))
-        }),
+        None => table_with_column(def, tables),
     }?;
     Some(index_meta_with_table(def, table))
 }
@@ -3615,12 +3686,7 @@ pub fn index_meta_of_with_map(
 ) -> Option<IndexMeta> {
     let table = match &def.owner {
         Some((db_id, table_id)) => table_by_id.get(&(db_id.clone(), table_id.clone())).cloned(),
-        None => def.base.column_names.first().and_then(|c| {
-            tables
-                .iter()
-                .find(|t| t.columns.iter().any(|col| &col.column_name == c))
-                .map(|t| format!("{}.{}", t.db_name, t.table_name))
-        }),
+        None => table_with_column(def, tables),
     }?;
     Some(index_meta_with_table(def, table))
 }
@@ -3630,6 +3696,90 @@ pub fn index_meta_of_with_map(
 /// back from the same record.
 pub fn index_options_of(def: &IndexDefValue) -> Vec<(String, String)> {
     index_meta_with_table(def, String::new()).options
+}
+
+/// Expands the nested `ivf_option` record back into the individual
+/// `IndexMeta` options `index_def_for` reads.
+fn extend_ivf_options(option: &Json, options: &mut Vec<(String, String)>) {
+    let field = json_field;
+    let number = |v: Option<&Json>| -> Option<String> {
+        v.map(|v| match v {
+            Json::Int(i) => i.to_string(),
+            Json::Float(f) => f.to_string(),
+            other => other.compact(),
+        })
+    };
+    let centroid = field(Some(option), "centroid_option_");
+    let storage = field(Some(option), "storage_option_");
+    if let Some(metric) = field(Some(option), "metric_").and_then(|v| match v {
+        Json::Int(i) => Some(*i),
+        _ => None,
+    }) {
+        options.push((
+            "METRIC".to_string(),
+            value_format::metric_name(metric).to_string(),
+        ));
+    }
+    if let Some(ratio) = number(field(centroid, "centroids_num_ratio_")) {
+        options.push(("CENTROIDS_NUM_RATIO".to_string(), ratio));
+    }
+    if let Some(v) = number(field(centroid, "min_points_per_centroid_")) {
+        options.push(("MIN_POINTS_PER_CENTROID".to_string(), v));
+    }
+    if let Some(v) = number(field(centroid, "max_points_per_centroid_")) {
+        options.push(("MAX_POINTS_PER_CENTROID".to_string(), v));
+    }
+    extend_ivf_storage_options(storage, options);
+}
+
+fn extend_ivf_storage_options(storage: Option<&Json>, options: &mut Vec<(String, String)>) {
+    let field = json_field;
+    let number = |v: Option<&Json>| -> Option<String> {
+        v.map(|v| match v {
+            Json::Int(i) => i.to_string(),
+            Json::Float(f) => f.to_string(),
+            other => other.compact(),
+        })
+    };
+    let storage_type = field(storage, "type_").and_then(|v| match v {
+        Json::Int(i) => Some(*i),
+        _ => None,
+    });
+    match storage_type {
+        Some(value_format::ivf_storage::SCALAR_QUANTIZATION) => {
+            options.push((
+                "STORAGE_TYPE".to_string(),
+                "scalar_quantization".to_string(),
+            ));
+            if let Some(v) = number(field(storage, "scalar_quantization_bits_")) {
+                options.push(("SCALAR_QUANTIZATION_BITS".to_string(), v));
+            }
+        }
+        Some(value_format::ivf_storage::PRODUCT_QUANTIZATION) => {
+            options.push((
+                "STORAGE_TYPE".to_string(),
+                "product_quantization".to_string(),
+            ));
+            if let Some(v) = number(field(storage, "product_quantization_subspace_num_")) {
+                options.push(("PRODUCT_QUANTIZATION_SUBSPACE_NUM".to_string(), v));
+            }
+            if let Some(v) = number(field(storage, "product_quantization_subspace_bits_")) {
+                options.push(("PRODUCT_QUANTIZATION_SUBSPACE_BITS".to_string(), v));
+            }
+        }
+        _ => {
+            options.push(("STORAGE_TYPE".to_string(), "plain".to_string()));
+            if let Some(code) = field(storage, "plain_storage_data_type_").and_then(|v| match v {
+                Json::Int(i) => Some(*i),
+                _ => None,
+            }) {
+                options.push((
+                    "PLAIN_STORAGE_DATA_TYPE".to_string(),
+                    ivf_element_name(code).to_string(),
+                ));
+            }
+        }
+    }
 }
 
 fn index_meta_with_table(def: &IndexDefValue, table: String) -> IndexMeta {
@@ -3659,15 +3809,6 @@ fn index_meta_with_table(def: &IndexDefValue, table: String) -> IndexMeta {
         column
     };
     let mut options: Vec<(String, String)> = Vec::new();
-    if let Some(a) = opt("analyzer") {
-        options.push(("ANALYZER".to_string(), a));
-    }
-    if let Some(m) = opt("metric_type") {
-        options.push(("METRIC".to_string(), m));
-    }
-    if let Some(c) = opt("cardinality") {
-        options.push(("CARDINALITY".to_string(), c));
-    }
     // The HNSW parameters (`IndexHnsw::Serialize`,
     // `index_hnsw_impl.cpp:278-290`). Without them the record's `M` /
     // `ef_construction` / `encode_type` / `build_type` are lost, and the next
@@ -3677,20 +3818,19 @@ fn index_meta_with_table(def: &IndexDefValue, table: String) -> IndexMeta {
     //
     // The names are the ones `index_def_for` reads back, so the round trip is
     // stable: a record read and written again is byte for byte the same.
-    if let Some(m) = opt("M") {
-        options.push(("M".to_string(), m));
-    }
-    if let Some(e) = opt("ef_construction") {
-        options.push(("EF_CONSTRUCTION".to_string(), e));
-    }
-    if let Some(e) = opt("encode_type") {
-        options.push(("ENCODE".to_string(), e));
-    }
-    if let Some(b) = opt("build_type") {
-        options.push(("BUILD_TYPE".to_string(), b));
-    }
-    if let Some(b) = opt("block_size") {
-        options.push(("BLOCK_SIZE".to_string(), b));
+    for (source, target) in [
+        ("analyzer", "ANALYZER"),
+        ("metric_type", "METRIC"),
+        ("cardinality", "CARDINALITY"),
+        ("M", "M"),
+        ("ef_construction", "EF_CONSTRUCTION"),
+        ("encode_type", "ENCODE"),
+        ("build_type", "BUILD_TYPE"),
+        ("block_size", "BLOCK_SIZE"),
+    ] {
+        if let Some(v) = opt(source) {
+            options.push((target.to_string(), v));
+        }
     }
     // PLAID and EMVB keep their build parameters in the record too
     // (`IndexPLAID::Serialize` / `IndexEMVB::Serialize`). Without them a record
@@ -3722,74 +3862,7 @@ fn index_meta_with_table(def: &IndexDefValue, table: String) -> IndexMeta {
         .find(|(name, _)| name == "ivf_option")
         .map(|(_, value)| value)
     {
-        let field = json_field;
-        let number = |v: Option<&Json>| -> Option<String> {
-            v.map(|v| match v {
-                Json::Int(i) => i.to_string(),
-                Json::Float(f) => f.to_string(),
-                other => other.compact(),
-            })
-        };
-        let centroid = field(Some(option), "centroid_option_");
-        let storage = field(Some(option), "storage_option_");
-        if let Some(metric) = field(Some(option), "metric_").and_then(|v| match v {
-            Json::Int(i) => Some(*i),
-            _ => None,
-        }) {
-            options.push((
-                "METRIC".to_string(),
-                value_format::metric_name(metric).to_string(),
-            ));
-        }
-        if let Some(ratio) = number(field(centroid, "centroids_num_ratio_")) {
-            options.push(("CENTROIDS_NUM_RATIO".to_string(), ratio));
-        }
-        if let Some(v) = number(field(centroid, "min_points_per_centroid_")) {
-            options.push(("MIN_POINTS_PER_CENTROID".to_string(), v));
-        }
-        if let Some(v) = number(field(centroid, "max_points_per_centroid_")) {
-            options.push(("MAX_POINTS_PER_CENTROID".to_string(), v));
-        }
-        let storage_type = field(storage, "type_").and_then(|v| match v {
-            Json::Int(i) => Some(*i),
-            _ => None,
-        });
-        match storage_type {
-            Some(value_format::ivf_storage::SCALAR_QUANTIZATION) => {
-                options.push((
-                    "STORAGE_TYPE".to_string(),
-                    "scalar_quantization".to_string(),
-                ));
-                if let Some(v) = number(field(storage, "scalar_quantization_bits_")) {
-                    options.push(("SCALAR_QUANTIZATION_BITS".to_string(), v));
-                }
-            }
-            Some(value_format::ivf_storage::PRODUCT_QUANTIZATION) => {
-                options.push((
-                    "STORAGE_TYPE".to_string(),
-                    "product_quantization".to_string(),
-                ));
-                if let Some(v) = number(field(storage, "product_quantization_subspace_num_")) {
-                    options.push(("PRODUCT_QUANTIZATION_SUBSPACE_NUM".to_string(), v));
-                }
-                if let Some(v) = number(field(storage, "product_quantization_subspace_bits_")) {
-                    options.push(("PRODUCT_QUANTIZATION_SUBSPACE_BITS".to_string(), v));
-                }
-            }
-            _ => {
-                options.push(("STORAGE_TYPE".to_string(), "plain".to_string()));
-                if let Some(code) = field(storage, "plain_storage_data_type_").and_then(|v| match v
-                {
-                    Json::Int(i) => Some(*i),
-                    _ => None,
-                }) {
-                    options.push((
-                        "PLAIN_STORAGE_DATA_TYPE".to_string(),
-                        ivf_element_name(code).to_string(),
-                    ));
-                }
-            }
-        }
+        extend_ivf_options(option, &mut options);
     }
     // spann has no C++ record, so its extras *are* its options: `IndexDefValue::spann`
     // stores every `WITH (…)` pair and they come back verbatim (upper-cased,
