@@ -512,7 +512,7 @@ macro_rules! set_typed_block_value {
     }};
 }
 
-fn render_value_list<T: ToString>(values: &[T]) -> String {
+pub fn render_value_list<T: ToString>(values: &[T]) -> String {
     format!(
         "[{}]",
         values

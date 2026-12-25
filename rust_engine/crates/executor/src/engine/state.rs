@@ -689,33 +689,65 @@ fn literal_embedding_block_value(
 /// represent exactly (a `DECIMAL`'s scale, a tensor, a sparse vector, …); the
 /// caller then keeps the text-column block, which replays but does not match
 /// the reference's bytes.
+fn is_direct_typed_column(ty: storage::wal::ddl_def::LogicalType) -> bool {
+    use storage::wal::ddl_def::LogicalType as RefType;
+    matches!(
+        ty,
+        RefType::Tensor | RefType::TensorArray | RefType::MultiVector | RefType::Sparse
+    )
+}
+
+fn typed_column_plan<T>(
+    rows: &[Vec<T>],
+    types: &[String],
+) -> Option<(Vec<storage::wal::ddl_def::DataType>, Vec<bool>)> {
+    let declared = declared_types_for_typed_block(types)?;
+    validate_typed_rows(rows, declared.len())?;
+    let direct = declared
+        .iter()
+        .map(|d| is_direct_typed_column(d.logical_type))
+        .collect();
+    Some((declared, direct))
+}
+
+fn direct_column_from_literals(
+    cells: &[&Literal],
+    declared: &storage::wal::ddl_def::DataType,
+) -> Option<storage::wal::block::BlockColumn> {
+    use storage::wal::ddl_def::LogicalType as RefType;
+    match declared.logical_type {
+        RefType::Sparse => sparse_column(cells, declared),
+        _ => tensor_column(cells, declared),
+    }
+}
+
 pub(crate) fn typed_append_block(
     rows: &[Vec<Literal>],
     types: &[String],
 ) -> Option<Vec<storage::wal::block::BlockColumn>> {
     use storage::wal::block::BlockColumn;
-    use storage::wal::ddl_def::LogicalType as RefType;
 
-    let declared = declared_types_for_typed_block(types)?;
-    validate_typed_rows(rows, declared.len())?;
-    let direct = |i: usize| {
-        matches!(
-            declared[i].logical_type,
-            RefType::Tensor | RefType::TensorArray | RefType::MultiVector | RefType::Sparse
-        )
-    };
+    let (declared, direct) = typed_column_plan(rows, types)?;
     // The port's `DataBlock` has no tensor or sparse column, so those are built
     // straight into the reference form; everything else goes through it.
-    let port_indexes: Vec<usize> = (0..types.len()).filter(|i| !direct(*i)).collect();
+    let port_indexes: Vec<usize> = (0..types.len()).filter(|&i| !direct[i]).collect();
     let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
     if !port_indexes.is_empty() {
-        fill_literal_port_block(rows, types, &declared, &port_indexes, &mut adapted)?;
+        fill_port_block(
+            rows,
+            types,
+            &declared,
+            &port_indexes,
+            &mut adapted,
+            |row, i| Some(row[i].clone()),
+        )?;
     }
     for i in 0..types.len() {
-        if !direct(i) {
+        if !direct[i] {
             continue;
         }
-        adapted[i] = Some(direct_literal_column(rows, i, &declared[i])?);
+        let cells: Vec<&Literal> = rows.iter().map(|row| &row[i]).collect();
+        adapted[i] = Some(direct_column_from_literals(&cells, &declared[i])?);
     }
     adapted.into_iter().collect()
 }
@@ -786,31 +818,6 @@ where
     Some(())
 }
 
-fn fill_literal_port_block(
-    rows: &[Vec<Literal>],
-    types: &[String],
-    declared: &[storage::wal::ddl_def::DataType],
-    port_indexes: &[usize],
-    adapted: &mut [Option<storage::wal::block::BlockColumn>],
-) -> Option<()> {
-    fill_port_block(rows, types, declared, port_indexes, adapted, |row, i| {
-        Some(row[i].clone())
-    })
-}
-
-fn direct_literal_column(
-    rows: &[Vec<Literal>],
-    i: usize,
-    declared: &storage::wal::ddl_def::DataType,
-) -> Option<storage::wal::block::BlockColumn> {
-    use storage::wal::ddl_def::LogicalType as RefType;
-    let cells: Vec<&Literal> = rows.iter().map(|row| &row[i]).collect();
-    match declared.logical_type {
-        RefType::Sparse => sparse_column(&cells, declared),
-        _ => tensor_column(&cells, declared),
-    }
-}
-
 /// [`typed_append_block`] for already-canonical `Value` rows.
 ///
 /// Embedding cells arrive here as `Value::Embedding` raw bytes and are written
@@ -823,24 +830,24 @@ pub(crate) fn typed_append_block_values(
     use storage::wal::block::BlockColumn;
     use storage::wal::ddl_def::LogicalType as RefType;
 
-    let declared = declared_types_for_typed_block(types)?;
-    validate_typed_rows(rows, declared.len())?;
-    let direct = |i: usize| {
-        matches!(
-            declared[i].logical_type,
-            RefType::Tensor | RefType::TensorArray | RefType::MultiVector | RefType::Sparse
-        )
-    };
+    let (declared, direct) = typed_column_plan(rows, types)?;
     let embedding = |i: usize| matches!(declared[i].logical_type, RefType::Embedding);
     let port_indexes: Vec<usize> = (0..types.len())
-        .filter(|i| !direct(*i) && !embedding(*i))
+        .filter(|&i| !direct[i] && !embedding(i))
         .collect();
     let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
     if !port_indexes.is_empty() {
-        fill_value_port_block(rows, types, &declared, &port_indexes, &mut adapted)?;
+        fill_port_block(
+            rows,
+            types,
+            &declared,
+            &port_indexes,
+            &mut adapted,
+            |row, i| Some(value_to_literal(row[i].clone())),
+        )?;
     }
     for i in 0..types.len() {
-        if !direct(i) {
+        if !direct[i] {
             continue;
         }
         let literals: Vec<Literal> = rows
@@ -848,10 +855,7 @@ pub(crate) fn typed_append_block_values(
             .map(|row| value_to_literal(row[i].clone()))
             .collect();
         let cells: Vec<&Literal> = literals.iter().collect();
-        adapted[i] = Some(match declared[i].logical_type {
-            RefType::Sparse => sparse_column(&cells, &declared[i])?,
-            _ => tensor_column(&cells, &declared[i])?,
-        });
+        adapted[i] = Some(direct_column_from_literals(&cells, &declared[i])?);
     }
     for i in 0..types.len() {
         if !embedding(i) {
@@ -860,18 +864,6 @@ pub(crate) fn typed_append_block_values(
         adapted[i] = Some(build_embedding_column(rows, types, i, &declared[i])?);
     }
     adapted.into_iter().collect()
-}
-
-fn fill_value_port_block(
-    rows: &[Vec<Value>],
-    types: &[String],
-    declared: &[storage::wal::ddl_def::DataType],
-    port_indexes: &[usize],
-    adapted: &mut [Option<storage::wal::block::BlockColumn>],
-) -> Option<()> {
-    fill_port_block(rows, types, declared, port_indexes, adapted, |row, i| {
-        Some(value_to_literal(row[i].clone()))
-    })
 }
 
 fn build_embedding_column(
@@ -10682,30 +10674,25 @@ pub(crate) struct ImportCursor {
 /// previous process wrote.
 pub(crate) type AppendRecords = Option<usize>;
 
-/// Renames the projection's output columns with the select-list aliases.
-fn logical_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
-    match plan {
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => Some(input),
-        _ => None,
-    }
+macro_rules! logical_input_accessor {
+    ($name:ident, $plan_ty:ty) => {
+        /// Renames the projection's output columns with the select-list aliases.
+        fn $name(plan: $plan_ty) -> Option<$plan_ty> {
+            match plan {
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Projection { input, .. }
+                | LogicalPlan::Aggregate { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::Offset { input, .. } => Some(input),
+                _ => None,
+            }
+        }
+    };
 }
 
-fn logical_input_mut(plan: &mut LogicalPlan) -> Option<&mut LogicalPlan> {
-    match plan {
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => Some(input),
-        _ => None,
-    }
-}
+logical_input_accessor!(logical_input, &LogicalPlan);
+logical_input_accessor!(logical_input_mut, &mut LogicalPlan);
 
 pub(crate) fn apply_select_aliases(plan: &mut LogicalPlan, aliases: &[Option<String>]) {
     if let LogicalPlan::Projection { names, .. } = plan {
@@ -13766,11 +13753,36 @@ pub(crate) fn search_option(params: &str, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Returns `(similarity, distance)` for the given metric.
-pub(crate) fn vector_score(q: &[f64], v: &[f64], metric: &str) -> (f64, f64) {
-    let dot: f64 = q.iter().zip(v).map(|(a, b)| a * b).sum();
-    let nq: f64 = q.iter().map(|a| a * a).sum::<f64>().sqrt();
-    let nv: f64 = v.iter().map(|a| a * a).sum::<f64>().sqrt();
+/// Widens a vector score input to the `f64` arithmetic the metric uses.
+trait ScoreFloat: Copy {
+    fn score_f64(self) -> f64;
+}
+
+impl ScoreFloat for f64 {
+    fn score_f64(self) -> f64 {
+        self
+    }
+}
+
+impl ScoreFloat for f32 {
+    fn score_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+fn vector_score_impl<T: ScoreFloat>(
+    q: &[T],
+    v: &[T],
+    metric: &str,
+    l2_sq: impl Fn(&[T], &[T]) -> f64,
+) -> (f64, f64) {
+    let dot: f64 = q
+        .iter()
+        .zip(v)
+        .map(|(a, b)| a.score_f64() * b.score_f64())
+        .sum();
+    let nq: f64 = q.iter().map(|a| a.score_f64() * a.score_f64()).sum();
+    let nv: f64 = v.iter().map(|a| a.score_f64() * a.score_f64()).sum();
     match metric {
         "ip" => (dot, -dot),
         "cosine" => {
@@ -13786,16 +13798,23 @@ pub(crate) fn vector_score(q: &[f64], v: &[f64], metric: &str) -> (f64, f64) {
             let d = q
                 .iter()
                 .zip(v)
-                .filter(|(a, b)| (**a != 0.0) != (**b != 0.0))
+                .filter(|(a, b)| (a.score_f64() != 0.0) != (b.score_f64() != 0.0))
                 .count() as f64;
             (1.0 / (1.0 + d), d)
         }
         _ => {
             // `l2` reports the *squared* Euclidean distance (no square root).
-            let d: f64 = q.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
+            let d = l2_sq(q, v);
             (1.0 / (1.0 + d), d)
         }
     }
+}
+
+/// Returns `(similarity, distance)` for the given metric.
+pub(crate) fn vector_score(q: &[f64], v: &[f64], metric: &str) -> (f64, f64) {
+    vector_score_impl(q, v, metric, |q, v| {
+        q.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum()
+    })
 }
 
 /// [`vector_score`] over `f32` vectors: the rerank fast path decodes the stored
@@ -13806,53 +13825,7 @@ pub(crate) fn vector_score(q: &[f64], v: &[f64], metric: &str) -> (f64, f64) {
 /// `F32L2` SIMD kernel (`index::vector::l2_sq`), so a distance can differ from
 /// the text path in the last bits of the sum, as the reference's SIMD path does.
 pub(crate) fn vector_score_f32(q: &[f32], v: &[f32], metric: &str) -> (f64, f64) {
-    match metric {
-        "ip" => {
-            let dot: f64 = q
-                .iter()
-                .zip(v)
-                .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                .sum();
-            (dot, -dot)
-        }
-        "cosine" => {
-            let mut dot = 0.0f64;
-            let mut nq = 0.0f64;
-            let mut nv = 0.0f64;
-            for (a, b) in q.iter().zip(v) {
-                let (a, b) = (f64::from(*a), f64::from(*b));
-                dot += a * b;
-                nq += a * a;
-                nv += b * b;
-            }
-            let (nq, nv) = (nq.sqrt(), nv.sqrt());
-            let c = if nq > 0.0 && nv > 0.0 {
-                dot / (nq * nv)
-            } else {
-                0.0
-            };
-            (c, 1.0 - c)
-        }
-        "hamming" => {
-            // The same rule as [`vector_score`]: a position counts when one side
-            // is zero and the other is not. A `BIT` column's widened body is
-            // exactly 0/1, so this cannot rely on `l2_sq` agreeing with it - the
-            // query is whatever the statement wrote (`[0,0,2]` is legal).
-            let d = q
-                .iter()
-                .zip(v)
-                .filter(|(a, b)| (**a != 0.0) != (**b != 0.0))
-                .count() as f64;
-            (1.0 / (1.0 + d), d)
-        }
-        _ => {
-            // `l2` reports the squared distance and needs neither the dot product
-            // nor either norm - `vector_score` computes them for every metric,
-            // which is four passes over a row where one does.
-            let d = f64::from(index::vector::l2_sq(q, v));
-            (1.0 / (1.0 + d), d)
-        }
-    }
+    vector_score_impl(q, v, metric, |q, v| f64::from(index::vector::l2_sq(q, v)))
 }
 
 pub(crate) fn sort_rows(rows: &mut [Vec<Value>], keys: &[(expression::Expr, bool)]) {

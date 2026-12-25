@@ -51,6 +51,12 @@ pub mod bg_task;
 #[cfg(test)]
 mod bg_task_ut;
 pub mod blocks;
+pub use blocks::column::{column_type_of, element_code};
+
+/// Rows that are already display text, as `Value::Str` cells.
+pub fn text_rows(rows: Vec<Vec<String>>) -> Vec<Vec<Value>> {
+    engine::state::text_rows(rows)
+}
 #[cfg(test)]
 mod bmw_long_query_ut;
 #[cfg(test)]

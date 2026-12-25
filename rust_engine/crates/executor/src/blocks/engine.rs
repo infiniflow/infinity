@@ -11636,11 +11636,15 @@ impl Engine {
         Ok(())
     }
 
-    async fn merge_bmp_optimize(
+    async fn merge_derived_optimize<F>(
         &self,
         im: &catalog::IndexMeta,
         entries: &mut Vec<OptimizeEntry>,
-    ) -> Result<()> {
+        merge: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Engine, &str, &str) -> Result<Vec<ChunkRewrite>> + Send + 'static,
+    {
         let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
             return Ok(());
         };
@@ -11650,7 +11654,7 @@ impl Engine {
         let rewrites = self
             .flush_leaf(move |engine| {
                 let _publication = publication;
-                engine.merge_bmp_index(&table, &index)
+                merge(engine, &table, &index)
             })
             .await?;
         for rewrite in rewrites {
@@ -11659,27 +11663,29 @@ impl Engine {
         Ok(())
     }
 
+    async fn merge_bmp_optimize(
+        &self,
+        im: &catalog::IndexMeta,
+        entries: &mut Vec<OptimizeEntry>,
+    ) -> Result<()> {
+        self.merge_derived_optimize(im, entries, |engine, table, index| {
+            engine.merge_bmp_index(table, index)
+        })
+        .await
+    }
+
     async fn merge_plaid_optimize(
         &self,
         im: &catalog::IndexMeta,
         entries: &mut Vec<OptimizeEntry>,
     ) -> Result<()> {
-        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
-            return Ok(());
-        };
-        let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
-        let table = im.table.clone();
-        let index = im.name.clone();
-        let rewrite = self
-            .flush_leaf(move |engine| {
-                let _publication = publication;
-                engine.merge_plaid_index(&table, &index)
-            })
-            .await?;
-        if let Some(rewrite) = rewrite {
-            entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
-        }
-        Ok(())
+        self.merge_derived_optimize(im, entries, |engine, table, index| {
+            Ok(engine
+                .merge_plaid_index(table, index)?
+                .into_iter()
+                .collect())
+        })
+        .await
     }
 
     async fn merge_hnsw_optimize(

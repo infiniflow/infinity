@@ -1494,17 +1494,27 @@ fn json_element_type(e: &Json) -> String {
     }
 }
 
-fn build_dense_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
-    let field = e.get("fields").and_then(Json::as_str).unwrap_or("");
-    let vec = e
-        .get("query_vector")
-        .map(|v| ExprAst::Literal(Literal::Array(json_array_items(v))))
+fn json_match_query(
+    e: &Json,
+    field_key: &str,
+    query_key: &str,
+    query_items: fn(&Json) -> Vec<String>,
+) -> (String, ExprAst) {
+    let field = e.get(field_key).and_then(Json::as_str).unwrap_or("");
+    let query = e
+        .get(query_key)
+        .map(|v| ExprAst::Literal(Literal::Array(query_items(v))))
         .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
+    (field.to_string(), query)
+}
+
+fn build_dense_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
+    let (field, vec) = json_match_query(e, "fields", "query_vector", json_array_items);
     let elem = json_element_type(e);
     let metric = e.get("metric_type").and_then(Json::as_str).unwrap_or("l2");
     MatchClause {
         kind: "VECTOR".into(),
-        column: field.to_string(),
+        column: field,
         args: vec![
             vec,
             text_lit(&elem),
@@ -1533,15 +1543,11 @@ fn build_text_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
 }
 
 fn build_sparse_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
-    let field = e.get("fields").and_then(Json::as_str).unwrap_or("");
-    let qv = e
-        .get("query_vector")
-        .map(|v| ExprAst::Literal(Literal::Array(sparse_query_items(v))))
-        .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
+    let (field, qv) = json_match_query(e, "fields", "query_vector", sparse_query_items);
     let metric = e.get("metric_type").and_then(Json::as_str).unwrap_or("ip");
     MatchClause {
         kind: "SPARSE".into(),
-        column: field.to_string(),
+        column: field,
         args: vec![
             qv,
             text_lit(metric),
@@ -1554,15 +1560,11 @@ fn build_sparse_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
 
 fn build_tensor_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
     let _ = topn;
-    let field = e.get("field").and_then(Json::as_str).unwrap_or("");
-    let vec = e
-        .get("query_tensor")
-        .map(|v| ExprAst::Literal(Literal::Array(json_array_items(v))))
-        .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
+    let (field, vec) = json_match_query(e, "field", "query_tensor", json_array_items);
     let elem = json_element_type(e);
     MatchClause {
         kind: "TENSOR".into(),
-        column: field.to_string(),
+        column: field,
         args: vec![vec, text_lit(&elem), text_lit("maxsim"), text_lit(opts)],
         filter: None,
     }
@@ -1843,6 +1845,10 @@ pub fn route<'a>(
     Box::pin(route_inner(engine, peer, method, path, body))
 }
 
+fn table_route_parts(db: &str, table: &str) -> Option<(String, String)> {
+    Some((ident(db)?, ident(table)?))
+}
+
 macro_rules! route_table_doc {
     ($name:ident, $engine:ident, $db:ident, $table:ident, $doc:ident, $body:block) => {
         async fn $name(
@@ -1851,7 +1857,7 @@ macro_rules! route_table_doc {
             $table: &str,
             $doc: &Json,
         ) -> (u16, String) {
-            let (Some($db), Some($table)) = (ident($db), ident($table)) else {
+            let Some(($db, $table)) = table_route_parts($db, $table) else {
                 return (404, String::new());
             };
             $body
@@ -1861,7 +1867,7 @@ macro_rules! route_table_doc {
 macro_rules! route_table_async {
     ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
         async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) {
-            let (Some($db), Some($table)) = (ident($db), ident($table)) else {
+            let Some(($db, $table)) = table_route_parts($db, $table) else {
                 return (404, String::new());
             };
             $body
@@ -1871,7 +1877,7 @@ macro_rules! route_table_async {
 macro_rules! route_table_sync {
     ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
         fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) {
-            let (Some($db), Some($table)) = (ident($db), ident($table)) else {
+            let Some(($db, $table)) = table_route_parts($db, $table) else {
                 return (404, String::new());
             };
             $body
@@ -1906,11 +1912,6 @@ macro_rules! route_table_parts_doc {
 macro_rules! route_database_doc {
     ($name:ident, $engine:ident, $db:ident, $doc:ident, $body:block) => {
         async fn $name($engine: &Arc<Engine>, $db: &str, $doc: &Json) -> (u16, String) $body
-    };
-}
-macro_rules! route_instance_route {
-    ($name:ident, $engine:ident, $peer:ident, $method:ident, $parts:ident, $doc:ident, $body:block) => {
-        async fn $name($engine: &Arc<Engine>, $peer: &PeerManager, $method: &str, $parts: &[&str], $doc: &Json) -> (u16, String) $body
     };
 }
 
@@ -2548,15 +2549,15 @@ async fn run_table_export(
         if remaining.is_some_and(|r| r <= 0) {
             break;
         }
-        let take = table_export_take(opts.part, remaining);
+        let take = crate::export_part_rows(opts.part, remaining);
         let stmt = Statement::Copy {
             table: table.to_string(),
             from: false,
-            path: table_export_path(&opts.file, index),
+            path: crate::export_part_path(&opts.file, index),
             opts: table_export_opts(opts, written, take),
         };
         let n = match run_ast(engine, stmt, "").await {
-            Ok(results) => export_count(results),
+            Ok(results) => crate::export_written_rows(results),
             Err(e) => return Err(e),
         };
         written += n;
@@ -2566,23 +2567,6 @@ async fn run_table_export(
         index += 1;
     }
     Ok(())
-}
-
-fn table_export_take(part: Option<i64>, remaining: Option<i64>) -> i64 {
-    match (part, remaining) {
-        (Some(p), Some(r)) => p.min(r),
-        (Some(p), None) => p,
-        (None, Some(r)) => r,
-        (None, None) => 0,
-    }
-}
-
-fn table_export_path(file: &str, index: i64) -> String {
-    if index == 0 {
-        file.to_string()
-    } else {
-        format!("{file}.part{index}")
-    }
 }
 
 fn table_export_opts(opts: &TableExportDoc, written: i64, take: i64) -> Vec<(String, String)> {
@@ -2599,17 +2583,6 @@ fn table_export_opts(opts: &TableExportDoc, written: i64, take: i64) -> Vec<(Str
         out.push(("COLUMNS".into(), opts.columns.join(",")));
     }
     out
-}
-
-fn export_count(results: Vec<QueryResult>) -> i64 {
-    results
-        .into_iter()
-        .map(|r| match r {
-            QueryResult::Inserted { count } => count as i64,
-            _ => 0,
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 route_table_doc!(route_tables_rename, engine, db, table, doc, {
@@ -3672,7 +3645,7 @@ route_snapshot_doc!(snapshot_restore_database_route, engine, doc, {
     .await
 });
 
-route_instance_route!(route_instance, engine, _peer, method, parts, _doc, {
+route_collection!(route_instance, engine, _peer, method, parts, _doc, {
     match method {
         "POST" if parts == ["instance", "flush"] => match engine.flush().await {
             Ok(()) => (200, ok_json()),

@@ -162,33 +162,56 @@ impl<W: Write> TwOut<W> {
     fn string_field(&mut self, name: &str, id: i16, v: &str) -> Result<()> {
         self.field(name, TType::String, id, |o| o.write_string(v))
     }
+    fn begin_rpc(
+        &mut self,
+        method: &str,
+        msg_type: TMessageType,
+        seq: i32,
+        kind: &str,
+        field: &str,
+        id: i16,
+        struct_name: &str,
+    ) -> Result<()> {
+        self.write_message_begin(&TMessageIdentifier::new(method, msg_type, seq))?;
+        self.write_struct_begin(&TStructIdentifier::new(format!("{method}_{kind}")))?;
+        self.write_field_begin(&TFieldIdentifier::new(field, TType::Struct, id))?;
+        self.write_struct_begin(&TStructIdentifier::new(struct_name))
+    }
     fn begin_call(&mut self, method: &str, seq: i32, request: &str) -> Result<()> {
-        self.write_message_begin(&TMessageIdentifier::new(method, TMessageType::Call, seq))?;
-        self.write_struct_begin(&TStructIdentifier::new(format!("{method}_args")))?;
-        self.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))?;
-        self.write_struct_begin(&TStructIdentifier::new(request))
+        self.begin_rpc(
+            method,
+            TMessageType::Call,
+            seq,
+            "args",
+            "request",
+            1,
+            request,
+        )
+    }
+    fn end_rpc(&mut self) -> Result<()> {
+        self.write_field_stop()?;
+        self.write_struct_end()?;
+        self.write_field_end()?;
+        self.write_field_stop()?;
+        self.write_struct_end()?;
+        self.flush()
     }
     fn end_call(&mut self) -> Result<()> {
-        self.write_field_stop()?;
-        self.write_struct_end()?;
-        self.write_field_end()?;
-        self.write_field_stop()?;
-        self.write_struct_end()?;
-        self.flush()
+        self.end_rpc()
     }
     fn begin_reply(&mut self, method: &str, seq: i32, response: &str) -> Result<()> {
-        self.write_message_begin(&TMessageIdentifier::new(method, TMessageType::Reply, seq))?;
-        self.write_struct_begin(&TStructIdentifier::new(format!("{method}_result")))?;
-        self.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0i16))?;
-        self.write_struct_begin(&TStructIdentifier::new(response))
+        self.begin_rpc(
+            method,
+            TMessageType::Reply,
+            seq,
+            "result",
+            "success",
+            0,
+            response,
+        )
     }
     fn end_reply(&mut self) -> Result<()> {
-        self.write_field_stop()?;
-        self.write_struct_end()?;
-        self.write_field_end()?;
-        self.write_field_stop()?;
-        self.write_struct_end()?;
-        self.flush()
+        self.end_rpc()
     }
 }
 
@@ -1257,33 +1280,31 @@ fn invalid_db_response(a: &DbTableArgs) -> CommonResponse {
     }
 }
 
-async fn create_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
+async fn run_database_op(
+    engine: Option<Arc<Engine>>,
+    a: &DbTableArgs,
+    stmt: impl FnOnce(String, bool) -> Statement,
+) -> CommonResponse {
     if a.bad_db() || a.db.is_empty() {
         return invalid_db_response(a);
     }
-    run_statement(
-        engine.as_ref(),
-        Statement::CreateDatabase {
-            name: a.db.clone(),
-            if_not_exists: a.conflict == Some(0),
-        },
-        a.sid,
-    )
+    let stmt = stmt(a.db.clone(), a.conflict == Some(0));
+    run_statement(engine.as_ref(), stmt, a.sid).await
+}
+
+async fn create_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
+    run_database_op(engine, a, |name, if_not_exists| Statement::CreateDatabase {
+        name,
+        if_not_exists,
+    })
     .await
 }
 
 async fn drop_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
-    if a.bad_db() || a.db.is_empty() {
-        return invalid_db_response(a);
-    }
-    run_statement(
-        engine.as_ref(),
-        Statement::DropDatabase {
-            name: a.db.clone(),
-            if_exists: a.conflict == Some(0),
-        },
-        a.sid,
-    )
+    run_database_op(engine, a, |name, if_exists| Statement::DropDatabase {
+        name,
+        if_exists,
+    })
     .await
 }
 
@@ -1955,7 +1976,7 @@ fn copy_format_name(file_type: i32) -> &'static str {
     }
 }
 
-fn export_part_rows(part: Option<i64>, remaining: Option<i64>) -> i64 {
+pub(crate) fn export_part_rows(part: Option<i64>, remaining: Option<i64>) -> i64 {
     match (part, remaining) {
         (Some(p), Some(r)) => p.min(r),
         (Some(p), None) => p,
@@ -1964,7 +1985,7 @@ fn export_part_rows(part: Option<i64>, remaining: Option<i64>) -> i64 {
     }
 }
 
-fn export_part_path(file: &str, index: i64) -> String {
+pub(crate) fn export_part_path(file: &str, index: i64) -> String {
     if index == 0 {
         file.to_string()
     } else {
@@ -1994,7 +2015,7 @@ fn export_part_opts(
     opts
 }
 
-fn export_written_rows(rs: Vec<QueryResult>) -> i64 {
+pub(crate) fn export_written_rows(rs: Vec<QueryResult>) -> i64 {
     rs.into_iter()
         .map(|r| match r {
             QueryResult::Inserted { count } => count as i64,
@@ -2665,37 +2686,28 @@ fn element_type_name(elem: i32) -> &'static str {
 
 /// Renders a scalar `LogicType` back into the engine's SQL type name.
 fn scalar_sql(logic_type: i32) -> String {
-    const NAMES: [&str; 24] = [
-        "BOOLEAN",
-        "TINYINT",
-        "SMALLINT",
-        "INTEGER",
-        "BIGINT",
-        "HUGEINT",
-        "DECIMAL",
-        "FLOAT",
-        "DOUBLE",
-        "FLOAT16",
-        "BFLOAT16",
-        "VARCHAR",
-        "VARCHAR",
-        "VARCHAR",
-        "VARCHAR",
-        "VARCHAR",
-        "VARCHAR",
-        "DATE",
-        "TIME",
-        "DATETIME",
-        "TIMESTAMP",
-        "INTERVAL",
-        "ARRAY(VARCHAR)",
-        "JSON",
-    ];
-    NAMES
-        .get(logic_type as usize)
-        .copied()
-        .unwrap_or("VARCHAR")
-        .to_string()
+    match logic_type_name(logic_type).as_str() {
+        "Boolean" => "BOOLEAN",
+        "TinyInt" => "TINYINT",
+        "SmallInt" => "SMALLINT",
+        "Integer" => "INTEGER",
+        "BigInt" => "BIGINT",
+        "HugeInt" => "HUGEINT",
+        "Decimal" => "DECIMAL",
+        "Float" => "FLOAT",
+        "Double" => "DOUBLE",
+        "Float16" => "FLOAT16",
+        "BFloat16" => "BFLOAT16",
+        "Date" => "DATE",
+        "Time" => "TIME",
+        "DateTime" => "DATETIME",
+        "Timestamp" => "TIMESTAMP",
+        "Interval" => "INTERVAL",
+        "Array" => "ARRAY(VARCHAR)",
+        "Json" => "JSON",
+        _ => "VARCHAR",
+    }
+    .to_string()
 }
 
 /// Renders a `(LogicType, PhysicalType)` pair back into the engine's SQL type
@@ -3032,27 +3044,7 @@ fn f32_to_f16_bits(f: f32) -> u16 {
 /// Maps an element-type name (`FLOAT`, `INT8`, `DOUBLE`, …) to the SDK's
 /// `ElementType` ordinal.
 fn element_type_code(elem: &str) -> i32 {
-    if elem.contains("UINT8") {
-        1
-    } else if elem.contains("INT8") || elem.contains("TINYINT") {
-        2
-    } else if elem.contains("INT16") {
-        3
-    } else if elem.contains("INT32") || elem == "INT" {
-        4
-    } else if elem.contains("INT64") {
-        5
-    } else if elem.contains("FLOAT64") || elem.contains("DOUBLE") {
-        7
-    } else if elem.contains("BFLOAT16") {
-        9
-    } else if elem.contains("FLOAT16") {
-        8
-    } else if elem.contains("BIT") {
-        0
-    } else {
-        6 // Float32
-    }
+    executor::element_code(elem).unwrap_or(6)
 }
 
 /// Parses `EMBEDDING(<elem>,<dim>)` / `VECTOR(...)` into the wire descriptor
@@ -3610,24 +3602,27 @@ fn cell_text(value: &Value) -> std::borrow::Cow<'_, str> {
 /// A cell as an integer, straight from the value (a scan no longer hands the
 /// protocol layer rendered text, so there is nothing to parse for the common
 /// case).
-fn cell_int(value: Option<&Value>) -> Option<i64> {
+fn cell_number<T: std::str::FromStr>(
+    value: Option<&Value>,
+    from_int: impl Fn(i64) -> T,
+    from_float: impl Fn(f64) -> T,
+    from_bool: impl Fn(bool) -> T,
+) -> Option<T> {
     match value? {
-        Value::Int(i) => Some(*i),
-        Value::Float(f) => Some(*f as i64),
-        Value::Bool(b) => Some(*b as i64),
+        Value::Int(i) => Some(from_int(*i)),
+        Value::Float(f) => Some(from_float(*f)),
+        Value::Bool(b) => Some(from_bool(*b)),
         Value::Str(s) => s.trim().parse().ok(),
         Value::Embedding { .. } | Value::Null => None,
     }
 }
 
+fn cell_int(value: Option<&Value>) -> Option<i64> {
+    cell_number(value, |i| i, |f| f as i64, |b| b as i64)
+}
+
 fn cell_float(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(f) => Some(*f),
-        Value::Bool(b) => Some(*b as i64 as f64),
-        Value::Str(s) => s.trim().parse().ok(),
-        Value::Embedding { .. } | Value::Null => None,
-    }
+    cell_number(value, |i| i as f64, |f| f, |b| b as i64 as f64)
 }
 
 fn cell_bool(value: Option<&Value>) -> Option<bool> {
@@ -5248,8 +5243,13 @@ fn read_pexpr_primary_union(
     }
 }
 
-/// Reads an `InExpr` (`{1: left, 2: arguments, 3: in_type}`) into a call.
-fn read_in_expr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
+struct InExprWire {
+    left: PExpr,
+    vals: Vec<PExpr>,
+    in_type: bool,
+}
+
+fn read_in_wire(ip: &mut TwIn<&mut impl Read>) -> Result<InExprWire> {
     let mut left = PExpr::Other;
     let mut vals: Vec<PExpr> = Vec::new();
     let mut in_type = true;
@@ -5268,10 +5268,20 @@ fn read_in_expr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
         }
         Ok(())
     })?;
-    let mut args = vec![left];
-    args.extend(vals);
+    Ok(InExprWire {
+        left,
+        vals,
+        in_type,
+    })
+}
+
+/// Reads an `InExpr` (`{1: left, 2: arguments, 3: in_type}`) into a call.
+fn read_in_expr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
+    let wire = read_in_wire(ip)?;
+    let mut args = vec![wire.left];
+    args.extend(wire.vals);
     Ok(PExpr::Call(
-        if in_type { "in" } else { "not_in" }.to_string(),
+        if wire.in_type { "in" } else { "not_in" }.to_string(),
         args,
     ))
 }
@@ -6005,31 +6015,12 @@ fn logical_args_valid(name: &str, args: &[PExpr]) -> bool {
 
 /// Reads the `InExpr` inside a `where_expr`.
 fn read_where_in(ip: &mut TwIn<&mut impl Read>) -> Result<Predicate> {
-    let mut left = PExpr::Other;
-    let mut vals: Vec<PExpr> = Vec::new();
-    let mut negated = false;
-    ip.read_struct_fields(|ip, g| {
-        match (g.id, g.field_type) {
-            (Some(1), TType::Struct) => left = read_pexpr(ip)?,
-            (Some(2), TType::List) => {
-                let l = ip.read_list_begin()?;
-                for _ in 0..l.size {
-                    vals.push(read_pexpr(ip)?);
-                }
-                ip.read_list_end()?;
-            }
-            (Some(3), TType::Bool) => {
-                // `in_type` is true for `IN`, false for `NOT IN`.
-                negated = !ip.read_bool()?;
-            }
-            _ => ip.skip(g.field_type)?,
-        }
-        Ok(())
-    })?;
+    let wire = read_in_wire(ip)?;
+    // `in_type` is true for `IN`, false for `NOT IN`.
     Ok(Predicate::In(
-        pexpr_ast(&left),
-        vals.iter().map(pexpr_ast).collect(),
-        negated,
+        pexpr_ast(&wire.left),
+        wire.vals.iter().map(pexpr_ast).collect(),
+        !wire.in_type,
     ))
 }
 
@@ -6331,7 +6322,7 @@ fn read_select_item_union(
         (Some(2), TType::Struct) => apply_select_column(ip, item, display, raw, star)?,
         (Some(3), TType::Struct) => read_select_function(ip, bad, item, display, raw)?,
         (Some(12), TType::Struct) => apply_select_cast(ip, item, display, raw)?,
-        (_, TType::Struct) => skip_nested_struct(ip)?,
+        (_, TType::Struct) => skip_struct(ip)?,
         _ => ip.skip(uf.field_type)?,
     }
     let _ = ip.read_field_end();
@@ -6439,16 +6430,6 @@ fn select_aggregate(func: parser::AggFunc, args: &[PExpr]) -> SelectItem {
         arg_exprs: exprs,
         distinct: false,
     })
-}
-
-/// Consumes a nested expression struct without interpreting it.
-fn skip_nested_struct(ip: &mut TwIn<&mut impl Read>) -> Result<()> {
-    ip.read_struct_begin()?;
-    ip.read_struct_fields(|ip, f| {
-        ip.skip(f.field_type)?;
-        Ok(())
-    })?;
-    Ok(())
 }
 
 /// Reads an `order_by_list` (`list<OrderByExpr{1: ParsedExpr, 2: bool asc}>`),
@@ -6679,9 +6660,7 @@ pub fn read_select_call(r: &mut impl Read) -> Result<(i32, SelectReq)> {
 
 /// Text rows as `Value::Str` cells: the SHOW builders still produce text.
 fn text_cells(rows: Vec<Vec<String>>) -> Vec<Vec<Value>> {
-    rows.into_iter()
-        .map(|r| r.into_iter().map(Value::Str).collect())
-        .collect()
+    executor::text_rows(rows)
 }
 
 /// Builds a `SelectResponse` from a materialized result set (no declared types).
@@ -7318,35 +7297,30 @@ fn text_column_as_int(column: &ColumnData) -> ColumnData {
     ColumnData::from_values(&cells)
 }
 
-fn text_to_int_value(value: Value) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        Value::Str(s) => s
-            .trim()
-            .parse::<i64>()
-            .map(Value::Int)
-            .unwrap_or(Value::Null),
-        value => value,
-    }
+macro_rules! text_value_converter {
+    ($name:ident, $ty:ty, $variant:ident) => {
+        fn $name(value: Value) -> Value {
+            match value {
+                Value::Null => Value::Null,
+                Value::Str(s) => s
+                    .trim()
+                    .parse::<$ty>()
+                    .map(Value::$variant)
+                    .unwrap_or(Value::Null),
+                value => value,
+            }
+        }
+    };
 }
+
+text_value_converter!(text_to_int_value, i64, Int);
+text_value_converter!(text_to_float_value, f64, Float);
 
 fn text_column_as_float(column: &ColumnData) -> ColumnData {
     let cells: Vec<Value> = (0..column.len())
         .map(|r| text_to_float_value(column.value_at(r)))
         .collect();
     ColumnData::from_values(&cells)
-}
-
-fn text_to_float_value(value: Value) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        Value::Str(s) => s
-            .trim()
-            .parse::<f64>()
-            .map(Value::Float)
-            .unwrap_or(Value::Null),
-        value => value,
-    }
 }
 
 pub fn column_fields_from_batch(
@@ -7512,14 +7486,7 @@ pub enum ValueLit {
 }
 
 fn format_scalar_list<T: ToString>(values: &[T]) -> String {
-    format!(
-        "[{}]",
-        values
-            .iter()
-            .map(|x| x.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+    storage::data_block::render_value_list(values)
 }
 
 fn format_tensor<T: ToString>(rows: &[Vec<T>]) -> String {
@@ -8004,21 +7971,20 @@ fn read_mapped_field<R: Read>(
     Ok(())
 }
 
-fn read_string_field(
-    ip: &mut TwIn<&mut impl Read>,
-    id: Option<i16>,
-    strs: &mut HashMap<i16, String>,
-) -> Result<()> {
-    read_mapped_field(ip, id, strs, |ip| ip.read_string())
+macro_rules! mapped_field_reader {
+    ($name:ident, $read:expr) => {
+        fn $name(
+            ip: &mut TwIn<&mut impl Read>,
+            id: Option<i16>,
+            strs: &mut HashMap<i16, String>,
+        ) -> Result<()> {
+            read_mapped_field(ip, id, strs, $read)
+        }
+    };
 }
 
-fn read_i32_field(
-    ip: &mut TwIn<&mut impl Read>,
-    id: Option<i16>,
-    strs: &mut HashMap<i16, String>,
-) -> Result<()> {
-    read_mapped_field(ip, id, strs, |ip| Ok(ip.read_i32()?.to_string()))
-}
+mapped_field_reader!(read_string_field, |ip| ip.read_string());
+mapped_field_reader!(read_i32_field, |ip| Ok(ip.read_i32()?.to_string()));
 
 /// Reads the wrapper struct of a string request, storing an enum option.
 fn read_string_request_wrapper(
@@ -8216,20 +8182,8 @@ fn full_table_name(db: &str, table: &str) -> String {
 ///
 /// A missing name is `TABLE_NOT_EXIST` unless the request said `IF EXISTS`,
 /// which is the pair the reference's handler produces.
-async fn run_drop_table(
-    engine: Option<&Arc<Engine>>,
-    name: &str,
-    if_exists: bool,
-    session_id: i64,
-) -> CommonResponse {
-    let Some(eng) = engine else {
-        return CommonResponse {
-            error_code: 1,
-            error_msg: "no engine bound".into(),
-            session_id,
-        };
-    };
-    match eng.drop_table_direct(name, if_exists).await {
+fn result_response(result: Result<()>, session_id: i64) -> CommonResponse {
+    match result {
         Ok(_) => CommonResponse {
             error_code: OK,
             error_msg: "OK".into(),
@@ -8243,6 +8197,21 @@ async fn run_drop_table(
     }
 }
 
+async fn run_drop_table(
+    engine: Option<&Arc<Engine>>,
+    name: &str,
+    if_exists: bool,
+    session_id: i64,
+) -> CommonResponse {
+    let Some(eng) = engine else {
+        return no_engine_response(session_id);
+    };
+    result_response(
+        eng.drop_table_direct(name, if_exists).await.map(|_| ()),
+        session_id,
+    )
+}
+
 /// Runs statements the handler built itself, so nothing the client sent is
 /// re-parsed as statement text.
 async fn run_statement(
@@ -8251,24 +8220,12 @@ async fn run_statement(
     session_id: i64,
 ) -> CommonResponse {
     let Some(eng) = engine else {
-        return CommonResponse {
-            error_code: 1,
-            error_msg: "no engine bound".into(),
-            session_id,
-        };
+        return no_engine_response(session_id);
     };
-    match eng.execute_parsed(vec![stmt], "").await {
-        Ok(_) => CommonResponse {
-            error_code: OK,
-            error_msg: "OK".into(),
-            session_id,
-        },
-        Err(e) => CommonResponse {
-            error_code: e.status_code(),
-            error_msg: e.to_string(),
-            session_id,
-        },
-    }
+    result_response(
+        eng.execute_parsed(vec![stmt], "").await.map(|_| ()),
+        session_id,
+    )
 }
 
 /// `DROP INDEX … ON <table>`, with the index name treated as a name rather
@@ -8676,53 +8633,40 @@ fn read_show_config_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)>
     read_sid_name_args(ip)
 }
 
-/// `AddColumnsRequest { 1: db, 2: table, 3: list<ColumnDef>, 4: session_id }`.
-fn read_alter_add_args(
-    ip: &mut TwIn<&mut impl Read>,
-) -> Result<(String, String, Vec<ColumnDefWire>, i64)> {
-    let (mut db, mut table, mut cols, mut sid) = (String::new(), String::new(), Vec::new(), 0i64);
-    ip.read_request_fields(|ip, f| {
-        match f.id {
-            Some(1) => db = ip.read_string()?,
-            Some(2) => table = ip.read_string()?,
-            Some(3) => {
-                let l = ip.read_list_begin()?;
-                for _ in 0..l.size {
-                    cols.push(read_column_def(ip)?);
+macro_rules! read_db_table_list_args {
+    ($name:ident, $elem:ty, $read_elem:expr) => {
+        fn $name(ip: &mut TwIn<&mut impl Read>) -> Result<(String, String, Vec<$elem>, i64)> {
+            let (mut db, mut table, mut items, mut sid) =
+                (String::new(), String::new(), Vec::new(), 0i64);
+            ip.read_request_fields(|ip, f| {
+                match f.id {
+                    Some(1) => db = ip.read_string()?,
+                    Some(2) => table = ip.read_string()?,
+                    Some(3) => {
+                        let l = ip.read_list_begin()?;
+                        for _ in 0..l.size {
+                            items.push(($read_elem)(ip)?);
+                        }
+                        ip.read_list_end()?;
+                    }
+                    Some(4) => sid = ip.read_i64()?,
+                    _ => ip.skip(f.field_type)?,
                 }
-                ip.read_list_end()?;
-            }
-            Some(4) => sid = ip.read_i64()?,
-            _ => ip.skip(f.field_type)?,
+                Ok(())
+            })?;
+            Ok((db, table, items, sid))
         }
-        Ok(())
-    })?;
-    Ok((db, table, cols, sid))
+    };
 }
 
-/// `DropColumnsRequest { 1: db, 2: table, 3: list<string>, 4: session_id }`.
-fn read_alter_drop_args(
-    ip: &mut TwIn<&mut impl Read>,
-) -> Result<(String, String, Vec<String>, i64)> {
-    let (mut db, mut table, mut names, mut sid) = (String::new(), String::new(), Vec::new(), 0i64);
-    ip.read_request_fields(|ip, f| {
-        match f.id {
-            Some(1) => db = ip.read_string()?,
-            Some(2) => table = ip.read_string()?,
-            Some(3) => {
-                let l = ip.read_list_begin()?;
-                for _ in 0..l.size {
-                    names.push(ip.read_string()?);
-                }
-                ip.read_list_end()?;
-            }
-            Some(4) => sid = ip.read_i64()?,
-            _ => ip.skip(f.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((db, table, names, sid))
+fn read_string_item(ip: &mut TwIn<&mut impl Read>) -> Result<String> {
+    ip.read_string()
 }
+
+// `AddColumnsRequest { 1: db, 2: table, 3: list<ColumnDef>, 4: session_id }`.
+read_db_table_list_args!(read_alter_add_args, ColumnDefWire, read_column_def);
+// `DropColumnsRequest { 1: db, 2: table, 3: list<string>, 4: session_id }`.
+read_db_table_list_args!(read_alter_drop_args, String, read_string_item);
 
 fn read_explain_args(ip: &mut TwIn<&mut impl Read>) -> Result<(SelectReq, i32)> {
     let mut req = new_select_req();

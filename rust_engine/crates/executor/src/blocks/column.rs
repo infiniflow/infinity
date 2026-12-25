@@ -16,7 +16,7 @@ use super::*;
 
 /// Maps an element-type name to the SDK `ElementType` code. `None` for bit
 /// elements, which this writer does not pack.
-pub(crate) fn element_code(elem: &str) -> Option<i32> {
+pub fn element_code(elem: &str) -> Option<i32> {
     Some(if elem.contains("UINT8") {
         1
     } else if elem.contains("INT8") || elem.contains("TINYINT") {
