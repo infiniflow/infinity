@@ -146,21 +146,20 @@ impl Engine {
     ) -> Result<Option<storage::WalCmd>> {
         let bare_old = old.rsplit('.').next().unwrap_or(old);
         let bare_new = new.rsplit('.').next().unwrap_or(new);
-        for (k, v) in self.storage.catalog.store().scan_prefix(b"catalog|tbl|")? {
-            let key = String::from_utf8_lossy(&k).into_owned();
-            let parts: Vec<&str> = key.split('|').collect();
-            if parts.len() >= 5 && parts[3] == bare_old {
-                return Ok(Some(storage::WalCmd::RenameTable {
-                    db_name: "default_db".to_string(),
-                    db_id: parts[2].to_string(),
-                    table_name: bare_old.to_string(),
-                    table_id: String::from_utf8_lossy(&v).into_owned(),
-                    new_table_name: bare_new.to_string(),
-                    old_table_key: key,
-                }));
-            }
+        let Some((key, parts, value)) = self.catalog_table_record(old)? else {
+            return Ok(None);
+        };
+        if parts.len() < 5 || parts[3] != bare_old {
+            return Ok(None);
         }
-        Ok(None)
+        Ok(Some(storage::WalCmd::RenameTable {
+            db_name: "default_db".to_string(),
+            db_id: parts[2].clone(),
+            table_name: bare_old.to_string(),
+            table_id: String::from_utf8_lossy(&value).into_owned(),
+            new_table_name: bare_new.to_string(),
+            old_table_key: key,
+        }))
     }
 
     /// Builds the reference's `WalCmdDropIndexV2` for `table`'s index from the

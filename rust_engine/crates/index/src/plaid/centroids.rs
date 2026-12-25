@@ -425,6 +425,22 @@ impl PlaidGlobalCentroids {
         self.quantizer.as_mut()
     }
 
+    fn nearest_centroid_of(&self, embedding: &[f32]) -> u32 {
+        let dim = self.embedding_dimension as usize;
+        let mut max_neg = f32::MIN;
+        let mut nearest = 0u32;
+        for k in 0..self.n_centroids as usize {
+            let c = &self.centroids_data[k * dim..(k + 1) * dim];
+            let dot: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
+            let neg = dot + self.centroid_norms_neg_half[k];
+            if neg > max_neg {
+                max_neg = neg;
+                nearest = k as u32;
+            }
+        }
+        nearest
+    }
+
     /// C++: `PlaidGlobalCentroids::FindNearestCentroid`.
     pub fn find_nearest_centroid(&self, embedding: &[f32]) -> Result<u32> {
         if self.n_centroids == 0 {
@@ -438,18 +454,7 @@ impl PlaidGlobalCentroids {
                 "PlaidGlobalCentroids::FindNearestCentroid: buffer too short".into(),
             ));
         }
-        let mut max_neg = f32::MIN;
-        let mut nearest = 0u32;
-        for k in 0..self.n_centroids as usize {
-            let c = &self.centroids_data[k * dim..(k + 1) * dim];
-            let dot: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
-            let neg = dot + self.centroid_norms_neg_half[k];
-            if neg > max_neg {
-                max_neg = neg;
-                nearest = k as u32;
-            }
-        }
-        Ok(nearest)
+        Ok(self.nearest_centroid_of(embedding))
     }
 
     /// C++: `PlaidGlobalCentroids::FindNearestCentroids`.
@@ -472,18 +477,7 @@ impl PlaidGlobalCentroids {
         }
         for i in 0..n_embeddings {
             let emb = &embeddings[i * dim..(i + 1) * dim];
-            let mut max_neg = f32::MIN;
-            let mut nearest = 0u32;
-            for k in 0..self.n_centroids as usize {
-                let c = &self.centroids_data[k * dim..(k + 1) * dim];
-                let dot: f32 = emb.iter().zip(c).map(|(a, b)| a * b).sum();
-                let neg = dot + self.centroid_norms_neg_half[k];
-                if neg > max_neg {
-                    max_neg = neg;
-                    nearest = k as u32;
-                }
-            }
-            centroid_ids[i] = nearest;
+            centroid_ids[i] = self.nearest_centroid_of(emb);
         }
         Ok(())
     }
@@ -589,24 +583,19 @@ impl PlaidGlobalCentroids {
             .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?
             != 0;
         at += 1;
+        let read_f32 = |at: &mut usize| -> Result<f32> {
+            let v = bytes
+                .get(*at..*at + 4)
+                .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?;
+            *at += 4;
+            Ok(f32::from_le_bytes(v.try_into().unwrap()))
+        };
         let count = this.n_centroids as usize * embedding_dimension as usize;
         this.centroids_data = (0..count)
-            .map(|_| {
-                let v = bytes.get(at..at + 4).ok_or_else(|| {
-                    Error::Invalid("PlaidGlobalCentroids::Load: truncated".into())
-                })?;
-                at += 4;
-                Ok(f32::from_le_bytes(v.try_into().unwrap()))
-            })
+            .map(|_| read_f32(&mut at))
             .collect::<Result<_>>()?;
         this.centroid_norms_neg_half = (0..this.n_centroids as usize)
-            .map(|_| {
-                let v = bytes.get(at..at + 4).ok_or_else(|| {
-                    Error::Invalid("PlaidGlobalCentroids::Load: truncated".into())
-                })?;
-                at += 4;
-                Ok(f32::from_le_bytes(v.try_into().unwrap()))
-            })
+            .map(|_| read_f32(&mut at))
             .collect::<Result<_>>()?;
         if has_quantizer {
             let quantizer = this.quantizer.as_ref().ok_or_else(|| {

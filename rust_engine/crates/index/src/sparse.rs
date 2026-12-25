@@ -1053,14 +1053,7 @@ impl BmpAlg {
         q.sort_by_key(|(term, _)| *term);
         // Merge duplicate query terms: scoring walks block terms once and
         // takes one weight per term, so duplicate entries must be summed first.
-        let mut merged: Vec<(u32, f32)> = Vec::with_capacity(q.len());
-        for (term, value) in q {
-            match merged.last_mut() {
-                Some(last) if last.0 == term => last.1 += value,
-                _ => merged.push((term, value)),
-            }
-        }
-        let q = merged;
+        let q = common::utility::merge_adjacent_terms(&q);
 
         let block_size = self.fwd.block_size();
         let block_num = self.fwd.block_num();
@@ -1217,16 +1210,7 @@ fn push_topk(
     doc: usize,
     topk: usize,
 ) {
-    let entry = OrdF32(score, doc);
-    if best.len() < topk {
-        best.push(std::cmp::Reverse(entry));
-    } else if let Some(worst) = best.peek() {
-        if entry > worst.0 {
-            if let Some(mut top) = best.peek_mut() {
-                *top = std::cmp::Reverse(entry);
-            }
-        }
-    }
+    common::utility::push_topk(best, OrdF32(score, doc), topk);
 }
 
 /// `(score, doc)` ordered so that the *smallest* value is the worst result the

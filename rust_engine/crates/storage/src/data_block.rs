@@ -1573,14 +1573,11 @@ impl BlockValue {
 
 /// C++ `TimeType::ConvertFromString` (`HH:MM:SS`): seconds since midnight.
 fn parse_time_text(text: &str) -> Option<::common::TimeT> {
-    let mut parts = text.trim().split(':');
-    let hour: i32 = parts.next()?.trim().parse().ok()?;
-    let minute: i32 = parts.next()?.trim().parse().ok()?;
-    let second: i32 = parts.next()?.trim().parse().ok()?;
-    if parts.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+    if text.trim().split(':').count() > 3 {
         return None;
     }
-    if !(0..=59).contains(&second) {
+    let (hour, minute, second) = ::common::types::parse_hms_components(text, false)?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     Some(::common::TimeT::new(hour * 3600 + minute * 60 + second))

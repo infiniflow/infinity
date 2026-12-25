@@ -17,6 +17,32 @@ use crate::engine::pg_compat::materialization;
 use catalog::IndexMeta;
 use index::maintain::IndexMaintainer;
 
+fn lowcard_entries(
+    keys: std::collections::BTreeMap<Vec<u8>, Vec<u32>>,
+    kind: storage::secondary_segment::KeyKind,
+) -> Vec<(storage::secondary_lowcard::LowCardKey, Vec<u32>)> {
+    keys.into_iter()
+        .filter_map(|(raw, mut offsets)| {
+            let key = if kind == storage::secondary_segment::KeyKind::Bytes {
+                storage::secondary_lowcard::LowCardKey::Bytes(raw)
+            } else {
+                storage::secondary_lowcard::LowCardKey::Fixed(
+                    storage::secondary_segment::Key::from_ordered_bytes(kind, &raw)?,
+                )
+            };
+            offsets.sort_unstable();
+            offsets.dedup();
+            Some((key, offsets))
+        })
+        .collect()
+}
+
+fn ivf_rows_bytes(rows: &[(u64, Vec<f32>)]) -> usize {
+    rows.first()
+        .map(|(_, v)| rows.len() * v.len() * std::mem::size_of::<f32>())
+        .unwrap_or(0)
+}
+
 /// Table-level facts a secondary index's coverage check needs, computed once
 /// per table for one open.
 ///
@@ -326,6 +352,27 @@ struct IndexRecovery {
     vouched: bool,
 }
 
+struct RecoverRequest<'a> {
+    meta: &'a IndexMeta,
+    table: &'a str,
+    table_meta: &'a catalog::TableMeta,
+    ci: usize,
+    kind: &'a str,
+    table_rows: &'a mut std::collections::HashMap<String, std::sync::Arc<Vec<usize>>>,
+    index_started: std::time::Instant,
+}
+
+#[derive(Clone, Copy)]
+struct VectorRecoverSpec<'a> {
+    meta: &'a IndexMeta,
+    table: &'a str,
+    ci: usize,
+    declared: &'a str,
+    gap: &'a [usize],
+    valid: bool,
+    index_started: std::time::Instant,
+}
+
 impl IndexRecovery {
     fn unvouched() -> Self {
         Self {
@@ -433,12 +480,7 @@ impl Engine {
                 .iter()
                 .any(|c| c == &im.column)
         {
-            let width = self
-                .table_schema(&im.table)
-                .ok()
-                .and_then(|s| s.iter().position(|c| c == &im.column))
-                .and_then(|i| self.column_types(&im.table).ok()?.get(i).cloned())
-                .map(|ty| sparse_idx_width(&ty));
+            let width = self.sparse_width_of_named(&im.table, &im.column);
             if let Some(width) = width {
                 let _ = self.sparse_index_by_id(&im.table, &im.column, im.id, width);
             }
@@ -827,10 +869,74 @@ impl Engine {
     ///
     /// Best effort: a build that fails leaves that column on the exact scan,
     /// which is the state a failed index is in everywhere else too.
+    fn index_chunks_for_meta(
+        &self,
+        table: &str,
+        meta: &IndexMeta,
+    ) -> Option<(String, String, String, Vec<catalog::layout::SegmentIndex>)> {
+        let table_meta = self.table_meta_lookup(table).ok()??;
+        let db_id = self.database_id_of(table).to_string();
+        let table_id = table_meta.id.to_string();
+        let index_id = meta.id.to_string();
+        let records = self
+            .read_index_chunks_of(&db_id, &table_id, &index_id)
+            .ok()?;
+        Some((db_id, table_id, index_id, records))
+    }
+
+    pub(crate) fn shared_text_index(
+        &self,
+        table: &str,
+        index_id: u64,
+    ) -> Option<crate::engine::state::SharedTextIndex> {
+        let key = self.table_key(table);
+        self.tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|entry| entry.text.get(&index_id).cloned())
+    }
+
+    fn next_index_chunk_path(
+        &self,
+        table: &str,
+        index_id: u64,
+        segment: u32,
+    ) -> Option<(u32, std::path::PathBuf)> {
+        let set = self.index_segment_set(table);
+        let next = self
+            .storage
+            .catalog
+            .take_next_chunk_id(&set.db_id, &set.table_id, index_id, segment)
+            .ok()?;
+        let dir = self.index_segment_dir(table, index_id, segment);
+        storage::format::create_dir_all_synced(&dir).ok()?;
+        Some((next, dir.join(format!("chunk_{next}.idx"))))
+    }
+
     fn column_type_of_named(&self, table: &str, column: &str) -> Option<String> {
         let schema = self.table_schema(table).ok()?;
         let ci = schema.iter().position(|c| c == column)?;
         self.column_types(table).ok()?.get(ci).cloned()
+    }
+
+    pub(crate) fn sparse_width_of_named(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<storage::bmp::IdxWidth> {
+        self.column_type_of_named(table, column)
+            .map(|ty| sparse_idx_width(&ty))
+    }
+
+    pub(crate) fn qualified_table_meta_and_indexes(
+        &self,
+        table: &str,
+    ) -> Option<(String, catalog::TableMeta, Vec<catalog::IndexMeta>)> {
+        let qualified = self.qualified_table(table);
+        let meta = self.table_meta_lookup(&qualified).ok()??;
+        let indexes = self.storage.catalog.indexes_of_table(&qualified).ok()?;
+        Some((qualified, meta, indexes))
     }
 
     pub(crate) async fn recover_index_of(
@@ -851,10 +957,7 @@ impl Engine {
             return;
         }
         if kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE") {
-            let Some(width) = self
-                .column_type_of_named(&table, column)
-                .map(|ty| sparse_idx_width(&ty))
-            else {
+            let Some(width) = self.sparse_width_of_named(&table, column) else {
                 return;
             };
             let Some(id) = self.index_id_named(&table, index_name) else {
@@ -994,15 +1097,15 @@ impl Engine {
                 entry.0 += 1;
             }
             let outcome = self
-                .recover_one_index(
-                    &meta,
-                    &table,
-                    &table_meta,
+                .recover_one_index(RecoverRequest {
+                    meta: &meta,
+                    table: &table,
+                    table_meta: &table_meta,
                     ci,
                     kind,
-                    &mut table_rows,
+                    table_rows: &mut table_rows,
                     index_started,
-                )
+                })
                 .await?;
             if outcome.mounted {
                 mounted += 1;
@@ -1033,17 +1136,16 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_one_index(
-        &self,
-        meta: &IndexMeta,
-        table: &str,
-        table_meta: &catalog::TableMeta,
-        ci: usize,
-        kind: &str,
-        table_rows: &mut std::collections::HashMap<String, std::sync::Arc<Vec<usize>>>,
-        index_started: std::time::Instant,
-    ) -> Result<IndexRecovery> {
+    async fn recover_one_index(&self, req: RecoverRequest<'_>) -> Result<IndexRecovery> {
+        let RecoverRequest {
+            meta,
+            table,
+            table_meta,
+            ci,
+            kind,
+            table_rows,
+            index_started,
+        } = req;
         if is_multivector_kind(kind) {
             return self
                 .recover_multivector_index(meta, table, table_meta, ci, index_started)
@@ -1066,8 +1168,16 @@ impl Engine {
                 .recover_fulltext_index(meta, table, table_meta, index_started)
                 .await;
         }
-        self.recover_vector_index(meta, table, table_meta, ci, kind, table_rows, index_started)
-            .await
+        self.recover_vector_index(RecoverRequest {
+            meta,
+            table,
+            table_meta,
+            ci,
+            kind,
+            table_rows,
+            index_started,
+        })
+        .await
     }
 
     async fn recover_multivector_index(
@@ -1192,17 +1302,16 @@ impl Engine {
         Ok(IndexRecovery::mounted(0))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_vector_index(
-        &self,
-        meta: &IndexMeta,
-        table: &str,
-        table_meta: &catalog::TableMeta,
-        ci: usize,
-        kind: &str,
-        table_rows: &mut std::collections::HashMap<String, std::sync::Arc<Vec<usize>>>,
-        index_started: std::time::Instant,
-    ) -> Result<IndexRecovery> {
+    async fn recover_vector_index(&self, req: RecoverRequest<'_>) -> Result<IndexRecovery> {
+        let RecoverRequest {
+            meta,
+            table,
+            table_meta,
+            ci,
+            kind,
+            table_rows,
+            index_started,
+        } = req;
         let prefixes = self.recovery_prefixes(meta, table_meta, true)?;
         let valid = prefixes.values().all(Option::is_some);
         if kind.eq_ignore_ascii_case("HNSW") {
@@ -1251,30 +1360,52 @@ impl Engine {
             .map(String::as_str)
             .unwrap_or_default();
         if kind.eq_ignore_ascii_case("HNSW") {
-            return self
-                .recover_hnsw_index(meta, table, ci, declared, &gap, valid, index_started)
-                .await;
+            let spec = VectorRecoverSpec {
+                meta,
+                table,
+                ci,
+                declared,
+                gap: &gap,
+                valid,
+                index_started,
+            };
+            return self.recover_hnsw_index(spec).await;
         }
         if kind.eq_ignore_ascii_case("IVF") {
-            return self.recover_ivf_index(meta, table, ci, declared, &gap, valid, index_started);
+            return self.recover_ivf_index(VectorRecoverSpec {
+                meta,
+                table,
+                ci,
+                declared,
+                gap: &gap,
+                valid,
+                index_started,
+            });
         }
         if kind.eq_ignore_ascii_case("SPANN") {
-            return self.recover_spann_index(meta, table, ci, declared, &gap, valid, index_started);
+            return self.recover_spann_index(VectorRecoverSpec {
+                meta,
+                table,
+                ci,
+                declared,
+                gap: &gap,
+                valid,
+                index_started,
+            });
         }
         Ok(IndexRecovery::unvouched())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_hnsw_index(
-        &self,
-        meta: &IndexMeta,
-        table: &str,
-        ci: usize,
-        declared: &str,
-        gap: &[usize],
-        valid: bool,
-        index_started: std::time::Instant,
-    ) -> Result<IndexRecovery> {
+    async fn recover_hnsw_index(&self, spec: VectorRecoverSpec<'_>) -> Result<IndexRecovery> {
+        let VectorRecoverSpec {
+            meta,
+            table,
+            ci,
+            declared,
+            gap,
+            valid,
+            index_started,
+        } = spec;
         // Only this record's graph: the rows this index is missing are
         // not necessarily missing from the other HNSW index on the
         // column. The gap rows are read **one column at a time** and
@@ -1369,17 +1500,16 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn recover_ivf_index(
-        &self,
-        meta: &IndexMeta,
-        table: &str,
-        ci: usize,
-        declared: &str,
-        gap: &[usize],
-        valid: bool,
-        index_started: std::time::Instant,
-    ) -> Result<IndexRecovery> {
+    fn recover_ivf_index(&self, spec: VectorRecoverSpec<'_>) -> Result<IndexRecovery> {
+        let VectorRecoverSpec {
+            meta,
+            table,
+            ci,
+            declared,
+            gap,
+            valid,
+            index_started,
+        } = spec;
         let recovered = self.read_vector_gap(table, ci, declared, gap)?;
         if recovered.is_empty() {
             // Nothing decodable came back for rows the chunks do not
@@ -1421,17 +1551,16 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn recover_spann_index(
-        &self,
-        meta: &IndexMeta,
-        table: &str,
-        ci: usize,
-        declared: &str,
-        gap: &[usize],
-        valid: bool,
-        index_started: std::time::Instant,
-    ) -> Result<IndexRecovery> {
+    fn recover_spann_index(&self, spec: VectorRecoverSpec<'_>) -> Result<IndexRecovery> {
+        let VectorRecoverSpec {
+            meta,
+            table,
+            ci,
+            declared,
+            gap,
+            valid,
+            index_started,
+        } = spec;
         // The first query maps the chunk chain. Its tail must already
         // cover the gap, including any rows just restored from the WAL.
         let dims = type_dim(declared).unwrap_or(0);
@@ -2822,26 +2951,15 @@ impl Engine {
     /// memory tail is empty - it is the transaction that gives the chunk its ts.
     fn index_has_unpublished_chunks(&self, table: &str, meta: &IndexMeta) -> bool {
         if meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
-            let key = self.table_key(table);
-            let shared = self
-                .tables
-                .lock()
-                .unwrap()
-                .get(&key)
-                .and_then(|entry| entry.text.get(&meta.id).cloned());
+            let shared = self.shared_text_index(table, meta.id);
             return shared.is_some_and(|shared| {
                 shared
                     .try_read()
                     .is_ok_and(|index| !index.unrecorded.is_empty())
             });
         }
-        let Ok(Some(table_meta)) = self.table_meta_lookup(table) else {
-            return false;
-        };
-        let db_id = self.database_id_of(table).to_string();
-        let table_id = table_meta.id.to_string();
-        let index_id = meta.id.to_string();
-        let Ok(records) = self.read_index_chunks_of(&db_id, &table_id, &index_id) else {
+        let Some((db_id, table_id, index_id, records)) = self.index_chunks_for_meta(table, meta)
+        else {
             return false;
         };
         let recorded: usize = records.iter().map(|(_, chunks)| chunks.len()).sum();
@@ -2921,13 +3039,7 @@ impl Engine {
         {
             return false;
         }
-        let Ok(Some(table_meta)) = self.table_meta_lookup(table) else {
-            return false;
-        };
-        let db_id = self.database_id_of(table).to_string();
-        let table_id = table_meta.id.to_string();
-        let index_id = meta.id.to_string();
-        let Ok(records) = self.read_index_chunks_of(&db_id, &table_id, &index_id) else {
+        let Some((_, _, _, records)) = self.index_chunks_for_meta(table, meta) else {
             return false;
         };
         let mut covered: std::collections::BTreeMap<u32, u64> = Default::default();
@@ -3373,11 +3485,7 @@ impl Engine {
     /// committed and readable, and a missing chunk only costs the query its
     /// index (it falls back to the exact scan).
     pub(crate) async fn populate_import_indexes(&self, table: &str, segments: &[u32], ts: u64) {
-        let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
-            return;
-        };
-        let Ok(indexes) = self.storage.catalog.indexes_of_table(&qualified) else {
+        let Some((qualified, meta, indexes)) = self.qualified_table_meta_and_indexes(table) else {
             return;
         };
         if indexes.is_empty() || segments.is_empty() {
@@ -3736,13 +3844,7 @@ impl Engine {
         index_id: u64,
         ts: Option<u64>,
     ) -> Result<()> {
-        let key = self.table_key(table);
-        let shared = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|entry| entry.text.get(&index_id).cloned());
+        let shared = self.shared_text_index(table, index_id);
         if let Some(shared) = shared {
             // Files and record together, or a build in between sees the chunks
             // without the record and writes over them (`with_text_dir_gate`).
@@ -3907,13 +4009,7 @@ impl Engine {
         index_id: u64,
         ts: Option<u64>,
     ) {
-        let key = self.table_key(table);
-        let shared = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|entry| entry.text.get(&index_id).cloned());
+        let shared = self.shared_text_index(table, index_id);
         let Some(shared) = shared else {
             return;
         };
@@ -4397,21 +4493,12 @@ impl Engine {
                     entries.sort_by(|a, b| a.0.order(&b.0));
                     // The chunk id comes from the catalog's counter
                     // (`GetAndSetNextChunkID`), never from a count of files.
-                    let Ok(next) = self.storage.catalog.take_next_chunk_id(
-                        &set.db_id,
-                        &set.table_id,
-                        index_id,
-                        segment as u32,
-                    ) else {
+                    let Some((next, path)) =
+                        self.next_index_chunk_path(table, index_id, segment as u32)
+                    else {
                         all_written = false;
                         continue;
                     };
-                    let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-                    if storage::format::create_dir_all_synced(&seg_dir).is_err() {
-                        all_written = false;
-                        continue;
-                    }
-                    let path = seg_dir.join(format!("chunk_{next}.idx"));
                     if storage::secondary_segment::write_secondary_segment_typed(
                         &path, tail_kind, &entries,
                     )
@@ -4632,11 +4719,7 @@ impl Engine {
                         .sum::<usize>()
                     + e.ivf_mem
                         .values()
-                        .map(|rows| {
-                            rows.first()
-                                .map(|(_, v)| rows.len() * v.len() * std::mem::size_of::<f32>())
-                                .unwrap_or(0)
-                        })
+                        .map(|rows| ivf_rows_bytes(rows))
                         .sum::<usize>()
                     // §9.2's mem index is rows the spill ledger has to see: it
                     // holds `id + vector` per pending row until a dump folds them
@@ -4916,19 +4999,7 @@ impl Engine {
         let mut meta: Vec<(u64, usize)> = Vec::new();
         let mut all_written = !grouped.is_empty();
         for (segment, keys) in grouped.into_iter() {
-            let entries: Vec<(LowCardKey, Vec<u32>)> = keys
-                .into_iter()
-                .filter_map(|(raw, mut offsets)| {
-                    let key = if kind == KeyKind::Bytes {
-                        LowCardKey::Bytes(raw)
-                    } else {
-                        LowCardKey::Fixed(Key::from_ordered_bytes(kind, &raw)?)
-                    };
-                    offsets.sort_unstable();
-                    offsets.dedup();
-                    Some((key, offsets))
-                })
-                .collect();
+            let entries: Vec<(LowCardKey, Vec<u32>)> = lowcard_entries(keys, kind);
             if entries.is_empty() {
                 // A grouped segment always has keys, so empty entries means
                 // every key failed to decode for `kind`. No chunk covers these
@@ -4937,21 +5008,11 @@ impl Engine {
                 all_written = false;
                 continue;
             }
-            let Ok(next) = self.storage.catalog.take_next_chunk_id(
-                &set.db_id,
-                &set.table_id,
-                index_id,
-                segment as u32,
-            ) else {
+            let Some((next, path)) = self.next_index_chunk_path(table, index_id, segment as u32)
+            else {
                 all_written = false;
                 continue;
             };
-            let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
-                all_written = false;
-                continue;
-            }
-            let path = seg_dir.join(format!("chunk_{next}.idx"));
             if write_lowcard_segment_typed(&path, &entries).is_err() {
                 all_written = false;
                 continue;
@@ -5086,11 +5147,7 @@ impl Engine {
                 .and_then(|entry| entry.secondary.declared_types.get(&index_id).cloned())
         };
         registered
-            .or_else(|| {
-                let schema = self.table_schema(table).ok()?;
-                let ci = schema.iter().position(|c| c == column)?;
-                self.column_types(table).ok()?.get(ci).cloned()
-            })
+            .or_else(|| self.column_type_of_named(table, column))
             .unwrap_or_default()
     }
 
@@ -5374,20 +5431,9 @@ impl Engine {
             pairs.sort_by(|a, b| a.0.order(&b.0).then(a.1.cmp(&b.1)));
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
-            let set = self.index_segment_set(table);
-            let Ok(next) = self.storage.catalog.take_next_chunk_id(
-                &set.db_id,
-                &set.table_id,
-                index_id,
-                segment,
-            ) else {
+            let Some((next, path)) = self.next_index_chunk_path(table, index_id, segment) else {
                 continue;
             };
-            let seg_dir = self.index_segment_dir(table, index_id, segment);
-            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
-                continue;
-            }
-            let path = seg_dir.join(format!("chunk_{next}.idx"));
             if write_secondary_segment_typed(&path, kind, &pairs).is_err() {
                 continue;
             }
@@ -5560,35 +5606,12 @@ impl Engine {
             if grouped.is_empty() {
                 continue;
             }
-            let entries: Vec<(LowCardKey, Vec<u32>)> = grouped
-                .into_iter()
-                .filter_map(|(raw, mut offsets)| {
-                    let key = if kind == KeyKind::Bytes {
-                        LowCardKey::Bytes(raw)
-                    } else {
-                        LowCardKey::Fixed(Key::from_ordered_bytes(kind, &raw)?)
-                    };
-                    offsets.sort_unstable();
-                    offsets.dedup();
-                    Some((key, offsets))
-                })
-                .collect();
+            let entries: Vec<(LowCardKey, Vec<u32>)> = lowcard_entries(grouped, kind);
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
-            let set = self.index_segment_set(table);
-            let Ok(next) = self.storage.catalog.take_next_chunk_id(
-                &set.db_id,
-                &set.table_id,
-                index_id,
-                segment,
-            ) else {
+            let Some((next, path)) = self.next_index_chunk_path(table, index_id, segment) else {
                 continue;
             };
-            let seg_dir = self.index_segment_dir(table, index_id, segment);
-            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
-                continue;
-            }
-            let path = seg_dir.join(format!("chunk_{next}.idx"));
             if write_lowcard_segment_typed(&path, &entries).is_err() {
                 continue;
             }
@@ -5644,15 +5667,9 @@ impl Engine {
         table: &str,
         index_id: u64,
     ) -> Result<Option<std::path::PathBuf>> {
-        let qualified = self.qualified_table(table);
-        let Some(meta) = self.table_meta_lookup(&qualified)? else {
-            return Ok(None);
-        };
-        let db_id = self.database_id_of(&qualified);
-        Ok(Some(self.blocks_root().join(format!(
-            "db_{db_id}/tbl_{}/idx_{index_id}/stale_postings",
-            meta.id
-        ))))
+        Ok(self
+            .table_blocks_dir(table)?
+            .map(|dir| dir.join(format!("idx_{index_id}/stale_postings"))))
     }
 
     /// Ensures one stale marker object exists. A marker is a tiny immutable
@@ -6795,12 +6812,7 @@ impl Engine {
                 .ok()
                 .and_then(|list| list.into_iter().find(|im| im.id == index_id))
                 .and_then(|im| {
-                    let width = self
-                        .table_schema(table)
-                        .ok()
-                        .and_then(|s| s.iter().position(|c| c == &im.column))
-                        .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
-                        .map(|ty| sparse_idx_width(&ty))?;
+                    let width = self.sparse_width_of_named(table, &im.column)?;
                     Some((im.column, width))
                 })
             {
@@ -7671,11 +7683,7 @@ impl Engine {
             return tables
                 .get(&tkey)
                 .and_then(|entry| entry.ivf_mem.get(&index_id))
-                .map(|rows| {
-                    rows.first()
-                        .map(|(_, v)| rows.len() * v.len() * std::mem::size_of::<f32>())
-                        .unwrap_or(0)
-                })
+                .map(|rows| ivf_rows_bytes(rows))
                 .unwrap_or(0);
         }
         // The handles are cloned out before any index lock is taken: holding a
@@ -8143,8 +8151,9 @@ impl Engine {
         }
         let tkey = self.table_key(table);
         let tables = self.tables.lock().unwrap();
-        let Some(entry) = tables.get(&tkey) else {
-            return Vec::new();
+        let entry = match tables.get(&tkey) {
+            Some(entry) => entry,
+            None => return Vec::new(),
         };
         entry
             .secondary

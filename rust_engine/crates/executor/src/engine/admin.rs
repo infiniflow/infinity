@@ -514,12 +514,7 @@ impl Engine {
                     // seal encodes the image the chunk has to be
                     // (`BMPHandler::SaveToPtr`), and `publish_index_chunks`
                     // writes exactly that.
-                    let width = self
-                        .table_schema(table)
-                        .ok()
-                        .and_then(|s| s.iter().position(|c| c == &im.column))
-                        .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
-                        .map(|ty| crate::sparse_idx_width(&ty));
+                    let width = self.sparse_width_of_named(table, &im.column);
                     if let Some(width) = width {
                         let _ = self.sparse_index_by_id(table, &im.column, im.id, width);
                     }
@@ -594,11 +589,7 @@ impl Engine {
     /// restart takes, and a failure there is not fatal - the query falls back
     /// to the exact scan.
     async fn rebuild_compacted_spann(&self, table: &str, ts: u64) {
-        let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
-            return;
-        };
-        let Ok(indexes) = self.storage.catalog.indexes_of_table(&qualified) else {
+        let Some((_, meta, indexes)) = self.qualified_table_meta_and_indexes(table) else {
             return;
         };
         for im in indexes
@@ -1175,11 +1166,7 @@ impl Engine {
         rows: usize,
         sources: &[u32],
     ) -> Result<storage::WalCmd> {
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let meta = self.table_meta(table)?;
         let (db_name, table_name) = split_table_name(table);
         let mut indexes: Vec<(u64, String)> = self
             .storage

@@ -89,3 +89,32 @@ pub fn option_value(
 #[cfg(test)]
 #[path = "mod_tests_ut.rs"]
 mod tests;
+
+/// Sums duplicate adjacent terms of an already term-sorted sparse query.
+pub fn merge_adjacent_terms<T: Copy + PartialEq>(query: &[(T, f32)]) -> Vec<(T, f32)> {
+    let mut merged: Vec<(T, f32)> = Vec::with_capacity(query.len());
+    for &(term, value) in query {
+        match merged.last_mut() {
+            Some(last) if last.0 == term => last.1 += value,
+            _ => merged.push((term, value)),
+        }
+    }
+    merged
+}
+
+/// Keeps the largest `topk` entries of a min-heap of `Reverse<T>`.
+pub fn push_topk<T: Ord>(
+    best: &mut std::collections::BinaryHeap<std::cmp::Reverse<T>>,
+    entry: T,
+    topk: usize,
+) {
+    if best.len() < topk {
+        best.push(std::cmp::Reverse(entry));
+    } else if let Some(worst) = best.peek() {
+        if entry > worst.0 {
+            if let Some(mut top) = best.peek_mut() {
+                *top = std::cmp::Reverse(entry);
+            }
+        }
+    }
+}

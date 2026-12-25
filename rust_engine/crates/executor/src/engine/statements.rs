@@ -2744,16 +2744,6 @@ fn collect_masked_live_rows(
 type HnswSegmentMap =
     std::collections::BTreeMap<u32, Vec<Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>>>;
 
-fn indexed_cmp_axis(expr: &Expr) -> Option<(usize, parser::CmpOp, &Value)> {
-    match expr {
-        Expr::Cmp(a, op, b) => match (&**a, &**b) {
-            (Expr::Column(pos), Expr::Literal(value)) => Some((*pos, *op, value)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn intersect_indexed_rows(
     left: (Option<Vec<u64>>, bool),
     right: (Option<Vec<u64>>, bool),
@@ -4050,6 +4040,30 @@ macro_rules! store_index_fn {
 store_index_fn!(store_multivector_index, mv, MultiVectorIndex);
 store_index_fn!(store_sparse_index, sparse, SparseIndex);
 
+type CatalogTableRecord = (String, Vec<String>, Vec<u8>);
+
+fn search_hidden_names() -> Vec<String> {
+    planner::SEARCH_HIDDEN_NAMES
+        .iter()
+        .map(|x| x.to_string())
+        .collect()
+}
+
+fn insert_multivector_cell(
+    index: &mut MultiVectorIndex,
+    seq: u64,
+    cells: &[Value],
+    ci: usize,
+    dims: usize,
+) {
+    let Some(text) = multivector_cell_text(cells.get(ci)) else {
+        return;
+    };
+    if let Some(doc) = parse_multivector_doc(&text, dims) {
+        index.insert(seq, doc);
+    }
+}
+
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
     /// and survive a reopen only if a checkpoint ran after they committed.
@@ -4692,7 +4706,7 @@ impl Engine {
         schema: &[String],
         expr: &Expr,
     ) -> (Option<Vec<u64>>, bool) {
-        if let Some((pos, op, value)) = indexed_cmp_axis(expr) {
+        if let Some((pos, op, value)) = crate::blocks::column::column_expr_axis(expr) {
             return self.indexed_axis_rows(table, schema, pos, op, value);
         }
         // `a >= lo AND a < hi` (either order, either bound): one interval read
@@ -4700,9 +4714,10 @@ impl Engine {
         let Expr::And(left, right) = expr else {
             return (None, false);
         };
-        if let (Some((lpos, lop, lvalue)), Some((rpos, rop, rvalue))) =
-            (indexed_cmp_axis(left), indexed_cmp_axis(right))
-        {
+        if let (Some((lpos, lop, lvalue)), Some((rpos, rop, rvalue))) = (
+            crate::blocks::column::column_expr_axis(left),
+            crate::blocks::column::column_expr_axis(right),
+        ) {
             if lpos == rpos {
                 if let Some(column) = schema.get(lpos) {
                     let (lo, hi, exclusive) =
@@ -6307,6 +6322,13 @@ impl Engine {
     /// The caller that also maintains the decoded-row cache passes a closure
     /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
     /// same text a second time (`append_row_cache` used to).
+    fn publish_row_context(&self, table: &str) -> (Vec<Option<String>>, Vec<String>) {
+        (
+            self.table_defaults(table).unwrap_or_default(),
+            self.column_types(table).unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn publish_encoded_rows_with<T, F>(
         &self,
         table: &str,
@@ -6317,8 +6339,7 @@ impl Engine {
         T: AsRef<[u8]>,
         F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
     {
-        let defaults = self.table_defaults(table).unwrap_or_default();
-        let types = self.column_types(table).unwrap_or_default();
+        let (defaults, types) = self.publish_row_context(table);
         self.publish_chunks(
             table,
             rows.len(),
@@ -6358,8 +6379,7 @@ impl Engine {
     where
         F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
     {
-        let defaults = self.table_defaults(table).unwrap_or_default();
-        let types = self.column_types(table).unwrap_or_default();
+        let (defaults, types) = self.publish_row_context(table);
         let len = rows.len().min(rendered.len());
         self.publish_chunks(table, len, seq_at, also, |k| {
             let (row, ren) = (&rows[k], &rendered[k]);
@@ -6386,20 +6406,26 @@ impl Engine {
     }
 
     /// The `(db_id, table_id, table_key)` of a table from its catalog key.
-    pub(crate) fn table_ident(&self, table: &str) -> Result<Option<(String, String, String)>> {
+    pub(crate) fn catalog_table_record(&self, table: &str) -> Result<Option<CatalogTableRecord>> {
         let bare = table.rsplit('.').next().unwrap_or(table);
         for (k, v) in self.storage.catalog.store().scan_prefix(b"catalog|tbl|")? {
             let key = String::from_utf8_lossy(&k).into_owned();
-            let parts: Vec<&str> = key.split('|').collect();
+            let parts: Vec<String> = key.split('|').map(str::to_string).collect();
             if parts.len() >= 5 && parts[3] == bare {
-                return Ok(Some((
-                    parts[2].to_string(),
-                    String::from_utf8_lossy(&v).into_owned(),
-                    key,
-                )));
+                return Ok(Some((key, parts, v)));
             }
         }
         Ok(None)
+    }
+
+    pub(crate) fn table_ident(&self, table: &str) -> Result<Option<(String, String, String)>> {
+        Ok(self.catalog_table_record(table)?.map(|(key, parts, v)| {
+            (
+                parts[2].clone(),
+                String::from_utf8_lossy(&v).into_owned(),
+                key,
+            )
+        }))
     }
 
     /// The table's own catalog key (`catalog|tbl|{db_id}|{name}|{ts}`), which
@@ -8854,20 +8880,12 @@ impl Engine {
         {
             let indexes = self.storage.catalog.indexes_of_table(table)?;
             let types = self.column_types(table)?;
-            for im in indexes {
-                if !im.index_type.eq_ignore_ascii_case("HNSW") {
-                    continue;
-                }
-                let Some(ci) = schema.iter().position(|c| c == &im.column) else {
-                    continue;
-                };
-                let Some(dims) = types.get(ci).and_then(|t| type_dim(t)) else {
-                    continue;
-                };
-                let options = crate::blocks::index_chunk::HnswOptions::from_options(&im.options);
-                entry.hnsw_options.insert(im.id, (dims, options));
+            for (id, dims, options) in
+                crate::engine::dml::hnsw_index_specs(&schema, &types, indexes)
+            {
+                entry.hnsw_options.insert(id, (dims, options));
                 for (segment, _) in &segments {
-                    entry.hnsw_mem.entry((im.id, *segment)).or_insert_with(|| {
+                    entry.hnsw_mem.entry((id, *segment)).or_insert_with(|| {
                         Arc::new(tokio::sync::Mutex::new(
                             crate::hnsw_mem::HnswIndexInMem::new_with(dims, &options, *segment),
                         ))
@@ -8996,20 +9014,9 @@ impl Engine {
         let tkey = self.table_key(table);
         let cached = {
             let tables = self.tables.lock().unwrap();
-            tables.get(&tkey).and_then(|entry| {
-                entry
-                    .text
-                    .get(&index_id)
-                    .filter(|_| {
-                        entry
-                            .text_built
-                            .get(&index_id)
-                            .is_some_and(|(built_epoch, built_ts)| {
-                                *built_epoch == entry.text_epoch && *built_ts >= entry.text_min_ts
-                            })
-                    })
-                    .cloned()
-            })
+            tables
+                .get(&tkey)
+                .and_then(|entry| entry.built_text_index(index_id))
         };
         cached.ok_or_else(|| {
             // `Storage` rather than `Invalid`: the statement is well formed and
@@ -9493,21 +9500,7 @@ impl Engine {
                 // layout that bump retired, and one built before the last
                 // visible compaction read the source segments: both name row
                 // ids nothing owns any more.
-                Some(entry) => (
-                    entry
-                        .text
-                        .get(&index_id)
-                        .filter(|_| {
-                            entry.text_built.get(&index_id).is_some_and(
-                                |(built_epoch, built_ts)| {
-                                    *built_epoch == entry.text_epoch
-                                        && *built_ts >= entry.text_min_ts
-                                },
-                            )
-                        })
-                        .cloned(),
-                    entry.text_epoch,
-                ),
+                Some(entry) => (entry.built_text_index(index_id), entry.text_epoch),
                 None => (None, 0),
             }
         };
@@ -10561,12 +10554,7 @@ impl Engine {
             .await?
             .1
         {
-            let Some(text) = multivector_cell_text(cells.get(ci)) else {
-                continue;
-            };
-            if let Some(doc) = parse_multivector_doc(&text, dims) {
-                index.insert(seq as u64, doc);
-            }
+            insert_multivector_cell(index, seq as u64, &cells, ci, dims);
         }
         Ok(())
     }
@@ -10664,12 +10652,7 @@ impl Engine {
             if seq < docs {
                 continue;
             }
-            let Some(text) = multivector_cell_text(cells.get(ci)) else {
-                continue;
-            };
-            if let Some(doc) = parse_multivector_doc(&text, dims) {
-                index.insert(seq as u64, doc);
-            }
+            insert_multivector_cell(index, seq as u64, &cells, ci, dims);
         }
         Ok(())
     }
@@ -13720,6 +13703,22 @@ impl Engine {
         self.materialize_ranked_rows(table, schema, columns, scored, None, true)
     }
 
+    fn project_and_layout_search_row(
+        row: Vec<Value>,
+        columns: &[String],
+        schema: &[String],
+        seq: usize,
+        score: f64,
+        trace: f64,
+        descending: bool,
+    ) -> Result<Vec<Value>> {
+        materialization::reserve_row(&row)?;
+        materialization::reserve_elements::<Value>(columns.len())?;
+        let mut row = Self::project_search_row(row, columns, schema);
+        Self::layout_search_row(&mut row, columns, seq, score, trace, descending);
+        Ok(row)
+    }
+
     fn materialize_ranked_rows(
         &self,
         table: &str,
@@ -13747,11 +13746,9 @@ impl Engine {
                 None if skip_missing => continue,
                 None => Vec::new(),
             };
-            materialization::reserve_row(&row)?;
-            materialization::reserve_elements::<Value>(columns.len())?;
-            let mut row = Self::project_search_row(row, columns, schema);
-            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
-            out.push(row);
+            out.push(Self::project_and_layout_search_row(
+                row, columns, schema, seq, score, 0.0, true,
+            )?);
         }
         Ok(out)
     }
@@ -13769,6 +13766,29 @@ impl Engine {
             indexes.push((*boost, self.cached_text_index_for(table, &name).await?));
         }
         Ok(indexes)
+    }
+
+    async fn text_search_scope(
+        &self,
+        table: &str,
+        schema: &[String],
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
+        field_specs: &[(usize, f64, TextTokenizer)],
+    ) -> Result<(
+        Arc<common::RowBitmap>,
+        Option<wand::DocFilter>,
+        Vec<(f64, SharedTextIndex)>,
+    )> {
+        let dead = self.tombstone_set(table)?;
+        let filter = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
+        let indexes = self
+            .load_field_text_indexes(table, schema, field_specs)
+            .await?;
+        Ok((dead, filter, indexes))
     }
 
     async fn try_text_wand_search(
@@ -13793,12 +13813,15 @@ impl Engine {
         // The one `await` of this branch, taken **before** any index guard: the
         // guards below are `RwLockReadGuard`s (not `Send`), so an `.await` after
         // them would make this future non-`Send`.
-        let dead = self.tombstone_set(table)?;
-        let filter = self
-            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
-            .await?;
-        let indexes = self
-            .load_field_text_indexes(table, schema, &parsed.field_specs)
+        let (dead, filter, indexes) = self
+            .text_search_scope(
+                table,
+                schema,
+                pred,
+                in_filter,
+                opt_filter,
+                &parsed.field_specs,
+            )
             .await?;
         let held =
             super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
@@ -13929,12 +13952,15 @@ impl Engine {
         } = *args;
         let query_terms = unique_query_terms(&parsed.units);
         // Deleted rows keep contributing to the corpus statistics but never rank.
-        let dead = self.tombstone_set(table)?;
-        let filter = self
-            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
-            .await?;
-        let indexes = self
-            .load_field_text_indexes(table, schema, &parsed.field_specs)
+        let (dead, filter, indexes) = self
+            .text_search_scope(
+                table,
+                schema,
+                pred,
+                in_filter,
+                opt_filter,
+                &parsed.field_specs,
+            )
             .await?;
         let rank_scores = self
             .rank_feature_scores(table, schema, &parsed.rank_features)
@@ -14722,10 +14748,7 @@ impl Engine {
         pred: Option<&Expr>,
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        let hidden: Vec<String> = planner::SEARCH_HIDDEN_NAMES
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
+        let hidden = search_hidden_names();
         // A `FUSION(…)` tail always routes through the fusion operator, even
         // when it has a single child (e.g. `FUSION('match_tensor', …)` re-ranks
         // the one sub-search's candidates).
@@ -15292,11 +15315,15 @@ impl Engine {
             let Some(row) = by_id.remove(&(seq as usize)) else {
                 continue;
             };
-            materialization::reserve_row(&row)?;
-            materialization::reserve_elements::<Value>(columns.len())?;
-            let mut row = Self::project_search_row(row, columns, schema);
-            Self::layout_search_row(&mut row, columns, seq as usize, score, -score, true);
-            out.push(row);
+            out.push(Self::project_and_layout_search_row(
+                row,
+                columns,
+                schema,
+                seq as usize,
+                score,
+                -score,
+                true,
+            )?);
         }
         Ok(out)
     }
@@ -16403,10 +16430,7 @@ impl Engine {
         pred: Option<&Expr>,
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        let hidden: Vec<String> = planner::SEARCH_HIDDEN_NAMES
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
+        let hidden = search_hidden_names();
         let is_sparse = m.kind.eq_ignore_ascii_case("SPARSE");
         let is_tensor = m.kind.eq_ignore_ascii_case("TENSOR");
         if let Some(out) = self
@@ -16877,19 +16901,9 @@ impl Engine {
         // The blocks are the table when a mirror exists and nothing has touched
         // it since it was written; counted from the same `version` files a scan
         // reads (an incremental counter misses an UPDATE's re-inserted rows).
-        if !dirty && self.has_block_mirror(&name) {
-            let rows = self.block_visible_row_count(&name)?;
-            self.tables
-                .lock()
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .live_rows = Some(rows);
-            return Ok(rows);
-        }
-        // A table the block format covers is counted from the blocks: they are
-        // the only row copy there is.
-        if self.has_block_layout(&name) {
+        // A table the block format covers is counted from the blocks: they
+        // are the only row copy there is.
+        if (!dirty && self.has_block_mirror(&name)) || self.has_block_layout(&name) {
             let rows = self.block_visible_row_count(&name)?;
             self.tables
                 .lock()

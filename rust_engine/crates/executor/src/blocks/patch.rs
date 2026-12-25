@@ -311,8 +311,9 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Where `table`'s persisted patch replay floor lives (next to its blocks).
-    fn patch_floor_path(&self, table: &str) -> Result<Option<PathBuf>> {
+    /// The table's directory under the blocks root, or `None` if the catalog
+    /// has no record for it.
+    pub(crate) fn table_blocks_dir(&self, table: &str) -> Result<Option<PathBuf>> {
         let qualified = self.qualified_table(table);
         let Some(meta) = self.table_meta_lookup(&qualified)? else {
             return Ok(None);
@@ -320,9 +321,15 @@ impl Engine {
         let db_id = self.database_id_of(&qualified);
         Ok(Some(
             self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join("patch_floor"),
+                .join(format!("db_{db_id}/tbl_{}", meta.id)),
         ))
+    }
+
+    /// Where `table`'s persisted patch replay floor lives (next to its blocks).
+    fn patch_floor_path(&self, table: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .table_blocks_dir(table)?
+            .map(|dir| dir.join("patch_floor")))
     }
 
     /// Loads the persisted replay-floor cap for one table (recovery) and
@@ -414,16 +421,9 @@ impl Engine {
     /// is read-only for upgrade compatibility; new checkpoints write only
     /// per-block revision files beside the blocks they rewrite.
     fn legacy_row_revisions_path(&self, table: &str) -> Result<Option<PathBuf>> {
-        let qualified = self.qualified_table(table);
-        let Some(meta) = self.table_meta_lookup(&qualified)? else {
-            return Ok(None);
-        };
-        let db_id = self.database_id_of(&qualified);
-        Ok(Some(
-            self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join(ROW_REVISIONS_FILE),
-        ))
+        Ok(self
+            .table_blocks_dir(table)?
+            .map(|dir| dir.join(ROW_REVISIONS_FILE)))
     }
 
     /// Parse the 16-byte `(row_id, revision)` records from a revision sidecar.

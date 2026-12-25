@@ -71,6 +71,21 @@ impl TimeT {
     }
 }
 
+/// Parses the `HH:MM` prefix and seconds of a `HH:MM:SS` time, optionally
+/// allowing a fractional suffix after the seconds field.
+pub fn parse_hms_components(text: &str, allow_fraction: bool) -> Option<(i32, i32, i32)> {
+    let mut parts = text.trim().split(':');
+    let hour: i32 = parts.next()?.trim().parse().ok()?;
+    let minute: i32 = parts.next()?.trim().parse().ok()?;
+    let seconds_text = parts.next()?.trim();
+    let second: i32 = if allow_fraction {
+        seconds_text.split('.').next()?.parse().ok()?
+    } else {
+        seconds_text.parse().ok()?
+    };
+    Some((hour, minute, second))
+}
+
 /// C++: `DateTimeT`: a date and a time of day.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DateTimeT {

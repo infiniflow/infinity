@@ -324,9 +324,7 @@ fn column_array(type_text: &str, cells: &[Option<String>]) -> ArrayRef {
 
 /// `[a,b,c]` -> its top-level tokens.
 fn list_tokens(text: &str) -> Vec<String> {
-    let t = text.trim();
-    let inner = t.strip_prefix('[').unwrap_or(t);
-    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    let inner = crate::engine::state::bracket_inner(text);
     if inner.trim().is_empty() {
         Vec::new()
     } else {

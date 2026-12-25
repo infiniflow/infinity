@@ -451,11 +451,14 @@ impl<'a> Chunk<'a> {
         let mut lo = 0usize;
         let mut hi = count;
         while lo < hi {
-            let mid = (lo + hi) / 2;
-            match read(mid).cmp(&key) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return Some(mid),
+            let mid = lo + (hi - lo) / 2;
+            let ord = read(mid).cmp(&key);
+            if ord == std::cmp::Ordering::Less {
+                lo = mid + 1;
+            } else if ord == std::cmp::Ordering::Greater {
+                hi = mid;
+            } else {
+                return Some(mid);
             }
         }
         None

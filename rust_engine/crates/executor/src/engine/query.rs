@@ -1773,14 +1773,7 @@ impl Engine {
             let y = &values[k][b];
             // Row-path rule: NULL before non-NULL; incomparable pairs compare
             // as text.
-            let ord = match (x, y) {
-                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-                (Value::Null, _) => std::cmp::Ordering::Less,
-                (_, Value::Null) => std::cmp::Ordering::Greater,
-                _ => x
-                    .partial_cmp_value(y)
-                    .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
-            };
+            let ord = crate::engine::state::compare_values(x, y);
             if ord != std::cmp::Ordering::Equal {
                 return if *asc { ord } else { ord.reverse() };
             }
@@ -2060,9 +2053,7 @@ impl Engine {
                     self.txn.wait_bottom_progress(before).await;
                     continue;
                 }
-                Err(Error::TxnConflictNoRetry(reason)) => {
-                    return Err(Error::TxnConflictNoRetry(reason))
-                }
+                Err(error @ Error::TxnConflictNoRetry(_)) => return Err(error),
                 other => return other,
             }
         }

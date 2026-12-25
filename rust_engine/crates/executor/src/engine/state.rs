@@ -322,12 +322,17 @@ pub(crate) fn brace_array_elems(cell: &str) -> Option<Vec<String>> {
     )
 }
 
+/// Strips surrounding `[...]` delimiters from a trimmed array literal.
+pub(crate) fn bracket_inner(text: &str) -> &str {
+    let t = text.trim();
+    let inner = t.strip_prefix('[').unwrap_or(t);
+    inner.strip_suffix(']').unwrap_or(inner)
+}
+
 /// The innermost numeric groups of an array literal, in order, each as its list
 /// of element tokens. A flat literal yields a single group.
 pub(crate) fn innermost_groups(text: &str) -> Vec<Vec<String>> {
-    let t = text.trim();
-    let inner = t.strip_prefix('[').unwrap_or(t);
-    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    let inner = bracket_inner(text);
     if inner.trim().is_empty() {
         return Vec::new();
     }
@@ -728,9 +733,33 @@ fn direct_column_from_literals(
 ) -> Option<storage::wal::block::BlockColumn> {
     use storage::wal::ddl_def::LogicalType as RefType;
     match declared.logical_type {
-        RefType::Sparse => sparse_column(cells, declared),
+        RefType::Sparse => sparse_column(declared, cells),
         _ => tensor_column(cells, declared),
     }
+}
+
+fn fill_direct_columns<T, F>(
+    rows: &[T],
+    declared: &[storage::wal::ddl_def::DataType],
+    direct: &[bool],
+    adapted: &mut [Option<storage::wal::block::BlockColumn>],
+    mut literal_of: F,
+) -> Option<()>
+where
+    F: FnMut(&T, usize) -> Option<Literal>,
+{
+    for i in 0..declared.len() {
+        if !direct[i] {
+            continue;
+        }
+        let literals: Vec<Literal> = rows
+            .iter()
+            .map(|row| literal_of(row, i))
+            .collect::<Option<Vec<_>>>()?;
+        let cells: Vec<&Literal> = literals.iter().collect();
+        adapted[i] = Some(direct_column_from_literals(&cells, &declared[i])?);
+    }
+    Some(())
 }
 
 pub(crate) fn typed_append_block(
@@ -754,13 +783,9 @@ pub(crate) fn typed_append_block(
             |row, i| Some(row[i].clone()),
         )?;
     }
-    for i in 0..types.len() {
-        if !direct[i] {
-            continue;
-        }
-        let cells: Vec<&Literal> = rows.iter().map(|row| &row[i]).collect();
-        adapted[i] = Some(direct_column_from_literals(&cells, &declared[i])?);
-    }
+    fill_direct_columns(rows, &declared, &direct, &mut adapted, |row, i| {
+        Some(row[i].clone())
+    })?;
     adapted.into_iter().collect()
 }
 
@@ -858,17 +883,9 @@ pub(crate) fn typed_append_block_values(
             |row, i| Some(value_to_literal(row[i].clone())),
         )?;
     }
-    for i in 0..types.len() {
-        if !direct[i] {
-            continue;
-        }
-        let literals: Vec<Literal> = rows
-            .iter()
-            .map(|row| value_to_literal(row[i].clone()))
-            .collect();
-        let cells: Vec<&Literal> = literals.iter().collect();
-        adapted[i] = Some(direct_column_from_literals(&cells, &declared[i])?);
-    }
+    fill_direct_columns(rows, &declared, &direct, &mut adapted, |row, i| {
+        Some(value_to_literal(row[i].clone()))
+    })?;
     for i in 0..types.len() {
         if !embedding(i) {
             continue;
@@ -954,14 +971,7 @@ pub(crate) fn tensor_column(
     if dim == 0 {
         return None;
     }
-    let mut values = Vec::with_capacity(cells.len());
-    let mut nulls = Vec::new();
-    for (row, cell) in cells.iter().enumerate() {
-        if matches!(cell, Literal::Null) {
-            nulls.push(row as u32);
-            values.push(None);
-            continue;
-        }
+    let (values, nulls) = crate::engine::types::collect_nullable_cells(cells, |cell| {
         let numbers = literal_numbers(cell)?;
         if numbers.len() % dim != 0 {
             return None;
@@ -970,8 +980,8 @@ pub(crate) fn tensor_column(
             .iter()
             .flat_map(|x| (*x as f32).to_le_bytes())
             .collect();
-        values.push(Some((u16::try_from(numbers.len() / dim).ok()?, raw)));
-    }
+        Some((u16::try_from(numbers.len() / dim).ok()?, raw))
+    })?;
     let mut column = BlockColumn::new(data_type.clone(), ColumnValues::tensors(&values));
     column.nulls = nulls;
     Some(column)
@@ -7164,6 +7174,21 @@ impl Default for TableEntry {
 }
 
 impl TableEntry {
+    /// The cached full-text index for one record, if it still describes the
+    /// visible layout (`built_epoch == text_epoch`, built at/after `text_min_ts`).
+    pub(crate) fn built_text_index(&self, index_id: u64) -> Option<SharedTextIndex> {
+        self.text
+            .get(&index_id)
+            .filter(|_| {
+                self.text_built
+                    .get(&index_id)
+                    .is_some_and(|(built_epoch, built_ts)| {
+                        *built_epoch == self.text_epoch && *built_ts >= self.text_min_ts
+                    })
+            })
+            .cloned()
+    }
+
     /// An `IMPORT` is staging rows into this table (see
     /// [`TableEntry::staging_imports`]).
     ///
@@ -11153,10 +11178,7 @@ pub(crate) fn temporal_key(declared: &str, text: &str) -> Option<i64> {
 
 /// `HH:MM:SS[.ffffff]` -> seconds since midnight, the `TimeT` value.
 pub(crate) fn seconds_since_midnight(text: &str) -> Option<i32> {
-    let mut parts = text.trim().split(':');
-    let hour: i32 = parts.next()?.trim().parse().ok()?;
-    let minute: i32 = parts.next()?.trim().parse().ok()?;
-    let second: i32 = parts.next()?.trim().split('.').next()?.parse().ok()?;
+    let (hour, minute, second) = ::common::types::parse_hms_components(text, true)?;
     if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
         return None;
     }
@@ -11189,48 +11211,39 @@ pub(crate) fn bound_key(
             Value::Int(i) => Some(Key::I64(*i)),
             _ => None,
         },
-        _ => bound_key_other(kind, declared, value),
-    }
-}
-
-fn bound_key_other(
-    kind: storage::secondary_segment::KeyKind,
-    declared: &str,
-    value: &Value,
-) -> Option<storage::secondary_segment::Key> {
-    use storage::secondary_segment::{Key, KeyKind};
-    match kind {
-        // The planner's open ends are `i64::MIN`/`i64::MAX`, and those must clamp
-        // to the *i32* limits.
-        KeyKind::I32 => temporal_bound(declared, value)
-            .map(|v| Key::I32(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
-        KeyKind::I64 => temporal_bound(declared, value).map(Key::I64),
-        KeyKind::I8 => match value {
-            Value::Int(i) => Some(Key::I8(
-                (*i).clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
-            )),
+        _ => match kind {
+            // The planner's open ends are `i64::MIN`/`i64::MAX`, and those must clamp
+            // to the *i32* limits.
+            KeyKind::I32 => temporal_bound(declared, value)
+                .map(|v| Key::I32(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
+            KeyKind::I64 => temporal_bound(declared, value).map(Key::I64),
+            KeyKind::I8 => match value {
+                Value::Int(i) => Some(Key::I8(
+                    (*i).clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
+                )),
+                _ => None,
+            },
+            KeyKind::I16 => match value {
+                Value::Int(i) => Some(Key::I16(
+                    (*i).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16,
+                )),
+                _ => None,
+            },
+            // A BOOL column is a low-cardinality chunk; an interval still has to
+            // convert.
+            KeyKind::Bool => match value {
+                Value::Int(i) => Some(Key::Bool(*i != 0)),
+                Value::Str(text) => Some(Key::Bool(matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1"
+                ))),
+                _ => None,
+            },
+            // A JSON path range is answered by the low-cardinality term array, not
+            // by an ordered-key chunk.
+            KeyKind::Bytes => None,
             _ => None,
         },
-        KeyKind::I16 => match value {
-            Value::Int(i) => Some(Key::I16(
-                (*i).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16,
-            )),
-            _ => None,
-        },
-        // A BOOL column is a low-cardinality chunk; an interval still has to
-        // convert.
-        KeyKind::Bool => match value {
-            Value::Int(i) => Some(Key::Bool(*i != 0)),
-            Value::Str(text) => Some(Key::Bool(matches!(
-                text.trim().to_ascii_lowercase().as_str(),
-                "true" | "1"
-            ))),
-            _ => None,
-        },
-        // A JSON path range is answered by the low-cardinality term array, not
-        // by an ordered-key chunk.
-        KeyKind::Bytes => None,
-        _ => None,
     }
 }
 
@@ -13775,6 +13788,17 @@ pub(crate) fn sort_rows(rows: &mut [Vec<Value>], keys: &[(expression::Expr, bool
 
 /// The ORDER BY comparison shared by the stage pipeline, `PhysicalSort` and
 /// `PhysicalTop`, so every path orders rows identically.
+pub(crate) fn compare_values(x: &Value, y: &Value) -> std::cmp::Ordering {
+    match (x, y) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Less,
+        (_, Value::Null) => std::cmp::Ordering::Greater,
+        _ => x
+            .partial_cmp_value(y)
+            .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
+    }
+}
+
 pub(crate) fn compare_rows(
     a: &[Value],
     b: &[Value],
@@ -13786,16 +13810,7 @@ pub(crate) fn compare_rows(
         let (x, y) = (&x, &y);
         // NULLs order before every non-NULL (so ASC → NULLS FIRST, and the
         // reverse below gives DESC → NULLS LAST).
-        let mut ord = match (x, y) {
-            (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-            (Value::Null, _) => std::cmp::Ordering::Less,
-            (_, Value::Null) => std::cmp::Ordering::Greater,
-            // Fall back to a textual comparison for mixed types so the order
-            // stays total (e.g. an int beside a non-numeric string).
-            _ => x
-                .partial_cmp_value(y)
-                .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
-        };
+        let mut ord = compare_values(x, y);
         if !*asc {
             ord = ord.reverse();
         }
@@ -13825,20 +13840,29 @@ pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+macro_rules! engine_bg_task_run {
+    ($engine:ident, $body:block) => {
+        fn run(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                let this = *self;
+                if let Some($engine) = this.engine.upgrade() {
+                    $body
+                }
+            })
+        }
+    };
+}
+
 impl BgTask for CleanupTask {
     fn name(&self) -> &str {
         "CleanupTask"
     }
 
-    fn run(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            if let Some(engine) = self.engine.upgrade() {
-                if let Err(error) = engine.cleanup().await {
-                    common::log_error!("background cleanup failed: {error}");
-                }
-            }
-        })
-    }
+    engine_bg_task_run!(engine, {
+        if let Err(error) = engine.cleanup().await {
+            common::log_error!("background cleanup failed: {error}");
+        }
+    });
 }
 
 impl BgTask for OptimizeTask {
@@ -13846,15 +13870,11 @@ impl BgTask for OptimizeTask {
         "OptimizeTask"
     }
 
-    fn run(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        Box::pin(async move {
-            if let Some(engine) = self.engine.upgrade() {
-                if let Err(error) = engine.optimize_indexes_async().await {
-                    common::log_error!("background optimize failed: {error}");
-                }
-            }
-        })
-    }
+    engine_bg_task_run!(engine, {
+        if let Err(error) = engine.optimize_indexes_async().await {
+            common::log_error!("background optimize failed: {error}");
+        }
+    });
 }
 
 impl BgTask for SpannRebuildTask {

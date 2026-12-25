@@ -651,13 +651,17 @@ pub struct IvfCentroid {
     pub max_points: i64,
 }
 
+impl IvfCentroid {
+    pub const DEFAULT: Self = Self {
+        num_ratio: 1.0,
+        min_points: 32,
+        max_points: 256,
+    };
+}
+
 impl Default for IvfCentroid {
     fn default() -> Self {
-        Self {
-            num_ratio: 1.0,
-            min_points: 32,
-            max_points: 256,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -929,6 +933,10 @@ impl IndexDefValue {
         self
     }
 
+    fn with_int(self, key: &str, value: i64) -> Self {
+        self.with(key, Json::Int(value))
+    }
+
     /// `IndexHnsw::Serialize()` (`index_hnsw_impl.cpp:278-290`).
     ///
     /// `lsg_config` is the reference's `LSGConfig::ToString()` text; the
@@ -1111,15 +1119,15 @@ impl IndexDefValue {
         compress_type: i64,
     ) -> Self {
         Self::base(index_type::BMP, index_name, table_name, column)
-            .with("block_size", Json::Int(block_size))
-            .with("compress_type", Json::Int(compress_type))
+            .with_int("block_size", block_size)
+            .with_int("compress_type", compress_type)
     }
 
     /// `IndexSMVE::Serialize()` (`index_smve_impl.cpp:99-104`).
     pub fn smve(index_name: &str, table_name: &str, column: &str, width: i64, topk: i64) -> Self {
         Self::base(index_type::SMVE, index_name, table_name, column)
-            .with("width", Json::Int(width))
-            .with("topk", Json::Int(topk))
+            .with_int("width", width)
+            .with_int("topk", topk)
     }
 
     /// `IndexPLAID::Serialize()` (`index_plaid_impl.cpp:133-139`).
@@ -1146,8 +1154,8 @@ impl IndexDefValue {
         pq_subspace_bits: i64,
     ) -> Self {
         Self::base(index_type::EMVB, index_name, table_name, column)
-            .with("pq_subspace_num", Json::Int(pq_subspace_num))
-            .with("pq_subspace_bits", Json::Int(pq_subspace_bits))
+            .with_int("pq_subspace_num", pq_subspace_num)
+            .with_int("pq_subspace_bits", pq_subspace_bits)
     }
 
     /// `IndexDiskAnn::Serialize()` (`index_diskann_impl.cpp:142-151`).

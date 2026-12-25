@@ -287,21 +287,21 @@ impl PgServer {
             .expect("set the pg listener non-blocking");
         let listener =
             tokio::net::TcpListener::from_std(self.listener).expect("adopt the pg listener");
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let engine = Arc::clone(&self.engine);
-            let budget = self.budget.connection();
-            let backends = self.backends.clone();
-            let autocommit_writes = self.autocommit_writes;
+        let engine = Arc::clone(&self.engine);
+        let budget = self.budget.clone();
+        let backends = self.backends.clone();
+        let autocommit_writes = self.autocommit_writes;
+        crate::http::accept_loop(listener, move |stream| {
+            let engine = Arc::clone(&engine);
+            let budget = budget.connection();
+            let backends = backends.clone();
             // Per connection, on the engine's runtime (see the HTTP front end).
             executor::scheduler().spawn_task(async move {
                 let _ =
                     connection::serve(stream, engine, budget, backends, autocommit_writes).await;
             });
-        }
+        })
+        .await;
     }
 }
 

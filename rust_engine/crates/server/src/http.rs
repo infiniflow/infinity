@@ -89,19 +89,31 @@ impl HttpServer {
             .expect("set the http listener non-blocking");
         let listener =
             tokio::net::TcpListener::from_std(self.listener).expect("adopt the http listener");
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let engine = Arc::clone(&self.engine);
-            let peer = Arc::clone(&self.peer);
+        let engine = Arc::clone(&self.engine);
+        let peer = Arc::clone(&self.peer);
+        accept_loop(listener, move |stream| {
+            let engine = Arc::clone(&engine);
+            let peer = Arc::clone(&peer);
             // Per connection, on the engine's runtime: one place owns every
             // task and its shutdown, so a connection cannot outlive it.
             executor::scheduler().spawn_task(async move {
                 let _ = handle_async(stream, engine, peer).await;
             });
-        }
+        })
+        .await;
+    }
+}
+
+pub(crate) async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    mut on_accept: impl FnMut(tokio::net::TcpStream),
+) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        on_accept(stream);
     }
 }
 
@@ -153,6 +165,10 @@ fn rows_json(columns: &[String], rows: &[Vec<String>]) -> String {
 /// Separate from `parse_json` so the route can tell "this body is not JSON"
 /// from "this JSON has no `sql` string" - `parse_json` now also fails on an
 /// unpaired surrogate, which is a malformed body rather than a missing field.
+fn table_index_parts(db: &str, table: &str, index: &str) -> Option<(String, String, String)> {
+    Some((ident(db)?, ident(table)?, ident(index)?))
+}
+
 fn sql_of(doc: Json) -> Option<String> {
     match doc {
         Json::Obj(fields) => {
@@ -193,27 +209,31 @@ impl Json {
         }
     }
     fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
+        if let Json::Str(s) = self {
+            Some(s)
+        } else {
+            None
         }
     }
     fn as_f64(&self) -> Option<f64> {
-        match self {
-            Json::Num(n) => n.parse().ok(),
-            _ => None,
+        if let Json::Num(n) = self {
+            n.parse().ok()
+        } else {
+            None
         }
     }
     fn as_arr(&self) -> Option<&[Json]> {
-        match self {
-            Json::Arr(a) => Some(a),
-            _ => None,
+        if let Json::Arr(a) = self {
+            Some(a)
+        } else {
+            None
         }
     }
     fn as_obj(&self) -> Option<&[(String, Json)]> {
-        match self {
-            Json::Obj(o) => Some(o),
-            _ => None,
+        if let Json::Obj(o) = self {
+            Some(o)
+        } else {
+            None
         }
     }
 }
@@ -2116,8 +2136,8 @@ route_table_parts_doc!(route_tables_delete, engine, parts, doc, {
             return (404, String::new());
         };
         let if_exists = match drop_option_sql(doc) {
-            Ok(v) => v,
             Err(e) => return e,
+            Ok(v) => v,
         };
         let stmt = Statement::DropTable {
             name: format!("{db}.{table}"),
@@ -2817,7 +2837,7 @@ fn index_route_params(info: &Json) -> Vec<(String, String)> {
 }
 
 route_table_index_sync!(route_alter_index, engine, db, table, index, {
-    let (Some(_db), Some(table), Some(index)) = (ident(db), ident(table), ident(index)) else {
+    let Some((_db, table, index)) = table_index_parts(db, table, index) else {
         return (404, String::new());
     };
     let full = format!("{db}.{table}");
@@ -2833,7 +2853,7 @@ route_table_index_sync!(route_alter_index, engine, db, table, index, {
 });
 
 route_table_index_doc!(route_drop_index, engine, db, table, index, doc, {
-    let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index)) else {
+    let Some((db, table, index)) = table_index_parts(db, table, index) else {
         return (404, String::new());
     };
     let drop_ignore = match drop_option_sql(doc) {

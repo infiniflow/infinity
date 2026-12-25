@@ -1067,7 +1067,7 @@ impl ColumnBounds {
     }
 }
 
-fn column_expr_axis(expr: &Expr) -> Option<(usize, CmpOp, &Value)> {
+pub(crate) fn column_expr_axis(expr: &Expr) -> Option<(usize, CmpOp, &Value)> {
     match expr {
         Expr::Cmp(a, op, b) => match (&**a, &**b) {
             (Expr::Column(pos), Expr::Literal(value)) => Some((*pos, *op, value)),

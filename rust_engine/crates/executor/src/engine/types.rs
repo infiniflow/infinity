@@ -592,9 +592,26 @@ pub(crate) fn port_logical_type(type_text: &str) -> Option<::common::LogicalType
 
 /// `SPARSE`: `(index, value)` pairs, sorted by index (the reference's default
 /// `kSort` store type), indices then values in the heap.
-pub(crate) fn sparse_column(
+pub(crate) fn collect_nullable_cells<R>(
     cells: &[&Literal],
+    mut build: impl FnMut(&Literal) -> Option<R>,
+) -> Option<(Vec<Option<R>>, Vec<u32>)> {
+    let mut values = Vec::with_capacity(cells.len());
+    let mut nulls = Vec::new();
+    for (row, cell) in cells.iter().enumerate() {
+        if matches!(cell, Literal::Null) {
+            nulls.push(row as u32);
+            values.push(None);
+            continue;
+        }
+        values.push(Some(build(cell)?));
+    }
+    Some((values, nulls))
+}
+
+pub(crate) fn sparse_column(
     data_type: &storage::wal::ddl_def::DataType,
+    cells: &[&Literal],
 ) -> Option<storage::wal::block::BlockColumn> {
     use storage::wal::block::{BlockColumn, ColumnValues};
     use storage::wal::ddl_def::TypeInfo;
@@ -608,14 +625,7 @@ pub(crate) fn sparse_column(
     };
     let index_width = storage::wal::block::element_width(*index_type)?;
     let value_width = storage::wal::block::element_width(*value_type)?;
-    let mut values = Vec::with_capacity(cells.len());
-    let mut nulls = Vec::new();
-    for (row, cell) in cells.iter().enumerate() {
-        if matches!(cell, Literal::Null) {
-            nulls.push(row as u32);
-            values.push(None);
-            continue;
-        }
+    let (values, nulls) = collect_nullable_cells(cells, |cell| {
         let mut pairs = literal_sparse_pairs(cell)?;
         pairs.sort_by_key(|(index, _)| *index);
         let mut indices = Vec::with_capacity(pairs.len() * index_width);
@@ -624,8 +634,8 @@ pub(crate) fn sparse_column(
             pack_integer(&mut indices, *index, *index_type)?;
             pack_float(&mut raw, *value, *value_type)?;
         }
-        values.push(Some((pairs.len() as i64, indices, raw)));
-    }
+        Some((pairs.len() as i64, indices, raw))
+    })?;
     let mut column = BlockColumn::new(data_type.clone(), ColumnValues::sparses(&values));
     column.nulls = nulls;
     Some(column)

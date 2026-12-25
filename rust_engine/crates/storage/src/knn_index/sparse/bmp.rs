@@ -1740,16 +1740,6 @@ fn read_packed_i32(
     Ok(out)
 }
 
-fn read_term_ids(map: &[u8], at: usize, header: &BmpHeader) -> Result<Vec<i32>, FormatError> {
-    read_packed_i32(
-        map,
-        at,
-        header.term_count,
-        header.term_bits,
-        "truncated term ids",
-    )
-}
-
 fn read_term_post_starts(
     map: &[u8],
     at: usize,
@@ -1858,16 +1848,6 @@ fn decode_post_values(
         }
     }
     Ok(post_values)
-}
-
-fn read_ivt_block_ids(map: &[u8], at: usize, header: &BmpHeader) -> Result<Vec<i32>, FormatError> {
-    read_packed_i32(
-        map,
-        at,
-        header.ivt_len,
-        header.block_bits,
-        "truncated ivt block ids",
-    )
 }
 
 fn compute_ivt_max_scores(
@@ -2083,7 +2063,13 @@ fn read_bmp_flat_tables(
         .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
         .to_vec();
     let block_term_starts = read_block_term_starts(map, sec[0], header.block_num)?;
-    let term_ids = read_term_ids(map, sec[1], header)?;
+    let term_ids = read_packed_i32(
+        map,
+        sec[1],
+        header.term_count,
+        header.term_bits,
+        "truncated term ids",
+    )?;
     let term_post_starts = read_term_post_starts(map, sec[2], header)?;
     let block_post_starts = read_u32_sequence(
         map,
@@ -2133,7 +2119,13 @@ fn read_bmp_ivt_tables(
 ) -> Result<BmpIvtTables, FormatError> {
     let term_block_starts =
         read_u32_sequence(map, sec[6], header.term_num + 1, "truncated ivt prefix")?;
-    let ivt_block_ids = read_ivt_block_ids(map, sec[7], header)?;
+    let ivt_block_ids = read_packed_i32(
+        map,
+        sec[7],
+        header.ivt_len,
+        header.block_bits,
+        "truncated ivt block ids",
+    )?;
     let ivt_max_scores =
         compute_ivt_max_scores(map, sec[8], &ivt_block_ids, quants, header.block_num)?;
     let doc_ids = read_u32_sequence(map, sec[9], header.doc_num, "truncated doc ids")?;
@@ -2592,23 +2584,13 @@ impl BmpReader {
             !self.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
         let (bounds, threshold) = self.flat_query_bounds(&q, threshold_allowed, topk);
 
-        let cutoff = if threshold > 0.0 {
-            threshold * (1.0 - 1e-6)
-        } else {
-            0.0
-        };
-        let order = order_blocks_by_bound(&bounds, cutoff);
-
-        let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
-        let mut scores = vec![0.0f32; self.block_size];
+        let (order, mut best, mut scores) =
+            ordered_search_plan(&bounds, threshold, self.block_size);
         for &(ub, block) in &order {
             self.score_flat_block(block, &q, &mut scores);
             self.push_flat_block_scores(block, &scores, &mut best, topk, &mut allow);
-            if best.len() == topk {
-                let min = best.peek().map(|x| (x.0).0).unwrap_or(0.0);
-                if ub * options.alpha < min * (1.0 - 1e-6) {
-                    break;
-                }
+            if bmp_should_prune(ub, &best, topk, options.alpha) {
+                break;
             }
         }
 
@@ -2710,11 +2692,22 @@ impl BmpReader {
                 continue;
             };
             let ti = term_start + off;
-            for p in self.post_range(block, ti, term_end) {
-                let off = self.post_offsets[p] as usize;
-                if let Some(slot) = scores.get_mut(off) {
-                    *slot += q_score * self.post_values[p];
-                }
+            self.accumulate_flat_postings(block, ti, term_end, q_score, scores);
+        }
+    }
+
+    fn accumulate_flat_postings(
+        &self,
+        block: usize,
+        ti: usize,
+        term_end: usize,
+        q_score: f32,
+        scores: &mut [f32],
+    ) {
+        for p in self.post_range(block, ti, term_end) {
+            let off = self.post_offsets[p] as usize;
+            if let Some(slot) = scores.get_mut(off) {
+                *slot += q_score * self.post_values[p];
             }
         }
     }
@@ -2727,25 +2720,13 @@ impl BmpReader {
         q: &[(i32, f32)],
         scores: &mut [f32],
     ) {
-        let mut qi = 0usize;
-        for ti in term_start..term_end {
-            let term = self.term_ids[ti];
-            while qi < q.len() && q[qi].0 < term {
-                qi += 1;
-            }
-            if qi == q.len() {
-                break;
-            }
-            if q[qi].0 == term {
-                let q_score = q[qi].1;
-                for p in self.post_range(block, ti, term_end) {
-                    let off = self.post_offsets[p] as usize;
-                    if let Some(slot) = scores.get_mut(off) {
-                        *slot += q_score * self.post_values[p];
-                    }
-                }
-            }
-        }
+        walk_sorted_terms(
+            q,
+            term_start,
+            term_end,
+            |ti| Some(self.term_ids[ti]),
+            |ti, q_score| self.accumulate_flat_postings(block, ti, term_end, q_score, scores),
+        );
     }
 
     fn push_flat_block_scores<F>(
@@ -2820,14 +2801,7 @@ fn normalize_query(
     q.sort_by_key(|(term, _)| *term);
     // Merge duplicate query terms so scoring (one weight per block term)
     // accumulates their sum.
-    let mut merged: Vec<(i32, f32)> = Vec::with_capacity(q.len());
-    for (term, value) in q {
-        match merged.last_mut() {
-            Some(last) if last.0 == term => last.1 += value,
-            _ => merged.push((term, value)),
-        }
-    }
-    merged
+    common::utility::merge_adjacent_terms(&q)
 }
 
 fn normalize_flat_query(query: &[(i32, f32)], beta: f32) -> Vec<(i32, f32)> {
@@ -2847,6 +2821,36 @@ fn sorted_bmp_result(best: BinaryHeap<std::cmp::Reverse<HeapOrd>>) -> Vec<(usize
 /// Search a memory-mapped quantized BMP image without materializing its
 /// posting tables. Semantics match the flat reader.
 #[allow(clippy::too_many_arguments)]
+type BmpBestHeap = BinaryHeap<std::cmp::Reverse<HeapOrd>>;
+
+type OrderedSearchPlan = (Vec<(f32, usize)>, BmpBestHeap, Vec<f32>);
+
+fn ordered_search_plan(bounds: &[f32], threshold: f32, block_size: usize) -> OrderedSearchPlan {
+    let cutoff = if threshold > 0.0 {
+        threshold * (1.0 - 1e-6)
+    } else {
+        0.0
+    };
+    (
+        order_blocks_by_bound(bounds, cutoff),
+        BinaryHeap::new(),
+        vec![0.0f32; block_size],
+    )
+}
+
+fn bmp_should_prune(
+    ub: f32,
+    best: &BinaryHeap<std::cmp::Reverse<HeapOrd>>,
+    topk: usize,
+    alpha: f32,
+) -> bool {
+    if best.len() != topk {
+        return false;
+    }
+    let min = best.peek().map(|x| (x.0).0).unwrap_or(0.0);
+    ub * alpha < min * (1.0 - 1e-6)
+}
+
 fn search_mapped<F>(
     mapped: &MappedReader,
     query: &[(i32, f32)],
@@ -2870,14 +2874,7 @@ where
         !meta.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
     let (bounds, threshold) = mapped_query_bounds(mapped, &q, threshold_allowed, topk);
 
-    let cutoff = if threshold > 0.0 {
-        threshold * (1.0 - 1e-6)
-    } else {
-        0.0
-    };
-    let order = order_blocks_by_bound(&bounds, cutoff);
-    let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
-    let mut scores = vec![0.0f32; block_size];
+    let (order, mut best, mut scores) = ordered_search_plan(&bounds, threshold, block_size);
     // The open path validated these sections; slicing once per query turns
     // the per-posting hot path into unchecked contiguous reads.
     let bytes = mapped.bytes();
@@ -2892,12 +2889,9 @@ where
         }
         scores.fill(0.0);
         score_mapped_block(mapped, &q, block, offsets, values, &mut scores);
-        push_mapped_block_scores(doc_ids, block * block_size, &scores, &mut best, topk, allow);
-        if best.len() == topk {
-            let min = best.peek().map(|x| (x.0).0).unwrap_or(0.0);
-            if ub * options.alpha < min * (1.0 - 1e-6) {
-                break;
-            }
+        push_mapped_block_scores(&scores, doc_ids, block * block_size, &mut best, topk, allow);
+        if bmp_should_prune(ub, &best, topk, options.alpha) {
+            break;
         }
     }
 
@@ -2940,9 +2934,9 @@ fn score_mapped_block(
 }
 
 fn push_mapped_block_scores<F>(
+    scores: &[f32],
     doc_ids: &[u8],
     base: usize,
-    scores: &[f32],
     best: &mut BinaryHeap<std::cmp::Reverse<HeapOrd>>,
     topk: usize,
     allow: &mut F,
@@ -3048,23 +3042,40 @@ fn mapped_score_block(
             );
         }
     } else {
-        let mut qi = 0usize;
-        for ti in term_lo..term_hi {
-            let Some(term) = mapped.term_id_at(ti).map(|t| t as i32) else {
-                break;
-            };
-            while qi < q.len() && q[qi].0 < term {
-                qi += 1;
-            }
-            if qi == q.len() {
-                break;
-            }
-            if q[qi].0 == term {
-                let q_score = q[qi].1;
+        walk_sorted_terms(
+            q,
+            term_lo,
+            term_hi,
+            |ti| mapped.term_id_at(ti).map(|t| t as i32),
+            |ti, q_score| {
                 mapped_accumulate_postings(
                     mapped, q_score, block, ti, term_hi, &quant, offsets, values, scores,
                 );
-            }
+            },
+        );
+    }
+}
+
+fn walk_sorted_terms(
+    q: &[(i32, f32)],
+    term_lo: usize,
+    term_hi: usize,
+    mut term_at: impl FnMut(usize) -> Option<i32>,
+    mut apply: impl FnMut(usize, f32),
+) {
+    let mut qi = 0usize;
+    for ti in term_lo..term_hi {
+        let Some(term) = term_at(ti) else {
+            break;
+        };
+        while qi < q.len() && q[qi].0 < term {
+            qi += 1;
+        }
+        if qi == q.len() {
+            break;
+        }
+        if q[qi].0 == term {
+            apply(ti, q[qi].1);
         }
     }
 }
@@ -3196,16 +3207,7 @@ fn push_topk(
     doc: usize,
     topk: usize,
 ) {
-    let entry = HeapOrd(score, doc);
-    if best.len() < topk {
-        best.push(std::cmp::Reverse(entry));
-    } else if let Some(worst) = best.peek() {
-        if entry > worst.0 {
-            if let Some(mut top) = best.peek_mut() {
-                *top = std::cmp::Reverse(entry);
-            }
-        }
-    }
+    common::utility::push_topk(best, HeapOrd(score, doc), topk);
 }
 
 #[cfg(test)]

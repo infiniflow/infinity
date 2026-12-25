@@ -261,6 +261,52 @@ impl BatchIndexUpdate for SparseIndex {
     }
 }
 
+/// The HNSW index records on a table paired with their column position and
+/// decoded options: one entry per `(index, segment)` graph the write path needs.
+pub(crate) fn hnsw_index_specs(
+    schema: &[String],
+    types: &[String],
+    indexes: Vec<catalog::IndexMeta>,
+) -> Vec<(u64, usize, crate::blocks::index_chunk::HnswOptions)> {
+    let mut out = Vec::new();
+    for im in indexes {
+        if !im.index_type.eq_ignore_ascii_case("HNSW") {
+            continue;
+        }
+        let Some(ci) = schema.iter().position(|c| c == &im.column) else {
+            continue;
+        };
+        let Some(dims) = types.get(ci).and_then(|t| type_dim(t)) else {
+            continue;
+        };
+        let options = crate::blocks::index_chunk::HnswOptions::from_options(&im.options);
+        out.push((im.id, dims, options));
+    }
+    out
+}
+
+fn row_segments(rows: &[usize]) -> Vec<u32> {
+    let mut segments: Vec<u32> = rows.iter().map(|seq| (*seq >> 32) as u32).collect();
+    segments.sort_unstable();
+    segments.dedup();
+    segments
+}
+
+fn tokenize_text_column(
+    cells: &[Vec<String>],
+    ci: usize,
+    tokenizer: &crate::TextTokenizer,
+) -> Vec<Option<PreparedTerms>> {
+    cells
+        .iter()
+        .map(|row| {
+            let text = row.get(ci)?;
+            let doc = prepare_doc(0, text, tokenizer);
+            Some((doc.terms, doc.cost))
+        })
+        .collect()
+}
+
 impl Engine {
     /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
@@ -591,11 +637,7 @@ impl Engine {
         columns: Option<&[String]>,
         query: &Statement,
     ) -> Result<QueryResult> {
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let meta = self.table_meta(table)?;
         let query = query.clone();
         // `INSERT … SELECT` is not a reported SELECT: its LIMIT is not the
         // statement's total-hits limit.
@@ -682,10 +724,12 @@ impl Engine {
         if rows.len() > Self::MAX_APPEND_ROWS {
             let total = rows.len();
             let mut inserted = 0usize;
-            let mut left = rows;
-            while !left.is_empty() {
-                let take = left.len().min(Self::MAX_APPEND_ROWS);
-                let batch: Vec<Vec<Literal>> = left.drain(..take).collect();
+            let mut left = rows.into_iter();
+            loop {
+                let batch: Vec<Vec<Literal>> = left.by_ref().take(Self::MAX_APPEND_ROWS).collect();
+                if batch.is_empty() {
+                    break;
+                }
                 // The recursive call is already within the limit, so it runs
                 // one `insert_literals_inner` per attempt.
                 let result =
@@ -810,11 +854,7 @@ impl Engine {
         columns: Option<&[String]>,
         rows: &[Vec<Literal>],
     ) -> Result<()> {
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let meta = self.table_meta(table)?;
         if let Some(cols) = columns {
             for c in cols {
                 if !meta.columns.iter().any(|s| s == c) {
@@ -1632,9 +1672,7 @@ impl Engine {
         }
         // `NewTxn::Update`: table level against another update, row level
         // against a delete, segment level against a memory-index dump.
-        let mut segments: Vec<u32> = deletes.iter().map(|seq| (*seq >> 32) as u32).collect();
-        segments.sort_unstable();
-        segments.dedup();
+        let segments = row_segments(&deletes);
         txn.set_op(TxnOp::Update {
             table: table.clone(),
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
@@ -2078,9 +2116,7 @@ impl Engine {
         self.plan_cache.clear();
         // `NewTxn::Update`: table level against another update, row level
         // against a delete, segment level against a memory-index dump.
-        let mut segments: Vec<u32> = rows.iter().map(|seq| (*seq >> 32) as u32).collect();
-        segments.sort_unstable();
-        segments.dedup();
+        let segments = row_segments(&rows);
         txn.set_op(TxnOp::Update {
             table: table.clone(),
             rows: rows.iter().map(|seq| *seq as u64).collect(),
@@ -2406,21 +2442,11 @@ impl Engine {
             let Ok(types) = self.column_types(table) else {
                 return Vec::new();
             };
-            for im in indexes {
-                if !im.index_type.eq_ignore_ascii_case("HNSW") {
-                    continue;
-                }
-                let Some(ci) = schema.iter().position(|c| c == &im.column) else {
-                    continue;
-                };
-                let Some(dims) = types.get(ci).and_then(|t| type_dim(t)) else {
-                    continue;
-                };
-                let options = crate::blocks::index_chunk::HnswOptions::from_options(&im.options);
+            for (id, dims, options) in hnsw_index_specs(schema, &types, indexes) {
                 // One graph per `(index, segment)`: remember the options so
                 // the graph for a segment this table has not written yet
                 // can be created when a row of it arrives.
-                entry.hnsw_options.insert(im.id, (dims, options));
+                entry.hnsw_options.insert(id, (dims, options));
             }
         }
         // The row goes to its own segment's graph, for every HNSW index on
@@ -2636,6 +2662,12 @@ impl Engine {
     /// Both loaders are the same `blocks - chunks` walk the open path uses, so
     /// calling one here costs the gap and not the table, and an index already
     /// registered is returned as it stands.
+    fn indexes_and_schema(&self, table: &str) -> Option<(Vec<catalog::IndexMeta>, Vec<String>)> {
+        let indexes = self.table_indexes(table).ok()?;
+        let schema = self.table_schema(table).ok()?;
+        Some((indexes, schema))
+    }
+
     async fn ensure_multivector_and_sparse_caches(&self, table: &str) {
         let tkey = self.table_key(table);
         let (mv_missing, sparse_missing) = {
@@ -2646,14 +2678,7 @@ impl Engine {
             (mv, sparse)
         };
         if mv_missing {
-            let Ok(indexes) = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-            else {
-                return;
-            };
-            let Ok(schema) = self.table_schema(table) else {
+            let Some((indexes, schema)) = self.indexes_and_schema(table) else {
                 return;
             };
             for im in indexes
@@ -2679,14 +2704,7 @@ impl Engine {
             }
         }
         if sparse_missing {
-            let Ok(indexes) = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-            else {
-                return;
-            };
-            let Ok(schema) = self.table_schema(table) else {
+            let Some((indexes, schema)) = self.indexes_and_schema(table) else {
                 return;
             };
             for im in indexes.iter().filter(|im| {
@@ -2997,14 +3015,7 @@ impl Engine {
                     reason = "fan-out of pure-CPU tokeniser bodies: no session or read_ts, and the helper would serialise them"
                 )]
                 let handle = tokio::task::spawn_blocking(move || {
-                    let rows = cells
-                        .iter()
-                        .map(|row| {
-                            let text = row.get(ci)?;
-                            let doc = prepare_doc(0, text, &tokenizer);
-                            Some((doc.terms, doc.cost))
-                        })
-                        .collect();
+                    let rows = tokenize_text_column(&cells[..], ci, &tokenizer);
                     (key, rows)
                 });
                 handles.push(handle);
@@ -3019,14 +3030,7 @@ impl Engine {
         } else {
             jobs.into_iter()
                 .map(|(key, ci, tokenizer)| {
-                    let rows = cells
-                        .iter()
-                        .map(|row| {
-                            let text = row.get(ci)?;
-                            let doc = prepare_doc(0, text, &tokenizer);
-                            Some((doc.terms, doc.cost))
-                        })
-                        .collect();
+                    let rows = tokenize_text_column(&cells[..], ci, &tokenizer);
                     (key, rows)
                 })
                 .collect::<Vec<_>>()
@@ -3730,18 +3734,7 @@ impl Engine {
             }
             self.write_import_block(table, root, segment, block, rows)
                 .await?;
-            let mut tables = self.tables.lock().unwrap();
-            tables
-                .entry(self.table_key(table))
-                .or_default()
-                .staged_import_blocks
-                .insert(
-                    (segment, block),
-                    crate::blocks::StagedImportBlock {
-                        rows: capacity,
-                        filter,
-                    },
-                );
+            self.record_staged_import_block(table, segment, block, capacity, filter);
             written.extend(
                 (block_base..block_base + capacity).filter(|seq| (base..base + take).contains(seq)),
             );
@@ -3750,6 +3743,25 @@ impl Engine {
             self.discard_buffered_rows(table, &written);
         }
         Ok(written)
+    }
+
+    fn record_staged_import_block(
+        &self,
+        table: &str,
+        segment: u32,
+        block: u16,
+        rows: usize,
+        filter: crate::fast_rough_filter::Filters,
+    ) {
+        let mut tables = self.tables.lock().unwrap();
+        tables
+            .entry(self.table_key(table))
+            .or_default()
+            .staged_import_blocks
+            .insert(
+                (segment, block),
+                crate::blocks::StagedImportBlock { rows, filter },
+            );
     }
 
     pub(crate) async fn stage_import_blocks(
@@ -3801,18 +3813,7 @@ impl Engine {
                 .collect();
             self.write_import_block(table, root, segment, block, staged_rows)
                 .await?;
-            let mut tables = self.tables.lock().unwrap();
-            tables
-                .entry(self.table_key(table))
-                .or_default()
-                .staged_import_blocks
-                .insert(
-                    (segment, block),
-                    crate::blocks::StagedImportBlock {
-                        rows: row_count,
-                        filter,
-                    },
-                );
+            self.record_staged_import_block(table, segment, block, row_count, filter);
             written.extend(row_ids);
         }
         if !written.is_empty() {
@@ -3846,11 +3847,7 @@ impl Engine {
     }
 
     pub(crate) fn import_command(&self, table: &str, segment: u32) -> Result<storage::WalCmd> {
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let meta = self.table_meta(table)?;
         let (db_name, table_name) = split_table_name(table);
         let rows = self.segment_rows(table, segment as usize);
         Ok(storage::WalCmd::Import {
