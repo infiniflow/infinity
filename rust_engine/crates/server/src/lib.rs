@@ -1261,8 +1261,8 @@ impl DbTableArgs {
 dispatch_named_arm!(dispatch_db_table_ops, name, reader, engine, {
     let a = DbTableArgs::read(reader)?;
     let resp = match name {
-        "CreateDatabase" => create_database_op(engine, &a).await,
-        "DropDatabase" => drop_database_op(engine, &a).await,
+        "CreateDatabase" => database_op(engine, &a, true).await,
+        "DropDatabase" => database_op(engine, &a, false).await,
         "GetDatabase" => get_database_op(engine, &a),
         "GetTable" => get_table_op(engine, &a),
         "DropTable" => drop_table_op(engine, &a).await,
@@ -1280,32 +1280,22 @@ fn invalid_db_response(a: &DbTableArgs) -> CommonResponse {
     }
 }
 
-async fn run_database_op(
-    engine: Option<Arc<Engine>>,
-    a: &DbTableArgs,
-    stmt: impl FnOnce(String, bool) -> Statement,
-) -> CommonResponse {
+async fn database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs, create: bool) -> CommonResponse {
     if a.bad_db() || a.db.is_empty() {
         return invalid_db_response(a);
     }
-    let stmt = stmt(a.db.clone(), a.conflict == Some(0));
+    let stmt = if create {
+        Statement::CreateDatabase {
+            name: a.db.clone(),
+            if_not_exists: a.conflict == Some(0),
+        }
+    } else {
+        Statement::DropDatabase {
+            name: a.db.clone(),
+            if_exists: a.conflict == Some(0),
+        }
+    };
     run_statement(engine.as_ref(), stmt, a.sid).await
-}
-
-async fn create_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
-    run_database_op(engine, a, |name, if_not_exists| Statement::CreateDatabase {
-        name,
-        if_not_exists,
-    })
-    .await
-}
-
-async fn drop_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
-    run_database_op(engine, a, |name, if_exists| Statement::DropDatabase {
-        name,
-        if_exists,
-    })
-    .await
 }
 
 fn get_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
@@ -1424,15 +1414,10 @@ dispatch_reader_arm!(dispatch_show_segments, reader, engine, {
     // Same reason as `ListDatabase`: the segment layer is a catalog
     // read.
     let rows = match engine {
-        Some(e) => text_cells(show_segments_rows(e, table.clone()).await),
-        None => text_cells(Vec::new()),
+        Some(e) => show_segments_rows(e, table.clone()).await,
+        None => Vec::new(),
     };
-    let columns: Vec<String> = SHOW_SEGMENTS_COLUMNS
-        .iter()
-        .map(|c| c.to_string())
-        .collect();
-    let types: Vec<String> = SHOW_SEGMENTS_TYPES.iter().map(|t| t.to_string()).collect();
-    let resp = select_response_from_typed(&columns, &types, &rows);
+    let resp = show_response(&SHOW_SEGMENTS_COLUMNS, &SHOW_SEGMENTS_TYPES, rows);
     Ok(ArmResponse::Select(resp))
 });
 
@@ -1444,12 +1429,10 @@ dispatch_reader_arm!(dispatch_show_blocks, reader, engine, {
     let table = qualify(&db, &table);
     // Same reason as `ListDatabase`.
     let rows = match engine {
-        Some(e) => text_cells(show_blocks_rows(e, table.clone(), segment.max(0) as u32).await),
-        None => text_cells(Vec::new()),
+        Some(e) => show_blocks_rows(e, table.clone(), segment.max(0) as u32).await,
+        None => Vec::new(),
     };
-    let columns: Vec<String> = SHOW_BLOCKS_COLUMNS.iter().map(|c| c.to_string()).collect();
-    let types: Vec<String> = SHOW_BLOCKS_TYPES.iter().map(|t| t.to_string()).collect();
-    let resp = select_response_from_typed(&columns, &types, &rows);
+    let resp = show_response(&SHOW_BLOCKS_COLUMNS, &SHOW_BLOCKS_TYPES, rows);
     Ok(ArmResponse::Select(resp))
 });
 
@@ -1469,12 +1452,7 @@ dispatch_reader_arm!(dispatch_show_columns, reader, engine, {
             .await
         {
             Ok(rs) => {
-                let mut rows: Vec<Vec<Value>> = Vec::new();
-                for r in rs {
-                    if let QueryResult::Rows { rows: rw, .. } = r {
-                        rows = rw.rows();
-                    }
-                }
+                let mut rows = result_rows(rs);
                 // The SQL renderer marks an absent comment
                 // `(empty)`; the SDK sees an empty string.
                 for row in rows.iter_mut() {
@@ -1495,21 +1473,9 @@ dispatch_reader_arm!(dispatch_show_columns, reader, engine, {
                     &rows,
                 )
             }
-            Err(e) => SelectResponseWire {
-                error_code: e.status_code(),
-                error_msg: e.to_string(),
-                column_defs: Vec::new(),
-                column_fields: Vec::new(),
-                extra_result: String::new(),
-            },
+            Err(e) => select_error_wire(e.status_code(), e.to_string()),
         },
-        None => SelectResponseWire {
-            error_code: 1,
-            error_msg: "no engine bound".into(),
-            column_defs: Vec::new(),
-            column_fields: Vec::new(),
-            extra_result: String::new(),
-        },
+        None => select_error_wire(1, "no engine bound".into()),
     };
     Ok(ArmResponse::Select(resp))
 });
@@ -1517,43 +1483,14 @@ dispatch_reader_arm!(dispatch_show_columns, reader, engine, {
 dispatch_reader_arm!(dispatch_list_table, reader, engine, {
     let (_sid, fields) = read_string_request_bytes(reader)?;
     let db = fields.get(&1).cloned().unwrap_or_default();
-    let prefix = format!("{db}.");
-    // Same reason as `ListDatabase`: the catalog walk is RocksDB I/O.
-    let names: Vec<String> = match engine {
-        Some(eng) => executor::scheduler()
-            .spawn_blocking(move || eng.catalog().list_tables())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
-            .map(|t| {
-                if db.is_empty() {
-                    t.name
-                } else {
-                    t.name.trim_start_matches(&prefix).to_string()
-                }
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+    let names = table_names_in_db(engine.as_ref(), &db).await;
     Ok(ArmResponse::List(names))
 });
 
 dispatch_reader_arm!(dispatch_show_database, reader, engine, {
     let (_sid, fields) = read_string_request_bytes(reader)?;
     let db = fields.get(&1).cloned().unwrap_or_default();
-    let prefix = format!("{db}.");
-    // Same reason as `ListDatabase`.
-    let table_count = match engine {
-        Some(eng) => executor::scheduler()
-            .spawn_blocking(move || eng.catalog().list_tables())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
-            .count() as i64,
-        None => 0,
-    };
+    let table_count = table_names_in_db(engine.as_ref(), &db).await.len() as i64;
     // Identifiers are normalised to lower case, so `SHOW DATABASE`
     // echoes the canonical name even for `"DEFAULT_DB"`.
     Ok(ArmResponse::ShowDatabase {
@@ -2395,29 +2332,12 @@ dispatch_reader_arm!(dispatch_explain, reader, engine, {
     let resp = match engine.as_ref() {
         Some(eng) => match eng.execute_parsed(vec![stmt], &req.to_sql()).await {
             Ok(rs) => {
-                let mut rows: Vec<Vec<Value>> = Vec::new();
-                for r in rs {
-                    if let QueryResult::Rows { rows: rw, .. } = r {
-                        rows = rw.rows();
-                    }
-                }
+                let rows = result_rows(rs);
                 select_response_from_typed(&["explain".to_string()], &[], &rows)
             }
-            Err(e) => SelectResponseWire {
-                error_code: e.status_code(),
-                error_msg: e.to_string(),
-                column_defs: Vec::new(),
-                column_fields: Vec::new(),
-                extra_result: String::new(),
-            },
+            Err(e) => select_error_wire(e.status_code(), e.to_string()),
         },
-        None => SelectResponseWire {
-            error_code: 1,
-            error_msg: "no engine bound".into(),
-            column_defs: Vec::new(),
-            column_fields: Vec::new(),
-            extra_result: String::new(),
-        },
+        None => select_error_wire(1, "no engine bound".into()),
     };
     Ok(ArmResponse::Select(resp))
 });
@@ -7868,9 +7788,17 @@ fn read_insert_field(ip: &mut TwIn<&mut impl Read>) -> Result<(Vec<String>, Vec<
 }
 
 /// Reads the args of an `Insert` CALL (after the message head).
+fn read_request_args<R: Read, T: Default>(
+    ip: &mut TwIn<R>,
+    apply: impl Fn(&mut TwIn<R>, &TFieldIdentifier, &mut T) -> Result<()>,
+) -> Result<T> {
+    let mut r = T::default();
+    ip.read_request_fields(|ip, fd| apply(ip, fd, &mut r))?;
+    Ok(r)
+}
+
 pub fn read_insert_args(ip: &mut TwIn<&mut impl Read>) -> Result<InsertReq> {
-    let mut r = InsertReq::default();
-    ip.read_request_fields(|ip, fd| {
+    read_request_args(ip, |ip, fd, r: &mut InsertReq| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
             Some(2) => r.table_name = ip.read_string()?,
@@ -7885,8 +7813,7 @@ pub fn read_insert_args(ip: &mut TwIn<&mut impl Read>) -> Result<InsertReq> {
             _ => ip.skip(fd.field_type)?,
         }
         Ok(())
-    })?;
-    Ok(r)
+    })
 }
 
 /// Reads a full `Insert` CALL, returning `(seqid, request)`.
@@ -8164,6 +8091,44 @@ fn full_table_name(db: &str, table: &str) -> String {
 ///
 /// A missing name is `TABLE_NOT_EXIST` unless the request said `IF EXISTS`,
 /// which is the pair the reference's handler produces.
+fn result_rows(rs: Vec<QueryResult>) -> Vec<Vec<Value>> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for r in rs {
+        if let QueryResult::Rows { rows: rw, .. } = r {
+            rows = rw.rows();
+        }
+    }
+    rows
+}
+
+fn show_response(columns: &[&str], types: &[&str], rows: Vec<Vec<String>>) -> SelectResponseWire {
+    let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+    let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+    select_response_from_typed(&columns, &types, &text_cells(rows))
+}
+
+async fn table_names_in_db(engine: Option<&Arc<Engine>>, db: &str) -> Vec<String> {
+    let Some(eng) = engine else {
+        return Vec::new();
+    };
+    let eng = Arc::clone(eng);
+    let prefix = format!("{db}.");
+    executor::scheduler()
+        .spawn_blocking(move || eng.catalog().list_tables())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
+        .map(|t| {
+            if db.is_empty() {
+                t.name
+            } else {
+                t.name.trim_start_matches(&prefix).to_string()
+            }
+        })
+        .collect()
+}
+
 fn result_response(result: Result<()>, session_id: i64) -> CommonResponse {
     match result {
         Ok(_) => CommonResponse {
@@ -8290,8 +8255,7 @@ impl DeleteReq {
 
 /// Reads the args of a `Delete` CALL (after the message head).
 pub fn read_delete_args(ip: &mut TwIn<&mut impl Read>) -> Result<DeleteReq> {
-    let mut r = DeleteReq::default();
-    ip.read_request_fields(|ip, fd| {
+    read_request_args(ip, |ip, fd, r: &mut DeleteReq| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
             Some(2) => r.table_name = ip.read_string()?,
@@ -8300,8 +8264,7 @@ pub fn read_delete_args(ip: &mut TwIn<&mut impl Read>) -> Result<DeleteReq> {
             _ => ip.skip(fd.field_type)?,
         }
         Ok(())
-    })?;
-    Ok(r)
+    })
 }
 
 /// Reads a full `Delete` CALL, returning `(seqid, request)`.
@@ -8378,8 +8341,7 @@ fn read_update_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, ValueLit)>
 }
 
 pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
-    let mut r = UpdateReq::default();
-    ip.read_request_fields(|ip, fd| {
+    read_request_args(ip, |ip, fd, r: &mut UpdateReq| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
             Some(2) => r.table_name = ip.read_string()?,
@@ -8389,8 +8351,7 @@ pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
             _ => ip.skip(fd.field_type)?,
         }
         Ok(())
-    })?;
-    Ok(r)
+    })
 }
 
 fn read_update_assignments(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, ValueLit)>> {

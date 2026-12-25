@@ -326,6 +326,11 @@ impl<T: Clone + Default> ColumnVector<T> {
         if row >= self.size() {
             return Err("index out of range".to_string());
         }
+        self.write_slot(row, value);
+        Ok(())
+    }
+
+    fn write_slot(&mut self, row: usize, value: Option<T>) {
         match value {
             Some(v) => {
                 self.data[row] = v;
@@ -336,7 +341,6 @@ impl<T: Clone + Default> ColumnVector<T> {
                 self.validity[row] = false;
             }
         }
-        Ok(())
     }
 
     /// C++ `ColumnVector::SetValue`: grows the flat vector as needed (used by
@@ -346,16 +350,7 @@ impl<T: Clone + Default> ColumnVector<T> {
             self.data.resize_with(row + 1, T::default);
             self.validity.resize(row + 1, false);
         }
-        match value {
-            Some(v) => {
-                self.data[row] = v;
-                self.validity[row] = true;
-            }
-            None => {
-                self.data[row] = T::default();
-                self.validity[row] = false;
-            }
-        }
+        self.write_slot(row, value);
         self.size = self.data.len();
     }
 }
@@ -632,20 +627,7 @@ impl Column {
 
     /// The rendered text of a slot (`None` for NULL).
     pub fn value_text(&self, row: usize) -> Option<String> {
-        if matches!(
-            self,
-            Column::Int(_)
-                | Column::Float(_)
-                | Column::Bool(_)
-                | Column::Str(_)
-                | Column::Bytes(_)
-                | Column::TinyInt(_)
-                | Column::SmallInt(_)
-                | Column::Int32(_)
-                | Column::HugeInt(_)
-                | Column::Float32(_)
-                | Column::Decimal(_)
-        ) {
+        if self.is_low_column() {
             return self.value_text_low(row);
         }
         self.value_text_high(row)
@@ -691,20 +673,7 @@ impl Column {
 
     /// Approximate heap bytes held by this column.
     pub fn mem_used(&self) -> usize {
-        if matches!(
-            self,
-            Column::Int(_)
-                | Column::Float(_)
-                | Column::Bool(_)
-                | Column::Str(_)
-                | Column::Bytes(_)
-                | Column::TinyInt(_)
-                | Column::SmallInt(_)
-                | Column::Int32(_)
-                | Column::HugeInt(_)
-                | Column::Float32(_)
-                | Column::Decimal(_)
-        ) {
+        if self.is_low_column() {
             return self.mem_used_low();
         }
         self.mem_used_high()
@@ -1140,21 +1109,26 @@ impl Column {
         }
     }
 
+    fn write_date_time_fields<T: Clone + Default>(
+        out: &mut Vec<u8>,
+        c: &ColumnVector<T>,
+        value_rows: usize,
+        parts: impl Fn(&T) -> (i32, i32),
+    ) {
+        for row in 0..value_rows {
+            let (date, time) = parts(&value_at(c, row));
+            out.extend_from_slice(&date.to_le_bytes());
+            out.extend_from_slice(&time.to_le_bytes());
+        }
+    }
+
     fn write_adv_fixed_fields(&self, out: &mut Vec<u8>, value_rows: usize) {
         match self {
             Column::DateTime(c) => {
-                for row in 0..value_rows {
-                    let value = value_at(c, row);
-                    out.extend_from_slice(&value.date.to_le_bytes());
-                    out.extend_from_slice(&value.time.to_le_bytes());
-                }
+                Self::write_date_time_fields(out, c, value_rows, |v| (v.date, v.time));
             }
             Column::Timestamp(c) => {
-                for row in 0..value_rows {
-                    let value = value_at(c, row);
-                    out.extend_from_slice(&value.date.to_le_bytes());
-                    out.extend_from_slice(&value.time.to_le_bytes());
-                }
+                Self::write_date_time_fields(out, c, value_rows, |v| (v.date, v.time));
             }
             Column::Interval(c) => {
                 for row in 0..value_rows {
@@ -1612,9 +1586,7 @@ fn parse_time_text(text: &str) -> Option<::common::TimeT> {
     Some(::common::TimeT::new(hour * 3600 + minute * 60 + second))
 }
 
-/// C++ `DateTimeType::FromString`: `YYYY-MM-DD HH:MM:SS`, with the time part
-/// optional and defaulting to midnight.
-fn parse_datetime_text(text: &str) -> Option<::common::DateTimeT> {
+fn parse_date_time_parts(text: &str) -> Option<(i32, i32)> {
     let (date_text, time_text) = split_datetime_text(text)?;
     let mut date = ::common::DateT::default();
     date.from_string(date_text).ok()?;
@@ -1622,19 +1594,20 @@ fn parse_datetime_text(text: &str) -> Option<::common::DateTimeT> {
         Some(t) => parse_time_text(t)?,
         None => ::common::TimeT::new(0),
     };
-    Some(::common::DateTimeT::new(date.value, time.value))
+    Some((date.value, time.value))
+}
+
+/// C++ `DateTimeType::FromString`: `YYYY-MM-DD HH:MM:SS`, with the time part
+/// optional and defaulting to midnight.
+fn parse_datetime_text(text: &str) -> Option<::common::DateTimeT> {
+    let (date, time) = parse_date_time_parts(text)?;
+    Some(::common::DateTimeT::new(date, time))
 }
 
 /// C++ `TimestampType::FromString`: the same `YYYY-MM-DD HH:MM:SS` layout.
 fn parse_timestamp_text(text: &str) -> Option<::common::TimestampT> {
-    let (date_text, time_text) = split_datetime_text(text)?;
-    let mut date = ::common::DateT::default();
-    date.from_string(date_text).ok()?;
-    let time = match time_text {
-        Some(t) => parse_time_text(t)?,
-        None => ::common::TimeT::new(0),
-    };
-    Some(::common::TimestampT::new(date.value, time.value))
+    let (date, time) = parse_date_time_parts(text)?;
+    Some(::common::TimestampT::new(date, time))
 }
 
 fn split_datetime_text(text: &str) -> Option<(&str, Option<&str>)> {

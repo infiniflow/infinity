@@ -737,15 +737,7 @@ fn insert_object_literal(v: &Json, up: &str) -> std::result::Result<Literal, (u1
         let Json::Obj(map) = v else {
             return Ok(Literal::Null);
         };
-        return Ok(Literal::Array(
-            map.iter()
-                .map(|(k, v)| match v {
-                    Json::Num(n) => format!("{k}:{n}"),
-                    Json::Str(s) => format!("{k}:{s}"),
-                    _ => format!("{k}:0"),
-                })
-                .collect(),
-        ));
+        return Ok(Literal::Array(sparse_map_items(map)));
     }
     // A JSON column stores the document's own text, whatever its shape.
     // This arm has to come before the FDE one.
@@ -1410,6 +1402,19 @@ fn docs_search(body: &Json) -> std::result::Result<Option<Box<SearchClause>>, (u
     Ok(Some(Box::new(clause)))
 }
 
+fn fusion_parts(
+    e: &Json,
+    topn: Option<i64>,
+) -> std::result::Result<(Vec<String>, String), (u16, String)> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(topn) = topn {
+        parts.push(format!("topn={topn}"));
+    }
+    parts.extend(fusion_param_pairs(e.get("params"))?);
+    let params = parts.join(";");
+    Ok((parts, params))
+}
+
 fn docs_search_entry(
     e: &Json,
     clause: &mut SearchClause,
@@ -1417,12 +1422,7 @@ fn docs_search_entry(
     if let Some(m) = e.get("fusion_method").and_then(Json::as_str) {
         // A fusion entry travels inside the search array.
         let topn = docs_topn_value(e, 0);
-        let mut parts: Vec<String> = Vec::new();
-        if topn != 0 {
-            parts.push(format!("topn={topn}"));
-        }
-        parts.extend(fusion_param_pairs(e.get("params"))?);
-        let params = parts.join(";");
+        let (_, params) = fusion_parts(e, (topn != 0).then_some(topn))?;
         clause.fusions.push((m.to_string(), params.clone()));
         clause.fusion = Some(m.to_string());
         clause.fusion_params = Some(params);
@@ -1582,12 +1582,7 @@ fn docs_search_fusions(
             .get("fusion_method")
             .and_then(Json::as_str)
             .unwrap_or("rrf");
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(topn) = docs_fusion_topn(e) {
-            parts.push(format!("topn={topn}"));
-        }
-        parts.extend(fusion_param_pairs(e.get("params"))?);
-        let params = parts.join(";");
+        let (_, params) = fusion_parts(e, docs_fusion_topn(e))?;
         clause.fusions.push((m.to_string(), params.clone()));
         clause.fusion_params = Some(params);
     }
@@ -1708,16 +1703,19 @@ fn json_array_items(v: &Json) -> Vec<String> {
 }
 
 /// A sparse query `{index: value}` as `index:value` items.
+fn sparse_map_items(map: &[(String, Json)]) -> Vec<String> {
+    map.iter()
+        .map(|(k, v)| match v {
+            Json::Num(n) => format!("{k}:{n}"),
+            Json::Str(s) => format!("{k}:{s}"),
+            _ => format!("{k}:0"),
+        })
+        .collect()
+}
+
 fn sparse_query_items(v: &Json) -> Vec<String> {
     match v {
-        Json::Obj(map) => map
-            .iter()
-            .map(|(k, v)| match v {
-                Json::Num(n) => format!("{k}:{n}"),
-                Json::Str(s) => format!("{k}:{s}"),
-                _ => format!("{k}:0"),
-            })
-            .collect(),
+        Json::Obj(map) => sparse_map_items(map),
         Json::Arr(_) => json_array_items(v)
             .into_iter()
             .map(|i| format!("{i}:1"))
@@ -1849,34 +1847,21 @@ fn table_route_parts(db: &str, table: &str) -> Option<(String, String)> {
     Some((ident(db)?, ident(table)?))
 }
 
-macro_rules! route_table_doc {
-    ($name:ident, $engine:ident, $db:ident, $table:ident, $doc:ident, $body:block) => {
-        async fn $name(
+macro_rules! route_table_fn {
+    (async fn $name:ident, $($rest:tt)*) => {
+        route_table_fn_inner!((async) fn $name, $($rest)*);
+    };
+    (fn $name:ident, $($rest:tt)*) => {
+        route_table_fn_inner!(() fn $name, $($rest)*);
+    };
+}
+macro_rules! route_table_fn_inner {
+    (($($async_kw:tt)?) fn $name:ident, $engine:ident, $db:ident, $table:ident $(, $doc:ident)?, $body:block) => {
+        $($async_kw)? fn $name(
             $engine: &Arc<Engine>,
             $db: &str,
-            $table: &str,
-            $doc: &Json,
+            $table: &str $(, $doc: &Json)?
         ) -> (u16, String) {
-            let Some(($db, $table)) = table_route_parts($db, $table) else {
-                return (404, String::new());
-            };
-            $body
-        }
-    };
-}
-macro_rules! route_table_async {
-    ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
-        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) {
-            let Some(($db, $table)) = table_route_parts($db, $table) else {
-                return (404, String::new());
-            };
-            $body
-        }
-    };
-}
-macro_rules! route_table_sync {
-    ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
-        fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) {
             let Some(($db, $table)) = table_route_parts($db, $table) else {
                 return (404, String::new());
             };
@@ -2325,7 +2310,7 @@ fn join_json_strings(items: &[String]) -> String {
         .join(",")
 }
 
-route_table_sync!(route_tables_show, engine, db, table, {
+route_table_fn!(fn route_tables_show, engine, db, table, {
     let full = format!("{db}.{table}");
     match engine.catalog().get_table_by_name(&full) {
         Ok(Some(meta)) => {
@@ -2347,7 +2332,7 @@ route_table_sync!(route_tables_show, engine, db, table, {
     }
 });
 
-route_table_doc!(route_tables_meta, engine, db, table, doc, {
+route_table_fn!(async fn route_tables_meta, engine, db, table, doc, {
     let stmt = match explain_statement_from_doc(doc, &db, &table) {
         Ok(stmt) => stmt,
         Err(e) => return e,
@@ -2428,7 +2413,7 @@ fn explain_row_json(cols: &[String], row: &[String]) -> String {
     entry
 }
 
-route_table_doc!(route_tables_import, engine, db, table, doc, {
+route_table_fn!(async fn route_tables_import, engine, db, table, doc, {
     let path_text = doc
         .get("file_path")
         .and_then(Json::as_str)
@@ -2472,7 +2457,7 @@ fn json_header_option(doc: &Json) -> bool {
         .unwrap_or(false)
 }
 
-route_table_doc!(route_tables_export, engine, db, table, doc, {
+route_table_fn!(async fn route_tables_export, engine, db, table, doc, {
     let opts = match parse_table_export_doc(doc) {
         Ok(opts) => opts,
         Err(e) => return e,
@@ -2585,7 +2570,7 @@ fn table_export_opts(opts: &TableExportDoc, written: i64, take: i64) -> Vec<(Str
     out
 }
 
-route_table_doc!(route_tables_rename, engine, db, table, doc, {
+route_table_fn!(async fn route_tables_rename, engine, db, table, doc, {
     let new_name = doc
         .get("new_table_name")
         .and_then(Json::as_str)
@@ -2603,7 +2588,7 @@ route_table_doc!(route_tables_rename, engine, db, table, doc, {
         .map_or_else(|e| e, |_| (200, ok_json()))
 });
 
-route_table_async!(route_tables_compact, engine, db, table, {
+route_table_fn!(async fn route_tables_compact, engine, db, table, {
     match engine.compact_table(&format!("{db}.{table}")).await {
         Ok(()) => (200, ok_json()),
         Err(e) => engine_err(&e),
@@ -2627,7 +2612,7 @@ route_collection!(route_columns, engine, _peer, method, parts, doc, {
     }
 });
 
-route_table_doc!(route_add_columns, engine, db, table, doc, {
+route_table_fn!(async fn route_add_columns, engine, db, table, doc, {
     let cols = match parse_alter_columns(doc) {
         Ok(c) => c,
         Err(e) => return e,
@@ -2680,7 +2665,7 @@ fn column_not_null_alter(f: &Json) -> bool {
         .unwrap_or(false)
 }
 
-route_table_doc!(route_drop_columns, engine, db, table, doc, {
+route_table_fn!(async fn route_drop_columns, engine, db, table, doc, {
     let names: Vec<&str> = doc
         .get("column_names")
         .and_then(Json::as_arr)
@@ -2701,7 +2686,7 @@ route_table_doc!(route_drop_columns, engine, db, table, doc, {
     (200, ok_json())
 });
 
-route_table_async!(route_list_columns, engine, db, table, {
+route_table_fn!(async fn route_list_columns, engine, db, table, {
     let stmt = Statement::ShowTableColumns {
         table: format!("{db}.{table}"),
     };
@@ -2897,7 +2882,7 @@ async fn route_dump_index(
     }
 }
 
-route_table_sync!(route_list_indexes, engine, db, table, {
+route_table_fn!(fn route_list_indexes, engine, db, table, {
     let full = format!("{db}.{table}");
     let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
     let names: Vec<String> = metas.iter().map(|i| i.name.clone()).collect();
@@ -2991,7 +2976,7 @@ route_collection!(route_docs, engine, _peer, method, parts, doc, {
     }
 });
 
-route_table_doc!(route_docs_insert, engine, db, table, doc, {
+route_table_fn!(async fn route_docs_insert, engine, db, table, doc, {
     let full = format!("{db}.{table}");
     let rows = docs_insert_rows(doc);
     if rows.is_empty() {
@@ -3120,7 +3105,7 @@ async fn execute_docs_insert(
     Ok(n)
 }
 
-route_table_doc!(route_docs_delete, engine, db, table, doc, {
+route_table_fn!(async fn route_docs_delete, engine, db, table, doc, {
     let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
     let where_pred = match parse_filter(filter) {
         Ok(p) => p,
@@ -3142,7 +3127,7 @@ route_table_doc!(route_docs_delete, engine, db, table, doc, {
     }
 });
 
-route_table_doc!(route_docs_update, engine, db, table, doc, {
+route_table_fn!(async fn route_docs_update, engine, db, table, doc, {
     let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
     let Some(update) = doc.get("update").and_then(Json::as_obj) else {
         return err_response(3013, "update needs values");
@@ -3188,7 +3173,7 @@ fn docs_update_assignments(
     Ok(assignments)
 }
 
-route_table_doc!(route_docs_search, engine, db, table, doc, {
+route_table_fn!(async fn route_docs_search, engine, db, table, doc, {
     let full = format!("{db}.{table}");
     let types = column_types(engine, &full);
     let stmt = match docs_select(doc, &db, &table) {
@@ -3291,6 +3276,20 @@ fn counting_statement(selected: &Statement) -> Statement {
     counting
 }
 
+fn json_rows(rows: &[Vec<String>], columns: &[&str]) -> String {
+    rows.iter()
+        .map(|row| {
+            let fields: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("\"{}\":\"{}\"", json_escape(columns[i]), json_escape(v)))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// A
 #[allow(clippy::too_many_arguments)]
 async fn route_segments(
@@ -3310,24 +3309,7 @@ async fn route_segments(
             let rows =
                 crate::show_segments_rows(std::sync::Arc::clone(engine), format!("{db}.{table}"))
                     .await;
-            let items = rows
-                .iter()
-                .map(|row| {
-                    let fields: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            format!(
-                                "\"{}\":\"{}\"",
-                                json_escape(SHOW_SEGMENTS_COLUMNS[i]),
-                                json_escape(v)
-                            )
-                        })
-                        .collect();
-                    format!("{{{}}}", fields.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let items = json_rows(&rows, &SHOW_SEGMENTS_COLUMNS);
             (
                 200,
                 format!(
@@ -3351,24 +3333,7 @@ async fn route_segments(
                 segment,
             )
             .await;
-            let items = rows
-                .iter()
-                .map(|row| {
-                    let fields: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            format!(
-                                "\"{}\":\"{}\"",
-                                json_escape(SHOW_BLOCKS_COLUMNS[i]),
-                                json_escape(v)
-                            )
-                        })
-                        .collect();
-                    format!("{{{}}}", fields.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let items = json_rows(&rows, &SHOW_BLOCKS_COLUMNS);
             (
                 200,
                 format!(
@@ -3961,18 +3926,7 @@ fn variables_scope(scope: &str) -> Option<executor::Scope> {
 /// The one field of a `SET /variables/<scope>` body, with its value spelled the
 /// way the reference reads it (`simdjson` string / number / bool).
 fn single_variable(doc: &Json) -> Option<(String, String)> {
-    let obj = doc.as_obj()?;
-    if obj.len() != 1 {
-        return None;
-    }
-    let (name, value) = &obj[0];
-    let value = match value {
-        Json::Str(s) => s.clone(),
-        Json::Num(n) => n.clone(),
-        Json::Bool(b) => b.to_string(),
-        _ => return None,
-    };
-    Some((name.clone(), value))
+    single_field(doc)
 }
 
 /// One `SHOW BUFFER` row (`physical_show_buffer_impl.cpp`).

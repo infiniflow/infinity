@@ -1479,38 +1479,42 @@ fn decode_chunk_info(cursor: &mut Cursor<'_>) -> Option<WalChunkIndexInfo> {
     })
 }
 
-fn encode_table_def<S: Sink>(sink: &mut S, def: &crate::wal::ddl_def::TableDef) {
-    // Reference `TableDef::WriteAdv` (see `wal::ddl_def`), marshalled through
-    // the WAL's `Sink`.
+fn encode_adv<S: Sink>(sink: &mut S, write: impl FnOnce(&mut Vec<u8>)) {
     let mut buf = Vec::new();
-    def.write_adv(&mut buf);
+    write(&mut buf);
     sink.put(&buf);
 }
 
-fn decode_table_def(cursor: &mut Cursor<'_>) -> Option<crate::wal::ddl_def::TableDef> {
-    use crate::wal::ddl_def::{Reader, TableDef};
-    let mut reader = Reader::new(cursor.remaining_slice());
-    let def = TableDef::read_adv(&mut reader).ok()?;
+fn decode_adv<T>(
+    cursor: &mut Cursor<'_>,
+    read: impl FnOnce(&mut crate::wal::ddl_def::Reader<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut reader = crate::wal::ddl_def::Reader::new(cursor.remaining_slice());
+    let value = read(&mut reader)?;
     let used = reader.pos();
     cursor.take(used)?;
-    Some(def)
+    Some(value)
+}
+
+fn encode_table_def<S: Sink>(sink: &mut S, def: &crate::wal::ddl_def::TableDef) {
+    // Reference `TableDef::WriteAdv` (see `wal::ddl_def`), marshalled through
+    // the WAL's `Sink`.
+    encode_adv(sink, |buf| def.write_adv(buf));
+}
+
+fn decode_table_def(cursor: &mut Cursor<'_>) -> Option<crate::wal::ddl_def::TableDef> {
+    use crate::wal::ddl_def::TableDef;
+    decode_adv(cursor, |reader| TableDef::read_adv(reader).ok())
 }
 
 fn encode_index_base<S: Sink>(sink: &mut S, base: &crate::wal::index_def::IndexDef) {
     // Reference `IndexBase::WriteAdv` (+ the subclass fields), via `index_def`.
-    let mut buf = Vec::new();
-    base.write_adv(&mut buf);
-    sink.put(&buf);
+    encode_adv(sink, |buf| base.write_adv(buf));
 }
 
 fn decode_index_base(cursor: &mut Cursor<'_>) -> Option<crate::wal::index_def::IndexDef> {
-    use crate::wal::ddl_def::Reader;
     use crate::wal::index_def::IndexDef;
-    let mut reader = Reader::new(cursor.remaining_slice());
-    let def = IndexDef::read_adv(&mut reader).ok()?;
-    let used = reader.pos();
-    cursor.take(used)?;
-    Some(def)
+    decode_adv(cursor, |reader| IndexDef::read_adv(reader).ok())
 }
 
 fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
@@ -1988,6 +1992,15 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
     }
 }
 
+fn decode_db_table_ids(cursor: &mut Cursor<'_>) -> Option<(String, String, String, String)> {
+    Some((
+        cursor.string()?,
+        cursor.string()?,
+        cursor.string()?,
+        cursor.string()?,
+    ))
+}
+
 fn decode_wal_strings(cursor: &mut Cursor<'_>) -> Option<Vec<String>> {
     let count = cursor.len()?;
     let mut out = Vec::with_capacity(count);
@@ -2168,10 +2181,7 @@ fn decode_wal_drop_table_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -
 }
 
 fn decode_wal_create_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
-    let db_name = cursor.string()?;
-    let db_id = cursor.string()?;
-    let table_name = cursor.string()?;
-    let table_id = cursor.string()?;
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
     let index_id = cursor.string()?;
     let index_base = decode_index_base(cursor)?;
     let segment_count = cursor.len()?;
@@ -2220,10 +2230,7 @@ fn decode_wal_import_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Op
 }
 
 fn decode_wal_append_v2(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd> {
-    let db_name = cursor.string()?;
-    let db_id = cursor.string()?;
-    let table_name = cursor.string()?;
-    let table_id = cursor.string()?;
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
     let range_count = cursor.len()?;
     let mut row_ranges = Vec::with_capacity(range_count);
     for _ in 0..range_count {
@@ -2252,10 +2259,7 @@ fn decode_wal_delete_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Op
 }
 
 fn decode_wal_patch_v2(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd> {
-    let db_name = cursor.string()?;
-    let db_id = cursor.string()?;
-    let table_name = cursor.string()?;
-    let table_id = cursor.string()?;
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
     let row_ids = decode_wal_rows(cursor)?;
     let columns = decode_wal_u64s(cursor)?;
     let block = decode_wal_block(cursor, layout)?;
@@ -2277,10 +2281,7 @@ fn decode_wal_checkpoint_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -
 }
 
 fn decode_wal_compact_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
-    let db_name = cursor.string()?;
-    let db_id = cursor.string()?;
-    let table_name = cursor.string()?;
-    let table_id = cursor.string()?;
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
     let index_names = decode_wal_strings(cursor)?;
     let index_ids = decode_wal_strings(cursor)?;
     let new_segment_infos = decode_wal_segment_infos(cursor)?;
@@ -2298,10 +2299,7 @@ fn decode_wal_compact_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> O
 }
 
 fn decode_wal_dump_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
-    let db_name = cursor.string()?;
-    let db_id = cursor.string()?;
-    let table_name = cursor.string()?;
-    let table_id = cursor.string()?;
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
     let index_name = cursor.string()?;
     let index_id = cursor.string()?;
     let segment_id = cursor.u32()?;
@@ -2335,15 +2333,8 @@ fn decode_wal_rename_table_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout)
 fn decode_wal_add_columns_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
     Some({
         {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let idx_count = cursor.len()?;
-            let mut column_idx_list = Vec::with_capacity(idx_count);
-            for _ in 0..idx_count {
-                column_idx_list.push(cursor.u32()?);
-            }
+            let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+            let column_idx_list = decode_wal_u32s(cursor)?;
             let def_count = cursor.len()?;
             let mut column_defs = Vec::with_capacity(def_count);
             for _ in 0..def_count {
@@ -2370,26 +2361,14 @@ fn decode_wal_add_columns_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) 
 fn decode_wal_drop_columns_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
     Some({
         {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let name_count = cursor.len()?;
-            let mut column_names = Vec::with_capacity(name_count);
-            for _ in 0..name_count {
-                column_names.push(cursor.string()?);
-            }
-            let id_count = cursor.len()?;
-            let mut column_ids = Vec::with_capacity(id_count);
-            for _ in 0..id_count {
-                column_ids.push(cursor.u64()? as u32);
-            }
+            let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+            let column_names = decode_wal_strings(cursor)?;
+            let column_ids: Vec<u32> = decode_wal_u64s(cursor)?
+                .into_iter()
+                .map(|id| id as u32)
+                .collect();
             let table_key = cursor.string()?;
-            let key_count = cursor.len()?;
-            let mut column_keys = Vec::with_capacity(key_count);
-            for _ in 0..key_count {
-                column_keys.push(cursor.string()?);
-            }
+            let column_keys = decode_wal_strings(cursor)?;
             WalCmd::DropColumns {
                 db_name,
                 db_id,
@@ -2413,10 +2392,7 @@ fn decode_wal_drop_columns_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout)
 fn decode_wal_alter_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
     Some({
         {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
+            let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
             let index_name = cursor.string()?;
             let index_id = cursor.string()?;
             let count = cursor.len()?;
@@ -2490,10 +2466,7 @@ fn decode_wal_restore_table_snapshot(
     cursor: &mut Cursor<'_>,
     layout: DataBlockLayout,
 ) -> Option<WalCmd> {
-    let db_name = cursor.string()?;
-    let db_id = cursor.string()?;
-    let table_name = cursor.string()?;
-    let table_id = cursor.string()?;
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
     let snapshot_name = cursor.string()?;
     let table_def = {
         use crate::wal::ddl_def::Reader;

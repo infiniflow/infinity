@@ -143,7 +143,7 @@ pub(crate) fn expr_cols(e: &ExprAst, out: &mut Vec<String>) {
     }
 }
 
-fn pred_cols(p: &Predicate, out: &mut Vec<String>) {
+pub(crate) fn pred_cols(p: &Predicate, out: &mut Vec<String>) {
     match p {
         Predicate::Cmp(a, _, b) => {
             expr_cols(a, out);
@@ -179,14 +179,7 @@ pub(crate) fn bin_text(op: BinOp) -> &'static str {
 }
 
 pub(crate) fn cmp_text(op: CmpOp) -> &'static str {
-    match op {
-        CmpOp::Eq => "=",
-        CmpOp::Ne => "!=",
-        CmpOp::Lt => "<",
-        CmpOp::Le => "<=",
-        CmpOp::Gt => ">",
-        CmpOp::Ge => ">=",
-    }
+    op.as_str()
 }
 
 pub(crate) fn bool_text(op: BoolOp) -> &'static str {
@@ -453,11 +446,85 @@ fn add_column_ids(ids: &mut HashMap<String, usize>, columns: &[String]) {
     }
 }
 
-fn annotate_column(column: &str, ids: &HashMap<String, usize>) -> String {
+pub(crate) fn annotate_column(column: &str, ids: &HashMap<String, usize>) -> String {
     match ids.get(column) {
         Some(id) => explain_format!("{column} (#{id})"),
         None => column.to_string(),
     }
+}
+
+fn agg_plan_ids(
+    keys: &[String],
+    items: &[SelectItem],
+    include_aggregate_args: bool,
+) -> HashMap<String, usize> {
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    add_column_ids(&mut ids, keys);
+    for it in items {
+        let c = match it {
+            SelectItem::Column(c) => Some(c.clone()),
+            SelectItem::Aggregate(a) if include_aggregate_args => Some(a.args[0].clone()),
+            _ => None,
+        };
+        if let Some(c) = c {
+            add_column_id(&mut ids, &c);
+        }
+    }
+    ids
+}
+
+fn hash_agg_column_keys(p: &HashAggPlan) -> Vec<String> {
+    p.group_by
+        .iter()
+        .filter_map(|e| match e {
+            ExprAst::Column(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn aggregate_projection_exprs(
+    items: &[SelectItem],
+    ids: &HashMap<String, usize>,
+    distinct_all: bool,
+) -> Vec<String> {
+    items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Column(c) => annotate_column(c, ids),
+            SelectItem::Aggregate(a) => {
+                let id = ids.get(&a.args[0]).copied().unwrap_or(0);
+                if distinct_all || a.distinct {
+                    explain_format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
+                } else {
+                    explain_format!("{}({}) (#{id})", a.func.as_str(), a.args[0])
+                }
+            }
+            _ => String::new(),
+        })
+        .collect()
+}
+
+fn push_project_header(
+    lines: &mut Vec<String>,
+    table_index: &str,
+    project_id: u64,
+    exprs: &[String],
+) {
+    lines.push(header(0, "PROJECT", project_id));
+    lines.push(attr(0, table_index));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
+    ));
+}
+
+fn aggregate_arg_expr(a: &parser::SelectAgg) -> ExprAst {
+    a.arg_exprs
+        .first()
+        .cloned()
+        .flatten()
+        .unwrap_or_else(|| ExprAst::Column(a.args.first().cloned().unwrap_or_default()))
 }
 
 fn append_sort_expressions(
@@ -528,43 +595,15 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
         .collect();
 
     // column ids: group keys first, then the columns of the select items
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    add_column_ids(&mut ids, &keys);
-    for it in p.items {
-        let c = match it {
-            SelectItem::Column(c) => Some(c.clone()),
-            SelectItem::Aggregate(a) => Some(a.args[0].clone()),
-            _ => None,
-        };
-        if let Some(c) = c {
-            add_column_id(&mut ids, &c);
-        }
-    }
+    let ids = agg_plan_ids(&keys, p.items, true);
     let anno = |c: &str| annotate_column(c, &ids);
 
     let has_sort = !p.order_by.is_empty();
     let project_id: u64 = if has_sort { 6 } else { 5 };
 
     let mut lines = Vec::new();
-    lines.push(header(0, "PROJECT", project_id));
-    lines.push(attr(0, "table index: #8"));
-    let exprs: Vec<String> = p
-        .items
-        .iter()
-        .map(|it| match it {
-            SelectItem::Column(c) => anno(c),
-            SelectItem::Aggregate(a) => {
-                // `count(DISTINCT c) (#<id>)` — the id trails the whole call
-                let id = ids.get(&a.args[0]).copied().unwrap_or(0);
-                explain_format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
-            }
-            _ => String::new(),
-        })
-        .collect();
-    lines.push(attr(
-        0,
-        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
-    ));
+    let exprs = aggregate_projection_exprs(p.items, &ids, true);
+    push_project_header(&mut lines, "table index: #8", project_id, &exprs);
 
     if has_sort {
         append_sort_expressions(&mut lines, 5, p.order_by, &ids);
@@ -647,23 +686,10 @@ pub struct HashAggPlan<'a> {
 /// `PROJECT (5)`).
 pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
     let (alias, db) = explain_table_alias_db(p.table);
-    let keys: Vec<String> = p
-        .group_by
-        .iter()
-        .filter_map(|e| match e {
-            ExprAst::Column(c) => Some(c.clone()),
-            _ => None,
-        })
-        .collect();
+    let keys = hash_agg_column_keys(p);
     // Ids follow the reference: group keys first, then the projected columns,
     // then the synthetic `__rowid` the aggregate counts.
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    add_column_ids(&mut ids, &keys);
-    for it in p.items {
-        if let SelectItem::Column(c) = it {
-            add_column_id(&mut ids, c);
-        }
-    }
+    let mut ids = agg_plan_ids(&keys, p.items, false);
     add_column_id(&mut ids, "__rowid");
     let anno = |c: &str| annotate_column(c, &ids);
     let rowid = anno("__rowid");
@@ -671,8 +697,6 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
     let has_sort = !p.order_by.is_empty();
     let project_id = if has_sort { 5 } else { 4 };
     let mut lines = Vec::new();
-    lines.push(header(0, "PROJECT", project_id));
-    lines.push(attr(0, "table index: #4"));
     let exprs: Vec<String> = p
         .items
         .iter()
@@ -701,10 +725,7 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
             _ => None,
         })
         .collect();
-    lines.push(attr(
-        0,
-        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
-    ));
+    push_project_header(&mut lines, "table index: #4", project_id, &exprs);
 
     // The aggregate list as `AGGREGATE` prints it.
     let agg_txt: Vec<String> = p
@@ -773,14 +794,7 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
 
 pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     let (alias, db) = explain_table_alias_db(p.table);
-    let keys: Vec<String> = p
-        .group_by
-        .iter()
-        .filter_map(|e| match e {
-            ExprAst::Column(c) => Some(c.clone()),
-            _ => None,
-        })
-        .collect();
+    let keys = hash_agg_column_keys(p);
     let aggs: Vec<(parser::AggFunc, String, bool)> = p
         .items
         .iter()
@@ -790,44 +804,18 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
         })
         .collect();
 
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    add_column_ids(&mut ids, &keys);
-    for it in p.items {
-        let c = match it {
-            SelectItem::Column(c) => Some(c.clone()),
-            SelectItem::Aggregate(a) => Some(a.args[0].clone()),
-            _ => None,
-        };
-        if let Some(c) = c {
-            add_column_id(&mut ids, &c);
-        }
-    }
+    let ids = agg_plan_ids(&keys, p.items, true);
     let anno = |c: &str| annotate_column(c, &ids);
 
     let has_sort = !p.order_by.is_empty();
     let mut lines = Vec::new();
-    lines.push(header(0, "PROJECT", if has_sort { 6 } else { 5 }));
-    lines.push(attr(0, "table index: #8"));
-    let exprs: Vec<String> = p
-        .items
-        .iter()
-        .map(|it| match it {
-            SelectItem::Column(c) => anno(c),
-            SelectItem::Aggregate(a) => {
-                let id = ids.get(&a.args[0]).copied().unwrap_or(0);
-                if a.distinct {
-                    explain_format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
-                } else {
-                    explain_format!("{}({}) (#{id})", a.func.as_str(), a.args[0])
-                }
-            }
-            _ => String::new(),
-        })
-        .collect();
-    lines.push(attr(
-        0,
-        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
-    ));
+    let exprs = aggregate_projection_exprs(p.items, &ids, false);
+    push_project_header(
+        &mut lines,
+        "table index: #8",
+        if has_sort { 6 } else { 5 },
+        &exprs,
+    );
 
     if has_sort {
         append_sort_expressions(&mut lines, 5, p.order_by, &ids);
@@ -1011,36 +999,34 @@ struct ExplainColumns {
     project_cols: Vec<String>,
 }
 
-fn explain_select_columns(p: &SelectPlan) -> ExplainColumns {
+fn collect_explain_ids(
+    seed: &[String],
+    order_by: &[OrderKey],
+    items: &[SelectItem],
+    schema: &[String],
+    skip_rowid_sort: bool,
+) -> (HashMap<String, usize>, Vec<String>, Vec<String>) {
     let mut ids: HashMap<String, usize> = HashMap::new();
-    let mut filter_cols = Vec::new();
-    if let Some(w) = p.where_pred {
-        pred_cols(w, &mut filter_cols);
-    }
-    for c in &filter_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
+    for c in seed {
+        add_column_id(&mut ids, c);
     }
     let mut sort_cols: Vec<String> = Vec::new();
-    for k in p.order_by {
+    for k in order_by {
         match &k.expr {
             Some(e) if !matches!(e, ExprAst::Column(_)) => expr_cols(e, &mut sort_cols),
             // `row_id()` sorts by the synthetic `__rowid`.
-            _ if k.column.eq_ignore_ascii_case("row_id") => {}
+            _ if skip_rowid_sort && k.column.eq_ignore_ascii_case("row_id") => {}
             _ => add_col(&mut sort_cols, &k.column),
         }
     }
     for c in &sort_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
+        add_column_id(&mut ids, c);
     }
     let mut project_cols = Vec::new();
-    for it in p.items {
+    for it in items {
         match it {
             SelectItem::Star => {
-                for c in p.schema {
+                for c in schema {
                     add_col(&mut project_cols, c);
                 }
             }
@@ -1050,10 +1036,18 @@ fn explain_select_columns(p: &SelectPlan) -> ExplainColumns {
         }
     }
     for c in &project_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
+        add_column_id(&mut ids, c);
     }
+    (ids, sort_cols, project_cols)
+}
+
+fn explain_select_columns(p: &SelectPlan) -> ExplainColumns {
+    let mut filter_cols = Vec::new();
+    if let Some(w) = p.where_pred {
+        pred_cols(w, &mut filter_cols);
+    }
+    let (mut ids, sort_cols, project_cols) =
+        collect_explain_ids(&filter_cols, p.order_by, p.items, p.schema, true);
     // `ROW_ID()` / `ORDER BY row_id()` reference the synthetic `__rowid` column.
     let uses_rowid = p.items.iter().any(
         |it| matches!(it, SelectItem::Func { name, .. } if name.eq_ignore_ascii_case("row_id")),
@@ -1675,42 +1669,8 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     for c in &left {
         pred_cols(c, &mut leftover_cols);
     }
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    for c in &leftover_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
-    let mut sort_cols: Vec<String> = Vec::new();
-    for k in p.order_by {
-        match &k.expr {
-            Some(e) if !matches!(e, ExprAst::Column(_)) => expr_cols(e, &mut sort_cols),
-            _ => add_col(&mut sort_cols, &k.column),
-        }
-    }
-    for c in &sort_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
-    let mut project_cols = Vec::new();
-    for it in p.items {
-        match it {
-            SelectItem::Star => {
-                for c in p.schema {
-                    add_col(&mut project_cols, c);
-                }
-            }
-            SelectItem::Column(c) => add_col(&mut project_cols, c),
-            SelectItem::Expr(e) => expr_cols(e, &mut project_cols),
-            _ => {}
-        }
-    }
-    for c in &project_cols {
-        if !ids.contains_key(c) {
-            ids.insert(c.clone(), ids.len());
-        }
-    }
+    let (ids, sort_cols, _project_cols) =
+        collect_explain_ids(&leftover_cols, p.order_by, p.items, p.schema, false);
 
     let has_sort = !p.order_by.is_empty();
     let has_filter = !left.is_empty();
@@ -1992,10 +1952,7 @@ pub fn explain_logical_agg(
     let mut in_cols = keys.clone();
     for it in items {
         if let SelectItem::Aggregate(a) = it {
-            let expr =
-                a.arg_exprs.first().cloned().flatten().unwrap_or_else(|| {
-                    ExprAst::Column(a.args.first().cloned().unwrap_or_default())
-                });
+            let expr = aggregate_arg_expr(a);
             expr_cols(&expr, &mut in_cols);
         }
     }
@@ -2014,10 +1971,7 @@ pub fn explain_logical_agg(
     let mut proj_exprs: Vec<String> = Vec::new();
     for it in items {
         if let SelectItem::Aggregate(a) = it {
-            let expr =
-                a.arg_exprs.first().cloned().flatten().unwrap_or_else(|| {
-                    ExprAst::Column(a.args.first().cloned().unwrap_or_default())
-                });
+            let expr = aggregate_arg_expr(a);
             // The argument as shown inside the projection: a bare column keeps
             // its name, a computed expression is wrapped in parentheses.
             let arg_bare = match &expr {

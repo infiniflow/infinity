@@ -267,20 +267,16 @@ impl ByteSliceWriter {
 
     /// C++ `WriteVInt`.
     pub fn write_vint(&mut self, value: u32) -> u32 {
-        let mut i = value;
-        let mut len = 1;
-        while i & !0x7F != 0 {
-            self.write_byte(((i & 0x7F) | 0x80) as u8);
-            i >>= 7;
-            len += 1;
-        }
-        self.write_byte((i & 0x7F) as u8);
-        len
+        self.write_varint(value)
     }
 
     /// C++ `WriteVLong`.
     pub fn write_vlong(&mut self, value: u64) -> u32 {
-        let mut i = value;
+        self.write_varint(value)
+    }
+
+    fn write_varint<T: Copy + Into<u64>>(&mut self, value: T) -> u32 {
+        let mut i: u64 = value.into();
         let mut len = 1;
         while i & !0x7F != 0 {
             self.write_byte(((i & 0x7F) | 0x80) as u8);
@@ -443,28 +439,24 @@ impl<'a> ByteSliceReader<'a> {
         Ok(self.read_vuint32()? as i32)
     }
 
-    pub fn read_vuint32(&mut self) -> Result<u32> {
+    fn read_varint(&mut self) -> Result<u64> {
         let mut byte = self.read_byte()?;
-        let mut value = (byte & 0x7F) as u32;
+        let mut value = u64::from(byte & 0x7F);
         let mut shift = 7;
         while byte & 0x80 != 0 {
             byte = self.read_byte()?;
-            value |= ((byte & 0x7F) as u32) << shift;
+            value |= u64::from(byte & 0x7F) << shift;
             shift += 7;
         }
         Ok(value)
     }
 
+    pub fn read_vuint32(&mut self) -> Result<u32> {
+        Ok(self.read_varint()? as u32)
+    }
+
     pub fn read_vuint64(&mut self) -> Result<u64> {
-        let mut byte = self.read_byte()?;
-        let mut value = (byte & 0x7F) as u64;
-        let mut shift = 7;
-        while byte & 0x80 != 0 {
-            byte = self.read_byte()?;
-            value |= ((byte & 0x7F) as u64) << shift;
-            shift += 7;
-        }
-        Ok(value)
+        self.read_varint()
     }
 
     /// C++ `Read`: copies at most `len` bytes across slice boundaries and
@@ -545,12 +537,7 @@ impl FileWriter {
     }
 
     pub fn write_vint(&mut self, vi: i32) -> Result<()> {
-        let mut i = vi as u32;
-        while i & !0x7F != 0 {
-            self.write_byte(((i & 0x7F) | 0x80) as u8)?;
-            i >>= 7;
-        }
-        self.write_byte((i & 0x7F) as u8)
+        self.write_varint(u64::from(vi as u32))
     }
 
     pub fn write_long(&mut self, i: i64) -> Result<()> {
@@ -559,7 +546,10 @@ impl FileWriter {
     }
 
     pub fn write_vlong(&mut self, vi: i64) -> Result<()> {
-        let mut i = vi as u64;
+        self.write_varint(vi as u64)
+    }
+
+    fn write_varint(&mut self, mut i: u64) -> Result<()> {
         while i & !0x7F != 0 {
             self.write_byte(((i & 0x7F) | 0x80) as u8)?;
             i >>= 7;
@@ -654,15 +644,19 @@ impl FileReader {
     }
 
     pub fn read_vint(&mut self) -> Result<i32> {
+        Ok(self.read_varint32()? as i32)
+    }
+
+    fn read_varint32(&mut self) -> Result<u32> {
         let mut byte = self.read_byte()?;
-        let mut i = (byte & 0x7F) as u32;
+        let mut i = u32::from(byte & 0x7F);
         let mut shift = 7;
         while byte & 0x80 != 0 {
             byte = self.read_byte()?;
-            i |= ((byte & 0x7F) as u32) << shift;
+            i |= u32::from(byte & 0x7F) << shift;
             shift += 7;
         }
-        Ok(i as i32)
+        Ok(i)
     }
 
     pub fn read_long(&mut self) -> Result<i64> {
@@ -673,11 +667,11 @@ impl FileReader {
 
     pub fn read_vlong(&mut self) -> Result<i64> {
         let mut byte = self.read_byte()?;
-        let mut i = (byte & 0x7F) as u64;
+        let mut i = u64::from(byte & 0x7F);
         let mut shift = 7;
         while byte & 0x80 != 0 {
             byte = self.read_byte()?;
-            i |= ((byte & 0x7F) as u64) << shift;
+            i |= u64::from(byte & 0x7F) << shift;
             shift += 7;
         }
         Ok(i as i64)

@@ -28,7 +28,7 @@ use parser::{ExprAst, Literal, MatchClause, Predicate, SearchClause, SelectItem}
 
 use crate::engine::pg_compat::materialization;
 use crate::explain::{
-    add_col, attr, explain_format, expr_cols, header, render_expr, JoinPlanParts,
+    add_col, annotate_column, attr, explain_format, header, pred_cols, render_expr, JoinPlanParts,
 };
 
 /// A `SELECT … SEARCH MATCH …` reduced to what the printer needs.
@@ -405,13 +405,6 @@ fn search_idx_annotation(schema: &[String], c: &str) -> String {
     }
 }
 
-fn search_leaf_annotation(ids: &HashMap<String, usize>, c: &str) -> String {
-    match ids.get(c) {
-        Some(i) => explain_format!("{c} (#{i})"),
-        None => c.to_string(),
-    }
-}
-
 fn search_filter_strings(
     filter_src: Option<&Predicate>,
     indexed_any: bool,
@@ -419,7 +412,7 @@ fn search_filter_strings(
     ids: &HashMap<String, usize>,
 ) -> (String, String) {
     let idx_annotation = |c: &str| search_idx_annotation(schema, c);
-    let leaf_annotation = |c: &str| search_leaf_annotation(ids, c);
+    let leaf_annotation = |c: &str| annotate_column(c, ids);
     let index_filter = match filter_src {
         Some(w) if indexed_any => render_pred_ids(w, &idx_annotation),
         _ => "None".to_string(),
@@ -438,7 +431,7 @@ fn search_knn_filter(
     ids: &HashMap<String, usize>,
 ) -> Option<String> {
     let idx_annotation = |c: &str| search_idx_annotation(schema, c);
-    let leaf_annotation = |c: &str| search_leaf_annotation(ids, c);
+    let leaf_annotation = |c: &str| annotate_column(c, ids);
     filter_src.map(|w| {
         if indexed_any {
             render_pred_ids(w, &idx_annotation)
@@ -824,32 +817,6 @@ fn canonical_fusion_params(params: &str) -> String {
         parts.join_plan_parts(",")
     } else {
         explain_format!("{params}")
-    }
-}
-
-/// Collects the column names referenced by a predicate (first-appearance order).
-fn pred_cols(p: &Predicate, out: &mut Vec<String>) {
-    match p {
-        Predicate::Cmp(a, _, b) => {
-            expr_cols(a, out);
-            expr_cols(b, out);
-        }
-        Predicate::Bool(a, _, b) => {
-            pred_cols(a, out);
-            pred_cols(b, out);
-        }
-        Predicate::Not(a) => pred_cols(a, out),
-        Predicate::IsNull(e, _) | Predicate::IsTrue(e) => expr_cols(e, out),
-        Predicate::Like(a, b, ..) => {
-            expr_cols(a, out);
-            expr_cols(b, out);
-        }
-        Predicate::In(a, list, _) => {
-            expr_cols(a, out);
-            for e in list {
-                expr_cols(e, out);
-            }
-        }
     }
 }
 
