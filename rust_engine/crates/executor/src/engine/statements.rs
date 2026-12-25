@@ -1629,6 +1629,570 @@ fn build_tensor_stage_out(
     out
 }
 
+fn cached_complete_mv_index(
+    cached: &Option<Arc<std::sync::RwLock<MultiVectorIndex>>>,
+    reserved: usize,
+) -> Option<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+    // `doc_count` counts parsed documents only: a column with a NULL or
+    // unparseable tensor row would never look complete and every search would
+    // rebuild the index. The index tracks the rows it has *seen* instead.
+    let idx = cached.clone()?;
+    let complete = idx
+        .read()
+        .map(|index| index.is_complete(reserved))
+        .unwrap_or(false);
+    if complete {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn multivector_cell_text(cell: Option<&Value>) -> Option<String> {
+    match cell {
+        Some(Value::Str(s)) => Some(s.clone()),
+        Some(other) => Some(other.to_slt_string()),
+        None => None,
+    }
+}
+
+fn plaid_prefix_usable(seqs_len: usize, docs: usize, prefix_ok: bool) -> bool {
+    seqs_len > 0 && (docs == seqs_len || (prefix_ok && docs < seqs_len))
+}
+
+struct MatchQueryPlan<'a> {
+    query_items: std::borrow::Cow<'a, [String]>,
+    query_vector_items: Option<&'a [f64]>,
+    metric: String,
+    topn: usize,
+    params: String,
+}
+
+struct PreparedMatch<'a> {
+    schema: Vec<String>,
+    types: Vec<String>,
+    col_idx: usize,
+    query_started: std::time::Instant,
+    in_filter: Option<Expr>,
+    knn_opts: knn_scan::KnnScanOptions,
+    search_filter: Option<Expr>,
+    query_plan: MatchQueryPlan<'a>,
+    threshold: Option<f64>,
+    is_sparse: bool,
+    is_tensor: bool,
+}
+
+struct MatchRowFilter<'a> {
+    pred: Option<&'a Expr>,
+    in_filter: Option<&'a Expr>,
+    search_filter: Option<&'a Expr>,
+    has_filter: bool,
+    allowed_is_some: bool,
+}
+
+impl MatchRowFilter<'_> {
+    fn raw_keep(&self, row: &[Value]) -> bool {
+        self.pred.is_none_or(|p| p.eval_predicate(row))
+            && self.in_filter.is_none_or(|p| p.eval_predicate(row))
+            && self.search_filter.is_none_or(|p| p.eval_predicate(row))
+    }
+
+    fn keep(&self, row: &[Value]) -> bool {
+        if self.has_filter && self.allowed_is_some {
+            return true;
+        }
+        self.raw_keep(row)
+    }
+}
+
+struct MatchRowState<'a> {
+    has_filter: bool,
+    bit_sparse: bool,
+    tombstones: Option<Arc<common::RowBitmap>>,
+    tombstones_ok: bool,
+    allowed: Option<Arc<common::RowMask>>,
+    filter: MatchRowFilter<'a>,
+}
+
+fn validate_match_column_decl(m: &MatchClause, decl: &str) -> Result<()> {
+    if !is_embedding_type(decl) && !is_tensor_type(decl) && !is_sparse_type(decl) {
+        return Err(Error::Invalid(format!(
+            "syntax: column '{}' is not a vector column",
+            m.column
+        )));
+    }
+    Ok(())
+}
+
+fn build_query_f32(query_items: &[String], query_vector_items: Option<&[f64]>) -> Vec<f32> {
+    if let Some(values) = query_vector_items {
+        values.iter().map(|x| *x as f32).collect()
+    } else {
+        query_items
+            .iter()
+            .filter_map(|x| x.parse::<f32>().ok())
+            .collect()
+    }
+}
+
+struct OpenedEngineParts {
+    snapshot_dir: PathBuf,
+    snapshot_root: PathBuf,
+    catalog: Catalog,
+    persistence: Option<Arc<storage::persistence::PersistenceManager>>,
+    txn: TxnManager,
+    registration: Option<StoreRegistration>,
+}
+
+async fn open_engine_parts(dir: &Path, options: &EngineOptions) -> Result<OpenedEngineParts> {
+    // The engine's runtime, created before any engine work. Every fan-out below
+    // spawns on the runtime installed here, and `index::parallel` has no pool
+    // of its own: a fan-out that ran first would silently collapse to the
+    // calling thread.
+    let _ = crate::scheduler::scheduler();
+    // `Config::SnapshotDir()`: snapshots live next to the data root unless the
+    // caller names a directory (the CLI always does).
+    let snapshot_dir = options
+        .snapshot_dir
+        .clone()
+        .unwrap_or_else(|| dir.join("snapshot"));
+    let snapshot_root = crate::snapshot::resolve_snapshot_root(&snapshot_dir).await?;
+    let catalog = open_engine_catalog(dir, options).await?;
+    let persistence = open_engine_persistence(dir, options, &catalog).await?;
+    let registration = install_engine_chunk_store(dir, persistence.as_ref());
+    // The row/meta store, on the same substrate as the catalog.
+    let wal_dir = dir.join("wal");
+    let txn = TxnManager::open(wal_dir.join("wal.log"), catalog.store().clone())
+        .await?
+        .with_catalog_store(catalog.store().clone());
+    Ok(OpenedEngineParts {
+        snapshot_dir,
+        snapshot_root,
+        catalog,
+        persistence,
+        txn,
+        registration,
+    })
+}
+
+async fn open_engine_catalog(dir: &Path, options: &EngineOptions) -> Result<Catalog> {
+    // The catalog lives at `<dir>/catalog` by default: the path and the
+    // substrate the C++ engine uses for its catalog RocksDB, so a C++ engine
+    // can open the directory the port wrote.
+    let catalog_dir = options
+        .catalog_dir
+        .clone()
+        .unwrap_or_else(|| dir.join("catalog"));
+    let path = catalog_dir.clone();
+    let catalog_store = crate::scheduler::scheduler()
+        .spawn_blocking(move || storage::open_store(&path))
+        .await?;
+    // A no-WAL open first undoes whatever the previous process wrote after its
+    // last checkpoint, then wraps the store so this process's writes are
+    // journaled too.
+    deferred_catalog::rollback_pending(catalog_store.as_ref(), &catalog_dir)?;
+    let catalog_store: Arc<dyn MetaStore> = if options.wal_enabled {
+        catalog_store
+    } else {
+        Arc::new(deferred_catalog::DeferredCatalogStore::new(
+            catalog_store,
+            &catalog_dir,
+        ))
+    };
+    // The catalog **is** the reference's key space: every DDL writes the C++
+    // layout directly.
+    let catalog = Catalog::with_store(catalog_store);
+    catalog.init_key_space()?;
+    Ok(catalog)
+}
+
+async fn open_engine_persistence(
+    dir: &Path,
+    options: &EngineOptions,
+    catalog: &Catalog,
+) -> Result<Option<Arc<storage::persistence::PersistenceManager>>> {
+    // The reference keeps its data files in objects and describes them in
+    // `pm|object|`; open the `data/` tree before anything reads a block.
+    let Some(object_dir) = options.object_dir.as_ref() else {
+        return Ok(None);
+    };
+    let object_dir = object_dir.clone();
+    let data_dir = dir.join("data");
+    let store = catalog.store().clone();
+    let pm = crate::scheduler::scheduler()
+        .spawn_blocking(move || {
+            storage::persistence::PersistenceManager::with_catalog(
+                store,
+                object_dir,
+                data_dir,
+                storage::persistence::DEFAULT_OBJECT_SIZE_LIMIT,
+            )
+        })
+        .await?;
+    pm.restore_missing_files().await?;
+    Ok(Some(Arc::new(pm)))
+}
+
+fn install_engine_chunk_store(
+    dir: &Path,
+    persistence: Option<&Arc<storage::persistence::PersistenceManager>>,
+) -> Option<StoreRegistration> {
+    // `InfinityContext::instance().persistence_manager()`: once the engine has a
+    // manager, **every** data file it writes is published through it. Installed
+    // **for this engine's root**, not as the process default.
+    match persistence {
+        Some(pm) => {
+            storage::chunk_store::install_chunk_store_for(
+                dir,
+                Arc::new(storage::chunk_store::PersistentChunkStore::new(
+                    Arc::clone(pm),
+                    dir,
+                )),
+            );
+            Some(StoreRegistration::new(dir))
+        }
+        // A plain open never undoes a manager another open installed.
+        None => {
+            storage::chunk_store::install_local_chunk_store_unless_persistent();
+            None
+        }
+    }
+}
+
+fn profile_mark(profile: bool, phase: &mut std::time::Instant, name: &str) {
+    if profile {
+        eprintln!("open {name}: {:?}", phase.elapsed());
+    }
+    *phase = std::time::Instant::now();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_open_recovery(
+    replayed_commands: usize,
+    restored_rows: usize,
+    restored_deletes: usize,
+    floor_tables: usize,
+    mapped_tables: usize,
+    mapped_segments: usize,
+    applied: TxnTimeStamp,
+    open_start: std::time::Instant,
+) {
+    // The one line a restart should have: what it took from the WAL, what it
+    // put back, and how much of the catalog it had to map to do it.
+    if replayed_commands > 0 || restored_rows > 0 || restored_deletes > 0 {
+        common::log_info!(
+            "recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
+             restored {restored_rows} row(s) and {restored_deletes} delete(s) over \
+             {floor_tables} table floor(s); {mapped_tables} table(s) / {mapped_segments} \
+             segment(s) mapped, {:?} so far",
+            open_start.elapsed()
+        );
+    }
+}
+
+fn log_open_total(profile: bool, open_start: std::time::Instant) {
+    if profile {
+        common::log_info!("open total: {:?}", open_start.elapsed());
+    }
+}
+
+fn disarm_store_registration(registration: Option<&mut StoreRegistration>) {
+    // The engine is complete: its `Drop` releases the registration, and the
+    // guard must not undo it under a live engine.
+    if let Some(registration) = registration {
+        registration.disarm();
+    }
+}
+
+struct SmveChunkHeader {
+    count: usize,
+    projection_len: usize,
+    bmp_offset: usize,
+}
+
+fn parse_smve_chunk_header(
+    bytes: &[u8],
+    width: u32,
+    topk: u32,
+    dims: usize,
+) -> Option<SmveChunkHeader> {
+    if bytes.len() < 20 {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let stored_projection_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
+        return None;
+    }
+    let projection_bytes = (w as usize)
+        .checked_mul(embedding_dim as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if stored_projection_len != 0 && stored_projection_len != projection_bytes {
+        return None;
+    }
+    let bmp_offset = 20usize.checked_add(stored_projection_len)?;
+    if bmp_offset >= bytes.len() {
+        return None;
+    }
+    Some(SmveChunkHeader {
+        count,
+        projection_len: stored_projection_len,
+        bmp_offset,
+    })
+}
+
+fn accept_smve_projection(
+    bytes: &[u8],
+    stored_projection_len: usize,
+    first_projection: &mut Option<Vec<u8>>,
+    projection: &mut Vec<f32>,
+) -> bool {
+    if stored_projection_len == 0 {
+        return true;
+    }
+    let raw_projection = &bytes[20..20 + stored_projection_len];
+    match first_projection {
+        Some(first) if first.as_slice() != raw_projection => false,
+        Some(_) => true,
+        None => {
+            *projection = raw_projection
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            *first_projection = Some(raw_projection.to_vec());
+            true
+        }
+    }
+}
+
+fn select_smve_chunk_files(
+    paths: Vec<std::path::PathBuf>,
+    width: u32,
+    topk: u32,
+    dims: usize,
+    reserved: usize,
+) -> Option<(Vec<(storage::mapped::MappedFile, usize, usize)>, Vec<f32>)> {
+    let mut files: Vec<(storage::mapped::MappedFile, usize, usize)> = Vec::new();
+    let mut first_projection: Option<Vec<u8>> = None;
+    let mut projection: Vec<f32> = Vec::new();
+    let mut total_count = 0usize;
+    let mut total_bytes = 0usize;
+    for path in paths {
+        let Ok(map) = storage::chunk_store::chunk_store().open(&path) else {
+            continue;
+        };
+        let bytes: &[u8] = &map;
+        let Some(header) = parse_smve_chunk_header(bytes, width, topk, dims) else {
+            continue;
+        };
+        if !accept_smve_projection(
+            bytes,
+            header.projection_len,
+            &mut first_projection,
+            &mut projection,
+        ) {
+            continue;
+        }
+        total_count = total_count.saturating_add(header.count);
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        files.push((map, header.bmp_offset, header.count));
+    }
+    if files.is_empty() || total_count != reserved || first_projection.is_none() {
+        return None;
+    }
+    if total_bytes.saturating_mul(4) > crate::engine::state::effective_smve_budget() {
+        return None;
+    }
+    Some((files, projection))
+}
+
+type SmveDoc = (u32, Vec<(u32, f32)>);
+
+fn decode_smve_chunk_docs(
+    map: storage::mapped::MappedFile,
+    bmp_offset: usize,
+    count: usize,
+    reserved: usize,
+) -> Option<Vec<SmveDoc>> {
+    let reader =
+        storage::bmp::BmpReader::open_mapped_at(map, bmp_offset, storage::bmp::IdxWidth::I32)
+            .ok()?;
+    if reader.doc_count() != count {
+        return None;
+    }
+    let mut local: Vec<SmveDoc> = Vec::with_capacity(count);
+    let mut prev_row: Option<u32> = None;
+    for (row_id, entries) in reader.decode_sparse_docs() {
+        if row_id >= reserved as u64 {
+            return None;
+        }
+        let row = row_id as u32;
+        if prev_row.is_some_and(|prev| row <= prev) {
+            return None;
+        }
+        prev_row = Some(row);
+        let entries = entries
+            .into_iter()
+            .filter(|(term, value)| *term >= 0 && *value != 0.0)
+            .map(|(term, value)| (term as u32, value))
+            .collect();
+        local.push((row, entries));
+    }
+    if local.is_empty() {
+        return None;
+    }
+    Some(local)
+}
+
+fn merge_smve_chunk_docs(
+    mut chunk_docs: Vec<Vec<SmveDoc>>,
+    reserved: usize,
+) -> Option<Vec<SmveDoc>> {
+    chunk_docs.sort_unstable_by_key(|chunk| chunk[0].0);
+    let mut docs: Vec<SmveDoc> = Vec::with_capacity(reserved);
+    for chunk in chunk_docs {
+        for (row, entries) in chunk {
+            if row != docs.len() as u32 {
+                return None;
+            }
+            docs.push((row, entries));
+        }
+    }
+    if docs.len() != reserved {
+        return None;
+    }
+    Some(docs)
+}
+
+fn build_smve_from_chunk_files(
+    files: Vec<(storage::mapped::MappedFile, usize, usize)>,
+    projection: Vec<f32>,
+    width: u32,
+    topk: u32,
+    dims: usize,
+    reserved: usize,
+) -> Option<index::smve::SmveIndex> {
+    let mut chunk_docs: Vec<Vec<SmveDoc>> = Vec::with_capacity(files.len());
+    for (map, bmp_offset, count) in files {
+        chunk_docs.push(decode_smve_chunk_docs(map, bmp_offset, count, reserved)?);
+    }
+    let docs = merge_smve_chunk_docs(chunk_docs, reserved)?;
+    let smve =
+        index::smve::SmveIndex::from_encoded_docs(width, topk, dims as u32, projection, docs)
+            .ok()?;
+    if smve.heap_bytes() > crate::engine::state::effective_smve_budget() {
+        return None;
+    }
+    Some(smve)
+}
+
+fn field_query_is_boolean(params: &str) -> bool {
+    match_option(params, "similarity").is_some_and(|v| v.eq_ignore_ascii_case("boolean"))
+}
+
+fn field_query_min_should(params: &str, units_total: usize) -> usize {
+    match_option(params, "minimum_should_match")
+        .map(|v| minimum_should_match(v, units_total))
+        .unwrap_or(1)
+}
+
+fn row_text_cow<'a>(row: &'a [Value], ci: usize) -> std::borrow::Cow<'a, str> {
+    match row.get(ci) {
+        Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+        Some(o) => std::borrow::Cow::Owned(o.to_slt_string()),
+        None => std::borrow::Cow::Borrowed(""),
+    }
+}
+
+fn field_query_row_tokens(
+    row: &[Value],
+    fields: &[(String, usize, TextTokenizer)],
+) -> Result<Vec<std::collections::HashSet<String>>> {
+    let mut tokens = Vec::with_capacity(fields.len());
+    for (_, ci, d) in fields {
+        let text = row_text_cow(row, *ci);
+        let positions = tokenize_field_positions(&text, d)?;
+        materialization::reserve_elements::<String>(positions.len())?;
+        tokens.push(positions.into_iter().map(|(term, _)| term).collect());
+    }
+    Ok(tokens)
+}
+
+fn score_field_query_row(
+    groups: &[(f64, Vec<(String, String)>)],
+    fields: &[(String, usize, TextTokenizer)],
+    tokens: &[std::collections::HashSet<String>],
+) -> (f64, usize) {
+    let mut score = 0.0f64;
+    let mut units_matched = 0usize;
+    for (boost, terms) in groups {
+        for (f, t) in terms {
+            let Some(fi) = fields
+                .iter()
+                .position(|(name, _, _)| f == name || f.is_empty())
+            else {
+                continue;
+            };
+            let sub = tokenize_text(t, &fields[fi].2);
+            if !sub.is_empty() && sub.iter().all(|x| tokens[fi].contains(x)) {
+                units_matched += 1;
+            }
+        }
+        let mut gscore = 0.0f64;
+        for (fi, (name, _, d)) in fields.iter().enumerate() {
+            let kw = d.keyword();
+            let mut matched = 0usize;
+            for (f, t) in terms {
+                if f == name || f.is_empty() {
+                    // A quoted phrase is split by the field's own analyzer
+                    // (one token for `keyword`).
+                    matched += tokenize_text(t, d)
+                        .iter()
+                        .filter(|x| tokens[fi].contains(*x))
+                        .count();
+                }
+            }
+            if matched > 0 {
+                gscore += if kw { 1.0 } else { matched as f64 };
+            }
+        }
+        score += boost * gscore;
+    }
+    (score, units_matched)
+}
+
+fn field_query_bm25_params(params: &str) -> Result<(f64, f64, f64, f64, Option<f64>)> {
+    let (bm25_k1, bm25_b) = parse_bm25_k1_b(params)?;
+    // `bm25_param_delta` is shorthand for both, as in
+    // `bound_select_statement_impl.cpp:256-257`.
+    let delta_both = parse_bm25_option(params, "bm25_param_delta");
+    let delta_term = parse_bm25_option(params, "bm25_param_delta_term") + delta_both;
+    let delta_phrase = parse_bm25_option(params, "bm25_param_delta_phrase") + delta_both;
+    // The reference's `threshold_ <= 0.0f` shortcut
+    // (`term_doc_iterator_impl.cpp:118`): a non-positive threshold filters nothing.
+    let threshold = match_option(params, "threshold")
+        .and_then(|v| v.parse().ok())
+        .filter(|t| *t > 0.0);
+    Ok((bm25_k1, bm25_b, delta_term, delta_phrase, threshold))
+}
+
+fn field_query_bm25_row_tokens(
+    row: &[Value],
+    fields: &[FieldGroupField],
+) -> Result<Vec<Vec<(String, u32)>>> {
+    let mut tokens = Vec::with_capacity(fields.len());
+    for field in fields {
+        let text = row_text_cow(row, field.ci);
+        tokens.push(tokenize_field_positions(&text, &field.tokenizer)?);
+    }
+    Ok(tokens)
+}
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -2643,110 +3207,16 @@ impl Engine {
     /// awaits here is what lets a server open an engine **on the runtime** it
     /// will serve from, instead of parking a thread for the whole replay.
     pub async fn open_async(dir: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
-        // The engine's runtime, created before any engine work. Every fan-out
-        // below (a rebuild's tables, a segment's term batches, an HNSW build's
-        // buckets) spawns on the runtime installed here, and `index::parallel`
-        // has no pool of its own: a fan-out that ran first would silently
-        // collapse to the calling thread. Opening the engine is the point where
-        // that stops being possible.
-        let _ = crate::scheduler::scheduler();
         let dir: PathBuf = dir.as_ref().to_path_buf();
-        // `Config::SnapshotDir()`: snapshots live next to the data root unless
-        // the caller names a directory (the CLI always does).
-        let snapshot_dir = options
-            .snapshot_dir
-            .clone()
-            .unwrap_or_else(|| dir.join("snapshot"));
-        let snapshot_root = crate::snapshot::resolve_snapshot_root(&snapshot_dir).await?;
-        // The catalog lives at `<dir>/catalog` by default: the path and the
-        // substrate the C++ engine uses for its catalog RocksDB, so a C++ engine
-        // can open the directory the port wrote. `[storage] catalog_dir` may
-        // point somewhere else - the reference treats it as an independent
-        // setting (`config.cppm:35`, `config_impl.cpp:402`), so a deployment
-        // that mounts the catalog on its own volume keeps that layout here too.
-        let catalog_dir = options
-            .catalog_dir
-            .clone()
-            .unwrap_or_else(|| dir.join("catalog"));
-        let path = catalog_dir.clone();
-        let catalog_store = crate::scheduler::scheduler()
-            .spawn_blocking(move || storage::open_store(&path))
-            .await?;
-        // A no-WAL open first undoes whatever the previous process wrote after
-        // its last checkpoint, then wraps the store so this process's writes
-        // are journaled too. Doing the rollback in both modes is defensive: a
-        // journal can only be left behind by a no-WAL run.
-        deferred_catalog::rollback_pending(catalog_store.as_ref(), &catalog_dir)?;
-        let catalog_store: Arc<dyn MetaStore> = if options.wal_enabled {
-            catalog_store
-        } else {
-            Arc::new(deferred_catalog::DeferredCatalogStore::new(
-                catalog_store,
-                &catalog_dir,
-            ))
-        };
-        // The catalog **is** the reference's key space: every DDL writes the
-        // C++ layout directly, and no native record exists beside it, so the
-        // store holds exactly the keys a C++ engine would have written.
-        let catalog = Catalog::with_store(catalog_store);
-        catalog.init_key_space()?;
-        // The reference keeps its data files in objects and describes them in
-        // `pm|object|`; open the `data/` tree before anything reads a block.
-        let persistence = match options.object_dir.as_ref() {
-            Some(object_dir) => {
-                let object_dir = object_dir.clone();
-                let data_dir = dir.join("data");
-                let store = catalog.store().clone();
-                let pm = crate::scheduler::scheduler()
-                    .spawn_blocking(move || {
-                        storage::persistence::PersistenceManager::with_catalog(
-                            store,
-                            object_dir,
-                            data_dir,
-                            storage::persistence::DEFAULT_OBJECT_SIZE_LIMIT,
-                        )
-                    })
-                    .await?;
-                pm.restore_missing_files().await?;
-                Some(Arc::new(pm))
-            }
-            None => None,
-        };
-        // `InfinityContext::instance().persistence_manager()`: once the engine
-        // has a manager, **every** data file it writes is published through it
-        // and every mapping is resolved through it - blocks, index chunks and
-        // the full-text chunk cache alike, exactly as the reference's file
-        // workers do. Without one the direct-disk store stays installed, so a
-        // plain directory behaves as before.
-        // Installed **for this engine's root**, not as the process default: a
-        // process may hold several engines, each with its own manager and its
-        // own directory, and the one opened last must not serve the earlier
-        // ones' reads, writes and cleanups.
-        // The registration is undone by the guard if anything below fails
-        // (the WAL directory, `TxnManager::open`, the replay, the startup
-        // checkpoint); once the engine is built, its `Drop` takes over.
-        let mut registration = None;
-        match persistence.as_ref() {
-            Some(pm) => {
-                storage::chunk_store::install_chunk_store_for(
-                    &dir,
-                    Arc::new(storage::chunk_store::PersistentChunkStore::new(
-                        Arc::clone(pm),
-                        &dir,
-                    )),
-                );
-                registration = Some(StoreRegistration::new(&dir));
-            }
-            // A plain open never undoes a manager another open installed: one
-            // engine per process makes this a no-op, and a process with several
-            // (a test suite) keeps the object profile while it is in use.
-            None => storage::chunk_store::install_local_chunk_store_unless_persistent(),
-        }
-        // The row/meta store, on the same substrate as the catalog.
-        let wal_dir = dir.join("wal");
-        let txn = TxnManager::open(wal_dir.join("wal.log"), catalog.store().clone())
-            .await?
-            .with_catalog_store(catalog.store().clone());
+        let parts = open_engine_parts(&dir, &options).await?;
+        let OpenedEngineParts {
+            snapshot_dir,
+            snapshot_root,
+            catalog,
+            persistence,
+            txn,
+            mut registration,
+        } = parts;
         let engine = Engine {
             inner: Arc::new(EngineInner {
                 deferred_imports: Default::default(),
@@ -2855,130 +3325,143 @@ impl Engine {
         };
         // The catalog records first: the reference keeps its catalog store
         // log-less and recovers every committed DDL and every segment/chunk
-        // record by replaying the typed WAL command, so a directory that was
-        // killed before its next checkpoint still has its schema. Replaying
-        // before the blocks matters - the block recovery walks the tables.
-        // A no-WAL engine's durable state is the last checkpoint: the catalog
-        // journal above already undid everything written after it, and letting
-        // the log put those DDLs and rows back would contradict the mode (the
-        // reference replays only records up to its last checkpoint ts).
+        // record by replaying the typed WAL command.
         let wal_enabled = options.wal_enabled;
         // `INFINITY_PROFILE_OPEN=1`: the phases of an open, which is the cost a
         // host pays per process (the embedded engine opens on every command).
-        // The same shape as `INFINITY_PROFILE_IMPORT` in the CLI.
         let profile = std::env::var_os("INFINITY_PROFILE_OPEN").is_some();
         let open_start = std::time::Instant::now();
         let mut phase = std::time::Instant::now();
-        let mut mark = |name: &str| {
-            if profile {
-                eprintln!("open {name}: {:?}", phase.elapsed());
-            }
-            phase = std::time::Instant::now();
-        };
         let applied = engine.txn.applied_ts().await?;
-        mark("applied_ts");
-        // What the recovery actually did, reported once below. A restart used to
-        // log nothing about it: `INFINITY_PROFILE_OPEN` timed the phases, but the
-        // numbers - how many commands, how many rows, how many segments - were
-        // nowhere, so "the row count is wrong after a kill -9" could only be
-        // investigated by reproducing it.
-        let mut replayed_commands = 0usize;
-        let mut stamps = import::BlockStamps::default();
-        if wal_enabled {
-            // The async replay: a replayed restore awaits the DDL turn and an
-            // index publish awaits its chunk write, so the loop is a future.
-            // The handler borrows `engine` immutably while `replay_commands`
-            // borrows `engine.txn` - two disjoint immutable borrows, which is
-            // why this needs no clone of the engine.
-            // COPY publishes its own blocks before its WAL append. Even a
-            // create stamp with no matching frame can therefore be an import.
-            // Identify ordinary appends and compactions in the retained log,
-            // including records below a catalog-only startup checkpoint.
-            engine
-                .txn
-                .replay_commands(0, async |cmd: &storage::WalCmd, ts| {
-                    stamps.record(cmd, ts);
-                    if ts > applied {
-                        crate::wal_bridge::replay_async(&engine, cmd, ts).await?;
-                        replayed_commands += 1;
-                    }
-                    Ok(())
-                })
-                .await?;
-            engine.recover_import_staging(applied, &stamps).await?;
-            // A replayed restore builds the indexes it restores, which fills the
-            // table's analyzer maps from the catalog as the log stood then. A
-            // `CREATE INDEX` or `DROP INDEX` replayed after it writes only the
-            // catalog, so the maps kept the restored indexes: after the restore
-            // and a `DROP INDEX` of the column's regular index, a query was
-            // analyzed with the dropped index's analyzer.
-            engine.reload_all_analyzers();
-        }
-        mark("replay_commands");
+        profile_mark(profile, &mut phase, "applied_ts");
+        // What the recovery actually did, reported once below.
+        let (replayed_commands, stamps) = engine
+            .replay_open_wal_if_enabled(wal_enabled, applied)
+            .await?;
+        profile_mark(profile, &mut phase, "replay_commands");
         // The blocks next, then the WAL's rows on top: what the files carry is
         // already applied, so the replay starts above the newest timestamp they
         // hold (the reference's checkpoint record gives it the same floor).
-        // Per table: a block's `create` says which appends *that table's* files
-        // already hold. One global floor was too high - the fastest table's
-        // checkpoint raised it above another table's rows that were still only
-        // in the append buffer, and the replay then skipped their tail
-        // (`ix_08: 238 rows after restart, expected 325`).
         let (floors, floor_ids) =
             engine.replay_block_floors_with_ids(|id, ts| stamps.mirrored(id, ts))?;
         drop(stamps);
-        mark("recover_blocks");
+        profile_mark(profile, &mut phase, "recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
         // sequence: the KV batch is written first, the block in `CommitBottom`
-        // after. A record above `applied` (the newest checkpoint frame) still
-        // has KV work to do; a record above its table's floor still has to reach
-        // a block.
-        let mut restored_rows = 0usize;
-        let mut restored_deletes = 0usize;
-        if wal_enabled {
-            let mut replayed_appends = Vec::new();
-            let mut replayed_deletes = Vec::new();
-            let mut replayed_patches = Vec::new();
-            engine
-                .txn
-                .recover_into_floors_with_ids(
-                    applied,
-                    &floors,
-                    &floor_ids,
-                    &mut replayed_appends,
-                    &mut replayed_deletes,
-                    &mut replayed_patches,
-                )
-                .await?;
-            restored_rows = replayed_appends.iter().map(|a| a.rows.len()).sum();
-            restored_deletes = replayed_deletes.iter().map(|d| d.row_ids.len()).sum();
-            engine.apply_replayed_rows(replayed_appends, replayed_deletes, replayed_patches)?;
-        }
-        mark("recover_into");
+        // after.
+        let (restored_rows, restored_deletes) = engine
+            .recover_open_wal_rows_if_enabled(wal_enabled, applied, &floors, &floor_ids)
+            .await?;
+        profile_mark(profile, &mut phase, "recover_into");
         // The floor map carries one entry per table plus the `""` global, which
         // is a fallback and not a table.
         let floor_tables = floors.len() - usize::from(floors.contains_key(""));
+        // `MetaTableObject::RestoreTableCache`: the allocator has no memory of
+        // its own across a restart.
+        let (mapped_tables, mapped_segments) = engine.restore_open_segment_map();
+        profile_mark(profile, &mut phase, "segment_map");
+        let engine = engine.rebuild_open_indexes().await?;
+        profile_mark(profile, &mut phase, "rebuild_indexes");
+        log_open_recovery(
+            replayed_commands,
+            restored_rows,
+            restored_deletes,
+            floor_tables,
+            mapped_tables,
+            mapped_segments,
+            applied,
+            open_start,
+        );
+        // `Storage::Init` finishes with two write transactions: the startup
+        // checkpoint and (on a directory that has no system timestamp yet) the
+        // creation of `default_db`.
+        engine.startup_checkpoint().await?;
+        profile_mark(profile, &mut phase, "startup_checkpoint");
+        engine.ensure_default_database().await?;
+        // The reference stamps `db_id`/`table_id` into every row command; a
+        // directory opened here has to name its tables the same way.
+        engine.register_open_table_ids();
+        // `NewTxn::RecoverMemIndex`: a checkpoint does not dump a memory index,
+        // so the rows its chunks do not cover are re-indexed into the tail here.
+        engine.recover_mem_index_parallel().await?;
+        engine.recompute_memindex_total();
+        profile_mark(profile, &mut phase, "recover_mem_index");
+        log_open_total(profile, open_start);
+        // The engine is complete: its `Drop` releases the registration, and the
+        // guard must not undo it under a live engine.
+        disarm_store_registration(registration.as_mut());
+        Ok(engine)
+    }
+
+    async fn replay_open_wal_if_enabled(
+        &self,
+        wal_enabled: bool,
+        applied: TxnTimeStamp,
+    ) -> Result<(usize, import::BlockStamps)> {
+        let mut replayed_commands = 0usize;
+        let mut stamps = import::BlockStamps::default();
+        if !wal_enabled {
+            return Ok((replayed_commands, stamps));
+        }
+        // The async replay: a replayed restore awaits the DDL turn and an index
+        // publish awaits its chunk write, so the loop is a future.
+        self.txn
+            .replay_commands(0, async |cmd: &storage::WalCmd, ts| {
+                stamps.record(cmd, ts);
+                if ts > applied {
+                    crate::wal_bridge::replay_async(self, cmd, ts).await?;
+                    replayed_commands += 1;
+                }
+                Ok(())
+            })
+            .await?;
+        self.recover_import_staging(applied, &stamps).await?;
+        // A replayed restore builds the indexes it restores, which fills the
+        // table's analyzer maps from the catalog as the log stood then.
+        self.reload_all_analyzers();
+        Ok((replayed_commands, stamps))
+    }
+
+    async fn recover_open_wal_rows_if_enabled(
+        &self,
+        wal_enabled: bool,
+        applied: TxnTimeStamp,
+        floors: &HashMap<String, TxnTimeStamp>,
+        floor_ids: &HashMap<String, TxnTimeStamp>,
+    ) -> Result<(usize, usize)> {
+        if !wal_enabled {
+            return Ok((0, 0));
+        }
+        let mut replayed_appends = Vec::new();
+        let mut replayed_deletes = Vec::new();
+        let mut replayed_patches = Vec::new();
+        self.txn
+            .recover_into_floors_with_ids(
+                applied,
+                floors,
+                floor_ids,
+                &mut replayed_appends,
+                &mut replayed_deletes,
+                &mut replayed_patches,
+            )
+            .await?;
+        let restored_rows: usize = replayed_appends.iter().map(|a| a.rows.len()).sum();
+        let restored_deletes: usize = replayed_deletes.iter().map(|d| d.row_ids.len()).sum();
+        self.apply_replayed_rows(replayed_appends, replayed_deletes, replayed_patches)?;
+        Ok((restored_rows, restored_deletes))
+    }
+
+    fn restore_open_segment_map(&self) -> (usize, usize) {
         let mut mapped_tables = 0usize;
         let mut mapped_segments = 0usize;
-        // `MetaTableObject::RestoreTableCache`: the allocator has no memory of
-        // its own across a restart. The segment map, and the row id to continue
-        // from, come from the catalog's segment/block layer and the blocks'
-        // `version` files (`GetSegmentRowCount` / `GetCurrentSegmentRowCount`).
-        // Without this the first checkpoint of the new process mirrors only the
-        // segments written since the restart, and the block mirror deletes the
-        // directories of the segments it did not produce - which is how a
-        // replayed import lost the rows of every earlier segment.
-        for meta in engine.storage.catalog.list_tables().unwrap_or_default() {
-            let key = engine.table_key(&meta.name);
-            let counts = engine.block_segment_row_counts(&key);
+        for meta in self.storage.catalog.list_tables().unwrap_or_default() {
+            let key = self.table_key(&meta.name);
+            let counts = self.block_segment_row_counts(&key);
             // The rows the replay put back sit **above** the rows the files
-            // hold, and the map has to cover them: it is what the mirror sizes
-            // each block's window from, so a map that stops at the on-disk
-            // extent left every replayed row in the append buffer while the
-            // checkpoint still raised the floor `CLEANUP` prunes the WAL by -
-            // and the next restart found only the rows the files had.
-            let buffered = engine.buffered_segment_extents(&meta.name);
-            let next = engine.next_row_seq(&key).unwrap_or(0);
-            let mut tables = engine.tables.lock().unwrap();
+            // hold, and the map has to cover them.
+            let buffered = self.buffered_segment_extents(&meta.name);
+            let next = self.next_row_seq(&key).unwrap_or(0);
+            let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key).or_default();
             for (id, rows) in counts.into_iter().chain(buffered) {
                 let segment = entry
@@ -2994,8 +3477,11 @@ impl Engine {
             mapped_tables += 1;
             mapped_segments += entry.segments.len();
         }
-        mark("segment_map");
-        let mut engine = engine;
+        (mapped_tables, mapped_segments)
+    }
+
+    async fn rebuild_open_indexes(self) -> Result<Self> {
+        let mut engine = self;
         engine.invalidate_index_caches(None);
         let mut facts = crate::engine::index_build::SecondaryFactsCache::default();
         for index in engine.storage.catalog.list_indexes()? {
@@ -3006,90 +3492,51 @@ impl Engine {
                 })
                 .await?;
         }
-        mark("rebuild_indexes");
-        // The one line a restart should have: what it took from the WAL, what it
-        // put back, and how much of the catalog it had to map to do it.
-        //
-        // Gated on the replay having done **something**: an open on an empty
-        // directory, or on one a clean shutdown left checkpointed, has nothing to
-        // report and stays silent - the same rule the per-index lines in
-        // `recover_mem_index` follow.
-        if replayed_commands > 0 || restored_rows > 0 || restored_deletes > 0 {
-            common::log_info!(
-                "recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
-                 restored {restored_rows} row(s) and {restored_deletes} delete(s) over \
-                 {floor_tables} table floor(s); {mapped_tables} table(s) / {mapped_segments} \
-                 segment(s) mapped, {:?} so far",
-                open_start.elapsed()
-            );
-        }
+        Ok(engine)
+    }
+
+    async fn startup_checkpoint(&self) -> Result<()> {
         // `Storage::Init` finishes with two write transactions: the startup
         // checkpoint and (on a directory that has no system timestamp yet) the
-        // creation of `default_db`. Both spend a timestamp, and a directory the
-        // reference wrote carries their commit ts in the WAL and in the catalog
-        // keys, so skipping them would shift every later timestamp by two.
+        // creation of `default_db`. Both spend a timestamp.
         //
         // The checkpoint is a real one: `NewTxn::Checkpoint` flushes the KV
-        // before it writes the frame, so everything the replay just put back
-        // (DDL, segment marks, chunk records) is in an SST by the time the frame
-        // claims it. Without the flush the next crash would lose those records
-        // and the frame would hide the WAL entries that recreate them.
-        // Through the transaction manager, not the store alone: the flush also
-        // records how far the SST goes (`synced`), which is what a WAL-only
-        // checkpoint frame is allowed to claim. The whole startup checkpoint
-        // runs in one owned task so cancelling the open future cannot drop the
-        // standalone frame's finalization while its detached WAL append runs.
-        engine
-            .run_admitted(|engine| {
-                Box::pin(async move {
-                    engine.txn.flush().await?;
-                    engine.txn.append_checkpoint_flushed().await?;
-                    // The frame is appended unsynced (the commit path syncs in
-                    // batches, as NewFlush does); the startup checkpoint is its
-                    // own batch, so sync it here. Without this a directory whose
-                    // only frame is this one would reopen at an older position -
-                    // or not at all once that segment is pruned - after a power
-                    // loss.
-                    engine.txn.sync_wal().await?;
-                    Ok(())
-                })
+        // before it writes the frame. Through the transaction manager, not the
+        // store alone: the flush also records how far the SST goes (`synced`).
+        self.run_admitted(|engine| {
+            Box::pin(async move {
+                engine.txn.flush().await?;
+                engine.txn.append_checkpoint_flushed().await?;
+                // The frame is appended unsynced (the commit path syncs in
+                // batches, as NewFlush does); the startup checkpoint is its own
+                // batch, so sync it here.
+                engine.txn.sync_wal().await?;
+                Ok(())
             })
-            .await?;
-        mark("startup_checkpoint");
-        if !engine.storage.catalog.has_database_record("default_db")? {
-            engine
-                .ddl_commit_typed(
-                    TxnOp::CreateDatabase {
-                        db: "default_db".to_string(),
-                    },
-                    || engine.storage.catalog.create_database("default_db", false),
-                    |batch| {
-                        crate::wal_bridge::create_database_command_from_batch(batch, "default_db")
-                    },
-                )
-                .await?;
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn ensure_default_database(&self) -> Result<()> {
+        if self.storage.catalog.has_database_record("default_db")? {
+            return Ok(());
         }
-        // The reference stamps `db_id`/`table_id` into every row command; a
-        // directory opened here has to name its tables the same way.
-        for meta in engine.storage.catalog.list_tables().unwrap_or_default() {
-            engine.register_table_ids(&meta);
+        self.ddl_commit_typed(
+            TxnOp::CreateDatabase {
+                db: "default_db".to_string(),
+            },
+            || self.storage.catalog.create_database("default_db", false),
+            |batch| crate::wal_bridge::create_database_command_from_batch(batch, "default_db"),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn register_open_table_ids(&self) {
+        for meta in self.storage.catalog.list_tables().unwrap_or_default() {
+            self.register_table_ids(&meta);
         }
-        // `NewTxn::RecoverMemIndex`: a checkpoint does not dump a memory index,
-        // so the rows its chunks do not cover are re-indexed into the tail
-        // here, once the blocks, the WAL and the segment map are all in place.
-        engine.recover_mem_index_parallel().await?;
-        // The in-memory indexes were just rebuilt; the quota reads this total.
-        engine.recompute_memindex_total();
-        mark("recover_mem_index");
-        if profile {
-            common::log_info!("open total: {:?}", open_start.elapsed());
-        }
-        // The engine is complete: its `Drop` releases the registration, and the
-        // guard must not undo it under a live engine.
-        if let Some(registration) = registration.as_mut() {
-            registration.disarm();
-        }
-        Ok(engine)
     }
 
     /// Best-effort database id for a (possibly qualified) table name.
@@ -9217,150 +9664,19 @@ impl Engine {
         let width = cfg.width;
         let topk = cfg.topk;
         let paths: Vec<std::path::PathBuf> = chunks.into_iter().map(|(_, _, p)| p).collect();
-        let selected = crate::scheduler::scheduler()
-            .spawn_blocking(move || {
-                let mut files: Vec<(storage::mapped::MappedFile, usize, usize)> = Vec::new();
-                let mut first_projection: Option<Vec<u8>> = None;
-                let mut projection: Vec<f32> = Vec::new();
-                let mut total_count = 0usize;
-                let mut total_bytes = 0usize;
-                for path in paths {
-                    let Ok(map) = storage::chunk_store::chunk_store().open(&path) else {
-                        continue;
-                    };
-                    let bytes: &[u8] = &map;
-                    if bytes.len() < 20 {
-                        continue;
-                    }
-                    let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-                    let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                    let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-                    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-                    let stored_projection_len =
-                        u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-                    if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
-                        continue;
-                    }
-                    let Some(projection_bytes) = (w as usize)
-                        .checked_mul(embedding_dim as usize)
-                        .and_then(|n| n.checked_mul(4))
-                    else {
-                        continue;
-                    };
-                    if stored_projection_len != 0 && stored_projection_len != projection_bytes {
-                        continue;
-                    }
-                    let Some(bmp_offset) = 20usize.checked_add(stored_projection_len) else {
-                        continue;
-                    };
-                    if bmp_offset >= bytes.len() {
-                        continue;
-                    }
-                    if stored_projection_len != 0 {
-                        let raw_projection = &bytes[20..20 + stored_projection_len];
-                        match &first_projection {
-                            Some(first) if first.as_slice() != raw_projection => continue,
-                            Some(_) => {}
-                            None => {
-                                projection = raw_projection
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|b| f32::from_le_bytes(*b))
-                                    .collect();
-                                first_projection = Some(raw_projection.to_vec());
-                            }
-                        }
-                    }
-                    total_count = total_count.saturating_add(count);
-                    total_bytes = total_bytes.saturating_add(bytes.len());
-                    files.push((map, bmp_offset, count));
-                }
-                if files.is_empty() || total_count != reserved || first_projection.is_none() {
-                    return None;
-                }
-                if total_bytes.saturating_mul(4) > crate::engine::state::effective_smve_budget() {
-                    return None;
-                }
-                Some((files, projection))
-            })
+        let (files, projection) = crate::scheduler::scheduler()
+            .spawn_blocking(move || select_smve_chunk_files(paths, width, topk, dims, reserved))
             .await?;
-        let (files, projection) = selected;
         let smve = crate::scheduler::scheduler()
-            .spawn_blocking(move || -> Option<index::smve::SmveIndex> {
-                type SmveDoc = (u32, Vec<(u32, f32)>);
-                let mut chunk_docs: Vec<Vec<SmveDoc>> = Vec::with_capacity(files.len());
-                for (map, bmp_offset, count) in files {
-                    let reader = storage::bmp::BmpReader::open_mapped_at(
-                        map,
-                        bmp_offset,
-                        storage::bmp::IdxWidth::I32,
-                    )
-                    .ok()?;
-                    if reader.doc_count() != count {
-                        return None;
-                    }
-                    let mut local: Vec<SmveDoc> = Vec::with_capacity(count);
-                    let mut prev_row: Option<u32> = None;
-                    for (row_id, entries) in reader.decode_sparse_docs() {
-                        if row_id >= reserved as u64 {
-                            return None;
-                        }
-                        let row = row_id as u32;
-                        if prev_row.is_some_and(|prev| row <= prev) {
-                            return None;
-                        }
-                        prev_row = Some(row);
-                        let entries = entries
-                            .into_iter()
-                            .filter(|(term, value)| *term >= 0 && *value != 0.0)
-                            .map(|(term, value)| (term as u32, value))
-                            .collect();
-                        local.push((row, entries));
-                    }
-                    if local.is_empty() {
-                        return None;
-                    }
-                    chunk_docs.push(local);
-                }
-                chunk_docs.sort_unstable_by_key(|chunk| chunk[0].0);
-                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(reserved);
-                for chunk in chunk_docs {
-                    for (row, entries) in chunk {
-                        if row != docs.len() as u32 {
-                            return None;
-                        }
-                        docs.push((row, entries));
-                    }
-                }
-                if docs.len() != reserved {
-                    return None;
-                }
-                let smve = index::smve::SmveIndex::from_encoded_docs(
-                    width,
-                    topk,
-                    dims as u32,
-                    projection,
-                    docs,
-                )
-                .ok()?;
-                if smve.heap_bytes() > crate::engine::state::effective_smve_budget() {
-                    return None;
-                }
-                Some(smve)
+            .spawn_blocking(move || {
+                build_smve_from_chunk_files(files, projection, width, topk, dims, reserved)
             })
             .await?;
         let seqs = self.tensor_row_ids(table, ci)?;
         if seqs.len() != reserved {
             return None;
         }
-        let mut index = MultiVectorIndex::new(
-            dir.to_path_buf(),
-            dims,
-            self.mv_plaid_config(table, index_name),
-            self.mv_smve_config(table, index_name),
-            self.mv_emvb_config(table, index_name),
-        );
+        let mut index = self.new_multivector_index(table, index_name, dir, dims);
         index.scanned_rows = reserved;
         index.smve = Some(smve);
         // Restored SMVE covers every row through sealed; the fallback exact
@@ -9394,36 +9710,79 @@ impl Engine {
         let key = mem_index_key(table, index_id);
         let tkey = self.table_key(table);
         // Prefer the counter the write paths maintain (live_rows): row_count
-        // walks every block version file and every slot, which cost 0.67 ms of
-        // a 1.6 ms multivector query on a 20k-row table.
-        let reserved = {
-            let tables = self.tables.lock().unwrap();
-            match tables.get(&tkey).and_then(|e| e.live_rows) {
-                Some(n) => n,
-                None => {
-                    drop(tables);
-                    self.row_count(table).unwrap_or(0)
-                }
-            }
-        };
+        // walks every block version file and every slot.
+        let reserved = self.multivector_reserved_rows(table, &tkey);
         // See `text_index_for`: `tables` is released before the index lock.
-        let cached = {
-            let tables = self.tables.lock().unwrap();
-            tables.get(&tkey).and_then(|e| e.mv.get(&index_id)).cloned()
-        };
-        if let Some(idx) = cached.clone() {
-            // `doc_count` counts parsed documents only: a column with a NULL or
-            // unparseable tensor row would then never look complete and every
-            // search would rebuild the index (PLAID training included). The
-            // index tracks the rows it has *seen* instead.
-            let complete = idx
-                .read()
-                .map(|index| index.is_complete(reserved))
-                .unwrap_or(false);
-            if complete {
-                return Ok(idx);
+        let cached = self.cached_mv_entry(&tkey, index_id);
+        if let Some(idx) = cached_complete_mv_index(&cached, reserved) {
+            return Ok(idx);
+        }
+        let (ci, dir, index_name, index_type) =
+            self.multivector_index_context(table, column, index_id, &key)?;
+        if let Some(shared) = self
+            .try_load_smve_multivector(
+                table,
+                index_id,
+                &index_name,
+                &dir,
+                dims,
+                ci,
+                reserved,
+                cached.is_none(),
+                &index_type,
+            )
+            .await
+        {
+            return Ok(self.store_multivector_index(&tkey, index_id, shared));
+        }
+        if let Some(shared) = self
+            .try_load_plaid_mirror(
+                table,
+                index_id,
+                &index_name,
+                &dir,
+                dims,
+                ci,
+                reserved,
+                cached.as_ref(),
+                &index_type,
+                &tkey,
+            )
+            .await?
+        {
+            return Ok(shared);
+        }
+        self.rebuild_multivector_index(table, index_id, &index_name, dir, dims, ci, &tkey)
+            .await
+    }
+
+    fn multivector_reserved_rows(&self, table: &str, tkey: &str) -> usize {
+        let tables = self.tables.lock().unwrap();
+        match tables.get(tkey).and_then(|e| e.live_rows) {
+            Some(n) => n,
+            None => {
+                drop(tables);
+                self.row_count(table).unwrap_or(0)
             }
         }
+    }
+
+    fn cached_mv_entry(
+        &self,
+        tkey: &str,
+        index_id: u64,
+    ) -> Option<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+        let tables = self.tables.lock().unwrap();
+        tables.get(tkey).and_then(|e| e.mv.get(&index_id)).cloned()
+    }
+
+    fn multivector_index_context(
+        &self,
+        table: &str,
+        column: &str,
+        index_id: u64,
+        key: &str,
+    ) -> Result<(usize, std::path::PathBuf, String, String)> {
         let schema = self.table_schema(table)?;
         let ci = schema
             .iter()
@@ -9440,291 +9799,347 @@ impl Engine {
             .into_iter()
             .find(|im| im.id == index_id)
             .ok_or_else(|| Error::NotFound(format!("index {index_id} on '{column}'")))?;
-        let index_name = record.name.clone();
-        if cached.is_none() && record.index_type.eq_ignore_ascii_case("SMVE") {
-            if let Some(shared) = self
-                .load_smve_chunk_index(
-                    table,
-                    index_id,
-                    &index_name,
-                    &dir,
-                    dims,
-                    ci,
-                    reserved as usize,
-                )
-                .await
-            {
-                self.tables
-                    .lock()
-                    .unwrap()
-                    .entry(tkey)
-                    .or_default()
-                    .mv
-                    .insert(index_id, shared.clone());
-                return Ok(shared);
-            }
+        Ok((ci, dir, record.name, record.index_type))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_load_smve_multivector(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+        ci: usize,
+        reserved: usize,
+        no_cache: bool,
+        index_type: &str,
+    ) -> Option<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+        if !no_cache || !index_type.eq_ignore_ascii_case("SMVE") {
+            return None;
         }
+        self.load_smve_chunk_index(table, index_id, index_name, dir, dims, ci, reserved)
+            .await
+    }
+
+    fn store_multivector_index(
+        &self,
+        tkey: &str,
+        index_id: u64,
+        shared: Arc<std::sync::RwLock<MultiVectorIndex>>,
+    ) -> Arc<std::sync::RwLock<MultiVectorIndex>> {
+        self.tables
+            .lock()
+            .unwrap()
+            .entry(tkey.to_string())
+            .or_default()
+            .mv
+            .insert(index_id, shared.clone());
+        shared
+    }
+
+    fn new_multivector_index(
+        &self,
+        table: &str,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+    ) -> MultiVectorIndex {
+        MultiVectorIndex::new(
+            dir.to_path_buf(),
+            dims,
+            self.mv_plaid_config(table, index_name),
+            self.mv_smve_config(table, index_name),
+            self.mv_emvb_config(table, index_name),
+        )
+    }
+
+    fn merge_previous_mv_tail(
+        &self,
+        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        index: &mut MultiVectorIndex,
+    ) {
+        let Some(previous) = cached else {
+            return;
+        };
+        // Rows written since the last dump live in the registered index's tail;
+        // they are buffered here too, or replacing the registration would drop
+        // them from every answer.
+        let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
+        for (seq, doc) in rows {
+            index.insert(seq, doc);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_load_plaid_mirror(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+        ci: usize,
+        reserved: usize,
+        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        index_type: &str,
+        tkey: &str,
+    ) -> Result<Option<Arc<std::sync::RwLock<MultiVectorIndex>>>> {
         // A previous dump wrote the index out as C++ PLAID chunks; loading them
         // costs O(chunks), while the rebuild below retrains the centroids and
-        // re-adds every embedding. The chunk's document order is the row order,
-        // so a light column scan recovers the row ids.
-        if record.index_type.eq_ignore_ascii_case("PLAID") {
-            let mirror_read = self.read_plaid_chunks(table, &index_name);
-            if let Ok(loaded) = mirror_read {
-                // An **empty** chunk list is not a mirror: no dump ever ran, so
-                // there is nothing to load and the rebuild below is the only way
-                // to produce the first chunk. Treating it as a zero-document
-                // mirror put every row into the tail and marked the index
-                // complete, so the optimise/build step never ran and the column
-                // was served by the exact scan forever.
-                if !loaded.is_empty() {
-                    // A chunk that names its own rows (`rows_{id}.bin`, written
-                    // by every dump and fold) is loaded as-is. The record's
-                    // document offsets describe the table as it was at dump
-                    // time, so they stop lining up the moment a row is deleted -
-                    // and every cold start then retrained the whole index
-                    // (minutes, per launch, on rgrep's 62 k units). The list
-                    // does not move when later writes land.
-                    if let Some(listed) = self.plaid_chunk_rows(table, &index_name) {
-                        let mut index = MultiVectorIndex::new(
-                            dir.clone(),
-                            dims,
-                            self.mv_plaid_config(table, &index_name),
-                            self.mv_smve_config(table, &index_name),
-                            self.mv_emvb_config(table, &index_name),
-                        );
-                        index.scanned_rows = reserved;
-                        let mut known: std::collections::HashSet<u64> =
-                            std::collections::HashSet::new();
-                        // `listed` already dropped the chunks a newer chunk
-                        // covers (a fold whose deprecation did not land), so a
-                        // chunk it does not name is not live.
-                        for chunk in loaded {
-                            let Some(rows) = listed.get(&chunk.id) else {
-                                continue;
-                            };
-                            if rows.len() != chunk.index.doc_num() as usize {
-                                continue;
-                            }
-                            known.extend(rows.iter().copied());
-                            index.plaid_chunks.push(PlaidChunk {
-                                row_ids: rows.clone(),
-                                index: Arc::new(chunk.index),
-                            });
-                        }
-                        // The rows no chunk names - written after the last dump
-                        // - stay in the tail, where the search scores them
-                        // exactly. Only those rows are decoded: reading every
-                        // row to find them re-rendered the whole tensor column.
-                        if let Some(all) = self.tensor_row_ids(table, ci) {
-                            let set: std::collections::HashSet<usize> = all
-                                .into_iter()
-                                .filter(|seq| !known.contains(seq))
-                                .map(|seq| seq as usize)
-                                .collect();
-                            if !set.is_empty() {
-                                for (seq, cells) in self
-                                    .read_blocks_candidates_values(table, &[ci], &set)
-                                    .await?
-                                    .1
-                                {
-                                    let Some(cell) = cells.get(ci) else {
-                                        continue;
-                                    };
-                                    let text = match cell {
-                                        Value::Str(s) => s.clone(),
-                                        other => other.to_slt_string(),
-                                    };
-                                    if let Some(doc) = parse_multivector_doc(&text, dims) {
-                                        index.insert(seq as u64, doc);
-                                    }
-                                }
-                                for (seq, values) in self.pending_rows_of(table) {
-                                    if !set.contains(&seq) {
-                                        continue;
-                                    }
-                                    let Some(Value::Str(text)) = values.get(ci) else {
-                                        continue;
-                                    };
-                                    if let Some(doc) = parse_multivector_doc(text, dims) {
-                                        index.insert(seq as u64, doc);
-                                    }
-                                }
-                            }
-                        }
-                        // Rows written since the last dump live in the registered
-                        // index's tail; they are buffered here too, or replacing
-                        // the registration without this dropped them from every
-                        // answer.
-                        if let Some(previous) = cached.as_ref() {
-                            let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
-                            for (seq, doc) in rows {
-                                index.insert(seq, doc);
-                            }
-                        }
-                        let shared = Arc::new(std::sync::RwLock::new(index));
-                        self.tables
-                            .lock()
-                            .unwrap()
-                            .entry(tkey)
-                            .or_default()
-                            .mv
-                            .insert(index_id, shared.clone());
-                        return Ok(shared);
-                    }
-                    // Every document the chunk set holds, in chunk order - that
-                    // order is the order rows were dumped in, and each chunk's
-                    // `base_row_id` is the offset it starts at.
-                    let docs = loaded
-                        .iter()
-                        .map(|chunk| chunk.index.doc_num() as usize)
-                        .sum::<usize>();
-                    // The row ids those documents came from. With no tombstone and a
-                    // document count that matches the live rows, every row is one
-                    // document and the ids are `0..docs` - the scan below exists to
-                    // recover *which* rows the documents came from, and there is
-                    // nothing to recover. Scanning anyway materialised every row's
-                    // tensor (204k rows: 3.9 s of a cold first query).
-                    let seqs: Vec<u64> =
-                        if docs == reserved as usize && self.deleted_set(table).is_empty() {
-                            (0..docs as u64).collect()
-                        } else {
-                            self.multivector_row_ids(table, ci, dims).await?
-                        };
-                    // A mirror that covers a **prefix** of the rows is usable: the
-                    // next dump appends the rows past the ones already mirrored, so
-                    // the chunks hold the first `docs` row ids. The rows past them
-                    // are buffered exactly as an unbuilt `PlaidIndexInMem` buffers
-                    // them - the search scores that range from the column.
-                    //
-                    // This used to require an exact document count, so a checkpoint
-                    // that landed after the last dump made the next open rescan the
-                    // table and retrain the centroids - minutes of work on the first
-                    // query of a large table (measured on 62 k units: past the 120 s
-                    // RPC timeout). Tombstones keep the strict path: `seqs` would no
-                    // longer be `0..docs`, and the mirror's order is the row order it
-                    // was written in, not the surviving rows.
-                    let prefix_ok = self.deleted_set(table).is_empty();
-                    if !seqs.is_empty() && (docs == seqs.len() || (prefix_ok && docs < seqs.len()))
-                    {
-                        let mut index = MultiVectorIndex::new(
-                            dir.clone(),
-                            dims,
-                            self.mv_plaid_config(table, &index_name),
-                            self.mv_smve_config(table, &index_name),
-                            self.mv_emvb_config(table, &index_name),
-                        );
-                        index.scanned_rows = reserved;
-                        // No `load_sealed` beside PLAID: the chunk the reference
-                        // writes for this index is the index itself, and there is no
-                        // raw-token file to map.
-                        //
-                        // The chunks are **not** folded together. `PlaidIndexInMem`
-                        // is one object, and the dumps it made are separate objects
-                        // that a search probes one by one
-                        // (`PhysicalMatchTensorScan`); folding them here decoded every
-                        // chunk and rebuilt the IVF on the read path, for a merge the
-                        // optimize pass may never need.
-                        for chunk in loaded {
-                            // `base_row_id` is the **document** offset the dump
-                            // started at, and `seqs` is the same document sequence,
-                            // so the slice names exactly the rows the chunk holds.
-                            let begin = chunk.base_row_id as usize;
-                            let n = chunk.index.doc_num() as usize;
-                            if begin + n > seqs.len() {
-                                break;
-                            }
-                            index.plaid_chunks.push(PlaidChunk {
-                                row_ids: seqs[begin..begin + n].to_vec(),
-                                index: Arc::new(chunk.index),
-                            });
-                        }
-                        // The rows the dump has not reached yet stay in the buffer:
-                        // `insert` finds no memory index and keeps them in the tail,
-                        // where the search scores them exactly.
-                        if docs < seqs.len() {
-                            for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
-                                if seq < docs {
-                                    continue;
-                                }
-                                let Some(cell) = cells.get(ci) else {
-                                    continue;
-                                };
-                                let text = match cell {
-                                    Value::Str(s) => s.clone(),
-                                    other => other.to_slt_string(),
-                                };
-                                if let Some(doc) = parse_multivector_doc(&text, dims) {
-                                    index.insert(seq as u64, doc);
-                                }
-                            }
-                            index.scanned_rows = reserved;
-                        }
-                        // Rows written since the last dump live in the registered
-                        // index's tail; they are buffered here too, or replacing the
-                        // registration without this dropped them from every answer.
-                        if let Some(previous) = cached.as_ref() {
-                            let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
-                            for (seq, doc) in rows {
-                                index.insert(seq, doc);
-                            }
-                        }
-                        let shared = Arc::new(std::sync::RwLock::new(index));
-                        self.tables
-                            .lock()
-                            .unwrap()
-                            .entry(tkey)
-                            .or_default()
-                            .mv
-                            .insert(index_id, shared.clone());
-                        // The appended rows are **not** written back here. A load is
-                        // a read; the mirror is published by a dump or a checkpoint
-                        // (`write_plaid_index`), the way the reference's
-                        // `DumpMemIndex` is the only writer of a chunk. Writing from
-                        // the load path made the mirror grow on a query, and the
-                        // growth was invisible to the process that wrote it: the
-                        // chunk records it created are only visible after the next
-                        // checkpoint, so a second cold start read the old mirror and
-                        // answered with fewer rows than the first.
-                        return Ok(shared);
-                    }
-                }
+        // re-adds every embedding.
+        if !index_type.eq_ignore_ascii_case("PLAID") {
+            return Ok(None);
+        }
+        let Ok(loaded) = self.read_plaid_chunks(table, index_name) else {
+            return Ok(None);
+        };
+        // An **empty** chunk list is not a mirror: no dump ever ran, so there
+        // is nothing to load and the rebuild below is the only way to produce
+        // the first chunk.
+        if loaded.is_empty() {
+            return Ok(None);
+        }
+        if let Some(listed) = self.plaid_chunk_rows(table, index_name) {
+            let shared = self
+                .load_plaid_listed_mirror(
+                    table, index_id, index_name, dir, dims, ci, reserved, cached, &listed, loaded,
+                    tkey,
+                )
+                .await?;
+            return Ok(Some(shared));
+        }
+        self.load_plaid_unlisted_mirror(
+            table, index_id, index_name, dir, dims, ci, reserved, cached, loaded, tkey,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_plaid_listed_mirror(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+        ci: usize,
+        reserved: usize,
+        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        listed: &HashMap<u64, Vec<u64>>,
+        loaded: Vec<crate::blocks::index_chunk::PlaidChunkFile>,
+        tkey: &str,
+    ) -> Result<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+        // A chunk that names its own rows (`rows_{id}.bin`, written by every
+        // dump and fold) is loaded as-is.
+        let mut index = self.new_multivector_index(table, index_name, dir, dims);
+        index.scanned_rows = reserved;
+        let mut known: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // `listed` already dropped the chunks a newer chunk covers (a fold
+        // whose deprecation did not land), so a chunk it does not name is not
+        // live.
+        for chunk in loaded {
+            let Some(rows) = listed.get(&chunk.id) else {
+                continue;
+            };
+            if rows.len() != chunk.index.doc_num() as usize {
+                continue;
+            }
+            known.extend(rows.iter().copied());
+            index.plaid_chunks.push(PlaidChunk {
+                row_ids: rows.clone(),
+                index: Arc::new(chunk.index),
+            });
+        }
+        // The rows no chunk names - written after the last dump - stay in the
+        // tail, where the search scores them exactly.
+        self.append_unlisted_plaid_rows(table, ci, dims, &mut index, &known)
+            .await?;
+        self.merge_previous_mv_tail(cached, &mut index);
+        let shared = Arc::new(std::sync::RwLock::new(index));
+        Ok(self.store_multivector_index(tkey, index_id, shared))
+    }
+
+    async fn append_unlisted_plaid_rows(
+        &self,
+        table: &str,
+        ci: usize,
+        dims: usize,
+        index: &mut MultiVectorIndex,
+        known: &std::collections::HashSet<u64>,
+    ) -> Result<()> {
+        let Some(set) = self.unlisted_tensor_tail_set(table, ci, known) else {
+            return Ok(());
+        };
+        self.load_unlisted_block_rows(table, ci, dims, &set, index)
+            .await?;
+        self.load_unlisted_pending_rows(table, ci, dims, &set, index);
+        Ok(())
+    }
+
+    fn unlisted_tensor_tail_set(
+        &self,
+        table: &str,
+        ci: usize,
+        known: &std::collections::HashSet<u64>,
+    ) -> Option<std::collections::HashSet<usize>> {
+        let all = self.tensor_row_ids(table, ci)?;
+        let set: std::collections::HashSet<usize> = all
+            .into_iter()
+            .filter(|seq| !known.contains(seq))
+            .map(|seq| seq as usize)
+            .collect();
+        if set.is_empty() {
+            None
+        } else {
+            Some(set)
+        }
+    }
+
+    async fn load_unlisted_block_rows(
+        &self,
+        table: &str,
+        ci: usize,
+        dims: usize,
+        set: &std::collections::HashSet<usize>,
+        index: &mut MultiVectorIndex,
+    ) -> Result<()> {
+        for (seq, cells) in self
+            .read_blocks_candidates_values(table, &[ci], set)
+            .await?
+            .1
+        {
+            let Some(text) = multivector_cell_text(cells.get(ci)) else {
+                continue;
+            };
+            if let Some(doc) = parse_multivector_doc(&text, dims) {
+                index.insert(seq as u64, doc);
             }
         }
+        Ok(())
+    }
+
+    fn load_unlisted_pending_rows(
+        &self,
+        table: &str,
+        ci: usize,
+        dims: usize,
+        set: &std::collections::HashSet<usize>,
+        index: &mut MultiVectorIndex,
+    ) {
+        for (seq, values) in self.pending_rows_of(table) {
+            if !set.contains(&seq) {
+                continue;
+            }
+            let Some(Value::Str(text)) = values.get(ci) else {
+                continue;
+            };
+            if let Some(doc) = parse_multivector_doc(text, dims) {
+                index.insert(seq as u64, doc);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_plaid_unlisted_mirror(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+        ci: usize,
+        reserved: usize,
+        cached: Option<&Arc<std::sync::RwLock<MultiVectorIndex>>>,
+        loaded: Vec<crate::blocks::index_chunk::PlaidChunkFile>,
+        tkey: &str,
+    ) -> Result<Option<Arc<std::sync::RwLock<MultiVectorIndex>>>> {
+        // Every document the chunk set holds, in chunk order - that order is
+        // the order rows were dumped in, and each chunk's `base_row_id` is the
+        // offset it starts at.
+        let docs = loaded
+            .iter()
+            .map(|chunk| chunk.index.doc_num() as usize)
+            .sum::<usize>();
+        let seqs: Vec<u64> = if docs == reserved && self.deleted_set(table).is_empty() {
+            (0..docs as u64).collect()
+        } else {
+            self.multivector_row_ids(table, ci, dims).await?
+        };
+        // A mirror that covers a **prefix** of the rows is usable: the rows
+        // past them stay in the tail, where the search scores them exactly.
+        let prefix_ok = self.deleted_set(table).is_empty();
+        if !plaid_prefix_usable(seqs.len(), docs, prefix_ok) {
+            return Ok(None);
+        }
+        let mut index = self.new_multivector_index(table, index_name, dir, dims);
+        index.scanned_rows = reserved;
+        for chunk in loaded {
+            // `base_row_id` is the **document** offset the dump started at, and
+            // `seqs` is the same document sequence.
+            let begin = chunk.base_row_id as usize;
+            let n = chunk.index.doc_num() as usize;
+            if begin + n > seqs.len() {
+                break;
+            }
+            index.plaid_chunks.push(PlaidChunk {
+                row_ids: seqs[begin..begin + n].to_vec(),
+                index: Arc::new(chunk.index),
+            });
+        }
+        // The rows the dump has not reached yet stay in the buffer: `insert`
+        // finds no memory index and keeps them in the tail.
+        if docs < seqs.len() {
+            self.append_plaid_prefix_tail(table, ci, dims, docs, &mut index)?;
+            index.scanned_rows = reserved;
+        }
+        self.merge_previous_mv_tail(cached, &mut index);
+        let shared = Arc::new(std::sync::RwLock::new(index));
+        Ok(Some(self.store_multivector_index(tkey, index_id, shared)))
+    }
+
+    fn append_plaid_prefix_tail(
+        &self,
+        table: &str,
+        ci: usize,
+        dims: usize,
+        docs: usize,
+        index: &mut MultiVectorIndex,
+    ) -> Result<()> {
+        for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+            if seq < docs {
+                continue;
+            }
+            let Some(text) = multivector_cell_text(cells.get(ci)) else {
+                continue;
+            };
+            if let Some(doc) = parse_multivector_doc(&text, dims) {
+                index.insert(seq as u64, doc);
+            }
+        }
+        Ok(())
+    }
+
+    async fn rebuild_multivector_index(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: std::path::PathBuf,
+        dims: usize,
+        ci: usize,
+        tkey: &str,
+    ) -> Result<Arc<std::sync::RwLock<MultiVectorIndex>>> {
         // `seal` writes no segment files any more, so a rebuild leaves nothing
         // of its own behind - but a directory written before that change still
         // holds the raw-token copies (`seg_*.mvec`) and their EMVB companions.
-        // Nothing reads them now; sweep them so a rebuild does not leave a
-        // second copy of the column on disk.
-        let mut roots = vec![dir.clone()];
-        if let Some(meta) = self.storage.catalog.get_table_by_name(table).ok().flatten() {
-            roots.push(self.blocks_root().join(format!(
-                "db_{}/tbl_{}/idx_{index_id}",
-                self.database_id_of(table),
-                meta.id
-            )));
-        }
-        for root in roots {
-            for path in crate::engine::state::files_under(&root) {
-                if path.extension().is_some_and(|x| x == "mvec" || x == "emvb") {
-                    let _ = storage::chunk_store::remove_file(path);
-                }
-            }
-        }
-        let mut index = MultiVectorIndex::new(
-            dir,
-            dims,
-            self.mv_plaid_config(table, &index_name),
-            self.mv_smve_config(table, &index_name),
-            self.mv_emvb_config(table, &index_name),
-        );
+        self.sweep_legacy_multivector_files(table, index_id, &dir);
+        let mut index = self.new_multivector_index(table, index_name, &dir, dims);
         let mut scanned = 0usize;
         for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
             scanned += 1;
-            let text = match cells.get(ci) {
-                Some(Value::Str(s)) => s.clone(),
-                Some(other) => other.to_slt_string(),
-                None => continue,
+            let Some(text) = multivector_cell_text(cells.get(ci)) else {
+                continue;
             };
             if let Some(doc) = parse_multivector_doc(&text, dims) {
                 index.insert(seq as u64, doc);
@@ -9739,27 +10154,36 @@ impl Engine {
         index.build_plaid();
         index.build_smve();
         index.seal();
-        let shared = Arc::new(std::sync::RwLock::new(index));
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(tkey)
-            .or_default()
-            .mv
-            .insert(index_id, shared.clone());
+        let shared =
+            self.store_multivector_index(tkey, index_id, Arc::new(std::sync::RwLock::new(index)));
         // Make the rebuild durable. The PLAID chunk is the only artifact here -
-        // `seal` writes nothing for this column - and it is what
-        // `read_plaid_index` needs to skip the retraining; without it a rebuild
-        // left nothing behind and the next process paid it again (248 s, twice,
-        // on one 62 k-unit directory). Best effort, and safe if it under-covers:
-        // the fast path compares the chunk's document count with the rows it can
-        // read and falls back to a rebuild when they disagree.
-        if let Ok(Some(index_meta)) = self.storage.catalog.index_by_name(table, &index_name) {
+        // `seal` writes nothing for this column. Best effort, and safe if it
+        // under-covers: the fast path compares the chunk's document count with
+        // the rows it can read and falls back to a rebuild when they disagree.
+        if let Ok(Some(index_meta)) = self.storage.catalog.index_by_name(table, index_name) {
             let _ = self
                 .seal_index_tail(table, &index_meta, None, None, false)
                 .await;
         }
         Ok(shared)
+    }
+
+    fn sweep_legacy_multivector_files(&self, table: &str, index_id: u64, dir: &std::path::Path) {
+        let mut roots = vec![dir.to_path_buf()];
+        if let Some(meta) = self.storage.catalog.get_table_by_name(table).ok().flatten() {
+            roots.push(self.blocks_root().join(format!(
+                "db_{}/tbl_{}/idx_{index_id}",
+                self.database_id_of(table),
+                meta.id
+            )));
+        }
+        for root in roots {
+            for path in crate::engine::state::files_under(&root) {
+                if path.extension().is_some_and(|x| x == "mvec" || x == "emvb") {
+                    let _ = storage::chunk_store::remove_file(path);
+                }
+            }
+        }
     }
 
     /// The in-memory multi-vector index of `(table, index_id)`, if this process
@@ -13338,15 +13762,7 @@ impl Engine {
         hidden: &[String],
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        let boolean = params.split(';').any(|p| {
-            p.split_once('=')
-                .map(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("similarity")
-                        && v.trim().eq_ignore_ascii_case("boolean")
-                })
-                .unwrap_or(false)
-        });
-        if !boolean {
+        if !field_query_is_boolean(params) {
             return self
                 .search_field_query_bm25(
                     table, query, pred, in_filter, opt_filter, params, hidden, columns,
@@ -13354,6 +13770,54 @@ impl Engine {
                 .await;
         }
         let schema = self.table_schema(table)?;
+        let fields = self.collect_field_query_fields(table, groups, &schema);
+        // `minimum_should_match` counts *matched clauses*, where a quoted phrase
+        // (`doc:"a b"`) is one clause that matches only when all of its tokens
+        // are present.
+        let units_total: usize = groups.iter().map(|(_, terms)| terms.len()).sum();
+        let min_should = field_query_min_should(params, units_total);
+        let topn = parse_topn_param(params).unwrap_or(10);
+        let dead = self.tombstone_set(table)?;
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
+        // The index decides which documents can hold one of the group's terms;
+        // only those rows are read and tokenised.
+        let candidates = self.field_query_candidates(table, groups, &fields).await?;
+        materialization::reserve_elements::<u64>(candidates.len())?;
+        let candidate_ids: Vec<u64> = candidates
+            .into_iter()
+            .filter(|id| allowed.as_ref().is_none_or(|filter| filter.contains(*id)))
+            .collect();
+        let field_cols: Vec<usize> = fields.iter().map(|(_, ci, _)| *ci).collect();
+        // One cursor over the blocks: a candidate the index still lists but the
+        // table no longer shows (a tombstoned row) simply has no text.
+        let mut scored = self.score_field_query_rows(
+            table,
+            groups,
+            &fields,
+            &candidate_ids,
+            &field_cols,
+            min_should,
+        )?;
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        scored.truncate(topn);
+        Ok((
+            self.field_search_hits(table, scored, columns, &schema)?,
+            hidden.to_vec(),
+        ))
+    }
+
+    fn collect_field_query_fields(
+        &self,
+        table: &str,
+        groups: &[(f64, Vec<(String, String)>)],
+        schema: &[String],
+    ) -> Vec<(String, usize, TextTokenizer)> {
         let mut fields: Vec<(String, usize, TextTokenizer)> = Vec::new();
         for (_, terms) in groups {
             for (f, _) in terms {
@@ -13366,25 +13830,15 @@ impl Engine {
                 }
             }
         }
-        // `minimum_should_match` counts *matched clauses*, where a quoted phrase
-        // (`doc:"a b"`) is one clause that matches only when all of its tokens
-        // are present.
-        let units_total: usize = groups.iter().map(|(_, terms)| terms.len()).sum();
-        let min_should = params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("minimum_should_match"))
-            .map(|(_, v)| minimum_should_match(v.trim(), units_total))
-            .unwrap_or(1);
-        let topn = parse_topn_param(params).unwrap_or(10);
-        let dead = self.tombstone_set(table)?;
-        let allowed = self
-            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
-            .await?;
-        // The index decides which documents can hold one of the group's terms;
-        // only those rows are read and tokenised. This syntax has no negation
-        // (`parse_field_query` keeps a `-term` as a literal term), so the union
-        // of the leaves' postings cannot drop a matching document.
+        fields
+    }
+
+    async fn field_query_candidates(
+        &self,
+        table: &str,
+        groups: &[(f64, Vec<(String, String)>)],
+        fields: &[(String, usize, TextTokenizer)],
+    ) -> Result<std::collections::BTreeSet<u64>> {
         let mut candidates: std::collections::BTreeSet<u64> = Default::default();
         for (_, terms) in groups {
             for (name, text) in terms {
@@ -13404,87 +13858,36 @@ impl Engine {
                 }
             }
         }
+        Ok(candidates)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_field_query_rows(
+        &self,
+        table: &str,
+        groups: &[(f64, Vec<(String, String)>)],
+        fields: &[(String, usize, TextTokenizer)],
+        candidate_ids: &[u64],
+        field_cols: &[usize],
+        min_should: usize,
+    ) -> Result<Vec<(usize, f64)>> {
         let mut scored: Vec<(usize, f64)> = Vec::new();
-        materialization::reserve_elements::<u64>(candidates.len())?;
-        let candidate_ids: Vec<u64> = candidates
-            .into_iter()
-            .filter(|id| allowed.as_ref().is_none_or(|filter| filter.contains(*id)))
-            .collect();
-        let field_cols: Vec<usize> = fields.iter().map(|(_, ci, _)| *ci).collect();
-        // One cursor over the blocks: a candidate the index still lists but the
-        // table no longer shows (a tombstoned row) simply has no text.
         for (seq, row) in
-            self.fetch_some_rows_with_ids_wanted(table, &candidate_ids, Some(&field_cols))?
+            self.fetch_some_rows_with_ids_wanted(table, candidate_ids, Some(field_cols))?
         {
             #[cfg(test)]
             MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
             materialization::reserve_elements::<std::collections::HashSet<String>>(fields.len())?;
-            let tokens: Vec<std::collections::HashSet<String>> = fields
-                .iter()
-                .map(|(_, ci, d)| {
-                    let text = match row.get(*ci) {
-                        Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
-                        Some(o) => std::borrow::Cow::Owned(o.to_slt_string()),
-                        None => std::borrow::Cow::Borrowed(""),
-                    };
-                    let positions = tokenize_field_positions(&text, d)?;
-                    materialization::reserve_elements::<String>(positions.len())?;
-                    Ok(positions.into_iter().map(|(term, _)| term).collect())
-                })
-                .collect::<Result<_>>()?;
-            let mut score = 0.0f64;
+            let tokens = field_query_row_tokens(&row, fields)?;
             // `units_matched` drives `minimum_should_match`: a phrase clause
             // counts only when every token it expands to is present.
-            let mut units_matched = 0usize;
-            for (boost, terms) in groups {
-                let mut gscore = 0.0f64;
-                for (f, t) in terms {
-                    let Some(fi) = fields
-                        .iter()
-                        .position(|(name, _, _)| f == name || f.is_empty())
-                    else {
-                        continue;
-                    };
-                    let d = &fields[fi].2;
-                    let sub = tokenize_text(t, d);
-                    if !sub.is_empty() && sub.iter().all(|x| tokens[fi].contains(x)) {
-                        units_matched += 1;
-                    }
-                }
-                for (fi, (name, _, d)) in fields.iter().enumerate() {
-                    let kw = d.keyword();
-                    let mut matched = 0usize;
-                    for (f, t) in terms {
-                        if f == name || f.is_empty() {
-                            // A quoted phrase is split by the field's own
-                            // analyzer (one token for `keyword`).
-                            matched += tokenize_text(t, d)
-                                .iter()
-                                .filter(|x| tokens[fi].contains(*x))
-                                .count();
-                        }
-                    }
-                    if matched > 0 {
-                        gscore += if kw { 1.0 } else { matched as f64 };
-                    }
-                }
-                score += boost * gscore;
-            }
+            let (score, units_matched) = score_field_query_row(groups, fields, &tokens);
             if units_matched >= min_should && units_matched > 0 {
                 materialization::reserve_elements::<(usize, f64)>(1)?;
                 scored.push((seq, score));
             }
         }
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        scored.truncate(topn);
-        Ok((
-            self.field_search_hits(table, scored, columns, &schema)?,
-            hidden.to_vec(),
-        ))
+        Ok(scored)
     }
 
     fn field_search_hits(
@@ -13522,6 +13925,8 @@ impl Engine {
     /// and length, `k1 = 1.2`, `b = 0.75`, and the leaf's `^boost` weight.
     #[allow(clippy::type_complexity)]
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn search_field_query_bm25(
         &self,
         table: &str,
@@ -13535,40 +13940,91 @@ impl Engine {
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
         let schema = self.table_schema(table)?;
         // `column2analyzer`: the driver only needs the column's analyzer name.
-        // It is the one a plain `MATCH` on the column resolves to, as each
-        // leaf is scored against that index with that tokenizer below. The
-        // column's entry in `analyzers` is its first index by name, which may
-        // be a sparse-gram one a plain `MATCH` skips: `doc:famili` was then
-        // analyzed into n-grams the scored index does not hold and matched no
-        // row.
+        let field2analyzer = self.field_query_bm25_analyzer_map(table);
+        let default_field = match_option(params, "default_field")
+            .unwrap_or_default()
+            .to_string();
+        let tree = SearchDriver::new(field2analyzer, default_field)
+            .parse_single(query)
+            .map_err(|error| Error::Invalid(format!("{error}")))?;
+        let mut query_columns: Vec<String> = Vec::new();
+        collect_query_columns(&tree, &mut query_columns);
+        let mut fields = self.init_field_query_fields(table, &schema, &query_columns);
+        // Corpus statistics come from the inverted index and the index also
+        // says which documents can possibly match, so only those are tokenised.
+        // A tree that negates (`NOT doc:x` selects documents without a term)
+        // constrains nothing and keeps the full scan.
+        let leaves = query_leaf_terms(&tree);
+        let (candidates, n_docs) = self
+            .fill_field_query_stats(table, &mut fields, leaves.as_deref())
+            .await?;
+        let n_docs = n_docs.max(1);
+        let (bm25_k1, bm25_b, delta_term, delta_phrase, threshold) =
+            field_query_bm25_params(params)?;
+        let total_terms = query_term_count(&tree);
+        let min_should = match_option(params, "minimum_should_match")
+            .map(|v| minimum_should_match(v, total_terms))
+            .unwrap_or(0);
+        let topn = parse_topn_param(params).unwrap_or(10);
+        let dead = self.tombstone_set(table)?;
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
+        // Corpus statistics above still include tombstoned postings. Only
+        // live rows need decoding and scoring.
+        let scan = self.field_query_bm25_scan(table, candidates).await?;
+        let mut scored = Self::score_field_query_bm25_rows(
+            &fields,
+            &tree,
+            scan,
+            allowed.as_ref(),
+            n_docs,
+            min_should,
+            threshold,
+            (delta_term, delta_phrase),
+            (bm25_k1, bm25_b),
+        )?;
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        scored.truncate(topn);
+        Ok((
+            self.field_search_hits(table, scored, columns, &schema)?,
+            hidden.to_vec(),
+        ))
+    }
+
+    fn field_query_bm25_analyzer_map(
+        &self,
+        table: &str,
+    ) -> HashMap<String, HashMap<String, String>> {
         self.hydrate_analyzers(table);
+        let key = self.table_key(table);
         let analyzed_columns: Vec<String> = {
-            let key = self.table_key(table);
             let guard = self.tables.lock().unwrap();
             guard
                 .get(&key)
                 .map(|entry| entry.analyzers.keys().cloned().collect())
                 .unwrap_or_default()
         };
-        let field2analyzer: HashMap<String, HashMap<String, String>> = analyzed_columns
+        analyzed_columns
             .into_iter()
             .filter_map(|column| {
                 let analyzer = self.column_analyzer_name(table, &column)?;
                 Some((column, HashMap::from([(String::new(), analyzer)])))
             })
-            .collect();
-        let default_field = params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("default_field"))
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap_or_default();
-        let tree = SearchDriver::new(field2analyzer, default_field)
-            .parse_single(query)
-            .map_err(|error| Error::Invalid(format!("{error}")))?;
-        let mut query_columns: Vec<String> = Vec::new();
-        collect_query_columns(&tree, &mut query_columns);
-        let mut fields: Vec<FieldGroupField> = query_columns
+            .collect()
+    }
+
+    fn init_field_query_fields(
+        &self,
+        table: &str,
+        schema: &[String],
+        query_columns: &[String],
+    ) -> Vec<FieldGroupField> {
+        query_columns
             .iter()
             .filter_map(|name| {
                 Some(FieldGroupField {
@@ -13579,17 +14035,19 @@ impl Engine {
                     avg_len: 1.0,
                 })
             })
-            .collect();
-        // Corpus statistics come from the inverted index and the index also
-        // says which documents can possibly match, so only those are tokenised.
-        // A tree that negates (`NOT doc:x` selects documents without a term)
-        // constrains nothing and keeps the full scan.
-        let leaves = query_leaf_terms(&tree);
+            .collect()
+    }
+
+    async fn fill_field_query_stats(
+        &self,
+        table: &str,
+        fields: &mut [FieldGroupField],
+        leaves: Option<&[(String, String)]>,
+    ) -> Result<(Option<std::collections::BTreeSet<u64>>, usize)> {
         let mut candidates: Option<std::collections::BTreeSet<u64>> = None;
         let mut n_docs = 0usize;
         for field in fields.iter_mut() {
             let terms: Vec<String> = leaves
-                .as_ref()
                 .map(|leaves| {
                     leaves
                         .iter()
@@ -13602,16 +14060,7 @@ impl Engine {
             let guard = index.read().await;
             let docs = guard.total_docs();
             n_docs = n_docs.max(docs);
-            field.avg_len = if docs == 0 {
-                1.0
-            } else {
-                let avg = guard.corpus_len() as f64 / docs as f64;
-                if avg <= 0.0 {
-                    1.0
-                } else {
-                    avg
-                }
-            };
+            field.avg_len = average_text_len(docs, guard.corpus_len());
             if leaves.is_some() {
                 let set = candidates.get_or_insert_with(Default::default);
                 for term in terms {
@@ -13621,53 +14070,34 @@ impl Engine {
                 }
             }
         }
-        let n_docs = n_docs.max(1);
-        let bm25_param = |name: &str| -> f64 {
-            params
-                .split(';')
-                .filter_map(|p| p.split_once('='))
-                .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-                .and_then(|(_, v)| v.trim().parse().ok())
-                .unwrap_or(0.0)
+        Ok((candidates, n_docs))
+    }
+
+    async fn field_query_bm25_scan(
+        &self,
+        table: &str,
+        candidates: Option<std::collections::BTreeSet<u64>>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        let Some(ids) = candidates else {
+            return self.fetch_rows_with_ids(table).await;
         };
-        let (bm25_k1, bm25_b) = parse_bm25_k1_b(params)?;
-        // `bm25_param_delta` is shorthand for both, as in
-        // `bound_select_statement_impl.cpp:256-257`.
-        let delta_both = bm25_param("bm25_param_delta");
-        let delta_term = bm25_param("bm25_param_delta_term") + delta_both;
-        let delta_phrase = bm25_param("bm25_param_delta_phrase") + delta_both;
-        let threshold: Option<f64> = params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("threshold"))
-            .and_then(|(_, v)| v.trim().parse().ok())
-            // The reference's `threshold_ <= 0.0f` shortcut
-            // (`term_doc_iterator_impl.cpp:118`): a non-positive threshold
-            // filters nothing.
-            .filter(|t| *t > 0.0);
-        let total_terms = query_term_count(&tree);
-        let min_should = params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("minimum_should_match"))
-            .map(|(_, v)| minimum_should_match(v.trim(), total_terms))
-            .unwrap_or(0);
-        let topn = parse_topn_param(params).unwrap_or(10);
-        let dead = self.tombstone_set(table)?;
-        let allowed = self
-            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
-            .await?;
-        // Corpus statistics above still include tombstoned postings. Only
-        // live rows need decoding and scoring. Keep one row's token positions
-        // at a time, including when negation requires an unrestricted scan.
-        let scan = match candidates {
-            Some(ids) => {
-                materialization::reserve_elements::<u64>(ids.len())?;
-                let ids: Vec<u64> = ids.into_iter().collect();
-                self.fetch_some_rows_with_ids(table, &ids)?
-            }
-            None => self.fetch_rows_with_ids(table).await?,
-        };
+        materialization::reserve_elements::<u64>(ids.len())?;
+        let ids: Vec<u64> = ids.into_iter().collect();
+        self.fetch_some_rows_with_ids(table, &ids)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_field_query_bm25_rows(
+        fields: &[FieldGroupField],
+        tree: &QueryNode,
+        scan: Vec<(usize, Vec<Value>)>,
+        allowed: Option<&wand::DocFilter>,
+        n_docs: usize,
+        min_should: usize,
+        threshold: Option<f64>,
+        deltas: (f64, f64),
+        bm25: (f64, f64),
+    ) -> Result<Vec<(usize, f64)>> {
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for (seq, row) in scan {
             if allowed
@@ -13679,26 +14109,10 @@ impl Engine {
             #[cfg(test)]
             MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
             materialization::reserve_elements::<Vec<(String, u32)>>(fields.len())?;
-            let tokens: Vec<_> = fields
-                .iter()
-                .map(|field| {
-                    let text = match row.get(field.ci) {
-                        Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
-                        Some(other) => std::borrow::Cow::Owned(other.to_slt_string()),
-                        None => std::borrow::Cow::Borrowed(""),
-                    };
-                    tokenize_field_positions(&text, &field.tokenizer)
-                })
-                .collect::<Result<_>>()?;
-            let Some((score, units)) = eval_field_query_node(
-                &tree,
-                &fields,
-                &tokens,
-                n_docs,
-                delta_term,
-                delta_phrase,
-                (bm25_k1, bm25_b),
-            ) else {
+            let tokens = field_query_bm25_row_tokens(&row, fields)?;
+            let Some((score, units)) =
+                eval_field_query_node(tree, fields, &tokens, n_docs, deltas.0, deltas.1, bm25)
+            else {
                 continue;
             };
             if units >= min_should && threshold.map(|t| score > t).unwrap_or(true) {
@@ -13706,16 +14120,7 @@ impl Engine {
                 scored.push((seq, score));
             }
         }
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        scored.truncate(topn);
-        Ok((
-            self.field_search_hits(table, scored, columns, &schema)?,
-            hidden.to_vec(),
-        ))
+        Ok(scored)
     }
 
     /// Rejects `SUM`/`AVG` over a non-numeric column.
@@ -15715,274 +16120,346 @@ impl Engine {
             .collect();
         let is_sparse = m.kind.eq_ignore_ascii_case("SPARSE");
         let is_tensor = m.kind.eq_ignore_ascii_case("TENSOR");
-        if m.kind.eq_ignore_ascii_case("TEXT") {
-            let out = self
-                .search_text_terms(table, m, pred, &hidden, columns)
-                .await?;
+        if let Some(out) = self
+            .dispatch_non_vector_match(table, m, pred, &hidden, columns, is_sparse, is_tensor)
+            .await?
+        {
             return Ok(out);
         }
-        if !m.kind.eq_ignore_ascii_case("VECTOR") && !is_sparse && !is_tensor {
+        let Some(prepared) = self.prepare_vector_match(
+            table,
+            m,
+            using_index,
+            with_opts,
+            pred,
+            is_sparse,
+            is_tensor,
+        )?
+        else {
             return Ok((Vec::new(), hidden));
+        };
+        let out = self
+            .execute_vector_match(table, m, pred, columns, with_opts, prepared)
+            .await?;
+        Ok((out, hidden))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_non_vector_match(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        pred: Option<&Expr>,
+        hidden: &[String],
+        columns: &[String],
+        is_sparse: bool,
+        is_tensor: bool,
+    ) -> Result<Option<(Vec<Vec<Value>>, Vec<String>)>> {
+        if m.kind.eq_ignore_ascii_case("TEXT") {
+            let out = self
+                .search_text_terms(table, m, pred, hidden, columns)
+                .await?;
+            return Ok(Some(out));
         }
+        if !m.kind.eq_ignore_ascii_case("VECTOR") && !is_sparse && !is_tensor {
+            return Ok(Some((Vec::new(), hidden.to_vec())));
+        }
+        Ok(None)
+    }
+
+    fn prepare_vector_match<'a>(
+        &self,
+        table: &str,
+        m: &'a MatchClause,
+        using_index: Option<&str>,
+        with_opts: Option<&str>,
+        pred: Option<&Expr>,
+        is_sparse: bool,
+        is_tensor: bool,
+    ) -> Result<Option<PreparedMatch<'a>>> {
         self.validate_match_index_hints(table, m, using_index, is_tensor, is_sparse)?;
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
         // §11.3 item 4: the end-to-end latency a sampled query reports.
         let query_started = std::time::Instant::now();
-        // The index whose recall monitor decides the search width, set below
-        // once the statement has picked an index.
-        let mut recall_key: Option<crate::engine::recall::RecallKey> = None;
         // An in-parenthesis `WHERE` filter also prunes candidates before ranking.
         let in_filter = match m.filter.as_ref() {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
-        let col_idx = match match_columns(&m.column)
+        let Some(col_idx) = match_columns(&m.column)
             .iter()
             .find_map(|c| schema.iter().position(|s| s == c))
-        {
-            Some(i) => i,
-            None => return Ok((Vec::new(), hidden)),
+        else {
+            return Ok(None);
         };
         let decl = types.get(col_idx).map(String::as_str).unwrap_or("");
-        if !is_embedding_type(decl) && !is_tensor_type(decl) && !is_sparse_type(decl) {
-            return Err(Error::Invalid(format!(
-                "syntax: column '{}' is not a vector column",
-                m.column
-            )));
-        }
-        let (query_text, query_vector_items) = match_query_items(m, is_sparse || is_tensor);
-        let query_items = query_text.as_ref();
-        let query_len = query_vector_items.map_or(query_items.len(), <[f64]>::len);
-        self.validate_match_query(m, decl, query_len, is_sparse, is_tensor)?;
-        let metric = self.parse_match_metric(m, decl, is_sparse, is_tensor)?;
-        let topn = parse_match_topn(m, is_tensor)?;
-        // `MATCH VECTOR` carries its options after `topn`; `SPARSE`/`TENSOR`
-        // carry them in the last argument (the reference's `opt_params` list).
-        // The SQL form may omit `topn`, in which case the options are the final
-        // string — a bare `'ip'` has no `=` and is not an option bag.
-        let params = parse_match_params(m, is_sparse, is_tensor);
-        validate_match_option_keys(&params, with_opts, is_sparse)?;
+        validate_match_column_decl(m, decl)?;
+        let query_plan = self.prepare_match_query(m, decl, is_sparse, is_tensor, with_opts)?;
         let (knn_opts, search_filter) = self.prepare_match_options(
             table,
-            &params,
+            &query_plan.params,
             with_opts,
             pred,
             in_filter.as_ref(),
             &schema,
         )?;
         let threshold = knn_opts.threshold;
+        Ok(Some(PreparedMatch {
+            schema,
+            types,
+            col_idx,
+            query_started,
+            in_filter,
+            knn_opts,
+            search_filter,
+            query_plan,
+            threshold,
+            is_sparse,
+            is_tensor,
+        }))
+    }
+
+    fn prepare_match_query<'a>(
+        &self,
+        m: &'a MatchClause,
+        decl: &str,
+        is_sparse: bool,
+        is_tensor: bool,
+        with_opts: Option<&str>,
+    ) -> Result<MatchQueryPlan<'a>> {
+        let (query_text, query_vector_items) = match_query_items(m, is_sparse || is_tensor);
+        let query_len = query_vector_items.map_or(query_text.len(), <[f64]>::len);
+        self.validate_match_query(m, decl, query_len, is_sparse, is_tensor)?;
+        let metric = self.parse_match_metric(m, decl, is_sparse, is_tensor)?;
+        let topn = parse_match_topn(m, is_tensor)?;
+        // `MATCH VECTOR` carries its options after `topn`; `SPARSE`/`TENSOR`
+        // carry them in the last argument (the reference's `opt_params` list).
+        let params = parse_match_params(m, is_sparse, is_tensor);
+        validate_match_option_keys(&params, with_opts, is_sparse)?;
+        Ok(MatchQueryPlan {
+            query_items: query_text,
+            query_vector_items,
+            metric,
+            topn,
+            params,
+        })
+    }
+
+    async fn execute_vector_match<'a>(
+        &self,
+        table: &str,
+        m: &'a MatchClause,
+        pred: Option<&Expr>,
+        columns: &[String],
+        with_opts: Option<&str>,
+        prepared: PreparedMatch<'a>,
+    ) -> Result<Vec<Vec<Value>>> {
         if let Some(out) = self
-            .try_multivector_index_path(
-                table,
-                m,
-                &types,
-                col_idx,
-                query_items,
-                pred,
-                in_filter.as_ref(),
-                search_filter.as_ref(),
-                topn,
-                threshold,
-                columns,
-                &schema,
-                &params,
-            )
+            .try_special_match_indexes(table, m, pred, columns, &prepared)
             .await?
         {
-            return Ok((out, hidden));
+            return Ok(out);
         }
-        if let Some(out) = self
-            .try_emvb_index_path(
-                table,
-                m,
-                &types,
-                col_idx,
-                query_items,
-                pred,
-                in_filter.as_ref(),
-                search_filter.as_ref(),
-                topn,
-                threshold,
-                columns,
-                &schema,
-                &params,
-            )
-            .await?
-        {
-            return Ok((out, hidden));
-        }
-        let has_filter = pred.is_some() || in_filter.is_some() || search_filter.is_some();
-        // The predicates a scored row must pass. Defined here rather than next
-        // to the scan because the streamed rerank below scores one batch at a
-        // time, before that scan exists.
-        let raw_keep = |row: &[Value]| {
-            pred.is_none_or(|p| p.eval_predicate(row))
-                && in_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
-                && search_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
+        let Some(state) = self.prepare_match_rows(table, pred, &prepared).await? else {
+            return Ok(Vec::new());
         };
+        if let Some(out) = self
+            .try_sparse_match_path(table, m, with_opts, columns, &prepared, &state)
+            .await?
+        {
+            return Ok(out);
+        }
+        self.score_assemble_match(table, m, columns, with_opts, &prepared, &state)
+            .await
+    }
+
+    async fn prepare_match_rows<'p, 'q>(
+        &self,
+        table: &str,
+        pred: Option<&'p Expr>,
+        prepared: &'p PreparedMatch<'q>,
+    ) -> Result<Option<MatchRowState<'p>>> {
+        let has_filter =
+            pred.is_some() || prepared.in_filter.is_some() || prepared.search_filter.is_some();
         // The cache path scores from `score_cache` and never touches `rows`.
         // A `bit` sparse column scores and renders as an integer.
-        let bit_sparse = is_sparse && types.get(col_idx).map(|t| is_bit_type(t)).unwrap_or(false);
-        // The rows the statement's predicates admit, as a row-id set.
-        //
-        // This is the reference's `CommonQueryFilter` bitmask built the cheap
-        // way: only the columns the predicate names are decoded, so a filter on
-        // `id` never reads the embedding or the text column. `None` means the
-        // shapes are not columnar-evaluable (LIKE, IN, a function, a column
-        // compared to a column), and then a filtered query keeps the exact scan
-        // - an index whose candidates the mask cannot prune would answer a short
-        // top-k (`docs/SPANN_DESIGN.md` §12.5).
-        //
+        let bit_sparse = prepared.is_sparse
+            && prepared
+                .types
+                .get(prepared.col_idx)
+                .map(|t| is_bit_type(t))
+                .unwrap_or(false);
         // The tombstones are part of this mask even when there is no predicate:
-        // the reference folds them into `filter_result_` unconditionally
-        // (`common_query_filter_impl.cpp:234-241`), which is why an index with
-        // no filter still hides a deleted row instead of returning it. Skipping
-        // that here is what made a mostly-deleted table answer a short - or
-        // empty - top-k: the beam and the candidate pool were sized for
-        // `topn`, and every row they reached had been deleted.
+        // the reference folds them into `filter_result_` unconditionally.
         let (tombstones, tombstones_ok, allowed) = self
             .compute_match_allowed(
                 table,
                 pred,
-                in_filter.as_ref(),
-                search_filter.as_ref(),
+                prepared.in_filter.as_ref(),
+                prepared.search_filter.as_ref(),
                 has_filter,
             )
             .await?;
         // An empty filter can match no row; return before index probing or the
         // exact scan decodes every row only to reject it.
         if allowed.as_ref().is_some_and(|mask| mask.is_empty()) {
-            return Ok((Vec::new(), hidden));
+            return Ok(None);
         }
-        // When `allowed` exists, every row path below prefilters its rows by
-        // the mask, which already carries the index-aware full-text semantics
-        // (thresholds, named analyzers, literal runs). Keep then must not
-        // re-evaluate `filter_fulltext` through the raw tokenizer fallback.
-        let keep = |row: &[Value]| {
-            if has_filter && allowed.is_some() {
-                return true;
-            }
-            raw_keep(row)
+        let filter = MatchRowFilter {
+            pred,
+            in_filter: prepared.in_filter.as_ref(),
+            search_filter: prepared.search_filter.as_ref(),
+            has_filter,
+            allowed_is_some: allowed.is_some(),
         };
-        // Sparse: answer from the write-time BMP index when there is no
-        // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
-        // with `BitmaskFilter`).
-        if is_sparse && !bit_sparse && (!has_filter || allowed.is_some()) {
-            if let Some(out) = self
-                .try_sparse_index_search(
-                    table,
-                    m,
-                    query_items,
-                    &types,
-                    col_idx,
-                    with_opts,
-                    &params,
-                    topn,
-                    threshold,
-                    columns,
-                    &schema,
-                    tombstones.as_ref(),
-                    allowed.as_ref(),
-                )
-                .await?
-            {
-                return Ok((out, hidden));
-            }
-        }
-        // Walk a persisted HNSW graph instead of every row when one is loaded
-        // for this column (plan #70). The candidates are still scored exactly
-        // below, so the ranking equals the exhaustive scan whenever the graph
-        // yields the whole top-`k` — `k` is generous and capped by the row
-        // count, which fully covers a small table.
-        // The query as `f32`, parsed **once**. The probe, the exact rescoring of
-        // its candidates and the exact scan all want the numbers, and each used
-        // to parse the literal again - at 1536d that is ~27 us a time.
-        let query_f32: Vec<f32> = if let Some(values) = query_vector_items {
-            values.iter().map(|x| *x as f32).collect()
-        } else {
-            query_items
-                .iter()
-                .filter_map(|x| x.parse::<f32>().ok())
-                .collect()
-        };
-        // An `async` block: the probe awaits its spann fan-out. Everything it
-        // touches before the first `await` is synchronous, so the readers'
-        // locks are released before the future can be parked (§7.6).
-        let vector_probe = self
-            .vector_probe(
+        Ok(Some(MatchRowState {
+            has_filter,
+            bit_sparse,
+            tombstones,
+            tombstones_ok,
+            allowed,
+            filter,
+        }))
+    }
+
+    async fn try_special_match_indexes(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        pred: Option<&Expr>,
+        columns: &[String],
+        prepared: &PreparedMatch<'_>,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        let query_items = prepared.query_plan.query_items.as_ref();
+        if let Some(out) = self
+            .try_multivector_index_path(
                 table,
                 m,
-                &types,
-                col_idx,
-                is_sparse,
-                is_tensor,
-                &query_f32,
-                has_filter,
-                allowed.as_ref(),
-                &knn_opts,
-                topn,
-                &metric,
-                tombstones_ok,
-                &mut recall_key,
+                &prepared.types,
+                prepared.col_idx,
+                query_items,
+                pred,
+                prepared.in_filter.as_ref(),
+                prepared.search_filter.as_ref(),
+                prepared.query_plan.topn,
+                prepared.threshold,
+                columns,
+                &prepared.schema,
+                &prepared.query_plan.params,
             )
-            .await;
-        materialization::check_active()?;
-        let (pre_scored, vector_candidates) = match vector_probe {
-            VectorProbe::None => (None, None),
-            VectorProbe::Scored(scored) => (Some(scored), None),
-            VectorProbe::Candidates(cands) => (None, Some(cands)),
-        };
-        // An index answered: its candidates carry the vectors to score, so the
-        // column is never read whole. Without one the exact scan wants the
-        // parsed column, and building the cache is what makes a repeated exact
-        // query cheap.
-        // The scan's own metadata, needed by the streamed per-batch scans below.
-        let column_decl = types
-            .get(col_idx)
+            .await?
+        {
+            return Ok(Some(out));
+        }
+        if let Some(out) = self
+            .try_emvb_index_path(
+                table,
+                m,
+                &prepared.types,
+                prepared.col_idx,
+                query_items,
+                pred,
+                prepared.in_filter.as_ref(),
+                prepared.search_filter.as_ref(),
+                prepared.query_plan.topn,
+                prepared.threshold,
+                columns,
+                &prepared.schema,
+                &prepared.query_plan.params,
+            )
+            .await?
+        {
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_sparse_match_path(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        with_opts: Option<&str>,
+        columns: &[String],
+        prepared: &PreparedMatch<'_>,
+        state: &MatchRowState<'_>,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        // Sparse: answer from the write-time BMP index when there is no filter
+        // or `allowed` covers every predicate.
+        if !prepared.is_sparse || state.bit_sparse || (state.has_filter && state.allowed.is_none())
+        {
+            return Ok(None);
+        }
+        let query_items = prepared.query_plan.query_items.as_ref();
+        self.try_sparse_index_search(
+            table,
+            m,
+            query_items,
+            &prepared.types,
+            prepared.col_idx,
+            with_opts,
+            &prepared.query_plan.params,
+            prepared.query_plan.topn,
+            prepared.threshold,
+            columns,
+            &prepared.schema,
+            state.tombstones.as_ref(),
+            state.allowed.as_ref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn score_assemble_match(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        columns: &[String],
+        with_opts: Option<&str>,
+        prepared: &PreparedMatch<'_>,
+        state: &MatchRowState<'_>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let query_items = prepared.query_plan.query_items.as_ref();
+        let query_vector_items = prepared.query_plan.query_vector_items;
+        // The query as `f32`, parsed **once**.
+        let query_f32 = build_query_f32(query_items, query_vector_items);
+        let mut recall_key: Option<crate::engine::recall::RecallKey> = None;
+        let (pre_scored, vector_candidates) = self
+            .vector_probe_stage(table, m, prepared, &query_f32, state, &mut recall_key)
+            .await?;
+        let column_decl = prepared
+            .types
+            .get(prepared.col_idx)
             .map(|t| t.to_ascii_uppercase())
             .unwrap_or_default();
         let query_elem_arg = arg_str(m.args.get(1));
         let scan_params = knn_scan::PhysicalKnnScan {
-            column_index: col_idx,
+            column_index: prepared.col_idx,
             column_type: &column_decl,
-            is_sparse,
-            is_tensor,
-            is_bit_sparse: bit_sparse,
+            is_sparse: prepared.is_sparse,
+            is_tensor: prepared.is_tensor,
+            is_bit_sparse: state.bit_sparse,
             query_items,
             query_values: query_vector_items,
             query_elem_type: query_elem_arg.as_deref(),
-            topn,
-            metric: &metric,
-            threshold,
+            topn: prepared.query_plan.topn,
+            metric: &prepared.query_plan.metric,
+            threshold: prepared.threshold,
             rows: &[],
             vector_candidates: None,
         };
-        // A dense candidate list is decoded and scored **one batch at a time**.
-        //
-        // The rerank pool is sized by the beam (hundreds of rows at 1 bit), and
-        // holding every decoded row at once is precisely the memory spann
-        // exists to save: 812 rows × 1536d × 4 B is 5 MB per concurrent query,
-        // plus the block pages they pull into the page cache. Each batch is
-        // reduced to its own top-n - a superset of the global top-n within that
-        // batch - so the union stays exact while the peak is O(batch · dim).
-        // Both indexed and full scans can discard everything outside each
-        // batch's top-n before merging the scores.
-        // The candidate set is known: decode only the rows it kept, or the whole
-        // table when no index answered. There is no vector cache to consult -
-        // the mapped blocks are the cache (the pages stay in the OS page cache
-        // and the mapping is shared), and a heap copy of the column would only
-        // duplicate what the mapping already hands out.
+        let keep = |row: &[Value]| state.filter.keep(row);
         let (rows, streamed) = self
             .scan_match_rows(
                 table,
-                col_idx,
-                is_sparse,
-                is_tensor,
-                has_filter,
-                allowed.as_ref(),
+                prepared.col_idx,
+                prepared.is_sparse,
+                prepared.is_tensor,
+                state.has_filter,
+                state.allowed.as_ref(),
                 &query_f32,
-                &metric,
+                &prepared.query_plan.metric,
                 &column_decl,
                 pre_scored,
                 vector_candidates.as_ref(),
@@ -15990,24 +16467,29 @@ impl Engine {
                 &keep,
             )
             .await?;
-        let streamed = streamed;
         let bmp_scores = self
             .bmp_scores_for_rows(
                 &rows,
                 query_items,
-                &types,
-                col_idx,
-                is_sparse,
-                bit_sparse,
-                has_filter,
-                allowed.as_ref(),
+                &prepared.types,
+                prepared.col_idx,
+                prepared.is_sparse,
+                state.bit_sparse,
+                state.has_filter,
+                state.allowed.as_ref(),
                 with_opts,
-                &params,
-                topn,
+                &prepared.query_plan.params,
+                prepared.query_plan.topn,
             )
             .await?;
-        let mv_scores =
-            self.mv_scores_for_rows(&rows, query_items, &types, col_idx, is_tensor, bit_sparse)?;
+        let mv_scores = self.mv_scores_for_rows(
+            &rows,
+            query_items,
+            &prepared.types,
+            prepared.col_idx,
+            prepared.is_tensor,
+            state.bit_sparse,
+        )?;
         // C++ `PhysicalKnnScan`: exact scoring/ranking of the scanned rows
         // (filters live in the filter-scan base; the index probe above is
         // `KnnCandidateScan`).
@@ -16016,25 +16498,17 @@ impl Engine {
             vector_candidates,
             ..scan_params
         };
-        // Scoring only ever reads the vector column, so the rows it decoded are
-        // projections of it. The result rows are read separately (all columns),
-        // which is why this scan cannot reuse them.
-        //
-        // A streamed rerank has already scored every batch and kept each
-        // batch's top-n; `finish` then orders that union and truncates it,
-        // which is the same answer for a monotone ranking key.
-        let state = match streamed {
+        let result = match streamed {
             Some(scored) => scan.finish(knn_scan::KnnScanOperatorState {
                 scored,
                 use_sim: scan.is_knn_min_heap(),
             }),
             None => scan.finish(scan.execute(&keep, &bmp_scores, &mv_scores).await?),
         };
-        let use_sim = state.use_sim;
-        let scored = state.scored;
+        let use_sim = result.use_sim;
+        let scored = result.scored;
         // §11.3 item 4: one query in `DEFAULT_SAMPLE_RATE` is also answered
-        // exactly (from the warm vector cache, never by decoding the table), and
-        // the gap between the two answers is what adapts the search width.
+        // exactly, and the gap between the two answers adapts the search width.
         if let Some(key) = &recall_key {
             self.observe_recall(
                 key,
@@ -16043,15 +16517,50 @@ impl Engine {
                 &bmp_scores,
                 &mv_scores,
                 &scored,
-                query_started.elapsed(),
+                prepared.query_started.elapsed(),
             )
             .await;
         }
+        self.assemble_match_rows(table, columns, scored, state.bit_sparse, use_sim)
+            .await
+    }
 
-        let out = self
-            .assemble_match_rows(table, columns, scored, bit_sparse, use_sim)
-            .await?;
-        Ok((out, hidden))
+    async fn vector_probe_stage(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        prepared: &PreparedMatch<'_>,
+        query_f32: &[f32],
+        state: &MatchRowState<'_>,
+        recall_key: &mut Option<crate::engine::recall::RecallKey>,
+    ) -> Result<(
+        Option<Vec<(usize, f64, f64)>>,
+        Option<std::collections::HashSet<usize>>,
+    )> {
+        let probe = self
+            .vector_probe(
+                table,
+                m,
+                &prepared.types,
+                prepared.col_idx,
+                prepared.is_sparse,
+                prepared.is_tensor,
+                query_f32,
+                state.has_filter,
+                state.allowed.as_ref(),
+                &prepared.knn_opts,
+                prepared.query_plan.topn,
+                &prepared.query_plan.metric,
+                state.tombstones_ok,
+                recall_key,
+            )
+            .await;
+        materialization::check_active()?;
+        Ok(match probe {
+            VectorProbe::None => (None, None),
+            VectorProbe::Scored(scored) => (Some(scored), None),
+            VectorProbe::Candidates(cands) => (None, Some(cands)),
+        })
     }
 
     pub fn catalog(&self) -> &Catalog {
