@@ -268,31 +268,48 @@ impl Key {
 
     /// Inverse of [`Self::ordered_bytes`] for a column's key kind.
     pub fn from_ordered_bytes(kind: KeyKind, bytes: &[u8]) -> Option<Key> {
-        Some(match kind {
-            KeyKind::U64 => Key::U64(u64::from_be_bytes(bytes.try_into().ok()?)),
-            KeyKind::I64 => {
-                Key::I64((u64::from_be_bytes(bytes.try_into().ok()?) ^ (1 << 63)) as i64)
+        match kind {
+            KeyKind::U64 | KeyKind::I64 | KeyKind::I32 | KeyKind::I8 | KeyKind::I16 => {
+                from_ordered_int(kind, bytes)
             }
-            KeyKind::I32 => {
-                Key::I32(((u32::from_be_bytes(bytes.try_into().ok()?)) ^ (1 << 31)) as i32)
-            }
-            KeyKind::F32 => Key::F32(f32::from_bits(unordered_u32_bits(u32::from_be_bytes(
-                bytes.try_into().ok()?,
-            )))),
-            KeyKind::F64 => Key::F64(f64::from_bits(unordered_u64_bits(u64::from_be_bytes(
-                bytes.try_into().ok()?,
-            )))),
-            KeyKind::I8 => Key::I8((*bytes.first()? ^ 0x80) as i8),
-            KeyKind::I16 => {
-                let raw = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?);
-                Key::I16((raw ^ 0x8000) as i16)
-            }
-            KeyKind::Bool => Key::Bool(*bytes.first()? != 0),
+            KeyKind::F32 | KeyKind::F64 => from_ordered_float(kind, bytes),
+            KeyKind::Bool => Some(Key::Bool(*bytes.first()? != 0)),
             // A term is not a fixed-width ordered key; the JSON path keeps it
             // as [`crate::secondary_lowcard::LowCardKey::Bytes`].
-            KeyKind::Bytes => return None,
-        })
+            KeyKind::Bytes => None,
+        }
     }
+}
+
+fn from_ordered_int(kind: KeyKind, bytes: &[u8]) -> Option<Key> {
+    Some(match kind {
+        KeyKind::U64 => Key::U64(be_u64(bytes)?),
+        KeyKind::I64 => Key::I64((be_u64(bytes)? ^ (1 << 63)) as i64),
+        KeyKind::I32 => Key::I32((be_u32(bytes)? ^ (1 << 31)) as i32),
+        KeyKind::I8 => Key::I8((*bytes.first()? ^ 0x80) as i8),
+        KeyKind::I16 => Key::I16((be_u16(bytes)? ^ 0x8000) as i16),
+        _ => return None,
+    })
+}
+
+fn from_ordered_float(kind: KeyKind, bytes: &[u8]) -> Option<Key> {
+    Some(match kind {
+        KeyKind::F32 => Key::F32(f32::from_bits(unordered_u32_bits(be_u32(bytes)?))),
+        KeyKind::F64 => Key::F64(f64::from_bits(unordered_u64_bits(be_u64(bytes)?))),
+        _ => return None,
+    })
+}
+
+fn be_u16(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?))
+}
+
+fn be_u32(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
+}
+
+fn be_u64(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
 /// Sortable-bits transform: maps `f64` bit patterns onto ascending `u64` order,
@@ -805,6 +822,34 @@ impl<K: FloatKey> FloatModel<K> {
     fn add_point(&mut self, x: K, y: u64) -> bool {
         debug_assert!(self.points_in_hull == 0 || x > self.last_x);
         self.last_x = x;
+        let (p1, p2) = self.boundary_points(x, y);
+        if self.points_in_hull == 0 {
+            self.seed_first_point(x, y, p1, p2);
+            return true;
+        }
+        if self.points_in_hull == 1 {
+            self.seed_second_point(p1, p2);
+            return true;
+        }
+        let slope1 = float_point_diff(self.rectangle[2], self.rectangle[0]);
+        let slope2 = float_point_diff(self.rectangle[3], self.rectangle[1]);
+        let outside_line1 = float_point_diff(p1, self.rectangle[2]).lt(&slope1);
+        let outside_line2 = float_point_diff(p2, self.rectangle[3]).gt(&slope2);
+        if outside_line1 || outside_line2 {
+            self.points_in_hull = 0;
+            return false;
+        }
+        if float_point_diff(p1, self.rectangle[1]).lt(&slope2) {
+            self.extend_upper_side(p1);
+        }
+        if float_point_diff(p2, self.rectangle[0]).gt(&slope1) {
+            self.extend_lower_side(p2);
+        }
+        self.points_in_hull += 1;
+        true
+    }
+
+    fn boundary_points(&self, x: K, y: u64) -> (FloatPoint<K>, FloatPoint<K>) {
         let max_y = u64::MAX;
         let min_y = 0u64;
         let p1 = FloatPoint {
@@ -823,99 +868,81 @@ impl<K: FloatKey> FloatModel<K> {
                 y - self.epsilon
             },
         };
+        (p1, p2)
+    }
 
-        if self.points_in_hull == 0 {
-            self.first_x = x;
-            self.first_y = y;
-            self.rectangle[0] = p1;
-            self.rectangle[1] = p2;
-            self.upper.clear();
-            self.lower.clear();
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.upper_start = 0;
-            self.lower_start = 0;
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        if self.points_in_hull == 1 {
-            self.rectangle[2] = p2;
-            self.rectangle[3] = p1;
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        let slope1 = float_point_diff(self.rectangle[2], self.rectangle[0]);
-        let slope2 = float_point_diff(self.rectangle[3], self.rectangle[1]);
-        let outside_line1 = float_point_diff(p1, self.rectangle[2]).lt(&slope1);
-        let outside_line2 = float_point_diff(p2, self.rectangle[3]).gt(&slope2);
-
-        if outside_line1 || outside_line2 {
-            self.points_in_hull = 0;
-            return false;
-        }
-
-        if float_point_diff(p1, self.rectangle[1]).lt(&slope2) {
-            // Find extreme slope.
-            let mut min = float_point_diff(self.lower[self.lower_start], p1);
-            let mut min_i = self.lower_start;
-            for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
-                let val = float_point_diff(*point, p1);
-                if val.gt(&min) {
-                    break;
-                }
-                min = val;
-                min_i = i;
-            }
-
-            self.rectangle[1] = self.lower[min_i];
-            self.rectangle[3] = p1;
-            self.lower_start = min_i;
-
-            // Hull update.
-            let mut end = self.upper.len();
-            while end >= self.upper_start + 2
-                && float_cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
-            {
-                end -= 1;
-            }
-            self.upper.truncate(end);
-            self.upper.push(p1);
-        }
-
-        if float_point_diff(p2, self.rectangle[0]).gt(&slope1) {
-            // Find extreme slope.
-            let mut max = float_point_diff(self.upper[self.upper_start], p2);
-            let mut max_i = self.upper_start;
-            for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
-                let val = float_point_diff(*point, p2);
-                if val.lt(&max) {
-                    break;
-                }
-                max = val;
-                max_i = i;
-            }
-
-            self.rectangle[0] = self.upper[max_i];
-            self.rectangle[2] = p2;
-            self.upper_start = max_i;
-
-            // Hull update.
-            let mut end = self.lower.len();
-            while end >= self.lower_start + 2
-                && float_cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
-            {
-                end -= 1;
-            }
-            self.lower.truncate(end);
-            self.lower.push(p2);
-        }
-
+    fn seed_first_point(&mut self, x: K, y: u64, p1: FloatPoint<K>, p2: FloatPoint<K>) {
+        self.first_x = x;
+        self.first_y = y;
+        self.rectangle[0] = p1;
+        self.rectangle[1] = p2;
+        self.upper.clear();
+        self.lower.clear();
+        self.upper.push(p1);
+        self.lower.push(p2);
+        self.upper_start = 0;
+        self.lower_start = 0;
         self.points_in_hull += 1;
-        true
+    }
+
+    fn seed_second_point(&mut self, p1: FloatPoint<K>, p2: FloatPoint<K>) {
+        self.rectangle[2] = p2;
+        self.rectangle[3] = p1;
+        self.upper.push(p1);
+        self.lower.push(p2);
+        self.points_in_hull += 1;
+    }
+
+    fn extend_upper_side(&mut self, p1: FloatPoint<K>) {
+        // Find extreme slope.
+        let mut min = float_point_diff(self.lower[self.lower_start], p1);
+        let mut min_i = self.lower_start;
+        for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
+            let val = float_point_diff(*point, p1);
+            if val.gt(&min) {
+                break;
+            }
+            min = val;
+            min_i = i;
+        }
+        self.rectangle[1] = self.lower[min_i];
+        self.rectangle[3] = p1;
+        self.lower_start = min_i;
+        // Hull update.
+        let mut end = self.upper.len();
+        while end >= self.upper_start + 2
+            && float_cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
+        {
+            end -= 1;
+        }
+        self.upper.truncate(end);
+        self.upper.push(p1);
+    }
+
+    fn extend_lower_side(&mut self, p2: FloatPoint<K>) {
+        // Find extreme slope.
+        let mut max = float_point_diff(self.upper[self.upper_start], p2);
+        let mut max_i = self.upper_start;
+        for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
+            let val = float_point_diff(*point, p2);
+            if val.lt(&max) {
+                break;
+            }
+            max = val;
+            max_i = i;
+        }
+        self.rectangle[0] = self.upper[max_i];
+        self.rectangle[2] = p2;
+        self.upper_start = max_i;
+        // Hull update.
+        let mut end = self.lower.len();
+        while end >= self.lower_start + 2
+            && float_cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
+        {
+            end -= 1;
+        }
+        self.lower.truncate(end);
+        self.lower.push(p2);
     }
 
     fn get_segment(&self) -> CanonicalFloatSegment<K> {
@@ -1301,6 +1328,34 @@ impl<X: IntegralKey> OptimalModel<X> {
     fn add_point(&mut self, x: X, y: u64) -> bool {
         debug_assert!(self.points_in_hull == 0 || x > self.last_x);
         self.last_x = x;
+        let (p1, p2) = self.boundary_points(x, y);
+        if self.points_in_hull == 0 {
+            self.seed_first_point(x, p1, p2);
+            return true;
+        }
+        if self.points_in_hull == 1 {
+            self.seed_second_point(p1, p2);
+            return true;
+        }
+        let slope1 = point_diff(self.rectangle[2], self.rectangle[0]);
+        let slope2 = point_diff(self.rectangle[3], self.rectangle[1]);
+        let outside_line1 = point_diff(p1, self.rectangle[2]).lt(&slope1);
+        let outside_line2 = point_diff(p2, self.rectangle[3]).gt(&slope2);
+        if outside_line1 || outside_line2 {
+            self.points_in_hull = 0;
+            return false;
+        }
+        if point_diff(p1, self.rectangle[1]).lt(&slope2) {
+            self.extend_upper_side(p1);
+        }
+        if point_diff(p2, self.rectangle[0]).gt(&slope1) {
+            self.extend_lower_side(p2);
+        }
+        self.points_in_hull += 1;
+        true
+    }
+
+    fn boundary_points(&self, x: X, y: u64) -> (Point<X>, Point<X>) {
         let max_y = u64::MAX;
         let min_y = 0u64;
         let p1 = Point {
@@ -1319,98 +1374,80 @@ impl<X: IntegralKey> OptimalModel<X> {
                 y - self.epsilon
             },
         };
+        (p1, p2)
+    }
 
-        if self.points_in_hull == 0 {
-            self.first_x = x;
-            self.rectangle[0] = p1;
-            self.rectangle[1] = p2;
-            self.upper.clear();
-            self.lower.clear();
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.upper_start = 0;
-            self.lower_start = 0;
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        if self.points_in_hull == 1 {
-            self.rectangle[2] = p2;
-            self.rectangle[3] = p1;
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        let slope1 = point_diff(self.rectangle[2], self.rectangle[0]);
-        let slope2 = point_diff(self.rectangle[3], self.rectangle[1]);
-        let outside_line1 = point_diff(p1, self.rectangle[2]).lt(&slope1);
-        let outside_line2 = point_diff(p2, self.rectangle[3]).gt(&slope2);
-
-        if outside_line1 || outside_line2 {
-            self.points_in_hull = 0;
-            return false;
-        }
-
-        if point_diff(p1, self.rectangle[1]).lt(&slope2) {
-            // Find extreme slope.
-            let mut min = point_diff(self.lower[self.lower_start], p1);
-            let mut min_i = self.lower_start;
-            for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
-                let val = point_diff(*point, p1);
-                if val.gt(&min) {
-                    break;
-                }
-                min = val;
-                min_i = i;
-            }
-
-            self.rectangle[1] = self.lower[min_i];
-            self.rectangle[3] = p1;
-            self.lower_start = min_i;
-
-            // Hull update.
-            let mut end = self.upper.len();
-            while end >= self.upper_start + 2
-                && cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
-            {
-                end -= 1;
-            }
-            self.upper.truncate(end);
-            self.upper.push(p1);
-        }
-
-        if point_diff(p2, self.rectangle[0]).gt(&slope1) {
-            // Find extreme slope.
-            let mut max = point_diff(self.upper[self.upper_start], p2);
-            let mut max_i = self.upper_start;
-            for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
-                let val = point_diff(*point, p2);
-                if val.lt(&max) {
-                    break;
-                }
-                max = val;
-                max_i = i;
-            }
-
-            self.rectangle[0] = self.upper[max_i];
-            self.rectangle[2] = p2;
-            self.upper_start = max_i;
-
-            // Hull update.
-            let mut end = self.lower.len();
-            while end >= self.lower_start + 2
-                && cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
-            {
-                end -= 1;
-            }
-            self.lower.truncate(end);
-            self.lower.push(p2);
-        }
-
+    fn seed_first_point(&mut self, x: X, p1: Point<X>, p2: Point<X>) {
+        self.first_x = x;
+        self.rectangle[0] = p1;
+        self.rectangle[1] = p2;
+        self.upper.clear();
+        self.lower.clear();
+        self.upper.push(p1);
+        self.lower.push(p2);
+        self.upper_start = 0;
+        self.lower_start = 0;
         self.points_in_hull += 1;
-        true
+    }
+
+    fn seed_second_point(&mut self, p1: Point<X>, p2: Point<X>) {
+        self.rectangle[2] = p2;
+        self.rectangle[3] = p1;
+        self.upper.push(p1);
+        self.lower.push(p2);
+        self.points_in_hull += 1;
+    }
+
+    fn extend_upper_side(&mut self, p1: Point<X>) {
+        // Find extreme slope.
+        let mut min = point_diff(self.lower[self.lower_start], p1);
+        let mut min_i = self.lower_start;
+        for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
+            let val = point_diff(*point, p1);
+            if val.gt(&min) {
+                break;
+            }
+            min = val;
+            min_i = i;
+        }
+        self.rectangle[1] = self.lower[min_i];
+        self.rectangle[3] = p1;
+        self.lower_start = min_i;
+        // Hull update.
+        let mut end = self.upper.len();
+        while end >= self.upper_start + 2
+            && cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
+        {
+            end -= 1;
+        }
+        self.upper.truncate(end);
+        self.upper.push(p1);
+    }
+
+    fn extend_lower_side(&mut self, p2: Point<X>) {
+        // Find extreme slope.
+        let mut max = point_diff(self.upper[self.upper_start], p2);
+        let mut max_i = self.upper_start;
+        for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
+            let val = point_diff(*point, p2);
+            if val.lt(&max) {
+                break;
+            }
+            max = val;
+            max_i = i;
+        }
+        self.rectangle[0] = self.upper[max_i];
+        self.rectangle[2] = p2;
+        self.upper_start = max_i;
+        // Hull update.
+        let mut end = self.lower.len();
+        while end >= self.lower_start + 2
+            && cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
+        {
+            end -= 1;
+        }
+        self.lower.truncate(end);
+        self.lower.push(p2);
     }
 
     fn get_segment(&self) -> CanonicalSegment<X> {
