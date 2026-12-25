@@ -1484,6 +1484,21 @@ impl Engine {
         Ok((table, meta))
     }
 
+    fn qualified_index(
+        &self,
+        table: &str,
+        index_name: &str,
+    ) -> Result<(String, catalog::TableMeta, usize, catalog::IndexMeta)> {
+        let (table, meta) = self.qualified_meta(table)?;
+        let index_id = self.index_position(&table, index_name)?;
+        let index = self
+            .storage
+            .catalog
+            .index_by_name(&table, index_name)?
+            .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        Ok((table, meta, index_id, index))
+    }
+
     fn read_columns_context(&self, table: &str) -> Option<(String, catalog::TableMeta, Vec<i32>)> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
@@ -10616,13 +10631,7 @@ impl Engine {
         new_chunk: bool,
         force_append: bool,
     ) -> Result<(usize, Vec<ChunkRewrite>)> {
-        let (table, meta) = self.qualified_meta(table)?;
-        let index_id = self.index_position(&table, index_name)?;
-        let index_meta = self
-            .storage
-            .catalog
-            .index_by_name(&table, index_name)?
-            .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        let (table, meta, index_id, index_meta) = self.qualified_index(table, index_name)?;
         let column = index_meta.column.clone();
         // One dump of this index at a time. `flush_lock` is taken for **reading**
         // by every dump and deliberately lets a bulk FLUSH seal many indexes at
@@ -12487,13 +12496,7 @@ impl Engine {
     }
 
     async fn write_ivf_chunks(&self, table: &str, index_name: &str, tail: bool) -> Result<usize> {
-        let (table, meta) = self.qualified_meta(table)?;
-        let index_id = self.index_position(&table, index_name)?;
-        let index = self
-            .storage
-            .catalog
-            .index_by_name(&table, index_name)?
-            .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        let (table, meta, index_id, index) = self.qualified_index(table, index_name)?;
         let prefixes = if tail {
             self.recovery_prefixes(&index, &meta, true)?
         } else {
@@ -13750,14 +13753,8 @@ impl Engine {
 
     /// Where a table's PLAID mirror lives and what it indexes.
     pub(crate) fn plaid_mirror(&self, table: &str, index_name: &str) -> Result<PlaidMirror> {
-        let (table, meta) = self.qualified_meta(table)?;
-        let index_id = self.index_position(&table, index_name)?;
-        let column = self
-            .storage
-            .catalog
-            .index_by_name(&table, index_name)?
-            .map(|im| im.column)
-            .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        let (table, meta, index_id, index) = self.qualified_index(table, index_name)?;
+        let column = index.column;
         let ci = meta
             .columns
             .iter()
