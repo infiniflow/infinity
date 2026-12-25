@@ -1792,6 +1792,15 @@ struct PlaidMirrorCtx<'a> {
     tkey: &'a str,
 }
 
+struct HiddenColumnArgs<'a> {
+    search: Option<&'a SearchClause>,
+    from: Option<&'a String>,
+    has_unnest: bool,
+    items: &'a [SelectItem],
+    tables: &'a mut [(String, Vec<String>)],
+    override_rows: &'a mut Option<Vec<Vec<Value>>>,
+}
+
 struct FilterApply<'a> {
     override_rows: &'a mut Option<Vec<Vec<Value>>>,
     eligible: bool,
@@ -1800,6 +1809,15 @@ struct FilterApply<'a> {
     plan: &'a LogicalPlan,
     has_dependent: bool,
     rowid_col: bool,
+}
+
+impl<'a> FilterApply<'a> {
+    fn start(&self) -> Option<(&'a String, &'a Predicate)> {
+        if !self.eligible || self.override_rows.is_some() {
+            return None;
+        }
+        Some((self.from?, self.where_pred?))
+    }
 }
 
 fn validate_match_column_decl(m: &MatchClause, decl: &str) -> Result<()> {
@@ -4008,6 +4026,20 @@ fn fill_stored_row_defaults(cells: &mut Vec<Value>, defaults: &[Option<String>])
             None => Value::Null,
         });
     }
+}
+
+macro_rules! store_table_index {
+    ($this:expr, $tkey:expr, $field:ident, $index_id:expr, $shared:expr) => {{
+        $this
+            .tables
+            .lock()
+            .unwrap()
+            .entry($tkey.to_string())
+            .or_default()
+            .$field
+            .insert($index_id, $shared.clone());
+        $shared
+    }};
 }
 
 impl Engine {
@@ -7050,24 +7082,16 @@ impl Engine {
         self.try_projection(t, items)
     }
 
-    async fn apply_rowid_column(
-        &self,
-        search: Option<&SearchClause>,
-        from: Option<&String>,
-        has_unnest: bool,
-        items: &[SelectItem],
-        tables: &mut [(String, Vec<String>)],
-        override_rows: &mut Option<Vec<Vec<Value>>>,
-    ) -> Result<bool> {
+    async fn apply_rowid_column(&self, scan: &mut HiddenColumnArgs<'_>) -> Result<bool> {
         // `ROW_ID()` outside a SEARCH exposes the row's sequence number as a
         // hidden scan column.
-        if search.is_some() || has_unnest || !uses_row_id(items) {
+        if scan.search.is_some() || scan.has_unnest || !uses_row_id(scan.items) {
             return Ok(false);
         }
-        let Some(table) = from else {
+        let Some(table) = scan.from else {
             return Ok(false);
         };
-        if let Some(entry) = tables.first_mut() {
+        if let Some(entry) = scan.tables.first_mut() {
             entry.1.push("#_row_id".into());
         }
         let rows: Vec<Vec<Value>> = self
@@ -7079,35 +7103,26 @@ impl Engine {
                 row
             })
             .collect();
-        *override_rows = Some(rows);
+        *scan.override_rows = Some(rows);
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_timestamp_columns(
-        &self,
-        search: Option<&SearchClause>,
-        from: Option<&String>,
-        has_unnest: bool,
-        items: &[SelectItem],
-        tables: &mut [(String, Vec<String>)],
-        override_rows: &mut Option<Vec<Vec<Value>>>,
-    ) -> Result<()> {
+    async fn apply_timestamp_columns(&self, scan: &mut HiddenColumnArgs<'_>) -> Result<()> {
         // `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` are hidden scan columns
         // of every table, exactly like `ROW_ID()` above: the values come from
         // each block's `version` file.
-        if search.is_some() || has_unnest {
+        if scan.search.is_some() || scan.has_unnest {
             return Ok(());
         }
-        let Some(table) = from else {
+        let Some(table) = scan.from else {
             return Ok(());
         };
-        let (want_create, want_delete) = uses_timestamps(items);
+        let (want_create, want_delete) = uses_timestamps(scan.items);
         if !want_create && !want_delete {
             return Ok(());
         }
         let mut stamps = self.row_timestamps(table);
-        if let Some(entry) = tables.first_mut() {
+        if let Some(entry) = scan.tables.first_mut() {
             if want_create {
                 entry.1.push("#_create_timestamp".into());
             }
@@ -7121,7 +7136,7 @@ impl Engine {
             .into_iter()
             .map(|(seq, row)| timestamp_row(row, seq, &mut stamps, want_create, want_delete))
             .collect();
-        *override_rows = Some(rows);
+        *scan.override_rows = Some(rows);
         Ok(())
     }
 
@@ -7238,25 +7253,19 @@ impl Engine {
         let override_block =
             self.projection_override(from_effective.as_ref(), items, projection_eligible)?;
         let has_unnest = unnest_rows.is_some();
-        let rowid_col = self
-            .apply_rowid_column(
-                search.as_deref(),
-                from_effective.as_ref(),
+        let rowid_col = {
+            let mut scan = HiddenColumnArgs {
+                search: search.as_deref(),
+                from: from_effective.as_ref(),
                 has_unnest,
                 items,
-                &mut tables,
-                &mut override_rows,
-            )
-            .await?;
-        self.apply_timestamp_columns(
-            search.as_deref(),
-            from_effective.as_ref(),
-            has_unnest,
-            items,
-            &mut tables,
-            &mut override_rows,
-        )
-        .await?;
+                tables: &mut tables,
+                override_rows: &mut override_rows,
+            };
+            let rowid_col = self.apply_rowid_column(&mut scan).await?;
+            self.apply_timestamp_columns(&mut scan).await?;
+            rowid_col
+        };
         // An ORDER BY key that names a select alias is rewritten to the
         // corresponding output label.
         let order_keys = order_keys_with_aliases(&order_by, aliases, items);
@@ -7399,10 +7408,7 @@ impl Engine {
     }
 
     async fn apply_fulltext_filter(&self, ctx: &mut FilterApply<'_>) -> Result<()> {
-        if !ctx.eligible || ctx.override_rows.is_some() {
-            return Ok(());
-        }
-        let (Some(t), Some(pred)) = (ctx.from, ctx.where_pred) else {
+        let Some((t, pred)) = ctx.start() else {
             return Ok(());
         };
         let plan = ctx.plan;
@@ -7539,10 +7545,7 @@ impl Engine {
     }
 
     fn apply_index_lookup(&self, ctx: &mut FilterApply<'_>) -> Result<()> {
-        if !ctx.eligible || ctx.override_rows.is_some() {
-            return Ok(());
-        }
-        let (Some(t), Some(pred)) = (ctx.from, ctx.where_pred) else {
+        let Some((t, pred)) = ctx.start() else {
             return Ok(());
         };
         let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() else {
@@ -7552,10 +7555,7 @@ impl Engine {
             return Ok(());
         };
         let wanted = self.wanted_for_filter(t, ctx.plan, ctx.has_dependent, None);
-        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-        push_rowids(&mut rows, &ids, ctx.rowid_col);
-        *ctx.override_rows = Some(rows);
-        Ok(())
+        self.finish_filter_rows(ctx, t, &ids, wanted)
     }
 
     fn apply_index_range(
@@ -7581,8 +7581,18 @@ impl Engine {
             ctx.has_dependent,
             Some((candidate, scan_columns)),
         );
-        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-        push_rowids(&mut rows, &ids, ctx.rowid_col);
+        self.finish_filter_rows(ctx, t, &ids, wanted)
+    }
+
+    fn finish_filter_rows(
+        &self,
+        ctx: &mut FilterApply<'_>,
+        table: &str,
+        ids: &[u64],
+        wanted: Option<Vec<usize>>,
+    ) -> Result<()> {
+        let mut rows = self.fetch_rows_by_ids_wanted(table, ids, wanted.as_deref())?;
+        push_rowids(&mut rows, ids, ctx.rowid_col);
         *ctx.override_rows = Some(rows);
         Ok(())
     }
@@ -10402,14 +10412,7 @@ impl Engine {
         index_id: u64,
         shared: Arc<std::sync::RwLock<MultiVectorIndex>>,
     ) -> Arc<std::sync::RwLock<MultiVectorIndex>> {
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(tkey.to_string())
-            .or_default()
-            .mv
-            .insert(index_id, shared.clone());
-        shared
+        store_table_index!(self, tkey, mv, index_id, shared)
     }
 
     fn new_multivector_index(
@@ -11633,20 +11636,12 @@ impl Engine {
     /// column are two different `PlaidIndex`es with their own options. The
     /// configs of the other kinds stay `None` - an index is exactly one kind.
     pub(crate) fn mv_plaid_config(&self, table: &str, index: &str) -> Option<PlaidConfig> {
-        let im = self
-            .storage
-            .catalog
-            .index_by_name(&self.qualified_table(table), index)
-            .ok()??;
-        if !im.index_type.eq_ignore_ascii_case("PLAID") {
-            return None;
-        }
-        let mut cfg = PlaidConfig {
+        let cfg = PlaidConfig {
             nbits: 4,
             n_centroids: 0,
             colbertsar: false,
         };
-        for (key, value) in &im.options {
+        self.multivector_config(table, index, "PLAID", cfg, |cfg, key, value| {
             if key.eq_ignore_ascii_case("nbits") {
                 if let Ok(v) = value.trim().parse() {
                     cfg.nbits = v;
@@ -11659,6 +11654,27 @@ impl Engine {
                 let v = value.trim();
                 cfg.colbertsar = v.eq_ignore_ascii_case("true") || v == "1";
             }
+        })
+    }
+
+    fn multivector_config<C>(
+        &self,
+        table: &str,
+        index: &str,
+        kind: &str,
+        mut cfg: C,
+        mut apply: impl FnMut(&mut C, &str, &str),
+    ) -> Option<C> {
+        let im = self
+            .storage
+            .catalog
+            .index_by_name(&self.qualified_table(table), index)
+            .ok()??;
+        if !im.index_type.eq_ignore_ascii_case(kind) {
+            return None;
+        }
+        for (key, value) in &im.options {
+            apply(&mut cfg, key, value);
         }
         Some(cfg)
     }
@@ -11682,19 +11698,11 @@ impl Engine {
     /// `CREATE INDEX … USING EMVB WITH (pq_subspace_num=…, pq_subspace_bits=…)`
     /// on `table.column`.
     pub(crate) fn mv_emvb_config(&self, table: &str, index: &str) -> Option<EmvbConfig> {
-        let im = self
-            .storage
-            .catalog
-            .index_by_name(&self.qualified_table(table), index)
-            .ok()??;
-        if !im.index_type.eq_ignore_ascii_case("EMVB") {
-            return None;
-        }
-        let mut cfg = EmvbConfig {
+        let cfg = EmvbConfig {
             subspace_num: 1,
             subspace_bits: 8,
         };
-        for (key, value) in &im.options {
+        self.multivector_config(table, index, "EMVB", cfg, |cfg, key, value| {
             if key.eq_ignore_ascii_case("pq_subspace_num") {
                 if let Ok(v) = value.trim().parse() {
                     cfg.subspace_num = v;
@@ -11704,25 +11712,16 @@ impl Engine {
                     cfg.subspace_bits = v;
                 }
             }
-        }
-        Some(cfg)
+        })
     }
 
     /// `CREATE INDEX … USING SMVE WITH (width=…, topk=…)` on `table.column`.
     pub(crate) fn mv_smve_config(&self, table: &str, index: &str) -> Option<SmveConfig> {
-        let im = self
-            .storage
-            .catalog
-            .index_by_name(&self.qualified_table(table), index)
-            .ok()??;
-        if !im.index_type.eq_ignore_ascii_case("SMVE") {
-            return None;
-        }
-        let mut cfg = SmveConfig {
+        let cfg = SmveConfig {
             width: 2048,
             topk: 8,
         };
-        for (key, value) in &im.options {
+        self.multivector_config(table, index, "SMVE", cfg, |cfg, key, value| {
             if key.eq_ignore_ascii_case("width") {
                 if let Ok(v) = value.trim().parse() {
                     cfg.width = v;
@@ -11732,8 +11731,7 @@ impl Engine {
                     cfg.topk = v;
                 }
             }
-        }
-        Some(cfg)
+        })
     }
 
     /// Exact MaxSim for `seqs`, read from the column's blocks.
@@ -12104,14 +12102,7 @@ impl Engine {
         index_id: u64,
         shared: Arc<std::sync::RwLock<SparseIndex>>,
     ) -> Arc<std::sync::RwLock<SparseIndex>> {
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(tkey.to_string())
-            .or_default()
-            .sparse
-            .insert(index_id, shared.clone());
-        shared
+        store_table_index!(self, tkey, sparse, index_id, shared)
     }
 
     /// Tombstoned sequence ids of a table; index hits are validated against it.
@@ -15562,34 +15553,21 @@ impl Engine {
         &self,
         ctx: ScanMatchCtx<'_>,
     ) -> Result<(Vec<(usize, Vec<Value>)>, Option<Vec<(usize, f64, f64)>>)> {
-        let ScanMatchCtx {
-            table,
-            col_idx,
-            is_sparse,
-            is_tensor,
-            has_filter,
-            allowed,
-            query_f32,
-            metric,
-            column_decl,
-            scan_params,
-            keep,
-        } = ctx;
-        if is_sparse || is_tensor {
-            let mut fetched = self.fetch_rows_with_ids(table).await?;
-            filter_allowed_rows(&mut fetched, has_filter, allowed);
+        if ctx.is_sparse || ctx.is_tensor {
+            let mut fetched = self.fetch_rows_with_ids(ctx.table).await?;
+            filter_allowed_rows(&mut fetched, ctx.has_filter, ctx.allowed);
             return Ok((fetched, None));
         }
-        let dense = if has_filter {
+        let dense = if ctx.has_filter {
             None
         } else {
-            crate::blocks::embedding_shape(column_decl)
-                .filter(|(dim, element_type)| *dim == query_f32.len() && *element_type == 6)
+            crate::blocks::embedding_shape(ctx.column_decl)
+                .filter(|(dim, element_type)| *dim == ctx.query_f32.len() && *element_type == 6)
         };
         let ids: Vec<u64> = if dense.is_some() {
             Vec::new()
         } else {
-            let live = self.live_row_ids(table);
+            let live = self.live_row_ids(ctx.table);
             materialization::reserve_elements::<u64>(live.len())?;
             let mut ids: Vec<u64> = live.into_iter().map(|seq| seq as u64).collect();
             ids.sort_unstable();
@@ -15597,23 +15575,23 @@ impl Engine {
         };
         let merged = match dense {
             Some((dim, element_type)) => self.dense_full_scan_scores(
-                table,
-                col_idx,
+                ctx.table,
+                ctx.col_idx,
                 dim,
                 element_type,
-                query_f32,
-                metric,
-                scan_params,
+                ctx.query_f32,
+                ctx.metric,
+                ctx.scan_params,
             )?,
             None => {
                 self.score_match_batches(
-                    table,
+                    ctx.table,
                     &ids,
-                    col_idx,
-                    has_filter,
-                    allowed,
-                    scan_params,
-                    keep,
+                    ctx.col_idx,
+                    ctx.has_filter,
+                    ctx.allowed,
+                    ctx.scan_params,
+                    ctx.keep,
                 )
                 .await?
             }
@@ -15732,43 +15710,29 @@ impl Engine {
         &self,
         args: &MatchPathArgs<'_>,
     ) -> Result<Option<Vec<Vec<Value>>>> {
-        let MatchPathArgs {
-            table,
-            m,
-            types,
-            col_idx,
-            query_items,
-            pred,
-            in_filter,
-            search_filter,
-            topn,
-            threshold,
-            columns,
-            schema,
-            params,
-        } = *args;
-        if !is_tensor_kind(m)
-            || pred.is_some()
-            || !types
-                .get(col_idx)
+        if !is_tensor_kind(args.m)
+            || args.pred.is_some()
+            || !args
+                .types
+                .get(args.col_idx)
                 .map(|t| t.to_ascii_uppercase().starts_with("MULTIVECTOR"))
                 .unwrap_or(false)
         {
             return Ok(None);
         }
-        let dims = types.get(col_idx).and_then(|t| type_dim(t));
+        let dims = args.types.get(args.col_idx).and_then(|t| type_dim(t));
         let Some(dims) = dims.filter(|d| *d > 0) else {
             return Ok(None);
         };
-        let Some(query) = query_multivector_rows(query_items, dims)? else {
+        let Some(query) = query_multivector_rows(args.query_items, dims)? else {
             return Ok(None);
         };
-        let column = match_columns(&m.column)
+        let column = match_columns(&args.m.column)
             .first()
             .cloned()
             .unwrap_or_default();
-        let tkey = self.table_key(table);
-        let index_id = self.multivector_index_id(table, &column);
+        let tkey = self.table_key(args.table);
+        let index_id = self.multivector_index_id(args.table, &column);
         let index = index_id.and_then(|id| {
             self.tables
                 .lock()
@@ -15785,13 +15749,13 @@ impl Engine {
             dims,
             query: &query,
             index,
-            topn,
-            threshold,
-            columns,
-            schema,
-            params,
+            topn: args.topn,
+            threshold: args.threshold,
+            columns: args.columns,
+            schema: args.schema,
+            params: args.params,
         };
-        self.multi_vector_match_output(table, &query, in_filter, search_filter)
+        self.multi_vector_match_output(args.table, &query, args.in_filter, args.search_filter)
             .await
     }
 

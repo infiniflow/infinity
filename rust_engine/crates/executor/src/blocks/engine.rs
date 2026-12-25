@@ -51,6 +51,302 @@ pub(crate) type BlockValueRows = (Vec<String>, DecodedRows);
 /// tasks when the block decode fans out.
 pub(crate) type RowFilter<'a> = Option<&'a (dyn Fn(&[Value]) -> bool + Sync)>;
 
+fn row_in_ranges(ranges: Option<&[(u64, u64)]>, seq: u64) -> bool {
+    match ranges {
+        None => true,
+        Some(ranges) => {
+            let at = ranges.partition_point(|(start, _)| *start <= seq);
+            at > 0 && seq < ranges[at - 1].1
+        }
+    }
+}
+
+fn block_touches_ranges(ranges: Option<&[(u64, u64)]>, lo: u64, hi: u64) -> bool {
+    match ranges {
+        None => true,
+        Some(ranges) => ranges.iter().any(|(start, end)| *start < hi && *end > lo),
+    }
+}
+
+fn append_spann_tail_rows(
+    entry: &mut crate::engine::state::TableEntry,
+    table: &str,
+    spann_columns: &[(u64, usize, usize, index::spann::Options)],
+    rows: &[(usize, Vec<Value>)],
+) {
+    for (index_id, column, dims, opts) in spann_columns {
+        if *dims == 0 {
+            continue;
+        }
+        let tail = entry.spann_mem.entry(*index_id).or_insert_with(|| {
+            crate::spann_mem::SpannTail::new_with_source(
+                *dims,
+                opts.clone(),
+                table.to_string(),
+                *column,
+            )
+            .expect("a tail over a validated dimension")
+        });
+        let mut held = 0u64;
+        for (seq, row) in rows {
+            let Some(value) = row.get(*column) else {
+                continue;
+            };
+            let vector = embedding_value_f32(value)
+                .unwrap_or_else(|| crate::engine::state::parse_vec_f32(&mirror_cell_text(value)));
+            if !vector.is_empty() && tail.insert(*seq as u64, &vector).is_ok() {
+                held += 1;
+            }
+        }
+        entry.bump_unsealed(*index_id, held);
+    }
+}
+
+struct ImportPublishCtx<'a> {
+    table_key: &'a str,
+    root: &'a std::path::Path,
+    meta: &'a catalog::TableMeta,
+    db: u64,
+    db_id: &'a str,
+    table_id: &'a str,
+    store: &'a dyn storage::MetaStore,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_column_slots<S: CellSource>(
+    rows: &S,
+    col: usize,
+    declared: &str,
+    column_type: i32,
+    shape: Option<(usize, i32)>,
+    kind: OutlineKind,
+    codec: storage::definition::multivector::MultiVectorCodec,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    row_count: usize,
+) -> Result<(Vec<Option<Vec<u8>>>, Vec<u8>)> {
+    let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(row_count);
+    // Self-outlining columns build their own outline; the generic packer
+    // produces one for varchar/json.
+    let mut self_outline = Vec::new();
+    for row in 0..row_count {
+        slots.push(encode_cell_slot(
+            rows,
+            row,
+            col,
+            declared,
+            column_type,
+            shape,
+            kind,
+            codec,
+            codebook,
+            &mut self_outline,
+        )?);
+    }
+    Ok((slots, self_outline))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cell_slot<S: CellSource>(
+    rows: &S,
+    row: usize,
+    col: usize,
+    declared: &str,
+    column_type: i32,
+    shape: Option<(usize, i32)>,
+    kind: OutlineKind,
+    codec: storage::definition::multivector::MultiVectorCodec,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    self_outline: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>> {
+    // A row that already carries this column's slot skips the text encoder
+    // entirely.
+    if let Some(slot) = rows.slot(row, col) {
+        if codec.is_pq() && codebook.is_none() {
+            return Err(Error::Invalid(format!(
+                "multivector column '{declared}' has stored slots but no trained codebook"
+            )));
+        }
+        return Ok(Some(slot.to_vec()));
+    }
+    if column_type == 9 {
+        if let Some(value) = rows.varchar(row, col) {
+            // Keep the SQL NULL marker in the validity bitmap.
+            return Ok(Some(value.as_bytes().to_vec()));
+        }
+    }
+    if column_type == 22 {
+        if let Some(value) = rows.varchar(row, col) {
+            // JSON has the same ambiguity: the JSON scalar `null` is a value,
+            // only a missing cell is SQL NULL.
+            return Ok(crate::blocks::encode_json_cell(value)?);
+        }
+    }
+    // An embedding the append buffer kept typed: written from the `f32`s.
+    if let (Some((dim, elem)), Some(vector)) = (shape, rows.vector(row, col)) {
+        return Ok(Some(encode_embedding_f32(dim, elem, vector)));
+    }
+    let text = rows.cell(row, col);
+    encode_text_slot(
+        declared,
+        text.as_ref(),
+        column_type,
+        shape,
+        kind,
+        codebook,
+        self_outline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_text_slot(
+    declared: &str,
+    text: &str,
+    column_type: i32,
+    shape: Option<(usize, i32)>,
+    kind: OutlineKind,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    self_outline: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>> {
+    match kind {
+        OutlineKind::Tensor => encode_tensor_slot(declared, text, codebook, self_outline),
+        OutlineKind::TensorArray => encode_tensorarray_slot(declared, text, self_outline),
+        OutlineKind::Sparse => encode_sparse_slot(declared, text, self_outline),
+        OutlineKind::Array => encode_array_slot(declared, text, self_outline),
+        OutlineKind::None => encode_value_with_shape(declared, shape, column_type, text),
+    }
+}
+
+fn wanted_pos(wanted: Option<&[usize]>, pos: usize) -> bool {
+    wanted.is_none_or(|wanted| wanted.contains(&pos))
+}
+
+fn reserve_pending_row_budget(
+    pending: &crate::engine::state::PendingRows,
+    k: usize,
+    order: &[u64],
+    fill: &[Value],
+    declared: &[String],
+    wanted: Option<&[usize]>,
+) -> Result<()> {
+    let raw_cells = order.iter().enumerate().map(|(pos, id)| {
+        if !wanted_pos(wanted, pos) || pending.vector_at(k, *id).is_some() {
+            return &Value::Null;
+        }
+        pending
+            .raw_cell(k, *id)
+            .or_else(|| fill.get(pos))
+            .unwrap_or(&Value::Null)
+    });
+    materialization::reserve_values(raw_cells)?;
+    for (pos, id) in order.iter().enumerate() {
+        if !wanted_pos(wanted, pos) {
+            continue;
+        }
+        if let Some(vector) = pending.vector_at(k, *id) {
+            materialization::reserve(crate::engine::state::PendingRows::vector_text_bytes(vector))?;
+        } else {
+            let raw = pending
+                .raw_cell(k, *id)
+                .or_else(|| fill.get(pos))
+                .unwrap_or(&Value::Null);
+            let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+            if let Some(bytes) = Engine::pending_embedding_conversion_bytes(decl, raw) {
+                materialization::reserve(bytes)?;
+                if !matches!(raw, Value::Str(_)) {
+                    materialization::reserve(64)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_pending_row_values(
+    pending: &crate::engine::state::PendingRows,
+    k: usize,
+    order: &[u64],
+    fill: &[Value],
+    declared: &[String],
+    wanted: Option<&[usize]>,
+) -> Vec<Value> {
+    let mut row = Vec::with_capacity(order.len());
+    for (pos, id) in order.iter().enumerate() {
+        if !wanted_pos(wanted, pos) {
+            row.push(Value::Null);
+            continue;
+        }
+        if let Some(vector) = pending.vector_at(k, *id) {
+            let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+            row.push(Engine::pending_typed_embedding(decl, vector));
+            continue;
+        }
+        let raw = pending
+            .raw_cell(k, *id)
+            .or_else(|| fill.get(pos))
+            .unwrap_or(&Value::Null);
+        let value = declared
+            .get(pos)
+            .and_then(|decl| Engine::pending_embedding_value(decl, raw))
+            .unwrap_or_else(|| raw.clone());
+        row.push(value);
+    }
+    row
+}
+
+struct IvfWriteCtx<'a> {
+    table: &'a str,
+    meta: &'a catalog::TableMeta,
+    index_id: usize,
+    column: &'a str,
+    options: &'a IvfOptions,
+    db_id: u64,
+    tail: bool,
+    set: &'a catalog::layout::SegmentSet,
+    prefixes: &'a std::collections::HashMap<u32, Option<u64>>,
+}
+
+struct BlockReadCtx<'a> {
+    table: &'a str,
+    root: &'a std::path::Path,
+    meta: &'a catalog::TableMeta,
+    types: &'a [i32],
+    wanted: Option<&'a [usize]>,
+    rows_wanted: Option<&'a std::collections::HashSet<usize>>,
+    read_ts: u64,
+}
+
+fn block_read_types(meta: &catalog::TableMeta) -> Result<Vec<i32>> {
+    meta.types
+        .iter()
+        .map(|t| {
+            column_type_of(t).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "column type '{t}' is not supported by the C++ block reader"
+                ))
+            })
+        })
+        .collect()
+}
+
+fn append_decoded_rows(
+    table: &str,
+    candidates: Vec<(usize, BlockId)>,
+    decoded: Vec<BlockDecode>,
+    rows: &mut Vec<(usize, Vec<Value>)>,
+) -> Result<()> {
+    for ((at, _id), decoded) in candidates.into_iter().zip(decoded) {
+        match decoded {
+            BlockDecode::Rows(cells) => rows.extend(cells),
+            BlockDecode::Failed(error) => return Err(error),
+            BlockDecode::OpenFailed if at == 0 => {
+                return Err(Error::NotFound(format!("no blocks for table '{table}'")))
+            }
+            BlockDecode::OpenFailed | BlockDecode::DecodeFailed => break,
+        }
+    }
+    Ok(())
+}
+
 /// A block an import wrote into its staging directory before committing.
 ///
 /// The column files are already encoded, so the commit must not decode the
@@ -1315,72 +1611,25 @@ impl Engine {
         let db_id = db.to_string();
         let table_id = meta.id.to_string();
         let store = self.storage.catalog.store();
+        let ctx = ImportPublishCtx {
+            table_key: &table_key,
+            root: &root,
+            meta: &meta,
+            db,
+            db_id: &db_id,
+            table_id: &table_id,
+            store: store.as_ref(),
+        };
         let mut segments = Vec::with_capacity(extents.len());
         for &(segment, rows) in extents {
-            if rows == 0 {
-                return Err(Error::Storage(format!(
-                    "COPY reserved an empty segment {segment}"
-                )));
-            }
-            let mut blocks = Vec::new();
-            let mut segment_filter = crate::fast_rough_filter::Filters::new(&meta.types);
-            for start in (0..rows).step_by(DEFAULT_BLOCK_CAPACITY) {
-                let block = (start / DEFAULT_BLOCK_CAPACITY) as u16;
-                let expected = (rows - start).min(DEFAULT_BLOCK_CAPACITY);
-                let staged_filter = {
-                    let tables = self.tables.lock().unwrap();
-                    tables
-                        .get(&table_key)
-                        .and_then(|entry| entry.staged_import_blocks.get(&(segment, block)))
-                        .filter(|staged| staged.rows == expected)
-                        .map(|staged| staged.filter.clone())
-                }
-                .ok_or_else(|| {
-                    Error::Storage(format!(
-                        "COPY block {segment}/{block} was not staged completely"
-                    ))
-                })?;
-                let dir = root.join(storage::format::block_dir(db, meta.id, segment, block));
-                for (&id, ty) in meta.ids.iter().zip(&meta.types) {
-                    let path = dir.join(storage::format::column_file(id));
-                    std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
-                    if column_type_of(ty).is_some_and(is_var_buffer_type) {
-                        let path = dir.join(storage::format::column_outline_file(id));
-                        std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
-                    }
-                }
-                let version =
-                    BlockVersionFile::new(&[(ts, expected as u32)], DEFAULT_BLOCK_CAPACITY);
-                let path = dir.join(storage::format::VERSION_FILE);
-                storage::format::write_synced_direct(&path, &version.encode())
-                    .map_err(|e| Error::io(&path, e))?;
-                self.block_written(BlockId {
-                    db_id: db,
-                    table_id: meta.id,
-                    segment_id: segment,
-                    block_id: block,
-                });
-                let tag = storage::catalog_format::catalog_block_tag_key(
-                    &db_id,
-                    &table_id,
-                    segment,
-                    block,
-                    "fast_rough_filter",
-                );
-                store.put(tag.as_bytes(), &staged_filter.encode(ts.saturating_sub(1)))?;
-                segment_filter.merge(&staged_filter);
-                blocks.push(BlockRecord {
-                    block_id: block,
-                    commit_ts: ts,
-                });
-            }
+            let (blocks, filter) = self.publish_import_segment(&ctx, segment, rows, ts)?;
             let tag = storage::catalog_format::catalog_segment_tag_key(
                 &db_id,
                 &table_id,
                 segment,
                 "fast_rough_filter",
             );
-            store.put(tag.as_bytes(), &segment_filter.encode(ts.saturating_sub(1)))?;
+            store.put(tag.as_bytes(), &filter.encode(ts.saturating_sub(1)))?;
             segments.push(SegmentRecord {
                 segment_id: segment,
                 create_ts: ts,
@@ -1401,6 +1650,90 @@ impl Engine {
             entry.block_index = None;
         }
         Ok(())
+    }
+
+    fn publish_import_segment(
+        &self,
+        ctx: &ImportPublishCtx<'_>,
+        segment: u32,
+        rows: usize,
+        ts: u64,
+    ) -> Result<(Vec<BlockRecord>, crate::fast_rough_filter::Filters)> {
+        if rows == 0 {
+            return Err(Error::Storage(format!(
+                "COPY reserved an empty segment {segment}"
+            )));
+        }
+        let mut blocks = Vec::new();
+        let mut segment_filter = crate::fast_rough_filter::Filters::new(&ctx.meta.types);
+        for start in (0..rows).step_by(DEFAULT_BLOCK_CAPACITY) {
+            let block = (start / DEFAULT_BLOCK_CAPACITY) as u16;
+            let expected = (rows - start).min(DEFAULT_BLOCK_CAPACITY);
+            let staged_filter = self.publish_import_block(ctx, segment, block, expected, ts)?;
+            segment_filter.merge(&staged_filter);
+            blocks.push(BlockRecord {
+                block_id: block,
+                commit_ts: ts,
+            });
+        }
+        Ok((blocks, segment_filter))
+    }
+
+    fn publish_import_block(
+        &self,
+        ctx: &ImportPublishCtx<'_>,
+        segment: u32,
+        block: u16,
+        expected: usize,
+        ts: u64,
+    ) -> Result<crate::fast_rough_filter::Filters> {
+        let staged_filter = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(ctx.table_key)
+                .and_then(|entry| entry.staged_import_blocks.get(&(segment, block)))
+                .filter(|staged| staged.rows == expected)
+                .map(|staged| staged.filter.clone())
+        }
+        .ok_or_else(|| {
+            Error::Storage(format!(
+                "COPY block {segment}/{block} was not staged completely"
+            ))
+        })?;
+        let dir = ctx.root.join(storage::format::block_dir(
+            ctx.db,
+            ctx.meta.id,
+            segment,
+            block,
+        ));
+        for (&id, ty) in ctx.meta.ids.iter().zip(&ctx.meta.types) {
+            let path = dir.join(storage::format::column_file(id));
+            std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
+            if column_type_of(ty).is_some_and(is_var_buffer_type) {
+                let path = dir.join(storage::format::column_outline_file(id));
+                std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
+            }
+        }
+        let version = BlockVersionFile::new(&[(ts, expected as u32)], DEFAULT_BLOCK_CAPACITY);
+        let path = dir.join(storage::format::VERSION_FILE);
+        storage::format::write_synced_direct(&path, &version.encode())
+            .map_err(|e| Error::io(&path, e))?;
+        self.block_written(BlockId {
+            db_id: ctx.db,
+            table_id: ctx.meta.id,
+            segment_id: segment,
+            block_id: block,
+        });
+        let tag = storage::catalog_format::catalog_block_tag_key(
+            ctx.db_id,
+            ctx.table_id,
+            segment,
+            block,
+            "fast_rough_filter",
+        );
+        ctx.store
+            .put(tag.as_bytes(), &staged_filter.encode(ts.saturating_sub(1)))?;
+        Ok(staged_filter)
     }
 
     /// Moves the blocks an import staged into the data directory.
@@ -1499,7 +1832,7 @@ impl Engine {
         Ok((table, meta, index_id, index))
     }
 
-    fn read_columns_context(&self, table: &str) -> Option<(String, catalog::TableMeta, Vec<i32>)> {
+    fn qualified_meta_types(&self, table: &str) -> Option<(String, catalog::TableMeta, Vec<i32>)> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
         let types: Vec<i32> = meta
@@ -1508,6 +1841,10 @@ impl Engine {
             .map(|t| column_type_of(t))
             .collect::<Option<Vec<_>>>()?;
         Some((table, meta, types))
+    }
+
+    fn read_columns_context(&self, table: &str) -> Option<(String, catalog::TableMeta, Vec<i32>)> {
+        self.qualified_meta_types(table)
     }
 
     fn write_import_block_sync(
@@ -1932,16 +2269,21 @@ impl Engine {
     }
 
     fn mirror_column_layouts(meta: &catalog::TableMeta) -> Result<(Vec<i32>, Vec<ColumnLayout>)> {
+        Self::column_layouts(meta, |t| {
+            Error::Invalid(format!(
+                "column type '{t}' is not supported by the C++ block writer"
+            ))
+        })
+    }
+
+    fn column_layouts(
+        meta: &catalog::TableMeta,
+        unsupported: impl Fn(&str) -> Error,
+    ) -> Result<(Vec<i32>, Vec<ColumnLayout>)> {
         let types: Vec<i32> = meta
             .types
             .iter()
-            .map(|t| {
-                column_type_of(t).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "column type '{t}' is not supported by the C++ block writer"
-                    ))
-                })
-            })
+            .map(|t| column_type_of(t).ok_or_else(|| unsupported(t)))
             .collect::<Result<_>>()?;
         let layouts: Vec<ColumnLayout> = meta
             .types
@@ -1970,6 +2312,13 @@ impl Engine {
             })
             .filter(|(_, ts)| bound_ts == u64::MAX || *ts <= bound_ts)
             .collect()
+    }
+
+    fn mirror_default_cell(defaults: &[Option<String>], i: usize) -> String {
+        match defaults.get(i).and_then(|d| d.as_deref()) {
+            Some(d) => mirror_cell_text(&Value::from_literal(&default_literal(d))),
+            None => mirror_cell_text(&Value::Null),
+        }
     }
 
     fn mirror_fold_candidates(
@@ -2962,76 +3311,17 @@ impl Engine {
             } else {
                 None
             };
-            let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(row_count);
-            // Self-outlining columns build their own outline; the generic
-            // packer produces one for varchar/json.
-            let mut self_outline = Vec::new();
-            for row in 0..row_count {
-                // A row that already carries this column's slot skips the
-                // text encoder entirely: the bytes it holds are what the
-                // packer copies, and re-deriving them from text would round
-                // the value through a `String` for nothing.
-                if let Some(slot) = rows.slot(row, col) {
-                    if codec.is_pq() && codebook.is_none() {
-                        return Err(Error::Invalid(format!(
-                            "multivector column '{}' has stored slots but no trained codebook",
-                            declared[col]
-                        )));
-                    }
-                    slots.push(Some(slot.to_vec()));
-                    continue;
-                }
-                if *column_type == 9 {
-                    if let Some(value) = rows.varchar(row, col) {
-                        // Keep the SQL NULL marker in the validity bitmap.
-                        // An actual varchar may have the same spelling.
-                        slots.push(Some(value.as_bytes().to_vec()));
-                        continue;
-                    }
-                }
-                if *column_type == 22 {
-                    if let Some(value) = rows.varchar(row, col) {
-                        // JSON has the same ambiguity: the JSON scalar `null`
-                        // is a value, only a missing cell is SQL NULL.
-                        slots.push(crate::blocks::encode_json_cell(value)?);
-                        continue;
-                    }
-                }
-                // An embedding the append buffer kept typed: written from the
-                // `f32`s, so the checkpoint pays neither the render nor the
-                // parse the text route would.
-                if let (Some((dim, elem)), Some(vector)) = (shape, rows.vector(row, col)) {
-                    slots.push(Some(encode_embedding_f32(dim, elem, vector)));
-                    continue;
-                }
-                let text = rows.cell(row, col);
-                let text = text.as_ref();
-                match kind {
-                    OutlineKind::Tensor => slots.push(encode_tensor_slot(
-                        &declared[col],
-                        text,
-                        codebook.as_deref(),
-                        &mut self_outline,
-                    )?),
-                    OutlineKind::TensorArray => slots.push(encode_tensorarray_slot(
-                        &declared[col],
-                        text,
-                        &mut self_outline,
-                    )?),
-                    OutlineKind::Sparse => {
-                        slots.push(encode_sparse_slot(&declared[col], text, &mut self_outline)?)
-                    }
-                    OutlineKind::Array => {
-                        slots.push(encode_array_slot(&declared[col], text, &mut self_outline)?)
-                    }
-                    OutlineKind::None => slots.push(encode_value_with_shape(
-                        &declared[col],
-                        shape,
-                        *column_type,
-                        text,
-                    )?),
-                }
-            }
+            let (slots, self_outline) = encode_column_slots(
+                &rows,
+                col,
+                &declared[col],
+                *column_type,
+                shape,
+                kind,
+                codec,
+                codebook.as_deref(),
+                row_count,
+            )?;
             let bytes: Vec<Option<&[u8]>> = slots.iter().map(|s| s.as_deref()).collect();
             let (body, packed_outline) = pack_column_with_coverage(
                 *column_type,
@@ -3109,15 +3399,7 @@ impl Engine {
             return Ok(Vec::new());
         }
         let table = self.qualified_table(table);
-        // No file I/O here: the rows go into the table's append buffer, which
-        // is what the reference's `AppendInBlock` does to the block's
-        // `BufferObject`. The block file is written by the checkpoint.
         let tkey = self.table_key(&table);
-        // The reference casts every value to its column's type when it appends
-        // it (DataBlock::AppendValue), so an out-of-range integer wraps to the
-        // column's width and a float assigned to an integer column truncates.
-        // Keeping the raw value would leave text the block writer cannot encode
-        // and, later, a read that fails its own type check.
         let types = self.column_types(&table)?;
         let coercions: Vec<Coercion> = types.iter().map(|ty| coercion_of(ty)).collect();
         // Every row, coerced: the spann mem index below needs all of them, and
@@ -3131,15 +3413,6 @@ impl Engine {
             .map(|(seq, _)| *seq)
             .filter(|seq| skip.is_none_or(|skipped| !skipped.contains(seq)))
             .collect();
-        // The buffer is keyed by column id, so each row's cells have to be
-        // attributed to the schema **it was written under** - not to the table's
-        // current one. The row id decides: `append_ts_of` gives the commit that
-        // produced it, and `schema_at` gives the column order at that ts.
-        //
-        // Resolving the live schema once and reusing it for the whole batch is
-        // the common case (every row of one commit shares it); a row with no
-        // stamp (a replay rebuilt one) falls back to the live schema, which is
-        // what wrote it.
         let totals = self.append_totals(&table);
         let stamps = self.append_ts(&table);
         let live = self
@@ -3150,76 +3423,19 @@ impl Engine {
         let segments = self.segment_row_counts(&table);
         let ts_of =
             |seq: usize| -> Option<u64> { append_ts_of(seq as u64, &segments, &totals, &stamps) };
-        let resolve = |ts: u64| -> Option<(Vec<u64>, Vec<Option<String>>)> {
-            match self.storage.catalog.schema_at(&table, ts) {
-                Ok(Some(m)) => Some((m.ids, m.defaults)),
-                // A bound that resolves to nothing (or a catalog error) uses the
-                // live schema: the batch was written by the commit that is
-                // committing now, whose schema is the live one.
-                _ => Some((live.ids.clone(), live.defaults.clone())),
-            }
-        };
-        // spann's tail: the row goes **into the tree** (`docs/SPANN_DESIGN.md`
-        // §0.0.3) - one descent plus a code, 208 B at 1536d, and the query
-        // descends the same tree. The dump publishes a chunk over the segment and
-        // empties the tail; it does not have to build the tree from scratch.
-        let spann_columns: Vec<(u64, usize, usize, index::spann::Options)> = self
-            .storage
-            .catalog
-            .indexes_of_table(&table)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|im| im.index_type.eq_ignore_ascii_case("SPANN"))
-            .filter_map(|im| {
-                let position = self
-                    .table_schema(&table)
-                    .ok()?
-                    .iter()
-                    .position(|c| c == &im.column)?;
-                let dims = self.spann_dims_of(&table, &im.column);
-                let opts = crate::spann_mem::options_from(&im.options).ok()?;
-                Some((im.id, position, dims, opts))
-            })
-            .collect();
+        let spann_columns = self.spann_tail_columns(&table);
         {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
             // Before `buffer_rows`, which consumes `rows`.
-            for (index_id, column, dims, opts) in &spann_columns {
-                if *dims == 0 {
-                    continue;
-                }
-                let tail = entry.spann_mem.entry(*index_id).or_insert_with(|| {
-                    crate::spann_mem::SpannTail::new_with_source(
-                        *dims,
-                        opts.clone(),
-                        table.clone(),
-                        *column,
-                    )
-                    .expect("a tail over a validated dimension")
-                });
-                let mut held = 0u64;
-                for (seq, row) in &rows {
-                    let Some(value) = row.get(*column) else {
-                        continue;
-                    };
-                    let vector = embedding_value_f32(value).unwrap_or_else(|| {
-                        crate::engine::state::parse_vec_f32(&mirror_cell_text(value))
-                    });
-                    if !vector.is_empty() && tail.insert(*seq as u64, &vector).is_ok() {
-                        held += 1;
-                    }
-                }
-                entry.bump_unsealed(*index_id, held);
-            }
+            append_spann_tail_rows(entry, &table, &spann_columns, &rows);
             // Only the rows the caller is not writing elsewhere: a staged block
-            // must not also sit in the buffer, or the same 8192 rows stay
-            // resident for the rest of the statement.
+            // must not also sit in the buffer.
             let keep: std::collections::HashSet<usize> = buffered.iter().copied().collect();
             entry.buffer_rows(
                 rows.into_iter().filter(|(seq, _)| keep.contains(seq)),
                 ts_of,
-                resolve,
+                |ts| self.append_schema_at(&table, &live, ts),
                 || (live.ids.clone(), live.defaults.clone()),
             );
             entry.note_write();
@@ -3228,6 +3444,40 @@ impl Engine {
         // dequantized code whose error bound no longer covers the row.
         self.spann_drain_table_fixups(&table, crate::spann_mem::BACKGROUND_FIXUP_BUDGET);
         Ok(buffered)
+    }
+
+    fn spann_tail_columns(&self, table: &str) -> Vec<(u64, usize, usize, index::spann::Options)> {
+        self.storage
+            .catalog
+            .indexes_of_table(table)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|im| im.index_type.eq_ignore_ascii_case("SPANN"))
+            .filter_map(|im| {
+                let position = self
+                    .table_schema(table)
+                    .ok()?
+                    .iter()
+                    .position(|c| c == &im.column)?;
+                let dims = self.spann_dims_of(table, &im.column);
+                let opts = crate::spann_mem::options_from(&im.options).ok()?;
+                Some((im.id, position, dims, opts))
+            })
+            .collect()
+    }
+
+    fn append_schema_at(
+        &self,
+        table: &str,
+        live: &catalog::TableMeta,
+        ts: u64,
+    ) -> Option<(Vec<u64>, Vec<Option<String>>)> {
+        match self.storage.catalog.schema_at(table, ts) {
+            Ok(Some(m)) => Some((m.ids, m.defaults)),
+            // A bound that resolves to nothing (or a catalog error) uses the
+            // live schema: the batch was written by the commit now committing.
+            _ => Some((live.ids.clone(), live.defaults.clone())),
+        }
     }
 
     /// Mirrors every table into the C++ block layout.
@@ -3462,92 +3712,101 @@ impl Engine {
             tables.get(&key)?.mv.get(&index_id).cloned()?
         };
         if kind.eq_ignore_ascii_case("SMVE") {
-            let snapshot = {
-                let guard = index.read().ok()?;
-                let smve = guard.smve.as_ref()?;
-                let docs = smve.docs();
-                let mut start = start_row;
-                if start > docs.len()
-                    || (start > 0 && docs.get(start).map(|d| d.0 as usize) != Some(start))
-                {
-                    start = 0;
-                }
-                if start == docs.len() {
-                    return None;
-                }
-                (
-                    smve.width(),
-                    smve.topk(),
-                    smve.embedding_dim(),
-                    start,
-                    docs[start..].to_vec(),
-                    smve.projection().to_vec(),
-                )
-            };
-            return Some(
-                crate::scheduler::scheduler()
-                    .spawn_blocking(move || {
-                        let (width, topk, embedding_dim, start, docs, projection) = snapshot;
-                        let count = docs.len() as u32;
-                        // Delta chunks omit the repeated projection matrix; only
-                        // a full snapshot (start == 0) carries it.
-                        let projection_len = if start == 0 {
-                            (projection.len() * 4) as u32
-                        } else {
-                            0
-                        };
-                        let mut out = Vec::new();
-                        for v in [width, topk, embedding_dim, count, projection_len] {
+            return Self::multivector_smve_chunk(index, start_row).await;
+        }
+        Self::multivector_emvb_chunk(&index, segment)
+    }
+
+    async fn multivector_smve_chunk(
+        index: Arc<std::sync::RwLock<MultiVectorIndex>>,
+        start_row: usize,
+    ) -> Option<(Vec<u8>, usize, u32)> {
+        let snapshot = {
+            let guard = index.read().ok()?;
+            let smve = guard.smve.as_ref()?;
+            let docs = smve.docs();
+            let mut start = start_row;
+            if start > docs.len()
+                || (start > 0 && docs.get(start).map(|d| d.0 as usize) != Some(start))
+            {
+                start = 0;
+            }
+            if start == docs.len() {
+                return None;
+            }
+            (
+                smve.width(),
+                smve.topk(),
+                smve.embedding_dim(),
+                start,
+                docs[start..].to_vec(),
+                smve.projection().to_vec(),
+            )
+        };
+        Some(
+            crate::scheduler::scheduler()
+                .spawn_blocking(move || {
+                    let (width, topk, embedding_dim, start, docs, projection) = snapshot;
+                    let count = docs.len() as u32;
+                    // Delta chunks omit the repeated projection matrix; only a
+                    // full snapshot (start == 0) carries it.
+                    let projection_len = if start == 0 {
+                        (projection.len() * 4) as u32
+                    } else {
+                        0
+                    };
+                    let mut out = Vec::new();
+                    for v in [width, topk, embedding_dim, count, projection_len] {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    if projection_len != 0 {
+                        for v in &projection {
                             out.extend_from_slice(&v.to_le_bytes());
                         }
-                        if projection_len != 0 {
-                            for v in &projection {
-                                out.extend_from_slice(&v.to_le_bytes());
-                            }
-                        }
-                        out.extend_from_slice(&storage::bmp::encode_bmp_encoded(
-                            index::sparse::BMP_BLOCK_SIZE,
-                            storage::bmp::IdxWidth::I32,
-                            &docs,
-                            width as usize,
-                        ));
-                        (out, start, count)
-                    })
-                    .await,
-            );
-        }
+                    }
+                    out.extend_from_slice(&storage::bmp::encode_bmp_encoded(
+                        index::sparse::BMP_BLOCK_SIZE,
+                        storage::bmp::IdxWidth::I32,
+                        &docs,
+                        width as usize,
+                    ));
+                    (out, start, count)
+                })
+                .await,
+        )
+    }
+
+    fn multivector_emvb_chunk(
+        index: &Arc<std::sync::RwLock<MultiVectorIndex>>,
+        segment: u32,
+    ) -> Option<(Vec<u8>, usize, u32)> {
         let guard = index.read().ok()?;
-        {
-            let emvb = guard.tail_emvb.lock().ok()?;
-            if let Some(tail) = emvb.as_ref() {
-                return Some((tail.data.encode(), 0, 0));
-            }
-            // The tail was sealed before this publish: `MultiVectorIndex::seal`
-            // wrote the memory index's EMVB next to the raw-token segment
-            // (`seg_{segment}_{n}_{docs}.emvb` in the index's own directory),
-            // and that file is the same layout as the C++ chunk
-            // (`EmvbData::encode`). Without it the mirror published no chunk at
-            // all for an index nothing had searched yet.
-            let prefix = format!("seg_{segment}_");
-            let mut newest: Option<(u64, std::path::PathBuf)> = None;
-            for entry in std::fs::read_dir(&guard.dir).ok()?.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with(&prefix) || !name.ends_with(".emvb") {
-                    continue;
-                }
-                let ordinal = name[prefix.len()..]
-                    .split('_')
-                    .next()
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if newest.as_ref().map(|(o, _)| ordinal > *o).unwrap_or(true) {
-                    newest = Some((ordinal, entry.path()));
-                }
-            }
-            newest
-                .and_then(|(_, path)| storage::chunk_store::read_file(path).ok())
-                .map(|bytes| (bytes, 0, 0))
+        let emvb = guard.tail_emvb.lock().ok()?;
+        if let Some(tail) = emvb.as_ref() {
+            return Some((tail.data.encode(), 0, 0));
         }
+        // The tail was sealed before this publish: `MultiVectorIndex::seal`
+        // wrote the memory index's EMVB next to the raw-token segment
+        // (`seg_{segment}_{n}_{docs}.emvb` in the index's own directory).
+        let prefix = format!("seg_{segment}_");
+        let mut newest: Option<(u64, std::path::PathBuf)> = None;
+        for entry in std::fs::read_dir(&guard.dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&prefix) || !name.ends_with(".emvb") {
+                continue;
+            }
+            let ordinal = name[prefix.len()..]
+                .split('_')
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            if newest.as_ref().map(|(o, _)| ordinal > *o).unwrap_or(true) {
+                newest = Some((ordinal, entry.path()));
+            }
+        }
+        newest
+            .and_then(|(_, path)| storage::chunk_store::read_file(path).ok())
+            .map(|bytes| (bytes, 0, 0))
     }
 
     /// Share of a segment's rows that may be dead - published into a chunk,
@@ -5710,56 +5969,72 @@ impl Engine {
     /// round trip produced: the buffer is what a query sees before the next
     /// checkpoint, and what the checkpoint encodes back into the block.
     fn replay_cell_value(value: Option<storage::data_block::BlockValue>, declared: &str) -> Value {
-        use storage::data_block::BlockValue;
         let Some(value) = value else {
             return Value::Null;
         };
         if let Some((dimension, element_type)) = embedding_shape(declared) {
-            let column_type = column_type_of(declared).unwrap_or(10);
-            let encode_text = |text: &str| match encode_value_with_shape(
-                declared,
-                Some((dimension, element_type)),
-                column_type,
-                text,
-            ) {
-                Ok(Some(bytes)) => Value::Embedding {
-                    dimension,
-                    element_type,
-                    bytes,
-                },
-                Ok(None) => Value::Null,
-                Err(_) => Value::Embedding {
-                    dimension,
-                    element_type,
-                    bytes: vec![
-                        0u8;
-                        storage::definition::format::embedding_size(element_type, dimension,)
-                    ],
-                },
-            };
-            return match &value {
-                BlockValue::Null => Value::Null,
-                BlockValue::Embedding(vector) => Value::Embedding {
-                    dimension,
-                    element_type,
-                    bytes: encode_embedding_f32(dimension, element_type, vector),
-                },
-                BlockValue::Str(text) => encode_text(text),
-                other => encode_text(&txn::cell_text(other)),
-            };
+            return Self::replay_embedding_value(value, declared, dimension, element_type);
         }
-        let keeps = keeps_cell_text(declared);
-        let is_json = crate::engine::types::is_json_type(declared);
-        if is_json {
-            return match value {
-                BlockValue::Null => Value::Null,
-                BlockValue::Str(text) => Value::Str(text),
-                other => Value::Str(txn::cell_text(&other)),
-            };
+        if crate::engine::types::is_json_type(declared) {
+            return Self::replay_json_cell(value);
         }
+        Self::replay_scalar_cell(value, keeps_cell_text(declared))
+    }
+
+    fn replay_embedding_value(
+        value: storage::data_block::BlockValue,
+        declared: &str,
+        dimension: usize,
+        element_type: i32,
+    ) -> Value {
+        use storage::data_block::BlockValue;
+        let column_type = column_type_of(declared).unwrap_or(10);
+        let encode_text = |text: &str| match encode_value_with_shape(
+            declared,
+            Some((dimension, element_type)),
+            column_type,
+            text,
+        ) {
+            Ok(Some(bytes)) => Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            },
+            Ok(None) => Value::Null,
+            Err(_) => Value::Embedding {
+                dimension,
+                element_type,
+                bytes: vec![
+                    0u8;
+                    storage::definition::format::embedding_size(element_type, dimension,)
+                ],
+            },
+        };
+        match &value {
+            BlockValue::Null => Value::Null,
+            BlockValue::Embedding(vector) => Value::Embedding {
+                dimension,
+                element_type,
+                bytes: encode_embedding_f32(dimension, element_type, vector),
+            },
+            BlockValue::Str(text) => encode_text(text),
+            other => encode_text(&txn::cell_text(other)),
+        }
+    }
+
+    fn replay_json_cell(value: storage::data_block::BlockValue) -> Value {
+        use storage::data_block::BlockValue;
         match value {
             BlockValue::Null => Value::Null,
-            // The typed frame distinguishes SQL NULL from a stored VARCHAR.
+            BlockValue::Str(text) => Value::Str(text),
+            other => Value::Str(txn::cell_text(&other)),
+        }
+    }
+
+    fn replay_scalar_cell(value: storage::data_block::BlockValue, keeps: bool) -> Value {
+        use storage::data_block::BlockValue;
+        match value {
+            BlockValue::Null => Value::Null,
             BlockValue::Str(text) if keeps => Value::Str(text),
             BlockValue::Str(text) => parse_owned_value(text),
             BlockValue::Bool(v) => Value::Bool(v),
@@ -5767,9 +6042,6 @@ impl Engine {
             BlockValue::SmallInt(v) => Value::Int(v as i64),
             BlockValue::Int32(v) => Value::Int(v as i64),
             BlockValue::Int(v) => Value::Int(v),
-            // Keep the binary32 value widened to `f64` instead of rendering it
-            // to text (which would parse "0.1" back as the f64 nearest 0.1,
-            // not the f32 value the block stores).
             BlockValue::Float(v) => Value::Float(v as f64),
             BlockValue::Double(v) => Value::Float(v),
             other => {
@@ -5872,25 +6144,11 @@ impl Engine {
         if missing.is_empty() {
             return Ok(());
         }
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "table '{table}': a column the block format cannot express"
-                ))
-            })?;
-        let layouts: Vec<ColumnLayout> = meta
-            .types
-            .iter()
-            .zip(&types)
-            .map(|(t, ct)| {
-                layout_of(t, *ct)
-                    .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
-            })
-            .collect::<Result<_>>()?;
+        let (types, layouts) = Self::column_layouts(meta, |_| {
+            Error::Invalid(format!(
+                "table '{table}': a column the block format cannot express"
+            ))
+        })?;
         let defaults = &meta.defaults;
         let columns = self.encode_block_columns(
             id.db_id,
@@ -5905,10 +6163,7 @@ impl Engine {
             &vec![
                 missing
                     .iter()
-                    .map(|i| match defaults.get(*i).and_then(|d| d.as_deref()) {
-                        Some(d) => mirror_cell_text(&Value::from_literal(&default_literal(d))),
-                        None => mirror_cell_text(&Value::Null),
-                    })
+                    .map(|i| Self::mirror_default_cell(defaults, *i))
                     .collect::<Vec<String>>();
                 rows
             ],
@@ -5976,118 +6231,147 @@ impl Engine {
         // The cell text the mirror would write for the default: the same
         // `Value` -> text round trip a rewrite used, so the bytes match.
         let cells: Vec<String> = (first..meta.types.len())
-            .map(|i| match defaults.get(i).and_then(|d| d.as_deref()) {
-                Some(d) => mirror_cell_text(&Value::from_literal(&default_literal(d))),
-                None => mirror_cell_text(&Value::Null),
-            })
+            .map(|i| Self::mirror_default_cell(&defaults, i))
             .collect();
         let db_id = self.database_id_of(&table);
         let root = self.blocks_root();
-        // The caller's list comes from the block index, which does not know a
-        // block the checkpoint wrote but has not published yet. Such a block
-        // would never get the new column file, and every later decode of it
-        // fails (`{id}.col` missing is an error, not "the column is empty").
-        // Take the union with what the directory holds.
-        let mut work: Vec<(u32, u16, usize, Option<usize>)> = blocks.to_vec();
-        let table_root = root
-            .join(format!("db_{db_id}"))
-            .join(format!("tbl_{}", meta.id));
-        if let Ok(segments) = std::fs::read_dir(&table_root) {
-            for segment in segments.flatten() {
-                let name = segment.file_name().to_string_lossy().to_string();
-                let Some(segment_id) = name
-                    .strip_prefix("seg_")
-                    .and_then(|s| s.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                let Ok(block_dirs) = std::fs::read_dir(segment.path()) else {
-                    continue;
-                };
-                for block_dir in block_dirs.flatten() {
-                    let name = block_dir.file_name().to_string_lossy().to_string();
-                    let Some(block_id) = name
-                        .strip_prefix("blk_")
-                        .and_then(|s| s.parse::<u16>().ok())
-                    else {
-                        continue;
-                    };
-                    if work
-                        .iter()
-                        .any(|(s, b, _, _)| *s == segment_id && *b == block_id)
-                    {
-                        continue;
-                    }
-                    let id = BlockId {
-                        db_id,
-                        table_id: meta.id,
-                        segment_id,
-                        block_id,
-                    };
-                    let Some(version) = self.read_block_version(id) else {
-                        continue;
-                    };
-                    let rows = version
-                        .created
-                        .last()
-                        .map(|c| c.cumulative_row_count as usize)
-                        .unwrap_or(0);
-                    if rows == 0 {
-                        continue;
-                    }
-                    work.push((segment_id, block_id, rows, None));
-                }
-            }
-        }
+        let work = self.add_column_work_blocks(db_id, &meta, &root, blocks);
         if work.is_empty() {
             // No segment: the column's catalog record is all there is to write
             // (`AddColumnsData` returns early on the same condition).
             return Ok(());
         }
         for (segment_id, block_index, rows, bitmap_bits) in &work {
-            {
+            let id = BlockId {
+                db_id,
+                table_id: meta.id,
+                segment_id: *segment_id,
+                block_id: *block_index,
+            };
+            self.write_added_column_files(
+                &root,
+                &meta,
+                &types,
+                &layouts,
+                &cells,
+                first,
+                id,
+                *rows,
+                *bitmap_bits,
+            )?;
+        }
+        self.invalidate_block_mirror(&table);
+        Ok(())
+    }
+
+    fn add_column_work_blocks(
+        &self,
+        db_id: u64,
+        meta: &catalog::TableMeta,
+        root: &std::path::Path,
+        blocks: &[(u32, u16, usize, Option<usize>)],
+    ) -> Vec<(u32, u16, usize, Option<usize>)> {
+        // The caller's list comes from the block index, which does not know a
+        // block the checkpoint wrote but has not published yet. Take the union
+        // with what the directory holds.
+        let mut work: Vec<(u32, u16, usize, Option<usize>)> = blocks.to_vec();
+        let table_root = root
+            .join(format!("db_{db_id}"))
+            .join(format!("tbl_{}", meta.id));
+        let Ok(segments) = std::fs::read_dir(&table_root) else {
+            return work;
+        };
+        for segment in segments.flatten() {
+            let name = segment.file_name().to_string_lossy().to_string();
+            let Some(segment_id) = name
+                .strip_prefix("seg_")
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(block_dirs) = std::fs::read_dir(segment.path()) else {
+                continue;
+            };
+            for block_dir in block_dirs.flatten() {
+                let name = block_dir.file_name().to_string_lossy().to_string();
+                let Some(block_id) = name
+                    .strip_prefix("blk_")
+                    .and_then(|s| s.parse::<u16>().ok())
+                else {
+                    continue;
+                };
+                if work
+                    .iter()
+                    .any(|(s, b, _, _)| *s == segment_id && *b == block_id)
+                {
+                    continue;
+                }
                 let id = BlockId {
                     db_id,
                     table_id: meta.id,
-                    segment_id: *segment_id,
-                    block_id: *block_index,
+                    segment_id,
+                    block_id,
                 };
-                self.drop_block_maps(meta.id);
-                for (k, i) in (first..meta.types.len()).enumerate() {
-                    let chunk: Vec<Vec<String>> =
-                        (0..*rows).map(|_| vec![cells[k].clone()]).collect();
-                    let columns = self.encode_block_columns(
-                        db_id,
-                        meta.id,
-                        &meta.types[i..i + 1],
-                        &meta.ids[i..i + 1],
-                        &types[i..i + 1],
-                        &layouts[i..i + 1],
-                        &chunk,
-                        *bitmap_bits,
-                    )?;
-                    let dir =
-                        storage::definition::format::write_block_column(&root, id, &columns[0])
-                            .map_err(|e| Error::Io {
-                                path: root.clone(),
-                                source: e,
-                            })?;
-                    // The reference opens an outline file for every
-                    // variable-length column and aborts the read when it is
-                    // missing, even when the file is empty.
-                    if is_var_buffer_type(types[i]) {
-                        let path = dir.join(storage::definition::format::column_outline_file(
-                            meta.ids[i],
-                        ));
-                        if !path.exists() {
-                            storage::definition::format::write_synced(&path, b"")
-                                .map_err(|e| Error::io(&path, e))?;
-                        }
-                    }
+                let Some(version) = self.read_block_version(id) else {
+                    continue;
+                };
+                let rows = version
+                    .created
+                    .last()
+                    .map(|c| c.cumulative_row_count as usize)
+                    .unwrap_or(0);
+                if rows == 0 {
+                    continue;
+                }
+                work.push((segment_id, block_id, rows, None));
+            }
+        }
+        work
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_added_column_files(
+        &self,
+        root: &std::path::Path,
+        meta: &catalog::TableMeta,
+        types: &[i32],
+        layouts: &[ColumnLayout],
+        cells: &[String],
+        first: usize,
+        id: BlockId,
+        rows: usize,
+        bitmap_bits: Option<usize>,
+    ) -> Result<()> {
+        self.drop_block_maps(meta.id);
+        for (k, i) in (first..meta.types.len()).enumerate() {
+            let chunk: Vec<Vec<String>> = (0..rows).map(|_| vec![cells[k].clone()]).collect();
+            let columns = self.encode_block_columns(
+                id.db_id,
+                meta.id,
+                &meta.types[i..i + 1],
+                &meta.ids[i..i + 1],
+                &types[i..i + 1],
+                &layouts[i..i + 1],
+                &chunk,
+                bitmap_bits,
+            )?;
+            let dir = storage::definition::format::write_block_column(root, id, &columns[0])
+                .map_err(|e| Error::Io {
+                    path: root.to_path_buf(),
+                    source: e,
+                })?;
+            // The reference opens an outline file for every variable-length
+            // column and aborts the read when it is missing, even when empty.
+            if is_var_buffer_type(types[i]) {
+                let path = dir.join(storage::definition::format::column_outline_file(
+                    meta.ids[i],
+                ));
+                if !path.exists() {
+                    storage::definition::format::write_synced(&path, b"")
+                        .map_err(|e| Error::io(&path, e))?;
                 }
             }
         }
-        self.invalidate_block_mirror(&table);
         Ok(())
     }
 
@@ -6590,21 +6874,6 @@ impl Engine {
         ranges: Option<&[(u64, u64)]>,
         mut sink: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        let in_ranges = |seq: u64| -> bool {
-            match ranges {
-                None => true,
-                Some(ranges) => {
-                    let at = ranges.partition_point(|(start, _)| *start <= seq);
-                    at > 0 && seq < ranges[at - 1].1
-                }
-            }
-        };
-        let touches = |lo: u64, hi: u64| -> bool {
-            match ranges {
-                None => true,
-                Some(ranges) => ranges.iter().any(|(start, end)| *start < hi && *end > lo),
-            }
-        };
         let read_ts = crate::read_ts();
         let deleted = self.tombstone_set_at(table, read_ts).unwrap_or_default();
         let key = self.table_key(table);
@@ -6621,6 +6890,41 @@ impl Engine {
         // Pending IDs are sorted. Mark those covered by each written block,
         // including its deleted slots, before counting the unmirrored tail.
         let mut mirrored = vec![false; pending.len()];
+        self.walk_mirrored_block_rows(
+            table,
+            ranges,
+            read_ts,
+            deleted.as_ref(),
+            &pending,
+            &mut mirrored,
+            &mut sink,
+        )?;
+        // Rows a commit appended since the last checkpoint live in the append
+        // buffer, not in a file yet.
+        let view = self.append_view(table, read_ts);
+        for (seq, is_mirrored) in pending.into_iter().zip(mirrored) {
+            if is_mirrored
+                || !row_in_ranges(ranges, seq as u64)
+                || deleted.contains(seq as u64)
+                || view.as_ref().is_some_and(|view| !view.covers(seq, read_ts))
+            {
+                continue;
+            }
+            sink(seq)?;
+        }
+        Ok(())
+    }
+
+    fn walk_mirrored_block_rows(
+        &self,
+        table: &str,
+        ranges: Option<&[(u64, u64)]>,
+        read_ts: u64,
+        deleted: &common::RowBitmap,
+        pending: &[usize],
+        mirrored: &mut [bool],
+        sink: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         for id in self.visible_block_ids(table) {
             let Some(version) = self.read_block_version(id) else {
                 continue;
@@ -6628,7 +6932,7 @@ impl Engine {
             let created = Self::created_at(&version, read_ts);
             let base = (id.segment_id as u64) << 32
                 | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
-            if !touches(base, base + created as u64) {
+            if !block_touches_ranges(ranges, base, base + created as u64) {
                 continue;
             }
             for slot in 0..created {
@@ -6636,10 +6940,9 @@ impl Engine {
                     continue;
                 }
                 // A delete the checkpoint has not written yet is in the table's
-                // delete log and not in the block's `version`; a delete it has
-                // written is in both, and counting it twice would under-report.
+                // delete log and not in the block's `version`.
                 let seq = base | slot as u64;
-                if in_ranges(seq) && !deleted.contains(seq) {
+                if row_in_ranges(ranges, seq) && !deleted.contains(seq) {
                     sink(seq as usize)?;
                 }
             }
@@ -6648,19 +6951,6 @@ impl Engine {
                 let end = pending.partition_point(|seq| (*seq as u64) < base + created as u64);
                 mirrored[first..end].fill(true);
             }
-        }
-        // Rows a commit appended since the last checkpoint live in the append
-        // buffer, not in a file yet.
-        let view = self.append_view(table, read_ts);
-        for (seq, is_mirrored) in pending.into_iter().zip(mirrored) {
-            if is_mirrored
-                || !in_ranges(seq as u64)
-                || deleted.contains(seq as u64)
-                || view.as_ref().is_some_and(|view| !view.covers(seq, read_ts))
-            {
-                continue;
-            }
-            sink(seq)?;
         }
         Ok(())
     }
@@ -7106,16 +7396,7 @@ impl Engine {
         rows: std::ops::Range<usize>,
         wanted: Option<&[usize]>,
     ) -> Result<Vec<(usize, Vec<String>)>> {
-        let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return Ok(Vec::new());
-        };
-        let Some(types) = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some((table, meta, types)) = self.qualified_meta_types(table) else {
             return Ok(Vec::new());
         };
         let root = self.blocks_root();
@@ -7137,15 +7418,25 @@ impl Engine {
                 out.extend(cells.into_iter().filter(|(seq, _)| rows.contains(seq)));
             }
         }
+        self.append_wanted_buffer_rows(&table, &rows, wanted, &mut out)?;
+        out.sort_by_key(|(seq, _)| *seq);
+        Ok(out)
+    }
+
+    fn append_wanted_buffer_rows(
+        &self,
+        table: &str,
+        rows: &std::ops::Range<usize>,
+        wanted: Option<&[usize]>,
+        out: &mut Vec<(usize, Vec<String>)>,
+    ) -> Result<()> {
         // The buffer half reads only the columns the caller named, for the same
-        // reason the block half does: materialising a whole row here rendered
-        // every column of it (a tensor column float by float) and then dropped
-        // all but `wanted`.
+        // reason the block half does.
         match wanted {
             Some(wanted) => {
-                let order = self.table_schema_ids(&table).unwrap_or_default();
-                let fill = self.fill_values(&table, &order);
-                let key = self.table_key(&table);
+                let order = self.table_schema_ids(table).unwrap_or_default();
+                let fill = self.fill_values(table, &order);
+                let key = self.table_key(table);
                 let tables = self.tables.lock().unwrap();
                 if let Some(e) = tables.get(&key) {
                     for k in 0..e.pending_rows.len() {
@@ -7154,10 +7445,8 @@ impl Engine {
                             continue;
                         }
                         // The row stays **column-aligned** (the block half
-                        // returns one slot per schema column, `None` for the
-                        // ones it did not decode): a caller indexes `cells` by
-                        // the schema position, so a shortened row would read
-                        // another column's value.
+                        // returns one slot per schema column): a caller indexes
+                        // `cells` by the schema position.
                         materialization::reserve_elements::<(usize, Vec<String>)>(1)?;
                         materialization::reserve_elements::<String>(order.len())?;
                         let mut cells = Vec::with_capacity(order.len());
@@ -7166,11 +7455,6 @@ impl Engine {
                                 cells.push(String::new());
                                 continue;
                             }
-                            // A row replayed under an older schema has no
-                            // cell for a column the current schema names:
-                            // fall back to that column's default (the same
-                            // fill `PendingRows::row` applies), never to an
-                            // empty string the index would take as text.
                             let value = e.pending_rows.read_cell(k, *id, fill.get(col))?;
                             if let Some(std::borrow::Cow::Owned(value)) = &value {
                                 materialization::reserve_values([value])?;
@@ -7182,7 +7466,7 @@ impl Engine {
                 }
             }
             None => {
-                for (seq, values) in self.pending_rows_of(&table) {
+                for (seq, values) in self.pending_rows_of(table) {
                     if !rows.contains(&seq) {
                         continue;
                     }
@@ -7190,8 +7474,7 @@ impl Engine {
                 }
             }
         }
-        out.sort_by_key(|(seq, _)| *seq);
-        Ok(out)
+        Ok(())
     }
 
     /// Number of rows the block mirror currently holds, over every visible
@@ -8302,72 +8585,26 @@ impl Engine {
         if k >= pending.len() {
             return Ok(None);
         }
-        let selected = |pos: usize| wanted.is_none_or(|wanted| wanted.contains(&pos));
         if bounded {
-            let raw_cells = order.iter().enumerate().map(|(pos, id)| {
-                if !selected(pos) || pending.vector_at(k, *id).is_some() {
-                    return &Value::Null;
-                }
-                pending
-                    .raw_cell(k, *id)
-                    .or_else(|| fill.get(pos))
-                    .unwrap_or(&Value::Null)
-            });
-            materialization::reserve_values(raw_cells)?;
-            for (pos, id) in order.iter().enumerate() {
-                if !selected(pos) {
-                    continue;
-                }
-                if let Some(vector) = pending.vector_at(k, *id) {
-                    materialization::reserve(
-                        crate::engine::state::PendingRows::vector_text_bytes(vector),
-                    )?;
-                } else {
-                    let raw = pending
-                        .raw_cell(k, *id)
-                        .or_else(|| fill.get(pos))
-                        .unwrap_or(&Value::Null);
-                    let decl = declared.get(pos).map(String::as_str).unwrap_or("");
-                    if let Some(bytes) = Self::pending_embedding_conversion_bytes(decl, raw) {
-                        materialization::reserve(bytes)?;
-                        if !matches!(raw, Value::Str(_)) {
-                            materialization::reserve(64)?;
-                        }
-                    }
-                }
-            }
+            reserve_pending_row_budget(pending, k, order, fill, declared, wanted)?;
         }
-        let mut row = Vec::with_capacity(order.len());
-        for (pos, id) in order.iter().enumerate() {
-            if !selected(pos) {
-                row.push(Value::Null);
-                continue;
-            }
-            if let Some(vector) = pending.vector_at(k, *id) {
-                let decl = declared.get(pos).map(String::as_str).unwrap_or("");
-                row.push(Self::pending_typed_embedding(decl, vector));
-                continue;
-            }
-            let raw = pending
-                .raw_cell(k, *id)
-                .or_else(|| fill.get(pos))
-                .unwrap_or(&Value::Null);
-            let value = declared
-                .get(pos)
-                .and_then(|decl| Self::pending_embedding_value(decl, raw))
-                .unwrap_or_else(|| raw.clone());
-            row.push(value);
-        }
-        Ok(Some(row))
+        Ok(Some(build_pending_row_values(
+            pending, k, order, fill, declared, wanted,
+        )))
+    }
+
+    fn pending_layout(&self, table: &str) -> (Vec<u64>, Vec<Value>, Vec<String>) {
+        let order = self.table_schema_ids(table).unwrap_or_default();
+        let fill = self.fill_values(table, &order);
+        let declared = self.column_types(table).unwrap_or_default();
+        (order, fill, declared)
     }
 
     fn collect_pending_rows(&self, table: &str, bounded: bool) -> Result<DecodedRows> {
         let key = self.table_key(table);
         // A reader is positional against the table's **live** schema: that is
         // the `Vec<Value>` every caller of this method destructures by index.
-        let order = self.table_schema_ids(table).unwrap_or_default();
-        let fill = self.fill_values(table, &order);
-        let declared = self.column_types(table).unwrap_or_default();
+        let (order, fill, declared) = self.pending_layout(table);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(Vec::new());
@@ -8424,9 +8661,7 @@ impl Engine {
         let key = self.table_key(table);
         // The caller indexes the row by **position** against the live schema,
         // so the cells are laid out in that order here - not the buffer's own.
-        let order = self.table_schema_ids(table).unwrap_or_default();
-        let fill = self.fill_values(table, &order);
-        let declared = self.column_types(table).unwrap_or_default();
+        let (order, fill, declared) = self.pending_layout(table);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(Default::default());
@@ -8783,6 +9018,22 @@ impl Engine {
         }
     }
 
+    fn resolve_read_codebooks(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        codebook_error: &mut Option<Error>,
+    ) -> Option<Vec<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>>> {
+        let db_id = self.database_id_of(table);
+        match self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types) {
+            Ok(codebooks) => Some(codebooks),
+            Err(error) => {
+                *codebook_error = Some(error);
+                None
+            }
+        }
+    }
+
     fn read_columns_with_limit_opt(
         &self,
         table: &str,
@@ -8798,15 +9049,7 @@ impl Engine {
         let blocks = self.visible_block_ids(&table);
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
         let patch_handle = self.patch_handle(&table);
-        let db_id = self.database_id_of(&table);
-        let codebooks = match self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
-        {
-            Ok(codebooks) => codebooks,
-            Err(error) => {
-                *codebook_error = Some(error);
-                return None;
-            }
-        };
+        let codebooks = self.resolve_read_codebooks(&table, &meta, codebook_error)?;
         let predicate = page.and_then(|page| {
             page.predicate
                 .map(|predicate| (predicate, page.predicate_columns))
@@ -9296,6 +9539,21 @@ impl Engine {
         Some(value)
     }
 
+    fn charge_buffered_value(
+        value: Option<&Value>,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<()> {
+        if let Some(limit) = limit.as_deref_mut() {
+            let bytes = match value {
+                Some(Value::Str(value)) => value.len().saturating_mul(2),
+                Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
+                _ => 0,
+            };
+            limit.charge(32usize.saturating_add(bytes))?;
+        }
+        Some(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_buffered_predicate<'a>(
         pending: &'a crate::engine::state::PendingRows,
@@ -9318,14 +9576,7 @@ impl Engine {
                 declared,
                 limit.as_deref_mut(),
             )?;
-            if let Some(limit) = limit.as_deref_mut() {
-                let bytes = match value.as_deref() {
-                    Some(Value::Str(value)) => value.len().saturating_mul(2),
-                    Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
-                    _ => 0,
-                };
-                limit.charge(32usize.saturating_add(bytes))?;
-            }
+            Self::charge_buffered_value(value.as_deref(), limit)?;
             filter_row[pos] = value
                 .map(std::borrow::Cow::into_owned)
                 .unwrap_or(Value::Null);
@@ -9354,14 +9605,7 @@ impl Engine {
                 declared,
                 limit.as_deref_mut(),
             )?;
-            if let Some(limit) = limit.as_deref_mut() {
-                let bytes = match value.as_deref() {
-                    Some(Value::Str(value)) => value.len().saturating_mul(2),
-                    Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
-                    _ => 0,
-                };
-                limit.charge(32usize.saturating_add(bytes))?;
-            }
+            Self::charge_buffered_value(value.as_deref(), limit)?;
             match value {
                 Some(v) => data[out].push_value(&v),
                 None => data[out].push_null(),
@@ -9465,15 +9709,7 @@ impl Engine {
         };
         let blocks = self.visible_block_ids(&table);
         let patch_handle = self.patch_handle(&table);
-        let db_id = self.database_id_of(&table);
-        let codebooks = match self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)
-        {
-            Ok(codebooks) => codebooks,
-            Err(error) => {
-                *codebook_error = Some(error);
-                return None;
-            }
-        };
+        let codebooks = self.resolve_read_codebooks(&table, &meta, codebook_error)?;
 
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|i| rows[*i]);
@@ -10104,43 +10340,28 @@ impl Engine {
         read_ts: u64,
     ) -> Result<BlockValueRows> {
         let (table, meta) = self.qualified_meta(table)?;
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| {
-                column_type_of(t).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "column type '{t}' is not supported by the C++ block reader"
-                    ))
-                })
-            })
-            .collect::<Result<_>>()?;
+        let types = block_read_types(&meta)?;
         let db_id = self.database_id_of(&table);
         let root = self.blocks_root();
+        let ctx = BlockReadCtx {
+            table: &table,
+            root: &root,
+            meta: &meta,
+            types: &types,
+            wanted,
+            rows_wanted,
+            read_ts,
+        };
 
         let mut rows: Vec<(usize, Vec<Value>)> = Vec::new();
         // The mirror is segmented (`seg_{id}/blk_{n}`), and a row's id carries
         // its segment in the high 32 bits, so the block map - not a hardcoded
-        // `seg_0` - decides what a row's id is. Reading only `seg_0` here made
-        // a compacted table (whose rows live in the next segment id) come back
-        // at the wrong ids, and the restore then wrote a second copy of every
-        // row.
-        // A compaction leaves the source segments' directories in place (the
-        // reference keeps them until `Cleanup`), so the block index still lists
-        // them. A reader must skip them, exactly as the reference skips a
-        // segment whose `drop|seg|` ts is at or below its `begin_ts`.
+        // `seg_0` - decides what a row's id is.
         let blocks: Vec<BlockId> = self.visible_block_ids(&table);
         // A table whose first commit has not reached a checkpoint yet has no
         // block file at all: its rows are in the append buffer, and that is
-        // still a readable table.
-        //
-        // An index already named the rows, so the buffer is probed for those
-        // ids only. Cloning the whole buffer here is O(table) per query: a
-        // 200k-row table kept every row in the append buffer until its first
-        // checkpoint, and each KNN query deep-cloned all of them (each row
-        // carrying its embedding text) before dropping all but ten. That was
-        // the query path's cost, not the graph search (measured 33.6 ms vs
-        // 0.38 ms for the same search called directly).
+        // still a readable table. An index already named the rows, so the
+        // buffer is probed for those ids only.
         let buffered: std::collections::HashMap<usize, Vec<Value>> = match rows_wanted {
             Some(rows) => self.buffered_rows_for(&table, rows)?,
             None => self.pending_rows_for_query(&table)?.into_iter().collect(),
@@ -10149,13 +10370,9 @@ impl Engine {
             return Err(Error::NotFound(format!("no blocks for table '{table}'")));
         }
         // Resolve the conditions once against the schema; a column the record
-        // does not cover (vector/sparse/tensor/bool) keeps its condition and
-        // `may_contain` answers `true` for it.
-        // A block's prefilter bounds are recomputed only when the block is
-        // rewritten; a column with an in-place update (still overlaid from the
-        // journal) has stale bounds here. Drop its conditions from the prune
-        // set - the remaining columns' bounds are still valid, and the
-        // predicate re-checks every row of a kept block.
+        // does not cover keeps its condition and `may_contain` answers `true`.
+        // A block with an in-place update has stale bounds here, so drop its
+        // conditions from the prune set; the predicate re-checks kept rows.
         let patched_columns: Vec<bool> = {
             let patch_handle = self.patch_handle(&table);
             let journal = patch_handle.read().unwrap();
@@ -10171,21 +10388,37 @@ impl Engine {
             })
             .filter(|(i, _, _)| !patched_columns.get(*i).copied().unwrap_or(false))
             .collect();
-        // The blocks that survive pruning and the index's row filter, in scan
-        // order. Selecting them is serial (each test is a catalog read), the
-        // decoding that follows is not (plan 6.13.2).
-        let mut candidates: Vec<(usize, BlockId)> = Vec::new();
-        for (at, id) in blocks.into_iter().enumerate() {
+        let candidates =
+            self.visible_read_candidates(db_id, meta.id, &blocks, &resolved, rows_wanted);
+        let decoded = self
+            .decode_block_candidates(&ctx, &candidates, keep)
+            .await?;
+        materialization::check_active()?;
+        append_decoded_rows(&table, candidates, decoded, &mut rows)?;
+        self.merge_buffered_read_rows(&ctx, buffered, keep, &mut rows)?;
+        Ok((meta.columns.clone(), rows))
+    }
+
+    fn visible_read_candidates(
+        &self,
+        db_id: u64,
+        meta_id: u64,
+        blocks: &[BlockId],
+        resolved: &[(usize, crate::fast_rough_filter::PruneOp, expression::Value)],
+        rows_wanted: Option<&std::collections::HashSet<usize>>,
+    ) -> Vec<(usize, BlockId)> {
+        let mut candidates = Vec::new();
+        for (at, id) in blocks.iter().copied().enumerate() {
             if !resolved.is_empty() {
                 // Skip a block the prefilter rules out without reading a single
                 // column file.
                 let key = format!(
                     "blk|{}|{}|{}|{}|fast_rough_filter",
-                    db_id, meta.id, id.segment_id, id.block_id
+                    db_id, meta_id, id.segment_id, id.block_id
                 );
                 if let Ok(Some(record)) = self.storage.catalog.store().get(key.as_bytes()) {
                     if let Some(filters) = crate::fast_rough_filter::Filters::decode(&record) {
-                        if !filters.may_contain_all(&resolved) {
+                        if !filters.may_contain_all(resolved) {
                             #[cfg(test)]
                             PRUNED_BLOCKS.with(|n| n.set(n.get() + 1));
                             continue;
@@ -10194,9 +10427,7 @@ impl Engine {
                 }
             }
             // An index answered: a block that holds none of the wanted rows is
-            // never read. Skipping the row *decode* (below) still paid for the
-            // block read, its version file and its column bodies - on a 20k-row
-            // table a ten-row result touched twenty blocks.
+            // never read.
             if let Some(rows) = rows_wanted {
                 let any = rows.iter().any(|seq| {
                     ((*seq >> 32) as u32) == id.segment_id
@@ -10209,163 +10440,179 @@ impl Engine {
             }
             candidates.push((at, id));
         }
-        // A rewrite replaces a block's files; a mapping that failed once can
-        // succeed on a fresh generation. Giving up here answers `no blocks for
-        // table` for a table that has them.
+        candidates
+    }
+
+    async fn decode_block_candidates(
+        &self,
+        ctx: &BlockReadCtx<'_>,
+        candidates: &[(usize, BlockId)],
+        keep: RowFilter<'_>,
+    ) -> Result<Vec<BlockDecode>> {
+        // A table with in-place patches takes the sequential path: its decode
+        // must hold the patch read lock across the block mapping and decode to
+        // stay coherent with a checkpoint folding the journal.
+        let has_patches = !self.patch_handle(ctx.table).read().unwrap().is_empty();
+        let parallel = keep.is_none()
+            && !has_patches
+            && !self.patch_update_enabled()
+            && candidates.len() > 1
+            && self.engine_handle().is_some()
+            && !materialization::active()
+            && !crate::fanout::on_a_runtime_worker();
+        if parallel {
+            self.decode_block_candidates_fanout(ctx, candidates).await
+        } else {
+            Ok(self.decode_block_candidates_seq(ctx, candidates, keep))
+        }
+    }
+
+    fn decode_block_candidates_seq(
+        &self,
+        ctx: &BlockReadCtx<'_>,
+        candidates: &[(usize, BlockId)],
+        keep: RowFilter<'_>,
+    ) -> Vec<BlockDecode> {
+        candidates
+            .iter()
+            .map(|(_, id)| {
+                self.decode_block_visible(
+                    ctx.table,
+                    ctx.root,
+                    ctx.meta,
+                    ctx.types,
+                    *id,
+                    ctx.wanted,
+                    keep,
+                    ctx.rows_wanted,
+                    ctx.read_ts,
+                )
+            })
+            .collect()
+    }
+
+    async fn decode_block_candidates_fanout(
+        &self,
+        ctx: &BlockReadCtx<'_>,
+        candidates: &[(usize, BlockId)],
+    ) -> Result<Vec<BlockDecode>> {
         let map = |id: BlockId| -> Option<Arc<crate::blocks::MappedBlock>> {
-            match self.block_map(&table, &root, id) {
+            match self.block_map(ctx.table, ctx.root, id) {
                 Ok(block) => Some(block),
                 Err(_) => {
                     self.block_written(id);
-                    self.block_map(&table, &root, id).ok()
+                    self.block_map(ctx.table, ctx.root, id).ok()
                 }
             }
         };
-        let decode = |id: BlockId, keep: RowFilter<'_>| {
-            self.decode_block_visible(
-                &table,
-                &root,
-                &meta,
-                &types,
-                id,
-                wanted,
-                keep,
-                rows_wanted,
-                read_ts,
-            )
-        };
-        // A predicate is `&dyn Fn`, which is not `Sync`, so the parallel path
-        // only exists when there is none. It is also the common case: a scan
-        // without a pushed-down equality decodes plain (plan 6.13.2).
-        //
-        // A table with in-place patches takes the sequential path: its decode
-        // must hold the patch read lock across the block mapping and decode to
-        // stay coherent with a checkpoint folding the journal, and a read guard
-        // cannot be shared across the CPU fan-out workers.
-        let has_patches = !self.patch_handle(&table).read().unwrap().is_empty();
-        let decoded: Vec<BlockDecode> = match keep {
-            None if !has_patches
-                && !self.patch_update_enabled()
-                && candidates.len() > 1
-                && self.engine_handle().is_some()
-                && !materialization::active()
-                && !crate::fanout::on_a_runtime_worker() =>
-            {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(candidates.len());
-                // **Map first, decode after.** `block_map` takes the mapping
-                // cache's lock and the table's block-index lock, and on a miss
-                // it `mmap`s the block's files - I/O. That is not a pure-CPU
-                // leaf, and handing it to the fan-out made every decoder wait
-                // while holding one of those locks on a pool that other scans
-                // are parked on. The mappings are fetched here, in block order,
-                // on this thread; what fans out below only reads immutable
-                // mapped bytes.
-                //
-                // A block that cannot be mapped keeps its slot as `None`, so the
-                // results still line up with `candidates` and the walk below
-                // ends the scan at the same place the sequential one does.
-                let mapped: Vec<(usize, BlockId, Option<Arc<MappedBlock>>)> = candidates
-                    .iter()
-                    .map(|(at, id)| (*at, *id, map(*id)))
-                    .collect();
-                // The body needs its inputs owned (a task outlives this frame):
-                // the schema, the types and the row filter are cloned once for
-                // the whole scan, not per block.
-                let meta_owned = meta.clone();
-                let types_owned = types.clone();
-                let wanted_owned = wanted.map(|w| w.to_vec());
-                let rows_owned = rows_wanted.cloned();
-                let codebooks =
-                    self.resolve_column_codebooks(db_id, meta.id, &meta.ids, &meta.types)?;
-                let patch_handle = self.patch_handle(&table);
-                let decoded =
-                    crate::fanout::map_cpu_bound(mapped, workers, move |(at, id, block)| {
-                        let value = match &block {
-                            None => BlockDecode::OpenFailed,
-                            Some(block) => {
-                                let patch_guard = patch_handle.read().unwrap();
-                                let patch = (!patch_guard.is_empty())
-                                    .then(|| PatchRead::new(&patch_guard, read_ts));
-                                Self::decode_block_visible_mapped(
-                                    &meta_owned,
-                                    &types_owned,
-                                    &codebooks,
-                                    id,
-                                    block,
-                                    wanted_owned.as_deref(),
-                                    None,
-                                    rows_owned.as_ref(),
-                                    read_ts,
-                                    patch,
-                                )
-                            }
-                        };
-                        Ok((at, value))
-                    })
-                    .await;
-                match decoded {
-                    Ok(values) => values.into_iter().map(|(_, value)| value).collect(),
-                    // A lost task is not a decode failure: fall back to the
-                    // sequential walk so a scan never answers "no rows" for an
-                    // engine-side scheduling error.
-                    Err(_) => candidates.iter().map(|(_, id)| decode(*id, None)).collect(),
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(candidates.len());
+        // **Map first, decode after.** `block_map` takes the mapping cache's lock
+        // and the table's block-index lock, and on a miss `mmap`s the block's
+        // files - I/O, not a pure-CPU leaf. The mappings are fetched here in
+        // block order; what fans out below only reads immutable mapped bytes.
+        let mapped: Vec<(usize, BlockId, Option<Arc<MappedBlock>>)> = candidates
+            .iter()
+            .map(|(at, id)| (*at, *id, map(*id)))
+            .collect();
+        let meta_owned = ctx.meta.clone();
+        let types_owned = ctx.types.to_vec();
+        let wanted_owned = ctx.wanted.map(|w| w.to_vec());
+        let rows_owned = ctx.rows_wanted.cloned();
+        let read_ts = ctx.read_ts;
+        let db_id = self.database_id_of(ctx.table);
+        let codebooks =
+            self.resolve_column_codebooks(db_id, ctx.meta.id, &ctx.meta.ids, &ctx.meta.types)?;
+        let patch_handle = self.patch_handle(ctx.table);
+        let decoded = crate::fanout::map_cpu_bound(mapped, workers, move |(at, id, block)| {
+            let value = match &block {
+                None => BlockDecode::OpenFailed,
+                Some(block) => {
+                    let patch_guard = patch_handle.read().unwrap();
+                    let patch =
+                        (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+                    Self::decode_block_visible_mapped(
+                        &meta_owned,
+                        &types_owned,
+                        &codebooks,
+                        id,
+                        block,
+                        wanted_owned.as_deref(),
+                        None,
+                        rows_owned.as_ref(),
+                        read_ts,
+                        patch,
+                    )
                 }
-            }
-            _ => candidates.iter().map(|(_, id)| decode(*id, keep)).collect(),
-        };
-        materialization::check_active()?;
-        for ((at, _id), decoded) in candidates.into_iter().zip(decoded) {
-            match decoded {
-                BlockDecode::Rows(cells) => rows.extend(cells),
-                BlockDecode::Failed(error) => return Err(error),
-                // The first block that cannot be opened is "no blocks for this
-                // table"; one that opened but did not decode, or any failure
-                // after the first block, ends the scan - exactly the split the
-                // sequential walk made.
-                BlockDecode::OpenFailed if at == 0 => {
-                    return Err(Error::NotFound(format!("no blocks for table '{table}'")))
-                }
-                BlockDecode::OpenFailed | BlockDecode::DecodeFailed => break,
-            }
+            };
+            Ok((at, value))
+        })
+        .await;
+        match decoded {
+            Ok(values) => Ok(values.into_iter().map(|(_, value)| value).collect()),
+            // A lost task is not a decode failure: fall back to the sequential
+            // walk so a scan never answers "no rows" for a scheduling error.
+            Err(_) => Ok(candidates
+                .iter()
+                .map(|(_, id)| {
+                    self.decode_block_visible(
+                        ctx.table,
+                        ctx.root,
+                        ctx.meta,
+                        ctx.types,
+                        *id,
+                        ctx.wanted,
+                        None,
+                        ctx.rows_wanted,
+                        ctx.read_ts,
+                    )
+                })
+                .collect()),
         }
-        // Rows a commit appended since the last checkpoint are in the table's
-        // append buffer, not in a file yet: the scan reads them over the blocks
-        // (the reference's `BufferObject` merge), tombstoned ones excluded.
-        let pending = buffered;
-        if !pending.is_empty() {
-            let have: std::collections::HashSet<usize> = rows.iter().map(|(seq, _)| *seq).collect();
-            // One snapshot of the append log and the deletes for the whole
-            // buffer, not one per row.
-            let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
-            let view = self.append_view(&table, read_ts);
-            for (seq, values) in pending {
-                if have.contains(&seq) || dead.contains(seq as u64) {
+    }
+
+    fn merge_buffered_read_rows(
+        &self,
+        ctx: &BlockReadCtx<'_>,
+        pending: std::collections::HashMap<usize, Vec<Value>>,
+        keep: RowFilter<'_>,
+        rows: &mut Vec<(usize, Vec<Value>)>,
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let have: std::collections::HashSet<usize> = rows.iter().map(|(seq, _)| *seq).collect();
+        // One snapshot of the append log and the deletes for the whole buffer.
+        let dead = self
+            .tombstone_set_at(ctx.table, ctx.read_ts)
+            .unwrap_or_default();
+        let view = self.append_view(ctx.table, ctx.read_ts);
+        for (seq, values) in pending {
+            if have.contains(&seq) || dead.contains(seq as u64) {
+                continue;
+            }
+            if let Some(view) = &view {
+                if !view.covers(seq, ctx.read_ts) {
                     continue;
                 }
-                if let Some(view) = &view {
-                    if !view.covers(seq, read_ts) {
-                        continue;
-                    }
-                }
-                let cells: Vec<Value> = values
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| match wanted {
-                        Some(w) if !w.contains(&i) => Value::Null,
-                        _ => v.clone(),
-                    })
-                    .collect();
-                if keep.is_some_and(|keep| !keep(&cells)) {
-                    continue;
-                }
-                rows.push((seq, cells));
             }
-            rows.sort_by_key(|(seq, _)| *seq);
+            let cells: Vec<Value> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match ctx.wanted {
+                    Some(w) if !w.contains(&i) => Value::Null,
+                    _ => v.clone(),
+                })
+                .collect();
+            if keep.is_some_and(|keep| !keep(&cells)) {
+                continue;
+            }
+            rows.push((seq, cells));
         }
-        Ok((meta.columns.clone(), rows))
+        rows.sort_by_key(|(seq, _)| *seq);
+        Ok(())
     }
 
     /// [`Self::read_blocks_values`] as the canonical cell text, which is what
@@ -10466,16 +10713,7 @@ impl Engine {
         table: &str,
         column: usize,
     ) -> Result<Vec<(usize, String)>> {
-        let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return Ok(Vec::new());
-        };
-        let Some(types) = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some((table, meta, types)) = self.qualified_meta_types(table) else {
             return Ok(Vec::new());
         };
         let root = self.blocks_root();
@@ -11002,137 +11240,147 @@ impl Engine {
         Ok(out)
     }
 
+    fn hnsw_covered_rows(&self, table: &str, index_name: &str) -> usize {
+        self.hnsw_chunk_path(table, index_name)
+            .ok()
+            // Only the header's `cur_vec_num` is needed, so the chunk is
+            // **mapped** and just the header decoded: `read_file` pulled the
+            // whole graph into a `Vec` to read one `u64`, and a mapping faults
+            // in only the header's page.
+            .and_then(|p| {
+                storage::chunk_store::chunk_store()
+                    .open(std::path::Path::new(&p))
+                    .ok()
+            })
+            .and_then(|mapped| knn_format::HnswHeader::decode(&mapped).ok())
+            .map(|(header, _)| header.cur_vec_num as usize)
+            .unwrap_or(0)
+    }
+
     /// The merge half of an optimize pass, recording what it rewrote.
     pub(crate) async fn merge_optimizable_indexes(
         &self,
         entries: &mut Vec<OptimizeEntry>,
     ) -> Result<()> {
         for im in self.storage.catalog.list_indexes()? {
-            if im.index_type.eq_ignore_ascii_case("BMP") {
-                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
-                    continue;
-                };
-                let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
-                let table = im.table.clone();
-                let index = im.name.clone();
-                let rewrites = self
-                    .flush_leaf(move |engine| {
-                        let _publication = publication;
-                        engine.merge_bmp_index(&table, &index)
-                    })
-                    .await?;
-                for rewrite in rewrites {
-                    entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
-                }
-                continue;
+            let kind = im.index_type.to_ascii_uppercase();
+            match kind.as_str() {
+                "BMP" => self.merge_bmp_optimize(&im, entries).await?,
+                "PLAID" => self.merge_plaid_optimize(&im, entries).await?,
+                "HNSW" => self.merge_hnsw_optimize(&im, entries).await?,
+                _ => {}
             }
-            if im.index_type.eq_ignore_ascii_case("PLAID") {
-                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
-                    continue;
-                };
-                let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
-                let table = im.table.clone();
-                let index = im.name.clone();
-                let rewrite = self
-                    .flush_leaf(move |engine| {
-                        let _publication = publication;
-                        engine.merge_plaid_index(&table, &index)
-                    })
-                    .await?;
-                if let Some(rewrite) = rewrite {
-                    entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
-                }
-                continue;
+        }
+        Ok(())
+    }
+
+    async fn merge_bmp_optimize(
+        &self,
+        im: &catalog::IndexMeta,
+        entries: &mut Vec<OptimizeEntry>,
+    ) -> Result<()> {
+        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+            return Ok(());
+        };
+        let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
+        let table = im.table.clone();
+        let index = im.name.clone();
+        let rewrites = self
+            .flush_leaf(move |engine| {
+                let _publication = publication;
+                engine.merge_bmp_index(&table, &index)
+            })
+            .await?;
+        for rewrite in rewrites {
+            entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
+        }
+        Ok(())
+    }
+
+    async fn merge_plaid_optimize(
+        &self,
+        im: &catalog::IndexMeta,
+        entries: &mut Vec<OptimizeEntry>,
+    ) -> Result<()> {
+        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+            return Ok(());
+        };
+        let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
+        let table = im.table.clone();
+        let index = im.name.clone();
+        let rewrite = self
+            .flush_leaf(move |engine| {
+                let _publication = publication;
+                engine.merge_plaid_index(&table, &index)
+            })
+            .await?;
+        if let Some(rewrite) = rewrite {
+            entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
+        }
+        Ok(())
+    }
+
+    async fn merge_hnsw_optimize(
+        &self,
+        im: &catalog::IndexMeta,
+        entries: &mut Vec<OptimizeEntry>,
+    ) -> Result<()> {
+        // A MULTIVECTOR column has no single-vector graph in this build, so its
+        // mirror has nothing to merge (`write_hnsw_chunk` refuses it).
+        if self.multivector_column(&im.table, &im.column) {
+            return Ok(());
+        }
+        let Ok(rows) = self.row_count(&im.table) else {
+            return Ok(());
+        };
+        let rows = rows + self.buffered_row_count(&im.table);
+        let Some(dir) = self.hnsw_dir(&im.table, &im.name) else {
+            return Ok(());
+        };
+        let chunks = self.live_chunk_files(&im.table, &im.name, 0, &dir);
+        if chunks.len() < 2 {
+            if crate::engine::text_index::ft_trace_enabled("opt") {
+                common::log_info!(
+                    "[OPT] {}.{} skip: {} live chunk(s), {} row(s)",
+                    im.table,
+                    im.name,
+                    chunks.len(),
+                    rows
+                );
             }
-            if !im.index_type.eq_ignore_ascii_case("HNSW") {
-                continue;
+            return Ok(());
+        }
+        let covered = self.hnsw_covered_rows(&im.table, &im.name);
+        if covered >= rows {
+            if crate::engine::text_index::ft_trace_enabled("opt") {
+                common::log_info!(
+                    "[OPT] {}.{} skip: newest chunk covers {covered} of {rows} row(s)",
+                    im.table,
+                    im.name
+                );
             }
-            // A MULTIVECTOR column has no single-vector graph in this build, so
-            // its mirror has nothing to merge (`write_hnsw_chunk` refuses
-            // it); skipping it keeps one such index from failing the pass.
-            if self.multivector_column(&im.table, &im.column) {
-                continue;
-            }
-            // The rows an optimize would merge are the *live* ones: a table
-            // whose writes have not been checkpointed (or whose rows were just
-            // replayed from the WAL) keeps them in the append buffer, and the
-            // block files hold none of them yet.
-            let Ok(rows) = self.row_count(&im.table) else {
-                continue;
-            };
-            let rows = rows + self.buffered_row_count(&im.table);
-            let Some(dir) = self.hnsw_dir(&im.table, &im.name) else {
-                continue;
-            };
-            let chunks = self.live_chunk_files(&im.table, &im.name, 0, &dir);
-            if chunks.len() < 2 {
-                // `INF_FT_TRACE=opt` reports the skip: a table that keeps its
-                // incremental chunks while the test that waits for a merge sees
-                // the files on disk is either not catalogued yet (the count here
-                // comes from `SegmentIndexIDs -> ChunkIDs`) or was never counted.
-                if crate::engine::text_index::ft_trace_enabled("opt") {
-                    common::log_info!(
-                        "[OPT] {}.{} skip: {} live chunk(s), {} row(s)",
-                        im.table,
-                        im.name,
-                        chunks.len(),
-                        rows
-                    );
-                }
-                continue;
-            }
-            let covered = self
-                .hnsw_chunk_path(&im.table, &im.name)
-                .ok()
-                // Only the header's `cur_vec_num` is needed, so the chunk is
-                // **mapped** and just the header decoded: `read_file` pulled
-                // the whole graph into a `Vec` to read one `u64`, and a mapping
-                // faults in only the header's page.
-                .and_then(|p| {
-                    storage::chunk_store::chunk_store()
-                        .open(std::path::Path::new(&p))
-                        .ok()
-                })
-                .and_then(|mapped| knn_format::HnswHeader::decode(&mapped).ok())
-                .map(|(header, _)| header.cur_vec_num as usize)
-                .unwrap_or(0);
-            if covered >= rows {
-                // The newest chunk already claims every live row: nothing to
-                // merge. `INF_FT_TRACE=opt` prints both numbers, because an
-                // over-counted `rows` (a replayed append buffer added to rows a
-                // chunk already covers) parks the index here for good.
-                if crate::engine::text_index::ft_trace_enabled("opt") {
-                    common::log_info!(
-                        "[OPT] {}.{} skip: newest chunk covers {covered} of {rows} row(s)",
-                        im.table,
-                        im.name
-                    );
-                }
-                continue;
-            }
-            // A merge holds the vectors, the rebuilt graph and the encoded
-            // chunk at the same time. On a multi-gigabyte table that transient
-            // is larger than the whole memory budget (C++ streams it through
-            // the buffer manager), so leave the incremental chunks alone
-            // rather than rebuilding the table every tick.
-            let dim = self
-                .table_schema(&im.table)
-                .ok()
-                .and_then(|s| s.iter().position(|c| c == &im.column))
-                .and_then(|ci| {
-                    self.column_types(&im.table)
-                        .ok()
-                        .and_then(|t| t.get(ci).cloned())
-                })
-                .and_then(|t| crate::type_dim(&t))
-                .unwrap_or(0);
-            let rebuild_bytes = rows.saturating_mul(dim).saturating_mul(4 * 3 + 64);
-            if rebuild_bytes > 1024 * 1024 * 1024 {
-                continue;
-            }
-            for rewrite in self.merge_hnsw_index(&im.table, &im.name).await? {
-                entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
-            }
+            return Ok(());
+        }
+        // A merge holds the vectors, the rebuilt graph and the encoded chunk at
+        // the same time; leave incremental chunks alone when it would exceed
+        // the memory budget.
+        let dim = self
+            .table_schema(&im.table)
+            .ok()
+            .and_then(|s| s.iter().position(|c| c == &im.column))
+            .and_then(|ci| {
+                self.column_types(&im.table)
+                    .ok()
+                    .and_then(|t| t.get(ci).cloned())
+            })
+            .and_then(|t| crate::type_dim(&t))
+            .unwrap_or(0);
+        let rebuild_bytes = rows.saturating_mul(dim).saturating_mul(4 * 3 + 64);
+        if rebuild_bytes > 1024 * 1024 * 1024 {
+            return Ok(());
+        }
+        for rewrite in self.merge_hnsw_index(&im.table, &im.name).await? {
+            entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
         }
         Ok(())
     }
@@ -11275,198 +11523,152 @@ impl Engine {
     pub async fn cleanup_index_chunks(&self) -> Result<()> {
         self.prune_dead_segment_index_dirs().await?;
         for im in self.storage.catalog.list_indexes()? {
-            if im.index_type.eq_ignore_ascii_case("PLAID") {
-                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
-                    continue;
-                };
-                let gate = self.derived_dump_gate(meta.id, im.id);
-                // Keep the catalog snapshot and unlink sweep in the same
-                // critical section as the writer's file-to-record publication.
-                let Ok(_publication) = gate.try_lock() else {
-                    continue;
-                };
-                let Ok(mirror) = self.plaid_mirror(&im.table, &im.name) else {
-                    continue;
-                };
-                self.reclaim_deprecated_chunks(&im.table, &im.name, 0, &mirror.dir)?;
-                // The safety net: a merge that ran before the markers existed
-                // leaves a chunk whose record is gone but whose bytes are not.
-                // Reclaim by **record**, never by document count: "the newest
-                // chunk holds at least as many documents as the older ones"
-                // also matches a plain incremental chain, and acting on it
-                // deleted the bytes of chunks whose records were still live. A
-                // mirror of 706 + 939 documents for a 1645-row table lost the
-                // first chunk at every shutdown, so the merged count never
-                // matched the rows and every query rebuilt the index from the
-                // table instead of mapping the chunks.
-                let live: std::collections::HashSet<String> = self
-                    .live_chunk_files(&im.table, &im.name, 0, &mirror.dir)
-                    .into_iter()
-                    .filter_map(|(_, path)| {
-                        path.file_name().map(|n| n.to_string_lossy().to_string())
-                    })
-                    .collect();
-                if let Ok(entries) = std::fs::read_dir(&mirror.dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string())
-                        else {
-                            continue;
-                        };
-                        if !(name.starts_with("chunk_") && name.ends_with(".idx")) {
-                            continue;
-                        }
-                        if !live.contains(&name) {
-                            let _ = storage::chunk_store::remove_file(&path);
-                        }
-                    }
-                }
-                continue;
-            }
-            // A dump replaces the segment's snapshot and deprecates the one it
-            // supersedes (`publish_index_chunks`), so those files have to be
-            // reclaimed here - without this branch the bytes of every superseded
-            // chunk stayed on disk forever.
-            if im.index_type.eq_ignore_ascii_case("SPANN") {
-                for (segment, _) in self.segment_row_counts(&im.table) {
-                    let Some(dir) = self.spann_chunk_dir(&im.table, &im.name, segment) else {
-                        continue;
-                    };
-                    self.reclaim_deprecated_chunks(&im.table, &im.name, segment, &dir)?;
-                    // The crash window's leftovers: a checkpoint syncs
-                    // `chunk_{n}.idx` before it appends the record that names it,
-                    // so a kill in between leaves a file nothing references.
-                    // Only a **stale** file is swept, never one a write is still
-                    // producing: the grace is longer than any chunk write and a
-                    // live chunk's mtime keeps moving only while it is written,
-                    // so an in-flight layer is never mistaken for an orphan.
-                    const ORPHAN_GRACE_SECS: u64 = 600;
-                    let live: std::collections::HashSet<u64> = self
-                        .live_chunk_files(&im.table, &im.name, segment, &dir)
-                        .into_iter()
-                        .map(|(id, _)| id)
-                        .collect();
-                    let deprecated = self.deprecated_chunk_ids(&im.table, &im.name, segment);
-                    let now = std::time::SystemTime::now();
-                    let mut orphans = 0u64;
-                    for (id, path) in hnsw_chunks(&dir) {
-                        if live.contains(&id) || deprecated.contains(&id) {
-                            continue;
-                        }
-                        let stale = std::fs::metadata(&path)
-                            .and_then(|meta| meta.modified())
-                            .ok()
-                            .and_then(|at| now.duration_since(at).ok())
-                            .is_some_and(|age| age.as_secs() >= ORPHAN_GRACE_SECS);
-                        if stale && storage::chunk_store::remove_file(&path).is_ok() {
-                            orphans += 1;
-                        }
-                    }
-                    if orphans > 0 {
-                        self.spann_stats(im.id).record_orphans(orphans);
-                    }
-                }
-                continue;
-            }
-            if im.index_type.eq_ignore_ascii_case("BMP") {
-                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
-                    continue;
-                };
-                let db_id = self.database_id_of(&im.table);
-                let root = self
-                    .blocks_root()
-                    .join(format!("db_{db_id}/tbl_{}/idx_{}", meta.id, im.id));
-                let mut seg_ids: Vec<u32> = std::fs::read_dir(&root)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.ok()?.file_name().to_string_lossy().to_string();
-                        name.strip_prefix("seg_").and_then(|s| s.parse().ok())
-                    })
-                    .collect();
-                seg_ids.sort_unstable();
-                seg_ids.dedup();
-                for segment in seg_ids {
-                    let dir = root.join(format!("seg_{segment}"));
-                    self.reclaim_deprecated_chunks(&im.table, &im.name, segment, &dir)?;
-                }
-                continue;
-            }
-            if !im.index_type.eq_ignore_ascii_case("HNSW") {
-                continue;
-            }
-            let Ok(rows) = self.row_count(&im.table) else {
-                continue;
-            };
-            let Some(dir) = self.hnsw_dir(&im.table, &im.name) else {
-                continue;
-            };
-            self.reclaim_deprecated_chunks(&im.table, &im.name, 0, &dir)?;
-            // The catalog's list, so a chunk a merge already took out of it is
-            // not read back here.
-            let chunks = self.live_chunk_files(&im.table, &im.name, 0, &dir);
-            let covered = self
-                .hnsw_chunk_path(&im.table, &im.name)
-                .ok()
-                // Only the header's `cur_vec_num` is needed, so the chunk is
-                // **mapped** and just the header decoded: `read_file` pulled
-                // the whole graph into a `Vec` to read one `u64`, and a mapping
-                // faults in only the header's page.
-                .and_then(|p| {
-                    storage::chunk_store::chunk_store()
-                        .open(std::path::Path::new(&p))
-                        .ok()
-                })
-                .and_then(|mapped| knn_format::HnswHeader::decode(&mapped).ok())
-                .map(|(header, _)| header.cur_vec_num as usize)
-                .unwrap_or(0);
-            // The newest chunk covers the table only when it is a merged
-            // chunk; incremental dumps cover just their own rows. A committed
-            // optimize already dropped the chunks it superseded (the entry's
-            // `deprecate_ids`), so this is the fallback for a crash between that
-            // commit and the deletion.
-            if covered < rows {
-                continue;
-            }
-            if let Some((keep, _)) = chunks.last() {
-                for (id, path) in &chunks {
-                    if id != keep {
-                        let _ = storage::chunk_store::remove_file(path);
-                    }
-                }
-                // A dump writes `chunk_{id}.idx` and records it afterwards, so a
-                // kill in that window leaves a file no record names. The kept
-                // chunk covers every row, so a file below its id can never be
-                // read again - sweep it instead of letting it pile up. Ids are
-                // taken monotonically, so a dump writing right now is always
-                // above `keep` and is left alone.
-                for (id, path) in hnsw_chunks(&dir) {
-                    if id < *keep {
-                        let _ = storage::chunk_store::remove_file(&path);
-                    }
-                }
-            }
+            self.cleanup_one_index_chunks(&im)?;
         }
-        // Cleanup is also the moment an idle index gives its pages back: the
-        // slot bytes are page cache, not heap, and an index nothing queried
-        // since the previous pass should not keep them resident.
         let _ = self.spann_release_pages();
-        // Over the ceiling, give back everything: chunk pages are not the only
-        // resident bytes - the column's block files are, and a container's
-        // `memory_limit` kills the process before the kernel reclaims them.
         let limit = self
             .context
             .memory_limit
             .load(std::sync::atomic::Ordering::Relaxed);
         if limit > 0 && crate::engine::state::process_rss_bytes() > limit {
             let _ = self.spann_release_pages_forced();
-            // Every index reader maps through `MappedFile`, so the registry
-            // reaches the block files, the text segments and the secondary
-            // structures without walking (and opening) the data directory -
-            // which is what this used to do, on every pass, while already over
-            // the limit.
             storage::mapped::release_mapped_pages(usize::MAX);
+        }
+        Ok(())
+    }
+
+    fn cleanup_one_index_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
+        let kind = im.index_type.to_ascii_uppercase();
+        match kind.as_str() {
+            "PLAID" => self.cleanup_plaid_chunks(im),
+            "SPANN" => self.cleanup_spann_chunks(im),
+            "BMP" => self.cleanup_bmp_chunks(im),
+            "HNSW" => self.cleanup_hnsw_chunks(im),
+            _ => Ok(()),
+        }
+    }
+
+    fn cleanup_plaid_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
+        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+            return Ok(());
+        };
+        let gate = self.derived_dump_gate(meta.id, im.id);
+        let Ok(_publication) = gate.try_lock() else {
+            return Ok(());
+        };
+        let Ok(mirror) = self.plaid_mirror(&im.table, &im.name) else {
+            return Ok(());
+        };
+        self.reclaim_deprecated_chunks(&im.table, &im.name, 0, &mirror.dir)?;
+        // Reclaim by record, never by document count: the newest chunk's count
+        // also matches a plain incremental chain.
+        let live: std::collections::HashSet<String> = self
+            .live_chunk_files(&im.table, &im.name, 0, &mirror.dir)
+            .into_iter()
+            .filter_map(|(_, path)| path.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(&mirror.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                    continue;
+                };
+                if !(name.starts_with("chunk_") && name.ends_with(".idx")) {
+                    continue;
+                }
+                if !live.contains(&name) {
+                    let _ = storage::chunk_store::remove_file(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_spann_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
+        for (segment, _) in self.segment_row_counts(&im.table) {
+            let Some(dir) = self.spann_chunk_dir(&im.table, &im.name, segment) else {
+                continue;
+            };
+            self.reclaim_deprecated_chunks(&im.table, &im.name, segment, &dir)?;
+            const ORPHAN_GRACE_SECS: u64 = 600;
+            let live: std::collections::HashSet<u64> = self
+                .live_chunk_files(&im.table, &im.name, segment, &dir)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let deprecated = self.deprecated_chunk_ids(&im.table, &im.name, segment);
+            let now = std::time::SystemTime::now();
+            let mut orphans = 0u64;
+            for (id, path) in hnsw_chunks(&dir) {
+                if live.contains(&id) || deprecated.contains(&id) {
+                    continue;
+                }
+                let stale = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|at| now.duration_since(at).ok())
+                    .is_some_and(|age| age.as_secs() >= ORPHAN_GRACE_SECS);
+                if stale && storage::chunk_store::remove_file(&path).is_ok() {
+                    orphans += 1;
+                }
+            }
+            if orphans > 0 {
+                self.spann_stats(im.id).record_orphans(orphans);
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_bmp_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
+        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+            return Ok(());
+        };
+        let db_id = self.database_id_of(&im.table);
+        let root = self
+            .blocks_root()
+            .join(format!("db_{db_id}/tbl_{}/idx_{}", meta.id, im.id));
+        let mut seg_ids: Vec<u32> = std::fs::read_dir(&root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().to_string();
+                name.strip_prefix("seg_").and_then(|s| s.parse().ok())
+            })
+            .collect();
+        seg_ids.sort_unstable();
+        seg_ids.dedup();
+        for segment in seg_ids {
+            let dir = root.join(format!("seg_{segment}"));
+            self.reclaim_deprecated_chunks(&im.table, &im.name, segment, &dir)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_hnsw_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
+        let Ok(rows) = self.row_count(&im.table) else {
+            return Ok(());
+        };
+        let Some(dir) = self.hnsw_dir(&im.table, &im.name) else {
+            return Ok(());
+        };
+        self.reclaim_deprecated_chunks(&im.table, &im.name, 0, &dir)?;
+        let chunks = self.live_chunk_files(&im.table, &im.name, 0, &dir);
+        let covered = self.hnsw_covered_rows(&im.table, &im.name);
+        if covered < rows {
+            return Ok(());
+        }
+        if let Some((keep, _)) = chunks.last() {
+            for (id, path) in &chunks {
+                if id != keep {
+                    let _ = storage::chunk_store::remove_file(path);
+                }
+            }
+            for (id, path) in hnsw_chunks(&dir) {
+                if id < *keep {
+                    let _ = storage::chunk_store::remove_file(&path);
+                }
+            }
         }
         Ok(())
     }
@@ -12325,6 +12527,25 @@ impl Engine {
         Ok((vectors.len(), chunk))
     }
 
+    fn ivf_residuals(
+        centroids: &[f32],
+        vectors: &[(u32, Vec<f32>)],
+        assign: &[usize],
+        dim: usize,
+    ) -> Vec<Vec<f32>> {
+        vectors
+            .iter()
+            .zip(assign)
+            .map(|((_, v), part)| {
+                let at = part * dim;
+                v.iter()
+                    .zip(&centroids[at..at + dim])
+                    .map(|(x, c)| x - c)
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Scalar-quantized chunk (`IVF_Part_Storage_SQ`): train the shared
     /// `(a, b)` affine parameters on the residuals
     /// (`IVF_Parts_Storage_Info<kScalarQuantization>`), then store each
@@ -12337,17 +12558,7 @@ impl Engine {
         sq_bits: u8,
     ) -> Result<Vec<u8>> {
         let dim = header.dimension as usize;
-        let residuals: Vec<Vec<f32>> = vectors
-            .iter()
-            .zip(assign)
-            .map(|((_, v), part)| {
-                let at = part * dim;
-                v.iter()
-                    .zip(&centroids[at..at + dim])
-                    .map(|(x, c)| x - c)
-                    .collect()
-            })
-            .collect();
+        let residuals = Self::ivf_residuals(centroids, vectors, assign, dim);
         let (a, b) = index::ivf::train_scalar_quantization(&residuals, dim, sq_bits);
         let mut parts: Vec<knn_format::IvfSqPart> = (0..header.centroid_count)
             .map(|_| knn_format::IvfSqPart {
@@ -12379,17 +12590,7 @@ impl Engine {
         options: &IvfOptions,
     ) -> Result<Vec<u8>> {
         let dim = header.dimension as usize;
-        let residuals: Vec<Vec<f32>> = vectors
-            .iter()
-            .zip(assign)
-            .map(|((_, v), part)| {
-                let at = part * dim;
-                v.iter()
-                    .zip(&centroids[at..at + dim])
-                    .map(|(x, c)| x - c)
-                    .collect()
-            })
-            .collect();
+        let residuals = Self::ivf_residuals(centroids, vectors, assign, dim);
         let (real, codewords, norms) = index::ivf::train_product_quantization(
             &residuals,
             dim,
@@ -12512,129 +12713,160 @@ impl Engine {
         if segments.is_empty() {
             segments.push((0, 0));
         }
-        let mut written = 0usize;
         let set = self.index_segment_set(&table);
+        let ctx = IvfWriteCtx {
+            table: &table,
+            meta: &meta,
+            index_id,
+            column: &column,
+            options: &options,
+            db_id,
+            tail,
+            set: &set,
+            prefixes: &prefixes,
+        };
+        let mut written = 0usize;
         for (segment, rows) in segments {
             if rows == 0 {
                 continue;
             }
-            // A dump writes the segment's **memory index** and nothing else,
-            // exactly as HNSW and full-text do: `IVFIndexInMem` is created at
-            // `AppendMemIndex`'s `base_row_id` and holds the rows appended since
-            // that segment's last dump, so the chunk is the serialisation of
-            // what is buffered (`IVFIndexInMem::GetChunkIndexMetaInfo` ->
-            // `ChunkIndexMetaInfo{begin_row_id_, input_row_count_}`).
-            //
-            // The segment's **whole** set is written once, by `CREATE INDEX`'s
-            // `PopulateIndex(…, kCreateIndex)` (`write_ivf_index`, `tail =
-            // false`), which materialises the first chunk before any dump runs.
-            // That is the arrangement HNSW and full-text already use: their
-            // create-index statement fills the memory index, and every later
-            // dump serialises the tail. Writing the whole segment here instead
-            // made a 130-row table's second dump a 100-row chunk where the
-            // reference's was the 30 appended rows, so the chunks stopped
-            // tiling the segment.
-            //
-            let from = if tail {
-                // A **dump** writes only what the segment's memory index holds.
-                // With nothing buffered it contributes nothing: `DumpMemIndex`
-                // returns "empty mem index" before a chunk is allocated, and
-                // leaves no record either.
-                let Some(prefix) = prefixes.get(&segment).copied().unwrap_or(Some(0)) else {
-                    continue;
-                };
-                if prefix >= rows || !self.ivf_has_pending_rows(&table, index_id as u64, segment) {
-                    continue;
-                }
-                prefix as u32
-            } else {
-                // `CREATE INDEX` / compaction / import: `PopulateIvfIndexInner`
-                // is handed a `SegmentMeta` and builds the segment's whole set.
-                0
-            };
-            let (count, chunk) = self
-                .ivf_chunk_from(
-                    &table,
-                    &column,
-                    &options,
-                    Some(segment),
-                    u64::from(from)..rows,
-                )
-                .await?;
-            let base_offset = from;
-            let dir = self.blocks_root().join(format!(
-                "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
-                meta.id
-            ));
-            // `GetAndSetNextChunkID`: the counter, never a literal `chunk_0`.
-            // **Allocated atomically** (`take_next_chunk_id` takes a lock and
-            // bumps the tag in the same batch), so two seals of one segment
-            // cannot be handed the same id and overwrite each other's file.
-            // That is what let `dump_index_transaction` drop its global
-            // `flush_lock` for this step
-            // (`docs/MAP_MANAGER_PLAN.md` §13.3).
-            let chunk_id = self.storage.catalog.take_next_chunk_id(
-                &set.db_id,
-                &set.table_id,
-                index_id as u64,
-                segment,
-            )?;
-            Self::publish_chunk_file(dir.join(format!("chunk_{chunk_id}.idx")), chunk).await?;
-            // `AddNewChunkIndex1`: the reader enumerates this record, not the
-            // directory.
-            // `index_size` is 0 in the record: `PopulateIvfIndexInner` passes
-            // `0 /*index_size*/` to `AddNewChunkIndex1`, and the reader treats
-            // zero as "use the file's own size".
-            // `base_row_id` is the chunk's **first row**, not the segment's
-            // base: a segment dumped twice has two chunks and the second
-            // starts where the first ended (`ChunkIndexMetaInfo::base_row_id_`
-            // is the memory index's `begin_row_id_`).
-            let record = catalog::layout::IndexChunk {
-                chunk_id,
-                base_name: String::new(),
-                base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
-                row_count: rows - u64::from(base_offset),
-                term_count: 0,
-                index_size: 0,
-                commit_ts: crate::engine::chunk_commit_ts(self),
-            };
-            if tail {
-                // A dump's chunk **extends** the segment's coverage, so it is
-                // appended like any other (`AddNewChunkIndex1`); replacing the
-                // list would drop the earlier chunk's rows.
-                let layer = catalog::layout::IndexSegment {
-                    index_id: index_id as u64,
-                    segment_id: segment,
-                    chunks: vec![record.clone()],
-                };
-                self.storage
-                    .catalog
-                    .append_index_chunk(&set, &layer, &record)?;
-                let end = record.base_row_id + record.row_count;
-                if let Some(pending) = self
-                    .tables
-                    .lock()
-                    .unwrap()
-                    .get_mut(&self.table_key(&table))
-                    .and_then(|entry| entry.ivf_mem.get_mut(&(index_id as u64)))
-                {
-                    pending.retain(|(seq, _)| !(record.base_row_id..end).contains(seq));
-                }
-            } else {
-                // `PopulateIvfIndexInner`: one record per segment
-                // (`AddNewChunkIndex1` after `RemoveChunkIDs`). The chunk covers
-                // the segment's whole vector set, so a second record would
-                // describe the same rows twice.
-                let _ = self.storage.catalog.replace_segment_chunks(
-                    &set,
-                    index_id as u64,
-                    segment,
-                    std::slice::from_ref(&record),
-                );
-            }
-            written += count;
+            written += self.write_ivf_segment_chunk(&ctx, segment, rows).await?;
         }
         Ok(written)
+    }
+
+    async fn write_ivf_segment_chunk(
+        &self,
+        ctx: &IvfWriteCtx<'_>,
+        segment: u32,
+        rows: u64,
+    ) -> Result<usize> {
+        let IvfWriteCtx {
+            table,
+            meta,
+            index_id,
+            column,
+            options,
+            db_id,
+            tail,
+            set,
+            prefixes,
+        } = *ctx;
+        // A dump writes the segment's **memory index** and nothing else,
+        // exactly as HNSW and full-text do: `IVFIndexInMem` is created at
+        // `AppendMemIndex`'s `base_row_id` and holds the rows appended since
+        // that segment's last dump, so the chunk is the serialisation of
+        // what is buffered (`IVFIndexInMem::GetChunkIndexMetaInfo` ->
+        // `ChunkIndexMetaInfo{begin_row_id_, input_row_count_}`).
+        //
+        // The segment's **whole** set is written once, by `CREATE INDEX`'s
+        // `PopulateIndex(…, kCreateIndex)` (`write_ivf_index`, `tail =
+        // false`), which materialises the first chunk before any dump runs.
+        // That is the arrangement HNSW and full-text already use: their
+        // create-index statement fills the memory index, and every later
+        // dump serialises the tail. Writing the whole segment here instead
+        // made a 130-row table's second dump a 100-row chunk where the
+        // reference's was the 30 appended rows, so the chunks stopped
+        // tiling the segment.
+        //
+        let from = if tail {
+            // A **dump** writes only what the segment's memory index holds.
+            // With nothing buffered it contributes nothing: `DumpMemIndex`
+            // returns "empty mem index" before a chunk is allocated, and
+            // leaves no record either.
+            let Some(prefix) = prefixes.get(&segment).copied().unwrap_or(Some(0)) else {
+                return Ok(0);
+            };
+            if prefix >= rows || !self.ivf_has_pending_rows(table, index_id as u64, segment) {
+                return Ok(0);
+            }
+            prefix as u32
+        } else {
+            // `CREATE INDEX` / compaction / import: `PopulateIvfIndexInner`
+            // is handed a `SegmentMeta` and builds the segment's whole set.
+            0
+        };
+        let (count, chunk) = self
+            .ivf_chunk_from(
+                &table,
+                &column,
+                &options,
+                Some(segment),
+                u64::from(from)..rows,
+            )
+            .await?;
+        let base_offset = from;
+        let dir = self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
+            meta.id
+        ));
+        // `GetAndSetNextChunkID`: the counter, never a literal `chunk_0`.
+        // **Allocated atomically** (`take_next_chunk_id` takes a lock and
+        // bumps the tag in the same batch), so two seals of one segment
+        // cannot be handed the same id and overwrite each other's file.
+        // That is what let `dump_index_transaction` drop its global
+        // `flush_lock` for this step
+        // (`docs/MAP_MANAGER_PLAN.md` §13.3).
+        let chunk_id = self.storage.catalog.take_next_chunk_id(
+            &set.db_id,
+            &set.table_id,
+            index_id as u64,
+            segment,
+        )?;
+        Self::publish_chunk_file(dir.join(format!("chunk_{chunk_id}.idx")), chunk).await?;
+        // `AddNewChunkIndex1`: the reader enumerates this record, not the
+        // directory.
+        // `index_size` is 0 in the record: `PopulateIvfIndexInner` passes
+        // `0 /*index_size*/` to `AddNewChunkIndex1`, and the reader treats
+        // zero as "use the file's own size".
+        // `base_row_id` is the chunk's **first row**, not the segment's
+        // base: a segment dumped twice has two chunks and the second
+        // starts where the first ended (`ChunkIndexMetaInfo::base_row_id_`
+        // is the memory index's `begin_row_id_`).
+        let record = catalog::layout::IndexChunk {
+            chunk_id,
+            base_name: String::new(),
+            base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
+            row_count: rows - u64::from(base_offset),
+            term_count: 0,
+            index_size: 0,
+            commit_ts: crate::engine::chunk_commit_ts(self),
+        };
+        if tail {
+            // A dump's chunk **extends** the segment's coverage, so it is
+            // appended like any other (`AddNewChunkIndex1`); replacing the
+            // list would drop the earlier chunk's rows.
+            let layer = catalog::layout::IndexSegment {
+                index_id: index_id as u64,
+                segment_id: segment,
+                chunks: vec![record.clone()],
+            };
+            self.storage
+                .catalog
+                .append_index_chunk(&set, &layer, &record)?;
+            let end = record.base_row_id + record.row_count;
+            if let Some(pending) = self
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(&self.table_key(&table))
+                .and_then(|entry| entry.ivf_mem.get_mut(&(index_id as u64)))
+            {
+                pending.retain(|(seq, _)| !(record.base_row_id..end).contains(seq));
+            }
+        } else {
+            // `PopulateIvfIndexInner`: one record per segment
+            // (`AddNewChunkIndex1` after `RemoveChunkIDs`). The chunk covers
+            // the segment's whole vector set, so a second record would
+            // describe the same rows twice.
+            let _ = self.storage.catalog.replace_segment_chunks(
+                &set,
+                index_id as u64,
+                segment,
+                std::slice::from_ref(&record),
+            );
+        }
+        Ok(count)
     }
 
     fn ivf_has_pending_rows(&self, table: &str, index_id: u64, segment: u32) -> bool {
@@ -15140,7 +15372,7 @@ pub(crate) enum Coercion {
     },
 }
 
-pub(crate) fn coercion_of(ty: &str) -> Coercion {
+fn coercion_head(ty: &str) -> (String, String) {
     let upper = ty.trim().to_ascii_uppercase();
     let head = upper
         .split('(')
@@ -15149,7 +15381,13 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
         .split(',')
         .next()
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
+    (upper, head)
+}
+
+pub(crate) fn coercion_of(ty: &str) -> Coercion {
+    let (upper, head) = coercion_head(ty);
     // A 16-bit float column rounds every element to the half it can represent;
     // the block writer does that on encode, so the append buffer has to as well
     // or a read before the next checkpoint shows more precision than the
@@ -15159,7 +15397,7 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
             bf16: upper.contains("BFLOAT16"),
         };
     }
-    match head {
+    match head.as_str() {
         "TINYINT" | "INT8" => Coercion::Narrow(|n| (n as i8) as i64),
         "SMALLINT" | "INT16" => Coercion::Narrow(|n| (n as i16) as i64),
         "INT" | "INTEGER" | "INT32" => Coercion::Narrow(|n| (n as i32) as i64),
@@ -15172,16 +15410,8 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
 /// the value the block file stores; ordinary inserts keep the engine's
 /// established append-buffer representation (only the patch path needs this).
 pub(crate) fn patch_coercion_of(ty: &str) -> Coercion {
-    let upper = ty.trim().to_ascii_uppercase();
-    let head = upper
-        .split('(')
-        .next()
-        .unwrap_or("")
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim();
-    if matches!(head, "FLOAT" | "REAL" | "FLOAT32") {
+    let (_, head) = coercion_head(ty);
+    if matches!(head.as_str(), "FLOAT" | "REAL" | "FLOAT32") {
         Coercion::Float32
     } else {
         coercion_of(ty)
