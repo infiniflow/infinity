@@ -1491,7 +1491,8 @@ impl IndexFilterEvaluatorFulltext {
         self.apply_threshold(query, index, row_count, mask, reserve)
     }
 
-    /// Flat queries stream postings into one bitmap or one per-row counter.
+    /// Flat unions and intersections can stream postings into sparse bitmaps.
+    /// A partial minimum uses the posting-keyed counts in evaluate_tree.
     fn flat_terms<'a>(&self, query: &'a FulltextQuery) -> Option<(Vec<&'a str>, usize)> {
         let (children, minimum) = match query {
             FulltextQuery::Term(_) => return None,
@@ -1501,7 +1502,7 @@ impl IndexFilterEvaluatorFulltext {
                 self.minimum_should_match.min(children.len()).max(1),
             ),
         };
-        if children.is_empty() {
+        if children.is_empty() || (minimum > 1 && minimum < children.len()) {
             return None;
         }
         let mut terms = Vec::with_capacity(children.len());
@@ -1522,36 +1523,32 @@ impl IndexFilterEvaluatorFulltext {
         row_count: u32,
         reserve: &impl Fn(usize) -> Result<()>,
     ) -> Result<Bitmask> {
-        let mut mask = Bitmask::all_false(row_count);
-        let mut counts = if minimum > 1 {
-            reserve((row_count as usize).saturating_mul(size_of::<u32>()))?;
-            vec![0u32; row_count as usize]
+        let intersect = minimum > 1;
+        let mut result = if intersect {
+            Bitmask::all_true(row_count)
         } else {
-            Vec::new()
+            Bitmask::all_false(row_count)
         };
-        let mut postings = 0usize;
         for term in terms {
-            if term.is_empty() {
-                continue;
+            let mut mask = Bitmask::all_false(row_count);
+            let target = if intersect { &mut mask } else { &mut result };
+            if !term.is_empty() {
+                let mut postings = 0usize;
+                index.for_each_posting(self.column, self.index.as_deref(), term, &mut |doc| {
+                    postings += 1;
+                    target.set_true(doc);
+                });
+                // Check even empty lists because a provider may latch an error.
+                reserve_fulltext_rows(reserve, postings)?;
             }
-            index.for_each_posting(self.column, self.index.as_deref(), term, &mut |doc| {
-                postings += 1;
-                if doc < row_count {
-                    if minimum == 1 {
-                        mask.set_true(doc);
-                    } else {
-                        counts[doc as usize] += 1;
-                    }
+            if intersect {
+                result.merge_and(&mask);
+                if result.count_true() == 0 {
+                    break;
                 }
-            });
-        }
-        reserve_fulltext_rows(reserve, postings)?;
-        for (doc, count) in counts.into_iter().enumerate() {
-            if count as usize >= minimum {
-                mask.set_true(doc as u32);
             }
         }
-        Ok(mask)
+        Ok(result)
     }
 
     /// Apply the leaf score threshold (when positive) to `mask`.
@@ -3950,28 +3947,50 @@ mod tests {
     }
 
     #[test]
-    fn fulltext_counts_require_budget_even_without_postings() {
-        let index = TestFulltext { docs: Vec::new() };
-        let ctx = IndexEvalContext::new(128).with_fulltext(&index);
+    fn sparse_multi_term_filters_charge_for_postings_only() {
+        use std::cell::Cell;
         let terms = vec![
             FulltextQuery::Term("a".into()),
             FulltextQuery::Term("b".into()),
         ];
-        for query in [FulltextQuery::And(terms.clone()), FulltextQuery::Or(terms)] {
+        let mut any_two = terms.clone();
+        any_two.push(FulltextQuery::Term("c".into()));
+        for query in [
+            FulltextQuery::And(terms.clone()),
+            FulltextQuery::Or(terms),
+            FulltextQuery::Or(any_two),
+        ] {
             let mut evaluator = IndexFilterEvaluatorFulltext::new(
                 Expr::FullText(0, "a b".into(), String::new()),
                 query,
             );
             evaluator.minimum_should_match = 2;
-            let array_bytes = ctx.row_count as usize * size_of::<u32>();
-            let result = evaluator.evaluate_with_budget(&ctx, |bytes| {
-                if bytes >= array_bytes {
-                    assert_eq!(bytes, array_bytes);
-                    return Err(Error::ResourceLimit("count array".into()));
-                }
+            let empty = TestFulltext { docs: Vec::new() };
+            let ctx = IndexEvalContext::new(1_000_000).with_fulltext(&empty);
+            let remaining = Cell::new(0usize);
+            let reserve = |bytes| {
+                let left = remaining
+                    .get()
+                    .checked_sub(bytes)
+                    .ok_or_else(|| Error::ResourceLimit("postings".into()))?;
+                remaining.set(left);
                 Ok(())
-            });
-            assert!(matches!(result, Err(Error::ResourceLimit(_))));
+            };
+            let mask = evaluator.evaluate_with_budget(&ctx, reserve).unwrap();
+            assert_eq!(mask.count_true(), 0);
+
+            let index = TestFulltext {
+                docs: vec![("a", vec![1, 999_999]), ("b", vec![999_999])],
+            };
+            let ctx = ctx.with_fulltext(&index);
+            assert!(matches!(
+                evaluator.evaluate_with_budget(&ctx, reserve),
+                Err(Error::ResourceLimit(_))
+            ));
+            remaining.set(512);
+            let mask = evaluator.evaluate_with_budget(&ctx, reserve).unwrap();
+            assert_eq!(mask.count_true(), 1);
+            assert!(mask.is_true(999_999));
         }
     }
 

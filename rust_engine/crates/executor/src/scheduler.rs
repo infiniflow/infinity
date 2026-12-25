@@ -379,6 +379,24 @@ impl TaskScheduler {
         }
     }
 
+    /// Run a synchronous read for an RPC that already owns a statement ID.
+    /// Scope a copy so ending the read cannot clear the caller's ID on fallback
+    /// or leak it into another job. Write jobs must transfer ownership separately.
+    pub async fn spawn_statement_read<F, T>(&self, read: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let pending = txn::PENDING_TXN_ID
+            .try_with(|slot| *slot.borrow())
+            .ok()
+            .flatten();
+        self.spawn_blocking(move || {
+            txn::PENDING_TXN_ID.sync_scope(std::cell::RefCell::new(pending), read)
+        })
+        .await
+    }
+
     /// Runs `f` on the **blocking pool** and awaits it.
     ///
     /// This is the dispatch for work that must not occupy a runtime worker: a
@@ -538,6 +556,24 @@ pub fn scheduler() -> &'static TaskScheduler {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn statement_read_reuses_the_rpc_id_and_keeps_it_for_fallback() {
+        txn::with_pending_txn_value(Some(42), async {
+            let id = scheduler()
+                .spawn_statement_read(txn::take_current_pending_txn)
+                .await;
+            assert_eq!(id, Some(42));
+            assert_eq!(txn::take_current_pending_txn(), Some(42));
+        })
+        .await;
+        assert_eq!(
+            scheduler()
+                .spawn_statement_read(txn::take_current_pending_txn)
+                .await,
+            None
+        );
+    }
 
     /// The pool is process-wide, so fragments from different statements share
     /// it instead of paying for threads of their own.

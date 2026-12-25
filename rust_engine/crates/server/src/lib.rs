@@ -1953,7 +1953,7 @@ async fn dispatch_query(
                     // The direct reader synchronously maps blocks and decodes
                     // columns. Contain panics on the pool thread where they occur.
                     let direct = executor::scheduler()
-                        .spawn_blocking(move || {
+                        .spawn_statement_read(move || {
                             executor::panic_guard::guard(|| {
                                 let response = try_columnar_response(
                                     &eng,
