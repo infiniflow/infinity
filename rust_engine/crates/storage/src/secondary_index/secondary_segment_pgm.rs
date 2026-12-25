@@ -315,18 +315,19 @@ fn be_u64(bytes: &[u8]) -> Option<u64> {
 /// Sortable-bits transform: maps `f64` bit patterns onto ascending `u64` order,
 /// which is exactly `f64::total_cmp`'s order (`-0.0 < +0.0`, NaN last).
 fn ordered_u64_bits(bits: u64) -> u64 {
-    if bits & (1u64 << 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    }
+    transform_u64_bits(bits, false)
 }
 
 fn unordered_u64_bits(bits: u64) -> u64 {
-    if bits & (1u64 << 63) != 0 {
-        bits ^ (1u64 << 63)
-    } else {
+    transform_u64_bits(bits, true)
+}
+
+fn transform_u64_bits(bits: u64, invert_sign: bool) -> u64 {
+    let negative = bits & (1u64 << 63) != 0;
+    if negative != invert_sign {
         !bits
+    } else {
+        bits ^ (1u64 << 63)
     }
 }
 
@@ -377,6 +378,17 @@ trait IntegralKey: Copy + Default + PartialEq + Eq + PartialOrd + std::fmt::Debu
     fn from_key(key: Key) -> Self;
 }
 
+macro_rules! from_key_method {
+    ($variant:ident, $ty:ty) => {
+        fn from_key(key: Key) -> Self {
+            match key {
+                Key::$variant(v) => v,
+                other => other.as_f64() as $ty,
+            }
+        }
+    };
+}
+
 macro_rules! impl_integral_key {
     ($ty:ty, $unsigned:ty, $variant:ident, $sentinel:expr, $prev:expr) => {
         impl IntegralKey for $ty {
@@ -394,12 +406,7 @@ macro_rules! impl_integral_key {
             fn push_le(self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_le_bytes());
             }
-            fn from_key(key: Key) -> Self {
-                match key {
-                    Key::$variant(v) => v,
-                    other => other.as_f64() as $ty,
-                }
-            }
+            from_key_method!($variant, $ty);
         }
     };
 }
@@ -409,28 +416,7 @@ impl_integral_key!(i32, u32, I32, i32::MAX, i32::MAX - 1);
 impl_integral_key!(i16, u16, I16, i16::MAX, i16::MAX - 1);
 impl_integral_key!(i64, u64, I64, i64::MAX, i64::MAX - 1);
 
-impl IntegralKey for i8 {
-    const SENTINEL: Self = i8::MAX;
-    const SENTINEL_PREV: Self = i8::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u8).wrapping_sub(key as u8) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.push(self as u8);
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I8(v) => v,
-            other => other.as_f64() as i8,
-        }
-    }
-}
+impl_integral_key!(i8, u8, I8, i8::MAX, i8::MAX - 1);
 
 /// One piecewise-linear segment: a key, a slope and an intercept.
 ///
@@ -441,6 +427,11 @@ struct PgmSegment<X> {
     key: X,
     slope: f32,
     intercept: u32,
+}
+impl<X: IntegralKey> SegmentWithKey<X> for PgmSegment<X> {
+    fn key_of(&self) -> X {
+        self.key
+    }
 }
 
 impl<X: IntegralKey> PgmSegment<X> {
@@ -521,67 +512,39 @@ fn next_up_f64(x: f64) -> f64 {
     }
 }
 
-impl FloatKey for f32 {
-    const SENTINEL: Self = f32::INFINITY;
-    fn next_after(self) -> Self {
-        next_up_f32(self)
-    }
-    fn as_f64(self) -> f64 {
-        f64::from(self)
-    }
-    fn from_f64(value: f64) -> Self {
-        value as f32
-    }
-    fn approx_delta(self, key: Self) -> f64 {
-        f64::from(self - key)
-    }
-    fn narrow_slope(slope: f64) -> f64 {
-        f64::from(slope as f32)
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_bits().to_le_bytes());
-    }
-    fn push_slope(slope: f64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(slope as f32).to_bits().to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::F32(v) => v,
-            other => other.as_f64() as f32,
+macro_rules! impl_float_key {
+    ($ty:ty, $variant:ident, $next_after:ident) => {
+        impl FloatKey for $ty {
+            const SENTINEL: Self = <$ty>::INFINITY;
+            fn next_after(self) -> Self {
+                $next_after(self)
+            }
+            fn as_f64(self) -> f64 {
+                self as f64
+            }
+            fn from_f64(value: f64) -> Self {
+                value as $ty
+            }
+            fn approx_delta(self, key: Self) -> f64 {
+                (self - key) as f64
+            }
+            fn narrow_slope(slope: f64) -> f64 {
+                f64::from(slope as $ty)
+            }
+            fn push_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_bits().to_le_bytes());
+            }
+            fn push_slope(slope: f64, out: &mut Vec<u8>) {
+                let narrowed: $ty = slope as $ty;
+                out.extend_from_slice(&narrowed.to_bits().to_le_bytes());
+            }
+            from_key_method!($variant, $ty);
         }
-    }
+    };
 }
 
-impl FloatKey for f64 {
-    const SENTINEL: Self = f64::INFINITY;
-    fn next_after(self) -> Self {
-        next_up_f64(self)
-    }
-    fn as_f64(self) -> f64 {
-        self
-    }
-    fn from_f64(value: f64) -> Self {
-        value
-    }
-    fn approx_delta(self, key: Self) -> f64 {
-        self - key
-    }
-    fn narrow_slope(slope: f64) -> f64 {
-        slope
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_bits().to_le_bytes());
-    }
-    fn push_slope(slope: f64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&slope.to_bits().to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::F64(v) => v,
-            other => other.as_f64(),
-        }
-    }
-}
+impl_float_key!(f32, F32, next_up_f32);
+impl_float_key!(f64, F64, next_up_f64);
 
 /// `(#pragma pack(1)) Segment { K key; Floating slope; uint32_t intercept; }`
 /// for a floating-point `K`. The slope is kept widened and already narrowed to
@@ -591,6 +554,11 @@ struct PgmFloatSegment<K> {
     key: K,
     slope: f64,
     intercept: u32,
+}
+impl<K: Copy> SegmentWithKey<K> for PgmFloatSegment<K> {
+    fn key_of(&self) -> K {
+        self.key
+    }
 }
 
 impl<K: FloatKey> PgmFloatSegment<K> {
@@ -798,6 +766,149 @@ struct FloatModel<K> {
     rectangle: [FloatPoint<K>; 4],
 }
 
+macro_rules! hull_model_methods {
+    ($model:ident, $key:ident, $key_bound:path, $point:ident, $diff:ident, $cross:ident) => {
+        impl<$key: $key_bound> $model<$key> {
+            /// `add_point`: returns `false` when `(x, y)` no longer fits the corridor.
+            fn add_point(&mut self, x: $key, y: u64) -> bool {
+                debug_assert!(self.points_in_hull == 0 || x > self.last_x);
+                self.last_x = x;
+                let (p1, p2) = self.boundary_points(x, y);
+                if self.points_in_hull == 0 {
+                    self.seed_first_point(x, y, p1, p2);
+                    return true;
+                }
+                if self.points_in_hull == 1 {
+                    self.seed_second_point(p1, p2);
+                    return true;
+                }
+                let slope1 = $diff(self.rectangle[2], self.rectangle[0]);
+                let slope2 = $diff(self.rectangle[3], self.rectangle[1]);
+                let outside_line1 = $diff(p1, self.rectangle[2]).lt(&slope1);
+                let outside_line2 = $diff(p2, self.rectangle[3]).gt(&slope2);
+                if outside_line1 || outside_line2 {
+                    self.points_in_hull = 0;
+                    return false;
+                }
+                if $diff(p1, self.rectangle[1]).lt(&slope2) {
+                    self.extend_upper_side(p1);
+                }
+                if $diff(p2, self.rectangle[0]).gt(&slope1) {
+                    self.extend_lower_side(p2);
+                }
+                self.points_in_hull += 1;
+                true
+            }
+
+            fn boundary_points(&self, x: $key, y: u64) -> ($point<$key>, $point<$key>) {
+                let max_y = u64::MAX;
+                let min_y = 0u64;
+                let p1 = $point {
+                    x,
+                    y: if y >= max_y - self.epsilon {
+                        max_y
+                    } else {
+                        y + self.epsilon
+                    },
+                };
+                let p2 = $point {
+                    x,
+                    y: if y <= min_y + self.epsilon {
+                        min_y
+                    } else {
+                        y - self.epsilon
+                    },
+                };
+                (p1, p2)
+            }
+
+            fn seed_first_point(&mut self, x: $key, y: u64, p1: $point<$key>, p2: $point<$key>) {
+                self.first_x = x;
+                self.first_y = y;
+                self.rectangle[0] = p1;
+                self.rectangle[1] = p2;
+                self.upper.clear();
+                self.lower.clear();
+                self.upper.push(p1);
+                self.lower.push(p2);
+                self.upper_start = 0;
+                self.lower_start = 0;
+                self.points_in_hull += 1;
+            }
+
+            fn seed_second_point(&mut self, p1: $point<$key>, p2: $point<$key>) {
+                self.rectangle[2] = p2;
+                self.rectangle[3] = p1;
+                self.upper.push(p1);
+                self.lower.push(p2);
+                self.points_in_hull += 1;
+            }
+
+            fn extend_upper_side(&mut self, p1: $point<$key>) {
+                // Find extreme slope.
+                let mut min = $diff(self.lower[self.lower_start], p1);
+                let mut min_i = self.lower_start;
+                for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
+                    let val = $diff(*point, p1);
+                    if val.gt(&min) {
+                        break;
+                    }
+                    min = val;
+                    min_i = i;
+                }
+                self.rectangle[1] = self.lower[min_i];
+                self.rectangle[3] = p1;
+                self.lower_start = min_i;
+                // Hull update.
+                let mut end = self.upper.len();
+                while end >= self.upper_start + 2
+                    && $cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
+                {
+                    end -= 1;
+                }
+                self.upper.truncate(end);
+                self.upper.push(p1);
+            }
+
+            fn extend_lower_side(&mut self, p2: $point<$key>) {
+                // Find extreme slope.
+                let mut max = $diff(self.upper[self.upper_start], p2);
+                let mut max_i = self.upper_start;
+                for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
+                    let val = $diff(*point, p2);
+                    if val.lt(&max) {
+                        break;
+                    }
+                    max = val;
+                    max_i = i;
+                }
+                self.rectangle[0] = self.upper[max_i];
+                self.rectangle[2] = p2;
+                self.upper_start = max_i;
+                // Hull update.
+                let mut end = self.lower.len();
+                while end >= self.lower_start + 2
+                    && $cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
+                {
+                    end -= 1;
+                }
+                self.lower.truncate(end);
+                self.lower.push(p2);
+            }
+        }
+    };
+}
+
+hull_model_methods!(
+    FloatModel,
+    K,
+    FloatKey,
+    FloatPoint,
+    float_point_diff,
+    float_cross
+);
+hull_model_methods!(OptimalModel, X, IntegralKey, Point, point_diff, cross);
+
 impl<K: FloatKey> FloatModel<K> {
     fn new(epsilon: u64) -> Self {
         let zero = FloatPoint {
@@ -816,133 +927,6 @@ impl<K: FloatKey> FloatModel<K> {
             points_in_hull: 0,
             rectangle: [zero; 4],
         }
-    }
-
-    /// `add_point`: returns `false` when `(x, y)` no longer fits the corridor.
-    fn add_point(&mut self, x: K, y: u64) -> bool {
-        debug_assert!(self.points_in_hull == 0 || x > self.last_x);
-        self.last_x = x;
-        let (p1, p2) = self.boundary_points(x, y);
-        if self.points_in_hull == 0 {
-            self.seed_first_point(x, y, p1, p2);
-            return true;
-        }
-        if self.points_in_hull == 1 {
-            self.seed_second_point(p1, p2);
-            return true;
-        }
-        let slope1 = float_point_diff(self.rectangle[2], self.rectangle[0]);
-        let slope2 = float_point_diff(self.rectangle[3], self.rectangle[1]);
-        let outside_line1 = float_point_diff(p1, self.rectangle[2]).lt(&slope1);
-        let outside_line2 = float_point_diff(p2, self.rectangle[3]).gt(&slope2);
-        if outside_line1 || outside_line2 {
-            self.points_in_hull = 0;
-            return false;
-        }
-        if float_point_diff(p1, self.rectangle[1]).lt(&slope2) {
-            self.extend_upper_side(p1);
-        }
-        if float_point_diff(p2, self.rectangle[0]).gt(&slope1) {
-            self.extend_lower_side(p2);
-        }
-        self.points_in_hull += 1;
-        true
-    }
-
-    fn boundary_points(&self, x: K, y: u64) -> (FloatPoint<K>, FloatPoint<K>) {
-        let max_y = u64::MAX;
-        let min_y = 0u64;
-        let p1 = FloatPoint {
-            x,
-            y: if y >= max_y - self.epsilon {
-                max_y
-            } else {
-                y + self.epsilon
-            },
-        };
-        let p2 = FloatPoint {
-            x,
-            y: if y <= min_y + self.epsilon {
-                min_y
-            } else {
-                y - self.epsilon
-            },
-        };
-        (p1, p2)
-    }
-
-    fn seed_first_point(&mut self, x: K, y: u64, p1: FloatPoint<K>, p2: FloatPoint<K>) {
-        self.first_x = x;
-        self.first_y = y;
-        self.rectangle[0] = p1;
-        self.rectangle[1] = p2;
-        self.upper.clear();
-        self.lower.clear();
-        self.upper.push(p1);
-        self.lower.push(p2);
-        self.upper_start = 0;
-        self.lower_start = 0;
-        self.points_in_hull += 1;
-    }
-
-    fn seed_second_point(&mut self, p1: FloatPoint<K>, p2: FloatPoint<K>) {
-        self.rectangle[2] = p2;
-        self.rectangle[3] = p1;
-        self.upper.push(p1);
-        self.lower.push(p2);
-        self.points_in_hull += 1;
-    }
-
-    fn extend_upper_side(&mut self, p1: FloatPoint<K>) {
-        // Find extreme slope.
-        let mut min = float_point_diff(self.lower[self.lower_start], p1);
-        let mut min_i = self.lower_start;
-        for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
-            let val = float_point_diff(*point, p1);
-            if val.gt(&min) {
-                break;
-            }
-            min = val;
-            min_i = i;
-        }
-        self.rectangle[1] = self.lower[min_i];
-        self.rectangle[3] = p1;
-        self.lower_start = min_i;
-        // Hull update.
-        let mut end = self.upper.len();
-        while end >= self.upper_start + 2
-            && float_cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
-        {
-            end -= 1;
-        }
-        self.upper.truncate(end);
-        self.upper.push(p1);
-    }
-
-    fn extend_lower_side(&mut self, p2: FloatPoint<K>) {
-        // Find extreme slope.
-        let mut max = float_point_diff(self.upper[self.upper_start], p2);
-        let mut max_i = self.upper_start;
-        for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
-            let val = float_point_diff(*point, p2);
-            if val.lt(&max) {
-                break;
-            }
-            max = val;
-            max_i = i;
-        }
-        self.rectangle[0] = self.upper[max_i];
-        self.rectangle[2] = p2;
-        self.upper_start = max_i;
-        // Hull update.
-        let mut end = self.lower.len();
-        while end >= self.lower_start + 2
-            && float_cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
-        {
-            end -= 1;
-        }
-        self.lower.truncate(end);
-        self.lower.push(p2);
     }
 
     fn get_segment(&self) -> CanonicalFloatSegment<K> {
@@ -978,10 +962,13 @@ struct CanonicalFloatSegment<K> {
     first_y: u64,
 }
 
+fn rectangle_one_point<P: PartialEq>(r: &[P; 4]) -> bool {
+    r[0] == r[2] && r[1] == r[3]
+}
+
 impl<K: FloatKey> CanonicalFloatSegment<K> {
     fn one_point(&self) -> bool {
-        let r = &self.rectangle;
-        r[0].x == r[2].x && r[0].y == r[2].y && r[1].x == r[3].x && r[1].y == r[3].y
+        rectangle_one_point(&self.rectangle)
     }
 
     /// `get_intersection()`: the point where the two corridor edges meet.
@@ -1096,51 +1083,78 @@ fn make_segmentation_float<K: FloatKey>(
     input: &dyn Fn(usize) -> K,
     out: &mut dyn FnMut(CanonicalFloatSegment<K>),
 ) -> usize {
-    let mut c = 0usize;
-    let mut model = FloatModel::new(epsilon);
+    make_segmentation_generic(
+        n,
+        start,
+        end,
+        epsilon,
+        input,
+        out,
+        FloatModel::new(epsilon),
+        |key| key.next_after(),
+    )
+}
 
-    fn add_point<K: FloatKey>(
-        model: &mut FloatModel<K>,
-        out: &mut dyn FnMut(CanonicalFloatSegment<K>),
-        c: &mut usize,
-        x: K,
-        y: u64,
-    ) {
-        if !model.add_point(x, y) {
-            out(model.get_segment());
-            model.add_point(x, y);
-            *c += 1;
-        }
-    }
+trait SegmentWithKey<K> {
+    fn key_of(&self) -> K;
+}
 
-    add_point(&mut model, out, &mut c, input(start), start as u64);
-    for i in start + 1..end - 1 {
-        if input(i) == input(i - 1) {
-            // At the end of a run of duplicate keys `x` such that
-            // `nextafter(x, +inf) != in(i + 1)`, map the keys in between to
-            // rank `i`.
-            let next = input(i).next_after();
-            if next < input(i + 1) {
-                add_point(&mut model, out, &mut c, next, i as u64);
-            }
-        } else {
-            add_point(&mut model, out, &mut c, input(i), i as u64);
-        }
+fn build_pgm_levels<K: Copy, Seg>(
+    keys: &[K],
+    key_after_last: K,
+    build_level: fn(&mut Vec<Seg>, usize, u64, &dyn Fn(usize) -> K, K) -> usize,
+) -> (Vec<Seg>, Vec<u64>)
+where
+    Seg: SegmentWithKey<K>,
+{
+    let mut segments = Vec::new();
+    let mut levels_offsets = vec![0u64];
+    let bottom = |i: usize| keys[i];
+    let mut last_n = build_level(
+        &mut segments,
+        keys.len(),
+        PGM_EPSILON,
+        &bottom,
+        key_after_last,
+    );
+    levels_offsets.push(segments.len() as u64);
+    while PGM_EPSILON_RECURSIVE > 0 && last_n > 1 {
+        let offset = levels_offsets[levels_offsets.len() - 2] as usize;
+        let level_keys: Vec<K> = (0..last_n).map(|i| segments[offset + i].key_of()).collect();
+        let input = |i: usize| level_keys[i];
+        last_n = build_level(
+            &mut segments,
+            last_n,
+            PGM_EPSILON_RECURSIVE,
+            &input,
+            key_after_last,
+        );
+        levels_offsets.push(segments.len() as u64);
     }
-    if end >= start + 2 && input(end - 1) != input(end - 2) {
-        add_point(&mut model, out, &mut c, input(end - 1), (end - 1) as u64);
-    }
-    if end == n {
-        // Ensure values greater than the last one are mapped to `n`.
-        add_point(&mut model, out, &mut c, input(n - 1).next_after(), n as u64);
-    }
-
-    out(model.get_segment());
-    c + 1
+    (segments, levels_offsets)
 }
 
 /// A multi-level PGM over ascending floating-point keys, exactly as
 /// `PGMIndex<K, 64, 4, Floating>`.
+macro_rules! encode_pgm_body {
+    ($self:ident, $write_slope:expr) => {{
+        let mut out = Vec::new();
+        out.extend_from_slice(&$self.n.to_le_bytes());
+        $self.first_key.push_le(&mut out);
+        out.extend_from_slice(&($self.segments.len() as u32).to_le_bytes());
+        for s in &$self.segments {
+            s.key.push_le(&mut out);
+            ($write_slope)(s, &mut out);
+            out.extend_from_slice(&s.intercept.to_le_bytes());
+        }
+        out.extend_from_slice(&($self.levels_offsets.len() as u32).to_le_bytes());
+        for offset in &$self.levels_offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        out
+    }};
+}
+
 #[derive(Debug)]
 struct PgmFloat<K> {
     n: u32,
@@ -1163,33 +1177,7 @@ impl<K: FloatKey> PgmFloat<K> {
         // `key_after_last`: the reference always takes the next representable
         // key after the *input's* last key, at every level (`pgm_index.hpp:107`).
         let key_after_last = keys[keys.len() - 1].next_after();
-        let mut segments = Vec::new();
-        let mut levels_offsets = vec![0u64];
-
-        let bottom = |i: usize| keys[i];
-        let mut last_n = Self::build_level(
-            &mut segments,
-            keys.len(),
-            PGM_EPSILON,
-            &bottom,
-            key_after_last,
-        );
-        levels_offsets.push(segments.len() as u64);
-
-        while PGM_EPSILON_RECURSIVE > 0 && last_n > 1 {
-            let offset = levels_offsets[levels_offsets.len() - 2] as usize;
-            let level_keys: Vec<K> = (0..last_n).map(|i| segments[offset + i].key).collect();
-            let input = |i: usize| level_keys[i];
-            last_n = Self::build_level(
-                &mut segments,
-                last_n,
-                PGM_EPSILON_RECURSIVE,
-                &input,
-                key_after_last,
-            );
-            levels_offsets.push(segments.len() as u64);
-        }
-
+        let (segments, levels_offsets) = build_pgm_levels(keys, key_after_last, Self::build_level);
         Self {
             n: keys.len() as u32,
             first_key: keys[0],
@@ -1235,20 +1223,9 @@ impl<K: FloatKey> PgmFloat<K> {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.n.to_le_bytes());
-        self.first_key.push_le(&mut out);
-        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        for s in &self.segments {
-            s.key.push_le(&mut out);
-            K::push_slope(s.slope, &mut out);
-            out.extend_from_slice(&s.intercept.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.levels_offsets.len() as u32).to_le_bytes());
-        for offset in &self.levels_offsets {
-            out.extend_from_slice(&offset.to_le_bytes());
-        }
-        out
+        encode_pgm_body!(self, |s: &PgmFloatSegment<K>, out: &mut Vec<u8>| {
+            K::push_slope(s.slope, out);
+        })
     }
 }
 
@@ -1302,6 +1279,8 @@ struct OptimalModel<X> {
     lower: Vec<Point<X>>,
     upper: Vec<Point<X>>,
     first_x: X,
+    #[allow(dead_code)]
+    first_y: u64,
     last_x: X,
     lower_start: usize,
     upper_start: usize,
@@ -1316,138 +1295,13 @@ impl<X: IntegralKey> OptimalModel<X> {
             lower: Vec::new(),
             upper: Vec::new(),
             first_x: X::default(),
+            first_y: 0,
             last_x: X::default(),
             lower_start: 0,
             upper_start: 0,
             points_in_hull: 0,
             rectangle: [Point::default(); 4],
         }
-    }
-
-    /// `add_point`: returns `false` when `(x, y)` no longer fits the corridor.
-    fn add_point(&mut self, x: X, y: u64) -> bool {
-        debug_assert!(self.points_in_hull == 0 || x > self.last_x);
-        self.last_x = x;
-        let (p1, p2) = self.boundary_points(x, y);
-        if self.points_in_hull == 0 {
-            self.seed_first_point(x, p1, p2);
-            return true;
-        }
-        if self.points_in_hull == 1 {
-            self.seed_second_point(p1, p2);
-            return true;
-        }
-        let slope1 = point_diff(self.rectangle[2], self.rectangle[0]);
-        let slope2 = point_diff(self.rectangle[3], self.rectangle[1]);
-        let outside_line1 = point_diff(p1, self.rectangle[2]).lt(&slope1);
-        let outside_line2 = point_diff(p2, self.rectangle[3]).gt(&slope2);
-        if outside_line1 || outside_line2 {
-            self.points_in_hull = 0;
-            return false;
-        }
-        if point_diff(p1, self.rectangle[1]).lt(&slope2) {
-            self.extend_upper_side(p1);
-        }
-        if point_diff(p2, self.rectangle[0]).gt(&slope1) {
-            self.extend_lower_side(p2);
-        }
-        self.points_in_hull += 1;
-        true
-    }
-
-    fn boundary_points(&self, x: X, y: u64) -> (Point<X>, Point<X>) {
-        let max_y = u64::MAX;
-        let min_y = 0u64;
-        let p1 = Point {
-            x,
-            y: if y >= max_y - self.epsilon {
-                max_y
-            } else {
-                y + self.epsilon
-            },
-        };
-        let p2 = Point {
-            x,
-            y: if y <= min_y + self.epsilon {
-                min_y
-            } else {
-                y - self.epsilon
-            },
-        };
-        (p1, p2)
-    }
-
-    fn seed_first_point(&mut self, x: X, p1: Point<X>, p2: Point<X>) {
-        self.first_x = x;
-        self.rectangle[0] = p1;
-        self.rectangle[1] = p2;
-        self.upper.clear();
-        self.lower.clear();
-        self.upper.push(p1);
-        self.lower.push(p2);
-        self.upper_start = 0;
-        self.lower_start = 0;
-        self.points_in_hull += 1;
-    }
-
-    fn seed_second_point(&mut self, p1: Point<X>, p2: Point<X>) {
-        self.rectangle[2] = p2;
-        self.rectangle[3] = p1;
-        self.upper.push(p1);
-        self.lower.push(p2);
-        self.points_in_hull += 1;
-    }
-
-    fn extend_upper_side(&mut self, p1: Point<X>) {
-        // Find extreme slope.
-        let mut min = point_diff(self.lower[self.lower_start], p1);
-        let mut min_i = self.lower_start;
-        for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
-            let val = point_diff(*point, p1);
-            if val.gt(&min) {
-                break;
-            }
-            min = val;
-            min_i = i;
-        }
-        self.rectangle[1] = self.lower[min_i];
-        self.rectangle[3] = p1;
-        self.lower_start = min_i;
-        // Hull update.
-        let mut end = self.upper.len();
-        while end >= self.upper_start + 2
-            && cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
-        {
-            end -= 1;
-        }
-        self.upper.truncate(end);
-        self.upper.push(p1);
-    }
-
-    fn extend_lower_side(&mut self, p2: Point<X>) {
-        // Find extreme slope.
-        let mut max = point_diff(self.upper[self.upper_start], p2);
-        let mut max_i = self.upper_start;
-        for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
-            let val = point_diff(*point, p2);
-            if val.lt(&max) {
-                break;
-            }
-            max = val;
-            max_i = i;
-        }
-        self.rectangle[0] = self.upper[max_i];
-        self.rectangle[2] = p2;
-        self.upper_start = max_i;
-        // Hull update.
-        let mut end = self.lower.len();
-        while end >= self.lower_start + 2
-            && cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
-        {
-            end -= 1;
-        }
-        self.lower.truncate(end);
-        self.lower.push(p2);
     }
 
     fn get_segment(&self) -> CanonicalSegment<X> {
@@ -1479,8 +1333,7 @@ struct CanonicalSegment<X> {
 
 impl<X: IntegralKey> CanonicalSegment<X> {
     fn one_point(&self) -> bool {
-        let r = &self.rectangle;
-        r[0].x == r[2].x && r[0].y == r[2].y && r[1].x == r[3].x && r[1].y == r[3].y
+        rectangle_one_point(&self.rectangle)
     }
 
     /// `get_floating_point_segment(origin)` for integral `X` and `Y`:
@@ -1530,43 +1383,92 @@ fn make_segmentation<X: IntegralKey>(
     input: &dyn Fn(usize) -> X,
     out: &mut dyn FnMut(CanonicalSegment<X>),
 ) -> usize {
-    let mut c = 0usize;
-    let mut model = OptimalModel::new(epsilon);
+    make_segmentation_generic(
+        n,
+        start,
+        end,
+        epsilon,
+        input,
+        out,
+        OptimalModel::new(epsilon),
+        |key| key.next(),
+    )
+}
+trait SegmentModel<K, Seg> {
+    fn add_point(&mut self, x: K, y: u64) -> bool;
+    fn get_segment(&self) -> Seg;
+}
 
-    fn add_point<X: IntegralKey>(
-        model: &mut OptimalModel<X>,
-        out: &mut dyn FnMut(CanonicalSegment<X>),
-        c: &mut usize,
-        x: X,
-        y: u64,
-    ) {
-        if !model.add_point(x, y) {
-            out(model.get_segment());
-            model.add_point(x, y);
-            *c += 1;
-        }
+impl<K: FloatKey> SegmentModel<K, CanonicalFloatSegment<K>> for FloatModel<K> {
+    fn add_point(&mut self, x: K, y: u64) -> bool {
+        FloatModel::add_point(self, x, y)
     }
 
-    add_point(&mut model, out, &mut c, input(start), start as u64);
+    fn get_segment(&self) -> CanonicalFloatSegment<K> {
+        FloatModel::get_segment(self)
+    }
+}
+
+impl<X: IntegralKey> SegmentModel<X, CanonicalSegment<X>> for OptimalModel<X> {
+    fn add_point(&mut self, x: X, y: u64) -> bool {
+        OptimalModel::add_point(self, x, y)
+    }
+
+    fn get_segment(&self) -> CanonicalSegment<X> {
+        OptimalModel::get_segment(self)
+    }
+}
+
+fn push_segmentation_point<K, M, Seg>(
+    model: &mut M,
+    out: &mut dyn FnMut(Seg),
+    c: &mut usize,
+    x: K,
+    y: u64,
+) where
+    K: Copy,
+    M: SegmentModel<K, Seg>,
+{
+    if !model.add_point(x, y) {
+        out(model.get_segment());
+        model.add_point(x, y);
+        *c += 1;
+    }
+}
+
+fn make_segmentation_generic<K, M, Seg>(
+    n: usize,
+    start: usize,
+    end: usize,
+    epsilon: u64,
+    input: &dyn Fn(usize) -> K,
+    out: &mut dyn FnMut(Seg),
+    mut model: M,
+    next_key: impl Fn(K) -> K,
+) -> usize
+where
+    K: Copy + PartialOrd,
+    M: SegmentModel<K, Seg>,
+{
+    let _ = epsilon;
+    let mut c = 0usize;
+    push_segmentation_point(&mut model, out, &mut c, input(start), start as u64);
     for i in start + 1..end - 1 {
         if input(i) == input(i - 1) {
-            // At the end of a run of duplicate keys `x` such that
-            // `x + 1 != in(i + 1)`, map `x + 1 .. in(i + 1) - 1` to rank `i`.
-            if input(i).next() < input(i + 1) {
-                add_point(&mut model, out, &mut c, input(i).next(), i as u64);
+            let next = next_key(input(i));
+            if next < input(i + 1) {
+                push_segmentation_point(&mut model, out, &mut c, next, i as u64);
             }
         } else {
-            add_point(&mut model, out, &mut c, input(i), i as u64);
+            push_segmentation_point(&mut model, out, &mut c, input(i), i as u64);
         }
     }
     if end >= start + 2 && input(end - 1) != input(end - 2) {
-        add_point(&mut model, out, &mut c, input(end - 1), (end - 1) as u64);
+        push_segmentation_point(&mut model, out, &mut c, input(end - 1), (end - 1) as u64);
     }
     if end == n {
-        // Ensure values greater than the last one are mapped to `n`.
-        add_point(&mut model, out, &mut c, input(n - 1).next(), n as u64);
+        push_segmentation_point(&mut model, out, &mut c, next_key(input(n - 1)), n as u64);
     }
-
     out(model.get_segment());
     c + 1
 }
@@ -1601,34 +1503,8 @@ impl<X: IntegralKey> Pgm<X> {
             };
         }
         let last_key_plus_one = keys[keys.len() - 1].next();
-        let mut segments = Vec::new();
-        let mut levels_offsets = vec![0u64];
-
-        let bottom = |i: usize| keys[i];
-        let mut last_n = Self::build_level(
-            &mut segments,
-            keys.len(),
-            PGM_EPSILON,
-            &bottom,
-            last_key_plus_one,
-        );
-        levels_offsets.push(segments.len() as u64);
-
-        while PGM_EPSILON_RECURSIVE > 0 && last_n > 1 {
-            // `in_fun_rec(i) = segments[levels_offsets[len - 2] + i].key`
-            let offset = levels_offsets[levels_offsets.len() - 2] as usize;
-            let level_keys: Vec<X> = (0..last_n).map(|i| segments[offset + i].key).collect();
-            let input = |i: usize| level_keys[i];
-            last_n = Self::build_level(
-                &mut segments,
-                last_n,
-                PGM_EPSILON_RECURSIVE,
-                &input,
-                last_key_plus_one,
-            );
-            levels_offsets.push(segments.len() as u64);
-        }
-
+        let (segments, levels_offsets) =
+            build_pgm_levels(keys, last_key_plus_one, Self::build_level);
         Self {
             n: keys.len() as u32,
             first_key: keys[0],
@@ -1716,20 +1592,9 @@ impl<X: IntegralKey> Pgm<X> {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.n.to_le_bytes());
-        self.first_key.push_le(&mut out);
-        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        for s in &self.segments {
-            s.key.push_le(&mut out);
+        encode_pgm_body!(self, |s: &PgmSegment<X>, out: &mut Vec<u8>| {
             out.extend_from_slice(&s.slope.to_le_bytes());
-            out.extend_from_slice(&s.intercept.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.levels_offsets.len() as u32).to_le_bytes());
-        for offset in &self.levels_offsets {
-            out.extend_from_slice(&offset.to_le_bytes());
-        }
-        out
+        })
     }
 }
 
@@ -1871,43 +1736,30 @@ pub fn write_secondary_segment_typed(
     }
 }
 
-/// Writes an integral-key chunk: `[key][offset]…` followed by the reference's
-/// own PGM tail over those keys.
-fn write_integral_segment<X: IntegralKey>(
-    path: &Path,
-    entries: &[(Key, u32)],
-) -> Result<(), FormatError> {
-    let keys: Vec<X> = entries.iter().map(|(key, _)| X::from_key(*key)).collect();
-    let pgm = Pgm::<X>::build(&keys);
-    let mut out = Vec::with_capacity(entries.len() * (std::mem::size_of::<X>() + 4) + 64);
-    for key in &keys {
-        key.push_le(&mut out);
-    }
-    for (_, off) in entries {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    out.extend_from_slice(&pgm.encode());
-    write_chunk(path, &out)
+macro_rules! write_pgm_segment {
+    ($name:ident, $key:ident, $bound:path, $pgm:ident) => {
+        fn $name<$key: $bound>(path: &Path, entries: &[(Key, u32)]) -> Result<(), FormatError> {
+            let keys: Vec<$key> = entries
+                .iter()
+                .map(|(key, _)| <$key>::from_key(*key))
+                .collect();
+            let pgm = $pgm::<$key>::build(&keys);
+            let mut out =
+                Vec::with_capacity(entries.len() * (std::mem::size_of::<$key>() + 4) + 64);
+            for key in &keys {
+                key.push_le(&mut out);
+            }
+            for (_, off) in entries {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+            out.extend_from_slice(&pgm.encode());
+            write_chunk(path, &out)
+        }
+    };
 }
 
-/// Writes a floating-point chunk: the raw `K` keys, their offsets and the
-/// reference's own PGM tail over those keys.
-fn write_float_segment<K: FloatKey>(
-    path: &Path,
-    entries: &[(Key, u32)],
-) -> Result<(), FormatError> {
-    let keys: Vec<K> = entries.iter().map(|(key, _)| K::from_key(*key)).collect();
-    let pgm = PgmFloat::<K>::build(&keys);
-    let mut out = Vec::with_capacity(entries.len() * (std::mem::size_of::<K>() + 4) + 64);
-    for key in &keys {
-        key.push_le(&mut out);
-    }
-    for (_, off) in entries {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    out.extend_from_slice(&pgm.encode());
-    write_chunk(path, &out)
-}
+write_pgm_segment!(write_integral_segment, X, IntegralKey, Pgm);
+write_pgm_segment!(write_float_segment, K, FloatKey, PgmFloat);
 
 fn write_chunk(path: &Path, out: &[u8]) -> Result<(), FormatError> {
     if let Some(parent) = path.parent() {
@@ -2178,27 +2030,30 @@ impl SecondarySegmentReader {
     /// `partition_point` over the mapped keys: first index in `[lo, hi)` whose
     /// key is `>= key`.
     fn lower_bound(&self, lo: usize, hi: usize, key: &Key) -> usize {
-        let (mut lo, mut hi) = (lo, hi);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.key(mid).order(key) == Ordering::Less {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
+        self.partition_bound(lo, hi, key, |order| order == Ordering::Less)
     }
 
     /// First index in `[lo, hi)` whose key is `> key`.
     fn upper_bound(&self, lo: usize, hi: usize, key: &Key) -> usize {
+        self.partition_bound(lo, hi, key, |order| order != Ordering::Greater)
+    }
+
+    /// Binary-searches `[lo, hi)`, discarding the left half while `discard_left`
+    /// holds for the midpoint's key order.
+    fn partition_bound(
+        &self,
+        lo: usize,
+        hi: usize,
+        key: &Key,
+        discard_left: impl Fn(Ordering) -> bool,
+    ) -> usize {
         let (mut lo, mut hi) = (lo, hi);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.key(mid).order(key) == Ordering::Greater {
-                hi = mid;
-            } else {
+            if discard_left(self.key(mid).order(key)) {
                 lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
         lo
