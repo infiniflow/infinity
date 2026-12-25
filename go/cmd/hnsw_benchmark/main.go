@@ -16,13 +16,13 @@ import (
 
 const hnswIndexName = "idx_hnsw"
 
-func readFvecs(path string, maxN int) ([][]float64, error) {
+func readVecs[T any](path string, maxN int, kind string, convert func(uint32) T) ([][]T, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	if len(data) < 4 {
-		return nil, fmt.Errorf("empty fvecs: %s", path)
+		return nil, fmt.Errorf("empty %s: %s", kind, path)
 	}
 	dim := int(binary.LittleEndian.Uint32(data[0:4]))
 	stride := (dim + 1) * 4
@@ -30,44 +30,29 @@ func readFvecs(path string, maxN int) ([][]float64, error) {
 	if maxN > 0 && n > maxN {
 		n = maxN
 	}
-	out := make([][]float64, n)
+	out := make([][]T, n)
 	for i := 0; i < n; i++ {
 		off := i*stride + 4
-		vec := make([]float64, dim)
+		vec := make([]T, dim)
 		for d := 0; d < dim; d++ {
 			bits := binary.LittleEndian.Uint32(data[off+d*4 : off+(d+1)*4])
-			vec[d] = float64(math.Float32frombits(bits))
+			vec[d] = convert(bits)
 		}
 		out[i] = vec
 	}
 	return out, nil
 }
 
+func readFvecs(path string, maxN int) ([][]float64, error) {
+	return readVecs(path, maxN, "fvecs", func(bits uint32) float64 {
+		return float64(math.Float32frombits(bits))
+	})
+}
+
 func readIvecs(path string, maxN int) ([][]int64, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) < 4 {
-		return nil, fmt.Errorf("empty ivecs: %s", path)
-	}
-	dim := int(binary.LittleEndian.Uint32(data[0:4]))
-	stride := (dim + 1) * 4
-	n := len(data) / stride
-	if maxN > 0 && n > maxN {
-		n = maxN
-	}
-	out := make([][]int64, n)
-	for i := 0; i < n; i++ {
-		off := i*stride + 4
-		vec := make([]int64, dim)
-		for d := 0; d < dim; d++ {
-			v := int32(binary.LittleEndian.Uint32(data[off+d*4 : off+(d+1)*4]))
-			vec[d] = int64(v)
-		}
-		out[i] = vec
-	}
-	return out, nil
+	return readVecs(path, maxN, "ivecs", func(bits uint32) int64 {
+		return int64(int32(bits))
+	})
 }
 
 func toInt64(v interface{}) int64 {

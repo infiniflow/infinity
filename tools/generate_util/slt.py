@@ -43,3 +43,7 @@ def write_parquet_import_slt(
 
 def write_ok(slt_file, sql: str) -> None:
     slt_file.write(f"statement ok\n{sql}\n")
+
+
+def write_query(slt_file, query: str, expected: str) -> None:
+    slt_file.write(f"\nquery I\n{query}----\n{expected}\n")
