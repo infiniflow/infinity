@@ -351,6 +351,18 @@ impl ByteSliceWriter {
 }
 
 /// C++ `ByteSliceReader` (`src/storage/io/byte_slice_reader.cppm`).
+fn read_varint_bytes(mut next: impl FnMut() -> Result<u8>) -> Result<u64> {
+    let mut byte = next()?;
+    let mut value = u64::from(byte & 0x7F);
+    let mut shift = 7;
+    while byte & 0x80 != 0 {
+        byte = next()?;
+        value |= u64::from(byte & 0x7F) << shift;
+        shift += 7;
+    }
+    Ok(value)
+}
+
 pub struct ByteSliceReader<'a> {
     list: &'a ByteSliceList,
     slice_index: usize,
@@ -440,15 +452,7 @@ impl<'a> ByteSliceReader<'a> {
     }
 
     fn read_varint(&mut self) -> Result<u64> {
-        let mut byte = self.read_byte()?;
-        let mut value = u64::from(byte & 0x7F);
-        let mut shift = 7;
-        while byte & 0x80 != 0 {
-            byte = self.read_byte()?;
-            value |= u64::from(byte & 0x7F) << shift;
-            shift += 7;
-        }
-        Ok(value)
+        read_varint_bytes(|| self.read_byte())
     }
 
     pub fn read_vuint32(&mut self) -> Result<u32> {
@@ -666,15 +670,7 @@ impl FileReader {
     }
 
     pub fn read_vlong(&mut self) -> Result<i64> {
-        let mut byte = self.read_byte()?;
-        let mut i = u64::from(byte & 0x7F);
-        let mut shift = 7;
-        while byte & 0x80 != 0 {
-            byte = self.read_byte()?;
-            i |= u64::from(byte & 0x7F) << shift;
-            shift += 7;
-        }
-        Ok(i as i64)
+        Ok(read_varint_bytes(|| self.read_byte())? as i64)
     }
 
     /// C++ `Read(char *, size_t)`: exact read, erroring like

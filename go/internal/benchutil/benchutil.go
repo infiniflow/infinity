@@ -102,26 +102,60 @@ func ParseHostPortRows(rowsDefault int) (host string, port, rows int) {
 	portFlag := flag.Int("port", 23917, "server port")
 	rowsFlag := flag.Int("rows", rowsDefault, "number of rows")
 	flag.Parse()
-	args := flag.Args()
-	host = *hostFlag
-	port = *portFlag
-	rows = *rowsFlag
-	if len(args) > 0 {
-		host = args[0]
-	}
-	if len(args) > 1 {
-		v, err := strconv.Atoi(args[1])
-		if err != nil {
-			log.Fatalf("invalid port %q: %v", args[1], err)
-		}
-		port = v
-	}
-	if len(args) > 2 {
-		v, err := strconv.Atoi(args[2])
-		if err != nil {
-			log.Fatalf("invalid rows %q: %v", args[2], err)
-		}
-		rows = v
-	}
+	host, port, rows, _ = parsePositional(flag.Args(), *hostFlag, *portFlag, *rowsFlag, 0)
 	return
+}
+
+// BenchRowSchema is the shared secondary-benchmark table schema.
+func BenchRowSchema() infinity.TableSchema {
+	return infinity.TableSchema{
+		{Name: "id", DataType: "int"},
+		{Name: "name", DataType: "varchar"},
+		{Name: "score", DataType: "double"},
+	}
+}
+
+// InsertBenchRows inserts rows in batches of 2000 from start to start+count.
+func InsertBenchRows(tbl *infinity.Table, start, count int) error {
+	const batch = 2000
+	for base := start; base < start+count; base += batch {
+		end := base + batch
+		if end > start+count {
+			end = start + count
+		}
+		chunk := make([]map[string]interface{}, 0, end-base)
+		for i := base; i < end; i++ {
+			chunk = append(chunk, map[string]interface{}{
+				"id":    i,
+				"name":  fmt.Sprintf("n-%d", i),
+				"score": float64(i % 1000),
+			})
+		}
+		if _, err := tbl.Insert(chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ConnectOrFatal waits for the server and exits on failure.
+func ConnectOrFatal(host string, port int, verified bool) (*infinity.InfinityConnection, *infinity.Database) {
+	conn, db, err := connectDeadline(host, port, 180*time.Second, verified)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return conn, db
+}
+
+// ReportQueries times a fixed number of indexed queries and prints the report.
+func ReportQueries(label string, queries int, run func(i int) error) {
+	start := time.Now()
+	for i := 0; i < queries; i++ {
+		if err := run(i); err != nil {
+			log.Fatalf("query %s: %v", label, err)
+		}
+	}
+	elapsed := time.Since(start).Seconds()
+	fmt.Printf("INDEX %s query %.6f\n", label, elapsed/float64(queries))
+	fmt.Printf("INDEX %s query_total %.4f\n", label, elapsed)
 }

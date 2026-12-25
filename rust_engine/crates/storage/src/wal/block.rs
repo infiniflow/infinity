@@ -494,6 +494,16 @@ pub fn decode_block(buf: &[u8]) -> Option<(Vec<BlockColumn>, usize)> {
     Some((cols, r.pos()))
 }
 
+fn read_slot16_heap(r: &mut Reader<'_>, tail: usize) -> Option<(Vec<[u8; 16]>, Vec<u8>)> {
+    let mut slots = Vec::with_capacity(tail);
+    for _ in 0..tail {
+        slots.push(r.take(16).ok()?.try_into().ok()?);
+    }
+    let heap_len = r.i32().ok()? as usize;
+    let heap = r.take(heap_len).ok()?.to_vec();
+    Some((slots, heap))
+}
+
 fn read_values(
     r: &mut Reader<'_>,
     data_type: &DataType,
@@ -574,23 +584,13 @@ fn read_values(
             }
             ColumnValues::DateTimes(v)
         }
-        LogicalType::Varchar => {
-            let mut slots = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                slots.push(r.take(16).ok()?.try_into().ok()?);
+        LogicalType::Varchar | LogicalType::Json => {
+            let (slots, heap) = read_slot16_heap(r, tail)?;
+            if data_type.logical_type == LogicalType::Varchar {
+                ColumnValues::Varchar { slots, heap }
+            } else {
+                ColumnValues::Json { slots, heap }
             }
-            let heap_len = r.i32().ok()? as usize;
-            let heap = r.take(heap_len).ok()?.to_vec();
-            ColumnValues::Varchar { slots, heap }
-        }
-        LogicalType::Json => {
-            let mut slots = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                slots.push(r.take(16).ok()?.try_into().ok()?);
-            }
-            let heap_len = r.i32().ok()? as usize;
-            let heap = r.take(heap_len).ok()?.to_vec();
-            ColumnValues::Json { slots, heap }
         }
         LogicalType::Tensor | LogicalType::TensorArray | LogicalType::MultiVector => {
             let mut slots = Vec::with_capacity(tail);
@@ -602,12 +602,7 @@ fn read_values(
             ColumnValues::Tensor { slots, heap }
         }
         LogicalType::Sparse => {
-            let mut slots = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                slots.push(r.take(16).ok()?.try_into().ok()?);
-            }
-            let heap_len = r.i32().ok()? as usize;
-            let heap = r.take(heap_len).ok()?.to_vec();
+            let (slots, heap) = read_slot16_heap(r, tail)?;
             ColumnValues::Sparse { slots, heap }
         }
         LogicalType::Embedding => {

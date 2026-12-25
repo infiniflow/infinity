@@ -63,10 +63,7 @@ func runQuery(tbl *infinity.Table, kind string, i int) error {
 func main() {
 	host, port, rows, queries := benchutil.ParseArgs(20000, 50)
 
-	conn, db, err := benchutil.ConnectDeadline(host, port, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	conn, db := benchutil.ConnectOrFatal(host, port, false)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	if _, err := db.DropTable("bench_idx", infinity.ConflictTypeIgnore); err != nil {
@@ -122,15 +119,9 @@ func main() {
 		if err := runQuery(tbl, idx.kind, 0); err != nil {
 			log.Fatalf("warmup query %s: %v", idx.kind, err)
 		}
-		start = time.Now()
-		for i := 0; i < queries; i++ {
-			if err := runQuery(tbl, idx.kind, i); err != nil {
-				log.Fatalf("query %s: %v", idx.kind, err)
-			}
-		}
-		elapsed := time.Since(start).Seconds()
-		fmt.Printf("INDEX %s query %.6f\n", idx.kind, elapsed/float64(queries))
-		fmt.Printf("INDEX %s query_total %.4f\n", idx.kind, elapsed)
+		benchutil.ReportQueries(idx.kind, queries, func(i int) error {
+			return runQuery(tbl, idx.kind, i)
+		})
 	}
 
 	if _, err := db.DropTable("bench_idx", infinity.ConflictTypeError); err != nil {

@@ -346,20 +346,7 @@ fn prune_node(
             let aggs = kept_aggs
                 .into_iter()
                 .map(|(f, args, distinct, label)| {
-                    Ok((
-                        f,
-                        args.into_iter()
-                            .map(|i| {
-                                input_map.get(i).copied().flatten().ok_or_else(|| {
-                                    Error::Unexpected(format!(
-                                        "aggregate argument {i} is not present in the remapping table"
-                                    ))
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        distinct,
-                        label,
-                    ))
+                    Ok((f, remap_agg_args(args, &input_map)?, distinct, label))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut map = vec![None; group_len + old_agg_len];
@@ -616,20 +603,7 @@ fn remap_plan(plan: LogicalPlan, map: &[Option<usize>]) -> Result<LogicalPlan> {
             aggs: aggs
                 .into_iter()
                 .map(|(f, args, distinct, label)| {
-                    Ok((
-                        f,
-                        args.into_iter()
-                            .map(|i| {
-                                map.get(i).copied().flatten().ok_or_else(|| {
-                                    Error::Unexpected(format!(
-                                        "aggregate argument {i} is not present in the remapping table"
-                                    ))
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        distinct,
-                        label,
-                    ))
+                    Ok((f, remap_agg_args(args, map)?, distinct, label))
                 })
                 .collect::<Result<Vec<_>>>()?,
         },
@@ -734,6 +708,31 @@ impl OptimizerRule for LazyLoad {
     }
 }
 
+fn remap_agg_args(args: Vec<usize>, map: &[Option<usize>]) -> Result<Vec<usize>> {
+    args.into_iter()
+        .map(|i| {
+            map.get(i).copied().flatten().ok_or_else(|| {
+                Error::Unexpected(format!(
+                    "aggregate argument {i} is not present in the remapping table"
+                ))
+            })
+        })
+        .collect()
+}
+
+fn push_scan_load(
+    out: &mut Vec<ScanLoad>,
+    table: &str,
+    columns: &[String],
+    column_indices: Vec<usize>,
+) {
+    out.push(ScanLoad {
+        table: table.to_string(),
+        columns: column_indices.iter().map(|i| columns[*i].clone()).collect(),
+        column_indices,
+    });
+}
+
 fn collect_loads(plan: &LogicalPlan, required: &BTreeSet<usize>, out: &mut Vec<ScanLoad>) {
     match plan {
         LogicalPlan::Scan { table, columns } | LogicalPlan::IndexScan { table, columns, .. } => {
@@ -742,11 +741,7 @@ fn collect_loads(plan: &LogicalPlan, required: &BTreeSet<usize>, out: &mut Vec<S
                 .copied()
                 .filter(|i| *i < columns.len())
                 .collect();
-            out.push(ScanLoad {
-                table: table.clone(),
-                columns: column_indices.iter().map(|i| columns[*i].clone()).collect(),
-                column_indices,
-            });
+            push_scan_load(out, table, columns, column_indices);
         }
         LogicalPlan::Projection { input, exprs, .. } => {
             let mut req = BTreeSet::new();
@@ -819,11 +814,7 @@ fn collect_loads(plan: &LogicalPlan, required: &BTreeSet<usize>, out: &mut Vec<S
                 let column_indices: Vec<_> = (0..columns.len())
                     .filter(|i| required.contains(&(base + i)))
                     .collect();
-                out.push(ScanLoad {
-                    table: table.clone(),
-                    columns: column_indices.iter().map(|i| columns[*i].clone()).collect(),
-                    column_indices,
-                });
+                push_scan_load(out, table, columns, column_indices);
                 base += columns.len();
             }
         }

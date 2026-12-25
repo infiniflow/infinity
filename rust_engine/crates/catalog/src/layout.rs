@@ -2836,16 +2836,7 @@ fn write_index_chunk_records(
             continue;
         };
         recorded.push(chunk.chunk_id);
-        recorded_chunks.push((
-            chunk.chunk_id as u64,
-            ChunkInfo {
-                base_name: chunk.base_name.clone(),
-                base_row_id: chunk.base_row_id,
-                row_count: chunk.row_count,
-                term_count: chunk.term_count,
-                index_size: chunk.index_size,
-            },
-        ));
+        recorded_chunks.push((chunk.chunk_id as u64, chunk_info_of(chunk)));
         store.put(id_key.as_bytes(), &value)?;
         written += 1;
         let key = key::catalog_index_chunk_tag_key(
@@ -2870,6 +2861,16 @@ fn write_index_chunk_records(
 /// the segment already lists - [`write_index_segments`] rewrites the whole
 /// layer, which is what a checkpoint or a compaction wants but not what an
 /// incremental seal does.
+fn chunk_info_of(chunk: &IndexChunk) -> ChunkInfo {
+    ChunkInfo {
+        base_name: chunk.base_name.clone(),
+        base_row_id: chunk.base_row_id,
+        row_count: chunk.row_count,
+        term_count: chunk.term_count,
+        index_size: chunk.index_size,
+    }
+}
+
 fn coverage_update_entry(
     store: &dyn MetaStore,
     set: &SegmentSet,
@@ -2886,16 +2887,7 @@ fn coverage_update_entry(
         .map(|(_, _, chunks)| chunks)
         .unwrap_or_default();
     covered.retain(|(id, _)| *id != chunk.chunk_id as u64);
-    covered.push((
-        chunk.chunk_id as u64,
-        ChunkInfo {
-            base_name: chunk.base_name.clone(),
-            base_row_id: chunk.base_row_id,
-            row_count: chunk.row_count,
-            term_count: chunk.term_count,
-            index_size: chunk.index_size,
-        },
-    ));
+    covered.push((chunk.chunk_id as u64, chunk_info_of(chunk)));
     covered.sort_unstable_by_key(|(id, _)| *id);
     Ok((
         coverage_key.into_bytes(),

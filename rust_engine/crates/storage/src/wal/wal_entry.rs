@@ -1080,6 +1080,23 @@ fn put_len<S: Sink>(sink: &mut S, len: usize) {
     put_i32(sink, len as i32);
 }
 
+fn put_db_prefix<S: Sink>(sink: &mut S, db_name: &str, db_id: &str) {
+    put_str(sink, db_name);
+    put_str(sink, db_id);
+}
+
+fn put_table_prefix<S: Sink>(
+    sink: &mut S,
+    db_name: &str,
+    db_id: &str,
+    table_name: &str,
+    table_id: &str,
+) {
+    put_db_prefix(sink, db_name, db_id);
+    put_str(sink, table_name);
+    put_str(sink, table_id);
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1537,8 +1554,7 @@ fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             db_id,
             db_comment,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_str(sink, db_comment);
         }
         WalCmd::DropDatabase {
@@ -1546,8 +1562,7 @@ fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             db_id,
             create_ts,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_u64(sink, *create_ts);
         }
         WalCmd::CreateTable {
@@ -1556,8 +1571,7 @@ fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_id,
             table_def,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_str(sink, table_id);
             encode_table_def(sink, table_def);
         }
@@ -1569,10 +1583,7 @@ fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             create_ts,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_u64(sink, *create_ts);
             put_str(sink, table_key);
         }
@@ -1586,10 +1597,7 @@ fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             segment_index_infos,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_id);
             encode_index_base(sink, index_base);
             put_len(sink, segment_index_infos.len());
@@ -1612,10 +1620,7 @@ fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             create_ts,
             index_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_name);
             put_str(sink, index_id);
             put_u64(sink, *create_ts);
@@ -1634,10 +1639,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_id,
             segment_info,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             encode_segment_info(sink, segment_info);
         }
         WalCmd::Append {
@@ -1648,10 +1650,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             row_ranges,
             block,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, row_ranges.len());
             for (row_id, count) in row_ranges {
                 // RowID on the wire is `{segment_offset, segment_id}`
@@ -1671,10 +1670,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_id,
             row_ids,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, row_ids.len());
             for row_id in row_ids {
                 put_u32(sink, row_id.segment_offset);
@@ -1690,10 +1686,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             columns,
             block,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, row_ids.len());
             for row_id in row_ids {
                 put_u32(sink, row_id.segment_offset);
@@ -1713,10 +1706,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             new_table_name,
             old_table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, new_table_name);
             put_str(sink, old_table_key);
         }
@@ -1729,10 +1719,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             column_defs,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, column_idx_list.len());
             for idx in column_idx_list {
                 put_u32(sink, *idx);
@@ -1761,10 +1748,7 @@ fn encode_wal_alter_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_key,
             column_keys,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, column_names.len());
             for name in column_names {
                 put_str(sink, name);
@@ -1789,10 +1773,7 @@ fn encode_wal_alter_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             index_id,
             params,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_name);
             put_str(sink, index_id);
             put_len(sink, params.len());
@@ -1829,10 +1810,7 @@ fn encode_wal_batch_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             new_segment_infos,
             deprecated_segment_ids,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, index_names.len());
             for name in index_names {
                 put_str(sink, name);
@@ -1868,10 +1846,7 @@ fn encode_wal_dump_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             deprecate_ids,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_name);
             put_str(sink, index_id);
             put_u32(sink, *segment_id);
@@ -1930,10 +1905,7 @@ fn encode_wal_restore_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             index_cmds,
             files,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, snapshot_name);
             let mut buf = Vec::new();
             table_def.write_adv(&mut buf);
@@ -1959,8 +1931,7 @@ fn encode_wal_restore_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             snapshot_name,
             table_cmds,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_str(sink, db_comment);
             put_str(sink, snapshot_name);
             put_len(sink, table_cmds.len());

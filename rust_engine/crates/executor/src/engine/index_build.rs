@@ -344,6 +344,17 @@ impl IndexRecovery {
     }
 }
 
+fn push_by_segment(
+    by_segment: &mut HashMap<u64, Vec<(storage::secondary_segment::Key, u32)>>,
+    seq: u64,
+    key: storage::secondary_segment::Key,
+) {
+    by_segment
+        .entry(seq >> 32)
+        .or_default()
+        .push((key, (seq & 0xffff_ffff) as u32));
+}
+
 impl Engine {
     /// Invalidates the vector caches before reading their mirrors again.
     pub(crate) fn invalidate_index_caches(&self, table: Option<&str>) {
@@ -816,6 +827,12 @@ impl Engine {
     ///
     /// Best effort: a build that fails leaves that column on the exact scan,
     /// which is the state a failed index is in everywhere else too.
+    fn column_type_of_named(&self, table: &str, column: &str) -> Option<String> {
+        let schema = self.table_schema(table).ok()?;
+        let ci = schema.iter().position(|c| c == column)?;
+        self.column_types(table).ok()?.get(ci).cloned()
+    }
+
     pub(crate) async fn recover_index_of(
         &self,
         table: &str,
@@ -835,10 +852,7 @@ impl Engine {
         }
         if kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE") {
             let Some(width) = self
-                .table_schema(&table)
-                .ok()
-                .and_then(|schema| schema.iter().position(|c| c == column))
-                .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                .column_type_of_named(&table, column)
                 .map(|ty| sparse_idx_width(&ty))
             else {
                 return;
@@ -851,10 +865,7 @@ impl Engine {
         }
         if is_multivector_kind(kind) {
             let Some(dims) = self
-                .table_schema(&table)
-                .ok()
-                .and_then(|schema| schema.iter().position(|c| c == column))
-                .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                .column_type_of_named(&table, column)
                 .and_then(|ty| crate::type_dim(&ty))
             else {
                 return;
@@ -2195,10 +2206,7 @@ impl Engine {
                     continue;
                 };
                 let ordered = integer_secondary_key(type_upper, v);
-                by_segment
-                    .entry((seq as u64) >> 32)
-                    .or_default()
-                    .push((ordered, (seq as u64 & 0xffff_ffff) as u32));
+                push_by_segment(&mut by_segment, seq as u64, ordered);
             }
             keyed = by_segment.keys().copied().collect();
             build.disk.extend(
@@ -2235,10 +2243,7 @@ impl Engine {
                         }
                     }
                 };
-                by_segment
-                    .entry((seq as u64) >> 32)
-                    .or_default()
-                    .push((key, (seq as u64 & 0xffff_ffff) as u32));
+                push_by_segment(&mut by_segment, seq as u64, key);
             }
             keyed = by_segment.keys().copied().collect();
             build.disk.extend(
@@ -2462,12 +2467,16 @@ impl Engine {
         };
         // The reference has one buffer budget shared by every index; give each
         // HNSW index an equal share so the total stays within it.
+        self.reload_vector_indexes_meta(&indexes);
+    }
+
+    fn reload_vector_indexes_meta(&self, indexes: &[catalog::IndexMeta]) {
         let hnsw_count = indexes
             .iter()
             .filter(|im| im.index_type.eq_ignore_ascii_case("HNSW"))
             .count()
             .max(1);
-        for im in &indexes {
+        for im in indexes {
             self.reload_vector_index_meta(im, hnsw_count);
         }
     }
@@ -2485,14 +2494,7 @@ impl Engine {
         if !has_vector {
             return;
         }
-        let hnsw_count = indexes
-            .iter()
-            .filter(|im| im.index_type.eq_ignore_ascii_case("HNSW"))
-            .count()
-            .max(1);
-        for im in &indexes {
-            self.reload_vector_index_meta(im, hnsw_count);
-        }
+        self.reload_vector_indexes_meta(&indexes);
     }
 
     /// Reloads the chunk reader for one vector index (`HNSW`, `SPANN`, or `IVF`).
@@ -5893,6 +5895,15 @@ impl Engine {
 
     /// One secondary index column's readers, or `None` when the column carries
     /// no secondary index at all.
+    fn secondary_probe(&self) {
+        #[cfg(test)]
+        SECONDARY_PROBE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(self);
+            }
+        });
+    }
+
     fn secondary_snapshot(
         &self,
         table: &str,
@@ -5991,6 +6002,7 @@ impl Engine {
         // table lock is not held across the row lookup. The tail's declared
         // type comes from the registry rather than the catalog: it is the one
         // the writer encoded the keys with.
+        let snap = self.secondary_snapshot(table, &tkey, column)?;
         let SecondarySnapshot {
             index_id,
             generation,
@@ -5999,13 +6011,8 @@ impl Engine {
             tail: tail_index,
             declared,
             sealing,
-        } = self.secondary_snapshot(table, &tkey, column)?;
-        #[cfg(test)]
-        SECONDARY_PROBE_HOOK.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().take() {
-                hook(self);
-            }
-        });
+        } = snap;
+        Self::secondary_probe(self);
         let schema = self.table_schema(table).unwrap_or_default();
         let col = schema.iter().position(|c| c == column);
         let column_type = self.index_column_type(table, &declared, col);
@@ -6376,6 +6383,7 @@ impl Engine {
         }
         // Snapshot the sealed readers and the memory tail (cheap `Arc` clones),
         // so the key lookups run without the table lock.
+        let snap = self.secondary_snapshot(table, &tkey, column)?;
         let SecondarySnapshot {
             index_id,
             generation,
@@ -6384,13 +6392,8 @@ impl Engine {
             tail,
             sealing,
             ..
-        } = self.secondary_snapshot(table, &tkey, column)?;
-        #[cfg(test)]
-        SECONDARY_PROBE_HOOK.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().take() {
-                hook(self);
-            }
-        });
+        } = snap;
+        Self::secondary_probe(self);
         let mut candidates: Vec<u64> = Vec::new();
         if let Some(segments) = &disk {
             for (base, reader) in segments {
@@ -6488,6 +6491,7 @@ impl Engine {
         // with no side table to recover.
         let overflow = storage::json_index::OVERFLOW_TERM.as_bytes().to_vec();
         terms.push((overflow.clone(), overflow));
+        let snap = self.secondary_snapshot(table, tkey, column)?;
         let SecondarySnapshot {
             index_id,
             generation,
@@ -6495,13 +6499,8 @@ impl Engine {
             tail,
             sealing,
             ..
-        } = self.secondary_snapshot(table, tkey, column)?;
-        #[cfg(test)]
-        SECONDARY_PROBE_HOOK.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().take() {
-                hook(self);
-            }
-        });
+        } = snap;
+        Self::secondary_probe(self);
         let mut candidates: Vec<u64> = Vec::new();
         if let Some(segments) = &low {
             for (base, reader) in segments {

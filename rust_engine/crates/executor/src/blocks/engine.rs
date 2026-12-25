@@ -37,6 +37,17 @@ impl ColumnBudget<'_> {
 /// `(row id, cells)` per row.
 pub(crate) type BlockRows = (Vec<String>, Vec<(usize, Vec<String>)>);
 
+pub(crate) struct RowDecodeSpec<'a> {
+    pub(crate) ids: &'a [u64],
+    pub(crate) type_text: &'a [String],
+    pub(crate) types: &'a [i32],
+    pub(crate) codebooks: &'a ColumnCodebooks,
+    pub(crate) id: BlockId,
+    pub(crate) version: &'a storage::definition::format::BlockVersionFile,
+    pub(crate) columns: &'a dyn BlockColumns,
+    pub(crate) wanted: Option<&'a [usize]>,
+}
+
 /// A block's visible rows with the cells already decoded: `(row id, cells)`.
 pub(crate) type DecodedRows = Vec<(usize, Vec<Value>)>;
 
@@ -1535,15 +1546,14 @@ impl Engine {
     /// column type is an error rather than a silent fallback.
     pub(crate) fn load_multivector_codebook(
         &self,
-        db_id: u64,
-        table_id: u64,
-        column_id: u64,
+        key: (u64, u64, u64),
         codec: storage::definition::multivector::MultiVectorCodec,
         dim: usize,
     ) -> Result<Option<Arc<storage::definition::multivector::MultiVectorCodebook>>> {
-        let Some(key) = codebook_cache_key(codec, db_id, table_id, column_id) else {
+        let (db_id, table_id, column_id) = key;
+        if !codec.is_pq() {
             return Ok(None);
-        };
+        }
         if let Some(cached) = self
             .multivector_codebooks
             .lock()
@@ -1618,7 +1628,7 @@ impl Engine {
             let dim = tensor_shape(type_text).map(|(_, dim, _)| dim).unwrap_or(0);
             codec.validate_for_dim(dim)?;
             let column_id = ids.get(col).copied().unwrap_or(col as u64);
-            out.push(self.load_multivector_codebook(db_id, table_id, column_id, codec, dim)?);
+            out.push(self.load_multivector_codebook((db_id, table_id, column_id), codec, dim)?);
         }
         Ok(out)
     }
@@ -1646,7 +1656,7 @@ impl Engine {
         let dim = tensor_shape(type_text).map(|(_, dim, _)| dim).unwrap_or(0);
         codec.validate_for_dim(dim)?;
         let column_id = meta.ids.get(col).copied().unwrap_or(col as u64);
-        self.load_multivector_codebook(db_id, meta.id, column_id, codec, dim)
+        self.load_multivector_codebook((db_id, meta.id, column_id), codec, dim)
     }
 
     /// Loads a column's codebook, or trains and persists one from the rows
@@ -1680,7 +1690,7 @@ impl Engine {
             .clone();
         let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(codebook) =
-            self.load_multivector_codebook(db_id, table_id, column_id, codec, dim)?
+            self.load_multivector_codebook((db_id, table_id, column_id), codec, dim)?
         {
             return Ok(Some(codebook));
         }
@@ -1810,14 +1820,16 @@ impl Engine {
                         &meta.types,
                     )?;
                     let decoded = match Self::decode_rows_of_values(
-                        &meta.ids,
-                        &meta.types,
-                        types,
-                        &codebooks,
-                        id,
-                        block.version(),
-                        block.as_ref(),
-                        None,
+                        &RowDecodeSpec {
+                            ids: &meta.ids,
+                            type_text: &meta.types,
+                            types,
+                            codebooks: &codebooks,
+                            id,
+                            version: block.version(),
+                            columns: block.as_ref(),
+                            wanted: None,
+                        },
                         None,
                         None,
                         fold_patch,
@@ -2312,14 +2324,16 @@ impl Engine {
         let codebooks =
             self.resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)?;
         let rows = match Self::decode_rows_of_values(
-            &meta.ids,
-            &meta.types,
-            types,
-            &codebooks,
-            id,
-            block.version(),
-            block.as_ref(),
-            None,
+            &RowDecodeSpec {
+                ids: &meta.ids,
+                type_text: &meta.types,
+                types,
+                codebooks: &codebooks,
+                id,
+                version: block.version(),
+                columns: block.as_ref(),
+                wanted: None,
+            },
             None,
             None,
             patch,
@@ -7916,14 +7930,16 @@ impl Engine {
     ) -> BlockDecode {
         let version = block.version();
         let cells = match Self::decode_rows_of_values(
-            &meta.ids,
-            &meta.types,
-            types,
-            codebooks,
-            id,
-            version,
-            block,
-            wanted,
+            &RowDecodeSpec {
+                ids: &meta.ids,
+                type_text: &meta.types,
+                types,
+                codebooks,
+                id,
+                version,
+                columns: block,
+                wanted,
+            },
             keep,
             rows_wanted,
             patch,
@@ -7972,9 +7988,17 @@ impl Engine {
         wanted: Option<&[usize]>,
         patch: Option<PatchRead<'_>>,
     ) -> std::result::Result<Vec<(usize, Vec<String>)>, DecodeFailure> {
-        let rows = Self::decode_rows_of_values(
-            ids, type_text, types, codebooks, id, version, columns, wanted, None, None, patch,
-        )?;
+        let spec = RowDecodeSpec {
+            ids,
+            type_text,
+            types,
+            codebooks,
+            id,
+            version,
+            columns,
+            wanted,
+        };
+        let rows = Self::decode_rows_of_values(&spec, None, None, patch)?;
         Ok(rows
             .into_iter()
             .map(|(seq, cells)| (seq, cells.iter().map(mirror_cell_text).collect()))
@@ -7989,20 +8013,22 @@ impl Engine {
     /// `format!` and a re-parse per cell; the types that only exist as text
     /// (varchar, json, date, tensor, sparse, ...) keep the text form, and its
     /// parse, because that is also what a rewrite writes.
-    #[allow(clippy::too_many_arguments)] // one argument per piece of the decoded row
     pub(crate) fn decode_rows_of_values(
-        ids: &[u64],
-        type_text: &[String],
-        types: &[i32],
-        codebooks: &ColumnCodebooks,
-        id: BlockId,
-        version: &storage::definition::format::BlockVersionFile,
-        columns: &dyn BlockColumns,
-        wanted: Option<&[usize]>,
+        spec: &RowDecodeSpec<'_>,
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         patch: Option<PatchRead<'_>>,
     ) -> std::result::Result<DecodedRows, DecodeFailure> {
+        let RowDecodeSpec {
+            ids,
+            type_text,
+            types,
+            codebooks,
+            id,
+            version,
+            columns,
+            wanted,
+        } = *spec;
         let bounded = materialization::active();
         // The columns this table has an in-place patch for: computed once per
         // block so a table without patches pays one hash lookup per column and

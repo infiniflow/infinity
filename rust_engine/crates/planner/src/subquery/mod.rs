@@ -388,6 +388,47 @@ where
 // CorrelatedExpressionsDetector
 // ---------------------------------------------------------------------------
 
+macro_rules! walk_subquery_children {
+    ($this:ident, $expr:expr, $call:ident) => {
+        match $expr {
+            SubqueryExpr::Literal(_) => Ok(()),
+            SubqueryExpr::Cmp(a, _, b)
+            | SubqueryExpr::And(a, b)
+            | SubqueryExpr::Or(a, b)
+            | SubqueryExpr::Binary(a, _, b) => {
+                $this.$call(a)?;
+                $this.$call(b)
+            }
+            SubqueryExpr::Not(a) => $this.$call(a),
+            SubqueryExpr::In(a, values, _) => {
+                $this.$call(a)?;
+                for value in values {
+                    $this.$call(value)?;
+                }
+                Ok(())
+            }
+            SubqueryExpr::Func { args, .. } => {
+                for a in args {
+                    $this.$call(a)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    };
+}
+
+fn take_root_plan(root: &mut SubqueryPlan) -> SubqueryPlan {
+    std::mem::replace(
+        root,
+        SubqueryPlan::Scan {
+            table: String::new(),
+            columns: Vec::new(),
+            table_idx: 0,
+        },
+    )
+}
+
 /// C++ `CorrelatedExpressionsDetector`.
 pub struct CorrelatedExpressionsDetector {
     pub correlated_column_exprs: Vec<ColumnBinding>,
@@ -430,28 +471,7 @@ impl CorrelatedExpressionsDetector {
                 }
                 Ok(())
             }
-            SubqueryExpr::Literal(_) => Ok(()),
-            SubqueryExpr::Cmp(a, _, b)
-            | SubqueryExpr::And(a, b)
-            | SubqueryExpr::Or(a, b)
-            | SubqueryExpr::Binary(a, _, b) => {
-                self.visit_expr(a)?;
-                self.visit_expr(b)
-            }
-            SubqueryExpr::Not(a) => self.visit_expr(a),
-            SubqueryExpr::In(a, values, _) => {
-                self.visit_expr(a)?;
-                for value in values {
-                    self.visit_expr(value)?;
-                }
-                Ok(())
-            }
-            SubqueryExpr::Func { args, .. } => {
-                for a in args {
-                    self.visit_expr(a)?;
-                }
-                Ok(())
-            }
+            other => walk_subquery_children!(self, other, visit_expr),
         }
     }
 
@@ -520,28 +540,7 @@ impl RewriteCorrelatedExpressions {
                 }
                 Ok(())
             }
-            SubqueryExpr::Literal(_) => Ok(()),
-            SubqueryExpr::Cmp(a, _, b)
-            | SubqueryExpr::And(a, b)
-            | SubqueryExpr::Or(a, b)
-            | SubqueryExpr::Binary(a, _, b) => {
-                self.rewrite_expr(a)?;
-                self.rewrite_expr(b)
-            }
-            SubqueryExpr::Not(a) => self.rewrite_expr(a),
-            SubqueryExpr::In(a, values, _) => {
-                self.rewrite_expr(a)?;
-                for value in values {
-                    self.rewrite_expr(value)?;
-                }
-                Ok(())
-            }
-            SubqueryExpr::Func { args, .. } => {
-                for a in args {
-                    self.rewrite_expr(a)?;
-                }
-                Ok(())
-            }
+            other => walk_subquery_children!(self, other, rewrite_expr),
         }
     }
 }
@@ -887,14 +886,7 @@ impl SubqueryUnnest {
                     SubqueryExpr::eq(left, right)
                 };
                 let mark_index = context.generate_table_index();
-                let root_plan = std::mem::replace(
-                    root,
-                    SubqueryPlan::Scan {
-                        table: String::new(),
-                        columns: Vec::new(),
-                        table_idx: 0,
-                    },
-                );
+                let root_plan = take_root_plan(root);
                 *root = SubqueryPlan::join(
                     root_plan,
                     subquery.plan.clone(),
@@ -977,14 +969,7 @@ impl SubqueryUnnest {
             ));
         }
         let mark_index = context.generate_table_index();
-        let root_plan = std::mem::replace(
-            root,
-            SubqueryPlan::Scan {
-                table: String::new(),
-                columns: Vec::new(),
-                table_idx: 0,
-            },
-        );
+        let root_plan = take_root_plan(root);
         match subquery.kind {
             SubqueryType::Exists
             | SubqueryType::NotExists

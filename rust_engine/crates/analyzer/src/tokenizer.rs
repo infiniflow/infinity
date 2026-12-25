@@ -52,25 +52,25 @@ impl TokenizeConfig {
         Self::default()
     }
 
+    fn set_kind(&mut self, chars: &str, kind: u8) {
+        for b in chars.bytes() {
+            self.kind[b as usize] = kind;
+        }
+    }
+
     /// C++: `TokenizeConfig::AddAllows`.
     pub fn add_allows(&mut self, chars: &str) {
-        for b in chars.bytes() {
-            self.kind[b as usize] = ALLOW;
-        }
+        self.set_kind(chars, ALLOW);
     }
 
     /// C++: `TokenizeConfig::AddDivides`.
     pub fn add_divides(&mut self, chars: &str) {
-        for b in chars.bytes() {
-            self.kind[b as usize] = DELIM;
-        }
+        self.set_kind(chars, DELIM);
     }
 
     /// C++: `TokenizeConfig::AddUnites`.
     pub fn add_unites(&mut self, chars: &str) {
-        for b in chars.bytes() {
-            self.kind[b as usize] = UNITE;
-        }
+        self.set_kind(chars, UNITE);
     }
 
     pub(crate) fn class(&self, b: u8) -> u8 {
@@ -170,4 +170,25 @@ pub struct Term {
     /// C++ `Term::payload_` — the rank-features weight encoded by
     /// `SmallFloat::Float122ToUInt16`; zero for every other analyzer.
     pub payload: u16,
+}
+
+/// Collects the terms of a streaming analyzer (`for_each_term`) with the flags
+/// each analyzer sets on them.
+pub(crate) fn collect_terms(
+    input: &str,
+    is_index: bool,
+    for_each: impl FnOnce(&str, &mut dyn FnMut(TermView<'_>)),
+) -> Vec<Term> {
+    let mut out = Vec::new();
+    for_each(input, &mut |term| {
+        out.push(Term {
+            text: term.text.to_string(),
+            word_offset: term.word_offset,
+            char_offset: term.char_offset,
+            end_offset: term.end_offset,
+            is_index,
+            payload: 0,
+        })
+    });
+    out
 }

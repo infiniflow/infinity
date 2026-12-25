@@ -72,6 +72,19 @@ impl BoundSelectStatement {
     }
 }
 
+pub struct SelectBindRequest<'a> {
+    pub items: &'a [SelectItem],
+    pub tables: &'a [(String, Vec<String>)],
+    pub join: Option<&'a JoinClause>,
+    pub where_pred: Option<&'a Predicate>,
+    pub group_by: &'a [ExprAst],
+    pub having: Option<&'a Predicate>,
+    pub order_by: &'a [OrderKey],
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+    pub distinct: bool,
+}
+
 /// C++ `QueryBinder`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QueryBinder;
@@ -97,7 +110,18 @@ impl QueryBinder {
         distinct: bool,
     ) -> Result<BoundSelectStatement> {
         self.bind_select_with_search(
-            items, tables, join, where_pred, group_by, having, order_by, limit, offset, distinct,
+            &SelectBindRequest {
+                items,
+                tables,
+                join,
+                where_pred,
+                group_by,
+                having,
+                order_by,
+                limit,
+                offset,
+                distinct,
+            },
             None,
         )
     }
@@ -109,21 +133,23 @@ impl QueryBinder {
     /// vector match with a matching metric (`BindContext::bound_search`, the
     /// port of C++ `BoundSearch`). Without this the flags stayed false and the
     /// planner rejected `SCORE()` even under a `MATCH TEXT` that justifies it.
-    #[allow(clippy::too_many_arguments)]
     pub fn bind_select_with_search(
         &self,
-        items: &[SelectItem],
-        tables: &[(String, Vec<String>)],
-        join: Option<&JoinClause>,
-        where_pred: Option<&Predicate>,
-        group_by: &[ExprAst],
-        having: Option<&Predicate>,
-        order_by: &[OrderKey],
-        limit: Option<u64>,
-        offset: Option<u64>,
-        distinct: bool,
+        req: &SelectBindRequest<'_>,
         search: Option<&SearchExpr>,
     ) -> Result<BoundSelectStatement> {
+        let SelectBindRequest {
+            items,
+            tables,
+            join,
+            where_pred,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        } = *req;
         // Step 1 of `BindSelect`: the root bind context, with one table binding
         // per FROM/JOIN entry. Every column of the statement is then resolved
         // through it, so a qualified `table.column` binds and an unqualified
@@ -131,8 +157,19 @@ impl QueryBinder {
         let mut context = BindContext::from_tables(tables);
         context.bound_search(search)?;
         let plan = crate::plan_select_bound(
-            &context, items, tables, join, where_pred, group_by, having, order_by, limit, offset,
-            distinct,
+            &context,
+            &crate::SelectPlanArgs {
+                items,
+                tables,
+                join,
+                where_pred,
+                group_by,
+                having,
+                order_by,
+                limit,
+                offset,
+                distinct,
+            },
         )?;
         Ok(BoundSelectStatement::new(plan))
     }
@@ -349,6 +386,20 @@ fn bind_subquery_column(
     Ok(SubqueryExpr::Column(column))
 }
 
+fn bind_subquery_pair(
+    a: &ExprAst,
+    b: &ExprAst,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<(SubqueryExpr, SubqueryExpr)> {
+    Ok((
+        bind_subquery_expr(a, local, local_table, outer, correlated)?,
+        bind_subquery_expr(b, local, local_table, outer, correlated)?,
+    ))
+}
+
 fn bind_subquery_expr(
     expr: &ExprAst,
     local: &[String],
@@ -359,40 +410,14 @@ fn bind_subquery_expr(
     Ok(match expr {
         ExprAst::Column(name) => bind_subquery_column(name, local, local_table, outer, correlated)?,
         ExprAst::Literal(value) => SubqueryExpr::Literal(Value::from_literal(value)),
-        ExprAst::Binary(a, op, b) => SubqueryExpr::Binary(
-            Box::new(bind_subquery_expr(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            *op,
-            Box::new(bind_subquery_expr(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
-        ExprAst::Cmp(a, op, b) => SubqueryExpr::Cmp(
-            Box::new(bind_subquery_expr(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            *op,
-            Box::new(bind_subquery_expr(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
+        ExprAst::Binary(a, op, b) => {
+            let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
+            SubqueryExpr::Binary(Box::new(a), *op, Box::new(b))
+        }
+        ExprAst::Cmp(a, op, b) => {
+            let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
+            SubqueryExpr::Cmp(Box::new(a), *op, Box::new(b))
+        }
         ExprAst::Not(a) => SubqueryExpr::Not(Box::new(bind_subquery_expr(
             a,
             local,
@@ -400,38 +425,14 @@ fn bind_subquery_expr(
             outer,
             correlated,
         )?)),
-        ExprAst::And(a, b) => SubqueryExpr::And(
-            Box::new(bind_subquery_expr(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            Box::new(bind_subquery_expr(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
-        ExprAst::Or(a, b) => SubqueryExpr::Or(
-            Box::new(bind_subquery_expr(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            Box::new(bind_subquery_expr(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
+        ExprAst::And(a, b) => {
+            let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
+            SubqueryExpr::And(Box::new(a), Box::new(b))
+        }
+        ExprAst::Or(a, b) => {
+            let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
+            SubqueryExpr::Or(Box::new(a), Box::new(b))
+        }
         ExprAst::Func { name, args } => SubqueryExpr::Func {
             name: name.clone(),
             args: args

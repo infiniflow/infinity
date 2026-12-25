@@ -428,6 +428,25 @@ func (t *Table) Insert(data interface{}) (interface{}, error) {
 	return callThriftMethod("insert data", t.db.conn.client.Insert, req)
 }
 
+func thriftCopyFileTypeOf(kind CopyFileType) (thriftapi.CopyFileType, error) {
+	switch kind {
+	case CopyFileTypeCSV:
+		return thriftapi.CopyFileType_CSV, nil
+	case CopyFileTypeJSON:
+		return thriftapi.CopyFileType_JSON, nil
+	case CopyFileTypeJSONL:
+		return thriftapi.CopyFileType_JSONL, nil
+	case CopyFileTypeFVECS:
+		return thriftapi.CopyFileType_FVECS, nil
+	case CopyFileTypeCSR:
+		return thriftapi.CopyFileType_CSR, nil
+	case CopyFileTypeBVECS:
+		return thriftapi.CopyFileType_BVECS, nil
+	default:
+		return 0, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", kind))
+	}
+}
+
 // ImportData imports data from a file
 func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interface{}, error) {
 	if err := t.ensureOpen(); err != nil {
@@ -444,23 +463,9 @@ func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interf
 	thriftImportOption.Delimiter = string(importOptions.Delimiter)
 	thriftImportOption.HasHeader = importOptions.HasHeader
 
-	// Convert CopyFileType to thrift CopyFileType
-	var thriftCopyFileType thriftapi.CopyFileType
-	switch importOptions.CopyFileType {
-	case CopyFileTypeCSV:
-		thriftCopyFileType = thriftapi.CopyFileType_CSV
-	case CopyFileTypeJSON:
-		thriftCopyFileType = thriftapi.CopyFileType_JSON
-	case CopyFileTypeJSONL:
-		thriftCopyFileType = thriftapi.CopyFileType_JSONL
-	case CopyFileTypeFVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_FVECS
-	case CopyFileTypeCSR:
-		thriftCopyFileType = thriftapi.CopyFileType_CSR
-	case CopyFileTypeBVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_BVECS
-	default:
-		return nil, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", importOptions.CopyFileType))
+	thriftCopyFileType, err := thriftCopyFileTypeOf(importOptions.CopyFileType)
+	if err != nil {
+		return nil, err
 	}
 	thriftImportOption.CopyFileType = thriftCopyFileType
 
@@ -494,23 +499,9 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 	thriftExportOption.Limit = int64(exportOptions.Limit)
 	thriftExportOption.RowLimit = int64(exportOptions.RowLimit)
 
-	// Convert CopyFileType to thrift CopyFileType
-	var thriftCopyFileType thriftapi.CopyFileType
-	switch exportOptions.CopyFileType {
-	case CopyFileTypeCSV:
-		thriftCopyFileType = thriftapi.CopyFileType_CSV
-	case CopyFileTypeJSON:
-		thriftCopyFileType = thriftapi.CopyFileType_JSON
-	case CopyFileTypeJSONL:
-		thriftCopyFileType = thriftapi.CopyFileType_JSONL
-	case CopyFileTypeFVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_FVECS
-	case CopyFileTypeCSR:
-		thriftCopyFileType = thriftapi.CopyFileType_CSR
-	case CopyFileTypeBVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_BVECS
-	default:
-		return nil, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", exportOptions.CopyFileType))
+	thriftCopyFileType, err := thriftCopyFileTypeOf(exportOptions.CopyFileType)
+	if err != nil {
+		return nil, err
 	}
 	thriftExportOption.CopyFileType = thriftCopyFileType
 
@@ -526,23 +517,29 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 	return callThriftMethod("export data", t.db.conn.client.Export, req)
 }
 
+func parseOptionalFilter(cond, label string) (*thriftapi.ParsedExpr, error) {
+	if cond == "" {
+		return nil, nil
+	}
+	expr, err := ParseFilter(cond)
+	if err != nil {
+		return nil, NewInfinityException(
+			int(ErrorCodeInvalidParameterValue),
+			fmt.Sprintf("Failed to parse %s: %v", label, err),
+		)
+	}
+	return expr, nil
+}
+
 // Delete deletes rows
 func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
 	if err := t.ensureConnected(); err != nil {
 		return nil, err
 	}
 
-	// Parse the condition if provided
-	var whereExpr *thriftapi.ParsedExpr
-	var err error
-	if cond != "" {
-		whereExpr, err = ParseFilter(cond)
-		if err != nil {
-			return nil, NewInfinityException(
-				int(ErrorCodeInvalidParameterValue),
-				fmt.Sprintf("Failed to parse delete condition: %v", err),
-			)
-		}
+	whereExpr, err := parseOptionalFilter(cond, "delete condition")
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -561,17 +558,9 @@ func (t *Table) Update(cond string, data map[string]interface{}) (interface{}, e
 		return nil, err
 	}
 
-	// Parse the condition if provided
-	var whereExpr *thriftapi.ParsedExpr
-	var err error
-	if cond != "" {
-		whereExpr, err = ParseFilter(cond)
-		if err != nil {
-			return nil, NewInfinityException(
-				int(ErrorCodeInvalidParameterValue),
-				fmt.Sprintf("Failed to parse update condition: %v", err),
-			)
-		}
+	whereExpr, err := parseOptionalFilter(cond, "update condition")
+	if err != nil {
+		return nil, err
 	}
 
 	// Build update expressions, in sorted column order.
@@ -932,18 +921,20 @@ func (t *Table) executeSelect() (*thriftapi.SelectResponse, error) {
 	return resp, nil
 }
 
+func (t *Table) resetQuery() {
+	if t.queryBuilder != nil {
+		t.queryBuilder.Reset()
+	}
+	t.err = nil
+}
+
 // ToResult executes query and returns result
 func (t *Table) ToResult() (interface{}, error) {
 	// Register the reset before the early returns: the `t.err != nil` path
 	// below returns the previous failure, and a reset registered after it
 	// never ran, so the Table stayed poisoned and the next legitimate query
 	// reported that old error (3069) too.
-	defer func() {
-		if t.queryBuilder != nil {
-			t.queryBuilder.Reset()
-		}
-		t.err = nil
-	}()
+	defer t.resetQuery()
 
 	if t.err != nil {
 		return nil, t.err
@@ -974,12 +965,7 @@ type DataFrame struct {
 func (t *Table) ToDataFrame() (*DataFrame, error) {
 	// Same as `ToResult`: the reset has to cover the early return that hands
 	// back a previous failure.
-	defer func() {
-		if t.queryBuilder != nil {
-			t.queryBuilder.Reset()
-		}
-		t.err = nil
-	}()
+	defer t.resetQuery()
 
 	if t.err != nil {
 		return nil, t.err

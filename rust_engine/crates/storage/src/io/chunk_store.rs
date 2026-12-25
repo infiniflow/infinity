@@ -298,6 +298,18 @@ impl PersistentChunkStore {
         Ok(())
     }
 
+    /// The local file is the cache the port enumerates; the object is what
+    /// survives a crash or a wiped cache. Both are written before the call
+    /// returns, so "published" and "durable" never disagree - and the lock
+    /// covers both halves, so two writers of one path cannot leave the cache
+    /// and the object holding different values.
+    fn write_locked(&self, path: &Path, bytes: &[u8], dedicated: bool) -> std::io::Result<()> {
+        let lock = self.path_lock(path);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::format::write_synced_direct(path, bytes)?;
+        self.publish(path, bytes, dedicated)
+    }
+
     /// Publishes `bytes` into an object, alone or as a part of the current one.
     fn publish(&self, path: &Path, bytes: &[u8], try_compose: bool) -> std::io::Result<()> {
         let Some(key) = self.key(path) else {
@@ -313,35 +325,37 @@ impl PersistentChunkStore {
         }
         let tmp = self.spool_path(path)?;
         crate::format::write_synced_direct(&tmp, bytes)?;
+        self.persist_and_apply(&key, &tmp, try_compose)
+    }
+
+    fn persist_and_apply(&self, key: &str, tmp: &Path, try_compose: bool) -> std::io::Result<()> {
         let result = self
             .manager
-            .persist_keyed(&key, &tmp, try_compose)
+            .persist_keyed(key, tmp, try_compose)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         self.manager
             .apply_write_result(&result)
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+
+    fn cleanup_and_apply(&self, key: &str) -> std::io::Result<()> {
+        let result = self
+            .manager
+            .cleanup_key(key)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        Ok(())
+        self.manager
+            .apply_write_result(&result)
+            .map_err(|error| std::io::Error::other(error.to_string()))
     }
 }
 
 impl ChunkStore for PersistentChunkStore {
     fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        // The local file is the cache the port enumerates; the object is what
-        // survives a crash or a wiped cache. Both are written before the call
-        // returns, so "published" and "durable" never disagree - and the lock
-        // covers both halves, so two writers of one path cannot leave the cache
-        // and the object holding different values.
-        let lock = self.path_lock(path);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::format::write_synced_direct(path, bytes)?;
-        self.publish(path, bytes, true)
+        self.write_locked(path, bytes, true)
     }
 
     fn write_dedicated(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        let lock = self.path_lock(path);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::format::write_synced_direct(path, bytes)?;
-        self.publish(path, bytes, false)
+        self.write_locked(path, bytes, false)
     }
 
     /// The streamed form writes the bytes **once**: into the local cache (the
@@ -368,13 +382,7 @@ impl ChunkStore for PersistentChunkStore {
         }
         let tmp = self.spool_path(path)?;
         std::fs::copy(path, &tmp)?;
-        let result = self
-            .manager
-            .persist_keyed(&key, &tmp, !dedicated)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        self.manager
-            .apply_write_result(&result)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.persist_and_apply(&key, &tmp, !dedicated)?;
         Ok(len)
     }
 
@@ -426,13 +434,7 @@ impl ChunkStore for PersistentChunkStore {
         // to find.
         remove_local_file(path)?;
         if let Some(key) = self.key(path) {
-            let result = self
-                .manager
-                .cleanup_key(&key)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            self.manager
-                .apply_write_result(&result)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            self.cleanup_and_apply(&key)?;
         }
         Ok(())
     }

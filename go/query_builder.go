@@ -1044,37 +1044,9 @@ func makeMatchTensorExpr(
 		}
 		tensorData = [][]float64{inner}
 	case [][][]float32:
-		// Flatten 3D tensor to 1D array
-		var totalLen int
-		for _, dim1 := range v {
-			for _, dim2 := range dim1 {
-				totalLen += len(dim2)
-			}
-		}
-		flattened := make([]float64, 0, totalLen)
-		for _, dim1 := range v {
-			for _, dim2 := range dim1 {
-				for _, val := range dim2 {
-					flattened = append(flattened, float64(val))
-				}
-			}
-		}
-		tensorData = [][]float64{flattened}
+		tensorData = [][]float64{flattenTensor3D(v)}
 	case [][][]float64:
-		// Flatten 3D tensor to 1D array
-		var totalLen int
-		for _, dim1 := range v {
-			for _, dim2 := range dim1 {
-				totalLen += len(dim2)
-			}
-		}
-		flattened := make([]float64, 0, totalLen)
-		for _, dim1 := range v {
-			for _, dim2 := range dim1 {
-				flattened = append(flattened, dim2...)
-			}
-		}
-		tensorData = [][]float64{flattened}
+		tensorData = [][]float64{flattenTensor3D(v)}
 	default:
 		tensorData = [][]float64{}
 	}
@@ -1139,4 +1111,21 @@ func makeMatchTensorExpr(
 	matchTensorExpr.FilterExpr = filterExpr
 
 	return matchTensorExpr
+}
+func flattenTensor3D[T ~float32 | ~float64](v [][][]T) []float64 {
+	totalLen := 0
+	for _, dim1 := range v {
+		for _, dim2 := range dim1 {
+			totalLen += len(dim2)
+		}
+	}
+	flattened := make([]float64, 0, totalLen)
+	for _, dim1 := range v {
+		for _, dim2 := range dim1 {
+			for _, val := range dim2 {
+				flattened = append(flattened, float64(val))
+			}
+		}
+	}
+	return flattened
 }

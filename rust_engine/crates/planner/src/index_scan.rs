@@ -39,8 +39,6 @@ use common::{Error, Result};
 use expression::{Expr, Value};
 use parser::CmpOp;
 
-use roaring::RoaringBitmap;
-
 use crate::regex_rewrite::{RegexIndexCatalog, RegexIndexRewrite};
 use crate::LogicalPlan;
 
@@ -337,20 +335,12 @@ impl FilterExpressionPushDownHelper {
 
     /// C++ `EncodeJsonInteger`.
     pub fn encode_json_integer(value: i64) -> String {
-        let sortable = (value as u64) ^ (1u64 << 63);
-        format!("{sortable:016X}")
+        common::json::encode_sortable_integer(value)
     }
 
     /// C++ `EncodeJsonDouble`.
     pub fn encode_json_double(value: f64) -> String {
-        let value = if value == 0.0 { 0.0 } else { value };
-        let bits = value.to_bits();
-        let sortable = if bits & (1u64 << 63) != 0 {
-            !bits
-        } else {
-            bits ^ (1u64 << 63)
-        };
-        format!("{sortable:016X}")
+        common::json::encode_sortable_double(value)
     }
 
     /// C++ `SimplifyCompareTypeAndValue` (`<` → `<= prev`, `>` → `>= next`).
@@ -698,6 +688,47 @@ fn json_equal_term(func_name: &str, path: &str, type_tag: &str, value: &Value) -
     }
 }
 
+fn json_bound_term(
+    func_name: &str,
+    path: &str,
+    type_tag: &str,
+    value: &Value,
+    compare_type: &mut FilterCompareType,
+    greater: bool,
+) -> String {
+    let term = match func_name {
+        "json_extract_int" => match value {
+            Value::Int(i) if greater && *i == i64::MAX || !greater && *i == i64::MIN => {
+                *compare_type = FilterCompareType::AlwaysFalse;
+                String::new()
+            }
+            Value::Int(i) => {
+                let moved = if greater { i + 1 } else { i - 1 };
+                format!(
+                    "{path}{type_tag}{}",
+                    FilterExpressionPushDownHelper::encode_json_integer(moved)
+                )
+            }
+            _ => String::new(),
+        },
+        "json_extract_double" => FilterExpressionPushDownHelper::json_number(value)
+            .map(|f| {
+                let moved = if greater { next_up(f) } else { next_down(f) };
+                format!(
+                    "{path}{type_tag}{}",
+                    FilterExpressionPushDownHelper::encode_json_double(moved)
+                )
+            })
+            .unwrap_or_default(),
+        "json_extract_string" if greater => {
+            format!("{path}{type_tag}{}\u{1}", value.to_slt_string())
+        }
+        "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
+        _ => String::new(),
+    };
+    term
+}
+
 fn json_greater_term(
     func_name: &str,
     path: &str,
@@ -705,33 +736,7 @@ fn json_greater_term(
     value: &Value,
     compare_type: &mut FilterCompareType,
 ) -> String {
-    match func_name {
-        "json_extract_int" => match value {
-            Value::Int(i) if *i == i64::MAX => {
-                *compare_type = FilterCompareType::AlwaysFalse;
-                String::new()
-            }
-            Value::Int(i) => {
-                format!(
-                    "{path}{type_tag}{}",
-                    FilterExpressionPushDownHelper::encode_json_integer(i + 1)
-                )
-            }
-            _ => String::new(),
-        },
-        "json_extract_double" => FilterExpressionPushDownHelper::json_number(value)
-            .map(|f| {
-                format!(
-                    "{path}{type_tag}{}",
-                    FilterExpressionPushDownHelper::encode_json_double(next_up(f))
-                )
-            })
-            .unwrap_or_default(),
-        "json_extract_string" => {
-            format!("{path}{type_tag}{}\u{1}", value.to_slt_string())
-        }
-        _ => String::new(),
-    }
+    json_bound_term(func_name, path, type_tag, value, compare_type, true)
 }
 
 fn json_less_term(
@@ -741,31 +746,7 @@ fn json_less_term(
     value: &Value,
     compare_type: &mut FilterCompareType,
 ) -> String {
-    match func_name {
-        "json_extract_int" => match value {
-            Value::Int(i) if *i == i64::MIN => {
-                *compare_type = FilterCompareType::AlwaysFalse;
-                String::new()
-            }
-            Value::Int(i) => {
-                format!(
-                    "{path}{type_tag}{}",
-                    FilterExpressionPushDownHelper::encode_json_integer(i - 1)
-                )
-            }
-            _ => String::new(),
-        },
-        "json_extract_double" => FilterExpressionPushDownHelper::json_number(value)
-            .map(|f| {
-                format!(
-                    "{path}{type_tag}{}",
-                    FilterExpressionPushDownHelper::encode_json_double(next_down(f))
-                )
-            })
-            .unwrap_or_default(),
-        "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-        _ => String::new(),
-    }
+    json_bound_term(func_name, path, type_tag, value, compare_type, false)
 }
 
 fn rewrite_compare(value: &mut Value, compare_type: &mut FilterCompareType, greater: bool) {
@@ -1218,94 +1199,7 @@ fn classify_compare(left: IndexScanInfo, right: IndexScanInfo, is_eq: bool) -> I
 // Bitmask
 // ---------------------------------------------------------------------------
 
-/// A row bitmask with the all-true fast path the C++ `Bitmask` carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bitmask {
-    count: u32,
-    all_true: bool,
-    values: RoaringBitmap,
-}
-
-impl Bitmask {
-    /// C++ `Bitmask(count)` (all true by default).
-    pub fn all_true(count: u32) -> Self {
-        Self {
-            count,
-            all_true: true,
-            values: RoaringBitmap::new(),
-        }
-    }
-
-    pub fn all_false(count: u32) -> Self {
-        Self {
-            count,
-            all_true: false,
-            values: RoaringBitmap::new(),
-        }
-    }
-
-    pub fn set_true(&mut self, row: u32) {
-        if row < self.count && !self.all_true {
-            self.values.insert(row);
-            if self.values.len() as u32 == self.count {
-                self.all_true = true;
-                self.values.clear();
-            }
-        }
-    }
-
-    pub fn set_all_false(&mut self) {
-        self.all_true = false;
-        self.values.clear();
-    }
-
-    pub fn is_true(&self, row: u32) -> bool {
-        row < self.count && (self.all_true || self.values.contains(row))
-    }
-
-    pub fn count_true(&self) -> u32 {
-        if self.all_true {
-            self.count
-        } else {
-            self.values.len() as u32
-        }
-    }
-
-    pub fn count_false(&self) -> u32 {
-        self.count - self.count_true()
-    }
-
-    pub fn is_all_true(&self) -> bool {
-        self.all_true
-    }
-
-    pub fn merge_and(&mut self, other: &Bitmask) {
-        if self.all_true {
-            *self = other.clone();
-            return;
-        }
-        if other.all_true {
-            return;
-        }
-        self.values &= &other.values;
-    }
-
-    pub fn merge_or(&mut self, other: &Bitmask) {
-        if other.all_true {
-            self.all_true = true;
-            self.values.clear();
-            return;
-        }
-        if self.all_true {
-            return;
-        }
-        self.values |= &other.values;
-        if self.values.len() as u32 == self.count {
-            self.all_true = true;
-            self.values.clear();
-        }
-    }
-}
+pub use common::bitmask::Bitmask;
 
 // ---------------------------------------------------------------------------
 // Evaluators
@@ -1446,6 +1340,11 @@ impl FulltextQuery {
     }
 }
 
+fn fulltext_index_of<'a>(ctx: &IndexEvalContext<'a>) -> Result<&'a dyn FulltextIndex> {
+    ctx.fulltext
+        .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))
+}
+
 /// C++ `IndexFilterEvaluatorFulltext`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFilterEvaluatorFulltext {
@@ -1510,9 +1409,7 @@ impl IndexFilterEvaluatorFulltext {
         ctx: &IndexEvalContext<'_>,
         reserve: impl Fn(usize) -> Result<()>,
     ) -> Result<Bitmask> {
-        let index = ctx
-            .fulltext
-            .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
+        let index = fulltext_index_of(ctx)?;
         self.evaluate_tree(&self.query_tree, index, ctx.row_count, &reserve)
     }
 
@@ -1761,9 +1658,7 @@ impl IndexFilterEvaluatorFulltextGroup {
         ctx: &IndexEvalContext<'_>,
         reserve: impl Fn(usize) -> Result<()>,
     ) -> Result<Bitmask> {
-        let index = ctx
-            .fulltext
-            .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
+        let index = fulltext_index_of(ctx)?;
         if self.can_union_masks() {
             return self.union_masks(ctx, &reserve);
         }
@@ -3165,18 +3060,13 @@ pub struct IndexScanPlan {
 
 /// The predicate directly above a `Scan` node, if the plan has one.
 pub fn scan_predicate_of(plan: &LogicalPlan) -> Option<Expr> {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => match &**input {
+    if let LogicalPlan::Filter { input, predicate } = plan {
+        return match &**input {
             LogicalPlan::Scan { .. } => Some(predicate.clone()),
             _ => scan_predicate_of(input),
-        },
-        LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => scan_predicate_of(input),
-        _ => None,
+        };
     }
+    plan.single_input().and_then(scan_predicate_of)
 }
 
 /// Drops the `filter_fulltext` conjunctions from a predicate.
@@ -3625,16 +3515,15 @@ fn collect_rough(plan: &LogicalPlan, catalog: &IndexCatalog, out: &mut Vec<Rough
             }
             collect_rough(input, catalog, out);
         }
-        LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => collect_rough(input, catalog, out),
         LogicalPlan::Join { left, right, .. } => {
             collect_rough(left, catalog, out);
             collect_rough(right, catalog, out);
         }
-        _ => {}
+        _ => {
+            if let Some(input) = plan.single_input() {
+                collect_rough(input, catalog, out);
+            }
+        }
     }
 }
 

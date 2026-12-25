@@ -796,14 +796,14 @@ impl RAGAnalyzer {
         let mut s = 0usize;
         while s < len {
             let mut e = s + 1;
-            let mut token = chars[s..e].iter().collect::<String>();
+            let mut token = char_span(&chars, s, e);
             while e < len && self.trie.has_prefix(key(&token).as_bytes()) {
                 e += 1;
-                token = chars[s..e].iter().collect();
+                token = char_span(&chars, s, e);
             }
             while e - 1 > s && self.trie.exact_match(key(&token).as_bytes()) == -1 {
                 e -= 1;
-                token = chars[s..e].iter().collect();
+                token = char_span(&chars, s, e);
             }
             let value = self.trie.exact_match(key(&token).as_bytes());
             res.push((token, if value != -1 { value } else { 0 }));
@@ -819,14 +819,14 @@ impl RAGAnalyzer {
         let mut s = chars.len() as i64 - 1;
         while s >= 0 {
             let e = s + 1;
-            let mut token = chars[s as usize..e as usize].iter().collect::<String>();
+            let mut token = char_span(&chars, s as usize, e as usize);
             while s > 0 && self.trie.has_prefix(rkey(&token).as_bytes()) {
                 s -= 1;
-                token = chars[s as usize..e as usize].iter().collect();
+                token = char_span(&chars, s as usize, e as usize);
             }
             while s + 1 < e && self.trie.exact_match(key(&token).as_bytes()) == -1 {
                 s += 1;
-                token = chars[s as usize..e as usize].iter().collect();
+                token = char_span(&chars, s as usize, e as usize);
             }
             let value = self.trie.exact_match(key(&token).as_bytes());
             res.push((token, if value != -1 { value } else { 0 }));
@@ -1649,18 +1649,23 @@ pub(crate) fn ends_with_pattern3(text: &str) -> bool {
 }
 
 pub(crate) fn join_tokens(tokens: &[(String, i32)], start: usize, end: usize) -> String {
-    tokens[start..end]
-        .iter()
-        .map(|(token, _)| token.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
+    join_span(tokens, start, end, " ")
 }
 
 /// C++: `Join(tokens, start, end, "")` — the DFS input must be the raw
 /// concatenation of the chosen span, not a space-joined string.
 pub(crate) fn concat_tokens(tokens: &[(String, i32)], start: usize, end: usize) -> String {
+    join_span(tokens, start, end, "")
+}
+
+fn char_span(chars: &[char], start: usize, end: usize) -> String {
+    chars[start..end].iter().collect()
+}
+
+fn join_span(tokens: &[(String, i32)], start: usize, end: usize, sep: &str) -> String {
     tokens[start..end]
         .iter()
         .map(|(token, _)| token.as_str())
-        .collect()
+        .collect::<Vec<_>>()
+        .join(sep)
 }

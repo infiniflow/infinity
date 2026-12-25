@@ -533,10 +533,7 @@ impl MecabEngine {
 
     /// C++ `MeCab::Tokenizer::open` over a plain dictionary directory.
     pub(crate) fn from_dir(dir: &Path) -> Result<Self, String> {
-        let read = |name: &str| -> Result<Vec<u8>, String> {
-            let path = dir.join(name);
-            std::fs::read(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))
-        };
+        let read = |name: &str| crate::read_resource_file(dir, name);
         Self::from_files(
             &read("sys.dic")?,
             &read("unk.dic")?,
@@ -872,30 +869,45 @@ impl JapaneseAnalyzer {
     /// token stream: spaces are filtered by `iterateNode`, alphabet runs are
     /// lower-cased, and stemming is never initialised for this family.
     pub fn analyze(&self, input: &str) -> Vec<Term> {
-        let mut terms = Vec::new();
-        let mut offset = 0u32;
-        for morpheme in self.engine.tokenize(input) {
-            let token = &input[morpheme.start..morpheme.start + morpheme.length];
-            if token.is_empty() || token.len() >= MAX_TUPLE_LENGTH || is_mecab_space(token) {
-                continue;
-            }
-            let text = if morpheme.posid == JAPANESE_ALPHA_POS {
-                token.to_ascii_lowercase()
-            } else {
-                token.to_string()
-            };
-            terms.push(Term {
-                text,
-                word_offset: offset,
-                char_offset: 0,
-                end_offset: 0,
-                is_index: true,
-                payload: 0,
-            });
-            offset += 1;
-        }
-        terms
+        let engine = self.engine.as_ref();
+        mecab_terms(
+            input,
+            engine,
+            |morpheme| morpheme.posid == JAPANESE_ALPHA_POS,
+            is_mecab_space,
+        )
     }
+}
+
+fn mecab_terms(
+    input: &str,
+    engine: &MecabEngine,
+    is_alpha: impl Fn(&MecabMorpheme) -> bool,
+    is_space: impl Fn(&str) -> bool,
+) -> Vec<Term> {
+    let mut terms = Vec::new();
+    let mut offset = 0u32;
+    for morpheme in engine.tokenize(input) {
+        let token = &input[morpheme.start..morpheme.start + morpheme.length];
+        if token.is_empty() || token.len() >= MAX_TUPLE_LENGTH || is_space(token) {
+            continue;
+        }
+        let text = if is_alpha(&morpheme) {
+            token.to_ascii_lowercase()
+        } else {
+            token.to_string()
+        };
+        terms.push(Term {
+            text,
+            word_offset: offset,
+            char_offset: 0,
+            end_offset: 0,
+            is_index: true,
+            payload: 0,
+        });
+        offset += 1;
+    }
+    terms
 }
 
 /// C++ `KoreanAnalyzer` (`korean_analyzer.cppm`) over `mecab/ko-dic`.
@@ -925,28 +937,12 @@ impl KoreanAnalyzer {
     }
 
     pub fn analyze(&self, input: &str) -> Vec<Term> {
-        let mut terms = Vec::new();
-        let mut offset = 0u32;
-        for morpheme in self.engine.tokenize(input) {
-            let token = &input[morpheme.start..morpheme.start + morpheme.length];
-            if token.is_empty() || token.len() >= MAX_TUPLE_LENGTH {
-                continue;
-            }
-            let text = if Self::is_alpha(&self.engine, &morpheme) {
-                token.to_ascii_lowercase()
-            } else {
-                token.to_string()
-            };
-            terms.push(Term {
-                text,
-                word_offset: offset,
-                char_offset: 0,
-                end_offset: 0,
-                is_index: true,
-                payload: 0,
-            });
-            offset += 1;
-        }
-        terms
+        let engine = self.engine.as_ref();
+        mecab_terms(
+            input,
+            engine,
+            |morpheme| KoreanAnalyzer::is_alpha(engine, morpheme),
+            |_| false,
+        )
     }
 }

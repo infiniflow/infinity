@@ -275,14 +275,14 @@ impl PostingBuffer {
 
     pub fn row_u32(&self, row: usize) -> &[u32] {
         match &self.rows[row].slots {
-            RowData::U32(v) => &v[..usize::from(self.size)],
+            RowData::U32(v) => v.get(..usize::from(self.size)).expect("row fits capacity"),
             RowData::U16(_) => panic!("row_u32 on a u16 row"),
         }
     }
 
     pub fn row_u16(&self, row: usize) -> &[u16] {
         match &self.rows[row].slots {
-            RowData::U16(v) => &v[..usize::from(self.size)],
+            RowData::U16(v) => v.get(..usize::from(self.size)).expect("row fits capacity"),
             RowData::U32(_) => panic!("row_u16 on a u32 row"),
         }
     }
@@ -606,8 +606,11 @@ impl ReaderState {
         }
     }
 
-    /// `PostingByteSliceReader::Decode<u32>`: `None` is the C++ `false`.
-    pub fn decode_u32(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u32>> {
+    fn decode_preamble(
+        &mut self,
+        slice: &PostingByteSlice,
+        count: usize,
+    ) -> Option<(usize, PostingField)> {
         if count == 0 {
             return None;
         }
@@ -615,7 +618,12 @@ impl ReaderState {
         if self.tell >= flush_len && !self.is_valid_posting_buffer(slice) {
             return None;
         }
-        let field = *slice.fields.get(self.location_cursor);
+        Some((flush_len, *slice.fields.get(self.location_cursor)))
+    }
+
+    /// `PostingByteSliceReader::Decode<u32>`: `None` is the C++ `false`.
+    pub fn decode_u32(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u32>> {
+        let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
             let buffer_size = slice.buffer_size();
             if buffer_size > count {
@@ -646,14 +654,7 @@ impl ReaderState {
 
     /// `PostingByteSliceReader::Decode<u16>`: `None` is the C++ `false`.
     pub fn decode_u16(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u16>> {
-        if count == 0 {
-            return None;
-        }
-        let flush_len = slice.flush_info.get_flush_length() as usize;
-        if self.tell >= flush_len && !self.is_valid_posting_buffer(slice) {
-            return None;
-        }
-        let field = *slice.fields.get(self.location_cursor);
+        let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
             let buffer_size = slice.buffer_size();
             if buffer_size > count {
@@ -807,8 +808,7 @@ impl SkipListWriter {
 
     /// `AddItem(u32 key, u32 value1, u32 value2)`: both counters delta-coded.
     pub fn add_item_3(&mut self, key: u32, value1: u32, value2: u32) {
-        Self::assert_increasing(self.last_key, key, "key", "last_key");
-        Self::assert_increasing(self.last_value1, value1, "value1", "last_value1");
+        self.assert_item_pair(key, value1, "key", "last_key", "value1", "last_value1");
         let last_key = delta_base(self.last_key);
         let last_value1 = delta_base(self.last_value1);
         self.slice.push_back_u32(0, key - last_key);
@@ -817,6 +817,19 @@ impl SkipListWriter {
         self.last_key = key;
         self.last_value1 = value1;
         self.after_add();
+    }
+
+    fn assert_item_pair(
+        &self,
+        key: u32,
+        value1: u32,
+        key_label: &str,
+        key_prev_label: &str,
+        value_label: &str,
+        value_prev_label: &str,
+    ) {
+        Self::assert_increasing(self.last_key, key, key_label, key_prev_label);
+        Self::assert_increasing(self.last_value1, value1, value_label, value_prev_label);
     }
 
     /// `AddItem(doc_id, total_tf, block_max_tf, block_max_percentage,
@@ -829,8 +842,14 @@ impl SkipListWriter {
         block_max_percentage: u16,
         item_size: u32,
     ) {
-        Self::assert_increasing(self.last_key, doc_id, "last_doc_id", "last_key");
-        Self::assert_increasing(self.last_value1, total_tf, "total_tf", "last_value1");
+        self.assert_item_pair(
+            doc_id,
+            total_tf,
+            "last_doc_id",
+            "last_key",
+            "total_tf",
+            "last_value1",
+        );
         let last_key = delta_base(self.last_key);
         let last_value1 = delta_base(self.last_value1);
         self.slice.push_back_u32(0, doc_id - last_key);
@@ -1174,20 +1193,26 @@ impl SkipListReader {
         None
     }
 
-    pub fn get_last_value_in_buffer(&self) -> u32 {
-        let mut last = self.current_offset;
-        for value in &self.offset_buffer[self.current_cursor..self.num_in_buffer] {
+    fn extend_last(base: u32, values: &[u32]) -> u32 {
+        let mut last = base;
+        for value in values {
             last = last.wrapping_add(*value);
         }
         last
     }
 
+    pub fn get_last_value_in_buffer(&self) -> u32 {
+        Self::extend_last(
+            self.current_offset,
+            &self.offset_buffer[self.current_cursor..self.num_in_buffer],
+        )
+    }
+
     pub fn get_last_key_in_buffer(&self) -> u32 {
-        let mut last = self.current_doc_id;
-        for value in &self.doc_id_buffer[self.current_cursor..self.num_in_buffer] {
-            last = last.wrapping_add(*value);
-        }
-        last
+        Self::extend_last(
+            self.current_doc_id,
+            &self.doc_id_buffer[self.current_cursor..self.num_in_buffer],
+        )
     }
 
     pub fn get_skipped_item_count(&self) -> i32 {
@@ -1211,10 +1236,7 @@ impl SkipListReader {
     }
 
     pub fn get_block_max_info(&self) -> (u32, u16) {
-        (
-            self.current_block_max_tf,
-            self.current_block_max_tf_percentage,
-        )
+        self.block_max_info()
     }
 }
 

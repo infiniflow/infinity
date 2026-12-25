@@ -31,40 +31,19 @@ func main() {
 	flag.Parse()
 
 	rows := *rowsFlag
-	conn, db, err := benchutil.ConnectDeadlineVerified(*hostFlag, *portFlag, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	conn, db := benchutil.ConnectOrFatal(*hostFlag, *portFlag, true)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	if _, err := db.DropTable("sec_maint", infinity.ConflictTypeIgnore); err != nil {
 		log.Fatalf("drop table: %v", err)
 	}
-	tbl, err := db.CreateTable("sec_maint", infinity.TableSchema{
-		{Name: "id", DataType: "int"},
-		{Name: "name", DataType: "varchar"},
-		{Name: "score", DataType: "double"},
-	}, infinity.ConflictTypeError)
+	tbl, err := db.CreateTable("sec_maint", benchutil.BenchRowSchema(), infinity.ConflictTypeError)
 	if err != nil {
 		log.Fatalf("create table: %v", err)
 	}
 
-	for base := 0; base < rows; base += batchSize {
-		end := base + batchSize
-		if end > rows {
-			end = rows
-		}
-		chunk := make([]map[string]interface{}, 0, end-base)
-		for i := base; i < end; i++ {
-			chunk = append(chunk, map[string]interface{}{
-				"id":    i,
-				"name":  fmt.Sprintf("n-%d", i),
-				"score": float64(i % 1000),
-			})
-		}
-		if _, err := tbl.Insert(chunk); err != nil {
-			log.Fatalf("insert: %v", err)
-		}
+	if err := benchutil.InsertBenchRows(tbl, 0, rows); err != nil {
+		log.Fatalf("insert: %v", err)
 	}
 	if err := conn.FlushData(); err != nil {
 		log.Fatalf("flush: %v", err)

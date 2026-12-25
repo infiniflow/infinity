@@ -400,7 +400,7 @@ fn describe_without_catalog(
     relations: &[Relation],
     parameter_type: &dyn Fn(usize) -> Option<Type>,
 ) -> Result<ResultColumn> {
-    describe_expression_context(expr, relations, parameter_type, &|query| {
+    let describe_subquery = |query: &ast::Query| {
         let select = query
             .body
             .as_select()
@@ -419,7 +419,13 @@ fn describe_without_catalog(
         column.origin = None;
         column.nullable = true;
         Ok(column)
-    })
+    };
+    let ctx = DescribeCtx {
+        relations,
+        parameter_type,
+        describe_subquery: &describe_subquery,
+    };
+    describe_expression_context(expr, &ctx)
 }
 
 pub fn describe_expression_with(
@@ -428,38 +434,39 @@ pub fn describe_expression_with(
     parameters: &[Type],
     describe_subquery: &dyn Fn(&ast::Query) -> Result<ResultColumn>,
 ) -> Result<ResultColumn> {
-    describe_expression_context(
-        expr,
+    let parameter_type = |index: usize| parameters.get(index).copied();
+    let ctx = DescribeCtx {
         relations,
-        &|index| parameters.get(index).copied(),
+        parameter_type: &parameter_type,
         describe_subquery,
-    )
+    };
+    describe_expression_context(expr, &ctx)
 }
 
-fn describe_expression_context(
-    expr: &ast::Expr,
-    relations: &[Relation],
-    parameter_type: &dyn Fn(usize) -> Option<Type>,
-    describe_subquery: &dyn Fn(&ast::Query) -> Result<ResultColumn>,
-) -> Result<ResultColumn> {
-    if let Some(column) =
-        describe_leaf_expression(expr, relations, parameter_type, describe_subquery)?
-    {
+struct DescribeCtx<'a> {
+    relations: &'a [Relation],
+    parameter_type: &'a dyn Fn(usize) -> Option<Type>,
+    describe_subquery: &'a dyn Fn(&ast::Query) -> Result<ResultColumn>,
+}
+
+fn describe_expression_context(expr: &ast::Expr, ctx: &DescribeCtx<'_>) -> Result<ResultColumn> {
+    if let Some(column) = describe_leaf_expression(expr, ctx)? {
         return Ok(column);
     }
-    describe_operator_expression(expr, relations, parameter_type, describe_subquery)
+    describe_operator_expression(expr, ctx)
 }
 
 fn describe_leaf_expression(
     expr: &ast::Expr,
-    relations: &[Relation],
-    parameter_type: &dyn Fn(usize) -> Option<Type>,
-    describe_subquery: &dyn Fn(&ast::Query) -> Result<ResultColumn>,
+    ctx: &DescribeCtx<'_>,
 ) -> Result<Option<ResultColumn>> {
     use ast::Expr;
-    let describe = |e: &ast::Expr| {
-        describe_expression_context(e, relations, parameter_type, describe_subquery)
-    };
+    let DescribeCtx {
+        relations,
+        parameter_type,
+        describe_subquery,
+    } = *ctx;
+    let describe = |e: &ast::Expr| describe_expression_context(e, ctx);
     let result = match expr {
         Expr::Subquery(query) => describe_subquery(query),
         Expr::Identifier(ident) => resolve_column(std::slice::from_ref(ident), relations),
@@ -501,16 +508,9 @@ fn describe_leaf_expression(
     result.map(Some)
 }
 
-fn describe_operator_expression(
-    expr: &ast::Expr,
-    relations: &[Relation],
-    parameter_type: &dyn Fn(usize) -> Option<Type>,
-    describe_subquery: &dyn Fn(&ast::Query) -> Result<ResultColumn>,
-) -> Result<ResultColumn> {
+fn describe_operator_expression(expr: &ast::Expr, ctx: &DescribeCtx<'_>) -> Result<ResultColumn> {
     use ast::Expr;
-    let describe = |e: &ast::Expr| {
-        describe_expression_context(e, relations, parameter_type, describe_subquery)
-    };
+    let describe = |e: &ast::Expr| describe_expression_context(e, ctx);
     match expr {
         Expr::Array(array) => describe_array_expr(array, &describe),
         Expr::Function(function) => describe_function_expr(function, &describe),

@@ -7288,20 +7288,20 @@ impl Engine {
         // `BoundSearch` inspection.
         let search_expr = build_search_expr(search.as_deref());
         // `SELECT sum(c1) AS s` names the output column `s`.
+        let req = planner::binder::SelectBindRequest {
+            items,
+            tables: &tables,
+            join: join.as_ref(),
+            where_pred: where_pred.as_ref(),
+            group_by: &group_by,
+            having: having.as_deref(),
+            order_by: &order_keys,
+            limit: limit_value,
+            offset: offset_value,
+            distinct: *distinct,
+        };
         let mut plan = planner::binder::QueryBinder::new()
-            .bind_select_with_search(
-                items,
-                &tables,
-                join.as_ref(),
-                where_pred.as_ref(),
-                &group_by,
-                having.as_deref(),
-                &order_keys,
-                limit_value,
-                offset_value,
-                *distinct,
-                search_expr.as_ref(),
-            )?
+            .bind_select_with_search(&req, search_expr.as_ref())?
             .plan;
         apply_select_aliases(&mut plan, aliases);
         let search_arg = search.as_deref().map(|s| (s.clone(), search_pred.clone()));

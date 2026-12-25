@@ -412,18 +412,23 @@ impl BindContext {
     /// the `Rc`/`Vec` fields are dropped with the context.
     pub fn destroy(&self) {}
 
-    pub fn add_left_child(&mut self, left_child: BindContext) -> Result<()> {
-        let left_child = Rc::new(left_child);
-        self.add_bind_context(&left_child)?;
-        self.left_child = Some(left_child);
+    fn add_child(&mut self, child: BindContext, left: bool) -> Result<()> {
+        let child = Rc::new(child);
+        self.add_bind_context(&child)?;
+        if left {
+            self.left_child = Some(child);
+        } else {
+            self.right_child = Some(child);
+        }
         Ok(())
     }
 
+    pub fn add_left_child(&mut self, left_child: BindContext) -> Result<()> {
+        self.add_child(left_child, true)
+    }
+
     pub fn add_right_child(&mut self, right_child: BindContext) -> Result<()> {
-        let right_child = Rc::new(right_child);
-        self.add_bind_context(&right_child)?;
-        self.right_child = Some(right_child);
-        Ok(())
+        self.add_child(right_child, false)
     }
 
     pub fn get_new_logical_node_id(&self) -> usize {
@@ -580,23 +585,29 @@ impl BindContext {
         Ok(())
     }
 
+    fn add_table_like_binding(
+        &mut self,
+        kind: BindingType,
+        name: &str,
+        table_index: usize,
+        column_names: Vec<String>,
+    ) {
+        self.add_binding(Binding::make(kind, name, table_index, column_names));
+        // A subquery or CTE also takes a table entry.
+        self.add_table_entry(name, table_index);
+    }
+
     pub fn add_subquery_binding(
         &mut self,
         name: &str,
         table_index: usize,
         column_names: Vec<String>,
     ) {
-        let binding = Binding::make(BindingType::Subquery, name, table_index, column_names);
-        self.add_binding(binding);
-        // Consider the subquery as the table.
-        self.add_table_entry(name, table_index);
+        self.add_table_like_binding(BindingType::Subquery, name, table_index, column_names);
     }
 
     pub fn add_cte_binding(&mut self, name: &str, table_index: usize, column_names: Vec<String>) {
-        let binding = Binding::make(BindingType::Cte, name, table_index, column_names);
-        self.add_binding(binding);
-        // Consider the CTE as the table.
-        self.add_table_entry(name, table_index);
+        self.add_table_like_binding(BindingType::Cte, name, table_index, column_names);
     }
 
     /// C++ `AddViewBinding`: the reference registers a view only as a binding —
@@ -613,9 +624,7 @@ impl BindContext {
         table_index: usize,
         column_names: Vec<String>,
     ) {
-        let binding = Binding::make(BindingType::Table, table_name, table_index, column_names);
-        self.add_binding(binding);
-        self.add_table_entry(table_name, table_index);
+        self.add_table_like_binding(BindingType::Table, table_name, table_index, column_names);
     }
 
     fn add_table_entry(&mut self, name: &str, table_index: usize) {

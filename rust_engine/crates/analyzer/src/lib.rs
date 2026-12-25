@@ -30,6 +30,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) fn read_resource_file(dir: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
+    let path = dir.join(name);
+    std::fs::read(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))
+}
+
 pub mod chinese;
 pub mod core;
 pub mod darts_build;

@@ -396,19 +396,20 @@ func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName 
 	return callThriftMethod("create database snapshot", c.client.CreateDatabaseSnapshot, req)
 }
 
-// RestoreDatabaseSnapshot restores a database from a snapshot
-func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (interface{}, error) {
+func (c *InfinityConnection) restoreSnapshot(snapshotName, scope, label string) (interface{}, error) {
 	if err := c.ensureConnected(); err != nil {
 		return nil, err
 	}
-
-	// Create request
 	req := thriftapi.NewRestoreSnapshotRequest()
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
-	req.Scope = "database"
+	req.Scope = scope
+	return callThriftMethod(label, c.client.RestoreSnapshot, req)
+}
 
-	return callThriftMethod("restore database snapshot", c.client.RestoreSnapshot, req)
+// RestoreDatabaseSnapshot restores a database from a snapshot
+func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (interface{}, error) {
+	return c.restoreSnapshot(snapshotName, "database", "restore database snapshot")
 }
 
 // CreateSystemSnapshot creates a system-wide snapshot
@@ -427,17 +428,7 @@ func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interfac
 
 // RestoreSystemSnapshot restores the system from a snapshot
 func (c *InfinityConnection) RestoreSystemSnapshot(snapshotName string) (interface{}, error) {
-	if err := c.ensureConnected(); err != nil {
-		return nil, err
-	}
-
-	// Create request
-	req := thriftapi.NewRestoreSnapshotRequest()
-	req.SessionID = c.GetSessionID()
-	req.SnapshotName = snapshotName
-	req.Scope = "system"
-
-	return callThriftMethod("restore system snapshot", c.client.RestoreSnapshot, req)
+	return c.restoreSnapshot(snapshotName, "system", "restore system snapshot")
 }
 
 // ListSnapshots lists all snapshots
@@ -481,28 +472,28 @@ func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, err
 	return callThriftMethod("drop snapshot", c.client.DropSnapshot, req)
 }
 
-// Cleanup performs cleanup operations
-func (c *InfinityConnection) Cleanup() (interface{}, error) {
+func (c *InfinityConnection) connectedNoop() (interface{}, error) {
 	if err := c.ensureConnected(); err != nil {
 		return nil, err
 	}
 	// TODO: Implement thrift call
 	return nil, nil
+}
+
+// Cleanup performs cleanup operations
+func (c *InfinityConnection) Cleanup() (interface{}, error) {
+	return c.connectedNoop()
 }
 
 // Optimize optimizes a table
 func (c *InfinityConnection) Optimize(dbName string, tableName string) (interface{}, error) {
-	if err := c.ensureConnected(); err != nil {
-		return nil, err
-	}
-	// TODO: Implement thrift call
-	return nil, nil
+	return c.connectedNoop()
 }
 
 // TestCommand executes a test command
 func (c *InfinityConnection) TestCommand(commandContent string) error {
-	if !c.isConnected {
-		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return err
 	}
 	// TODO: Implement thrift call
 	return nil
@@ -542,8 +533,8 @@ func (c *InfinityConnection) FlushData() error {
 
 // FlushCatalog flushes catalog to disk
 func (c *InfinityConnection) FlushCatalog() error {
-	if !c.isConnected {
-		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return err
 	}
 	// TODO: Implement thrift call
 	return nil

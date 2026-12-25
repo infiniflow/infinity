@@ -45,35 +45,62 @@ fn lane8(chunk: &[f32; LANES]) -> f32x8 {
     f32x8::from_array(*chunk)
 }
 
+/// Calls `op16` for each 16-lane block, then `op8` for the next 8 lanes,
+/// then `op` for the tail, reducing each stage into one scalar in order.
+#[inline(always)]
+fn fold_lanes(
+    a: &[f32],
+    b: &[f32],
+    identity: f32x16,
+    mut op16: impl FnMut(f32x16, f32x16, f32x16) -> f32x16,
+    mut op8: impl FnMut(f32x8, f32x8) -> f32x8,
+    mut op: impl FnMut(f32, f32) -> f32,
+) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (av16, at16) = a.as_chunks::<16>();
+    let (bv16, bt16) = b.as_chunks::<16>();
+    let mut acc16 = identity;
+    for (x, y) in av16.iter().zip(bv16) {
+        acc16 = op16(acc16, f32x16::from_array(*x), f32x16::from_array(*y));
+    }
+    let mut sum = acc16.reduce_sum();
+    let (av8, at) = at16.as_chunks::<8>();
+    let (bv8, bt) = bt16.as_chunks::<8>();
+    if let (Some(x), Some(y)) = (av8.first(), bv8.first()) {
+        sum += op8(lane8(x), lane8(y)).reduce_sum();
+    }
+    for (x, y) in at.iter().zip(bt) {
+        sum += op(*x, *y);
+    }
+    sum
+}
+
 /// Squared L2 distance, the reference's `F32L2` family.
 ///
 /// Uses `f32x16` (16 floats/iter: one AVX-512 `zmm` on Zen 4+, or two AVX2
 /// `ymm` accumulators on `x86-64-v3`) with an `f32x8` + scalar tail.
 #[inline]
 pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
-    let mut acc16 = f32x16::splat(0.0);
-    for (x, y) in av16.iter().zip(bv16) {
-        let diff = f32x16::from_array(*x) - f32x16::from_array(*y);
-        // `sum + diff * diff`, not `mul_add`: the reference commented the FMA
-        // out in `F32L2AVX512` and this keeps the same rounding.
-        acc16 += diff * diff;
-    }
-    let mut sum = acc16.reduce_sum();
-    let (av8, at) = at16.as_chunks::<8>();
-    let (bv8, bt) = bt16.as_chunks::<8>();
-    if let (Some(x), Some(y)) = (av8.first(), bv8.first()) {
-        let diff = lane8(x) - lane8(y);
-        sum += (diff * diff).reduce_sum();
-    }
-    for (x, y) in at.iter().zip(bt) {
-        let diff = x - y;
-        sum += diff * diff;
-    }
-    sum
+    fold_lanes(
+        a,
+        b,
+        f32x16::splat(0.0),
+        |acc, x, y| {
+            let diff = x - y;
+            // `sum + diff * diff`, not `mul_add`: the reference commented the FMA
+            // out in `F32L2AVX512` and this keeps the same rounding.
+            acc + diff * diff
+        },
+        |x, y| {
+            let diff = x - y;
+            diff * diff
+        },
+        |x, y| {
+            let diff = x - y;
+            diff * diff
+        },
+    )
 }
 
 /// [`l2_sq`] over a row that is still its little-endian `f32` bytes.
@@ -111,24 +138,14 @@ pub fn l2_sq_bytes(a: &[f32], b: &[u8]) -> f32 {
 /// Inner product, the reference's `F32IP` family.
 #[inline]
 pub fn ip(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
-    let mut acc16 = f32x16::splat(0.0);
-    for (x, y) in av16.iter().zip(bv16) {
-        acc16 += f32x16::from_array(*x) * f32x16::from_array(*y);
-    }
-    let mut sum = acc16.reduce_sum();
-    let (av8, at) = at16.as_chunks::<8>();
-    let (bv8, bt) = bt16.as_chunks::<8>();
-    if let (Some(x), Some(y)) = (av8.first(), bv8.first()) {
-        sum += (lane8(x) * lane8(y)).reduce_sum();
-    }
-    for (x, y) in at.iter().zip(bt) {
-        sum += x * y;
-    }
-    sum
+    fold_lanes(
+        a,
+        b,
+        f32x16::splat(0.0),
+        |acc, x, y| acc + x * y,
+        |x, y| x * y,
+        |x, y| x * y,
+    )
 }
 
 /// One centroid against four rows in a single pass.
@@ -172,7 +189,7 @@ pub fn ip_x4(rows: [&[f32]; 4], b: &[f32]) -> [f32; 4] {
 /// `(dot, |a|, |b|)` in one pass, the reference's `F32Cos*` (`F32CosAVX512`
 /// carries three accumulators through the same loop).
 #[inline]
-pub fn cos_parts(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+fn triple_dot(a: &[f32], b: &[f32]) -> [(f32, f32, f32); 2] {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let (av16, at16) = a.as_chunks::<16>();
@@ -186,22 +203,31 @@ pub fn cos_parts(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
         na16 += x * x;
         nb16 += y * y;
     }
-    let (mut dot, mut na, mut nb) = (dot16.reduce_sum(), na16.reduce_sum(), nb16.reduce_sum());
+    let mut scalars = (dot16.reduce_sum(), na16.reduce_sum(), nb16.reduce_sum());
     let (av8, at) = at16.as_chunks::<8>();
     let (bv8, bt) = bt16.as_chunks::<8>();
     if let (Some(xc), Some(yc)) = (av8.first(), bv8.first()) {
         let x = lane8(xc);
         let y = lane8(yc);
-        dot += (x * y).reduce_sum();
-        na += (x * x).reduce_sum();
-        nb += (y * y).reduce_sum();
+        scalars.0 += (x * y).reduce_sum();
+        scalars.1 += (x * x).reduce_sum();
+        scalars.2 += (y * y).reduce_sum();
     }
+    let mut tail = (0.0f32, 0.0f32, 0.0f32);
     for (x, y) in at.iter().zip(bt) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+        tail.0 += x * y;
+        tail.1 += x * x;
+        tail.2 += y * y;
     }
-    (dot, na, nb)
+    [scalars, tail]
+}
+
+/// `(dot, |a|, |b|)` in one pass, the reference's `F32Cos*` (`F32CosAVX512`
+/// carries three accumulators through the same loop).
+#[inline]
+pub fn cos_parts(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    let [s, t] = triple_dot(a, b);
+    (s.0 + t.0, s.1 + t.1, s.2 + t.2)
 }
 
 /// Cosine **similarity** (larger is closer), 0 when either vector is zero.

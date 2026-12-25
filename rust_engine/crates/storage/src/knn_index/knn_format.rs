@@ -468,20 +468,7 @@ pub fn decode_graph_region(
 ) -> Result<Vec<HnswGraphVertex>, FormatError> {
     let l0 = level0_stride(VERTEX_L0_SIZE, mmax0);
     let lx = levelx_stride(VERTEX_LX_SIZE, mmax);
-    if bytes.len() < 8 {
-        return Err(FormatError::Truncated {
-            need: 8,
-            got: bytes.len(),
-        });
-    }
-    let layer_sum = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-    let upper_at = 8 + vertex_count * l0;
-    if bytes.len() != upper_at + layer_sum as usize * lx {
-        return Err(FormatError::Truncated {
-            need: upper_at + layer_sum as usize * lx,
-            got: bytes.len(),
-        });
-    }
+    let (_, upper_at) = graph_region_bounds(bytes, vertex_count, l0, lx)?;
 
     let mut out = Vec::with_capacity(vertex_count);
     for v in 0..vertex_count {
@@ -556,15 +543,12 @@ impl GraphGeometry {
     }
 }
 
-/// Reads the geometry of a graph region, checking its length.
-pub fn graph_geometry(
+fn graph_region_bounds(
     bytes: &[u8],
     vertex_count: usize,
-    mmax0: u64,
-    mmax: u64,
-) -> Result<GraphGeometry, FormatError> {
-    let l0_stride = level0_stride(VERTEX_L0_SIZE, mmax0);
-    let lx_stride = levelx_stride(VERTEX_LX_SIZE, mmax);
+    l0_stride: usize,
+    lx_stride: usize,
+) -> Result<(u64, usize), FormatError> {
     if bytes.len() < 8 {
         return Err(FormatError::Truncated {
             need: 8,
@@ -579,6 +563,19 @@ pub fn graph_geometry(
             got: bytes.len(),
         });
     }
+    Ok((layer_sum, upper_at))
+}
+
+/// Reads the geometry of a graph region, checking its length.
+pub fn graph_geometry(
+    bytes: &[u8],
+    vertex_count: usize,
+    mmax0: u64,
+    mmax: u64,
+) -> Result<GraphGeometry, FormatError> {
+    let l0_stride = level0_stride(VERTEX_L0_SIZE, mmax0);
+    let lx_stride = levelx_stride(VERTEX_LX_SIZE, mmax);
+    let (_, upper_at) = graph_region_bounds(bytes, vertex_count, l0_stride, lx_stride)?;
     let max_layer = (0..vertex_count)
         .map(|v| {
             let at = 8 + v * l0_stride;
@@ -666,6 +663,13 @@ fn read_ivf_floats(bytes: &[u8], at: &mut usize, n: usize) -> Result<Vec<f32>, F
     Ok(out)
 }
 
+fn read_ivf_segment_offsets_u32(bytes: &[u8], at: &mut usize) -> Result<Vec<u32>, FormatError> {
+    let (offsets_at, n) = read_ivf_segment_offsets(bytes, at)?;
+    Ok((0..n)
+        .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
+        .collect())
+}
+
 fn read_ivf_segment_offsets(bytes: &[u8], at: &mut usize) -> Result<(usize, usize), FormatError> {
     if bytes.len() < *at + 4 {
         return Err(ivf_truncated(*at + 4, bytes.len()));
@@ -728,10 +732,8 @@ pub fn decode_ivf_plain_chunk(
 
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        let (offsets_at, n) = read_ivf_segment_offsets(bytes, &mut at)?;
-        let segment_offsets: Vec<u32> = (0..n)
-            .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
-            .collect();
+        let segment_offsets = read_ivf_segment_offsets_u32(bytes, &mut at)?;
+        let n = segment_offsets.len();
         let vec_len = n * header.dimension as usize * element_size;
         if bytes.len() < at + vec_len {
             return Err(ivf_truncated(at + vec_len, bytes.len()));
@@ -893,10 +895,8 @@ pub fn decode_ivf_sq_chunk(bytes: &[u8], sq_bits: u8) -> Result<IvfSqChunk, Form
     let per_vector = sq_bytes_per_vector(header.dimension, sq_bits);
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        let (offsets_at, n) = read_ivf_segment_offsets(bytes, &mut at)?;
-        let segment_offsets: Vec<u32> = (0..n)
-            .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
-            .collect();
+        let segment_offsets = read_ivf_segment_offsets_u32(bytes, &mut at)?;
+        let n = segment_offsets.len();
         if bytes.len() < at + n * per_vector + n * 4 {
             return Err(ivf_truncated(at + n * per_vector + n * 4, bytes.len()));
         }
@@ -1024,10 +1024,7 @@ pub fn decode_ivf_pq_chunk(
 
     let mut parts = Vec::with_capacity(header.centroid_count as usize);
     for _ in 0..header.centroid_count {
-        let (offsets_at, n) = read_ivf_segment_offsets(bytes, &mut at)?;
-        let segment_offsets: Vec<u32> = (0..n)
-            .map(|i| ivf_u32_at(bytes, offsets_at + i * 4))
-            .collect();
+        let segment_offsets = read_ivf_segment_offsets_u32(bytes, &mut at)?;
         if bytes.len() < at + 12 {
             return Err(ivf_truncated(at + 12, bytes.len()));
         }

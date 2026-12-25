@@ -140,6 +140,26 @@ pub fn escape_rfc(s: &str) -> String {
 }
 
 /// Parses a JSON document, returning `None` on malformed input.
+/// Sortable signed integer encoding for JSON index terms: signed order becomes
+/// lexicographic order over 16 uppercase hex digits.
+pub fn encode_sortable_integer(value: i64) -> String {
+    let sortable = (value as u64) ^ (1u64 << 63);
+    format!("{sortable:016X}")
+}
+
+/// Sortable IEEE-754 bits, 16 uppercase hex digits. `-0.0` is normalised to
+/// `0.0` first, so both spell the same term.
+pub fn encode_sortable_double(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    let bits = value.to_bits();
+    let sortable = if bits & (1u64 << 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    };
+    format!("{sortable:016X}")
+}
+
 pub fn parse(text: &str) -> Option<Json> {
     parse_document(text, usize::MAX, |_| Ok(())).expect("unmetered JSON accepts all allocations")
 }

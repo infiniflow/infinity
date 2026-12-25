@@ -11,25 +11,7 @@ import (
 )
 
 func insertBatches(tbl *infinity.Table, start, count int) error {
-	const batch = 2000
-	for base := start; base < start+count; base += batch {
-		end := base + batch
-		if end > start+count {
-			end = start + count
-		}
-		chunk := make([]map[string]interface{}, 0, end-base)
-		for i := base; i < end; i++ {
-			chunk = append(chunk, map[string]interface{}{
-				"id":    i,
-				"name":  fmt.Sprintf("n-%d", i),
-				"score": float64(i % 1000),
-			})
-		}
-		if _, err := tbl.Insert(chunk); err != nil {
-			return err
-		}
-	}
-	return nil
+	return benchutil.InsertBenchRows(tbl, start, count)
 }
 
 func timeit(label string, fn func() error) float64 {
@@ -54,20 +36,13 @@ func main() {
 	points := *pointsFlag
 	ranges := *rangesFlag
 
-	conn, db, err := benchutil.ConnectDeadlineVerified(*hostFlag, *portFlag, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	conn, db := benchutil.ConnectOrFatal(*hostFlag, *portFlag, true)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	if _, err := db.DropTable("sec_bench", infinity.ConflictTypeIgnore); err != nil {
 		log.Fatalf("drop table: %v", err)
 	}
-	tbl, err := db.CreateTable("sec_bench", infinity.TableSchema{
-		{Name: "id", DataType: "int"},
-		{Name: "name", DataType: "varchar"},
-		{Name: "score", DataType: "double"},
-	}, infinity.ConflictTypeError)
+	tbl, err := db.CreateTable("sec_bench", benchutil.BenchRowSchema(), infinity.ConflictTypeError)
 	if err != nil {
 		log.Fatalf("create table: %v", err)
 	}

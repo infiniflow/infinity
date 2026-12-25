@@ -67,6 +67,10 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Default for RcuMultiMap<K, V> {
 impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
     /// C++: `RcuMultiMap()`.
     pub fn new() -> Self {
+        Self::empty()
+    }
+
+    fn empty() -> Self {
         Self {
             read_map: RwLock::new(Arc::new(BTreeMap::new())),
             dirty_map: Mutex::new(BTreeMap::new()),
@@ -337,6 +341,10 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Default for RcuMap<K, V> {
 impl<K: Ord + Clone, V: Clone + PartialEq> RcuMap<K, V> {
     /// C++: `RcuMap()`.
     pub fn new() -> Self {
+        Self::empty()
+    }
+
+    fn empty() -> Self {
         Self {
             read_map: RwLock::new(Arc::new(BTreeMap::new())),
             dirty_map: Mutex::new(BTreeMap::new()),

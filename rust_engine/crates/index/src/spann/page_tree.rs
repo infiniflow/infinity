@@ -175,6 +175,28 @@ impl Page {
 }
 
 /// A tree whose pages live in a chunk and are loaded on demand.
+fn slack_map(ids: &[u64], slacks: &[f32]) -> std::collections::HashMap<u64, f32> {
+    ids.iter().copied().zip(slacks.iter().copied()).collect()
+}
+
+fn max_slack_of(group: &[(u64, &[f32])], slack_of: &std::collections::HashMap<u64, f32>) -> f32 {
+    group
+        .iter()
+        .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
+        .fold(0.0f32, f32::max)
+}
+
+fn split_plan(opts: &crate::spann::Options, len: usize, key: u64) -> (usize, u64) {
+    let target = opts.max_partition_size;
+    let groups_wanted = if len <= 2 * target {
+        2
+    } else {
+        len.div_ceil((target / 2).max(1)).clamp(2, FANOUT)
+    };
+    let seed = opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (groups_wanted, seed)
+}
+
 pub struct PageTree<'a> {
     dim: usize,
     opts: Options,
@@ -811,16 +833,9 @@ impl<'a> PageTree<'a> {
         if vectors.len() < 2 {
             return Ok(());
         }
-        let slack_of: std::collections::HashMap<u64, f32> =
-            ids.iter().copied().zip(slacks.iter().copied()).collect();
+        let slack_of = slack_map(&ids, &slacks);
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
-        let target = self.opts.max_partition_size;
-        let groups_wanted = if vectors.len() <= 2 * target {
-            2
-        } else {
-            vectors.len().div_ceil((target / 2).max(1)).clamp(2, FANOUT)
-        };
-        let seed = self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (groups_wanted, seed) = split_plan(&self.opts, vectors.len(), key);
         // The page keeps its centroid and becomes an interior node (I1), so one
         // child keeps that region: pin it (`pinLeftCentroid`) instead of letting
         // k-means++ reseed both sides.
@@ -874,10 +889,7 @@ impl<'a> PageTree<'a> {
         let mut created = Vec::new();
         for group in groups.iter().filter(|group| !group.is_empty()) {
             let child = self.alloc_key();
-            let slack = group
-                .iter()
-                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
-                .fold(0.0f32, f32::max);
+            let slack = max_slack_of(group, &slack_of);
             let page = self.make_leaf(group, slack);
             self.resident += page.bytes;
             self.pages.insert(child, page);
@@ -936,8 +948,7 @@ impl<'a> PageTree<'a> {
         if vectors.len() < 2 {
             return Ok(());
         }
-        let slack_of: std::collections::HashMap<u64, f32> =
-            ids.iter().copied().zip(slacks.iter().copied()).collect();
+        let slack_of = slack_map(&ids, &slacks);
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
         // The page keeps its key and moves to one half, so that half stays in its
         // region: pin the current centroid and find only the sibling's.
@@ -962,13 +973,8 @@ impl<'a> PageTree<'a> {
             return Ok(());
         }
         let sibling_key = self.alloc_key();
-        let slack = |half: &[(u64, &[f32])]| {
-            half.iter()
-                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
-                .fold(0.0f32, f32::max)
-        };
-        let kept = self.make_leaf(&halves[0], slack(&halves[0]));
-        let sibling = self.make_leaf(&halves[1], slack(&halves[1]));
+        let kept = self.make_leaf(&halves[0], max_slack_of(&halves[0], &slack_of));
+        let sibling = self.make_leaf(&halves[1], max_slack_of(&halves[1], &slack_of));
         self.pages.insert(key, kept);
         self.pages.insert(sibling_key, sibling);
         self.parents.insert(sibling_key, parent);

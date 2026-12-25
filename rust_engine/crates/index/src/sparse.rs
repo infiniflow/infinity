@@ -575,6 +575,24 @@ impl BlockFwd {
     /// codes can have hundreds of terms) merges the whole block once
     /// (O(Q + U)). Scanning every block term for an 8-term query dominated
     /// dense-code block scoring when pruning had to visit most blocks.
+    fn accumulate_term_postings(
+        &self,
+        block_id: usize,
+        ti: usize,
+        term_end: usize,
+        quant: BlockQuant,
+        q_score: f32,
+        scores: &mut [f32],
+    ) {
+        for p in self.post_range(block_id, ti, term_end) {
+            let offset = usize::from(self.offsets[p]);
+            if let Some(slot) = scores.get_mut(offset) {
+                let value = quant.base + quant.step * f32::from(self.q_at(p));
+                *slot += q_score * value;
+            }
+        }
+    }
+
     fn accumulate_block_scores(&self, block_id: usize, query: &[(u32, f32)], scores: &mut [f32]) {
         let range = self.block_term_range(block_id);
         let u = range.len();
@@ -588,13 +606,7 @@ impl BlockFwd {
                 let Ok(ti) = self.term_ids.binary_search_range(range.clone(), term) else {
                     continue;
                 };
-                for p in self.post_range(block_id, ti, term_end) {
-                    let offset = usize::from(self.offsets[p]);
-                    if let Some(slot) = scores.get_mut(offset) {
-                        let value = quant.base + quant.step * f32::from(self.q_at(p));
-                        *slot += q_score * value;
-                    }
-                }
+                self.accumulate_term_postings(block_id, ti, term_end, quant, q_score, scores);
             }
             return;
         }
@@ -609,13 +621,7 @@ impl BlockFwd {
             }
             if query[qi].0 == term {
                 let q_score = query[qi].1;
-                for p in self.post_range(block_id, ti, term_end) {
-                    let offset = usize::from(self.offsets[p]);
-                    if let Some(slot) = scores.get_mut(offset) {
-                        let value = quant.base + quant.step * f32::from(self.q_at(p));
-                        *slot += q_score * value;
-                    }
-                }
+                self.accumulate_term_postings(block_id, ti, term_end, quant, q_score, scores);
             }
         }
     }

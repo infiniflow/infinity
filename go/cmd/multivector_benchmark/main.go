@@ -63,10 +63,7 @@ func main() {
 	}
 	query := makeQuery()
 
-	conn, db, err := benchutil.ConnectDeadline(host, port, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	conn, db := benchutil.ConnectOrFatal(host, port, false)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	indexes := []struct {
@@ -126,15 +123,10 @@ func main() {
 		if _, err := tbl.Output([]string{"id"}).MatchTensor("mv", query, "float", 10, nil).ToResult(); err != nil {
 			log.Fatalf("warmup query %s: %v", idx.kind, err)
 		}
-		start = time.Now()
-		for i := 0; i < queries; i++ {
-			if _, err := tbl.Output([]string{"id"}).MatchTensor("mv", query, "float", 10, nil).ToResult(); err != nil {
-				log.Fatalf("query %s: %v", idx.kind, err)
-			}
-		}
-		elapsed := time.Since(start).Seconds()
-		fmt.Printf("INDEX %s query %.6f\n", idx.kind, elapsed/float64(queries))
-		fmt.Printf("INDEX %s query_total %.4f\n", idx.kind, elapsed)
+		benchutil.ReportQueries(idx.kind, queries, func(i int) error {
+			_, err := tbl.Output([]string{"id"}).MatchTensor("mv", query, "float", 10, nil).ToResult()
+			return err
+		})
 
 		_, _ = db.DropTable(table, infinity.ConflictTypeIgnore)
 	}

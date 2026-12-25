@@ -218,13 +218,19 @@ fn add_scalar_term(value: &Value, path: &str, terms: &mut Vec<FlattenedTerm>) {
         Value::String(text) => format!("{path}:s:{text}"),
         Value::Number(number) => {
             if let Some(integer) = number.as_i64() {
-                format!("{path}:i:{}", encode_integer(integer))
+                format!(
+                    "{path}:i:{}",
+                    common::json::encode_sortable_integer(integer)
+                )
             } else if let Some(integer) = number.as_u64() {
                 // A JSON integer above `i64::MAX` is still an `:i:` term in the
                 // reference (`is_number_unsigned`, cast to `int64_t`).
-                format!("{path}:i:{}", encode_integer(integer as i64))
+                format!(
+                    "{path}:i:{}",
+                    common::json::encode_sortable_integer(integer as i64)
+                )
             } else if let Some(double) = number.as_f64() {
-                format!("{path}:d:{}", encode_double(double))
+                format!("{path}:d:{}", common::json::encode_sortable_double(double))
             } else {
                 return;
             }
@@ -254,35 +260,32 @@ fn add_numeric_alias(value: &Value, path: &str, terms: &mut Vec<FlattenedTerm>) 
         .or_else(|| number.as_u64().map(|u| u as i64))
     {
         terms.push(FlattenedTerm {
-            term: format!("{path}:d:{}", encode_double(integer as f64)),
+            term: format!(
+                "{path}:d:{}",
+                common::json::encode_sortable_double(integer as f64)
+            ),
         });
     } else if let Some(double) = number.as_f64() {
         // `2^53` is the largest magnitude an `i64` holds exactly as an `f64`.
         if double.is_finite() && double.fract() == 0.0 && double.abs() <= 9_007_199_254_740_992.0 {
             terms.push(FlattenedTerm {
-                term: format!("{path}:i:{}", encode_integer(double as i64)),
+                term: format!(
+                    "{path}:i:{}",
+                    common::json::encode_sortable_integer(double as i64)
+                ),
             });
         }
     }
 }
 
-/// `std::bit_cast<uint64_t>(value) ^ (1 << 63)`, printed as 16 uppercase hex
-/// digits: signed order becomes lexicographic order.
+#[cfg(test)]
 fn encode_integer(value: i64) -> String {
-    format!("{:016X}", (value as u64) ^ (1u64 << 63))
+    common::json::encode_sortable_integer(value)
 }
 
-/// Sortable IEEE-754 bits, 16 uppercase hex digits. `-0.0` is normalised to
-/// `0.0` first, so both spell the same term.
+#[cfg(test)]
 fn encode_double(value: f64) -> String {
-    let value = if value == 0.0 { 0.0 } else { value };
-    let bits = value.to_bits();
-    let sortable = if bits & (1u64 << 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    };
-    format!("{sortable:016X}")
+    common::json::encode_sortable_double(value)
 }
 
 #[cfg(test)]

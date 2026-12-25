@@ -128,11 +128,15 @@ fn obj(entries: Vec<(String, Json)>) -> Json {
 
 /// The `type_info` of an embedding/tensor/… column:
 /// `{"dimension": <int>, "embedding_type": <int>}` (`data_type.cpp:459-463`).
-pub fn embedding_type_info(embedding_type: i64, dimension: i64) -> Json {
+fn int_pair_obj(k1: &str, v1: i64, k2: &str, v2: i64) -> Json {
     obj(vec![
-        ("dimension".to_string(), Json::Int(dimension)),
-        ("embedding_type".to_string(), Json::Int(embedding_type)),
+        (k1.to_string(), Json::Int(v1)),
+        (k2.to_string(), Json::Int(v2)),
     ])
+}
+
+pub fn embedding_type_info(embedding_type: i64, dimension: i64) -> Json {
+    int_pair_obj("dimension", dimension, "embedding_type", embedding_type)
 }
 
 /// The `type_info` of a `MULTIVECTOR` column. The reference keys are the same
@@ -182,10 +186,7 @@ pub fn multivector_type_info(
 
 /// The `type_info` of a decimal column: `{"precision": <int>, "scale": <int>}`.
 pub fn decimal_type_info(precision: i64, scale: i64) -> Json {
-    obj(vec![
-        ("precision".to_string(), Json::Int(precision)),
-        ("scale".to_string(), Json::Int(scale)),
-    ])
+    int_pair_obj("precision", precision, "scale", scale)
 }
 
 /// The `type_info` of an array column: the **element's** `DataType` object
@@ -1034,11 +1035,7 @@ impl IndexDefValue {
             table_name,
             column,
             metric,
-            IvfCentroid {
-                num_ratio: 1.0,
-                min_points: 32,
-                max_points: 256,
-            },
+            IvfCentroid::default(),
             ivf_storage::PLAIN,
             plain_storage_data_type,
             0,

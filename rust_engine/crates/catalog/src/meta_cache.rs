@@ -240,6 +240,16 @@ impl CacheItem {
     }
 }
 
+fn version_at<T>(
+    map: &HashMap<String, BTreeMap<u64, Arc<T>>>,
+    name: &str,
+    begin_ts: u64,
+) -> Option<Arc<T>> {
+    map.get(name)
+        .and_then(|versions| versions.range(..begin_ts).next_back())
+        .map(|(_, c)| Arc::clone(c))
+}
+
 fn db_name_key(name: &str) -> String {
     format!("db|{name}")
 }
@@ -415,10 +425,7 @@ impl MetaCache {
     }
 
     fn db_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaDbCache>> {
-        self.dbs
-            .get(name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone())
+        version_at(&self.dbs, name, begin_ts)
     }
 
     /// C++ `MetaCache::GetTable`.
@@ -439,10 +446,7 @@ impl MetaCache {
     }
 
     fn table_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaTableCache>> {
-        self.tables
-            .get(name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone())
+        version_at(&self.tables, name, begin_ts)
     }
 
     /// C++ `MetaCache::GetIndex`.
@@ -464,10 +468,7 @@ impl MetaCache {
     }
 
     fn index_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaIndexCache>> {
-        self.indexes
-            .get(name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone())
+        version_at(&self.indexes, name, begin_ts)
     }
 
     /// C++ `MetaCache::EraseAndCommitKV`: drop the map entries but leave the

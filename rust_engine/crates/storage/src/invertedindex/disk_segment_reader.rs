@@ -849,18 +849,22 @@ impl SegmentIndexReader {
         Ok(self.pos.get(start..end))
     }
 
+    fn posting_slice_of(&self, meta: &TermMeta) -> Result<&[u8], FormatError> {
+        let start = meta.doc_start as usize;
+        let end = meta.pos_end as usize;
+        self.pos.get(start..end).ok_or(FormatError::Truncated {
+            need: end,
+            got: self.pos.len(),
+        })
+    }
+
     /// Decodes one term's posting list into `(row id, term frequency)` pairs,
     /// ascending by row id, with `base_row_id` added back.
     pub fn postings(&self, term: &str) -> Result<Vec<(u64, u32)>, FormatError> {
         let Some(meta) = self.lookup(term)? else {
             return Ok(Vec::new());
         };
-        let start = meta.doc_start as usize;
-        let end = meta.pos_end as usize;
-        let slice = self.pos.get(start..end).ok_or(FormatError::Truncated {
-            need: end,
-            got: self.pos.len(),
-        })?;
+        let slice = self.posting_slice_of(&meta)?;
         let (framed, _) = TermPostings::decode(slice)?;
         let df = meta.doc_freq as usize;
         let mut docs: Vec<u32> = Vec::with_capacity(df);
@@ -900,12 +904,7 @@ impl SegmentIndexReader {
         let Some(meta) = self.lookup(term)? else {
             return Ok(Vec::new());
         };
-        let start = meta.doc_start as usize;
-        let end = meta.pos_end as usize;
-        let slice = self.pos.get(start..end).ok_or(FormatError::Truncated {
-            need: end,
-            got: self.pos.len(),
-        })?;
+        let slice = self.posting_slice_of(&meta)?;
         let (framed, _) = TermPostings::decode(slice)?;
         let mut off = 0usize;
         let mut left = meta.doc_freq as usize;
@@ -943,12 +942,7 @@ impl SegmentIndexReader {
         let Some(meta) = self.lookup(term)? else {
             return Ok(None);
         };
-        let start = meta.doc_start as usize;
-        let end = meta.pos_end as usize;
-        let slice = self.pos.get(start..end).ok_or(FormatError::Truncated {
-            need: end,
-            got: self.pos.len(),
-        })?;
+        let slice = self.posting_slice_of(&meta)?;
         // Framing: `VInt doc_skip_len, VInt doc_list_len, doc_skip, doc_list, …`
         let (doc_skip_len, n1) = crate::invertedindex::format::read_vint(slice)?;
         let (doc_list_len, n2) = crate::invertedindex::format::read_vint(&slice[n1..])?;
@@ -1089,15 +1083,10 @@ impl SegmentIndexReader {
         };
         // `pos_end == pos_start` is a slice with no position half at all, which
         // the reference writes when `of_position_list` is off.
-        let start = meta.doc_start as usize;
-        let end = meta.pos_end as usize;
-        if end <= start {
+        if meta.pos_end <= meta.doc_start {
             return Ok(None);
         }
-        let slice = self.pos.get(start..end).ok_or(FormatError::Truncated {
-            need: end,
-            got: self.pos.len(),
-        })?;
+        let slice = self.posting_slice_of(&meta)?;
         let (framed, _) = TermPostings::decode(slice)?;
         if framed.pos_list.is_empty() {
             return Ok(None);
@@ -1206,6 +1195,27 @@ pub struct TermDocCursor<'a> {
 }
 
 impl<'a> TermDocCursor<'a> {
+    fn reset_at_skip(
+        &mut self,
+        hit: &crate::invertedindex::format::SkipToResult,
+        blocks: usize,
+        prev_ttf: u32,
+    ) {
+        self.skiplist_at = Some(hit.doc_id);
+        self.off = hit.offset as usize;
+        self.last_ordinal = hit.prev_doc_id;
+        self.left = self.df.saturating_sub(blocks * POSTING_MINI_BLOCK);
+        self.rows.clear();
+        self.tfs.clear();
+        self.ordinals.clear();
+        self.tf_payload = None;
+        self.tfs_decoded = false;
+        self.at = 0;
+        if self.track_positions {
+            self.seek_positions(prev_ttf);
+        }
+    }
+
     /// Disables position stream decoding across block boundaries (for queries
     /// that never call `positions()`).
     pub fn disable_positions(&mut self) {
@@ -1407,22 +1417,7 @@ impl<'a> TermDocCursor<'a> {
         let prev_ttf = skiplist.get_prev_ttf();
         let (max_tf, pct) = skiplist.block_max_info();
         self.block_max = (max_tf > 0 && pct > 0).then_some((max_tf, pct));
-        self.skiplist_at = Some(hit.doc_id);
-        self.off = hit.offset as usize;
-        self.last_ordinal = hit.prev_doc_id;
-        self.left = self.df.saturating_sub(blocks * POSTING_MINI_BLOCK);
-        self.rows.clear();
-        self.tfs.clear();
-        self.ordinals.clear();
-        self.tf_payload = None;
-        self.tfs_decoded = false;
-        self.at = 0;
-        // Land the position stream on the occurrence the hop skipped so the
-        // decode that follows starts from the right record; a list without
-        // positions ignores it.
-        if self.track_positions {
-            self.seek_positions(prev_ttf);
-        }
+        self.reset_at_skip(&hit, blocks, prev_ttf);
         Some(true)
     }
 
@@ -1722,24 +1717,7 @@ impl<'a> TermDocCursor<'a> {
         // "blocks already passed", which is what the remaining count needs.
         let blocks = skiplist.get_skipped_item_count().max(0) as usize;
         let prev_ttf = skiplist.get_prev_ttf();
-        self.skiplist_at = Some(hit.doc_id);
-        // `offset` is where the hit's block starts (the previous block's end) and
-        // its first doc id delta is relative to `prev_doc_id`.
-        self.off = hit.offset as usize;
-        self.last_ordinal = hit.prev_doc_id;
-        self.left = self.df.saturating_sub(blocks * POSTING_MINI_BLOCK);
-        self.rows.clear();
-        self.tfs.clear();
-        self.ordinals.clear();
-        self.tf_payload = None;
-        self.tfs_decoded = false;
-        self.at = 0;
-        // The doc skip list already counted the occurrences the hop skipped; the
-        // position skip list turns that count into a record offset, so only the
-        // landed record's prefix is dropped (one record, not the whole prefix).
-        if self.track_positions {
-            self.seek_positions(prev_ttf);
-        }
+        self.reset_at_skip(&hit, blocks, prev_ttf);
         self.fill()
     }
 

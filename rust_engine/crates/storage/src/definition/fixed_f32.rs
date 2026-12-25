@@ -29,13 +29,31 @@
 /// so the borrow is the normal path; the check exists because a misaligned read
 /// would be undefined behaviour rather than a slow one.
 pub fn fixed_f32_slot(body_data: &[u8], slot: usize, dim: usize) -> Option<&[f32]> {
-    let width = dim.checked_mul(std::mem::size_of::<f32>())?;
-    let at = slot.checked_mul(width)?;
-    let bytes = body_data.get(at..at.checked_add(width)?)?;
+    let bytes = f32_slot_bytes(body_data, slot, dim)?;
     // `bytemuck` does the alignment and size checks the hand-written version
     // did, and returns `None` for either rather than relying on the caller to
     // have established them.
     bytemuck::try_cast_slice(bytes).ok()
+}
+
+fn f32_slot_bytes(body_data: &[u8], slot: usize, dim: usize) -> Option<&[u8]> {
+    let width = dim.checked_mul(std::mem::size_of::<f32>())?;
+    let at = slot.checked_mul(width)?;
+    body_data.get(at..at.checked_add(width)?)
+}
+
+fn tensor_row_bytes(outline: &[u8], offset: usize, count: usize, dim: usize) -> Option<&[u8]> {
+    let width = dim.checked_mul(std::mem::size_of::<f32>())?;
+    let end = offset.checked_add(count.checked_mul(width)?)?;
+    outline.get(offset..end)
+}
+
+fn decode_f32_row(row: &[u8]) -> Vec<f32> {
+    row.as_chunks::<{ std::mem::size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
 }
 
 /// One `TENSOR`/`MULTIVECTOR` row's tokens, borrowed from the column's outline
@@ -55,9 +73,7 @@ pub fn tensor_rows_f32(
     count: usize,
     dim: usize,
 ) -> Option<Vec<&[f32]>> {
-    let width = dim.checked_mul(std::mem::size_of::<f32>())?;
-    let end = offset.checked_add(count.checked_mul(width)?)?;
-    let bytes = outline.get(offset..end)?;
+    let bytes = tensor_row_bytes(outline, offset, count, dim)?;
     // One cast for the whole region; each row is then a sub-slice of it, so the
     // alignment that `bytemuck` checked covers every row too.
     let flat: &[f32] = bytemuck::try_cast_slice(bytes).ok()?;
@@ -72,35 +88,14 @@ pub fn copy_tensor_rows(
     dim: usize,
 ) -> Option<Vec<Vec<f32>>> {
     let width = dim.checked_mul(std::mem::size_of::<f32>())?;
-    let end = offset.checked_add(count.checked_mul(width)?)?;
-    let bytes = outline.get(offset..end)?;
-    Some(
-        bytes
-            .chunks_exact(width)
-            .map(|row| {
-                row.as_chunks::<{ std::mem::size_of::<f32>() }>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect()
-            })
-            .collect(),
-    )
+    let bytes = tensor_row_bytes(outline, offset, count, dim)?;
+    Some(bytes.chunks_exact(width).map(decode_f32_row).collect())
 }
 
 /// [`fixed_f32_slot`]'s fallback: the slot decoded into owned `f32`s.
 pub fn copy_f32_slot(body_data: &[u8], slot: usize, dim: usize) -> Option<Vec<f32>> {
-    let width = dim.checked_mul(std::mem::size_of::<f32>())?;
-    let at = slot.checked_mul(width)?;
-    let bytes = body_data.get(at..at.checked_add(width)?)?;
-    Some(
-        bytes
-            .as_chunks::<{ std::mem::size_of::<f32>() }>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-    )
+    let bytes = f32_slot_bytes(body_data, slot, dim)?;
+    Some(decode_f32_row(bytes))
 }
 
 #[cfg(test)]

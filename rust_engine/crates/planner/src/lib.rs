@@ -174,6 +174,33 @@ pub enum LogicalPlan {
     },
 }
 
+impl LogicalPlan {
+    /// The single child of a unary node (`Filter`, `Projection`, ...).
+    pub fn single_input(&self) -> Option<&LogicalPlan> {
+        match self {
+            Self::Filter { input, .. }
+            | Self::Projection { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Offset { input, .. } => Some(input),
+            _ => None,
+        }
+    }
+
+    pub fn single_input_mut(&mut self) -> Option<&mut LogicalPlan> {
+        match self {
+            Self::Filter { input, .. }
+            | Self::Projection { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Offset { input, .. } => Some(input),
+            _ => None,
+        }
+    }
+}
+
 /// Concatenated schema of all tables in a FROM/JOIN.
 pub fn combined_schema(tables: &[(String, Vec<String>)]) -> Vec<String> {
     tables
@@ -295,46 +322,36 @@ pub fn fulltext_index_option(options: &str) -> Option<&str> {
     })
 }
 
-fn with_fulltext_index_option(options: &str, index: &str) -> String {
+fn with_fulltext_option(options: &str, key_name: &str, value: Option<String>) -> String {
     let kept: Vec<&str> = options
         .split(';')
         .filter(|part| !part.trim().is_empty())
         .filter(|part| {
             !part
                 .split_once('=')
-                .map(|(key, _)| key.trim().eq_ignore_ascii_case("index"))
+                .map(|(key, _)| key.trim().eq_ignore_ascii_case(key_name))
                 .unwrap_or(false)
         })
         .collect();
     let mut out = kept.join(";");
-    if !out.is_empty() {
-        out.push(';');
-    }
-    out.push_str("index=");
-    out.push_str(index);
-    out
-}
-
-fn with_fulltext_boost_option(options: &str, boost: f32) -> String {
-    let kept: Vec<&str> = options
-        .split(';')
-        .filter(|part| !part.trim().is_empty())
-        .filter(|part| {
-            !part
-                .split_once('=')
-                .map(|(key, _)| key.trim().eq_ignore_ascii_case("boost"))
-                .unwrap_or(false)
-        })
-        .collect();
-    let mut out = kept.join(";");
-    if boost != 1.0 {
+    if let Some(value) = value {
         if !out.is_empty() {
             out.push(';');
         }
-        out.push_str("boost=");
-        out.push_str(&boost.to_string());
+        out.push_str(key_name);
+        out.push('=');
+        out.push_str(&value);
     }
     out
+}
+
+fn with_fulltext_index_option(options: &str, index: &str) -> String {
+    with_fulltext_option(options, "index", Some(index.to_string()))
+}
+
+fn with_fulltext_boost_option(options: &str, boost: f32) -> String {
+    let value = (boost != 1.0).then(|| boost.to_string());
+    with_fulltext_option(options, "boost", value)
 }
 
 fn fulltext_has_positive_threshold(options: &str) -> bool {
@@ -716,40 +733,6 @@ fn agg_key(func: AggFunc, args: &[String], distinct: bool) -> String {
     format!("{}|{distinct}", agg_label(func, args))
 }
 
-/// Registers the aggregates a HAVING predicate names, so a filter that is the
-/// only place an aggregate appears (`HAVING COUNT(*) > 1`) can resolve it.
-fn gather_having_aggs(
-    p: &Predicate,
-    scope: &ColumnScope<'_>,
-    pre_pos: &std::collections::HashMap<String, usize>,
-    base_cols: usize,
-    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
-    index: &mut std::collections::HashMap<String, usize>,
-    base: usize,
-) -> Result<()> {
-    match p {
-        Predicate::Cmp(a, _, b) | Predicate::Like(a, b, _, _) => {
-            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
-        }
-        Predicate::Bool(a, _, b) => {
-            gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?;
-            gather_having_aggs(b, scope, pre_pos, base_cols, aggs, index, base)?;
-        }
-        Predicate::Not(a) => gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?,
-        Predicate::IsTrue(e) | Predicate::IsNull(e, _) => {
-            gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?
-        }
-        Predicate::In(e, list, _) => {
-            gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?;
-            for v in list {
-                gather_agg(v, scope, pre_pos, base_cols, aggs, index, base)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Records the computed arguments of every aggregate inside `e` so they can be
 /// projected before the aggregate is evaluated.
 fn collect_agg_pre_exprs(
@@ -831,130 +814,137 @@ fn expr_has_agg(e: &ExprAst) -> bool {
     }
 }
 
-/// Registers every aggregate found in `e` (recursively) into `aggs`/`index`.
-fn gather_agg(
-    e: &ExprAst,
-    scope: &ColumnScope<'_>,
-    pre_pos: &std::collections::HashMap<String, usize>,
+struct AggGather<'a> {
+    scope: &'a ColumnScope<'a>,
+    pre_pos: &'a std::collections::HashMap<String, usize>,
     base_cols: usize,
-    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
-    index: &mut std::collections::HashMap<String, usize>,
+    aggs: &'a mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    index: &'a mut std::collections::HashMap<String, usize>,
     base: usize,
-) -> Result<()> {
-    match e {
-        // An aggregate node carries its own DISTINCT and argument expressions,
-        // so `SUM(DISTINCT c1) + 0` registers the same aggregate as a bare
-        // `SUM(DISTINCT c1)` — the flattening that used to happen here lost
-        // both and made the two disagree.
-        ExprAst::Agg {
-            func,
-            args,
-            distinct,
-            star,
-        } => gather_agg_node(
-            *func, args, *distinct, *star, scope, pre_pos, base_cols, aggs, index, base,
-        )?,
-        ExprAst::Func { name, args } => {
-            gather_func_agg(name, args, scope, pre_pos, base_cols, aggs, index, base)?
-        }
-        ExprAst::Binary(a, _, b)
-        | ExprAst::Cmp(a, _, b)
-        | ExprAst::And(a, b)
-        | ExprAst::Or(a, b) => {
-            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
-        }
-        ExprAst::Not(a) => gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?,
-        _ => {}
-    }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn gather_agg_node(
-    func: AggFunc,
-    args: &[ExprAst],
-    distinct: bool,
-    star: bool,
-    scope: &ColumnScope<'_>,
-    pre_pos: &std::collections::HashMap<String, usize>,
-    base_cols: usize,
-    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
-    index: &mut std::collections::HashMap<String, usize>,
-    base: usize,
-) -> Result<()> {
-    if star {
-        let label = agg_label(func, &[]);
-        let key = agg_key(func, &[], distinct);
-        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-            slot.insert(base + aggs.len());
-            aggs.push((func, Vec::new(), distinct, label));
+impl AggGather<'_> {
+    /// Registers the aggregates a HAVING predicate names, so a filter that is
+    /// the only place an aggregate appears (`HAVING COUNT(*) > 1`) can resolve
+    /// it.
+    fn gather_having(&mut self, p: &Predicate) -> Result<()> {
+        match p {
+            Predicate::Cmp(a, _, b) | Predicate::Like(a, b, _, _) => {
+                self.gather(a)?;
+                self.gather(b)?;
+            }
+            Predicate::Bool(a, _, b) => {
+                self.gather_having(a)?;
+                self.gather_having(b)?;
+            }
+            Predicate::Not(a) => self.gather_having(a)?,
+            Predicate::IsTrue(e) | Predicate::IsNull(e, _) => self.gather(e)?,
+            Predicate::In(e, list, _) => {
+                self.gather(e)?;
+                for v in list {
+                    self.gather(v)?;
+                }
+            }
         }
-        return Ok(());
+        Ok(())
     }
-    let texts: Vec<String> = args.iter().map(key_text).collect();
-    let label = agg_label(func, &texts);
-    let key = agg_key(func, &texts, distinct);
-    if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-        // A computed argument was projected as a trailing column by the
-        // caller, so it resolves through `pre_pos`; a plain one is a
-        // table column.
-        let idxs: Vec<usize> = args
-            .iter()
-            .map(|a| match a {
-                ExprAst::Column(c) => scope.resolve(c).map(|(idx, _)| idx),
-                other => pre_pos
-                    .get(&key_text(other))
-                    .map(|i| base_cols + *i)
-                    .ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "aggregate argument '{}' was not projected",
-                            key_text(other)
-                        ))
-                    }),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        slot.insert(base + aggs.len());
-        aggs.push((func, idxs, distinct, label));
-    }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-fn gather_func_agg(
-    name: &str,
-    args: &[ExprAst],
-    scope: &ColumnScope<'_>,
-    pre_pos: &std::collections::HashMap<String, usize>,
-    base_cols: usize,
-    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
-    index: &mut std::collections::HashMap<String, usize>,
-    base: usize,
-) -> Result<()> {
-    if let Some(f) = AggFunc::from_name(name) {
-        let arg_vec: Vec<String> = args
-            .iter()
-            .filter_map(|a| match a {
-                ExprAst::Column(c) => Some(c.clone()),
-                _ => None,
-            })
-            .collect();
-        let label = agg_label(f, &arg_vec);
-        let key = agg_key(f, &arg_vec, false);
-        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-            let idxs: Vec<usize> = arg_vec
+    /// Registers every aggregate found in `e` (recursively).
+    fn gather(&mut self, e: &ExprAst) -> Result<()> {
+        match e {
+            // An aggregate node carries its own DISTINCT and argument
+            // expressions, so `SUM(DISTINCT c1) + 0` registers the same
+            // aggregate as a bare `SUM(DISTINCT c1)` — the flattening that used
+            // to happen here lost both and made the two disagree.
+            ExprAst::Agg {
+                func,
+                args,
+                distinct,
+                star,
+            } => self.gather_node(*func, args, *distinct, *star)?,
+            ExprAst::Func { name, args } => self.gather_func(name, args)?,
+            ExprAst::Binary(a, _, b)
+            | ExprAst::Cmp(a, _, b)
+            | ExprAst::And(a, b)
+            | ExprAst::Or(a, b) => {
+                self.gather(a)?;
+                self.gather(b)?;
+            }
+            ExprAst::Not(a) => self.gather(a)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn gather_node(
+        &mut self,
+        func: AggFunc,
+        args: &[ExprAst],
+        distinct: bool,
+        star: bool,
+    ) -> Result<()> {
+        let texts: Vec<String> = if star {
+            Vec::new()
+        } else {
+            args.iter().map(key_text).collect()
+        };
+        let label = agg_label(func, &texts);
+        let key = agg_key(func, &texts, distinct);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) {
+            // A computed argument was projected as a trailing column by the
+            // caller, so it resolves through `pre_pos`; a plain one is a
+            // table column.
+            let idxs: Vec<usize> = if star {
+                Vec::new()
+            } else {
+                args.iter()
+                    .map(|a| match a {
+                        ExprAst::Column(c) => self.scope.resolve(c).map(|(idx, _)| idx),
+                        other => self
+                            .pre_pos
+                            .get(&key_text(other))
+                            .map(|i| self.base_cols + *i)
+                            .ok_or_else(|| {
+                                Error::Invalid(format!(
+                                    "aggregate argument '{}' was not projected",
+                                    key_text(other)
+                                ))
+                            }),
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            slot.insert(self.base + self.aggs.len());
+            self.aggs.push((func, idxs, distinct, label));
+        }
+        Ok(())
+    }
+
+    fn gather_func(&mut self, name: &str, args: &[ExprAst]) -> Result<()> {
+        if let Some(f) = AggFunc::from_name(name) {
+            let arg_vec: Vec<String> = args
                 .iter()
-                .map(|c| scope.resolve(c).map(|(idx, _)| idx))
-                .collect::<Result<Vec<_>>>()?;
-            slot.insert(base + aggs.len());
-            aggs.push((f, idxs, false, label));
+                .filter_map(|a| match a {
+                    ExprAst::Column(c) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect();
+            let label = agg_label(f, &arg_vec);
+            let key = agg_key(f, &arg_vec, false);
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) {
+                let idxs: Vec<usize> = arg_vec
+                    .iter()
+                    .map(|c| self.scope.resolve(c).map(|(idx, _)| idx))
+                    .collect::<Result<Vec<_>>>()?;
+                slot.insert(self.base + self.aggs.len());
+                self.aggs.push((f, idxs, false, label));
+            }
+        } else {
+            for a in args {
+                self.gather(a)?;
+            }
         }
-    } else {
-        for a in args {
-            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Compiles a HAVING predicate over the aggregate output schema.
@@ -1410,26 +1400,52 @@ pub fn plan_select(
     // binding per FROM/JOIN entry before any expression is bound.
     let context = BindContext::from_tables(tables);
     plan_select_bound(
-        &context, items, tables, join, where_pred, group_by, having, order_by, limit, offset,
-        distinct,
+        &context,
+        &SelectPlanArgs {
+            items,
+            tables,
+            join,
+            where_pred,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+            distinct,
+        },
     )
 }
 
+pub(crate) struct SelectPlanArgs<'a> {
+    pub(crate) items: &'a [SelectItem],
+    pub(crate) tables: &'a [(String, Vec<String>)],
+    pub(crate) join: Option<&'a JoinClause>,
+    pub(crate) where_pred: Option<&'a Predicate>,
+    pub(crate) group_by: &'a [ExprAst],
+    pub(crate) having: Option<&'a Predicate>,
+    pub(crate) order_by: &'a [OrderKey],
+    pub(crate) limit: Option<u64>,
+    pub(crate) offset: Option<u64>,
+    pub(crate) distinct: bool,
+}
+
 /// `plan_select` with the root bind context supplied by the caller.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_select_bound(
     context: &BindContext,
-    items: &[SelectItem],
-    tables: &[(String, Vec<String>)],
-    join: Option<&JoinClause>,
-    where_pred: Option<&Predicate>,
-    group_by: &[ExprAst],
-    having: Option<&Predicate>,
-    order_by: &[OrderKey],
-    limit: Option<u64>,
-    offset: Option<u64>,
-    distinct: bool,
+    args: &SelectPlanArgs<'_>,
 ) -> Result<LogicalPlan> {
+    let SelectPlanArgs {
+        items,
+        tables,
+        join,
+        where_pred,
+        group_by,
+        having,
+        order_by,
+        limit,
+        offset,
+        distinct,
+    } = *args;
     // Nested queries reach the planner as `EXISTS`/`SUBQUERY` pseudo-functions
     // carrying SQL text. The planner has no storage engine, so it cannot
     // evaluate them; require the caller to resolve subqueries first.
@@ -1601,15 +1617,15 @@ fn plan_select_aggregate(
     // still has to be evaluated, so it joins the aggregate node before the
     // predicate is compiled against the registry.
     if let Some(h) = having {
-        gather_having_aggs(
-            h,
-            &agg_scope,
-            &pre_pos,
+        let mut gather = AggGather {
+            scope: &agg_scope,
+            pre_pos: &pre_pos,
             base_cols,
-            &mut aggs,
-            &mut agg_index,
+            aggs: &mut aggs,
+            index: &mut agg_index,
             base,
-        )?;
+        };
+        gather.gather_having(h)?;
     }
     let mut agg_names: Vec<String> = group_texts.clone();
     agg_names.extend(aggs.iter().map(|(_, _, _, l)| l.clone()));
@@ -1702,7 +1718,15 @@ fn register_select_aggregates(
                 register_select_aggregate(a, base_cols, base, agg_scope, pre_pos, aggs, agg_index)?;
             }
             SelectItem::Expr(e) => {
-                gather_agg(e, agg_scope, pre_pos, base_cols, aggs, agg_index, base)?;
+                let mut gather = AggGather {
+                    scope: agg_scope,
+                    pre_pos,
+                    base_cols,
+                    aggs,
+                    index: agg_index,
+                    base,
+                };
+                gather.gather(e)?;
             }
             SelectItem::Column(c) => {
                 if !group_texts.iter().any(|g| g == c) {

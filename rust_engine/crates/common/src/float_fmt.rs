@@ -14,6 +14,22 @@
 
 //! C++-compatible shortest float rendering (`std::to_chars` / `std::format("{}")`).
 
+fn non_finite_or_zero(v: f64, negative: bool) -> Option<&'static str> {
+    if v == 0.0 {
+        return Some(if negative { "-0" } else { "0" });
+    }
+    if !v.is_finite() {
+        return Some(if v.is_nan() {
+            "nan"
+        } else if v > 0.0 {
+            "inf"
+        } else {
+            "-inf"
+        });
+    }
+    None
+}
+
 /// Shortest float rendering (`1.0` → `1`, `0.40` → `0.4`).
 ///
 /// Matches C++'s three-argument `std::to_chars` (used by
@@ -21,36 +37,16 @@
 /// round-trip representation, choosing whichever of the fixed and scientific
 /// spellings is shorter (fixed wins a tie).
 pub fn fmt_f32_cpp(v: f32) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
+    if let Some(text) = non_finite_or_zero(f64::from(v), v.is_sign_negative()) {
+        return text.to_string();
     }
     fmt_cpp_float(&shortest_sci_f32(v), v.is_sign_negative(), v)
 }
 
 /// The same for a `double` cell or a half-precision element widened to `f64`.
 pub fn fmt_f64_cpp(v: f64) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
+    if let Some(text) = non_finite_or_zero(v, v.is_sign_negative()) {
+        return text.to_string();
     }
     fmt_cpp_float(&shortest_sci_f64(v), v.is_sign_negative(), v)
 }
