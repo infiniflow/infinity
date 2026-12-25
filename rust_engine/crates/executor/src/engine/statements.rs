@@ -43,6 +43,408 @@ fn force_serial_fusion() -> bool {
 pub(crate) static SMVE_CHUNK_LOADS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Relations prepared for a SELECT body, owned so the async stages can hand
+/// them across awaits.
+struct SelectRelations {
+    derived: Option<(Vec<String>, Vec<Vec<Value>>)>,
+    dependent: Option<crate::dependent::DependentJoin>,
+    resolved: Option<Statement>,
+}
+
+struct UnnestTarget {
+    item_index: usize,
+    column: String,
+    alias: Option<String>,
+}
+
+struct UnnestColumn {
+    column_index: usize,
+    float_elems: bool,
+    is_json: bool,
+    elem_embedding: Option<String>,
+    new_name: String,
+}
+
+struct ScanPlanState {
+    plan: LogicalPlan,
+    candidate: Option<planner::index_scan::IndexScanCandidate>,
+    unmatchable: bool,
+    fulltext_substring: bool,
+    rough_filter_done: bool,
+    scan_catalog: Option<planner::index_scan::IndexCatalog>,
+}
+
+struct PreparedPlan {
+    plan: LogicalPlan,
+    override_rows: Option<Vec<Vec<Value>>>,
+    override_block: Option<Batch>,
+    search_arg: Option<(parser::SearchClause, Option<Expr>)>,
+    is_search: bool,
+    rowid_col: bool,
+    dependent: Option<crate::dependent::DependentJoin>,
+    outer_table_name: String,
+    dependent_schema: Vec<String>,
+    source_columns: Option<Vec<String>>,
+    from: Option<String>,
+    where_pred: Option<Predicate>,
+    single_table: bool,
+}
+
+fn is_countable_from(
+    from: Option<&String>,
+    cte_scope: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+) -> bool {
+    let Some(from) = from else {
+        return false;
+    };
+    !from
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("SELECT ")
+        && !cte_scope.contains_key(&from.to_ascii_lowercase())
+}
+
+fn count_star_empty_clauses(
+    stmt: &Statement,
+    limit_value: Option<u64>,
+    offset_value: Option<u64>,
+) -> bool {
+    let Statement::Select {
+        where_pred,
+        group_by,
+        having,
+        order_by,
+        search,
+        distinct,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    where_pred.is_none()
+        && group_by.is_empty()
+        && having.is_none()
+        && order_by.is_empty()
+        && limit_value.is_none()
+        && offset_value.is_none()
+        && search.is_none()
+        && !*distinct
+}
+
+fn is_count_star_shape(
+    stmt: &Statement,
+    cte_scope: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    single_table: bool,
+    limit_value: Option<u64>,
+    offset_value: Option<u64>,
+) -> bool {
+    let Statement::Select {
+        from,
+        items,
+        aliases,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    single_table
+        && is_countable_from(from.as_ref(), cte_scope)
+        && items.len() == 1
+        && aliases.len() <= 1
+        && count_star_empty_clauses(stmt, limit_value, offset_value)
+}
+
+fn unnest_target(items: &[SelectItem], aliases: &[Option<String>]) -> Option<UnnestTarget> {
+    let item_index = items.iter().position(|it| {
+        matches!(it, SelectItem::Func { name, .. }
+        if name.eq_ignore_ascii_case("UNNEST"))
+    })?;
+    let SelectItem::Func { args, .. } = &items[item_index] else {
+        return None;
+    };
+    let Some(ExprAst::Column(column)) = args.first() else {
+        return None;
+    };
+    Some(UnnestTarget {
+        item_index,
+        column: column.clone(),
+        alias: aliases.get(item_index).cloned().flatten(),
+    })
+}
+
+fn json_unnest_elements(cell: &str) -> Vec<Value> {
+    match expression::json::parse(cell) {
+        Some(expression::json::Json::Arr(items)) => {
+            items.into_iter().map(|v| Value::Str(v.compact())).collect()
+        }
+        Some(other) => vec![Value::Str(other.compact())],
+        None => Vec::new(),
+    }
+}
+
+fn unnest_array_element(e: String, info: &UnnestColumn) -> Value {
+    if let Some(elem_ty) = info.elem_embedding.as_deref() {
+        if let Some(value) = crate::engine::state::embedding_value_from_text(elem_ty, &e) {
+            return value;
+        }
+        return parse_value(&e);
+    }
+    let text = if info.float_elems { fmt_float6(&e) } else { e };
+    parse_value(&text)
+}
+
+fn brace_unnest_elements(cell: &str, info: &UnnestColumn) -> Vec<Value> {
+    let Some(elems) = brace_array_elems(cell) else {
+        return Vec::new();
+    };
+    elems
+        .into_iter()
+        .map(|e| unnest_array_element(e, info))
+        .collect()
+}
+
+fn unnest_cell_elements(cell: Option<String>, info: &UnnestColumn) -> Vec<Value> {
+    let Some(cell) = cell else {
+        return Vec::new();
+    };
+    if info.is_json {
+        json_unnest_elements(&cell)
+    } else {
+        brace_unnest_elements(&cell, info)
+    }
+}
+
+fn unnest_row_cell(row: &[Value], info: &UnnestColumn) -> Option<String> {
+    match row.get(info.column_index) {
+        Some(Value::Str(c)) => Some(c.clone()),
+        Some(other) if info.is_json => Some(other.to_slt_string()),
+        _ => None,
+    }
+}
+
+fn apply_unnest_rewrites(
+    target: &UnnestTarget,
+    new_name: &str,
+    items: &mut [SelectItem],
+    where_pred: &mut Option<Predicate>,
+    having: &mut Option<Box<Predicate>>,
+    group_by: &mut [ExprAst],
+) {
+    // Filters written against the output expression (`uc2 > 1` is sent as
+    // `unnest(c2) > 1`) must see the expanded column.
+    if let Some(p) = where_pred.as_ref() {
+        let rewritten = rewrite_unnest_pred(p, &target.column, new_name);
+        *where_pred = Some(rewritten);
+    }
+    if let Some(p) = having.as_ref() {
+        let rewritten = rewrite_unnest_pred(p, &target.column, new_name);
+        *having = Some(Box::new(rewritten));
+    }
+    for g in group_by.iter_mut() {
+        *g = rewrite_unnest_expr(g, &target.column, new_name);
+    }
+    items[target.item_index] = SelectItem::Column(new_name.to_string());
+}
+
+fn validate_projection_booleans(items: &[SelectItem]) -> Result<()> {
+    for it in items {
+        match it {
+            SelectItem::Expr(e) => validate_boolean_expr(e)?,
+            SelectItem::Func { args, .. } => {
+                for a in args {
+                    validate_boolean_expr(a)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_search_schema(
+    from: Option<&String>,
+    search: Option<&SearchClause>,
+    where_pred: Option<&Predicate>,
+    tables: &mut [(String, Vec<String>)],
+) -> Result<(bool, Option<Expr>)> {
+    if from.is_none() || search.is_none() {
+        return Ok((false, None));
+    }
+    let search_pred = match where_pred {
+        Some(p) => Some(planner::predicate_expr(p, &tables[0].1)?),
+        None => None,
+    };
+    if let Some(entry) = tables.first_mut() {
+        entry
+            .1
+            .extend(planner::SEARCH_HIDDEN_NAMES.iter().map(|x| x.to_string()));
+    }
+    Ok((true, search_pred))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn projection_only_eligible(
+    no_override_rows: bool,
+    no_dependent: bool,
+    single_table: bool,
+    no_search: bool,
+    no_where: bool,
+    no_group: bool,
+    no_having: bool,
+    no_order: bool,
+    no_limit: bool,
+    no_offset: bool,
+    not_distinct: bool,
+) -> bool {
+    no_override_rows
+        && no_dependent
+        && single_table
+        && no_search
+        && no_where
+        && no_group
+        && no_having
+        && no_order
+        && no_limit
+        && no_offset
+        && not_distinct
+}
+
+fn timestamp_row(
+    mut row: Vec<Value>,
+    seq: usize,
+    stamps: &mut HashMap<usize, (u64, u64)>,
+    want_create: bool,
+    want_delete: bool,
+) -> Vec<Value> {
+    // A row the blocks do not hold (still in the append buffer) has no version
+    // record. The reference answers `MAX_TIMESTAMP` past a version's extent.
+    let (create_ts, delete_ts) = stamps.remove(&seq).unwrap_or((u64::MAX, 0));
+    if want_create {
+        row.push(Value::Int(create_ts as i64));
+    }
+    if want_delete {
+        row.push(Value::Int(delete_ts as i64));
+    }
+    row
+}
+
+fn order_keys_with_aliases(
+    order_by: &[parser::OrderKey],
+    aliases: &[Option<String>],
+    items: &[SelectItem],
+) -> Vec<parser::OrderKey> {
+    order_by
+        .iter()
+        .map(|ok| {
+            let mut ok = ok.clone();
+            if let Some(i) = aliases
+                .iter()
+                .position(|a| a.as_deref() == Some(ok.column.as_str()))
+            {
+                if let Some(item) = items.get(i) {
+                    ok.column = planner::item_label(item);
+                }
+            }
+            ok
+        })
+        .collect()
+}
+
+fn append_dependent_columns(
+    dependent: Option<&crate::dependent::DependentJoin>,
+    tables: &mut [(String, Vec<String>)],
+) {
+    let Some(dep) = dependent else {
+        return;
+    };
+    if let Some(entry) = tables.first_mut() {
+        entry.1.extend(dep.column_names());
+    }
+}
+
+fn dependent_outer_schema(
+    tables: &[(String, Vec<String>)],
+    dependent: Option<&crate::dependent::DependentJoin>,
+) -> Vec<String> {
+    let mut schema = tables
+        .first()
+        .map(|(_, columns)| columns.clone())
+        .unwrap_or_default();
+    if let Some(dep) = dependent {
+        schema.truncate(schema.len().saturating_sub(dep.column_names().len()));
+    }
+    schema
+}
+
+fn dense_metric(clause: &MatchClause) -> planner::bind_context::KnnDistanceType {
+    use planner::bind_context::KnnDistanceType;
+    let metric = match clause.args.get(2) {
+        Some(ExprAst::Literal(parser::Literal::Str(s))) => s.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    match metric.as_str() {
+        "ip" | "inner_product" => KnnDistanceType::InnerProduct,
+        "cosine" => KnnDistanceType::Cosine,
+        "hamming" => KnnDistanceType::Hamming,
+        _ => KnnDistanceType::L2,
+    }
+}
+
+fn push_match_expr(exprs: &mut Vec<planner::bind_context::MatchExpr>, clause: &MatchClause) {
+    use planner::bind_context::{MatchExpr, SparseMetricType};
+    match clause.kind.to_ascii_uppercase().as_str() {
+        "DENSE" | "VECTOR" => exprs.push(MatchExpr::Knn(dense_metric(clause))),
+        "SPARSE" => exprs.push(MatchExpr::MatchSparse(SparseMetricType::InnerProduct)),
+        "TENSOR" => exprs.push(MatchExpr::MatchTensor),
+        "TEXT" => exprs.push(MatchExpr::Match),
+        _ => {}
+    }
+}
+
+fn build_search_expr(search: Option<&SearchClause>) -> Option<planner::bind_context::SearchExpr> {
+    use planner::bind_context::SearchExpr;
+    let clause = search?;
+    let mut match_exprs = Vec::with_capacity(clause.matches.len());
+    for m in &clause.matches {
+        push_match_expr(&mut match_exprs, m);
+    }
+    Some(SearchExpr::new(match_exprs, clause.fusion.is_some()))
+}
+
+fn row_last_id(row: &[Value]) -> Option<u64> {
+    // The row id is the **last** hidden column, as in the reference
+    // (`column_cnt_ - 1`).
+    match row.last() {
+        Some(Value::Int(i)) => Some(*i as u64),
+        _ => None,
+    }
+}
+
+fn push_rowids(out: &mut [Vec<Value>], ids: &[u64], rowid_col: bool) {
+    if !rowid_col {
+        return;
+    }
+    for (row, id) in out.iter_mut().zip(ids.iter()) {
+        row.push(Value::Int(*id as i64));
+    }
+}
+
+fn row_contains_needle(row: &[Value], column: usize, needle: &str) -> bool {
+    match row.get(column) {
+        Some(Value::Str(s)) => s.to_lowercase().contains(needle),
+        Some(v) => v.to_slt_string().to_lowercase().contains(needle),
+        None => false,
+    }
+}
+
+fn is_unmatchable_scan(plan: &LogicalPlan, catalog: &planner::index_scan::IndexCatalog) -> bool {
+    planner::index_scan::ApplyFastRoughFilter::build(plan, catalog)
+        .iter()
+        .any(|binding| {
+            binding.evaluator.tag() == planner::index_scan::FastRoughFilterTag::AlwaysFalse
+        })
+}
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -3945,857 +4347,1060 @@ impl Engine {
         outer_ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
     ) -> SelectFuture<'a> {
         Box::pin(async move {
-            let mut cte_scope = outer_ctes.clone();
-            if let Statement::Select { ctes, .. } = stmt {
-                for cte in ctes {
-                    // Only the bindings that precede this CTE are visible inside
-                    // it, plus anything inherited from an enclosing query.
-                    let visible: Vec<String> = cte_scope.keys().cloned().collect();
-                    let query = self.qualify_tables_in(cte.query.as_ref(), &visible);
-                    // `WITH` nests, so the recursive call is boxed: an `async fn`
-                    // cannot name its own future type. `total_hits_count`
-                    // belongs to the outermost SELECT only: a CTE's own LIMIT
-                    // keeps its early stop instead of counting the whole input
-                    // for a count the caller drops.
-                    let (mut columns, rows, _total_hits_count) =
-                        crate::engine::state::with_total_hits(
-                            false,
-                            self.run_select_with_ctes_boxed(&query, &cte_scope),
-                        )
-                        .await?;
-                    if !cte.columns.is_empty() {
-                        if cte.columns.len() != columns.len() {
-                            return Err(Error::Invalid(format!(
-                                "WITH query '{}' has {} column(s) available but {} specified",
-                                cte.alias,
-                                columns.len(),
-                                cte.columns.len()
-                            )));
-                        }
-                        columns = cte.columns.clone();
-                    }
-                    // A CTE is a relation the operators scan, so it is kept as rows.
-                    cte_scope.insert(cte.alias.to_ascii_lowercase(), (columns, rows.rows()));
+            let mut cte_scope = self.build_cte_scope(stmt, outer_ctes).await?;
+            self.run_select_body(stmt, &mut cte_scope).await
+        })
+    }
+
+    async fn build_cte_scope(
+        &self,
+        stmt: &Statement,
+        outer_ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<HashMap<String, (Vec<String>, Vec<Vec<Value>>)>> {
+        let mut cte_scope = outer_ctes.clone();
+        let Statement::Select { ctes, .. } = stmt else {
+            return Ok(cte_scope);
+        };
+        for cte in ctes {
+            // Only the bindings that precede this CTE are visible inside
+            // it, plus anything inherited from an enclosing query.
+            let visible: Vec<String> = cte_scope.keys().cloned().collect();
+            let query = self.qualify_tables_in(cte.query.as_ref(), &visible);
+            // `total_hits_count` belongs to the outermost SELECT only: a CTE's
+            // own LIMIT keeps its early stop instead of counting the whole
+            // input for a count the caller drops.
+            let (mut columns, rows, _total_hits_count) = crate::engine::state::with_total_hits(
+                false,
+                self.run_select_with_ctes_boxed(&query, &cte_scope),
+            )
+            .await?;
+            if !cte.columns.is_empty() {
+                if cte.columns.len() != columns.len() {
+                    return Err(Error::Invalid(format!(
+                        "WITH query '{}' has {} column(s) available but {} specified",
+                        cte.alias,
+                        columns.len(),
+                        cte.columns.len()
+                    )));
                 }
+                columns = cte.columns.clone();
             }
-            let Statement::Select {
-                items,
-                from,
-                join,
-                where_pred,
-                group_by,
+            // A CTE is a relation the operators scan, so it is kept as rows.
+            cte_scope.insert(cte.alias.to_ascii_lowercase(), (columns, rows.rows()));
+        }
+        Ok(cte_scope)
+    }
+
+    async fn run_select_body(
+        &self,
+        stmt: &Statement,
+        cte_scope: &mut HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<(Vec<String>, Batch, Option<usize>)> {
+        let Statement::Select {
+            join,
+            cross_tables,
+            limit,
+            offset,
+            limit_expr,
+            offset_expr,
+            ..
+        } = stmt
+        else {
+            return Err(Error::Invalid("run_select requires a SELECT".into()));
+        };
+        let single_table = join.is_none() && cross_tables.is_empty();
+        // A non-literal LIMIT/OFFSET is evaluated before the fast paths below
+        // inspect the resolved values.
+        let limit_value = self.resolve_limit(limit, limit_expr)?;
+        let offset_value = self.resolve_limit(offset, offset_expr)?;
+        // `SELECT count(*)` with no other clause is answered from the key
+        // counts alone; the generic path materialises every row.
+        if let Some(result) =
+            self.count_star_shortcut(stmt, cte_scope, single_table, limit_value, offset_value)?
+        {
+            return Ok(result);
+        }
+        let prepared = self
+            .prepare_plan_inputs(stmt, cte_scope, single_table, limit_value, offset_value)
+            .await?;
+        self.execute_prepared_select(prepared, cte_scope).await
+    }
+
+    fn resolve_limit(&self, literal: &Option<u64>, expr: &Option<ExprAst>) -> Result<Option<u64>> {
+        match (literal, expr) {
+            (Some(n), _) => Ok(Some(*n)),
+            (None, Some(e)) => Ok(Some(self.eval_limit_expr(e)?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn count_star_shortcut(
+        &self,
+        stmt: &Statement,
+        cte_scope: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        single_table: bool,
+        limit_value: Option<u64>,
+        offset_value: Option<u64>,
+    ) -> Result<Option<(Vec<String>, Batch, Option<usize>)>> {
+        if !is_count_star_shape(stmt, cte_scope, single_table, limit_value, offset_value) {
+            return Ok(None);
+        }
+        self.count_star_result(stmt)
+    }
+
+    fn count_star_result(
+        &self,
+        stmt: &Statement,
+    ) -> Result<Option<(Vec<String>, Batch, Option<usize>)>> {
+        let Statement::Select {
+            from,
+            items,
+            aliases,
+            ..
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        let Some(SelectItem::Aggregate(a)) = items.first() else {
+            return Ok(None);
+        };
+        // `AggFunc` is not re-exported; the debug name is stable.
+        if format!("{:?}", a.func) != "Count" || !a.args.is_empty() || a.distinct {
+            return Ok(None);
+        }
+        let Some(t) = from.as_ref() else {
+            return Ok(None);
+        };
+        if !self.table_exists(t) {
+            // The `table '<name>' does not exist` spelling is the one
+            // `Error::status_code` maps to 3022.
+            return Err(Error::Invalid(format!("table '{t}' does not exist")));
+        }
+        let n = self.row_count(t)?;
+        let name = aliases
+            .first()
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| "count(star)".to_string());
+        let total_hits_count = crate::engine::state::total_hits_enabled().then_some(1usize);
+        Ok(Some((
+            vec![name],
+            Batch::from_rows(vec![vec![Value::Int(n as i64)]]),
+            total_hits_count,
+        )))
+    }
+
+    async fn prepare_select_relations(
+        &self,
+        stmt: &Statement,
+        from: Option<&String>,
+        cte_scope: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<SelectRelations> {
+        // `FROM (SELECT …)`: run the subquery first and scan its result. A
+        // `FROM <cte>` uses the rows materialised above the same way.
+        let derived = match from {
+            Some(f) if f.trim_start().to_ascii_uppercase().starts_with("SELECT ") => {
+                Some(self.derived_table(f.trim()).await?)
+            }
+            Some(f) => cte_scope.get(&f.to_ascii_lowercase()).cloned(),
+            None => None,
+        };
+        // The enclosing relation's columns are the scope a nested query may
+        // correlate with - a derived table's or a CTE's columns, else the base
+        // table's.
+        let outer_columns = match (&derived, from) {
+            (Some((columns, _)), _) => columns.clone(),
+            (None, Some(table)) => self
+                .table_schema(&self.table_key(table))
+                .unwrap_or_default(),
+            (None, None) => Vec::new(),
+        };
+        // A correlated subquery becomes a dependent join: every nested query
+        // that reads this relation's columns is rewritten into a hidden scan
+        // column (see `dependent.rs`). Uncorrelated nested queries keep going
+        // through the constant folder.
+        let dependent = crate::dependent::plan(self, stmt, &outer_columns, cte_scope)?;
+        let outer_stmt = dependent.as_ref().map(|d| &d.stmt).unwrap_or(stmt);
+        let resolved = self
+            .resolve_stmt_subqueries(outer_stmt, cte_scope, &outer_columns)
+            .await?;
+        Ok(SelectRelations {
+            derived,
+            dependent,
+            resolved,
+        })
+    }
+
+    async fn expand_unnest(
+        &self,
+        from: Option<&String>,
+        items: &mut Vec<SelectItem>,
+        aliases: &[Option<String>],
+        where_pred: &mut Option<Predicate>,
+        having: &mut Option<Box<Predicate>>,
+        group_by: &mut Vec<ExprAst>,
+    ) -> Result<Option<(String, Vec<Vec<Value>>)>> {
+        // `SELECT … UNNEST(col) …`: expand an array/JSON column into one row
+        // per element, then let the normal planner handle WHERE, GROUP BY and
+        // aggregates over the expanded relation.
+        let Some(table) = from else {
+            return Ok(None);
+        };
+        let Some(target) = unnest_target(items, aliases) else {
+            return Ok(None);
+        };
+        let Some(info) = self.unnest_column_info(table, &target)? else {
+            return Ok(None);
+        };
+        let rows = self.unnest_rows_for(table, &info).await?;
+        apply_unnest_rewrites(&target, &info.new_name, items, where_pred, having, group_by);
+        Ok(Some((info.new_name, rows)))
+    }
+
+    fn unnest_column_info(
+        &self,
+        table: &str,
+        target: &UnnestTarget,
+    ) -> Result<Option<UnnestColumn>> {
+        let schema = self.table_schema(table)?;
+        let Some(column_index) = schema.iter().position(|c| c == &target.column) else {
+            return Ok(None);
+        };
+        let col_ty = self
+            .column_types(table)?
+            .get(column_index)
+            .cloned()
+            .unwrap_or_default();
+        let float_elems = array_elem_is_float(&col_ty);
+        let is_json = is_json_type(&col_ty);
+        // Elements must be typed embeddings: the result serializer marks a text
+        // cell NULL and writes zeros.
+        let elem_embedding = col_ty
+            .trim()
+            .to_ascii_uppercase()
+            .strip_prefix("ARRAY(")
+            .and_then(|r| r.strip_suffix(')'))
+            .map(|inner| inner.trim().to_string())
+            .filter(|inner| crate::engine::types::is_embedding_type(inner));
+        let new_name = target
+            .alias
+            .clone()
+            .unwrap_or_else(|| format!("__unnest_{}", target.column));
+        Ok(Some(UnnestColumn {
+            column_index,
+            float_elems,
+            is_json,
+            elem_embedding,
+            new_name,
+        }))
+    }
+
+    async fn unnest_rows_for(&self, table: &str, info: &UnnestColumn) -> Result<Vec<Vec<Value>>> {
+        let mut out: Vec<Vec<Value>> = Vec::new();
+        for (_seq, row) in self.fetch_rows_with_ids(table).await? {
+            let cell = unnest_row_cell(&row, info);
+            for value in unnest_cell_elements(cell, info) {
+                let mut expanded = row.clone();
+                expanded.push(value);
+                out.push(expanded);
+            }
+        }
+        Ok(out)
+    }
+
+    fn validate_select_stage(
+        &self,
+        from: Option<&String>,
+        derived: Option<&(Vec<String>, Vec<Vec<Value>>)>,
+        search: Option<&SearchClause>,
+        where_pred: Option<&Predicate>,
+        items: &[SelectItem],
+    ) -> Result<()> {
+        // A WHERE clause must be a predicate: `WHERE c1` on a non-boolean
+        // column is rejected by the reference.
+        if let (Some(t), Some(p), None) = (from, where_pred, derived) {
+            self.validate_where_predicate(t, p)?;
+        }
+        // SUM/AVG require a numeric argument.
+        if let (Some(t), None) = (from, derived) {
+            self.validate_aggregate_args(t, items)?;
+        }
+        // `AND`/`OR`/`NOT` take boolean operands: a projected arithmetic
+        // expression such as `c1 + 0.1 and c2 - 1.0` is invalid.
+        validate_projection_booleans(items)?;
+        if let (Some(_), Some(s)) = (from, search) {
+            validate_search_pseudo_columns(s, items)?;
+            // an outer WHERE cannot be combined with an in-subsearch filter
+            if where_pred.is_some() && s.matches.iter().any(|m| m.filter.is_some()) {
+                return Err(Error::Invalid(
+                    "cannot have both a where clause and a subsearch filter".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn cross_table(
+        &self,
+        table: &str,
+        cte_scope: &mut HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<(String, Vec<String>)> {
+        if table
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("SELECT ")
+        {
+            let (columns, rows) = self.derived_table(table).await?;
+            cte_scope.insert(table.to_string(), (columns.clone(), rows));
+            return Ok((table.to_string(), columns));
+        }
+        if let Some((name, (columns, _))) = cte_scope.get_key_value(&table.to_ascii_lowercase()) {
+            return Ok((name.clone(), columns.clone()));
+        }
+        Ok((table.to_string(), self.table_schema(table)?))
+    }
+
+    async fn build_select_tables(
+        &self,
+        from: Option<&String>,
+        derived: Option<&(Vec<String>, Vec<Vec<Value>>)>,
+        unnest: Option<(String, Vec<Vec<Value>>)>,
+        cross_tables: &[String],
+        join: Option<&JoinClause>,
+        cte_scope: &mut HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<(Vec<(String, Vec<String>)>, Option<Vec<Vec<Value>>>)> {
+        let mut tables: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(t) = from {
+            let cols = match derived {
+                Some((cols, _)) => cols.clone(),
+                None => self.table_schema(t)?,
+            };
+            tables.push((t.clone(), cols));
+        }
+        let unnest_rows = match unnest {
+            Some((name, rows)) => {
+                if let Some(entry) = tables.first_mut() {
+                    entry.1.push(name);
+                }
+                Some(rows)
+            }
+            None => None,
+        };
+        for table in cross_tables {
+            let (name, columns) = self.cross_table(table, cte_scope).await?;
+            tables.push((name, columns));
+        }
+        if let Some(JoinClause { table, .. }) = join {
+            tables.push((table.clone(), self.table_schema(table)?));
+        }
+        Ok((tables, unnest_rows))
+    }
+
+    fn projection_override(
+        &self,
+        from: Option<&String>,
+        items: &[SelectItem],
+        eligible: bool,
+    ) -> Result<Option<Batch>> {
+        if !eligible {
+            return Ok(None);
+        }
+        let Some(t) = from else {
+            return Ok(None);
+        };
+        self.try_projection(t, items)
+    }
+
+    async fn apply_rowid_column(
+        &self,
+        search: Option<&SearchClause>,
+        from: Option<&String>,
+        has_unnest: bool,
+        items: &[SelectItem],
+        tables: &mut [(String, Vec<String>)],
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+    ) -> Result<bool> {
+        // `ROW_ID()` outside a SEARCH exposes the row's sequence number as a
+        // hidden scan column.
+        if search.is_some() || has_unnest || !uses_row_id(items) {
+            return Ok(false);
+        }
+        let Some(table) = from else {
+            return Ok(false);
+        };
+        if let Some(entry) = tables.first_mut() {
+            entry.1.push("#_row_id".into());
+        }
+        let rows: Vec<Vec<Value>> = self
+            .fetch_rows_with_ids(table)
+            .await?
+            .into_iter()
+            .map(|(seq, mut row)| {
+                row.push(Value::Int(seq as i64));
+                row
+            })
+            .collect();
+        *override_rows = Some(rows);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_timestamp_columns(
+        &self,
+        search: Option<&SearchClause>,
+        from: Option<&String>,
+        has_unnest: bool,
+        items: &[SelectItem],
+        tables: &mut [(String, Vec<String>)],
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+    ) -> Result<()> {
+        // `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` are hidden scan columns
+        // of every table, exactly like `ROW_ID()` above: the values come from
+        // each block's `version` file.
+        if search.is_some() || has_unnest {
+            return Ok(());
+        }
+        let Some(table) = from else {
+            return Ok(());
+        };
+        let (want_create, want_delete) = uses_timestamps(items);
+        if !want_create && !want_delete {
+            return Ok(());
+        }
+        let mut stamps = self.row_timestamps(table);
+        if let Some(entry) = tables.first_mut() {
+            if want_create {
+                entry.1.push("#_create_timestamp".into());
+            }
+            if want_delete {
+                entry.1.push("#_delete_timestamp".into());
+            }
+        }
+        let rows: Vec<Vec<Value>> = self
+            .fetch_rows_with_ids(table)
+            .await?
+            .into_iter()
+            .map(|(seq, row)| timestamp_row(row, seq, &mut stamps, want_create, want_delete))
+            .collect();
+        *override_rows = Some(rows);
+        Ok(())
+    }
+
+    async fn prepare_plan_inputs(
+        &self,
+        stmt: &Statement,
+        cte_scope: &mut HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        single_table: bool,
+        limit_value: Option<u64>,
+        offset_value: Option<u64>,
+    ) -> Result<PreparedPlan> {
+        let Statement::Select {
+            from,
+            join,
+            aliases,
+            search,
+            distinct,
+            cross_tables,
+            ..
+        } = stmt
+        else {
+            return Err(Error::Invalid("run_select requires a SELECT".into()));
+        };
+        let relations = self
+            .prepare_select_relations(stmt, from.as_ref(), cte_scope)
+            .await?;
+        // The rewritten statement is the one that gets planned; its clauses
+        // shadow the parsed ones (only the nested queries changed).
+        let dependent_stmt = relations
+            .dependent
+            .as_ref()
+            .map(|d| &d.stmt)
+            .unwrap_or(stmt);
+        let rewritten = relations.resolved.as_ref().unwrap_or(dependent_stmt);
+        let Statement::Select {
+            items,
+            where_pred,
+            group_by,
+            having,
+            order_by,
+            ..
+        } = rewritten
+        else {
+            unreachable!("run_select checked the statement is a SELECT");
+        };
+        let mut where_pred = where_pred.clone();
+        let mut group_by = group_by.to_vec();
+        let mut having = having.clone();
+        let mut items_owned: Vec<SelectItem> = items.to_vec();
+        let unnest = self
+            .expand_unnest(
+                from.as_ref(),
+                &mut items_owned,
                 aliases,
-                having,
-                order_by,
-                limit,
-                offset,
-                limit_expr,
-                offset_expr,
-                search,
-                distinct,
-                cross_tables,
-                ..
-            } = stmt
-            else {
-                return Err(Error::Invalid("run_select requires a SELECT".into()));
-            };
-            let single_table = join.is_none() && cross_tables.is_empty();
-            // A non-literal LIMIT/OFFSET is evaluated here, before the fast paths
-            // below inspect the resolved values.
-            let limit_value: Option<u64> = match (limit, limit_expr) {
-                (Some(n), _) => Some(*n),
-                (None, Some(e)) => Some(self.eval_limit_expr(e)?),
-                _ => None,
-            };
-            let offset_value: Option<u64> = match (offset, offset_expr) {
-                (Some(n), _) => Some(*n),
-                (None, Some(e)) => Some(self.eval_limit_expr(e)?),
-                _ => None,
-            };
-            // `SELECT count(*)` with no other clause is answered from the key
-            // counts alone; the generic path materialises every row.
-            //
-            // The shortcut only applies to a **base table**: a derived table
-            // (`FROM (SELECT …) d`) and a CTE have no catalog row count, so
-            // `row_count` answered 0 and `SELECT count(*) FROM (SELECT …)`
-            // returned 0 rows while `SELECT *` returned the real ones.
-            let countable = from.as_ref().is_some_and(|t| {
-                !t.trim_start().to_ascii_uppercase().starts_with("SELECT ")
-                    && !cte_scope.contains_key(&t.to_ascii_lowercase())
-            });
-            if countable
-                && single_table
-                && where_pred.is_none()
-                && group_by.is_empty()
-                && having.is_none()
-                && order_by.is_empty()
-                && limit_value.is_none()
-                && offset_value.is_none()
-                && search.is_none()
-                && !*distinct
-                && items.len() == 1
-                && aliases.len() <= 1
-            {
-                if let parser::SelectItem::Aggregate(a) = &items[0] {
-                    // `AggFunc` is not re-exported; the debug name is stable.
-                    if format!("{:?}", a.func) == "Count" && a.args.is_empty() && !a.distinct {
-                        if let Some(t) = from.as_ref() {
-                            // `row_count` answers 0 for a table the catalog does
-                            // not know, which made `SELECT count(*) FROM typo`
-                            // indistinguishable from an empty table. The
-                            // reference reports the missing table (3022), so
-                            // check it before taking the shortcut.
-                            if !self.table_exists(t) {
-                                // The `table '<name>' does not exist` spelling
-                                // is the one `Error::status_code` maps to 3022.
-                                return Err(Error::Invalid(format!("table '{t}' does not exist")));
-                            }
-                            let n = self.row_count(t)?;
-                            let name = aliases
-                                .first()
-                                .cloned()
-                                .flatten()
-                                .unwrap_or_else(|| "count(star)".to_string());
-                            let total_hits_count =
-                                crate::engine::state::total_hits_enabled().then_some(1usize);
-                            return Ok((
-                                vec![name],
-                                Batch::from_rows(vec![vec![Value::Int(n as i64)]]),
-                                total_hits_count,
-                            ));
-                        }
-                    }
-                }
-            }
-            // `FROM (SELECT …)`: run the subquery first and scan its result. A
-            // `FROM <cte>` uses the rows materialised above the same way.
-            let derived: Option<(Vec<String>, Vec<Vec<Value>>)> = match from.as_ref() {
-                Some(f) if f.trim_start().to_ascii_uppercase().starts_with("SELECT ") => {
-                    Some(self.derived_table(f.trim()).await?)
-                }
-                Some(f) => cte_scope.get(&f.to_ascii_lowercase()).cloned(),
-                None => None,
-            };
-            // Scalar/EXISTS subqueries are rewritten before planning: the planner
-            // has no access to the storage engine. The enclosing relation's columns
-            // are the scope a nested query may correlate with - a derived table's
-            // or a CTE's columns, else the base table's.
-            let outer_columns = match (&derived, from.as_ref()) {
-                (Some((columns, _)), _) => columns.clone(),
-                (None, Some(table)) => self
-                    .table_schema(&self.table_key(table))
-                    .unwrap_or_default(),
-                (None, None) => Vec::new(),
-            };
-            // A correlated subquery becomes a dependent join: every nested query
-            // that reads this relation's columns is rewritten into a hidden scan
-            // column, filled in below once the outer rows are materialised (see
-            // `dependent.rs`). Uncorrelated nested queries keep going through the
-            // constant folder.
-            let dependent = crate::dependent::plan(self, stmt, &outer_columns, &cte_scope)?;
-            let stmt: &Statement = dependent.as_ref().map(|d| &d.stmt).unwrap_or(stmt);
-            let resolved = self
-                .resolve_stmt_subqueries(stmt, &cte_scope, &outer_columns)
-                .await?;
-            let stmt: &Statement = resolved.as_ref().unwrap_or(stmt);
-            // The rewritten statement is the one that gets planned; its clauses
-            // shadow the parsed ones (only the nested queries changed).
-            let Statement::Select {
-                items,
-                where_pred,
-                group_by,
-                having,
-                order_by,
-                ..
-            } = stmt
-            else {
-                unreachable!("run_select checked the statement is a SELECT");
-            };
-            // `SELECT … UNNEST(col) …`: expand an array/JSON column into one
-            // row per element, then let the normal planner handle WHERE,
-            // GROUP BY and aggregates over the expanded relation.
-            let mut where_pred = where_pred.clone();
-            let mut group_by = group_by.to_vec();
-            let mut having = having.clone();
-            let mut items_owned: Vec<SelectItem> = items.to_vec();
-            let mut unnest_expansion: Option<(String, Vec<Vec<Value>>)> = None;
-            let unnest_idx = items_owned.iter().position(|it| {
-                matches!(it, SelectItem::Func { name, .. }
-                if name.eq_ignore_ascii_case("UNNEST"))
-            });
-            if let (Some(t), Some(ui)) = (from.as_ref(), unnest_idx) {
-                let (arg_col, alias) = match &items_owned[ui] {
-                    SelectItem::Func { args, .. } => (
-                        match args.first() {
-                            Some(ExprAst::Column(c)) => Some(c.clone()),
-                            _ => None,
-                        },
-                        aliases.get(ui).cloned().flatten(),
-                    ),
-                    _ => (None, None),
-                };
-                if let Some(col) = arg_col {
-                    let schema = self.table_schema(t)?;
-                    if let Some(ci) = schema.iter().position(|c| c == &col) {
-                        let col_ty = self.column_types(t)?.get(ci).cloned().unwrap_or_default();
-                        let float_elems = array_elem_is_float(&col_ty);
-                        let is_json_col = is_json_type(&col_ty);
-                        // Elements must be typed embeddings: the result
-                        // serializer marks a text cell NULL and writes zeros.
-                        let elem_embedding = col_ty
-                            .trim()
-                            .to_ascii_uppercase()
-                            .strip_prefix("ARRAY(")
-                            .and_then(|r| r.strip_suffix(')'))
-                            .map(|inner| inner.trim().to_string())
-                            .filter(|inner| crate::engine::types::is_embedding_type(inner));
-                        let new_name = alias.unwrap_or_else(|| format!("__unnest_{col}"));
-                        let mut out: Vec<Vec<Value>> = Vec::new();
-                        for (_seq, row) in self.fetch_rows_with_ids(t).await? {
-                            let mut elements: Vec<Value> = Vec::new();
-                            // a JSON column's stored text may have been read as
-                            // a number, so re-render it before parsing
-                            let cell: Option<String> = match row.get(ci) {
-                                Some(Value::Str(c)) => Some(c.clone()),
-                                Some(other) if is_json_col => Some(other.to_slt_string()),
-                                _ => None,
-                            };
-                            if let Some(cell) = cell {
-                                if !is_json_col {
-                                    if let Some(elems) = brace_array_elems(&cell) {
-                                        for e in elems {
-                                            if let Some(elem_ty) = elem_embedding.as_deref() {
-                                                match crate::engine::state::embedding_value_from_text(
-                                                    elem_ty, &e,
-                                                ) {
-                                                    Some(value) => elements.push(value),
-                                                    None => elements.push(parse_value(&e)),
-                                                }
-                                                continue;
-                                            }
-                                            let text = if float_elems { fmt_float6(&e) } else { e };
-                                            elements.push(parse_value(&text));
-                                        }
-                                    }
-                                } else {
-                                    // JSON elements keep their textual form
-                                    match expression::json::parse(&cell) {
-                                        Some(expression::json::Json::Arr(items)) => {
-                                            for v in items {
-                                                elements.push(Value::Str(v.compact()));
-                                            }
-                                        }
-                                        Some(other) => elements.push(Value::Str(other.compact())),
-                                        None => {}
-                                    }
-                                }
-                            }
-                            for v in elements {
-                                let mut r = row.clone();
-                                r.push(v);
-                                out.push(r);
-                            }
-                        }
-                        // Filters written against the output expression
-                        // (`uc2 > 1` is sent as `unnest(c2) > 1`) must see
-                        // the expanded column.
-                        if let Some(p) = where_pred.as_ref() {
-                            where_pred = Some(rewrite_unnest_pred(p, &col, &new_name));
-                        }
-                        if let Some(p) = having.as_ref() {
-                            having = Some(Box::new(rewrite_unnest_pred(p, &col, &new_name)));
-                        }
-                        group_by = group_by
-                            .iter()
-                            .map(|g| rewrite_unnest_expr(g, &col, &new_name))
-                            .collect();
-                        items_owned[ui] = SelectItem::Column(new_name.clone());
-                        unnest_expansion = Some((new_name, out));
-                    }
-                }
-            }
-            let items: &[SelectItem] = &items_owned;
-            // `FROM (SELECT …)`: run the subquery first and scan its result.
-            // Its columns become a synthetic table so names resolve. A `FROM <cte>`
-            // uses the rows materialised above the same way.
-            let from_derived: Option<String> = if derived.is_some() && cross_tables.is_empty() {
+                &mut where_pred,
+                &mut having,
+                &mut group_by,
+            )
+            .await?;
+        let items: &[SelectItem] = &items_owned;
+        // `FROM (SELECT …)`: its columns become a synthetic table so names
+        // resolve. A `FROM <cte>` uses the rows materialised earlier.
+        let from_effective: Option<String> =
+            if relations.derived.is_some() && cross_tables.is_empty() {
                 Some("__derived".to_string())
             } else {
                 from.clone()
             };
-            // The name a nested query uses for this relation: the CTE alias or the
-            // base table (the derived-table alias is not in the AST, so a derived
-            // table's columns are referenced unqualified).
-            let outer_table_name = from.clone().unwrap_or_default();
-            let from = &from_derived;
-            // A WHERE clause must be a predicate: `WHERE c1` on a
-            // non-boolean column is rejected by the reference.
-            if let (Some(t), Some(p), None) = (from.as_ref(), where_pred.as_ref(), derived.as_ref())
-            {
-                self.validate_where_predicate(t, p)?;
-            }
-            // SUM/AVG require a numeric argument.
-            if let (Some(t), None) = (from.as_ref(), derived.as_ref()) {
-                self.validate_aggregate_args(t, items)?;
-            }
-            // `AND`/`OR`/`NOT` take boolean operands: a projected
-            // arithmetic expression such as `c1 + 0.1 and c2 - 1.0` is
-            // invalid (the reference rejects it).
-            for it in items {
-                match it {
-                    SelectItem::Expr(e) => validate_boolean_expr(e)?,
-                    SelectItem::Func { args, .. } => {
-                        for a in args {
-                            validate_boolean_expr(a)?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let (Some(_), Some(s)) = (from.as_ref(), search.as_deref()) {
-                validate_search_pseudo_columns(s, items)?;
-                // an outer WHERE cannot be combined with an in-subsearch filter
-                if where_pred.is_some() && s.matches.iter().any(|m| m.filter.is_some()) {
-                    return Err(Error::Invalid(
-                        "cannot have both a where clause and a subsearch filter".into(),
-                    ));
-                }
-            }
-            let mut tables: Vec<(String, Vec<String>)> = Vec::new();
-            if let Some(t) = from {
-                let cols = match &derived {
-                    Some((cols, _)) => cols.clone(),
-                    None => self.table_schema(t)?,
-                };
-                tables.push((t.clone(), cols));
-            }
-            let mut unnest_rows: Option<Vec<Vec<Value>>> = None;
-            if let Some((name, rows)) = unnest_expansion {
-                if let Some(entry) = tables.first_mut() {
-                    entry.1.push(name);
-                }
-                unnest_rows = Some(rows);
-            }
-            for table in cross_tables {
-                let (name, columns) = if table
-                    .trim_start()
-                    .to_ascii_uppercase()
-                    .starts_with("SELECT ")
-                {
-                    let relation = self.derived_table(table).await?;
-                    let columns = relation.0.clone();
-                    cte_scope.insert(table.clone(), relation);
-                    (table.clone(), columns)
-                } else if let Some((name, (columns, _))) =
-                    cte_scope.get_key_value(&table.to_ascii_lowercase())
-                {
-                    (name.clone(), columns.clone())
-                } else {
-                    (table.clone(), self.table_schema(table)?)
-                };
-                tables.push((name, columns));
-            }
-            if let Some(JoinClause { table, .. }) = join {
-                tables.push((table.clone(), self.table_schema(table)?));
-            }
-            // SEARCH MATCH: run the search first, then expose its result rows
-            // (plus hidden ROW_ID/SIMILARITY/DISTANCE/SCORE columns) as the scan.
-            // A derived table's rows are the scan source from the start.
-            let mut override_rows: Option<Vec<Vec<Value>>> = derived.map(|(_, rows)| rows);
-            // A plain projection answered by the block mirror arrives as a block, not
-            // as rows: `direct_projection` hands it over untouched.
-            let mut override_block: Option<Batch> = None;
-            // The search is **deferred** to `run_plan`, which runs it once the
-            // optimizer has pruned the scan's column list. That is what lets
-            // `SELECT ROW_ID()` keep none of the table's columns and skip
-            // reading the ranked rows, without a second copy of the pruner's
-            // decision here. The scan's schema still carries the four hidden
-            // columns, so the binder resolves `SCORE()`/`ROW_ID()` against them.
-            let mut search_pred: Option<Expr> = None;
-            let mut is_search = false;
-            if let (Some(_t), Some(_s)) = (from.as_ref(), search.as_deref()) {
-                if let Some(p) = where_pred.as_ref() {
-                    search_pred = Some(planner::predicate_expr(p, &tables[0].1)?);
-                }
-                if let Some(entry) = tables.first_mut() {
-                    entry
-                        .1
-                        .extend(planner::SEARCH_HIDDEN_NAMES.iter().map(|x| x.to_string()));
-                    is_search = true;
-                }
-            }
-            // Projection-only scan: read just the selected columns from the
-            // C++ block mirror when that mirror is as fresh as the row
-            // store (plan #87). `SELECT id, name` then avoids decoding the
-            // wide columns (embeddings, text) altogether.
-            // The projection-only scan reads just the selected columns, so a row it
-            // returns has neither the dependent join's hidden columns nor the
-            // width the hidden-value pass expects.
-            if override_rows.is_none()
-                && dependent.is_none()
-                && single_table
-                && search.is_none()
-                && where_pred.is_none()
-                && group_by.is_empty()
-                && having.is_none()
-                && order_by.is_empty()
-                && limit_value.is_none()
-                && offset_value.is_none()
-                && !*distinct
-            {
-                if let Some(t) = from.as_ref() {
-                    override_block = self.try_projection(t, items)?;
-                }
-            }
-            // `ROW_ID()` outside a SEARCH exposes the row's sequence number
-            // as a hidden scan column.
-            let mut rowid_col = false;
-            if search.is_none() {
-                if let Some(t) = from.as_ref() {
-                    if unnest_rows.is_none() && uses_row_id(items) {
-                        if let Some(entry) = tables.first_mut() {
-                            entry.1.push("#_row_id".into());
-                        }
-                        let rows: Vec<Vec<Value>> = self
-                            .fetch_rows_with_ids(t)
-                            .await?
-                            .into_iter()
-                            .map(|(seq, mut r)| {
-                                r.push(Value::Int(seq as i64));
-                                r
-                            })
-                            .collect();
-                        override_rows = Some(rows);
-                        rowid_col = true;
-                    }
-                }
-            }
-            let _ = rowid_col;
-            // `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` are hidden scan
-            // columns of every table, exactly like `ROW_ID()` above: the values
-            // come from each block's `version` file
-            // (`BlockVersion::GetCreateTS`/`GetDeleteTS` in the reference), so
-            // the scan appends them and the projection reads them by position.
-            if search.is_none() {
-                if let Some(t) = from.as_ref() {
-                    let (want_create, want_delete) = uses_timestamps(items);
-                    if unnest_rows.is_none() && (want_create || want_delete) {
-                        let mut stamps = self.row_timestamps(t);
-                        if let Some(entry) = tables.first_mut() {
-                            if want_create {
-                                entry.1.push("#_create_timestamp".into());
-                            }
-                            if want_delete {
-                                entry.1.push("#_delete_timestamp".into());
-                            }
-                        }
-                        let rows: Vec<Vec<Value>> = self
-                            .fetch_rows_with_ids(t)
-                            .await?
-                            .into_iter()
-                            .map(|(seq, mut r)| {
-                                // A row the blocks do not hold (still in the
-                                // append buffer) has no version record. The
-                                // reference answers `MAX_TIMESTAMP` past a
-                                // version's extent (`BlockVersion::GetCreateTS`
-                                // fills `u64::MAX`, which prints as `-1` through
-                                // the `kBigInt` column), so it does the same
-                                // here rather than inventing a ts.
-                                let (create_ts, delete_ts) =
-                                    stamps.remove(&seq).unwrap_or((u64::MAX, 0));
-                                if want_create {
-                                    r.push(Value::Int(create_ts as i64));
-                                }
-                                if want_delete {
-                                    r.push(Value::Int(delete_ts as i64));
-                                }
-                                r
-                            })
-                            .collect();
-                        override_rows = Some(rows);
-                    }
-                }
-            }
-            // An ORDER BY key that names a select alias is rewritten to the
-            // corresponding output label.
-            let order_keys: Vec<parser::OrderKey> = order_by
-                .iter()
-                .map(|ok| {
-                    let mut ok = ok.clone();
-                    if let Some(i) = aliases
-                        .iter()
-                        .position(|a| a.as_deref() == Some(ok.column.as_str()))
-                    {
-                        if let Some(item) = items.get(i) {
-                            ok.column = planner::item_label(item);
-                        }
-                    }
-                    ok
-                })
-                .collect();
-            if unnest_rows.is_some() {
-                override_rows = unnest_rows;
-            }
-            // The dependent join's value columns belong to the scanned relation, so
-            // the statements rewritten by `dependent.rs` resolve them like any
-            // other column (the same way `#_row_id` and the search columns work).
-            if let Some(dep) = dependent.as_ref() {
-                if let Some(entry) = tables.first_mut() {
-                    entry.1.extend(dep.column_names());
-                }
-            }
-            // C++ `QueryBinder::BindSelect` is the entry point that turns a parsed
-            // `SELECT` into a bound plan; it owns the clause ordering.
-            // The SEARCH clause decides which pseudo-columns this statement may
-            // read (`SCORE` needs a fusion or a text/tensor match,
-            // `DISTANCE`/`SIMILARITY` need a vector match with a matching
-            // metric). Building the reduced `SearchExpr` here is what the
-            // reference's `BoundSearch` inspects.
-            let search_expr = search.as_ref().map(|clause| {
-                use planner::bind_context::{
-                    KnnDistanceType, MatchExpr, SearchExpr, SparseMetricType,
-                };
-                let mut match_exprs = Vec::with_capacity(clause.matches.len());
-                for m in &clause.matches {
-                    match m.kind.to_ascii_uppercase().as_str() {
-                        "DENSE" | "VECTOR" => {
-                            let metric = match m.args.get(2) {
-                                Some(ExprAst::Literal(parser::Literal::Str(s))) => {
-                                    s.to_ascii_lowercase()
-                                }
-                                _ => String::new(),
-                            };
-                            let kind = match metric.as_str() {
-                                "ip" | "inner_product" => KnnDistanceType::InnerProduct,
-                                "cosine" => KnnDistanceType::Cosine,
-                                "hamming" => KnnDistanceType::Hamming,
-                                _ => KnnDistanceType::L2,
-                            };
-                            match_exprs.push(MatchExpr::Knn(kind));
-                        }
-                        "SPARSE" => {
-                            match_exprs.push(MatchExpr::MatchSparse(SparseMetricType::InnerProduct))
-                        }
-                        "TENSOR" => match_exprs.push(MatchExpr::MatchTensor),
-                        "TEXT" => match_exprs.push(MatchExpr::Match),
-                        _ => {}
-                    }
-                }
-                SearchExpr::new(match_exprs, clause.fusion.is_some())
-            });
-            let mut plan = planner::binder::QueryBinder::new()
-                .bind_select_with_search(
-                    items,
-                    &tables,
-                    join.as_ref(),
-                    where_pred.as_ref(),
-                    &group_by,
-                    having.as_deref(),
-                    &order_keys,
-                    limit_value,
-                    offset_value,
-                    *distinct,
-                    search_expr.as_ref(),
-                )?
-                .plan;
-            // `SELECT sum(c1) AS s` names the output column `s`.
-            apply_select_aliases(&mut plan, aliases);
-            // A full-text `threshold=` filter is answered by the index: the
-            // score needs corpus statistics a row-local predicate cannot see,
-            // so resolve the qualifying rows once and feed them down.
-            if !is_search && override_rows.is_none() && single_table {
-                if let (Some(t), Some(p)) = (from.as_ref(), where_pred.as_ref()) {
-                    if let Some((col, query, packed)) = fulltext_index_call(p) {
-                        let (opts, hint) = packed.split_once('\u{1}').unwrap_or((&packed, ""));
-                        // Only a `threshold=` filter (needs corpus stats) or a
-                        // query targeted at a gram index (needs substring
-                        // semantics) departs from the row-local term match.
-                        let sparsegram = !hint.is_empty()
-                            && self
-                                .analyzer_of_index(t, hint)
-                                .map(|a| a.to_ascii_lowercase().starts_with("sparsegram"))
-                                .unwrap_or(false);
-                        let has_threshold = opts
-                            .split(';')
-                            .any(|o| o.trim().to_ascii_lowercase().starts_with("threshold="));
-                        if !sparsegram && !has_threshold {
-                            override_rows = None;
-                        } else if !hint.is_empty() && has_threshold {
-                            // A positive threshold needs the index-aware BM25
-                            // score, and a named `col@index` must validate and
-                            // use that record's analyzer instead of falling back
-                            // to the column default. Use the exact provider so
-                            // the bare named form agrees with the indexed-scan
-                            // path.
-                            let schema = self.table_schema(t)?;
-                            let expr = planner::predicate_expr(p, &schema)?;
-                            let mut ids: Vec<u64> =
-                                self.fulltext_filter_mask(t, &expr).await?.iter().collect();
-                            ids.sort_unstable();
-                            let wanted = if dependent.is_none() {
-                                plan_wanted_schema_cols(&schema, &plan, None)
-                            } else {
-                                None
-                            };
-                            let mut out =
-                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-                            if rowid_col {
-                                for (r, id) in out.iter_mut().zip(ids.iter()) {
-                                    r.push(Value::Int(*id as i64));
-                                }
-                            }
-                            override_rows = Some(out);
-                        } else if sparsegram {
-                            let schema = self.table_schema(t)?;
-                            let needle = query.trim().trim_matches('"').to_lowercase();
-                            let keep: Vec<u64> = match schema.iter().position(|c| c == &col) {
-                                None => Vec::new(),
-                                Some(ci) => self
-                                    .fetch_rows_with_ids_wanted(t, &[], Some(&[ci]))
-                                    .await?
-                                    .into_iter()
-                                    .filter(|(_, r)| match r.get(ci) {
-                                        Some(Value::Str(s)) => s.to_lowercase().contains(&needle),
-                                        Some(v) => {
-                                            v.to_slt_string().to_lowercase().contains(&needle)
-                                        }
-                                        None => false,
-                                    })
-                                    .map(|(id, _)| id as u64)
-                                    .collect(),
-                            };
-                            let wanted = if dependent.is_none() {
-                                plan_wanted_schema_cols(&schema, &plan, None)
-                            } else {
-                                None
-                            };
-                            let mut out =
-                                self.fetch_rows_by_ids_wanted(t, &keep, wanted.as_deref())?;
-                            if rowid_col {
-                                for (r, id) in out.iter_mut().zip(keep.iter()) {
-                                    r.push(Value::Int(*id as i64));
-                                }
-                            }
-                            override_rows = Some(out);
-                        } else {
-                            let m = MatchClause {
-                                kind: "TEXT".into(),
-                                column: col,
-                                args: vec![
-                                    ExprAst::Literal(Literal::Str(query)),
-                                    ExprAst::Literal(Literal::Str(opts.to_string())),
-                                ],
-                                filter: None,
-                            };
-                            // Only the row id is read here, so that is the whole
-                            // column list the search has to produce.
-                            let row_id_only = ["#_row_id".to_string()];
-                            let (rows, _) = self
-                                .search_text_terms(t, &m, None, &[], &row_id_only)
-                                .await?;
-                            let mut ids: Vec<u64> = rows
-                                .iter()
-                                // The row id is the **last** hidden column, as in
-                                // the reference (`column_cnt_ - 1`).
-                                .filter_map(|r| match r.last() {
-                                    Some(Value::Int(i)) => Some(*i as u64),
-                                    _ => None,
-                                })
-                                .collect();
-                            // Table order, not score order: this is a WHERE filter.
-                            ids.sort_unstable();
-                            let wanted = if dependent.is_none() {
-                                self.table_schema(t)
-                                    .ok()
-                                    .and_then(|s| plan_wanted_schema_cols(&s, &plan, None))
-                            } else {
-                                None
-                            };
-                            let mut out =
-                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-                            if rowid_col {
-                                for (r, id) in out.iter_mut().zip(ids.iter()) {
-                                    r.push(Value::Int(*id as i64));
-                                }
-                            }
-                            override_rows = Some(out);
-                        }
-                    }
-                }
-            }
-            // index scan: an equality predicate on an indexed single-table
-            // column fetches only the matching rows.
-            if !is_search && override_rows.is_none() && single_table {
-                if let (Some(t), Some(pred)) = (from.as_ref(), where_pred.as_ref()) {
-                    if let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() {
-                        if let Some(ids) = self.index_lookup(t, col, val) {
-                            let wanted = if dependent.is_none() {
-                                self.table_schema(t)
-                                    .ok()
-                                    .and_then(|s| plan_wanted_schema_cols(&s, &plan, None))
-                            } else {
-                                None
-                            };
-                            let mut rows =
-                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-                            if rowid_col {
-                                for (r, id) in rows.iter_mut().zip(ids.iter()) {
-                                    r.push(Value::Int(*id as i64));
-                                }
-                            }
-                            override_rows = Some(rows);
-                        }
-                    }
-                }
-            }
-            // C++ `ApplyFastRoughFilter` then `IndexScanBuilder`, the first two
-            // optimizer rules. Both need the table's index catalog, which the
-            // planner does not own, so the executor binds it to this scan.
-            let mut candidate = None;
-            let mut unmatchable = false;
-            let mut fulltext_substring = false;
-            let mut rough_filter_done = false;
-            // The scan's catalog, kept so the production optimizer can run the
-            // reference's `ApplyFastRoughFilter` rule against the real indexes
-            // instead of the empty one `FastRoughFilterRule::default()` carries.
-            let mut scan_catalog: Option<planner::index_scan::IndexCatalog> = None;
-            let scan_source = plan_scan_of(&plan);
-            if single_table && override_rows.is_none() {
-                if let (Some(t), Some((_, scan_columns))) = (from.as_ref(), scan_source.as_ref()) {
-                    let mut catalog = self.index_catalog(t, scan_columns);
-                    // The analyzed form of every `filter_fulltext` query, so the
-                    // planner asks the index for the same terms the index holds
-                    // (C++ builds a `SearchDriver` from the column's analyzer).
-                    if let Some(pred) = where_pred.as_ref() {
-                        let bound = planner::predicate_expr(pred, scan_columns)?;
-                        catalog.fulltext_terms =
-                            self.fulltext_query_terms(t, scan_columns, &bound)?;
-                    }
-                    scan_catalog = Some(catalog.clone());
-                    unmatchable = planner::index_scan::ApplyFastRoughFilter::build(&plan, &catalog)
-                        .iter()
-                        .any(|binding| {
-                            binding.evaluator.tag()
-                                == planner::index_scan::FastRoughFilterTag::AlwaysFalse
-                        });
-                    if !unmatchable {
-                        // The reference's first two rules, in its order
-                        // (`optimizer_impl.cpp:40-41`): the rough filter, then the
-                        // index scan. The rule rewrites the plan into an
-                        // `IndexScan` node that owns the evaluator; the executor
-                        // reads it back from there.
-                        let regex = self.regex_index_catalog(t, scan_columns);
-                        let mut index_optimizer = planner::optimize::Optimizer::new();
-                        index_optimizer.add_rule(Box::new(
-                            planner::optimize::FastRoughFilterRule::new(catalog.clone()),
-                        ));
-                        index_optimizer.add_rule(Box::new(
-                            planner::index_scan::IndexScanRule::new(
-                                catalog.clone(),
-                                Some(regex.clone()),
-                            ),
-                        ));
-                        plan = index_optimizer.optimize(plan)?;
-                        rough_filter_done = true;
-                        if let Some(pushed) = plan_index_candidate(&plan) {
-                            // A sparse-gram leaf needs the whole-scan cache bypass;
-                            // per-leaf matching still follows each index's tokenizer.
-                            fulltext_substring = fulltext_has_sparsegram(
-                                self,
-                                t,
-                                scan_columns,
-                                &pushed.index_filter,
-                            );
-                            candidate = Some((*pushed).clone());
-                        }
-                    }
-                }
-            }
-            // index scan: the planner already merged the predicate into per-column
-            // intervals (`Secondary { ranges }`), so an integer range is answered
-            // from the sealed chunks and the tail instead of materialising the
-            // whole table. This has to run after `IndexScanBuilder` (the candidate
-            // only exists from here on) and before `run_plan`; `=` never gets here
-            // (see `index_scan_range_rows`).
-            if !is_search && override_rows.is_none() && single_table {
-                if let (Some(t), Some((_, scan_columns)), Some(candidate)) =
-                    (from.as_ref(), scan_source.as_ref(), candidate.as_ref())
-                {
-                    if let Some(ids) =
-                        self.index_scan_range_rows(t, &candidate.evaluator, scan_columns)
-                    {
-                        let wanted = if dependent.is_none() {
-                            self.table_schema(t).ok().and_then(|s| {
-                                plan_wanted_schema_cols(&s, &plan, Some((candidate, scan_columns)))
-                            })
-                        } else {
-                            None
-                        };
-                        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
-                        if rowid_col {
-                            for (r, id) in rows.iter_mut().zip(ids.iter()) {
-                                r.push(Value::Int(*id as i64));
-                            }
-                        }
-                        override_rows = Some(rows);
-                    }
-                }
-            }
-            // The inner side of the dependent join runs once per distinct key over
-            // the materialised outer relation; each row then carries the result as
-            // an ordinary column, so `WHERE`, `HAVING`, `ORDER BY` and the
-            // projection see it through the regular path.
-            if let Some(dep) = dependent.as_ref() {
-                // With a join the hidden columns belong to the FROM side, which is
-                // what the join source consumes as its left input.
-                let Some(table) = from.as_ref() else {
-                    return Err(Error::Invalid(
-                        "correlated subquery needs a source relation".into(),
-                    ));
-                };
-                // `tables` already carries the enclosing relation's columns (a CTE
-                // or a derived table has no catalog entry), and a derived table's
-                // rows are the scan source from the start. The dependent join's
-                // hidden names were appended last: the rows do not have them yet.
-                let mut schema = tables
-                    .first()
-                    .map(|(_, columns)| columns.clone())
-                    .unwrap_or_default();
-                schema.truncate(schema.len().saturating_sub(dep.column_names().len()));
-                let mut rows = match override_rows.take() {
-                    Some(rows) => rows,
-                    None => self.fetch_rows(table).await?,
-                };
-                dep.apply(self, &cte_scope, &outer_table_name, &schema, &mut rows)
-                    .await?;
-                override_rows = Some(rows);
-            }
-            // A `SEARCH` materialised its rows in the scan's **pruned** layout,
-            // not the table's: `None` tells the operators the rows already match
-            // `Scan.columns`, so nothing remaps them (a remap would read the
-            // table's offsets out of a row that only carries the kept columns).
-            let source_columns = if is_search {
-                None
-            } else {
-                tables.first().map(|(_, columns)| columns.clone())
-            };
-            let (columns, rows, total_hits_count) = self
-                .run_plan(
-                    plan,
-                    &cte_scope,
-                    override_rows,
-                    override_block,
-                    source_columns,
-                    candidate,
-                    unmatchable,
-                    fulltext_substring,
-                    scan_catalog,
-                    rough_filter_done,
-                    search.as_deref().map(|s| (s.clone(), search_pred.clone())),
-                )
-                .await?;
-            Ok((columns, rows, total_hits_count))
+        // The name a nested query uses for this relation: the CTE alias or the
+        // base table (the derived-table alias is not in the AST).
+        let outer_table_name = from.clone().unwrap_or_default();
+        self.validate_select_stage(
+            from_effective.as_ref(),
+            relations.derived.as_ref(),
+            search.as_deref(),
+            where_pred.as_ref(),
+            items,
+        )?;
+        let (mut tables, unnest_rows) = self
+            .build_select_tables(
+                from_effective.as_ref(),
+                relations.derived.as_ref(),
+                unnest,
+                cross_tables,
+                join.as_ref(),
+                cte_scope,
+            )
+            .await?;
+        // A derived table's rows are the scan source from the start.
+        let mut override_rows = relations.derived.map(|(_, rows)| rows);
+        // SEARCH MATCH: run the search first, then expose its result rows (plus
+        // hidden ROW_ID/SIMILARITY/DISTANCE/SCORE columns) as the scan.
+        let (is_search, search_pred) = apply_search_schema(
+            from_effective.as_ref(),
+            search.as_deref(),
+            where_pred.as_ref(),
+            &mut tables,
+        )?;
+        // Projection-only scan: read just the selected columns from the C++
+        // block mirror when that mirror is as fresh as the row store.
+        let projection_eligible = projection_only_eligible(
+            override_rows.is_none(),
+            relations.dependent.is_none(),
+            single_table,
+            search.is_none(),
+            where_pred.is_none(),
+            group_by.is_empty(),
+            having.is_none(),
+            order_by.is_empty(),
+            limit_value.is_none(),
+            offset_value.is_none(),
+            !*distinct,
+        );
+        let override_block =
+            self.projection_override(from_effective.as_ref(), items, projection_eligible)?;
+        let has_unnest = unnest_rows.is_some();
+        let rowid_col = self
+            .apply_rowid_column(
+                search.as_deref(),
+                from_effective.as_ref(),
+                has_unnest,
+                items,
+                &mut tables,
+                &mut override_rows,
+            )
+            .await?;
+        self.apply_timestamp_columns(
+            search.as_deref(),
+            from_effective.as_ref(),
+            has_unnest,
+            items,
+            &mut tables,
+            &mut override_rows,
+        )
+        .await?;
+        // An ORDER BY key that names a select alias is rewritten to the
+        // corresponding output label.
+        let order_keys = order_keys_with_aliases(&order_by, aliases, items);
+        override_rows = unnest_rows.or(override_rows);
+        // The dependent join's value columns belong to the scanned relation.
+        append_dependent_columns(relations.dependent.as_ref(), &mut tables);
+        let dependent_schema = dependent_outer_schema(&tables, relations.dependent.as_ref());
+        let source_columns = if is_search {
+            None
+        } else {
+            tables.first().map(|(_, columns)| columns.clone())
+        };
+        // The SEARCH clause decides which pseudo-columns this statement may
+        // read; building the reduced `SearchExpr` here mirrors the reference's
+        // `BoundSearch` inspection.
+        let search_expr = build_search_expr(search.as_deref());
+        // `SELECT sum(c1) AS s` names the output column `s`.
+        let mut plan = planner::binder::QueryBinder::new()
+            .bind_select_with_search(
+                items,
+                &tables,
+                join.as_ref(),
+                where_pred.as_ref(),
+                &group_by,
+                having.as_deref(),
+                &order_keys,
+                limit_value,
+                offset_value,
+                *distinct,
+                search_expr.as_ref(),
+            )?
+            .plan;
+        apply_select_aliases(&mut plan, aliases);
+        let search_arg = search.as_deref().map(|s| (s.clone(), search_pred.clone()));
+        Ok(PreparedPlan {
+            plan,
+            override_rows,
+            override_block,
+            search_arg,
+            is_search,
+            rowid_col,
+            dependent: relations.dependent,
+            outer_table_name,
+            dependent_schema,
+            source_columns,
+            from: from_effective,
+            where_pred,
+            single_table,
         })
+    }
+
+    async fn execute_prepared_select(
+        &self,
+        prepared: PreparedPlan,
+        cte_scope: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+    ) -> Result<(Vec<String>, Batch, Option<usize>)> {
+        let PreparedPlan {
+            plan,
+            mut override_rows,
+            override_block,
+            search_arg,
+            is_search,
+            rowid_col,
+            dependent,
+            outer_table_name,
+            dependent_schema,
+            source_columns,
+            from,
+            where_pred,
+            single_table,
+        } = prepared;
+        let plain_scan = !is_search && single_table;
+        let has_dependent = dependent.is_some();
+        // A full-text `threshold=` filter is answered by the index: resolve the
+        // qualifying rows once and feed them down.
+        self.apply_fulltext_filter(
+            &mut override_rows,
+            plain_scan,
+            from.as_ref(),
+            where_pred.as_ref(),
+            &plan,
+            has_dependent,
+            rowid_col,
+        )
+        .await?;
+        // index scan: an equality predicate on an indexed single-table column
+        // fetches only the matching rows.
+        self.apply_index_lookup(
+            &mut override_rows,
+            plain_scan,
+            from.as_ref(),
+            where_pred.as_ref(),
+            &plan,
+            has_dependent,
+            rowid_col,
+        )?;
+        // C++ `ApplyFastRoughFilter` then `IndexScanBuilder`, the first two
+        // optimizer rules. Both need the table's index catalog, which the
+        // planner does not own, so the executor binds it to this scan.
+        let scan_source = plan_scan_of(&plan);
+        let scan = self.optimize_scan_plan(
+            plan,
+            from.as_ref(),
+            where_pred.as_ref(),
+            single_table,
+            override_rows.is_some(),
+        )?;
+        // index scan: the planner already merged the predicate into per-column
+        // intervals (`Secondary { ranges }`), so an integer range is answered
+        // from the sealed chunks and the tail.
+        self.apply_index_range(
+            &mut override_rows,
+            plain_scan,
+            from.as_ref(),
+            scan_source.as_ref(),
+            scan.candidate.as_ref(),
+            &scan.plan,
+            has_dependent,
+            rowid_col,
+        )?;
+        // The inner side of the dependent join runs once per distinct key over
+        // the materialised outer relation.
+        self.apply_dependent_join(
+            dependent.as_ref(),
+            from.as_ref(),
+            cte_scope,
+            &outer_table_name,
+            &dependent_schema,
+            &mut override_rows,
+        )
+        .await?;
+        self.run_plan(
+            scan.plan,
+            cte_scope,
+            override_rows,
+            override_block,
+            source_columns,
+            scan.candidate,
+            scan.unmatchable,
+            scan.fulltext_substring,
+            scan.scan_catalog,
+            scan.rough_filter_done,
+            search_arg,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_fulltext_filter(
+        &self,
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+        eligible: bool,
+        from: Option<&String>,
+        where_pred: Option<&Predicate>,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        rowid_col: bool,
+    ) -> Result<()> {
+        if !eligible || override_rows.is_some() {
+            return Ok(());
+        }
+        let (Some(t), Some(pred)) = (from, where_pred) else {
+            return Ok(());
+        };
+        let Some((col, query, packed)) = fulltext_index_call(pred) else {
+            return Ok(());
+        };
+        let (opts, hint) = packed.split_once('\u{1}').unwrap_or((&packed, ""));
+        let sparsegram = self.uses_sparsegram_index(t, hint);
+        let has_threshold = opts
+            .split(';')
+            .any(|o| o.trim().to_ascii_lowercase().starts_with("threshold="));
+        if !sparsegram && !has_threshold {
+            return Ok(());
+        }
+        let rows = if !hint.is_empty() && has_threshold {
+            self.fulltext_threshold_rows(t, pred, plan, has_dependent, rowid_col)
+                .await?
+        } else if sparsegram {
+            self.fulltext_substring_rows(t, &col, &query, plan, has_dependent, rowid_col)
+                .await?
+        } else {
+            self.fulltext_terms_rows(t, &col, &query, opts, plan, has_dependent, rowid_col)
+                .await?
+        };
+        *override_rows = Some(rows);
+        Ok(())
+    }
+
+    fn uses_sparsegram_index(&self, table: &str, hint: &str) -> bool {
+        !hint.is_empty()
+            && self
+                .analyzer_of_index(table, hint)
+                .map(|a| a.to_ascii_lowercase().starts_with("sparsegram"))
+                .unwrap_or(false)
+    }
+
+    async fn fulltext_threshold_rows(
+        &self,
+        table: &str,
+        pred: &Predicate,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        rowid_col: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let schema = self.table_schema(table)?;
+        let expr = planner::predicate_expr(pred, &schema)?;
+        let mut ids: Vec<u64> = self
+            .fulltext_filter_mask(table, &expr)
+            .await?
+            .iter()
+            .collect();
+        ids.sort_unstable();
+        let wanted = if has_dependent {
+            None
+        } else {
+            plan_wanted_schema_cols(&schema, plan, None)
+        };
+        let mut out = self.fetch_rows_by_ids_wanted(table, &ids, wanted.as_deref())?;
+        push_rowids(&mut out, &ids, rowid_col);
+        Ok(out)
+    }
+
+    async fn fulltext_substring_rows(
+        &self,
+        table: &str,
+        col: &str,
+        query: &str,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        rowid_col: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let schema = self.table_schema(table)?;
+        let needle = query.trim().trim_matches('"').to_lowercase();
+        let keep: Vec<u64> = match schema.iter().position(|c| c == col) {
+            None => Vec::new(),
+            Some(ci) => self
+                .fetch_rows_with_ids_wanted(table, &[], Some(&[ci]))
+                .await?
+                .into_iter()
+                .filter(|(_, row)| row_contains_needle(row, ci, &needle))
+                .map(|(id, _)| id as u64)
+                .collect(),
+        };
+        let wanted = if has_dependent {
+            None
+        } else {
+            plan_wanted_schema_cols(&schema, plan, None)
+        };
+        let mut out = self.fetch_rows_by_ids_wanted(table, &keep, wanted.as_deref())?;
+        push_rowids(&mut out, &keep, rowid_col);
+        Ok(out)
+    }
+
+    async fn fulltext_terms_rows(
+        &self,
+        table: &str,
+        col: &str,
+        query: &str,
+        opts: &str,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        rowid_col: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let clause = MatchClause {
+            kind: "TEXT".into(),
+            column: col.to_string(),
+            args: vec![
+                ExprAst::Literal(Literal::Str(query.to_string())),
+                ExprAst::Literal(Literal::Str(opts.to_string())),
+            ],
+            filter: None,
+        };
+        // Only the row id is read here, so that is the whole column list the
+        // search has to produce.
+        let row_id_only = ["#_row_id".to_string()];
+        let (rows, _) = self
+            .search_text_terms(table, &clause, None, &[], &row_id_only)
+            .await?;
+        let mut ids: Vec<u64> = rows.iter().filter_map(|row| row_last_id(row)).collect();
+        // Table order, not score order: this is a WHERE filter.
+        ids.sort_unstable();
+        let wanted = if has_dependent {
+            None
+        } else {
+            self.table_schema(table)
+                .ok()
+                .and_then(|s| plan_wanted_schema_cols(&s, plan, None))
+        };
+        let mut out = self.fetch_rows_by_ids_wanted(table, &ids, wanted.as_deref())?;
+        push_rowids(&mut out, &ids, rowid_col);
+        Ok(out)
+    }
+
+    fn apply_index_lookup(
+        &self,
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+        eligible: bool,
+        from: Option<&String>,
+        where_pred: Option<&Predicate>,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        rowid_col: bool,
+    ) -> Result<()> {
+        if !eligible || override_rows.is_some() {
+            return Ok(());
+        }
+        let (Some(t), Some(pred)) = (from, where_pred) else {
+            return Ok(());
+        };
+        let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() else {
+            return Ok(());
+        };
+        let Some(ids) = self.index_lookup(t, col, val) else {
+            return Ok(());
+        };
+        let wanted = if has_dependent {
+            None
+        } else {
+            self.table_schema(t)
+                .ok()
+                .and_then(|s| plan_wanted_schema_cols(&s, plan, None))
+        };
+        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
+        push_rowids(&mut rows, &ids, rowid_col);
+        *override_rows = Some(rows);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_index_range(
+        &self,
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+        eligible: bool,
+        from: Option<&String>,
+        scan_source: Option<&(String, Vec<String>)>,
+        candidate: Option<&planner::index_scan::IndexScanCandidate>,
+        plan: &LogicalPlan,
+        has_dependent: bool,
+        rowid_col: bool,
+    ) -> Result<()> {
+        if !eligible || override_rows.is_some() {
+            return Ok(());
+        }
+        let (Some(t), Some((_, scan_columns)), Some(candidate)) = (from, scan_source, candidate)
+        else {
+            return Ok(());
+        };
+        let Some(ids) = self.index_scan_range_rows(t, &candidate.evaluator, scan_columns) else {
+            return Ok(());
+        };
+        let wanted = if has_dependent {
+            None
+        } else {
+            self.table_schema(t)
+                .ok()
+                .and_then(|s| plan_wanted_schema_cols(&s, plan, Some((candidate, scan_columns))))
+        };
+        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
+        push_rowids(&mut rows, &ids, rowid_col);
+        *override_rows = Some(rows);
+        Ok(())
+    }
+
+    fn build_scan_catalog(
+        &self,
+        table: &str,
+        scan_columns: &[String],
+        where_pred: Option<&Predicate>,
+    ) -> Result<planner::index_scan::IndexCatalog> {
+        // The analyzed form of every `filter_fulltext` query, so the planner
+        // asks the index for the same terms the index holds.
+        let mut catalog = self.index_catalog(table, scan_columns);
+        if let Some(pred) = where_pred {
+            let bound = planner::predicate_expr(pred, scan_columns)?;
+            catalog.fulltext_terms = self.fulltext_query_terms(table, scan_columns, &bound)?;
+        }
+        Ok(catalog)
+    }
+
+    fn run_index_optimizer(
+        &self,
+        plan: LogicalPlan,
+        catalog: planner::index_scan::IndexCatalog,
+        table: &str,
+        scan_columns: &[String],
+    ) -> Result<(
+        LogicalPlan,
+        Option<planner::index_scan::IndexScanCandidate>,
+        bool,
+    )> {
+        let regex = self.regex_index_catalog(table, scan_columns);
+        let mut index_optimizer = planner::optimize::Optimizer::new();
+        index_optimizer.add_rule(Box::new(planner::optimize::FastRoughFilterRule::new(
+            catalog.clone(),
+        )));
+        index_optimizer.add_rule(Box::new(planner::index_scan::IndexScanRule::new(
+            catalog,
+            Some(regex.clone()),
+        )));
+        let plan = index_optimizer.optimize(plan)?;
+        let Some(pushed) = plan_index_candidate(&plan) else {
+            return Ok((plan, None, false));
+        };
+        let fulltext_substring =
+            fulltext_has_sparsegram(self, table, scan_columns, &pushed.index_filter);
+        Ok((plan, Some((*pushed).clone()), fulltext_substring))
+    }
+
+    fn optimize_scan_plan(
+        &self,
+        plan: LogicalPlan,
+        from: Option<&String>,
+        where_pred: Option<&Predicate>,
+        single_table: bool,
+        has_override_rows: bool,
+    ) -> Result<ScanPlanState> {
+        let mut state = ScanPlanState {
+            plan,
+            candidate: None,
+            unmatchable: false,
+            fulltext_substring: false,
+            rough_filter_done: false,
+            scan_catalog: None,
+        };
+        if !single_table || has_override_rows {
+            return Ok(state);
+        }
+        let scan_source = plan_scan_of(&state.plan);
+        let (Some(t), Some((_, scan_columns))) = (from, scan_source.as_ref()) else {
+            return Ok(state);
+        };
+        let catalog = self.build_scan_catalog(t, scan_columns, where_pred)?;
+        state.scan_catalog = Some(catalog.clone());
+        if is_unmatchable_scan(&state.plan, &catalog) {
+            state.unmatchable = true;
+            return Ok(state);
+        }
+        // The reference's first two rules, in its order: the rough filter, then
+        // the index scan. The rule rewrites the plan into an `IndexScan` node
+        // that owns the evaluator; the executor reads it back from there.
+        let (plan, candidate, fulltext_substring) =
+            self.run_index_optimizer(state.plan, catalog, t, scan_columns)?;
+        state.plan = plan;
+        state.candidate = candidate;
+        state.fulltext_substring = fulltext_substring;
+        state.rough_filter_done = true;
+        Ok(state)
+    }
+
+    async fn apply_dependent_join(
+        &self,
+        dependent: Option<&crate::dependent::DependentJoin>,
+        from: Option<&String>,
+        cte_scope: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer_table_name: &str,
+        dependent_schema: &[String],
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+    ) -> Result<()> {
+        let Some(dep) = dependent else {
+            return Ok(());
+        };
+        // With a join the hidden columns belong to the FROM side, which is what
+        // the join source consumes as its left input.
+        let Some(table) = from else {
+            return Err(Error::Invalid(
+                "correlated subquery needs a source relation".into(),
+            ));
+        };
+        let mut rows = match override_rows.take() {
+            Some(rows) => rows,
+            None => self.fetch_rows(table).await?,
+        };
+        dep.apply(
+            self,
+            cte_scope,
+            outer_table_name,
+            dependent_schema,
+            &mut rows,
+        )
+        .await?;
+        *override_rows = Some(rows);
+        Ok(())
     }
 
     /// Answers `Projection(Scan)` and `Projection(Filter(Scan))` from the
