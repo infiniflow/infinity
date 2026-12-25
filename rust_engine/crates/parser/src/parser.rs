@@ -208,8 +208,7 @@ impl Parser {
         self.advance();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
             // `"c1,c2"` (a double-quoted string) is a quoted *name* for the
-            // lexer, and an option value may legitimately be either. Both
-            // spell the same text, so accept both as the key and as the value.
+            // lexer, and an option value may legitimately be either.
             let key = match self.advance() {
                 Token::Ident(k) | Token::Str(k) | Token::QuotedIdent(k) => k,
                 _ => continue,
@@ -217,24 +216,7 @@ impl Parser {
             if self.peek() == &Token::Op("=".into()) {
                 self.advance();
             }
-            let value = match self.peek().clone() {
-                Token::RParen | Token::Comma => String::new(),
-                Token::Op(sign) if sign == "-" || sign == "+" => {
-                    self.advance();
-                    match self.advance() {
-                        Token::Int(i) => format!("{sign}{i}"),
-                        Token::Float(f) => format!("{sign}{f}"),
-                        _ => String::new(),
-                    }
-                }
-                _ => match self.advance() {
-                    Token::Ident(v) | Token::QuotedIdent(v) => v,
-                    Token::Int(i) => i.to_string(),
-                    Token::Float(f) => f.to_string(),
-                    Token::Str(v) => v,
-                    _ => String::new(),
-                },
-            };
+            let value = self.option_value();
             opts.push((key.to_ascii_uppercase(), value));
             if self.peek() == &Token::Comma {
                 self.advance();
@@ -244,6 +226,27 @@ impl Parser {
         }
         self.expect(Token::RParen)?;
         Ok(opts)
+    }
+
+    fn option_value(&mut self) -> String {
+        match self.peek().clone() {
+            Token::RParen | Token::Comma => String::new(),
+            Token::Op(sign) if sign == "-" || sign == "+" => {
+                self.advance();
+                match self.advance() {
+                    Token::Int(i) => format!("{sign}{i}"),
+                    Token::Float(f) => format!("{sign}{f}"),
+                    _ => String::new(),
+                }
+            }
+            _ => match self.advance() {
+                Token::Ident(v) | Token::QuotedIdent(v) => v,
+                Token::Int(i) => i.to_string(),
+                Token::Float(f) => f.to_string(),
+                Token::Str(v) => v,
+                _ => String::new(),
+            },
+        }
     }
 
     fn expect_ident(&mut self) -> Result<String> {
@@ -497,32 +500,40 @@ impl Parser {
             Token::Ident(s) => s.to_ascii_uppercase(),
             _ => return self.err("expected statement"),
         };
-        match kw.as_str() {
-            "CREATE" => self.parse_create_stmt(),
-            "DROP" => self.parse_drop_stmt(),
-            "SET" if matches!(self.toks.get(self.pos + 1), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("CONFIG")) => {
-                self.parse_set_config_stmt()
-            }
-            "RESTORE" => self.parse_restore_stmt(),
-            "USE" => self.parse_use_stmt(),
-            "DESCRIBE" | "DESC" => self.parse_describe_stmt(),
-            // `FLUSH DATA|CATALOG|LOG|BUFFER` (C++ `FlushStatement`). An
-            // unknown target keeps the old tolerated `Utility` shape.
-            "FLUSH" => self.parse_flush_stmt(),
-            "SET" | "SNAPSHOT" | "DUMP" | "PRAGMA" | "COMPACT" | "OPTIMIZE" | "CHECK" => {
-                self.parse_utility_stmt()
-            }
-            "INSERT" => self.parse_insert_stmt(),
-            "ALTER" => self.parse_alter_stmt(),
-            "WITH" => self.parse_with_stmt(),
-            "SELECT" => self.parse_select_stmt(),
-            "DELETE" => self.parse_delete_stmt(),
-            "UPDATE" => self.parse_update_stmt(),
-            "SHOW" => self.parse_show_stmt(),
-            "EXPLAIN" => self.parse_explain_stmt(),
-            "COPY" => self.parse_copy_stmt(),
-            _ => self.err("unsupported statement"),
+        if kw == "SET"
+            && matches!(self.toks.get(self.pos + 1), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("CONFIG"))
+        {
+            return self.parse_set_config_stmt();
         }
+        let dispatch: &[(&str, for<'a> fn(&'a mut Self) -> Result<Statement>)] = &[
+            ("CREATE", Self::parse_create_stmt),
+            ("DROP", Self::parse_drop_stmt),
+            ("RESTORE", Self::parse_restore_stmt),
+            ("USE", Self::parse_use_stmt),
+            ("DESCRIBE", Self::parse_describe_stmt),
+            ("DESC", Self::parse_describe_stmt),
+            ("FLUSH", Self::parse_flush_stmt),
+            ("SET", Self::parse_utility_stmt),
+            ("SNAPSHOT", Self::parse_utility_stmt),
+            ("DUMP", Self::parse_utility_stmt),
+            ("PRAGMA", Self::parse_utility_stmt),
+            ("COMPACT", Self::parse_utility_stmt),
+            ("OPTIMIZE", Self::parse_utility_stmt),
+            ("CHECK", Self::parse_utility_stmt),
+            ("INSERT", Self::parse_insert_stmt),
+            ("ALTER", Self::parse_alter_stmt),
+            ("WITH", Self::parse_with_stmt),
+            ("SELECT", Self::parse_select_stmt),
+            ("DELETE", Self::parse_delete_stmt),
+            ("UPDATE", Self::parse_update_stmt),
+            ("SHOW", Self::parse_show_stmt),
+            ("EXPLAIN", Self::parse_explain_stmt),
+            ("COPY", Self::parse_copy_stmt),
+        ];
+        if let Some((_, parse)) = dispatch.iter().find(|(k, _)| *k == kw.as_str()) {
+            return parse(self);
+        }
+        self.err("unsupported statement")
     }
 
     /// The `"CREATE"` arm of [`Self::statement`].
@@ -618,6 +629,25 @@ impl Parser {
         self.expect_kw("ON")?;
         let table = self.expect_table_name()?;
         self.expect(Token::LParen)?;
+        let toks = self.collect_index_target_tokens();
+        let column = index_column_from(&toks)?;
+        // tolerate additional index columns
+        while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            self.advance();
+        }
+        self.expect(Token::RParen)?;
+        let (index_type, opts) = self.parse_index_tail()?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            column,
+            index_type,
+            opts,
+            if_not_exists: ine,
+        })
+    }
+
+    fn collect_index_target_tokens(&mut self) -> Vec<Token> {
         // a plain column, or a functional-index expression
         let mut toks: Vec<Token> = Vec::new();
         let mut depth = 0i32;
@@ -638,13 +668,10 @@ impl Parser {
                 }
             }
         }
-        let column = index_column_from(&toks)?;
-        // tolerate additional index columns
-        while !matches!(self.peek(), Token::RParen | Token::Eof) {
-            self.advance();
-        }
-        self.expect(Token::RParen)?;
-        // trailing `USING <kind>` / `WITH (k = v, …)`
+        toks
+    }
+
+    fn parse_index_tail(&mut self) -> Result<(String, Vec<(String, String)>)> {
         let mut index_type = String::new();
         let mut opts: Vec<(String, String)> = Vec::new();
         while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
@@ -660,14 +687,7 @@ impl Parser {
             }
             self.advance();
         }
-        Ok(Statement::CreateIndex {
-            name,
-            table,
-            column,
-            index_type,
-            opts,
-            if_not_exists: ine,
-        })
+        Ok((index_type, opts))
     }
 
     fn parse_index_options(&mut self, opts: &mut Vec<(String, String)>) -> Result<()> {
@@ -723,9 +743,18 @@ impl Parser {
         if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("AS")) {
             return self.err("syntax error, unexpected AS, expecting end of file");
         }
+        let opts = self.parse_table_properties()?;
+        Ok(Statement::CreateTable {
+            name,
+            columns,
+            opts,
+            if_not_exists: ine,
+        })
+    }
+
+    fn parse_table_properties(&mut self) -> Result<Vec<(String, String)>> {
         // `WITH (k = v, …)`: the reference reads the table's properties from
-        // here (`bloom_filter_columns`). Anything else trailing the column list
-        // is tolerated and dropped.
+        // here. Anything else trailing the column list is tolerated and dropped.
         let mut opts: Vec<(String, String)> = Vec::new();
         while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
             if self.eat_kw("WITH") || self.eat_kw("PROPERTIES") {
@@ -738,12 +767,7 @@ impl Parser {
                 self.advance();
             }
         }
-        Ok(Statement::CreateTable {
-            name,
-            columns,
-            opts,
-            if_not_exists: ine,
-        })
+        Ok(opts)
     }
 
     fn skip_paren_group(&mut self) {
@@ -898,21 +922,8 @@ impl Parser {
         self.advance();
         self.expect_kw("INTO")?;
         let table = self.expect_table_name()?;
-        // an explicit column list: INSERT INTO t (a, b) VALUES …
         let columns = if self.peek() == &Token::LParen {
-            self.advance();
-            let mut names = Vec::new();
-            while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                if let Token::Ident(n) = self.peek().clone() {
-                    names.push(n);
-                }
-                self.advance();
-                if self.peek() == &Token::Comma {
-                    self.advance();
-                }
-            }
-            self.expect(Token::RParen)?;
-            Some(names)
+            Some(self.insert_column_list()?)
         } else {
             None
         };
@@ -927,6 +938,31 @@ impl Parser {
             });
         }
         self.expect_kw("VALUES")?;
+        let rows = self.insert_value_rows()?;
+        Ok(Statement::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn insert_column_list(&mut self) -> Result<Vec<String>> {
+        self.advance();
+        let mut names = Vec::new();
+        while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            if let Token::Ident(n) = self.peek().clone() {
+                names.push(n);
+            }
+            self.advance();
+            if self.peek() == &Token::Comma {
+                self.advance();
+            }
+        }
+        self.expect(Token::RParen)?;
+        Ok(names)
+    }
+
+    fn insert_value_rows(&mut self) -> Result<Vec<Vec<Literal>>> {
         let mut rows = Vec::new();
         loop {
             self.expect(Token::LParen)?;
@@ -938,11 +974,7 @@ impl Parser {
                 break;
             }
         }
-        Ok(Statement::Insert {
-            table,
-            columns,
-            rows,
-        })
+        Ok(rows)
     }
 
     /// The `"ALTER"` arm of [`Self::statement`].
@@ -950,59 +982,65 @@ impl Parser {
         self.advance();
         if self.eat_kw("TABLE") {
             let table = self.expect_table_name()?;
-            // tolerate `ADD COLUMN (...)`; other ALTER forms are no-ops.
-            if self.eat_kw("ADD") {
-                let _ = self.eat_kw("COLUMN");
-                let mut columns = Vec::new();
-                if self.peek() == &Token::LParen {
-                    self.advance();
-                    columns = self.column_defs()?;
-                    self.expect(Token::RParen)?;
-                } else if matches!(self.peek(), Token::Ident(_)) {
-                    columns = self.column_defs()?;
-                }
-                Ok(Statement::AlterTableAdd { table, columns })
-            } else if self.eat_kw("RENAME") {
-                // `RENAME [COLUMN …] TO <new name>`
-                while !matches!(self.peek(), Token::Semicolon | Token::Eof)
-                    && !matches!(self.peek(), Token::Ident(v) if v.eq_ignore_ascii_case("TO"))
-                {
-                    self.advance();
-                }
-                let _ = self.eat_kw("TO");
-                let new_name = self.expect_table_name()?;
-                Ok(Statement::RenameTable { table, new_name })
-            } else if self.eat_kw("DROP") {
-                let _ = self.eat_kw("COLUMN");
-                let column = if self.peek() == &Token::LParen {
-                    self.advance();
-                    let c = self.expect_ident()?;
-                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        self.advance();
-                    }
-                    self.expect(Token::RParen)?;
-                    c
-                } else {
-                    self.expect_ident()?
-                };
-                Ok(Statement::AlterTableDropColumn { table, column })
-            } else {
-                while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                    self.advance();
-                }
-                Ok(Statement::Utility {
-                    text: format!("ALTER TABLE {table}"),
-                })
+            return self.parse_alter_table_stmt(table);
+        }
+        // `ALTER <index> ON <table> …` and other forms: tolerated.
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            self.advance();
+        }
+        Ok(Statement::Utility {
+            text: "ALTER".into(),
+        })
+    }
+
+    fn parse_alter_table_stmt(&mut self, table: String) -> Result<Statement> {
+        if self.eat_kw("ADD") {
+            let _ = self.eat_kw("COLUMN");
+            let mut columns = Vec::new();
+            if self.peek() == &Token::LParen {
+                self.advance();
+                columns = self.column_defs()?;
+                self.expect(Token::RParen)?;
+            } else if matches!(self.peek(), Token::Ident(_)) {
+                columns = self.column_defs()?;
             }
-        } else {
-            // `ALTER <index> ON <table> …` and other forms: tolerated.
-            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            return Ok(Statement::AlterTableAdd { table, columns });
+        }
+        if self.eat_kw("RENAME") {
+            // `RENAME [COLUMN …] TO <new name>`
+            while !matches!(self.peek(), Token::Semicolon | Token::Eof)
+                && !matches!(self.peek(), Token::Ident(v) if v.eq_ignore_ascii_case("TO"))
+            {
                 self.advance();
             }
-            Ok(Statement::Utility {
-                text: "ALTER".into(),
-            })
+            let _ = self.eat_kw("TO");
+            let new_name = self.expect_table_name()?;
+            return Ok(Statement::RenameTable { table, new_name });
         }
+        if self.eat_kw("DROP") {
+            let _ = self.eat_kw("COLUMN");
+            let column = self.alter_drop_column_name()?;
+            return Ok(Statement::AlterTableDropColumn { table, column });
+        }
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            self.advance();
+        }
+        Ok(Statement::Utility {
+            text: format!("ALTER TABLE {table}"),
+        })
+    }
+
+    fn alter_drop_column_name(&mut self) -> Result<String> {
+        if self.peek() != &Token::LParen {
+            return self.expect_ident();
+        }
+        self.advance();
+        let c = self.expect_ident()?;
+        while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            self.advance();
+        }
+        self.expect(Token::RParen)?;
+        Ok(c)
     }
 
     /// The `"WITH"` arm of [`Self::statement`].
@@ -1047,35 +1085,19 @@ impl Parser {
         let (items, aliases) = self.select_items()?;
         // `SELECT …, body HIGHLIGHT body, doctitle FROM …`
         let highlight = self.parse_select_highlight();
-        let from = if self.eat_kw("FROM") {
-            Some(self.table_ref()?)
-        } else {
-            None
-        };
+        let from = self.parse_select_from()?;
         let join = self.parse_select_joins()?;
         let cross_tables = self.parse_select_cross_tables()?;
-        let search = if self.eat_kw("SEARCH") {
-            Some(Box::new(self.search_clause()?))
-        } else {
-            None
-        };
-        let where_pred = if self.eat_kw("WHERE") {
-            Some(self.predicate()?)
-        } else {
-            None
-        };
+        let search = self.parse_select_search()?;
+        let where_pred = self.parse_select_where()?;
         let group_by = self.parse_select_group_by()?;
         let having = self.parse_select_having(&group_by)?;
         let order_by = self.parse_select_order_by()?;
         let (limit, limit_expr, offset, offset_expr) = self.parse_select_limit_offset()?;
-        if (offset.is_some() || offset_expr.is_some()) && limit.is_none() && limit_expr.is_none() {
-            return self.err("OFFSET requires LIMIT");
-        }
+        self.validate_select_offset(limit, &limit_expr, offset, &offset_expr)?;
         // `parser.y:1546`: only ORDER BY conflicts with SEARCH;
         // `SEARCH … LIMIT n [OFFSET m]` is valid.
-        if search.is_some() && !order_by.is_empty() {
-            return self.err("SEARCH cannot be combined with ORDER BY");
-        }
+        self.validate_select_search_order(&search, &order_by)?;
         Ok(Statement::Select {
             items,
             from,
@@ -1095,6 +1117,54 @@ impl Parser {
             limit_expr,
             offset_expr,
         })
+    }
+
+    fn parse_select_from(&mut self) -> Result<Option<String>> {
+        if self.eat_kw("FROM") {
+            Ok(Some(self.table_ref()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_select_search(&mut self) -> Result<Option<Box<SearchClause>>> {
+        if self.eat_kw("SEARCH") {
+            Ok(Some(Box::new(self.search_clause()?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_select_where(&mut self) -> Result<Option<Predicate>> {
+        if self.eat_kw("WHERE") {
+            Ok(Some(self.predicate()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn validate_select_offset(
+        &self,
+        limit: Option<u64>,
+        limit_expr: &Option<ExprAst>,
+        offset: Option<u64>,
+        offset_expr: &Option<ExprAst>,
+    ) -> Result<()> {
+        if (offset.is_some() || offset_expr.is_some()) && limit.is_none() && limit_expr.is_none() {
+            return self.err("OFFSET requires LIMIT");
+        }
+        Ok(())
+    }
+
+    fn validate_select_search_order(
+        &self,
+        search: &Option<Box<SearchClause>>,
+        order_by: &[OrderKey],
+    ) -> Result<()> {
+        if search.is_some() && !order_by.is_empty() {
+            return self.err("SEARCH cannot be combined with ORDER BY");
+        }
+        Ok(())
     }
 
     fn parse_select_highlight(&mut self) -> Vec<String> {
@@ -1325,57 +1395,16 @@ impl Parser {
         self.advance();
         // A bare `SHOW COLUMNS` has no table to describe; the
         // reference rejects it.
-        if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("COLUMNS")) {
+        if self.peek_kw("COLUMNS") {
             return self.err("SHOW COLUMNS requires a table");
         }
-        // SHOW TABLE <t> COLUMNS
-        let is_table = self.eat_kw("TABLE");
-        if is_table && matches!(self.peek(), Token::Ident(_)) {
-            if let Ok(t) = self.expect_table_name() {
-                if self.eat_kw("COLUMNS") {
-                    return Ok(Statement::ShowTableColumns { table: t });
-                }
-                // SHOW TABLE <t> INDEX <name>
-                {
-                    let save = self.pos;
-                    if self.eat_kw("INDEX") {
-                        if let Token::Ident(name) = self.peek().clone() {
-                            self.advance();
-                            // tolerate a trailing `SEGMENT n [CHUNKS]`
-                            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                                self.advance();
-                            }
-                            return Ok(Statement::ShowTableIndex {
-                                table: t,
-                                index: name,
-                            });
-                        }
-                        self.pos = save;
-                    }
-                }
-                // A bare `SHOW TABLE <t>`. `SHOW TABLE <t> SEGMENTS …`
-                // (and the other detail forms) keep their text so the
-                // executor can ignore them, as the reference does.
-                let mut suffix: Vec<String> = Vec::new();
-                while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                    suffix.push(match self.advance() {
-                        Token::Ident(s) => s,
-                        Token::Int(i) => i.to_string(),
-                        Token::Star => "*".to_string(),
-                        _ => String::new(),
-                    });
-                }
-                if suffix.is_empty() {
-                    return Ok(Statement::ShowTable { table: t });
-                }
-                return Ok(Statement::Show {
-                    text: format!("TABLE {t} {}", suffix.join(" ")),
-                });
+        if self.eat_kw("TABLE") {
+            if let Some(stmt) = self.parse_show_table_stmt()? {
+                return Ok(stmt);
             }
         }
         // SHOW GLOBAL VARIABLE <key>
-        let is_global = self.eat_kw("GLOBAL");
-        if is_global && self.eat_kw("VARIABLE") {
+        if self.eat_kw("GLOBAL") && self.eat_kw("VARIABLE") {
             if let Token::Ident(k) = self.peek().clone() {
                 self.advance();
                 return Ok(Statement::ShowVariable { key: k });
@@ -1387,54 +1416,91 @@ impl Parser {
         })
     }
 
+    fn parse_show_table_stmt(&mut self) -> Result<Option<Statement>> {
+        if !matches!(self.peek(), Token::Ident(_)) {
+            return Ok(None);
+        }
+        // SHOW TABLE <t> COLUMNS
+        let Ok(t) = self.expect_table_name() else {
+            return Ok(None);
+        };
+        if self.eat_kw("COLUMNS") {
+            return Ok(Some(Statement::ShowTableColumns { table: t }));
+        }
+        // SHOW TABLE <t> INDEX <name>
+        if let Some(index) = self.parse_show_table_index() {
+            return Ok(Some(Statement::ShowTableIndex { table: t, index }));
+        }
+        // A bare `SHOW TABLE <t>`. `SHOW TABLE <t> SEGMENTS …`
+        // (and the other detail forms) keep their text so the
+        // executor can ignore them, as the reference does.
+        let suffix = self.show_suffix_words();
+        if suffix.is_empty() {
+            return Ok(Some(Statement::ShowTable { table: t }));
+        }
+        Ok(Some(Statement::Show {
+            text: format!("TABLE {t} {}", suffix.join(" ")),
+        }))
+    }
+
+    fn parse_show_table_index(&mut self) -> Option<String> {
+        let save = self.pos;
+        if self.eat_kw("INDEX") {
+            if let Token::Ident(name) = self.peek().clone() {
+                self.advance();
+                // tolerate a trailing `SEGMENT n [CHUNKS]`
+                while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                    self.advance();
+                }
+                return Some(name);
+            }
+            self.pos = save;
+        }
+        None
+    }
+
+    fn show_suffix_words(&mut self) -> Vec<String> {
+        let mut suffix: Vec<String> = Vec::new();
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            suffix.push(match self.advance() {
+                Token::Ident(s) => s,
+                Token::Int(i) => i.to_string(),
+                Token::Star => "*".to_string(),
+                _ => String::new(),
+            });
+        }
+        suffix
+    }
+
     /// The `"EXPLAIN"` arm of [`Self::statement`].
     fn parse_explain_stmt(&mut self) -> Result<Statement> {
         self.advance();
-        // `EXPLAIN [AST|UNOPTIMIZED|OPTIMIZED|LOGICAL|PHYSICAL|FRAGMENT|PIPELINE] <statement>`
-        let kind = match self.peek() {
-            Token::Ident(s) if s.eq_ignore_ascii_case("ast") => {
-                self.advance();
-                ExplainKind::Ast
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("unoptimized") => {
-                self.advance();
-                ExplainKind::UnOpt
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("optimized") => {
-                self.advance();
-                ExplainKind::Opt
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("logical") => {
-                self.advance();
-                ExplainKind::Logical
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("physical") => {
-                self.advance();
-                ExplainKind::Physical
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("fragment") => {
-                self.advance();
-                ExplainKind::Fragment
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("pipeline") => {
-                self.advance();
-                ExplainKind::Pipeline
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("analyze") => {
-                self.advance();
-                ExplainKind::Analyze
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("raw") => {
-                self.advance();
-                ExplainKind::Raw
-            }
-            _ => ExplainKind::Physical,
-        };
+        let kind = self.explain_kind();
         let inner = self.statement()?;
         Ok(Statement::Explain {
             kind,
             inner: Box::new(inner),
         })
+    }
+
+    fn explain_kind(&mut self) -> ExplainKind {
+        let Token::Ident(name) = self.peek().clone() else {
+            return ExplainKind::Physical;
+        };
+        let kind = match name.to_ascii_lowercase().as_str() {
+            "ast" => ExplainKind::Ast,
+            "unoptimized" => ExplainKind::UnOpt,
+            "optimized" => ExplainKind::Opt,
+            "logical" => ExplainKind::Logical,
+            "physical" => ExplainKind::Physical,
+            "fragment" => ExplainKind::Fragment,
+            "pipeline" => ExplainKind::Pipeline,
+            "analyze" => ExplainKind::Analyze,
+            "raw" => ExplainKind::Raw,
+            _ => return ExplainKind::Physical,
+        };
+        self.advance();
+        kind
     }
 
     /// The `"COPY"` arm of [`Self::statement`].
@@ -1525,39 +1591,53 @@ impl Parser {
             }));
         }
         if self.peek() == &Token::LParen {
-            let save = self.pos;
-            // `(c2 + 1) IN (8, 9, 10)`: a parenthesised *expression* followed by
-            // `IN`, which is not a grouped predicate.
-            if let Ok(left) = self.expr() {
-                if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("IN")) {
-                    self.advance();
-                    let values = self.in_rhs()?;
-                    return Ok(Predicate::In(left, values, false));
-                }
-                // `(c2) = 'x'`, `(f(x)) LIKE 'a%'`: a parenthesised *expression*
-                // followed by a comparison is not a grouped predicate.
-                let is_cmp = match self.peek() {
-                    Token::Op(s) => cmp_op(s).is_some(),
-                    Token::Ident(s) => {
-                        s.eq_ignore_ascii_case("IS") || s.eq_ignore_ascii_case("LIKE")
-                    }
-                    _ => false,
-                };
-                if is_cmp {
-                    return self.comparison_from(left);
-                }
+            if let Some(p) = self.parenthesized_predicate()? {
+                return Ok(p);
             }
-            self.pos = save;
-            self.advance();
-            if let Ok(p) = self.or_predicate() {
-                if self.peek() == &Token::RParen {
-                    self.advance();
-                    return Ok(p);
-                }
-            }
-            self.pos = save;
         }
         self.comparison()
+    }
+
+    fn parenthesized_predicate(&mut self) -> Result<Option<Predicate>> {
+        let save = self.pos;
+        // `(c2 + 1) IN (8, 9, 10)`: a parenthesised *expression* followed by
+        // `IN`, which is not a grouped predicate.
+        if let Ok(left) = self.expr() {
+            if self.peek_kw("IN") {
+                self.advance();
+                let values = self.in_rhs()?;
+                return Ok(Some(Predicate::In(left, values, false)));
+            }
+            // `(c2) = 'x'`, `(f(x)) LIKE 'a%'`: a parenthesised *expression*
+            // followed by a comparison is not a grouped predicate.
+            if self.peek_is_cmp_start() {
+                return Ok(Some(self.comparison_from(left)?));
+            }
+        }
+        self.pos = save;
+        self.advance();
+        let parsed = if let Ok(p) = self.or_predicate() {
+            if self.peek() == &Token::RParen {
+                self.advance();
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if parsed.is_none() {
+            self.pos = save;
+        }
+        Ok(parsed)
+    }
+
+    fn peek_is_cmp_start(&self) -> bool {
+        match self.peek() {
+            Token::Op(s) => cmp_op(s).is_some(),
+            Token::Ident(s) => s.eq_ignore_ascii_case("IS") || s.eq_ignore_ascii_case("LIKE"),
+            _ => false,
+        }
     }
 
     fn comparison(&mut self) -> Result<Predicate> {
@@ -1570,82 +1650,83 @@ impl Parser {
         // `expr [NOT] BETWEEN low AND high` desugars to
         // `expr >= low AND expr <= high` (the same rewrite the planner would
         // apply; it keeps every existing `Predicate` consumer unchanged).
-        let between_neg = if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("NOT"))
-        {
-            let save = self.pos;
-            self.advance();
-            if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("BETWEEN")) {
-                true
-            } else {
-                self.pos = save;
-                false
-            }
-        } else {
-            false
-        };
+        let between_neg = self.eat_negated_keyword("BETWEEN");
         if self.eat_kw("BETWEEN") {
-            let low = self.expr()?;
-            self.expect_kw("AND")?;
-            let high = self.expr()?;
-            let ge = Predicate::Cmp(left.clone(), CmpOp::Ge, low);
-            let le = Predicate::Cmp(left, CmpOp::Le, high);
-            let between = Predicate::Bool(Box::new(ge), BoolOp::And, Box::new(le));
-            return Ok(if between_neg {
-                Predicate::Not(Box::new(between))
-            } else {
-                between
-            });
+            return self.between_predicate(left, between_neg);
         }
         if self.eat_kw("IS") {
-            let neg = self.eat_kw("NOT");
-            self.expect_kw("NULL")?;
-            return Ok(Predicate::IsNull(left, neg));
+            return self.is_null_predicate(left);
         }
         // `[NOT] LIKE <pattern> [ESCAPE '<c>']`
-        let like_neg = if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("NOT")) {
-            let save = self.pos;
-            self.advance();
-            if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("LIKE")) {
-                true
-            } else {
-                self.pos = save;
-                false
-            }
-        } else {
-            false
-        };
-        let is_like = matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("LIKE"));
-        if is_like {
-            self.advance();
-            let pat = self.expr()?;
-            let mut escape = None;
-            if self.eat_kw("ESCAPE") {
-                match self.advance() {
-                    Token::Str(c) if c.chars().count() == 1 => escape = c.chars().next(),
-                    _ => {
-                        return self.err("ESCAPE must be a single-character string");
-                    }
-                }
-            }
-            return Ok(Predicate::Like(left, pat, escape, like_neg));
+        let like_neg = self.eat_negated_keyword("LIKE");
+        if self.peek_kw("LIKE") {
+            return self.like_predicate(left, like_neg);
         }
-        let neg_in = if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("NOT")) {
-            let save = self.pos;
-            self.advance();
-            if !matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("IN")) {
-                self.pos = save;
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
-        if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("IN")) {
+        let neg_in = self.eat_negated_keyword("IN");
+        if self.peek_kw("IN") {
             self.advance();
             let values = self.in_rhs()?;
             return Ok(Predicate::In(left, values, neg_in));
         }
+        self.comparison_op_predicate(left)
+    }
+
+    fn eat_negated_keyword(&mut self, kw: &str) -> bool {
+        if !self.peek_kw("NOT") {
+            return false;
+        }
+        let save = self.pos;
+        self.advance();
+        if self.peek_kw(kw) {
+            true
+        } else {
+            self.pos = save;
+            false
+        }
+    }
+
+    fn peek_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn between_predicate(&mut self, left: ExprAst, neg: bool) -> Result<Predicate> {
+        let low = self.expr()?;
+        self.expect_kw("AND")?;
+        let high = self.expr()?;
+        let ge = Predicate::Cmp(left.clone(), CmpOp::Ge, low);
+        let le = Predicate::Cmp(left, CmpOp::Le, high);
+        let between = Predicate::Bool(Box::new(ge), BoolOp::And, Box::new(le));
+        Ok(if neg {
+            Predicate::Not(Box::new(between))
+        } else {
+            between
+        })
+    }
+
+    fn is_null_predicate(&mut self, left: ExprAst) -> Result<Predicate> {
+        let neg = self.eat_kw("NOT");
+        self.expect_kw("NULL")?;
+        Ok(Predicate::IsNull(left, neg))
+    }
+
+    fn like_predicate(&mut self, left: ExprAst, neg: bool) -> Result<Predicate> {
+        self.advance();
+        let pat = self.expr()?;
+        let escape = self.like_escape()?;
+        Ok(Predicate::Like(left, pat, escape, neg))
+    }
+
+    fn like_escape(&mut self) -> Result<Option<char>> {
+        if !self.eat_kw("ESCAPE") {
+            return Ok(None);
+        }
+        match self.advance() {
+            Token::Str(c) if c.chars().count() == 1 => Ok(c.chars().next()),
+            _ => self.err("ESCAPE must be a single-character string"),
+        }
+    }
+
+    fn comparison_op_predicate(&mut self, left: ExprAst) -> Result<Predicate> {
         if let Token::Op(s) = self.peek().clone() {
             if let Some(op) = cmp_op(&s) {
                 self.advance();
@@ -2314,21 +2395,8 @@ impl Parser {
                         parts.push(")".into());
                     }
                 }
-                Token::Comma => parts.push(",".into()),
-                Token::Colon => parts.push(":".into()),
-                Token::Star => parts.push("*".into()),
-                Token::LBracket => parts.push("[".into()),
-                Token::RBracket => parts.push("]".into()),
-                Token::LBrace => parts.push("{".into()),
-                Token::RBrace => parts.push("}".into()),
-                Token::Ident(s) => parts.push(s),
-                Token::QuotedIdent(s) => parts.push(format!("\"{s}\"")),
-                Token::Int(i) => parts.push(i.to_string()),
-                Token::Float(f) => parts.push(fmt_float(f)),
-                Token::Str(s) => parts.push(s),
-                Token::Op(o) => parts.push(o),
-                Token::Eof => break,
-                Token::Semicolon => break,
+                Token::Eof | Token::Semicolon => break,
+                t => parts.push(paren_token_text(t)),
             }
         }
         Ok(parts.join(" "))
@@ -2360,104 +2428,13 @@ impl Parser {
         let mut cols = Vec::new();
         loop {
             let name = self.expect_ident()?;
-            let (ty, mut type_text) = self.parse_type()?;
-            let mut default = None;
-            let mut not_null = false;
-            let mut explicit_null = false;
-            let mut primary_key = false;
-            let mut comment = None;
-            let mut sparse_store = None;
-            let mut column_options: Vec<(String, String)> = Vec::new();
-            // Column constraints. The reference rejects a stray identifier
-            // between columns (e.g. a missing comma), so only known constraint
-            // forms are accepted here.
-            loop {
-                // `with_index_param_list` after the type (`parser.y:820`):
-                // e.g. `SPARSE(FLOAT, 30000) WITH (SORTED)`.
-                if self.eat_kw("WITH") {
-                    let (store, options) = self.column_option_list()?;
-                    if store.is_some() {
-                        sparse_store = store;
-                    }
-                    column_options.extend(options);
-                    continue;
-                }
-                if self.eat_kw("NOT") {
-                    let _ = self.eat_kw("NULL");
-                    not_null = true;
-                    continue;
-                }
-                if self.eat_kw("NULL") {
-                    explicit_null = true;
-                    continue;
-                }
-                if self.eat_kw("PRIMARY") {
-                    let _ = self.eat_kw("KEY");
-                    primary_key = true;
-                    continue;
-                }
-                if self.eat_kw("UNIQUE") {
-                    continue;
-                }
-                if self.eat_kw("DEFAULT") {
-                    default = Some(self.literal()?);
-                    continue;
-                }
-                if self.eat_kw("COMMENT") {
-                    if let Token::Str(c) = self.peek().clone() {
-                        self.advance();
-                        comment = Some(c);
-                    }
-                    continue;
-                }
-                match self.peek() {
-                    Token::Comma | Token::RParen | Token::Eof => break,
-                    // consume a balanced group (e.g. `WITH (sort)`)
-                    Token::LParen => {
-                        let mut depth = 0i32;
-                        loop {
-                            match self.advance() {
-                                Token::LParen => depth += 1,
-                                Token::RParen => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                Token::Eof | Token::Semicolon => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(Error::Invalid(format!(
-                            "parser: unexpected token after column '{}'",
-                            name
-                        )));
-                    }
-                }
-            }
-            // A `MULTIVECTOR` column's `WITH (…)` options are part of its
-            // declared type: the storage codec travels with the type text
-            // through the catalog, WAL and block encoder, the same way
-            // `SPARSE … WITH (SORTED)` does.
-            if !column_options.is_empty()
-                && type_text
-                    .trim_start()
-                    .to_ascii_uppercase()
-                    .starts_with("MULTIVECTOR")
-            {
-                let suffix = column_options
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                type_text = format!("{type_text} WITH ({suffix})");
-            }
+            let (ty, type_text) = self.parse_type()?;
+            let c = self.column_constraints(&name)?;
+            let type_text = column_type_with_options(type_text, &c.column_options);
             // A primary key is implicitly `NOT NULL`, so pairing it with an
             // explicit `NULL` (either spelling) is contradictory, as is
             // `NOT NULL NULL`.
-            if explicit_null && (primary_key || not_null) {
+            if c.explicit_null && (c.primary_key || c.not_null) {
                 return Err(Error::Invalid(format!(
                     "parser: conflicting NULL constraint on column '{name}'"
                 )));
@@ -2466,10 +2443,10 @@ impl Parser {
                 name,
                 ty,
                 type_text,
-                default,
-                not_null,
-                comment,
-                sparse_store,
+                default: c.default,
+                not_null: c.not_null,
+                comment: c.comment,
+                sparse_store: c.sparse_store,
             });
             if self.peek() == &Token::Comma {
                 self.advance();
@@ -2480,55 +2457,127 @@ impl Parser {
         Ok(cols)
     }
 
-    fn parse_type(&mut self) -> Result<(LogicalType, String)> {
-        let t = self.expect_ident()?.to_ascii_uppercase();
-        let base = match t.as_str() {
-            "BOOL" | "BOOLEAN" => LogicalType::Boolean,
-            "TINYINT" => LogicalType::TinyInt,
-            "SMALLINT" => LogicalType::SmallInt,
-            "INT" | "INTEGER" => LogicalType::Integer,
-            "BIGINT" => LogicalType::BigInt,
-            "FLOAT" | "REAL" => LogicalType::Float,
-            "DOUBLE" => LogicalType::Double,
-            "VARCHAR" | "TEXT" | "STRING" => LogicalType::Varchar,
-            _ => LogicalType::Invalid, // tolerate unknown/extra types
-        };
-        let mut text = t.clone();
-        // Consume a balanced parameter list, e.g. `TENSOR(FLOAT,16)` or `VARCHAR(20)`.
-        if self.peek() == &Token::LParen {
-            let mut depth = 0i32;
-            let mut inner = String::new();
-            loop {
-                match self.advance() {
-                    Token::LParen => {
-                        depth += 1;
-                        if depth > 1 {
-                            inner.push('(');
-                        }
-                    }
-                    Token::RParen => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                        inner.push(')');
-                    }
-                    Token::Eof | Token::Semicolon => break,
-                    Token::Comma => inner.push(','),
-                    Token::Ident(s) => inner.push_str(&s.to_ascii_uppercase()),
-                    Token::Int(i) => inner.push_str(&i.to_string()),
-                    Token::Star => inner.push('*'),
-                    Token::LBracket => inner.push('['),
-                    Token::RBracket => inner.push(']'),
-                    Token::Str(s) => inner.push_str(&s),
-                    Token::Op(o) => inner.push_str(&o),
-                    Token::Float(f) => inner.push_str(&format!("{f}")),
-                    _ => {}
+    fn column_constraints(&mut self, name: &str) -> Result<ColumnConstraints> {
+        let mut c = ColumnConstraints::default();
+        // Column constraints. The reference rejects a stray identifier
+        // between columns (e.g. a missing comma), so only known constraint
+        // forms are accepted here.
+        loop {
+            // `with_index_param_list` after the type (`parser.y:820`):
+            // e.g. `SPARSE(FLOAT, 30000) WITH (SORTED)`.
+            if self.eat_kw("WITH") {
+                let (store, options) = self.column_option_list()?;
+                if store.is_some() {
+                    c.sparse_store = store;
+                }
+                c.column_options.extend(options);
+                continue;
+            }
+            if self.eat_kw("NOT") {
+                let _ = self.eat_kw("NULL");
+                c.not_null = true;
+                continue;
+            }
+            if self.eat_kw("NULL") {
+                c.explicit_null = true;
+                continue;
+            }
+            if self.eat_kw("PRIMARY") {
+                let _ = self.eat_kw("KEY");
+                c.primary_key = true;
+                continue;
+            }
+            if self.eat_kw("UNIQUE") {
+                continue;
+            }
+            if self.eat_kw("DEFAULT") {
+                c.default = Some(self.literal()?);
+                continue;
+            }
+            if self.eat_kw("COMMENT") {
+                if let Token::Str(comment) = self.peek().clone() {
+                    self.advance();
+                    c.comment = Some(comment);
+                }
+                continue;
+            }
+            match self.peek() {
+                Token::Comma | Token::RParen | Token::Eof => break,
+                // consume a balanced group (e.g. `WITH (sort)`)
+                Token::LParen => self.skip_balanced_parens(),
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "parser: unexpected token after column '{}'",
+                        name
+                    )));
                 }
             }
-            text = format!("{t}({inner})");
         }
+        Ok(c)
+    }
+
+    fn skip_balanced_parens(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.advance() {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::Eof | Token::Semicolon => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_type(&mut self) -> Result<(LogicalType, String)> {
+        let t = self.expect_ident()?.to_ascii_uppercase();
+        let base = base_logical_type(&t);
+        let text = if self.peek() == &Token::LParen {
+            let inner = self.type_param_text();
+            format!("{t}({inner})")
+        } else {
+            t
+        };
         Ok((base, text))
+    }
+
+    fn type_param_text(&mut self) -> String {
+        // Consume a balanced parameter list, e.g. `TENSOR(FLOAT,16)` or `VARCHAR(20)`.
+        let mut depth = 0i32;
+        let mut inner = String::new();
+        loop {
+            match self.advance() {
+                Token::LParen => {
+                    depth += 1;
+                    if depth > 1 {
+                        inner.push('(');
+                    }
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    inner.push(')');
+                }
+                Token::Eof | Token::Semicolon => break,
+                Token::Comma => inner.push(','),
+                Token::Ident(s) => inner.push_str(&s.to_ascii_uppercase()),
+                Token::Int(i) => inner.push_str(&i.to_string()),
+                Token::Star => inner.push('*'),
+                Token::LBracket => inner.push('['),
+                Token::RBracket => inner.push(']'),
+                Token::Str(s) => inner.push_str(&s),
+                Token::Op(o) => inner.push_str(&o),
+                Token::Float(f) => inner.push_str(&format!("{f}")),
+                _ => {}
+            }
+        }
+        inner
     }
 
     fn literals(&mut self) -> Result<Vec<Literal>> {
@@ -2571,21 +2620,23 @@ impl Parser {
                 Ok(Literal::Str(s.to_ascii_lowercase()))
             }
             // Typed literals: `DATE '…'`, `TIMESTAMP '…'`, `INTERVAL '…'`, …
-            Token::Ident(s)
-                if matches!(
-                    s.to_ascii_uppercase().as_str(),
-                    "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" | "INTERVAL" | "JSON"
-                ) =>
-            {
-                self.advance();
-                let kind = s.to_ascii_uppercase();
-                let inner = self.literal()?;
-                match inner {
-                    Literal::Str(v) => Ok(Literal::Str(typed_literal_value(&kind, &v)?)),
-                    other => Ok(other),
-                }
-            }
+            Token::Ident(s) => self.typed_literal(s),
             _ => self.err("expected literal"),
+        }
+    }
+
+    fn typed_literal(&mut self, s: String) -> Result<Literal> {
+        let kind = s.to_ascii_uppercase();
+        if !matches!(
+            kind.as_str(),
+            "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" | "INTERVAL" | "JSON"
+        ) {
+            return self.err("expected literal");
+        }
+        self.advance();
+        match self.literal()? {
+            Literal::Str(v) => Ok(Literal::Str(typed_literal_value(&kind, &v)?)),
+            other => Ok(other),
         }
     }
 
@@ -2625,77 +2676,95 @@ impl Parser {
     }
 
     fn select_item_head(&mut self) -> Result<SelectItem> {
-        let item = match self.peek() {
+        if let Some(item) = self.select_item_prefix()? {
+            return Ok(item);
+        }
+        self.select_item_word()
+    }
+
+    fn select_item_prefix(&mut self) -> Result<Option<SelectItem>> {
+        match self.peek() {
             Token::Star => {
                 self.advance();
-                SelectItem::Star
+                Ok(Some(SelectItem::Star))
             }
-            Token::LParen => SelectItem::Expr(self.expr()?),
-            Token::Ident(n) if n.eq_ignore_ascii_case("NOT") => {
-                self.advance();
-                match select_item_to_expr(&self.select_items().map(|(mut v, _)| {
-                    if v.is_empty() {
-                        SelectItem::Literal(Literal::Null)
-                    } else {
-                        v.remove(0)
-                    }
-                })?) {
-                    Some(inner) => SelectItem::Expr(ExprAst::Not(Box::new(inner))),
-                    None => SelectItem::Literal(Literal::Null),
-                }
+            Token::LParen => Ok(Some(SelectItem::Expr(self.expr()?))),
+            Token::Int(_) | Token::Float(_) | Token::Str(_) => {
+                Ok(Some(SelectItem::Literal(self.literal()?)))
             }
-            Token::Int(_) | Token::Float(_) | Token::Str(_) => SelectItem::Literal(self.literal()?),
             // A quoted name is a select-list name.
-            Token::QuotedIdent(_) => match self.expr()? {
-                ExprAst::Column(c) => SelectItem::Column(c),
-                other => SelectItem::Expr(other),
-            },
+            Token::QuotedIdent(_) => Ok(Some(select_expr_item(self.expr()?))),
             // A leading unary sign (`SELECT -a`, `SELECT -1`).
-            Token::Op(op) if op == "-" || op == "+" => SelectItem::Expr(self.expr()?),
+            Token::Op(op) if op == "-" || op == "+" => Ok(Some(SelectItem::Expr(self.expr()?))),
+            _ => Ok(None),
+        }
+    }
+
+    fn select_item_word(&mut self) -> Result<SelectItem> {
+        match self.peek() {
+            Token::Ident(n) if n.eq_ignore_ascii_case("NOT") => self.select_item_not(),
             Token::Ident(s) if s.eq_ignore_ascii_case("NULL") => {
-                SelectItem::Literal(self.literal()?)
+                Ok(SelectItem::Literal(self.literal()?))
             }
-            Token::Ident(_) => self.select_item_ident()?,
-            _ => return self.err("expected select item"),
+            Token::Ident(_) => self.select_item_ident(),
+            _ => self.err("expected select item"),
+        }
+    }
+
+    fn select_item_not(&mut self) -> Result<SelectItem> {
+        self.advance();
+        let (mut items, _) = self.select_items()?;
+        let item = if items.is_empty() {
+            SelectItem::Literal(Literal::Null)
+        } else {
+            items.remove(0)
         };
-        Ok(item)
+        Ok(match select_item_to_expr(&item) {
+            Some(inner) => SelectItem::Expr(ExprAst::Not(Box::new(inner))),
+            None => SelectItem::Literal(Literal::Null),
+        })
     }
 
     fn select_item_ident(&mut self) -> Result<SelectItem> {
         if matches!(self.toks.get(self.pos + 1), Some(Token::LParen)) {
-            let name = match self.peek() {
-                Token::Ident(s) => s.to_ascii_uppercase(),
-                _ => unreachable!(),
-            };
-            if is_agg_name(&name) {
-                let n = self.expect_ident()?;
-                return Ok(SelectItem::Aggregate(self.aggregate_name(n)?));
-            }
-            // let `atom` handle CAST and generic function calls
-            return Ok(match self.atom()? {
-                ExprAst::Func { name, args } => SelectItem::Func { name, args },
-                other => SelectItem::Expr(other),
-            });
+            return self.select_item_call();
         }
         if matches!(
             self.toks.get(self.pos + 1),
             Some(Token::Op(o)) if is_comparison_op_text(o)
         ) {
-            // `c1 > 0.1 and c2 < 3.0` — a projected predicate.
-            let p = self.predicate()?;
-            return match predicate_to_expr(&p) {
-                Some(e) => Ok(SelectItem::Expr(e)),
-                None => self.err("unsupported expression in select list"),
-            };
+            return self.select_item_predicate();
         }
         if matches!(self.toks.get(self.pos + 1), Some(Token::Op(_))) {
             // `c1 + 1` / `c2 * 2.0` — a projected expression, not a bare column.
-            return Ok(match self.expr()? {
-                ExprAst::Column(c) => SelectItem::Column(c),
-                other => SelectItem::Expr(other),
-            });
+            return Ok(select_expr_item(self.expr()?));
         }
         Ok(SelectItem::Column(self.expect_ident()?))
+    }
+
+    fn select_item_call(&mut self) -> Result<SelectItem> {
+        let name = match self.peek() {
+            Token::Ident(s) => s.to_ascii_uppercase(),
+            _ => unreachable!(),
+        };
+        if is_agg_name(&name) {
+            let n = self.expect_ident()?;
+            return Ok(SelectItem::Aggregate(self.aggregate_name(n)?));
+        }
+        // let `atom` handle CAST and generic function calls
+        Ok(match self.atom()? {
+            ExprAst::Func { name, args } => SelectItem::Func { name, args },
+            other => SelectItem::Expr(other),
+        })
+    }
+
+    fn select_item_predicate(&mut self) -> Result<SelectItem> {
+        // `c1 > 0.1 and c2 < 3.0` — a projected predicate.
+        let p = self.predicate()?;
+        match predicate_to_expr(&p) {
+            Some(e) => Ok(SelectItem::Expr(e)),
+            None => self.err("unsupported expression in select list"),
+        }
     }
 
     fn select_item_is_null(&mut self, item: SelectItem) -> Result<SelectItem> {
@@ -2848,23 +2917,103 @@ impl Parser {
     }
 }
 
+#[derive(Default)]
+struct ColumnConstraints {
+    default: Option<Literal>,
+    not_null: bool,
+    explicit_null: bool,
+    primary_key: bool,
+    comment: Option<String>,
+    sparse_store: Option<SparseStore>,
+    column_options: Vec<(String, String)>,
+}
+
+fn column_type_with_options(mut type_text: String, options: &[(String, String)]) -> String {
+    // A `MULTIVECTOR` column's `WITH (…)` options are part of its
+    // declared type: the storage codec travels with the type text
+    // through the catalog, WAL and block encoder, the same way
+    // `SPARSE … WITH (SORTED)` does.
+    if !options.is_empty()
+        && type_text
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("MULTIVECTOR")
+    {
+        let suffix = options
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        type_text = format!("{type_text} WITH ({suffix})");
+    }
+    type_text
+}
+
+fn base_logical_type(t: &str) -> LogicalType {
+    match t {
+        "BOOL" | "BOOLEAN" => LogicalType::Boolean,
+        "TINYINT" => LogicalType::TinyInt,
+        "SMALLINT" => LogicalType::SmallInt,
+        "INT" | "INTEGER" => LogicalType::Integer,
+        "BIGINT" => LogicalType::BigInt,
+        "FLOAT" | "REAL" => LogicalType::Float,
+        "DOUBLE" => LogicalType::Double,
+        "VARCHAR" | "TEXT" | "STRING" => LogicalType::Varchar,
+        _ => LogicalType::Invalid, // tolerate unknown/extra types
+    }
+}
+
+fn paren_token_text(t: Token) -> String {
+    match t {
+        Token::Comma => ",".into(),
+        Token::Colon => ":".into(),
+        Token::Star => "*".into(),
+        Token::LBracket => "[".into(),
+        Token::RBracket => "]".into(),
+        Token::LBrace => "{".into(),
+        Token::RBrace => "}".into(),
+        Token::Ident(s) => s,
+        Token::QuotedIdent(s) => format!("\"{s}\""),
+        Token::Int(i) => i.to_string(),
+        Token::Float(f) => fmt_float(f),
+        Token::Str(s) => s,
+        Token::Op(o) => o,
+        _ => String::new(),
+    }
+}
+
+fn select_expr_item(expr: ExprAst) -> SelectItem {
+    match expr {
+        ExprAst::Column(c) => SelectItem::Column(c),
+        other => SelectItem::Expr(other),
+    }
+}
+
 /// Converts a select item into an expression so a binary tail can be parsed.
 /// Converts a parsed predicate back into an expression (for projected
 /// `expr AND/OR predicate` terms).
 fn predicate_to_expr(p: &Predicate) -> Option<ExprAst> {
     Some(match p {
         Predicate::Cmp(a, op, b) => ExprAst::Cmp(Box::new(a.clone()), *op, Box::new(b.clone())),
-        Predicate::Bool(a, BoolOp::And, b) => ExprAst::And(
-            Box::new(predicate_to_expr(a)?),
-            Box::new(predicate_to_expr(b)?),
-        ),
-        Predicate::Bool(a, BoolOp::Or, b) => ExprAst::Or(
-            Box::new(predicate_to_expr(a)?),
-            Box::new(predicate_to_expr(b)?),
-        ),
+        Predicate::Bool(a, op, b) => predicate_bool_to_expr(a, *op, b)?,
         Predicate::Not(a) => ExprAst::Not(Box::new(predicate_to_expr(a)?)),
         // A bare value is a "truthy" predicate; its expression is the value.
         Predicate::IsTrue(e) => e.clone(),
+        other => predicate_value_to_expr(other)?,
+    })
+}
+
+fn predicate_bool_to_expr(a: &Predicate, op: BoolOp, b: &Predicate) -> Option<ExprAst> {
+    let left = Box::new(predicate_to_expr(a)?);
+    let right = Box::new(predicate_to_expr(b)?);
+    Some(match op {
+        BoolOp::And => ExprAst::And(left, right),
+        BoolOp::Or => ExprAst::Or(left, right),
+    })
+}
+
+fn predicate_value_to_expr(p: &Predicate) -> Option<ExprAst> {
+    Some(match p {
         Predicate::Like(a, pat, _, neg) => ExprAst::Func {
             name: if *neg { "NOT LIKE" } else { "LIKE" }.to_string(),
             args: vec![a.clone(), pat.clone()],
@@ -2881,6 +3030,7 @@ fn predicate_to_expr(p: &Predicate) -> Option<ExprAst> {
                 args,
             }
         }
+        _ => return None,
     })
 }
 
@@ -2924,107 +3074,124 @@ fn validate_fulltext_options(opts: &str) -> Result<()> {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let value = v.trim();
-        // The reference parses every option of a `filter_fulltext` with
-        // `SearchOptions` and rejects a value it does not understand
-        // (`filter_expression_push_down_indexscanfilter_impl.cpp:856-952`).
-        // Accepting one silently answers a different question than the one
-        // asked: `operator=bogus` would fall back to the default `or`.
-        match key.as_str() {
-            "operator" => {
-                if !value.eq_ignore_ascii_case("and") && !value.eq_ignore_ascii_case("or") {
-                    return Err(Error::Invalid(
-                        "operator option must be \"and\" or \"or\"".into(),
-                    ));
-                }
+        validate_fulltext_option(&key, v.trim())?;
+    }
+    Ok(())
+}
+
+fn validate_fulltext_option(key: &str, value: &str) -> Result<()> {
+    // The reference parses every option of a `filter_fulltext` with
+    // `SearchOptions` and rejects a value it does not understand
+    // (`filter_expression_push_down_indexscanfilter_impl.cpp:856-952`).
+    // Accepting one silently answers a different question than the one
+    // asked: `operator=bogus` would fall back to the default `or`.
+    match key {
+        "operator" => validate_operator_option(value),
+        "similarity" => validate_similarity_option(value),
+        "block_max" => validate_block_max_option(value),
+        "bm25_param_b" => validate_bm25_param_b(value),
+        "bm25_param_k1"
+        | "bm25_param_delta"
+        | "bm25_param_delta_term"
+        | "bm25_param_delta_phrase" => validate_nonneg_float(key, value),
+        "minimum_should_match" => validate_minimum_should_match(value),
+        // Options the reference reads but does not validate by value, and
+        // the ones its service layer consumes.
+        _ => Ok(()),
+    }
+}
+
+fn validate_operator_option(value: &str) -> Result<()> {
+    if !value.eq_ignore_ascii_case("and") && !value.eq_ignore_ascii_case("or") {
+        return Err(Error::Invalid(
+            "operator option must be \"and\" or \"or\"".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_similarity_option(value: &str) -> Result<()> {
+    if !value.eq_ignore_ascii_case("bm25") && !value.eq_ignore_ascii_case("boolean") {
+        return Err(Error::Invalid(
+            "similarity option must be \"BM25\" or \"boolean\"".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_block_max_option(value: &str) -> Result<()> {
+    let known = matches!(
+        value.to_ascii_lowercase().as_str(),
+        "" | "auto" | "batch" | "false" | "heap_bmw" | "heap" | "true" | "bmw" | "compare"
+    );
+    if !known {
+        return Err(Error::Invalid(
+            "block_max option must be empty, auto, heap_bmw, batch, false, true, bmw, or compare"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_bm25_param_b(value: &str) -> Result<()> {
+    // `bm25_param_b` is a weight in [0, 1]; the deltas are
+    // non-negative additions to the score.
+    let b = value
+        .parse::<f64>()
+        .map_err(|_| Error::Invalid("bm25_param_b must be a float in [0.0, 1.0]".into()))?;
+    if !(0.0..=1.0).contains(&b) {
+        return Err(Error::Invalid(
+            "bm25_param_b must be in the range [0.0, 1.0]. default value: 0.75".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_nonneg_float(key: &str, value: &str) -> Result<()> {
+    let n = value
+        .parse::<f64>()
+        .map_err(|_| Error::Invalid(format!("{key} must be a non-negative float")))?;
+    if n < 0.0 {
+        return Err(Error::Invalid(format!(
+            "{key} must be a non-negative float"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_minimum_should_match(value: &str) -> Result<()> {
+    for clause in value.split_whitespace() {
+        validate_msm_clause(clause)?;
+    }
+    Ok(())
+}
+
+fn validate_msm_clause(clause: &str) -> Result<()> {
+    // an optional `n<` conditional prefix
+    let spec = match clause.split_once('<') {
+        Some((prefix, rest)) => {
+            if prefix.trim().parse::<i64>().is_err() {
+                return Err(Error::Invalid(
+                    "minimum_should_match prefix must be an integer".into(),
+                ));
             }
-            "similarity" => {
-                if !value.eq_ignore_ascii_case("bm25") && !value.eq_ignore_ascii_case("boolean") {
-                    return Err(Error::Invalid(
-                        "similarity option must be \"BM25\" or \"boolean\"".into(),
-                    ));
-                }
-            }
-            "block_max" => {
-                let known = matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "" | "auto"
-                        | "batch"
-                        | "false"
-                        | "heap_bmw"
-                        | "heap"
-                        | "true"
-                        | "bmw"
-                        | "compare"
-                );
-                if !known {
-                    return Err(Error::Invalid(
-                        "block_max option must be empty, auto, heap_bmw, batch, false, true, bmw, or compare"
-                            .into(),
-                    ));
-                }
-            }
-            // `bm25_param_b` is a weight in [0, 1]; the deltas are
-            // non-negative additions to the score.
-            "bm25_param_b" => {
-                let b = value.parse::<f64>().map_err(|_| {
-                    Error::Invalid("bm25_param_b must be a float in [0.0, 1.0]".into())
-                })?;
-                if !(0.0..=1.0).contains(&b) {
-                    return Err(Error::Invalid(
-                        "bm25_param_b must be in the range [0.0, 1.0]. default value: 0.75".into(),
-                    ));
-                }
-            }
-            "bm25_param_k1"
-            | "bm25_param_delta"
-            | "bm25_param_delta_term"
-            | "bm25_param_delta_phrase" => {
-                let n = value
-                    .parse::<f64>()
-                    .map_err(|_| Error::Invalid(format!("{key} must be a non-negative float")))?;
-                if n < 0.0 {
-                    return Err(Error::Invalid(format!(
-                        "{key} must be a non-negative float"
-                    )));
-                }
-            }
-            "minimum_should_match" => {
-                for clause in value.split_whitespace() {
-                    // an optional `n<` conditional prefix
-                    let spec = match clause.split_once('<') {
-                        Some((prefix, rest)) => {
-                            if prefix.trim().parse::<i64>().is_err() {
-                                return Err(Error::Invalid(
-                                    "minimum_should_match prefix must be an integer".into(),
-                                ));
-                            }
-                            rest
-                        }
-                        None => clause,
-                    };
-                    let (num, pct) = match spec.strip_suffix('%') {
-                        Some(num) => (num, true),
-                        None => (spec, false),
-                    };
-                    let Ok(n) = num.trim().parse::<i64>() else {
-                        return Err(Error::Invalid(
-                            "minimum_should_match must be an integer count or percentage".into(),
-                        ));
-                    };
-                    if pct && !(-100..=100).contains(&n) {
-                        return Err(Error::Invalid(
-                            "minimum_should_match percentage must be within -100..=100%".into(),
-                        ));
-                    }
-                }
-            }
-            // Options the reference reads but does not validate by value, and
-            // the ones its service layer consumes.
-            "threshold" | "default_field" | "filter" | "index_name" | "ignore_index" | "topn"
-            | "tail" | "alpha" | "beta" | "use_tail" | "rank_features" => {}
-            _ => {}
+            rest
         }
+        None => clause,
+    };
+    let (num, pct) = match spec.strip_suffix('%') {
+        Some(num) => (num, true),
+        None => (spec, false),
+    };
+    let Ok(n) = num.trim().parse::<i64>() else {
+        return Err(Error::Invalid(
+            "minimum_should_match must be an integer count or percentage".into(),
+        ));
+    };
+    if pct && !(-100..=100).contains(&n) {
+        return Err(Error::Invalid(
+            "minimum_should_match percentage must be within -100..=100%".into(),
+        ));
     }
     Ok(())
 }
@@ -3041,38 +3208,54 @@ pub fn render_tokens_as_sql(toks: &[Token]) -> String {
         if i > 0 && !matches!(t, Token::Comma | Token::RParen | Token::Semicolon) {
             out.push(' ');
         }
-        match t {
-            Token::Str(s) => {
-                out.push('\'');
-                out.push_str(&s.replace('\'', "''"));
-                out.push('\'');
-            }
-            Token::Ident(s) => out.push_str(s),
-            // A quoted name keeps its quotes: the text is re-parsed, and an
-            // unquoted rendering would let a name that needs quoting (a dash,
-            // a keyword) change meaning.
-            Token::QuotedIdent(s) => {
-                out.push('"');
-                out.push_str(s);
-                out.push('"');
-            }
-            Token::Int(i) => out.push_str(&i.to_string()),
-            Token::Float(f) => out.push_str(&fmt_float(*f)),
-            Token::Op(o) => out.push_str(o),
-            Token::Star => out.push('*'),
-            Token::LParen => out.push('('),
-            Token::RParen => out.push(')'),
-            Token::Comma => out.push(','),
-            Token::Colon => out.push(':'),
-            Token::Semicolon => out.push(';'),
-            Token::Eof => break,
-            Token::LBracket => out.push('['),
-            Token::RBracket => out.push(']'),
-            Token::LBrace => out.push('{'),
-            Token::RBrace => out.push('}'),
+        if !push_sql_token(&mut out, t) {
+            break;
         }
     }
     out
+}
+
+fn push_sql_token(out: &mut String, t: &Token) -> bool {
+    match t {
+        Token::Str(s) => push_quoted_sql(out, &s.replace('\'', "''"), '\''),
+        Token::Ident(s) => out.push_str(s),
+        // A quoted name keeps its quotes: the text is re-parsed, and an
+        // unquoted rendering would let a name that needs quoting (a dash,
+        // a keyword) change meaning.
+        Token::QuotedIdent(s) => push_quoted_sql(out, s, '"'),
+        Token::Int(i) => out.push_str(&i.to_string()),
+        Token::Float(f) => out.push_str(&fmt_float(*f)),
+        Token::Op(o) => out.push_str(o),
+        Token::Eof => return false,
+        other => {
+            if let Some(c) = sql_punct(other) {
+                out.push(c);
+            }
+        }
+    }
+    true
+}
+
+fn push_quoted_sql(out: &mut String, text: &str, quote: char) {
+    out.push(quote);
+    out.push_str(text);
+    out.push(quote);
+}
+
+fn sql_punct(t: &Token) -> Option<char> {
+    Some(match t {
+        Token::Star => '*',
+        Token::LParen => '(',
+        Token::RParen => ')',
+        Token::Comma => ',',
+        Token::Colon => ':',
+        Token::Semicolon => ';',
+        Token::LBracket => '[',
+        Token::RBracket => ']',
+        Token::LBrace => '{',
+        Token::RBrace => '}',
+        _ => return None,
+    })
 }
 
 fn index_column_from(toks: &[Token]) -> Result<String> {
@@ -3090,74 +3273,86 @@ fn index_column_from(toks: &[Token]) -> Result<String> {
         (Some(Token::Ident(_)), Some(Token::LParen))
     ) && toks.last() == Some(&Token::RParen);
     if is_func {
-        let Token::Ident(f) = &toks[0] else {
-            return Err(Error::Invalid("unsupported index expression".into()));
-        };
-        if agg_func(&f.to_ascii_uppercase()).is_some() {
-            return Err(Error::Invalid(format!(
-                "unsupported index expression '{f}'"
-            )));
-        }
-        let inner = &toks[2..toks.len() - 1];
-        let mut depth = 0i32;
-        let mut has_column = false;
-        for (i, t) in inner.iter().enumerate() {
-            match t {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                Token::Ident(_) if depth == 0 => {
-                    // a bare identifier (not a nested call) is a column
-                    if !matches!(inner.get(i + 1), Some(Token::LParen)) {
-                        has_column = true;
-                    }
-                }
-                Token::Op(_) | Token::Star if depth == 0 => {
-                    return Err(Error::Invalid(format!(
-                        "unsupported index expression '{f}'"
-                    )))
-                }
-                _ => {}
-            }
-        }
-        // Record the canonical expression text (`sqrt(c1)`, `substring(c2,0,5)`)
-        // so the planner can match a functional-index predicate.
-        let inner_txt: String = inner
-            .iter()
-            .map(|t| match t {
-                Token::Ident(s) => s.clone(),
-                Token::Int(i) => i.to_string(),
-                Token::Str(s) => s.clone(),
-                Token::Star => "*".to_string(),
-                Token::Op(o) => o.clone(),
-                Token::Comma => ",".to_string(),
-                Token::LParen => "(".to_string(),
-                Token::RParen => ")".to_string(),
-                other => format!("{other:?}"),
-            })
-            .collect();
-        return if has_column {
-            Ok(format!("{}({inner_txt})", f.to_ascii_lowercase()))
-        } else {
-            Err(Error::Invalid(format!(
-                "unsupported index expression '{f}'"
-            )))
-        };
+        return index_func_column(toks);
     }
     // a top-level expression is supported only over a single column
-    let columns = toks
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| {
-            matches!(t, Token::Ident(s) if !s.eq_ignore_ascii_case("AS")
-                && !matches!(toks.get(i + 1), Some(Token::LParen)))
-        })
-        .count();
-    if columns == 1 {
+    if index_expr_column_count(toks) == 1 {
         // no materialised index for an expression target
         Ok(String::new())
     } else {
         Err(Error::Invalid("unsupported index expression".into()))
     }
+}
+
+fn index_unsupported(f: &str) -> Error {
+    Error::Invalid(format!("unsupported index expression '{f}'"))
+}
+
+fn index_func_column(toks: &[Token]) -> Result<String> {
+    let Token::Ident(f) = &toks[0] else {
+        return Err(index_unsupported(""));
+    };
+    if agg_func(&f.to_ascii_uppercase()).is_some() {
+        return Err(index_unsupported(f));
+    }
+    let inner = &toks[2..toks.len() - 1];
+    if !index_func_has_column(f, inner)? {
+        return Err(index_unsupported(f));
+    }
+    // Record the canonical expression text (`sqrt(c1)`, `substring(c2,0,5)`)
+    // so the planner can match a functional-index predicate.
+    Ok(format!(
+        "{}({})",
+        f.to_ascii_lowercase(),
+        index_inner_text(inner)
+    ))
+}
+
+fn index_func_has_column(f: &str, inner: &[Token]) -> Result<bool> {
+    let mut depth = 0i32;
+    let mut has_column = false;
+    for (i, t) in inner.iter().enumerate() {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Ident(_) if depth == 0 => {
+                // a bare identifier (not a nested call) is a column
+                if !matches!(inner.get(i + 1), Some(Token::LParen)) {
+                    has_column = true;
+                }
+            }
+            Token::Op(_) | Token::Star if depth == 0 => return Err(index_unsupported(f)),
+            _ => {}
+        }
+    }
+    Ok(has_column)
+}
+
+fn index_inner_text(inner: &[Token]) -> String {
+    inner
+        .iter()
+        .map(|t| match t {
+            Token::Ident(s) => s.clone(),
+            Token::Int(i) => i.to_string(),
+            Token::Str(s) => s.clone(),
+            Token::Star => "*".to_string(),
+            Token::Op(o) => o.clone(),
+            Token::Comma => ",".to_string(),
+            Token::LParen => "(".to_string(),
+            Token::RParen => ")".to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+fn index_expr_column_count(toks: &[Token]) -> usize {
+    toks.iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            matches!(t, Token::Ident(s) if !s.eq_ignore_ascii_case("AS")
+                && !matches!(toks.get(i + 1), Some(Token::LParen)))
+        })
+        .count()
 }
 
 /// A canonical text for an expression (used to label aggregate arguments).
