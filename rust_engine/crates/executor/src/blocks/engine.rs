@@ -434,6 +434,390 @@ pub(crate) struct WalkCursor {
 }
 
 /// The stored text form of a column default: the same value `AddColumnsData`
+#[derive(Default)]
+struct ChunkPublishOutputs {
+    published: Vec<IndexSegment>,
+    bmp_remap_requests: Vec<(String, u64, u32, Vec<(u32, std::path::PathBuf)>)>,
+    spann_ready: Vec<u64>,
+    spann_tails: std::collections::HashMap<(u64, u32), Arc<crate::spann_mem::SpannTail>>,
+    spann_install: Vec<(u64, u32, Arc<crate::spann_mem::FileChain>)>,
+    spann_superseded: Vec<(String, u32, Vec<u32>, u64)>,
+}
+
+struct IndexChunkContext<'a> {
+    table: &'a str,
+    table_id: u64,
+    db_id: u64,
+    root: &'a std::path::Path,
+    index_id: usize,
+    im: &'a catalog::IndexMeta,
+    declared: &'a str,
+    recorded_chunks: &'a [(u32, Vec<(u64, catalog::layout::ChunkInfo)>)],
+    existing_chunks: &'a std::collections::HashMap<u64, u32>,
+    bmp_pending: &'a std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>>,
+}
+
+struct SpannSegmentState {
+    pending_in_segment: bool,
+    opts: Option<index::spann::Options>,
+    tail: Option<Arc<crate::spann_mem::SpannTail>>,
+    chain: Option<Arc<storage::knn_index::spann::ChunkChain>>,
+    live_chunks: Vec<(u64, std::path::PathBuf)>,
+    covered: usize,
+    header_ok: bool,
+    pending_rows: usize,
+}
+
+struct SpannDeltaInputs {
+    chain: Arc<storage::knn_index::spann::ChunkChain>,
+    opts: index::spann::Options,
+    ci: usize,
+    dim: usize,
+    element_type: i32,
+    ids: Vec<u64>,
+    end_offset: u64,
+}
+
+struct SpannBuildOutcome {
+    base_offset: u64,
+    row_count: u64,
+    index_size: u64,
+    installed: Option<Arc<crate::spann_mem::FileChain>>,
+}
+
+struct WriteBlocksCtx<'a> {
+    table: &'a str,
+    meta: &'a catalog::TableMeta,
+    encode_meta: &'a catalog::TableMeta,
+    types: &'a [i32],
+    layouts: &'a [ColumnLayout],
+    extra: &'a [(usize, Vec<Value>)],
+    extra_ordered: bool,
+    typed_by_row: &'a std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
+    deleted_at: &'a std::collections::HashMap<usize, u64>,
+    fold_candidates: &'a std::collections::HashSet<u64>,
+    fold_ts: u64,
+    totals: &'a [u64],
+    append_ts: &'a [u64],
+    touched: &'a std::collections::HashSet<(u32, u16)>,
+    partial: bool,
+    repair_live_columns: bool,
+    db_id: u64,
+    root: &'a std::path::Path,
+    bound_ts: u64,
+}
+
+struct BlockWriteOutcome {
+    record: BlockRecord,
+    rows: Vec<usize>,
+    written: usize,
+}
+
+struct SegmentWriteOutcome {
+    record: SegmentRecord,
+    rows: Vec<usize>,
+    written: usize,
+}
+
+struct TouchedBlocksArgs<'a> {
+    partial: bool,
+    merged: &'a [(usize, Vec<Value>)],
+    deleted_at: &'a std::collections::HashMap<usize, u64>,
+    fold_candidates: &'a std::collections::HashSet<u64>,
+    fold_ts: u64,
+    counts: &'a [(u32, u64)],
+    totals: &'a [u64],
+    append_ts: &'a [u64],
+    db_id: u64,
+    table_id: u64,
+    bound_ts: u64,
+}
+
+struct FinishMirrorEntry<'a> {
+    tkey: &'a str,
+    epoch: u64,
+    prev_rows: &'a Option<Arc<Vec<usize>>>,
+    block_rows: &'a [usize],
+    deleted_at: &'a std::collections::HashMap<usize, u64>,
+    bound_ts: u64,
+    patches_left: bool,
+    partial: bool,
+}
+
+impl FinishMirrorEntry<'_> {
+    fn apply(self, engine: &Engine) {
+        let mut tables = engine.tables.lock().unwrap();
+        let entry = tables.entry(self.tkey.to_string()).or_default();
+        entry.block_index = None;
+        let written_ids: std::collections::HashSet<usize> =
+            self.block_rows.iter().copied().collect();
+        // A whole-table write replaces the row set; a commit adds the rows it
+        // wrote to the previous set and drops the ones it deleted.
+        let rows_now = Engine::mirror_rows_now(
+            self.partial,
+            self.prev_rows,
+            self.block_rows,
+            self.deleted_at,
+        );
+        entry.block_rows = Some(Arc::new(rows_now.clone()));
+        // What the files hold now: the row set this write walked.
+        entry.mirror_rows = Some(rows_now.len() as u64);
+        // The mark retires only when this write took **every** row it was
+        // handed: a row outside the segment windows it walked (`counts` and the
+        // append buffer disagreeing) is still only in memory.
+        entry.retain_buffered(|seq| !written_ids.contains(&seq));
+        // This write covered every row at or before its bound, so a column
+        // retired at or before that bound will never be needed again.
+        if self.bound_ts != u64::MAX {
+            entry.pending_rows.forget_retired_before(self.bound_ts);
+            entry.pending_bytes = entry.pending_rows.bytes();
+        }
+        // The mark retires only when nothing is left to write and no commit
+        // landed while this one ran.
+        let covered = entry.mirror_epoch == self.epoch && entry.pending_rows.is_empty();
+        entry.mirror_dirty = !covered || self.patches_left;
+    }
+}
+
+struct DecodeColumn<'a> {
+    /// Borrowed slices of the block: splitting a body is arithmetic, and
+    /// copying it made a ten-row query allocate and copy every column
+    /// body of every block it touched (~160 KB per query here).
+    body_data: &'a [u8],
+    body_null: &'a [u8],
+    kind: OutlineKind,
+    outline: &'a [u8],
+    shape: Option<(usize, i32)>,
+    layout: ColumnLayout,
+    /// The `PQ`/`IVFPQ` codec for a compact multivector column.
+    pq_codec: Option<storage::definition::multivector::MultiVectorCodec>,
+}
+
+struct ReadColumnsCtx<'a> {
+    table: &'a str,
+    meta: &'a catalog::TableMeta,
+    types: &'a [i32],
+    root: &'a std::path::Path,
+    read_ts: u64,
+    dead: &'a common::RowBitmap,
+    patch_handle: &'a crate::blocks::patch::PatchHandle,
+    codebooks: &'a ColumnCodebooks,
+    wanted: &'a [usize],
+    bounds: Option<&'a ColumnBounds>,
+    predicate: Option<(&'a Expr, &'a [usize])>,
+    page_end: Option<usize>,
+}
+
+struct LimitedColumn<'a> {
+    column_type: i32,
+    column_id: u64,
+    raw_outline: &'a [u8],
+    data: &'a [u8],
+    null_bitmap: &'a [u8],
+    layout: ColumnLayout,
+    kind: OutlineKind,
+    shape: Option<(usize, i32)>,
+    pq_codec: Option<storage::definition::multivector::MultiVectorCodec>,
+}
+
+impl LimitedColumn<'_> {
+    fn is_null(&self, row: usize) -> bool {
+        self.null_bitmap.len() > row / 8 && self.null_bitmap[row / 8] & (1 << (row % 8)) == 0
+    }
+}
+
+struct PlaidSampleBuilder {
+    total: usize,
+    sampled: usize,
+    sample: Vec<f32>,
+    rng: u64,
+}
+
+impl PlaidSampleBuilder {
+    fn new(sample_limit: usize, dims: usize) -> Self {
+        let mut sample = Vec::new();
+        sample.reserve(sample_limit * dims);
+        Self {
+            total: 0,
+            sampled: 0,
+            sample,
+            rng: 0x9E37_79B9_7F4A_7C15u64,
+        }
+    }
+
+    fn add_tokens<T: AsRef<[f32]>>(&mut self, tokens: &[T], dims: usize, sample_limit: usize) {
+        for token in tokens {
+            let token = token.as_ref();
+            self.total += 1;
+            if token.len() != dims {
+                continue;
+            }
+            if self.sampled < sample_limit {
+                self.sample.extend_from_slice(token);
+                self.sampled += 1;
+            } else {
+                // Reservoir sampling: a corpus larger than the cap trains on a
+                // uniform sample of the whole stream, not on its first `cap`
+                // tokens (a clustered tail would then own every centroid).
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 7;
+                self.rng ^= self.rng << 17;
+                let at = (self.rng % self.total as u64) as usize;
+                if at < sample_limit {
+                    self.sample[at * dims..(at + 1) * dims].copy_from_slice(token);
+                }
+            }
+        }
+    }
+}
+
+struct PlaidIndexBuilder<'a> {
+    engine: &'a Engine,
+    index: Option<PlaidIndex>,
+    dims: usize,
+    reuse_is_some: bool,
+    threshold_sq: f32,
+    flat: Vec<f32>,
+    lens: Vec<u32>,
+    batch_tokens: usize,
+    docs: u32,
+    rows: Vec<u64>,
+    probed: bool,
+    outliers: Vec<f32>,
+    batch_limit: usize,
+}
+
+impl PlaidIndexBuilder<'_> {
+    fn absorb_if_needed(&mut self) {
+        if self.probed || !self.reuse_is_some {
+            return;
+        }
+        self.probed = true;
+        Engine::absorb_plaid_outliers(
+            self.index.as_mut().expect("plaid index"),
+            &mut self.outliers,
+            &self.flat,
+            self.dims,
+            self.threshold_sq,
+        );
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        if self.lens.is_empty() {
+            return Ok(());
+        }
+        self.absorb_if_needed();
+        let index = self.index.take().expect("plaid index");
+        let flat = std::mem::take(&mut self.flat);
+        let lens = std::mem::take(&mut self.lens);
+        let (back, count) = self.engine.insert_plaid_batch(index, flat, lens).await?;
+        self.index = Some(back);
+        self.docs += count;
+        self.batch_tokens = 0;
+        Ok(())
+    }
+
+    fn push_doc(&mut self, seq: u64, tokens: &[Vec<f32>]) {
+        self.rows.push(seq);
+        for token in tokens {
+            self.flat.extend_from_slice(token);
+        }
+        self.lens.push(tokens.len() as u32);
+        self.batch_tokens += tokens.len();
+    }
+
+    async fn add_tail_doc(&mut self, seq: u64, tokens: &[Vec<f32>]) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.batch_tokens > 0 && self.batch_tokens + tokens.len() > self.batch_limit {
+            self.flush().await?;
+        }
+        self.push_doc(seq, tokens);
+        Ok(())
+    }
+
+    async fn run_tail(&mut self, tail: &[(u64, Vec<Vec<f32>>)]) -> Result<()> {
+        for (seq, tokens) in tail {
+            self.add_tail_doc(*seq, tokens).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_walk(&mut self, table: &str, col: usize, dims: usize, skip: usize) -> Result<()> {
+        let mut resume: Option<WalkCursor> = None;
+        loop {
+            let ended = self
+                .engine
+                .for_each_tensor_doc(table, col, dims, skip, resume, &mut |seq, doc| {
+                    if doc.is_empty() {
+                        return DocStep::Continue;
+                    }
+                    // The fullness test comes before the bookkeeping, so a
+                    // document that does not fit leaves no trace: the walk
+                    // resumes at it and delivers it into the next batch.
+                    if self.batch_tokens > 0 && self.batch_tokens + doc.len() > self.batch_limit {
+                        return DocStep::Pause;
+                    }
+                    self.rows.push(seq);
+                    for token in doc {
+                        self.flat.extend_from_slice(token);
+                    }
+                    self.lens.push(doc.len() as u32);
+                    self.batch_tokens += doc.len();
+                    DocStep::Continue
+                })
+                .await?;
+            // Insert what the walk accumulated, whether it paused or finished.
+            self.flush().await?;
+            match ended {
+                WalkEnd::Paused(cursor) => resume = Some(cursor),
+                WalkEnd::Finished => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_pending(&mut self) -> Result<()> {
+        if self.lens.is_empty() {
+            return Ok(());
+        }
+        self.absorb_if_needed();
+        let index = self.index.as_mut().expect("plaid index");
+        index.add_multiple_docs_embeddings(&self.flat, &self.lens)?;
+        self.docs += self.lens.len() as u32;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ReplayState {
+    order: Vec<String>,
+    rows: std::collections::HashMap<String, Vec<(usize, Vec<Value>)>>,
+    recovered_batches: std::collections::HashMap<String, Vec<(usize, u64, u64)>>,
+    on_disk_by_table: std::collections::HashMap<String, std::collections::HashSet<usize>>,
+    timelines: std::collections::HashMap<String, Vec<(u64, Vec<u64>)>>,
+}
+
+#[derive(Default)]
+struct ReplayedAttribution {
+    rows: Vec<(usize, std::collections::BTreeMap<u64, Value>)>,
+    typed_vectors: Vec<(u64, usize, Vec<f32>)>,
+}
+
+enum BmpMergeAttempt {
+    Retry,
+    Fallback,
+    Done(BmpMerged),
+}
+
+struct BmpMerged {
+    bytes: Vec<u8>,
+    base_row_id: u64,
+    row_count: u32,
+    verified_ids: Vec<u32>,
+}
+
 impl Engine {
     /// Root of the C++-format block mirror. The C++ engine keeps the table
     /// data under `<data_dir>/data/db_{db}/…`, next to `<data_dir>/catalog`.
@@ -1250,141 +1634,46 @@ impl Engine {
         // so a checkpoint and an append of one table never write at the same
         // time while different tables proceed in parallel.
         //
-        // A caller that is already the table's bottom must not re-enter the
-        // gate. That is decided **by the caller**, not by `HeldBottom`: the
-        // thread-local marker only describes the thread that entered it, and a
-        // checkpoint's write now runs on a blocking-pool thread, where the
-        // marker is absent - asking it there would take the gate a second time
-        // and self-lock. `write_blocks_bounded` is the checkpoint entry: it
-        // takes the gate. `write_blocks_flat` is for a caller that already
-        // holds it (`flush_table`, the commit bottoms).
         // **No lock is taken here**: every caller already holds the table's
         // bottom gate. `write_blocks_mode` runs on a blocking thread (a
         // checkpoint leaf, a commit's bottom half, a snapshot's file copy), so
         // it must never touch a `tokio::sync::Mutex` - taking the gate is the
-        // caller's job, and the async entry
-        // (`write_blocks_bounded_async`) awaits it.
+        // caller's job, and the async entry (`write_blocks_bounded_async`)
+        // awaits it.
         let table = self.qualified_table(table);
         let meta = self
             .storage
             .catalog
             .get_table_by_name(&table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        // The schema **as of the bound** (`NewTxn::Checkpoint` reads
-        // `GetColumnDefs` at its begin ts), with each column's type, layout and
-        // default taken from the record that was live then - **not** from
-        // `meta`.
-        //
-        // `meta` is the *current* table. A column dropped since the bound is
-        // gone from it, so `meta.at_ids(snapshot_ids)` would silently skip that
-        // id (`TableMeta::at_ids` continues on an id it cannot find) and encode
-        // the row one cell short; a column added since the bound would bring
-        // its type and default along. Both are the same defect seen from
-        // opposite sides, and `schema_at` is the one place that resolves the
-        // whole column - id, order, type, default - on one timestamp.
-        //
-        // `bound_ts == u64::MAX` means "no bound" (a commit writing its own
-        // blocks, see `write_blocks_commit`): the live table is the answer.
-        let encode_meta = if bound_ts == u64::MAX {
-            meta.clone()
-        } else {
-            self.storage
-                .catalog
-                .schema_at(&table, bound_ts)?
-                .unwrap_or_else(|| meta.clone())
-        };
-        let repair_live_columns =
-            meta.ids != encode_meta.ids && meta.ids.iter().any(|id| !encode_meta.ids.contains(id));
-        let types: Vec<i32> = encode_meta
-            .types
-            .iter()
-            .map(|t| {
-                column_type_of(t).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "column type '{t}' is not supported by the C++ block writer"
-                    ))
-                })
-            })
-            .collect::<Result<_>>()?;
-        let layouts: Vec<ColumnLayout> = encode_meta
-            .types
-            .iter()
-            .zip(&types)
-            .map(|(t, ct)| {
-                layout_of(t, *ct)
-                    .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
-            })
-            .collect::<Result<_>>()?;
-
+        let encode_meta = self.mirror_encode_meta(&table, &meta, bound_ts)?;
+        let repair_live_columns = Self::mirror_repair_flag(&meta, &encode_meta);
+        let (types, layouts) = Self::mirror_column_layouts(&encode_meta)?;
         // Every row the table ever wrote, *including* the deleted ones: the
         // reference's block is append-only, so a deleted row's cells stay in
         // the block and only the `version` file's `deleted_` array hides it
-        // (`BlockVersion::Delete`). An UPDATE is a delete plus an append, so
-        // its rewritten row sits at the end with a fresh id.
+        // (`BlockVersion::Delete`).
         //
-        // The rows come one **block** at a time (`mirror_block_rows`), the way
-        // the reference streams them through its buffer manager, so the
-        // mirror's memory is a block and not a table. Rows the previous mirror
-        // already covers keep their *block* values: the mirror is the
-        // authoritative copy for them (a table can be re-mirrored on every
-        // commit, and the row journal is allowed to be a lossy cache of the
-        // same rows - `try_rows` prefers the blocks for exactly that
-        // reason). New rows come from the journal.
-        let mut block_rows: Vec<usize> = Vec::new();
-        // `BlockVersion::Append` boundaries: one `create` per append, sized by
-        // how many of that append's rows land in the block. Each carries the
-        // append transaction's commit ts, like the reference
-        // (`BlockVersion::Append(commit_ts, …)`, `new_txn_data_impl.cpp:957`).
-
         // Deleted row id -> the commit ts of the transaction that deleted it,
         // so the version file marks the block slot that holds it
         // (`BlockVersion::Delete`). A delete that commits after the checkpoint's
-        // bound is not part of this write: the row is still visible at that ts
-        // (`BlockVersion::save_to_file` drops the same entries).
-        let delete_ts = self.delete_ts(&table);
-        let deleted_at: std::collections::HashMap<usize, u64> = self
-            .deleted_ids(&table)
-            .iter()
-            .enumerate()
-            .map(|(k, id)| {
-                let ts = delete_ts.get(k).copied().unwrap_or(0);
-                (*id as usize, if ts == 0 { DELETED_MIRROR_TS } else { ts })
-            })
-            .filter(|(_, ts)| bound_ts == u64::MAX || *ts <= bound_ts)
-            .collect();
+        // bound is not part of this write.
+        let deleted_at = self.mirror_deleted_at(&table, bound_ts);
         let db_id = self.database_id_of(&table);
         let root = self.blocks_root();
         let tkey = self.table_key(&table);
         // In-place update cells may be folded into the files this write
         // rewrites, but only up to the oldest timestamp any live reader may
-        // still use (`patch_fold_ts`): a reader whose `read_ts` is below a
-        // cell's commit ts must keep seeing the block's pre-update cell.
+        // still use (`patch_fold_ts`).
         let patch_handle = self.patch_handle(&table);
         let fold_ts = self.patch_fold_ts(bound_ts);
-        let fold_candidates: std::collections::HashSet<u64> = {
-            let journal = patch_handle.read().unwrap();
-            let mut rows = std::collections::HashSet::new();
-            if !journal.is_empty() {
-                journal.for_each_folded(fold_ts, |row, _| {
-                    rows.insert(row);
-                });
-            }
-            rows
-        };
+        let fold_candidates = Self::mirror_fold_candidates(&patch_handle, fold_ts);
         // Until this rewrite lands, every journal cell at or below the bound
         // may still be represented only in the WAL. Persist that replay floor
         // before touching block files so a crash mid-rewrite re-applies those
         // patch frames; the final marker below narrows it to the cells that
-        // actually stayed unfolded (and removes it when none did).
-        let pre_patch_floor = {
-            let journal = patch_handle.read().unwrap();
-            journal
-                .min_ts_at_or_below(bound_ts)
-                .map(|ts| ts.saturating_sub(1))
-        };
-        if pre_patch_floor.is_some() {
-            self.write_table_patch_floor(&table, pre_patch_floor)?;
-        }
+        // actually stayed unfolded.
+        let pre_patch_floor = self.mirror_prepare_patch_floor(&table, &patch_handle, bound_ts)?;
         // Everything the commits since the last checkpoint appended is in the
         // table's append buffer; this write is the checkpoint, so it takes them
         // all. `caller_rows` carries the rows of a rewrite (a column change,
@@ -1397,28 +1686,12 @@ impl Engine {
         // Nothing moved since the files were written: they are already the
         // newest copy, and re-encoding them would size the NULL bitmap from the
         // final row set instead of the append window the file was written with.
-        let dirty = {
-            let tables = self.tables.lock().unwrap();
-            tables.get(&tkey).map(|e| e.mirror_dirty).unwrap_or(false)
-        };
-        if !dirty
-            && self
-                .block_index_for(&table)
-                .map(|index| !index.lock().unwrap().is_empty())
-                .unwrap_or(false)
-        {
+        if self.mirror_is_clean(&table, &tkey) {
             return Ok(layout_total as usize);
         }
         // The write counter as it stands before any row is read: a commit that
         // lands while the mirror is being written bumps it, and the flag is only
         // cleared when nothing did (otherwise the new rows would look covered).
-        //
-        // `mirrored` is how many rows the files held after the last write. A
-        // commit can only be *incremental* when that is known (a directory
-        // opened afresh has no count until the first rewrite) and the table's
-        // row set is the previous one plus this batch - otherwise another
-        // transaction reserved ids that are not on disk yet, and the read side
-        // has to keep merging the journal.
         let (epoch, prev_rows) = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
@@ -1435,9 +1708,6 @@ impl Engine {
         // held across them (a commit takes the bottom gate before this, and the
         // checkpoint takes the table lock on its own, so holding both here in
         // the other order deadlocks the two threads).
-        // Per table: everything this rewrite touches is that table's
-        // directories and records, so another table proceeds alongside. The
-        // registry lock is released before this one is taken.
         let mirror_lock = crate::blocks::misc::mirror_write_lock(&tkey);
         let _serialised = mirror_lock
             .lock()
@@ -1445,70 +1715,19 @@ impl Engine {
         // Taken under the lock: a checkpoint that queued behind this one must
         // not see a stale snapshot of the append buffer, or its own rows would
         // be dropped from the files by the write that lands last.
-        // Rows, not the columnar buffer: this write is positional (it encodes
-        // against `encode_meta`), so it needs one row per id. The buffer is
-        // columnar on disk-facing paths only (see `PendingRows`).
-        // Read positionally against `encode_meta`, which is the schema this
-        // write encodes: a cell the buffer holds for a column this bound does
-        // not have is dropped here, and a column the bound has but the buffer
-        // does not yields `null` (the row predates it).
-        //
-        // Cloned, not moved: the buffer outlives the write. `pending_rows` is
-        // also what a reader sees before the block files land, so clearing it
-        // here would hide the batch's rows from the scan path. The copy is per
-        // write, and a write covers this checkpoint's window; the import path
-        // bounds the buffer separately (`seal_pending_over_budget`).
-        let encode_defaults: Vec<Value> = encode_meta
-            .defaults
-            .iter()
-            .map(|d| {
-                d.as_deref()
-                    .map(|text| Value::from_literal(&default_literal(text)))
-                    .unwrap_or(Value::Null)
-            })
-            .collect();
+        let encode_defaults = Self::mirror_encode_defaults(&encode_meta);
         // The buffered rows' embedding cells the append buffer still holds as
-        // `f32`s, by row id, positioned against `encode_meta.ids` - the
-        // layout `encode_block_columns_rows` walks.
-        let mut typed_by_row: std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>> =
-            Default::default();
-        let buffered: Vec<(usize, Vec<Value>)> = {
-            let tables = self.tables.lock().unwrap();
-            match tables.get(&tkey) {
-                Some(e) => (0..e.pending_rows.len())
-                    .filter_map(|k| {
-                        let (row, typed) =
-                            e.pending_rows
-                                .row_typed(k, &encode_meta.ids, &encode_defaults)?;
-                        let seq = e.pending_rows.row_id(k);
-                        if !typed.is_empty() {
-                            typed_by_row.insert(seq, typed);
-                        }
-                        Some((seq, row))
-                    })
-                    .collect(),
-                None => Vec::new(),
-            }
-        };
-        let mut merged: Vec<(usize, Vec<Value>)> = caller_rows.to_vec();
-        if !buffered.is_empty() {
-            let have: std::collections::HashSet<usize> =
-                merged.iter().map(|(seq, _)| *seq).collect();
-            merged.extend(buffered.into_iter().filter(|(seq, _)| !have.contains(seq)));
-        }
-        if !typed_by_row.is_empty() {
-            let have: std::collections::HashSet<usize> =
-                caller_rows.iter().map(|(seq, _)| *seq).collect();
-            typed_by_row.retain(|seq, _| !have.contains(seq));
-        }
+        // `f32`s, by row id, positioned against `encode_meta.ids`.
+        let (buffered, mut typed_by_row) =
+            self.mirror_buffered_rows(&tkey, &encode_meta, &encode_defaults);
+        let merged = Self::merge_extra_rows(caller_rows, buffered, &mut typed_by_row);
         let extra_ordered = is_id_ordered(&merged);
         let extra: &[(usize, Vec<Value>)] = &merged;
         let mut written = 0usize;
         // A row id carries its segment in the high 32 bits (`segment_id << 32 |
         // in-segment offset`). The reference writes one `seg_{id}/` directory
         // per segment, with the block ids restarting at 0, and a segment's
-        // blocks tile `[0, rows)` - so the allocator's per-segment counts are
-        // enough to know every block's id window without reading the table.
+        // blocks tile `[0, rows)`.
         let mut segments: Vec<SegmentRecord> = Vec::new();
         let mut global_pos = 0usize;
         // The append log and the segment map move under other commits: read
@@ -1519,590 +1738,62 @@ impl Engine {
         let mut counts = self.segment_row_counts(&table);
         // A `create` in a block's `version` may only name a ts whose append the
         // block **holds in full**; that extent is per block, from the rows it
-        // actually encodes (see [`Self::block_version_batches`]). The window
-        // this write aimed at is deliberately not used: it is wider by exactly
-        // the commits that landed mid-checkpoint, and naming their ts is what
-        // made a restart skip their rows.
-        // The reference decides per block, by ts: a block is flushed when
-        // `record_ts < min(bound_ts, block_max_ts)` where `record_ts` is
-        // the ts at which the block was last written and `block_max_ts` the
-        // newest change it holds (NewTxn::CheckpointTable).
-        let touched: std::collections::HashSet<(u32, u16)> = if partial {
-            let mut newest: std::collections::HashMap<(u32, u16), u64> = Default::default();
-            for (seq, _) in &merged {
-                let key = block_of(*seq);
-                // `append_ts_of` takes the full row id and does the
-                // segment-to-ordinal conversion itself: the append log is
-                // table-wide, the id's low half is segment-local.
-                let ts =
-                    append_ts_of(*seq as u64, &counts, &totals, &append_ts).unwrap_or(u64::MAX);
-                let slot = newest.entry(key).or_insert(ts);
-                *slot = (*slot).max(ts);
-            }
-            for id in deleted_at.keys() {
-                let key = block_of(*id);
-                let ts = deleted_at[id];
-                let slot = newest.entry(key).or_insert(ts);
-                *slot = (*slot).max(ts);
-            }
-            // A block holding an in-place update at or below the fold
-            // watermark is rewritten like a deleted block: the rewrite folds
-            // the cell into the file, so the rewrite itself is the event the
-            // block's recorded timestamp has to reflect.
-            for row in &fold_candidates {
-                let key = block_of(*row as usize);
-                let ts = fold_ts;
-                let slot = newest.entry(key).or_insert(ts);
-                *slot = (*slot).max(ts);
-            }
-            let mut set = std::collections::HashSet::new();
-            for (key, ts) in newest {
-                let record = self
-                    .storage
-                    .catalog
-                    .store()
-                    .get(
-                        storage::catalog_format::catalog_block_key(
-                            &db_id.to_string(),
-                            &meta.id.to_string(),
-                            key.0,
-                            key.1,
-                        )
-                        .as_bytes(),
-                    )?
-                    .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                    // No record means the block was never written: it has to be.
-                    .unwrap_or(0);
-                if record < bound_ts.min(ts) {
-                    set.insert(key);
-                }
-            }
-            set
-        } else {
-            std::collections::HashSet::new()
-        };
-        if counts.is_empty() && !merged.is_empty() {
-            // The allocator's per-segment map is per-process; a table the
-            // catalog just re-registered (a DDL, a rename) has none. The rows
-            // the commit buffered still say how far each segment goes.
-            let mut by_segment: std::collections::BTreeMap<u32, u64> = Default::default();
-            for (seq, _) in &merged {
-                let segment = (*seq >> 32) as u32;
-                let offset = (*seq as u64 & 0xffff_ffff) + 1;
-                by_segment
-                    .entry(segment)
-                    .and_modify(|e| *e = (*e).max(offset))
-                    .or_insert(offset);
-            }
-            counts = by_segment.into_iter().collect();
-        }
+        // actually encodes (see [`Self::block_version_batches`]).
+        let touched = self.touched_mirror_blocks(TouchedBlocksArgs {
+            partial,
+            merged: &merged,
+            deleted_at: &deleted_at,
+            fold_candidates: &fold_candidates,
+            fold_ts,
+            counts: &counts,
+            totals: &totals,
+            append_ts: &append_ts,
+            db_id,
+            table_id: meta.id,
+            bound_ts,
+        })?;
+        Self::ensure_segment_counts(&mut counts, &merged);
         counts.sort_unstable();
         // Every segment the table holds **before** the clip below. A commit that
         // landed after this write's bound has no block in it yet, and its
         // directory must survive the sweep that drops segments the rewrite did
-        // not produce - otherwise a checkpoint that started before an import
-        // committed deleted the block the import had just written, and the
-        // segment was left with rows and no file.
+        // not produce.
         let mut known_segments: Vec<u32> = counts.iter().map(|(segment, _)| *segment).collect();
         known_segments.extend_from_slice(self.deferred_import_segments(db_id, meta.id));
         // `NewTxn::Checkpoint` writes the rows of the transactions that had
         // finished by `bound_ts`: a block holds the rows whose append was
-        // stamped at or before it (`GetRowCnt1` -> `GetRowCount(begin_ts)`).
-        // The allocator's per-segment count also covers ids handed out to a
-        // transaction that has not committed yet, and those rows are in no
-        // block, so the extent is clipped here. Because ids are allocated in
-        // commit-ts order, the committed records are a prefix of the row ids.
-        if bound_ts != u64::MAX {
-            let committed = self.committed_rows(&table, bound_ts);
-            let mut seen = 0usize;
-            let mut clipped: Vec<(u32, u64)> = Vec::with_capacity(counts.len());
-            for (segment_id, rows) in counts {
-                let take = committed.saturating_sub(seen).min(rows as usize);
-                seen += rows as usize;
-                if take > 0 {
-                    clipped.push((segment_id, take as u64));
-                }
-            }
-            counts = clipped;
-        }
-        for (segment_id, seg_rows_total) in counts {
-            let seg_start = global_pos;
-            global_pos += seg_rows_total as usize;
-            let mut blocks: Vec<BlockRecord> = Vec::new();
-            // The ts the segment was created with: the commit ts of the append
-            // that opened it (`TableMeta::AddSegmentWithID(commit_ts, …)`).
-            let mut seg_create_ts = CPP_MIRROR_TS;
-            // The reference's prefilter (`BuildFastRoughFilterTask`): one per
-            // block and one per segment, built when the segment is **sealed**.
-            // An import seals every segment it commits
-            // (`PrepareCommitImport` -> `ExecuteOnNewSealedSegment`), an
-            // `INSERT` only seals one that reaches `DEFAULT_SEGMENT_CAPACITY`
-            // (`CommitBottomAppend`), and an unsealed segment has no filter at
-            // all. A whole-table rewrite can leave fewer blocks than the
-            // previous one, so it starts clean; a commit only rebuilds the tags
-            // of the block it wrote.
-            let block_count = (seg_rows_total as usize).div_ceil(DEFAULT_BLOCK_CAPACITY);
-            let sealed = self
-                .imported_extent(&table, segment_id, seg_rows_total)
-                .is_some()
-                || seg_rows_total as usize == Self::SEGMENT_ROW_CAPACITY;
-            // A segment that is sealed by *this* write needs the prefilter of
-            // every one of its blocks (`ExecuteOnNewSealedSegment` walks the
-            // whole segment), and a segment sealed by an import may have had its
-            // first blocks mirrored by an earlier checkpoint - so this write
-            // owes those blocks a `blk|…|fast_rough_filter` record the reference
-            // has.
-            //
-            // What it does **not** owe them is a re-encode. The reference reads
-            // each block back (`NewCatalog::GetColumnVector(..., kReadOnly, …)`
-            // in `BuildFastRoughFilterTask::ExecuteOnNewSealedSegment`) and never
-            // writes a column file a second time. Forcing the incremental path
-            // off here made a sealing write rewrite every block of the segment -
-            // for an `INSERT` that fills a segment, 838 rows of blocks re-encoded
-            // to add one row, and a full second pass over the segment's bytes.
-            //
-            // So the incremental path stays on, and the filter half is what the
-            // seal adds: the block arm below folds an untouched block's bounds
-            // into the segment's, reading them from the block instead of
-            // re-encoding it.
-            let last_block = block_count.saturating_sub(1) as u16;
-            let already_recorded = self
-                .storage
-                .catalog
-                .store()
-                .get(
-                    format!("seg|{}|{}|{}|fast_rough_filter", db_id, meta.id, segment_id)
-                        .as_bytes(),
-                )?
-                .is_some();
-            let seals_now = sealed && !already_recorded;
-            // The whole-segment rewrite retires here. A segment sealed **now**
-            // still keeps the incremental path: the seal is a filter record, not
-            // a rewrite. The remaining term is the one case that genuinely needs
-            // the whole segment re-encoded - a segment that is *already* sealed
-            // and whose last block this write touches: the reference's
-            // `CommitBottomAppend` rebuilds the segment filter from every block
-            // when its tail moves, and the block arm alone would leave the
-            // segment-level min/max stale.
-            let seg_partial =
-                partial && !(sealed && !seals_now && touched.contains(&(segment_id, last_block)));
-            // The segment's block records are **not** swept here. Deleting them
-            // before the rewrite republishes them leaves a window in which the
-            // table has a segment and no blocks, and a concurrent query reads
-            // that as `no blocks for table` - a committed table answering an
-            // error. `Catalog::publish_segments` puts the new records first and
-            // removes what this write did not produce afterwards.
-            let mut seg_filters = crate::fast_rough_filter::Filters::new(&encode_meta.types);
-            // Drain the segment block by block so each block's values are freed
-            // once it is encoded: holding the whole table's decoded rows while
-            // the texts are rendered doubled the transient on a long import.
-            for block_index in 0..block_count {
-                if seg_partial && !touched.contains(&(segment_id, block_index as u16)) {
-                    // Untouched: its files and its `version` already say
-                    // everything this commit would write, so only its catalog
-                    // record is republished, with the ts it already carries.
-                    let ts = self
-                        .storage
-                        .catalog
-                        .store()
-                        .get(
-                            storage::catalog_format::catalog_block_key(
-                                &db_id.to_string(),
-                                &meta.id.to_string(),
-                                segment_id,
-                                block_index as u16,
-                            )
-                            .as_bytes(),
-                        )?
-                        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                        .unwrap_or(CPP_MIRROR_TS);
-                    if block_index == 0 {
-                        seg_create_ts = ts;
-                    }
-                    // A segment sealed by *this* write owes every block a
-                    // `blk|…|fast_rough_filter` record, and owes the segment
-                    // filter the fold over all of them. Neither needs the block
-                    // re-encoded: the record is a fold over the block's values,
-                    // so reading them - exactly what
-                    // `ExecuteOnNewSealedSegment` does through
-                    // `GetColumnVector(..., kReadOnly, …)` - produces the same
-                    // bounds. A block written before an earlier seal already
-                    // carries a record; that one is reused, since a block's
-                    // contents never change once written.
-                    if seals_now && sealed && !seg_filters.tracks_nothing() {
-                        let block_id = BlockId {
-                            db_id,
-                            table_id: meta.id,
-                            segment_id,
-                            block_id: block_index as u16,
-                        };
-                        let key = format!(
-                            "blk|{}|{}|{}|{}|fast_rough_filter",
-                            db_id, meta.id, segment_id, block_index
-                        );
-                        let existing = self
-                            .storage
-                            .catalog
-                            .store()
-                            .get(key.as_bytes())?
-                            .and_then(|record| crate::fast_rough_filter::Filters::decode(&record));
-                        let filters = match existing {
-                            Some(filters) => Some(filters),
-                            None => {
-                                let build_time = seg_create_ts.saturating_sub(1);
-                                match self.block_filters_read_only(
-                                    &table,
-                                    &encode_meta,
-                                    &types,
-                                    block_id,
-                                )? {
-                                    Some(filters) => {
-                                        let _ = self
-                                            .storage
-                                            .catalog
-                                            .store()
-                                            .put(key.as_bytes(), &filters.encode(build_time));
-                                        Some(filters)
-                                    }
-                                    None => None,
-                                }
-                            }
-                        };
-                        // A block whose bytes cannot be read keeps no record; the
-                        // prefilter then answers "cannot prune" for it, which is
-                        // the same answer a missing record already gives. It must
-                        // still be published as a block, so this does not `continue`.
-                        if let Some(filters) = filters {
-                            seg_filters.merge(&filters);
-                        }
-                    }
-                    blocks.push(BlockRecord {
-                        block_id: block_index as u16,
-                        commit_ts: ts,
-                    });
-                    continue;
-                }
-                // `block_start` stays in the table-wide append order the
-                // version batches are recorded in; the slot a deleted row
-                // occupies is inside its own segment's block.
-                let start = block_index * DEFAULT_BLOCK_CAPACITY;
-                let end = (start + DEFAULT_BLOCK_CAPACITY).min(seg_rows_total as usize);
-                let slot_base = seg_start + start;
-                let first_id = ((segment_id as usize) << 32) | start;
-                // Drop the mapping of this block **before** the rows are
-                // merged: a mapped view of an older (shorter) file would make
-                // the merge miss the rows the file holds, and the rewrite
-                // would drop them.
-                self.drop_block_map(BlockId {
-                    db_id,
-                    table_id: meta.id,
-                    segment_id,
-                    block_id: block_index as u16,
-                });
-                let chunk = self.mirror_block_rows(
-                    &table,
-                    &encode_meta,
-                    &types,
-                    segment_id,
-                    block_index as u16,
-                    start as u64,
-                    end as u64,
-                    extra,
-                    extra_ordered,
-                    &typed_by_row,
-                    fold_ts,
-                )?;
-                // A block is addressed by slot: row *n* of block *b* is id
-                // `segment << 32 | b * capacity + n`. The window is the
-                // committed prefix, and ids are handed out in commit-ts order
-                // (`SubmitForAllocation`), so the chunk must tile it exactly;
-                // anything else means the row buffer lost a row, which must not
-                // be written to disk as a shifted block.
-                // Every id from `first_id` on has to be the next slot: a hole
-                // means the row buffer lost a row, which must not reach disk as
-                // a shifted block. A short tail is a **commit in flight**, not
-                // a lost row: the append record is stamped while the
-                // transaction commits (`reserve_rows_at`) and the rows join the
-                // buffer afterwards, in the commit's bottom half
-                // (`publish_encoded_rows` -> `AppendInBlock`), so a checkpoint
-                // that reads the log between the two sees a window a few rows
-                // wider than the data. The block is written for the rows that
-                // exist; the rest stay buffered and the next checkpoint writes
-                // them (the buffer keeps every row this write did not take).
-                //
-                // An **empty** block over a non-empty window is still an error:
-                // that is not a racing tail, it is a window built from ids
-                // nothing ever wrote.
-                let contiguous = chunk
-                    .iter()
-                    .enumerate()
-                    .all(|(slot, (seq, _))| *seq == first_id + slot);
-                if !contiguous || chunk.len() > end - start || chunk.is_empty() {
-                    return Err(Error::Invalid(format!(
-                        "table '{table}': block {segment_id}.{block_index} holds {} of the {} rows \
-                         committed at ts {bound_ts} (ids {}..{}, window {first_id}..{})",
-                        chunk.len(),
-                        end - start,
-                        chunk.first().map(|(seq, _)| *seq).unwrap_or(0),
-                        chunk.last().map(|(seq, _)| *seq).unwrap_or(0),
-                        first_id + (end - start)
-                    )));
-                }
-                block_rows.extend(
-                    chunk
-                        .iter()
-                        .map(|(seq, _)| *seq)
-                        .filter(|seq| !deleted_at.contains_key(seq)),
-                );
-                // A block opened by `COPY` keeps the reference's import-time
-                // bitmap coverage (see `ColumnBody::build_with`).
-                let bitmap_bits = self.block_bitmap_bits(&table, slot_base, chunk.len());
-                // No row-major `texts` copy: the encoder walks the cells column
-                // by column, so a block's whole row set stays as the block
-                // already decoded it. The copy was 130 MB for one 8192-row block
-                // of 2048-dim vectors, held next to the decode and the packed
-                // columns at the peak of every checkpoint.
-                let block_columns = self.encode_block_columns_rows(
-                    db_id,
-                    encode_meta.id,
-                    &encode_meta.types,
-                    &encode_meta.ids,
-                    &types,
-                    &layouts,
-                    &chunk,
-                    bitmap_bits,
-                )?;
-                let batches = self.block_version_batches(
-                    &totals,
-                    &append_ts,
-                    slot_base,
-                    chunk.len(),
-                    // The rows this block **holds**, not the window the write
-                    // aimed at. A commit that lands while the checkpoint walks
-                    // widens the window but leaves its rows in the append
-                    // buffer; naming its ts here would tell a restart's WAL
-                    // replay that rows it never wrote are already on disk, and
-                    // the tail was lost on the next open (1648 of 1800).
-                    (slot_base + chunk.len()) as u64,
-                );
-                let mut version = BlockVersionFile::new(&batches, DEFAULT_BLOCK_CAPACITY);
-                // The slot of a deleted row is its in-segment offset inside the
-                // block (`BlockVersion::Delete`); the id window is the block's.
-                for (seq, _) in &chunk {
-                    if let Some(ts) = deleted_at.get(seq) {
-                        version.delete(((*seq as u64 & 0xffff_ffff) - start as u64) as usize, *ts);
-                    }
-                }
-                // The block's own record carries the ts of the append that
-                // opened it, which is exactly the first `create` of its version
-                // file (`SegmentMeta::AddBlockWithID(commit_ts, …)`).
-                let block_ts = batches.first().map(|(ts, _)| *ts).unwrap_or(CPP_MIRROR_TS);
-                if block_index == 0 {
-                    seg_create_ts = block_ts;
-                }
-                let id = BlockId {
-                    db_id,
-                    table_id: meta.id,
-                    segment_id,
-                    block_id: block_index as u16,
-                };
-                // Only this block's file is about to be rewritten: its mapping
-                // is stale, the rest of the table's are still good.
-                self.drop_block_map(id);
-                let block_dir =
-                    storage::definition::format::block_dir(db_id, meta.id, segment_id, id.block_id);
-                // A rewrite replaces the block's contents; a file the schema no
-                // longer has must not survive next to it, or the reference
-                // reads a column the catalog does not know.
-                //
-                // **`keep` is built from `encode_meta`, not from `meta`**, and
-                // this is load-bearing: the sweep below *deletes* every file
-                // this list does not name, and it runs **before** the write.
-                // A column the bound still had but the live table no longer
-                // does (a DROP after the bound) is written by this pass and
-                // must survive; naming only the live columns would delete the
-                // file this write just produced, silently turning "write the
-                // pre-DROP schema" into "write nothing for that column".
-                let mut keep: Vec<String> = vec![
-                    storage::definition::format::VERSION_FILE.to_string(),
-                    super::patch::ROW_REVISIONS_FILE.to_string(),
-                ];
-                for (i, id) in encode_meta.ids.iter().enumerate() {
-                    keep.push(storage::definition::format::column_file(*id));
-                    if encode_meta
-                        .types
-                        .get(i)
-                        .and_then(|t| column_type_of(t))
-                        .is_some_and(is_var_buffer_type)
-                    {
-                        keep.push(storage::definition::format::column_outline_file(*id));
-                    }
-                }
-                if let Ok(entries) = std::fs::read_dir(root.join(&block_dir)) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if !keep.contains(&name) {
-                            let _ = storage::chunk_store::remove_file(entry.path());
-                        }
-                    }
-                }
-                storage::definition::format::write_block_synced(
-                    &root,
-                    id,
-                    &block_columns,
-                    &version,
-                    true,
-                )
-                .map_err(|e| Error::Io {
-                    path: root.join(&block_dir),
-                    source: e,
-                })?;
-                // The sweep used the bound schema. An ADD that finished before
-                // we took the gate may have lost its files, or this may be its
-                // first block. Rebuild those defaults from the live schema and
-                // the newly written version before releasing buffered rows.
-                if repair_live_columns {
-                    self.fill_missing_columns(&table, &meta, id, chunk.len())?;
-                }
-                // The reference opens an outline file for every variable-length
-                // column (`ColumnMeta::FilePaths` lists `col_{id}_out` for a
-                // kVarBuffer type) and aborts the whole read when it is missing,
-                // even though the file is empty for a column whose data is inline.
-                // `types` is `encode_meta`'s, so the id must be too: pairing
-                // the bound's types with the live `meta.ids` is the reverse of
-                // the defect above (`meta.ids[i]` can name another column, or
-                // not exist once a DROP made `meta` shorter).
-                for (i, ty) in types.iter().enumerate() {
-                    if is_var_buffer_type(*ty) {
-                        let path = root.join(&block_dir).join(
-                            storage::definition::format::column_outline_file(encode_meta.ids[i]),
-                        );
-                        if !path.exists() {
-                            storage::definition::format::write_synced(&path, b"")
-                                .map_err(|e| Error::io(&path, e))?;
-                        }
-                    }
-                }
-                // Publish the replacement prefilter before removing the folded
-                // patch cells: until that record is in place a scan on a
-                // patched column still sees the journal and disables pruning.
-                // If the put fails, keep the patches in the journal so the old
-                // record remains protected; the next checkpoint retries both.
-                let mut filter_published = true;
-                if sealed {
-                    let mut block_filters =
-                        crate::fast_rough_filter::Filters::new(&encode_meta.types);
-                    for (_, cells) in &chunk {
-                        match cells {
-                            RowCells::Borrowed(values) => block_filters.add_row(values.as_slice()),
-                            RowCells::Owned(values) => block_filters.add_row(values),
-                            // The typed cells are `Value::Null` here, and a
-                            // filter skips a NULL cell - an embedding column is
-                            // not one it bounds either way.
-                            RowCells::BorrowedTyped { values, .. } => {
-                                block_filters.add_row(values.as_slice())
-                            }
-                            // A staged block's filter is built by the import
-                            // loop while it still has the rows, so this arm is
-                            // never the source of one.
-                            RowCells::Slots(_) => {}
-                        }
-                    }
-                    // `segment_meta->begin_ts()` is the creating transaction's
-                    // begin ts, one below its commit ts - the same for every
-                    // block of the segment.
-                    let build_time = seg_create_ts.saturating_sub(1);
-                    if let Err(e) = self.storage.catalog.store().put(
-                        format!(
-                            "blk|{}|{}|{}|{}|fast_rough_filter",
-                            db_id, meta.id, segment_id, block_index
-                        )
-                        .as_bytes(),
-                        &block_filters.encode(build_time),
-                    ) {
-                        common::log_error!("[FRF] put failed: {e}");
-                        filter_published = false;
-                    }
-                    seg_filters.merge(&block_filters);
-                }
-                // The files are the newest copy now: publish that to the mapping
-                // cache. Dropping the mapping is not enough - a reader that
-                // opened the directory while this write was in flight would
-                // insert the block it saw, and every later read would keep
-                // serving that mixture of two writes until the process
-                // restarted. The generation bump makes that insert re-open.
-                //
-                // When this rewrite actually folds cells, hold the patch write
-                // lock across the invalidation and journal removal: readers
-                // hold the read lock across their mapping + decode, so they
-                // observe either the old mapping with the overlay or the new
-                // mapping without it, never an old mapping with the cells gone.
-                let folded: Vec<u64> = if fold_candidates.is_empty() {
-                    Vec::new()
-                } else {
-                    chunk
-                        .iter()
-                        .map(|(seq, _)| *seq as u64)
-                        .filter(|seq| fold_candidates.contains(seq))
-                        .collect()
-                };
-                if folded.is_empty() || !filter_published {
-                    self.block_written(id);
-                } else {
-                    // Persist this block's row revisions before dropping the
-                    // journal cells they replace, so a fold + reopen keeps a
-                    // pre-patch locator stale without rewriting a whole-table
-                    // revision sidecar on every commit.
-                    self.write_block_row_revisions(&table, id)?;
-                    let patch_handle = self.patch_handle(&table);
-                    let mut journal = patch_handle.write().unwrap();
-                    self.block_written(id);
-                    journal.fold_rows(&folded, fold_ts);
-                }
-                blocks.push(BlockRecord {
-                    block_id: block_index as u16,
-                    commit_ts: block_ts,
-                });
-                written += chunk.len();
-            }
-            // `first_delete_ts` is the commit ts of the first delete that
-            // touched this segment (`SegmentMeta::CommitFirstDeleteTS`): a
-            // reader whose `begin_ts` is below it skips the block's delete
-            // flags, so leaving it at UNCOMMIT_TS resurrects deleted rows.
-            let segment_deleted = self
-                .deleted_ids(&table)
-                .iter()
-                .any(|id| (*id >> 32) as u32 == segment_id);
-            let first_delete_ts = if segment_deleted {
-                self.delete_ts(&table)
-                    .into_iter()
-                    .filter(|ts| *ts != 0)
-                    .min()
-                    .unwrap_or(UNCOMMIT_TS)
-            } else {
-                UNCOMMIT_TS
-            };
-            // The segment filter is the record the seal exists to publish, so it
-            // is written whenever this write seals an unsealed segment - not only
-            // when the whole segment was re-encoded. `seg_filters` was folded
-            // from the blocks this write encoded and, for the untouched ones,
-            // from their own `blk|…|fast_rough_filter` records (the block arm
-            // above), which is the same answer `ExecuteOnNewSealedSegment` gets
-            // by reading those blocks.
-            if sealed && seg_create_ts != CPP_MIRROR_TS && (seals_now || !seg_partial) {
-                let _ = self.storage.catalog.store().put(
-                    format!("seg|{}|{}|{}|fast_rough_filter", db_id, meta.id, segment_id)
-                        .as_bytes(),
-                    &seg_filters.encode(seg_create_ts.saturating_sub(1)),
-                );
-            }
-            segments.push(SegmentRecord {
-                segment_id,
-                create_ts: seg_create_ts,
-                first_delete_ts,
-                blocks,
-            });
-        }
+        // stamped at or before it.
+        let counts = self.clip_committed_counts(&table, bound_ts, counts);
+        let ctx = WriteBlocksCtx {
+            table: &table,
+            meta: &meta,
+            encode_meta: &encode_meta,
+            types: &types,
+            layouts: &layouts,
+            extra,
+            extra_ordered,
+            typed_by_row: &typed_by_row,
+            deleted_at: &deleted_at,
+            fold_candidates: &fold_candidates,
+            fold_ts,
+            totals: &totals,
+            append_ts: &append_ts,
+            touched: &touched,
+            partial,
+            repair_live_columns,
+            db_id,
+            root: &root,
+            bound_ts,
+        };
+        let mut block_rows: Vec<usize> = Vec::new();
+        self.write_all_segments(
+            &ctx,
+            counts,
+            &mut segments,
+            &mut block_rows,
+            &mut global_pos,
+            &mut written,
+        )?;
         // Drop the segment directories this rewrite did not produce. They are
         // removed *after* the new blocks are on disk so a concurrent reader
         // never finds the table's only block missing; a compaction renumbers
@@ -2110,9 +1801,7 @@ impl Engine {
         // behind would let the reference read a second copy of the data.
         let tbl_dir = root.join(format!("db_{db_id}/tbl_{}", meta.id));
         // A segment a compaction deprecated keeps its directory: the reference
-        // only writes `drop|seg|…` and leaves the files for `Cleanup`
-        // (`NewTxn::Compact` -> deprecated segment list; `Cleanup` removes
-        // them). Deleting it here would make a reader at an older ts lose rows.
+        // only writes `drop|seg|…` and leaves the files for `Cleanup`.
         let dropped = self
             .storage
             .catalog
@@ -2128,14 +1817,7 @@ impl Engine {
                     .map(|segment| format!("seg_{segment}")),
             )
             .collect();
-        if let Ok(entries) = std::fs::read_dir(&tbl_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("seg_") && !live.contains(&name) {
-                    storage::chunk_store::remove_tree(entry.path());
-                }
-            }
-        }
+        Self::sweep_stale_segment_dirs(&tbl_dir, &live);
         // Publish the segment layer the C++ reader enumerates
         // (`catalog|seg|…` / `catalog|blk|…`, `GetTableSegments`): without it
         // the table opens with no segments and every query returns nothing.
@@ -2149,73 +1831,953 @@ impl Engine {
         // on disk, and taking `tables` under `MIRROR_WRITE_LOCK` is what
         // inverts against the checkpoint's `tables` → mirror order.
         drop(_serialised);
-        let final_patch_floor = {
-            let journal = patch_handle.read().unwrap();
-            journal
-                .min_ts_at_or_below(bound_ts)
-                .map(|ts| ts.saturating_sub(1))
-        };
-        if final_patch_floor != pre_patch_floor
-            || (final_patch_floor.is_none() && self.has_table_patch_floor(&table))
-        {
-            self.write_table_patch_floor(&table, final_patch_floor)?;
-        }
+        let final_patch_floor = Self::patch_floor_at(&patch_handle, bound_ts);
+        self.sync_table_patch_floor(&table, pre_patch_floor, final_patch_floor)?;
         // A cell still in the journal was not foldable yet (a reader with an
         // older `read_ts` is live): keep the table dirty so a later checkpoint
-        // retries once that reader is gone. Read it before taking `tables`:
-        // readers hold the journal guard while `note_table_access` takes
-        // `tables`, so nesting `tables` -> journal would invert the lock order.
+        // retries once that reader is gone. Read it before taking `tables`.
         let patches_left = !patch_handle.read().unwrap().is_empty();
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(tkey.clone()).or_default();
-        entry.block_index = None;
-        // A whole-table rewrite rebuilt the row set from scratch; a commit only
-        // wrote the blocks it touched, so its row set is the previous one with
-        // this batch's rows added and its deletes removed.
-        let written_ids: std::collections::HashSet<usize> = block_rows.iter().copied().collect();
-        // A whole-table write replaces the row set; a commit adds the rows it
-        // wrote to the previous set and drops the ones it deleted.
-        let rows_now: Vec<usize> = if partial {
-            let mut rows: Vec<usize> = prev_rows
-                .as_ref()
-                .map(|rows| rows.as_ref().clone())
-                .unwrap_or_default();
-            rows.extend(block_rows.iter().copied());
-            rows.retain(|id| !deleted_at.contains_key(id));
-            rows.sort_unstable();
-            rows.dedup();
-            rows
-        } else {
-            block_rows.clone()
-        };
-        entry.block_rows = Some(std::sync::Arc::new(rows_now.clone()));
-        // What the files hold now: the row set this write walked.
-        entry.mirror_rows = Some(rows_now.len() as u64);
-        // The mark retires only when this write took **every** row it was
-        // handed: a row outside the segment windows it walked (`counts` and the
-        // append buffer disagreeing) is still only in memory, and a commit that
-        // landed mid-flush is in the buffer too - the next read merges it.
-        // Drop exactly the rows this write put in a block - `block_rows` is that
-        // set, and a row the segment windows did not reach is not in it, so it
-        // stays buffered for the next checkpoint. Clearing by the *input* set
-        // would drop a row whose window was short; clearing the whole buffer
-        // would drop the rows a concurrent commit added meanwhile.
-        entry.retain_buffered(|seq| !written_ids.contains(&seq));
-        // This write covered every row at or before its bound, so a column
-        // retired at or before that bound will never be needed again: every
-        // later checkpoint has a bound at least as large (`bound_ts` is
-        // monotonic) and so will not select it. Dropping the cells here is what
-        // keeps a table that keeps adding and dropping columns from growing.
-        if bound_ts != u64::MAX {
-            entry.pending_rows.forget_retired_before(bound_ts);
-            entry.pending_bytes = entry.pending_rows.bytes();
+        FinishMirrorEntry {
+            tkey: &tkey,
+            epoch,
+            prev_rows: &prev_rows,
+            block_rows: &block_rows,
+            deleted_at: &deleted_at,
+            bound_ts,
+            patches_left,
+            partial,
         }
-        // The mark retires only when nothing is left to write and no commit
-        // landed while this one ran.
-        let covered = entry.mirror_epoch == epoch && entry.pending_rows.is_empty();
-        entry.mirror_dirty = !covered || patches_left;
-        drop(tables);
+        .apply(self);
         Ok(written)
+    }
+
+    fn mirror_repair_flag(meta: &catalog::TableMeta, encode_meta: &catalog::TableMeta) -> bool {
+        meta.ids != encode_meta.ids && meta.ids.iter().any(|id| !encode_meta.ids.contains(id))
+    }
+
+    fn mirror_encode_defaults(encode_meta: &catalog::TableMeta) -> Vec<Value> {
+        encode_meta
+            .defaults
+            .iter()
+            .map(|d| {
+                d.as_deref()
+                    .map(|text| Value::from_literal(&default_literal(text)))
+                    .unwrap_or(Value::Null)
+            })
+            .collect()
+    }
+
+    fn mirror_prepare_patch_floor(
+        &self,
+        table: &str,
+        patch_handle: &crate::blocks::patch::PatchHandle,
+        bound_ts: u64,
+    ) -> Result<Option<u64>> {
+        let pre_patch_floor = Self::patch_floor_at(patch_handle, bound_ts);
+        if pre_patch_floor.is_some() {
+            self.write_table_patch_floor(table, pre_patch_floor)?;
+        }
+        Ok(pre_patch_floor)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_all_segments(
+        &self,
+        ctx: &WriteBlocksCtx<'_>,
+        counts: Vec<(u32, u64)>,
+        segments: &mut Vec<SegmentRecord>,
+        block_rows: &mut Vec<usize>,
+        global_pos: &mut usize,
+        written: &mut usize,
+    ) -> Result<()> {
+        for (segment_id, seg_rows_total) in counts {
+            let outcome =
+                self.write_segment_blocks(ctx, segment_id, seg_rows_total, *global_pos)?;
+            *global_pos += seg_rows_total as usize;
+            block_rows.extend(outcome.rows);
+            *written += outcome.written;
+            segments.push(outcome.record);
+        }
+        Ok(())
+    }
+
+    fn mirror_encode_meta(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        bound_ts: u64,
+    ) -> Result<catalog::TableMeta> {
+        if bound_ts == u64::MAX {
+            return Ok(meta.clone());
+        }
+        Ok(self
+            .storage
+            .catalog
+            .schema_at(table, bound_ts)?
+            .unwrap_or_else(|| meta.clone()))
+    }
+
+    fn mirror_column_layouts(meta: &catalog::TableMeta) -> Result<(Vec<i32>, Vec<ColumnLayout>)> {
+        let types: Vec<i32> = meta
+            .types
+            .iter()
+            .map(|t| {
+                column_type_of(t).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "column type '{t}' is not supported by the C++ block writer"
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let layouts: Vec<ColumnLayout> = meta
+            .types
+            .iter()
+            .zip(&types)
+            .map(|(t, ct)| {
+                layout_of(t, *ct)
+                    .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
+            })
+            .collect::<Result<_>>()?;
+        Ok((types, layouts))
+    }
+
+    fn mirror_deleted_at(
+        &self,
+        table: &str,
+        bound_ts: u64,
+    ) -> std::collections::HashMap<usize, u64> {
+        let delete_ts = self.delete_ts(table);
+        self.deleted_ids(table)
+            .iter()
+            .enumerate()
+            .map(|(k, id)| {
+                let ts = delete_ts.get(k).copied().unwrap_or(0);
+                (*id as usize, if ts == 0 { DELETED_MIRROR_TS } else { ts })
+            })
+            .filter(|(_, ts)| bound_ts == u64::MAX || *ts <= bound_ts)
+            .collect()
+    }
+
+    fn mirror_fold_candidates(
+        patch_handle: &crate::blocks::patch::PatchHandle,
+        fold_ts: u64,
+    ) -> std::collections::HashSet<u64> {
+        let journal = patch_handle.read().unwrap();
+        let mut rows = std::collections::HashSet::new();
+        if !journal.is_empty() {
+            journal.for_each_folded(fold_ts, |row, _| {
+                rows.insert(row);
+            });
+        }
+        rows
+    }
+
+    fn mirror_is_clean(&self, table: &str, tkey: &str) -> bool {
+        let dirty = {
+            let tables = self.tables.lock().unwrap();
+            tables.get(tkey).map(|e| e.mirror_dirty).unwrap_or(false)
+        };
+        if dirty {
+            return false;
+        }
+        self.block_index_for(table)
+            .map(|index| !index.lock().unwrap().is_empty())
+            .unwrap_or(false)
+    }
+
+    fn mirror_buffered_rows(
+        &self,
+        tkey: &str,
+        encode_meta: &catalog::TableMeta,
+        encode_defaults: &[Value],
+    ) -> (
+        Vec<(usize, Vec<Value>)>,
+        std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
+    ) {
+        let mut typed_by_row: std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>> =
+            Default::default();
+        let buffered: Vec<(usize, Vec<Value>)> = {
+            let tables = self.tables.lock().unwrap();
+            match tables.get(tkey) {
+                Some(e) => (0..e.pending_rows.len())
+                    .filter_map(|k| {
+                        let (row, typed) =
+                            e.pending_rows
+                                .row_typed(k, &encode_meta.ids, encode_defaults)?;
+                        let seq = e.pending_rows.row_id(k);
+                        if !typed.is_empty() {
+                            typed_by_row.insert(seq, typed);
+                        }
+                        Some((seq, row))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        (buffered, typed_by_row)
+    }
+
+    fn merge_extra_rows(
+        caller_rows: &[(usize, Vec<Value>)],
+        buffered: Vec<(usize, Vec<Value>)>,
+        typed_by_row: &mut std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
+    ) -> Vec<(usize, Vec<Value>)> {
+        let mut merged: Vec<(usize, Vec<Value>)> = caller_rows.to_vec();
+        if !buffered.is_empty() {
+            let have: std::collections::HashSet<usize> =
+                merged.iter().map(|(seq, _)| *seq).collect();
+            merged.extend(buffered.into_iter().filter(|(seq, _)| !have.contains(seq)));
+        }
+        if !typed_by_row.is_empty() {
+            let have: std::collections::HashSet<usize> =
+                caller_rows.iter().map(|(seq, _)| *seq).collect();
+            typed_by_row.retain(|seq, _| !have.contains(seq));
+        }
+        merged
+    }
+
+    fn touched_mirror_blocks(
+        &self,
+        args: TouchedBlocksArgs<'_>,
+    ) -> Result<std::collections::HashSet<(u32, u16)>> {
+        if !args.partial {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut newest: std::collections::HashMap<(u32, u16), u64> = Default::default();
+        for (seq, _) in args.merged {
+            let key = block_of(*seq);
+            // `append_ts_of` takes the full row id and does the
+            // segment-to-ordinal conversion itself.
+            let ts = append_ts_of(*seq as u64, args.counts, args.totals, args.append_ts)
+                .unwrap_or(u64::MAX);
+            let slot = newest.entry(key).or_insert(ts);
+            *slot = (*slot).max(ts);
+        }
+        for id in args.deleted_at.keys() {
+            let key = block_of(*id);
+            let ts = args.deleted_at[id];
+            let slot = newest.entry(key).or_insert(ts);
+            *slot = (*slot).max(ts);
+        }
+        // A block holding an in-place update at or below the fold watermark is
+        // rewritten like a deleted block: the rewrite folds the cell into the
+        // file.
+        for row in args.fold_candidates {
+            let key = block_of(*row as usize);
+            let ts = args.fold_ts;
+            let slot = newest.entry(key).or_insert(ts);
+            *slot = (*slot).max(ts);
+        }
+        let mut set = std::collections::HashSet::new();
+        for (key, ts) in newest {
+            let record = self
+                .storage
+                .catalog
+                .store()
+                .get(
+                    storage::catalog_format::catalog_block_key(
+                        &args.db_id.to_string(),
+                        &args.table_id.to_string(),
+                        key.0,
+                        key.1,
+                    )
+                    .as_bytes(),
+                )?
+                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+                // No record means the block was never written: it has to be.
+                .unwrap_or(0);
+            if record < args.bound_ts.min(ts) {
+                set.insert(key);
+            }
+        }
+        Ok(set)
+    }
+
+    fn ensure_segment_counts(counts: &mut Vec<(u32, u64)>, merged: &[(usize, Vec<Value>)]) {
+        if !counts.is_empty() || merged.is_empty() {
+            return;
+        }
+        // The allocator's per-segment map is per-process; a table the catalog
+        // just re-registered (a DDL, a rename) has none. The rows the commit
+        // buffered still say how far each segment goes.
+        let mut by_segment: std::collections::BTreeMap<u32, u64> = Default::default();
+        for (seq, _) in merged {
+            let segment = (*seq >> 32) as u32;
+            let offset = (*seq as u64 & 0xffff_ffff) + 1;
+            by_segment
+                .entry(segment)
+                .and_modify(|e| *e = (*e).max(offset))
+                .or_insert(offset);
+        }
+        *counts = by_segment.into_iter().collect();
+    }
+
+    fn clip_committed_counts(
+        &self,
+        table: &str,
+        bound_ts: u64,
+        counts: Vec<(u32, u64)>,
+    ) -> Vec<(u32, u64)> {
+        if bound_ts == u64::MAX {
+            return counts;
+        }
+        // The allocator's per-segment count covers ids handed out to a
+        // transaction that has not committed yet, and those rows are in no
+        // block, so the extent is clipped here. Because ids are allocated in
+        // commit-ts order, the committed records are a prefix of the row ids.
+        let committed = self.committed_rows(table, bound_ts);
+        let mut seen = 0usize;
+        let mut clipped: Vec<(u32, u64)> = Vec::with_capacity(counts.len());
+        for (segment_id, rows) in counts {
+            let take = committed.saturating_sub(seen).min(rows as usize);
+            seen += rows as usize;
+            if take > 0 {
+                clipped.push((segment_id, take as u64));
+            }
+        }
+        clipped
+    }
+
+    fn write_segment_blocks(
+        &self,
+        ctx: &WriteBlocksCtx<'_>,
+        segment_id: u32,
+        seg_rows_total: u64,
+        seg_start: usize,
+    ) -> Result<SegmentWriteOutcome> {
+        let mut blocks: Vec<BlockRecord> = Vec::new();
+        // The ts the segment was created with: the commit ts of the append
+        // that opened it (`TableMeta::AddSegmentWithID(commit_ts, …)`).
+        let mut seg_create_ts = CPP_MIRROR_TS;
+        // The reference's prefilter (`BuildFastRoughFilterTask`): one per
+        // block and one per segment, built when the segment is **sealed**.
+        let block_count = (seg_rows_total as usize).div_ceil(DEFAULT_BLOCK_CAPACITY);
+        let (sealed, seals_now) = self.mirror_seal_state(ctx, segment_id, seg_rows_total)?;
+        // The incremental path stays on: a sealing write does not re-encode an
+        // untouched block; the block arm folds its bounds into the segment's.
+        let last_block = block_count.saturating_sub(1) as u16;
+        // The whole-segment rewrite retires here. A segment sealed **now** still
+        // keeps the incremental path: the seal is a filter record, not a
+        // rewrite. The remaining term is a segment that is *already* sealed and
+        // whose last block this write touches.
+        let seg_partial = Self::mirror_seg_partial(ctx, segment_id, last_block, sealed, seals_now);
+        let mut seg_filters = crate::fast_rough_filter::Filters::new(&ctx.encode_meta.types);
+        let mut block_rows: Vec<usize> = Vec::new();
+        let mut written = 0usize;
+        // Drain the segment block by block so each block's values are freed
+        // once it is encoded.
+        for block_index in 0..block_count {
+            if seg_partial && !ctx.touched.contains(&(segment_id, block_index as u16)) {
+                // Untouched: its files and its `version` already say everything
+                // this commit would write, so only its catalog record is
+                // republished, with the ts it already carries.
+                let ts = self.publish_untouched_block(
+                    ctx,
+                    segment_id,
+                    block_index,
+                    sealed,
+                    seals_now,
+                    &mut seg_create_ts,
+                    &mut seg_filters,
+                )?;
+                blocks.push(BlockRecord {
+                    block_id: block_index as u16,
+                    commit_ts: ts,
+                });
+                continue;
+            }
+            let slot_base = seg_start + block_index * DEFAULT_BLOCK_CAPACITY;
+            let outcome = self.write_one_segment_block(
+                ctx,
+                segment_id,
+                seg_rows_total,
+                block_index,
+                slot_base,
+                seg_create_ts,
+                sealed,
+                &mut seg_filters,
+            )?;
+            if block_index == 0 {
+                seg_create_ts = outcome.record.commit_ts;
+            }
+            block_rows.extend(outcome.rows);
+            written += outcome.written;
+            blocks.push(outcome.record);
+        }
+        // `first_delete_ts` is the commit ts of the first delete that touched
+        // this segment (`SegmentMeta::CommitFirstDeleteTS`): a reader whose
+        // `begin_ts` is below it skips the block's delete flags, so leaving it
+        // at UNCOMMIT_TS resurrects deleted rows.
+        let first_delete_ts = self.mirror_first_delete_ts(ctx.table, segment_id);
+        // The segment filter is the record the seal exists to publish.
+        self.mirror_publish_segment_filter(
+            ctx,
+            segment_id,
+            sealed,
+            seals_now,
+            seg_partial,
+            seg_create_ts,
+            &seg_filters,
+        );
+        Ok(SegmentWriteOutcome {
+            record: SegmentRecord {
+                segment_id,
+                create_ts: seg_create_ts,
+                first_delete_ts,
+                blocks,
+            },
+            rows: block_rows,
+            written,
+        })
+    }
+
+    fn mirror_seal_state(
+        &self,
+        ctx: &WriteBlocksCtx<'_>,
+        segment_id: u32,
+        seg_rows_total: u64,
+    ) -> Result<(bool, bool)> {
+        // The reference's prefilter (`BuildFastRoughFilterTask`): one per
+        // block and one per segment, built when the segment is **sealed**.
+        let sealed = self
+            .imported_extent(ctx.table, segment_id, seg_rows_total)
+            .is_some()
+            || seg_rows_total as usize == Self::SEGMENT_ROW_CAPACITY;
+        let already_recorded = self
+            .storage
+            .catalog
+            .store()
+            .get(
+                format!(
+                    "seg|{}|{}|{}|fast_rough_filter",
+                    ctx.db_id, ctx.meta.id, segment_id
+                )
+                .as_bytes(),
+            )?
+            .is_some();
+        let seals_now = sealed && !already_recorded;
+        Ok((sealed, seals_now))
+    }
+
+    fn mirror_seg_partial(
+        ctx: &WriteBlocksCtx<'_>,
+        segment_id: u32,
+        last_block: u16,
+        sealed: bool,
+        seals_now: bool,
+    ) -> bool {
+        ctx.partial && !(sealed && !seals_now && ctx.touched.contains(&(segment_id, last_block)))
+    }
+
+    fn mirror_first_delete_ts(&self, table: &str, segment_id: u32) -> u64 {
+        // `first_delete_ts` is the commit ts of the first delete that touched
+        // this segment (`SegmentMeta::CommitFirstDeleteTS`): a reader whose
+        // `begin_ts` is below it skips the block's delete flags, so leaving it
+        // at UNCOMMIT_TS resurrects deleted rows.
+        let segment_deleted = self
+            .deleted_ids(table)
+            .iter()
+            .any(|id| (*id >> 32) as u32 == segment_id);
+        if !segment_deleted {
+            return UNCOMMIT_TS;
+        }
+        self.delete_ts(table)
+            .into_iter()
+            .filter(|ts| *ts != 0)
+            .min()
+            .unwrap_or(UNCOMMIT_TS)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_publish_segment_filter(
+        &self,
+        ctx: &WriteBlocksCtx<'_>,
+        segment_id: u32,
+        sealed: bool,
+        seals_now: bool,
+        seg_partial: bool,
+        seg_create_ts: u64,
+        seg_filters: &crate::fast_rough_filter::Filters,
+    ) {
+        if !(sealed && seg_create_ts != CPP_MIRROR_TS && (seals_now || !seg_partial)) {
+            return;
+        }
+        let _ = self.storage.catalog.store().put(
+            format!(
+                "seg|{}|{}|{}|fast_rough_filter",
+                ctx.db_id, ctx.meta.id, segment_id
+            )
+            .as_bytes(),
+            &seg_filters.encode(seg_create_ts.saturating_sub(1)),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_untouched_block(
+        &self,
+        ctx: &WriteBlocksCtx<'_>,
+        segment_id: u32,
+        block_index: usize,
+        sealed: bool,
+        seals_now: bool,
+        seg_create_ts: &mut u64,
+        seg_filters: &mut crate::fast_rough_filter::Filters,
+    ) -> Result<u64> {
+        let ts = self
+            .storage
+            .catalog
+            .store()
+            .get(
+                storage::catalog_format::catalog_block_key(
+                    &ctx.db_id.to_string(),
+                    &ctx.meta.id.to_string(),
+                    segment_id,
+                    block_index as u16,
+                )
+                .as_bytes(),
+            )?
+            .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+            .unwrap_or(CPP_MIRROR_TS);
+        if block_index == 0 {
+            *seg_create_ts = ts;
+        }
+        // A segment sealed by *this* write owes every block a
+        // `blk|…|fast_rough_filter` record, and owes the segment filter the
+        // fold over all of them. Neither needs the block re-encoded: the record
+        // is a fold over the block's values, so reading them produces the same
+        // bounds.
+        if seals_now && sealed && !seg_filters.tracks_nothing() {
+            let block_id = BlockId {
+                db_id: ctx.db_id,
+                table_id: ctx.meta.id,
+                segment_id,
+                block_id: block_index as u16,
+            };
+            let key = format!(
+                "blk|{}|{}|{}|{}|fast_rough_filter",
+                ctx.db_id, ctx.meta.id, segment_id, block_index
+            );
+            let existing = self
+                .storage
+                .catalog
+                .store()
+                .get(key.as_bytes())?
+                .and_then(|record| crate::fast_rough_filter::Filters::decode(&record));
+            let filters = match existing {
+                Some(filters) => Some(filters),
+                None => {
+                    let build_time = seg_create_ts.saturating_sub(1);
+                    match self.block_filters_read_only(
+                        ctx.table,
+                        ctx.encode_meta,
+                        ctx.types,
+                        block_id,
+                    )? {
+                        Some(filters) => {
+                            let _ = self
+                                .storage
+                                .catalog
+                                .store()
+                                .put(key.as_bytes(), &filters.encode(build_time));
+                            Some(filters)
+                        }
+                        None => None,
+                    }
+                }
+            };
+            // A block whose bytes cannot be read keeps no record; the prefilter
+            // then answers "cannot prune" for it.
+            if let Some(filters) = filters {
+                seg_filters.merge(&filters);
+            }
+        }
+        Ok(ts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_one_segment_block(
+        &self,
+        ctx: &WriteBlocksCtx<'_>,
+        segment_id: u32,
+        seg_rows_total: u64,
+        block_index: usize,
+        slot_base: usize,
+        seg_create_ts: u64,
+        sealed: bool,
+        seg_filters: &mut crate::fast_rough_filter::Filters,
+    ) -> Result<BlockWriteOutcome> {
+        // `block_start` stays in the table-wide append order the version
+        // batches are recorded in; the slot a deleted row occupies is inside
+        // its own segment's block.
+        let start = block_index * DEFAULT_BLOCK_CAPACITY;
+        let end = (start + DEFAULT_BLOCK_CAPACITY).min(seg_rows_total as usize);
+        let first_id = ((segment_id as usize) << 32) | start;
+        let id = BlockId {
+            db_id: ctx.db_id,
+            table_id: ctx.meta.id,
+            segment_id,
+            block_id: block_index as u16,
+        };
+        // Drop the mapping of this block **before** the rows are merged: a
+        // mapped view of an older (shorter) file would make the merge miss the
+        // rows the file holds, and the rewrite would drop them.
+        self.drop_block_map(id);
+        let chunk = self.mirror_block_rows(
+            ctx.table,
+            ctx.encode_meta,
+            ctx.types,
+            segment_id,
+            block_index as u16,
+            start as u64,
+            end as u64,
+            ctx.extra,
+            ctx.extra_ordered,
+            ctx.typed_by_row,
+            ctx.fold_ts,
+        )?;
+        // A block is addressed by slot: row *n* of block *b* is id
+        // `segment << 32 | b * capacity + n`. The window is the committed
+        // prefix, and ids are handed out in commit-ts order, so the chunk must
+        // tile it exactly; a short tail is a commit in flight, not a lost row.
+        Self::validate_block_chunk(
+            ctx.table,
+            segment_id,
+            block_index,
+            ctx.bound_ts,
+            &chunk,
+            first_id,
+            start,
+            end,
+        )?;
+        let rows: Vec<usize> = chunk
+            .iter()
+            .map(|(seq, _)| *seq)
+            .filter(|seq| !ctx.deleted_at.contains_key(seq))
+            .collect();
+        // A block opened by `COPY` keeps the reference's import-time bitmap
+        // coverage (see `ColumnBody::build_with`).
+        let bitmap_bits = self.block_bitmap_bits(ctx.table, slot_base, chunk.len());
+        // No row-major `texts` copy: the encoder walks the cells column by
+        // column, so a block's whole row set stays as the block already decoded
+        // it.
+        let block_columns = self.encode_block_columns_rows(
+            ctx.db_id,
+            ctx.encode_meta.id,
+            &ctx.encode_meta.types,
+            &ctx.encode_meta.ids,
+            ctx.types,
+            ctx.layouts,
+            &chunk,
+            bitmap_bits,
+        )?;
+        let batches = self.block_version_batches(
+            ctx.totals,
+            ctx.append_ts,
+            slot_base,
+            chunk.len(),
+            // The rows this block **holds**, not the window the write aimed at.
+            (slot_base + chunk.len()) as u64,
+        );
+        let version = Self::build_block_version(&chunk, &batches, start, ctx.deleted_at);
+        // The block's own record carries the ts of the append that opened it,
+        // which is exactly the first `create` of its version file.
+        let block_ts = batches.first().map(|(ts, _)| *ts).unwrap_or(CPP_MIRROR_TS);
+        let effective_create_ts = if block_index == 0 {
+            block_ts
+        } else {
+            seg_create_ts
+        };
+        let block_dir =
+            storage::definition::format::block_dir(ctx.db_id, ctx.meta.id, segment_id, id.block_id);
+        // A rewrite replaces the block's contents; a file the schema no longer
+        // has must not survive next to it.
+        let keep = Self::block_keep_files(ctx);
+        Self::sweep_block_dir(&ctx.root.join(&block_dir), &keep);
+        storage::definition::format::write_block_synced(
+            ctx.root,
+            id,
+            &block_columns,
+            &version,
+            true,
+        )
+        .map_err(|e| Error::Io {
+            path: ctx.root.join(&block_dir),
+            source: e,
+        })?;
+        // The sweep used the bound schema. An ADD that finished before we took
+        // the gate may have lost its files, or this may be its first block.
+        if ctx.repair_live_columns {
+            self.fill_missing_columns(ctx.table, ctx.meta, id, chunk.len())?;
+        }
+        // The reference opens an outline file for every variable-length column
+        // and aborts the whole read when it is missing, even though the file is
+        // empty for a column whose data is inline.
+        Self::ensure_var_outlines(ctx.root, &block_dir, ctx.types, &ctx.encode_meta.ids)?;
+        // Publish the replacement prefilter before removing the folded patch
+        // cells: until that record is in place a scan on a patched column still
+        // sees the journal and disables pruning.
+        let filter_published = if sealed {
+            self.publish_block_filter(
+                ctx.db_id,
+                ctx.meta.id,
+                segment_id,
+                block_index,
+                &chunk,
+                ctx.encode_meta,
+                effective_create_ts,
+                seg_filters,
+            )
+        } else {
+            true
+        };
+        // When this rewrite actually folds cells, hold the patch write lock
+        // across the invalidation and journal removal.
+        let folded: Vec<u64> = if ctx.fold_candidates.is_empty() {
+            Vec::new()
+        } else {
+            chunk
+                .iter()
+                .map(|(seq, _)| *seq as u64)
+                .filter(|seq| ctx.fold_candidates.contains(seq))
+                .collect()
+        };
+        self.publish_block_patch_fold(ctx.table, id, &folded, filter_published, ctx.fold_ts)?;
+        Ok(BlockWriteOutcome {
+            record: BlockRecord {
+                block_id: block_index as u16,
+                commit_ts: block_ts,
+            },
+            rows,
+            written: chunk.len(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_block_chunk(
+        table: &str,
+        segment_id: u32,
+        block_index: usize,
+        bound_ts: u64,
+        chunk: &[(usize, RowCells<'_>)],
+        first_id: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let contiguous = chunk
+            .iter()
+            .enumerate()
+            .all(|(slot, (seq, _))| *seq == first_id + slot);
+        if contiguous && chunk.len() <= end - start && !chunk.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!(
+            "table '{table}': block {segment_id}.{block_index} holds {} of the {} rows \
+             committed at ts {bound_ts} (ids {}..{}, window {first_id}..{})",
+            chunk.len(),
+            end - start,
+            chunk.first().map(|(seq, _)| *seq).unwrap_or(0),
+            chunk.last().map(|(seq, _)| *seq).unwrap_or(0),
+            first_id + (end - start)
+        )))
+    }
+
+    fn build_block_version(
+        chunk: &[(usize, RowCells<'_>)],
+        batches: &[(u64, u32)],
+        start: usize,
+        deleted_at: &std::collections::HashMap<usize, u64>,
+    ) -> BlockVersionFile {
+        let mut version = BlockVersionFile::new(batches, DEFAULT_BLOCK_CAPACITY);
+        // The slot of a deleted row is its in-segment offset inside the block
+        // (`BlockVersion::Delete`); the id window is the block's.
+        for (seq, _) in chunk {
+            if let Some(ts) = deleted_at.get(seq) {
+                version.delete(((*seq as u64 & 0xffff_ffff) - start as u64) as usize, *ts);
+            }
+        }
+        version
+    }
+
+    fn block_keep_files(ctx: &WriteBlocksCtx<'_>) -> Vec<String> {
+        // **`keep` is built from `encode_meta`, not from `meta`**, and this is
+        // load-bearing: the sweep below *deletes* every file this list does not
+        // name, and it runs **before** the write.
+        let mut keep: Vec<String> = vec![
+            storage::definition::format::VERSION_FILE.to_string(),
+            super::patch::ROW_REVISIONS_FILE.to_string(),
+        ];
+        for (i, id) in ctx.encode_meta.ids.iter().enumerate() {
+            keep.push(storage::definition::format::column_file(*id));
+            if ctx
+                .encode_meta
+                .types
+                .get(i)
+                .and_then(|t| column_type_of(t))
+                .is_some_and(is_var_buffer_type)
+            {
+                keep.push(storage::definition::format::column_outline_file(*id));
+            }
+        }
+        keep
+    }
+
+    fn sweep_block_dir(block_path: &std::path::Path, keep: &[String]) {
+        if let Ok(entries) = std::fs::read_dir(block_path) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !keep.contains(&name) {
+                    let _ = storage::chunk_store::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    fn ensure_var_outlines(
+        root: &std::path::Path,
+        block_dir: &str,
+        types: &[i32],
+        column_ids: &[u64],
+    ) -> Result<()> {
+        for (i, ty) in types.iter().enumerate() {
+            if !is_var_buffer_type(*ty) {
+                continue;
+            }
+            let path = root
+                .join(block_dir)
+                .join(storage::definition::format::column_outline_file(
+                    column_ids[i],
+                ));
+            if path.exists() {
+                continue;
+            }
+            storage::definition::format::write_synced(&path, b"")
+                .map_err(|e| Error::io(&path, e))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_block_filter(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        segment_id: u32,
+        block_index: usize,
+        chunk: &[(usize, RowCells<'_>)],
+        encode_meta: &catalog::TableMeta,
+        seg_create_ts: u64,
+        seg_filters: &mut crate::fast_rough_filter::Filters,
+    ) -> bool {
+        let mut block_filters = crate::fast_rough_filter::Filters::new(&encode_meta.types);
+        for (_, cells) in chunk {
+            match cells {
+                RowCells::Borrowed(values) => block_filters.add_row(values.as_slice()),
+                RowCells::Owned(values) => block_filters.add_row(values),
+                // The typed cells are `Value::Null` here, and a filter skips a
+                // NULL cell - an embedding column is not one it bounds either
+                // way.
+                RowCells::BorrowedTyped { values, .. } => block_filters.add_row(values.as_slice()),
+                // A staged block's filter is built by the import loop while it
+                // still has the rows, so this arm is never the source of one.
+                RowCells::Slots(_) => {}
+            }
+        }
+        // `segment_meta->begin_ts()` is the creating transaction's begin ts,
+        // one below its commit ts - the same for every block of the segment.
+        let build_time = seg_create_ts.saturating_sub(1);
+        if let Err(e) = self.storage.catalog.store().put(
+            format!("blk|{db_id}|{table_id}|{segment_id}|{block_index}|fast_rough_filter")
+                .as_bytes(),
+            &block_filters.encode(build_time),
+        ) {
+            common::log_error!("[FRF] put failed: {e}");
+            return false;
+        }
+        seg_filters.merge(&block_filters);
+        true
+    }
+
+    fn publish_block_patch_fold(
+        &self,
+        table: &str,
+        id: BlockId,
+        folded: &[u64],
+        filter_published: bool,
+        fold_ts: u64,
+    ) -> Result<()> {
+        // The files are the newest copy now: publish that to the mapping cache.
+        // Dropping the mapping is not enough - a reader that opened the
+        // directory while this write was in flight would insert the block it
+        // saw, and every later read would keep serving that mixture of two
+        // writes until the process restarted.
+        if folded.is_empty() || !filter_published {
+            self.block_written(id);
+            return Ok(());
+        }
+        // Persist this block's row revisions before dropping the journal cells
+        // they replace, so a fold + reopen keeps a pre-patch locator stale
+        // without rewriting a whole-table revision sidecar on every commit.
+        self.write_block_row_revisions(table, id)?;
+        let patch_handle = self.patch_handle(table);
+        let mut journal = patch_handle.write().unwrap();
+        self.block_written(id);
+        journal.fold_rows(folded, fold_ts);
+        Ok(())
+    }
+
+    fn mirror_rows_now(
+        partial: bool,
+        prev_rows: &Option<Arc<Vec<usize>>>,
+        block_rows: &[usize],
+        deleted_at: &std::collections::HashMap<usize, u64>,
+    ) -> Vec<usize> {
+        if !partial {
+            return block_rows.to_vec();
+        }
+        let mut rows: Vec<usize> = prev_rows
+            .as_ref()
+            .map(|rows| rows.as_ref().clone())
+            .unwrap_or_default();
+        rows.extend(block_rows.iter().copied());
+        rows.retain(|id| !deleted_at.contains_key(id));
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    fn sweep_stale_segment_dirs(tbl_dir: &std::path::Path, live: &[String]) {
+        if let Ok(entries) = std::fs::read_dir(tbl_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("seg_") && !live.contains(&name) {
+                    storage::chunk_store::remove_tree(entry.path());
+                }
+            }
+        }
+    }
+
+    fn patch_floor_at(
+        patch_handle: &crate::blocks::patch::PatchHandle,
+        bound_ts: u64,
+    ) -> Option<u64> {
+        let journal = patch_handle.read().unwrap();
+        journal
+            .min_ts_at_or_below(bound_ts)
+            .map(|ts| ts.saturating_sub(1))
+    }
+
+    fn sync_table_patch_floor(
+        &self,
+        table: &str,
+        pre_patch_floor: Option<u64>,
+        final_patch_floor: Option<u64>,
+    ) -> Result<()> {
+        if final_patch_floor != pre_patch_floor
+            || (final_patch_floor.is_none() && self.has_table_patch_floor(table))
+        {
+            self.write_table_patch_floor(table, final_patch_floor)?;
+        }
+        Ok(())
     }
 
     /// The `BlockVersion::Append` batches for one block: one `(ts, rows)` per
@@ -3106,84 +3668,98 @@ impl Engine {
         if segments.is_empty() {
             segments.push((0, 0));
         }
-        let mut published = Vec::new();
-        type BmpRemapRequest = (String, u64, u32, Vec<(u32, std::path::PathBuf)>);
-        let mut bmp_remap_requests: Vec<BmpRemapRequest> = Vec::new();
-        // spann indexes whose chunk was (re)written in this pass: their mem
-        // index is the rows that chunk now covers, so it is cleared once the
-        // records are appended below.
-        let mut spann_ready: Vec<u64> = Vec::new();
-        let mut spann_tails = std::collections::HashMap::new();
-        // `(index id, segment, the chain that now answers for it)`: a delta
-        // installs the chain it built, so neither the next query nor the next
-        // checkpoint has to open the layers again.
-        let mut spann_install: Vec<(u64, u32, std::sync::Arc<crate::spann_mem::FileChain>)> =
-            Vec::new();
-        // `(index name, segment, chunks it replaces, chunk ts)` - deprecated once the
-        // replacement has a record, so `cleanup_index_chunks` can reclaim the bytes of
-        // the superseded snapshot without a reader ever losing the one it has open.
-        let mut spann_superseded: Vec<(String, u32, Vec<u32>, u64)> = Vec::new();
-        // The BMP images every seal since the last publish produced, taken
-        // **once**: `SparseIndex::pending` is drained by the first segment the
-        // loop reaches, so a per-segment take left every later segment with an
-        // empty list and it fell back to the block-by-block rebuild.
-        //
-        // Only the indexes **this call** publishes: a compaction publishes one
-        // index per call, so draining every index's list here left the merged
-        // segment's segment with nothing to write on the second call and it fell
-        // back to the block-by-block rebuild.
-        let bmp_pending: std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>> = {
-            let mut by_index: std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>> =
-                Default::default();
-            let tables = self.tables.lock().unwrap();
-            if let Some(entry) = tables.get(&self.table_key(table)) {
-                for im in indexes {
-                    if !im.index_type.eq_ignore_ascii_case("BMP") {
-                        continue;
-                    }
-                    if only.0 != im.name {
-                        continue;
-                    }
-                    let Some(shared) = entry.sparse.get(&im.id) else {
-                        continue;
-                    };
-                    let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
-                    if guard.pending.is_empty() {
-                        continue;
-                    }
-                    by_index.insert(im.id, Arc::new(std::mem::take(&mut guard.pending)));
+        let bmp_pending = self.take_pending_bmp_chunks(table, indexes, only);
+        let mut outputs = ChunkPublishOutputs::default();
+        self.publish_index_segments(
+            table,
+            table_id,
+            db_id,
+            &root,
+            &segments,
+            &bmp_pending,
+            indexes,
+            only,
+            force_rebuild,
+            force_segments,
+            &mut outputs,
+        )
+        .await?;
+        if outputs.published.is_empty() {
+            return Ok(());
+        }
+        self.append_published_index_chunks(
+            db_id,
+            table_id,
+            &outputs.published,
+            &outputs.spann_tails,
+        )?;
+        self.install_pending_bmp_readers(outputs.bmp_remap_requests)
+            .await;
+        self.retire_superseded_spann_chunks(table, outputs.spann_superseded);
+        self.install_spann_chains(table, outputs.spann_install);
+        self.finish_spann_ready(table, outputs.spann_ready).await;
+        Ok(())
+    }
+
+    fn take_pending_bmp_chunks(
+        &self,
+        table: &str,
+        indexes: &[catalog::IndexMeta],
+        only: (&str, u64),
+    ) -> std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>> {
+        let mut by_index: std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>> =
+            Default::default();
+        let tables = self.tables.lock().unwrap();
+        if let Some(entry) = tables.get(&self.table_key(table)) {
+            for im in indexes {
+                if !im.index_type.eq_ignore_ascii_case("BMP") {
+                    continue;
                 }
+                if only.0 != im.name {
+                    continue;
+                }
+                let Some(shared) = entry.sparse.get(&im.id) else {
+                    continue;
+                };
+                let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
+                if guard.pending.is_empty() {
+                    continue;
+                }
+                by_index.insert(im.id, Arc::new(std::mem::take(&mut guard.pending)));
             }
-            by_index
-        };
+        }
+        by_index
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_index_segments(
+        &self,
+        table: &str,
+        table_id: u64,
+        db_id: u64,
+        root: &std::path::Path,
+        segments: &[(u32, u64)],
+        bmp_pending: &std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>>,
+        indexes: &[catalog::IndexMeta],
+        only: (&str, u64),
+        force_rebuild: bool,
+        force_segments: Option<&std::collections::HashSet<u32>>,
+        outputs: &mut ChunkPublishOutputs,
+    ) -> Result<()> {
         for im in indexes {
-            if im.table != table && im.table != self.qualified_table(table) {
-                continue;
-            }
-            if only.0 != im.name {
+            if !self.index_meta_matches(table, im, only.0) {
                 continue;
             }
             // The list already carries the C++ id; only a hand-written
             // record without one needs the lookup.
-            let index_id = if im.id > 0 {
-                im.id as usize
-            } else {
-                let Ok(id) = self.index_position(table, &im.name) else {
-                    continue;
-                };
-                id
+            let Some(index_id) = self.publish_index_id(table, im) else {
+                continue;
             };
             // Every chunk the index holds, not just the first: a chunk the
             // catalog does not list is invisible to the reference's readers.
-            //
             // The chunk's granularity depends on the index kind. Full-text,
-            // secondary and BMP chunks are **blocks** (100 + 100 rows inserted
-            // into one block leave one chunk of 200 rows, because every dump
-            // re-dumps the block it touches); HNSW/IVF/PLAID chunks are
-            // **memory-index dumps** (the same insert leaves two chunks of 100
-            // rows each). Measured, not assumed: a probe with two flushes over
-            // one block gives `row_count` 200/200/200 for full-text, secondary
-            // and BMP and 100+100 for HNSW.
+            // secondary and BMP chunks are **blocks**; HNSW/IVF/PLAID chunks
+            // are **memory-index dumps**.
             // Secondary and full-text writers record their own successful
             // publications. An on-disk file alone cannot prove that the
             // writer finished syncing its chunk.
@@ -3192,14 +3768,7 @@ impl Engine {
             {
                 continue;
             }
-            let declared = self
-                .table_schema(table)
-                .ok()
-                .and_then(|schema| {
-                    let ci = schema.iter().position(|c| c == &im.column)?;
-                    self.column_types(table).ok()?.get(ci).cloned()
-                })
-                .unwrap_or_default();
+            let declared = self.index_declared_type(table, im);
             // The chunk records this index already has, by first row id: a
             // re-dump of a block rewrites its own chunk under its own id
             // instead of appending a second one.
@@ -3215,894 +3784,1029 @@ impl Engine {
                 .flat_map(|(_, chunks)| chunks)
                 .map(|(id, info)| (info.base_row_id, *id as u32))
                 .collect();
-            for (segment, seg_rows) in &segments {
+            let ctx = IndexChunkContext {
+                table,
+                table_id,
+                db_id,
+                root,
+                index_id,
+                im,
+                declared: &declared,
+                recorded_chunks: &recorded_chunks,
+                existing_chunks: &existing_chunks,
+                bmp_pending,
+            };
+            for (segment, seg_rows) in segments {
                 if force_segments.is_some_and(|only_segments| !only_segments.contains(segment)) {
                     continue;
                 }
-                let force_rebuild =
+                let force =
                     force_rebuild || force_segments.is_some_and(|set| set.contains(segment));
-                let seg_dir = root.join(format!("idx_{index_id}/seg_{segment}"));
-                // A chunk's ts is the commit ts of the transaction whose dump
-                // produced it. A segment filled by `COPY` was populated inside
-                // the import transaction (`PopulateIndex`), so its chunks
-                // carry the import's ts; a later explicit dump stamps its own.
-                let chunk_ts = only.1;
-                let chunks = if im.index_type.eq_ignore_ascii_case("BMP") {
-                    // Rebuilt from the rows: the reference's chunk is the block and
-                    // every dump extends it, while the port's spill files are per
-                    // dump, so merging has to happen here. The id a record already
-                    // named for a block is kept (`PopulateBMPIndexInner` and
-                    // `DumpMemIndex` only *take* ids from `GetAndSetNextChunkID`).
-                    let set = SegmentSet {
-                        db_id: db_id.to_string(),
-                        table_id: table_id.to_string(),
-                        segments: Vec::new(),
-                    };
-                    let mut next_id = self.storage.catalog.take_next_chunk_id(
-                        &set.db_id,
-                        &set.table_id,
-                        index_id as u64,
-                        *segment,
-                    )?;
-                    // The bytes the seal just encoded, one image per dump: the
-                    // reference's chunk **is** that image
-                    // (`BMPHandler::SaveToPtr`), so nothing is rebuilt from the
-                    // rows here.
-                    let pending = bmp_pending.get(&(index_id as u64));
-                    // A seal is the **only** source of a BMP chunk: its bytes
-                    // are `BMPHandler::SaveToPtr`'s image, which is what the
-                    // reference's chunk holds. So nothing to publish means
-                    // nothing to write, whoever asked - a checkpoint (which
-                    // never touches an index) or a reopen's rebuild (the chunks
-                    // on disk already cover every row, so it seals nothing).
-                    //
-                    // The rows-derived form below is the one exception: a segment
-                    // with **no** chunk at all, an index that has never been
-                    // dumped. Deriving chunks over an existing family rewrote each
-                    // recorded id with the block partition instead of the BMP's
-                    // own document offsets, and a query lost the postings the
-                    // wider chunk held (`test_mem_bmp`: seven `4`s became five;
-                    // a reopen of a 35-row table wrote five 7-row chunks over the
-                    // three the dumps had produced).
-                    if pending.is_none_or(|chunks| chunks.is_empty())
-                        && recorded_chunks
-                            .iter()
-                            .any(|(id, chunks)| id == segment && !chunks.is_empty())
-                    {
-                        continue;
-                    }
-                    if let Some(pending) = pending.filter(|chunks| !chunks.is_empty()).cloned() {
-                        let segment = *segment;
-                        let existing = existing_chunks.clone();
-                        let (chunks, failed) = crate::scheduler::scheduler()
-                            .spawn_blocking(move || {
-                                publish_bmp_chunks(
-                                    &seg_dir,
-                                    &pending,
-                                    segment,
-                                    &existing,
-                                    &mut next_id,
-                                )
-                            })
-                            .await;
-                        if !failed.is_empty() {
-                            // Put the images nothing could write back at the
-                            // **front** of the index's queue, so the next seal
-                            // publication tries again: the queue they came from
-                            // was drained, and a chunk with no record is lost
-                            // rows once the process restarts.
-                            let key = self.table_key(table);
-                            if let Some(shared) = self
-                                .tables
-                                .lock()
-                                .unwrap()
-                                .get(&key)
-                                .and_then(|e| e.sparse.get(&(index_id as u64)))
-                                .cloned()
-                            {
-                                let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
-                                let mut requeued = failed;
-                                requeued.append(&mut guard.pending);
-                                guard.pending = requeued;
-                            }
-                        }
-                        chunks
-                    } else {
-                        let by_segment = self
-                            .sparse_rows_by_block(table, &im.column, crate::index_block_size(im))
-                            .remove(segment)
-                            .unwrap_or_default();
-                        let segment = *segment;
-                        let bound = crate::sparse_declared_bound(&declared).unwrap_or(0);
-                        let width = crate::sparse_idx_width(&declared);
-                        let block_size = crate::index_block_size(im);
-                        let existing = existing_chunks.clone();
-                        crate::scheduler::scheduler()
-                            .spawn_blocking(move || {
-                                publish_bmp_chunks_from_rows(
-                                    &seg_dir,
-                                    by_segment,
-                                    segment,
-                                    bound,
-                                    width,
-                                    block_size,
-                                    &existing,
-                                    &mut next_id,
-                                )
-                            })
-                            .await?
-                    }
-                } else if im.index_type.eq_ignore_ascii_case("PLAID") {
-                    // `PopulatePlaidIndexInner` / `DumpSegmentMemIndex`'s
-                    // `kPLAID`: the built memory index is dumped into the chunk
-                    // the record names. `write_plaid_index` appends only the
-                    // rows past the chunks already on disk, so the create-index
-                    // publish writes the first chunk and a later dump the rest.
-                    let before = catalog::layout::read_index_chunks(
-                        self.storage.catalog.store().as_ref(),
-                        &db_id.to_string(),
-                        &table_id.to_string(),
-                        &index_id.to_string(),
-                    )
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|(s, _)| *s == *segment)
-                    .map(|(_, chunks)| chunks.len())
-                    .unwrap_or(0);
-                    let _ = self.seal_index_tail(table, im, None, None, false).await;
-                    catalog::layout::read_index_chunks(
-                        self.storage.catalog.store().as_ref(),
-                        &db_id.to_string(),
-                        &table_id.to_string(),
-                        &index_id.to_string(),
-                    )
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|(s, _)| *s == *segment)
-                    .map(|(_, chunks)| chunks)
-                    .map(|chunks| {
-                        // Only the chunks this publish could have written are
-                        // stamped; the earlier ones keep their own ts.
-                        chunks
-                            .into_iter()
-                            .skip(before)
-                            .map(|(id, info)| IndexChunk {
-                                chunk_id: id as u32,
-                                base_name: info.base_name.clone(),
-                                base_row_id: info.base_row_id,
-                                row_count: info.row_count,
-                                term_count: info.term_count,
-                                index_size: info.index_size,
-                                commit_ts: chunk_ts,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-                } else if im.index_type.eq_ignore_ascii_case("SMVE")
-                    || im.index_type.eq_ignore_ascii_case("EMVB")
-                {
-                    // These two write their chunk through their own file worker
-                    // in the reference (`smve_index_file_worker`,
-                    // `emvb_index_file_worker`), but the file name is still
-                    // `chunk_{id}.idx` with the id `GetAndSetNextChunkID` hands
-                    // out (`ChunkIndexMeta::IndexFileName`) - never a literal
-                    // `chunk_0`, which two dumps would share.
-                    let mut existing: Vec<(u64, catalog::layout::ChunkInfo)> = recorded_chunks
-                        .iter()
-                        .find(|(seg, _)| seg == segment)
-                        .map(|(_, chunks)| chunks.clone())
-                        .unwrap_or_default();
-                    existing.sort_by_key(|(id, info)| (info.base_row_id & 0xffff_ffff, *id));
-                    let mut coverage = 0u64;
-                    let mut chain_ok = true;
-                    for (_, info) in &existing {
-                        if info.base_row_id & 0xffff_ffff != coverage {
-                            chain_ok = false;
-                            break;
-                        }
-                        coverage = coverage.saturating_add(info.row_count);
-                    }
-                    let requested_start = if chain_ok && existing.len() < SMVE_MAX_DELTA_CHUNKS {
-                        usize::try_from(coverage).unwrap_or(usize::MAX)
-                    } else {
-                        0
-                    };
-                    let Some((bytes, actual_start, count)) = self
-                        .multivector_chunk(
-                            table,
-                            index_id as u64,
-                            &im.index_type,
-                            *segment,
-                            requested_start,
-                        )
-                        .await
-                    else {
-                        continue;
-                    };
-                    if count == 0 {
-                        continue;
-                    }
-                    let set = SegmentSet {
-                        db_id: db_id.to_string(),
-                        table_id: table_id.to_string(),
-                        segments: Vec::new(),
-                    };
-                    let seg_shift = u64::from(*segment) << 32;
-                    let (chunk_id, base_row_id, chunk_row_count) = if actual_start == 0 {
-                        let chunk_id = if let Some((id, _)) = existing.last() {
-                            *id as u32
-                        } else {
-                            self.storage.catalog.take_next_chunk_id(
-                                &set.db_id,
-                                &set.table_id,
-                                index_id as u64,
-                                *segment,
-                            )?
-                        };
-                        let superseded: Vec<u32> = existing
-                            .iter()
-                            .filter(|(id, _)| *id != u64::from(chunk_id))
-                            .map(|(id, _)| *id as u32)
-                            .collect();
-                        if !superseded.is_empty() {
-                            spann_superseded.push((
-                                im.name.clone(),
-                                *segment,
-                                superseded,
-                                chunk_ts,
-                            ));
-                        }
-                        (chunk_id, seg_shift, count)
-                    } else {
-                        let chunk_id = self.storage.catalog.take_next_chunk_id(
-                            &set.db_id,
-                            &set.table_id,
-                            index_id as u64,
-                            *segment,
-                        )?;
-                        (
-                            chunk_id,
-                            seg_shift | (actual_start as u64 & 0xffff_ffff),
-                            count,
-                        )
-                    };
-                    let index_size = bytes.len() as u64;
-                    if Self::publish_chunk_file(
-                        seg_dir.join(format!("chunk_{chunk_id}.idx")),
-                        bytes,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    vec![IndexChunk {
-                        chunk_id,
-                        base_name: String::new(),
-                        base_row_id,
-                        row_count: u64::from(chunk_row_count),
-                        term_count: 0,
-                        index_size,
-                        commit_ts: chunk_ts,
-                    }]
-                } else if im.index_type.eq_ignore_ascii_case("SPANN") {
-                    // An operator cancel is taken at the segment boundary: the
-                    // chunk being written is dropped unrecorded, so the old
-                    // chain keeps answering and the next pass retries.
-                    if self.spann_stats(index_id as u64).take_cancel() {
-                        continue;
-                    }
-                    // A sealed
-                    // segment is immutable, so a live chunk that already covers
-                    // this segment's live rows **and was built with the catalog's
-                    // options** is still the answer, and rebuilding it would only
-                    // re-derive the same tree.
-                    //
-                    // The row count catches a delete (it lowers the live count)
-                    // and a compaction (which renames the segment, leaving it
-                    // without a chunk); the header catches an option change,
-                    // which is the one case where the rows are identical but the
-                    // tree is not.
-                    // A segment whose **mem index** still holds rows is never
-                    // reusable: the count test above cannot see an insert that a
-                    // delete balanced (8192 rows in, 8192 out leaves the live
-                    // count where the chunk left it), and reusing the chunk then
-                    // publishes nothing - so the caller's "the dump cleared the
-                    // mem index" never happens and the tail grows without bound.
-                    // A row id names its segment in the high half
-                    // (`seq = segment << 32 | offset`), so this is a scan of the
-                    // (row-bounded) mem list, not of the table.
-                    let pending_in_segment = {
-                        let tables = self.tables.lock().unwrap();
-                        tables
-                            .get(&self.table_key(table))
-                            .and_then(|entry| entry.spann_mem.get(&(index_id as u64)))
-                            .is_some_and(|tail| tail.has_segment(*segment))
-                    };
-                    let opts = crate::spann_mem::options_from(&im.options).ok();
-                    // The rows written since the last dump. When there are any,
-                    // this checkpoint publishes *them* as a delta chunk instead of
-                    // rebuilding the segment's tree.
-                    let tail = {
-                        let tables = self.tables.lock().unwrap();
-                        tables
-                            .get(&self.table_key(table))
-                            .and_then(|entry| entry.spann_mem.get(&(index_id as u64)))
-                            .cloned()
-                    };
-                    let pending_rows = tail.as_ref().map(|tail| tail.len()).unwrap_or(0);
-                    // The segment's chunks, **newest first**: what a delta
-                    // extends, and what the reuse test asks for coverage.
-                    let mut live_chunks =
-                        self.live_chunk_files(table, &im.name, *segment, &seg_dir);
-                    live_chunks.sort_by_key(|a| std::cmp::Reverse(a.0));
-                    // The chain that is already answering, if the handle holds one
-                    // for this segment with exactly these chunks. Re-opening from
-                    // the paths maps and validates every layer again - the base
-                    // chunk is the same bytes it validated on the previous
-                    // checkpoint - which is the per-layer cost of a dump.
-                    let current = {
-                        let tables = self.tables.lock().unwrap();
-                        tables
-                            .get(&self.table_key(table))
-                            .and_then(|entry| entry.spann.get(&(index_id as u64)))
-                            .and_then(|handle| match handle.as_ref() {
-                                crate::spann_mem::SpannHandle::File(chains) => chains
-                                    .iter()
-                                    .find(|entry| entry.chain.segment() == *segment)
-                                    .map(|entry| std::sync::Arc::clone(&entry.chain)),
-                                crate::spann_mem::SpannHandle::Memory(_) => None,
-                            })
-                            .filter(|chain| chain.layers() == live_chunks.len())
-                    };
-                    let chain = current.or_else(|| {
-                        let opts = opts.as_ref()?;
-                        let paths: Vec<std::path::PathBuf> =
-                            live_chunks.iter().map(|(_, path)| path.clone()).collect();
-                        if paths.is_empty() {
-                            return None;
-                        }
-                        storage::knn_index::spann::ChunkChain::open(&paths, opts)
-                            .ok()
-                            .map(std::sync::Arc::new)
-                    });
-                    // Rows the chain covers, from the **directories**: after a
-                    // delta the newest chunk holds a few pages, so "the newest
-                    // chunk's row count" can no longer stand for the segment.
-                    let covered = chain.as_ref().map(|chain| chain.len()).unwrap_or(0);
-                    // The header check still runs against the newest chunk - it is
-                    // the one whose metric/encode/seed the query path will use.
-                    let header_ok = live_chunks.first().is_some_and(|(_, path)| {
-                        opts.as_ref().is_some_and(|opts| {
-                            storage::knn_index::spann::read_header(path).is_ok_and(|h| {
-                                h.metric == opts.metric
-                                    && h.encode == opts.encode
-                                    && h.seed == opts.seed
-                            })
-                        })
-                    });
-                    // `>=`, not `==`: `seg_rows` counts the column's rows, so a
-                    // chain may still hold a row the column no longer does (its
-                    // layer is live until a rebuild), and covering a removed row
-                    // costs a tombstone check, not a wrong answer. A chain that
-                    // covers *fewer* rows than the column holds is a gap, and only
-                    // a rebuild closes it.
-                    // Reuse is a statement about **pages**: the chain covers the
-                    // segment and this build can read it. A deleted row is a
-                    // tombstone the query path filters; reclaiming it is a
-                    // rebuild, and rebuilds are compaction's job - the checkpoint
-                    // does not scan the delete journal to find garbage, or every
-                    // flush would pay `O(deletes)` to decide nothing new.
-                    // A forced pass (compaction) rebuilds regardless of reuse:
-                    // "the pages are current" is not the question it is asking.
-                    let reusable = !force_rebuild
-                        && pending_rows == 0
-                        && !pending_in_segment
-                        && covered as u64 >= *seg_rows
-                        && header_ok;
-                    if reusable {
-                        // Nothing to publish: the catalog already lists the chain
-                        // that covers this segment.
-                        continue;
-                    }
-                    // The tree is rebuilt from the column and the chunk describes
-                    // one snapshot of the segment, so a dump always makes the
-                    // index cover every live row again.
-                    let set = SegmentSet {
-                        db_id: db_id.to_string(),
-                        table_id: table_id.to_string(),
-                        segments: Vec::new(),
-                    };
-                    let chunk_id = self.storage.catalog.take_next_chunk_id(
-                        &set.db_id,
-                        &set.table_id,
-                        index_id as u64,
-                        *segment,
-                    )?;
-                    let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-                    // The snapshots this rebuild replaces. They keep their bytes
-                    // until `cleanup_index_chunks` runs, and going through
-                    // `deprecate_chunks` is what keeps a reader that already mapped
-                    // one of them valid: the marker only removes the record.
-                    let superseded: Vec<u32> =
-                        live_chunks.iter().map(|(id, _)| *id as u32).collect();
-                    // A segment with no chunk yet (`CREATE INDEX`, or the first
-                    // checkpoint) needs the full build. So does one whose chain is
-                    // at the cap: a further delta is one more tree per query probe,
-                    // and the rebuild is what retires the chain. `pending_rows == 0`
-                    // means nothing is new, so a rebuild at that point is there to
-                    // shrink (a delete lowered the live count) or to fold.
-                    // The layer cap is the operator's `max_open_chunks_per_index`
-                    // - the same knob the optimize pass reads - so the number
-                    // `SHOW INDEX` prints is the number that decides a rebuild.
-                    // A floor of two keeps a delta chain possible at all.
-                    let max_layers = self.max_open_chunks_per_index().max(2);
-                    let over_cap = live_chunks.len() >= max_layers;
-                    // A rebuild is `O(rows · log(rows/max) · dims)` - minutes on
-                    // a large segment - so it does not run inside the checkpoint
-                    // that noticed it: the chain keeps answering, and the
-                    // optimize pass (a background task) does the rebuild off the
-                    // request path. Only a chain that covers **fewer** rows than
-                    // the column holds is rebuilt here: there is no new row to
-                    // publish as a delta, so deferring would leave the gap open.
-                    let gap = (covered as u64) < *seg_rows;
-                    // A chunk this build cannot read (another format version,
-                    // another metric/encode/seed) is the third state that needs a
-                    // full rewrite: `header_ok` was computed above, and it is
-                    // exactly what `NeedsRebuild` reports for a version bump.
-                    let stale = !header_ok;
-                    if !force_rebuild
-                        && chain.is_some()
-                        && !gap
-                        && (over_cap || stale)
-                        && self.submit_spann_rebuild(table, table_id, &im.name, chunk_ts)
-                    {
-                        // Nothing to publish this pass: the old chain answers
-                        // until the background rebuild installs the new one.
-                        continue;
-                    }
-                    let rebuild = force_rebuild || chain.is_none() || pending_rows == 0 || over_cap;
-                    let mut installed: Option<std::sync::Arc<crate::spann_mem::FileChain>> = None;
-                    // An asynchronous build hands the rebuild to the background
-                    // task and returns: the segment stays uncovered, the exact
-                    // scan answers it, and the chain appears when the task
-                    // finishes. Only the **first** build takes this path - a
-                    // checkpoint's delta is cheap and stays inline.
-                    if rebuild
-                        && !force_rebuild
-                        && chain.is_none()
-                        && self
-                            .context
-                            .spann_async_build
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        && self.submit_spann_rebuild(table, table_id, &im.name, chunk_ts)
-                    {
-                        continue;
-                    }
-                    let (base_offset, row_count, index_size) = if rebuild {
-                        // `spann_build_progress`: 0 is idle, non-zero is "a
-                        // segment is being streamed". The build is a single
-                        // call into the index crate, so this is the granularity
-                        // an operator can act on - and `SHOW INDEX` reporting a
-                        // stuck build is what makes a cancel useful.
-                        let stats = self.spann_stats(index_id as u64);
-                        stats.set_build_progress(1);
-                        let table = table.to_owned();
-                        let column = im.column.clone();
-                        let options = im.options.clone();
-                        let segment = *segment;
-                        let path = path.clone();
-                        let built = self
-                            .flush_leaf(move |engine| {
-                                storage::format::create_dir_all_synced(&seg_dir)
-                                    .map_err(|e| Error::io(&seg_dir, e))?;
-                                Ok(engine.spann_chunk(&table, &column, &options, segment, &path))
-                            })
-                            .await;
-                        stats.set_build_progress(0);
-                        let Ok(Some((size, covered_rows))) = built else {
-                            continue;
-                        };
-                        (0, covered_rows, size)
-                    } else {
-                        let mut previous = recorded_chunks
-                            .iter()
-                            .find(|(s, _)| s == segment)
-                            .map(|(_, entries)| entries.clone())
-                            .unwrap_or_default();
-                        let prefix = match crate::engine::index_build::chunk_prefix(
-                            *segment,
-                            &mut previous,
-                            *seg_rows,
-                        ) {
-                            Ok(prefix) if prefix < *seg_rows => prefix,
-                            Ok(_) => continue,
-                            Err(reason) => {
-                                common::log_error!("SPANN dump: {table}.{} segment {segment}: {reason}; skipping delta", im.name);
-                                continue;
-                            }
-                        };
-                        // §5.2-b/§5.3/§5.4: the rows written since the last dump
-                        // are assigned into the tree the chain already holds (one
-                        // descent, one leaf page each), leaves that crossed the
-                        // size limit split against their **published** pages, and
-                        // only the pages that changed are written.
-                        let Some(tail) = &tail else { continue };
-                        let Some(chain) = chain.as_ref() else {
-                            continue;
-                        };
-                        let Some(opts) = opts.clone() else {
-                            continue;
-                        };
-                        let Some(ci) = self
-                            .table_schema(table)
-                            .ok()
-                            .and_then(|schema| schema.iter().position(|name| name == &im.column))
-                        else {
-                            continue;
-                        };
-                        // The new rows may still be in the append buffer, where
-                        // the mapped column source refuses to answer
-                        // (`vector_column` returns `None` for a buffered
-                        // table). `BlockCursor::vectors` is the read the exact
-                        // rescoring of a query uses: one decode per block the ids
-                        // touch, and the buffer's text parsed for the rows that
-                        // have no block yet.
-                        let Some((dim, element_type)) = self
-                            .column_types(table)
-                            .ok()
-                            .and_then(|types| types.get(ci).cloned())
-                            .and_then(|decl| crate::blocks::embedding_shape(&decl))
-                        else {
-                            continue;
-                        };
-                        // The ids this segment's delta covers: its own rows that
-                        // are not already dead. Another segment's rows stay
-                        // `uncovered` (the tail is one tree for the whole index)
-                        // until their own dump, and a deleted-before-publish row
-                        // is skipped because a delete is a tombstone, not an
-                        // un-append - re-inserting it would undo the delete.
-                        let segment_base = u64::from(*segment) << 32;
-                        let suffix = segment_base + prefix..segment_base + *seg_rows;
-                        let ids: Vec<_> = tail
-                            .row_ids()
-                            .into_iter()
-                            .filter(|id| suffix.contains(id))
-                            .collect();
-                        let Some(&last) = ids.last() else { continue };
-                        let end_offset = u64::from(last as u32) + 1;
-                        // The tree is **not** materialised: the pages are read
-                        // through the chain as the descent visits them and
-                        // dropped again under the byte budget, so a checkpoint
-                        // of a few thousand rows into a 62k-partition segment
-                        // allocates its own working set and not the directory.
-                        let (delta, dirty, moved) = {
-                            let mut tree = match index::spann::page_tree::PageTree::new(
-                                dim,
-                                opts.clone(),
-                                index::spann::quantize::Rotation::new(dim, opts.seed),
-                                chain.as_ref(),
-                                u64::from(chain.root()),
-                                chain.max_key() + 1,
-                                self.spann_page_budget(),
-                                self.spann_dirty_budget(),
-                            ) {
-                                Ok(tree) => tree,
-                                Err(_) => continue,
-                            };
-                            let Ok(cursor) = self.block_cursor(table) else {
-                                continue;
-                            };
-                            // `vectors` returns **owned** `f32` vectors, so asking it
-                            // for a whole segment is `dim x 4` per row of peak heap -
-                            // 6 KB at 1536d, six gigabytes at a million rows. Batches
-                            // bound that to one batch, and the fixups read their rows
-                            // back one at a time instead of keeping the segment.
-                            const INSERT_BATCH: usize = 2048;
-                            let cursor = std::cell::RefCell::new(cursor);
-                            let lookup = |id: u64| -> Option<Vec<f32>> {
-                                let mut cursor = cursor.borrow_mut();
-                                cursor
-                                    .vectors(ci, dim, element_type, &[id])
-                                    .ok()?
-                                    .pop()
-                                    .map(|(_, vector)| vector)
-                            };
-                            let mut moved = 0u64;
-                            let mut pending = ids.iter().copied().peekable();
-                            let mut refused = false;
-                            // The catalog counts physical slots. Read the entire proposed
-                            // range, including live vectors absent from the tail snapshot.
-                            'insert: for first in (prefix..end_offset).step_by(INSERT_BATCH) {
-                                let stop = (first + INSERT_BATCH as u64).min(end_offset);
-                                let batch: Vec<_> =
-                                    (segment_base + first..segment_base + stop).collect();
-                                let Ok((rows, complete)) = cursor.borrow_mut().vectors_checked(
-                                    ci,
-                                    dim,
-                                    element_type,
-                                    &batch,
-                                ) else {
-                                    refused = true;
-                                    break;
-                                };
-                                if !complete {
-                                    // A live slot in the proposed covered range
-                                    // could not be read (missing block, decode
-                                    // failure, malformed buffered cell). NULL
-                                    // and deleted slots do not clear `complete`;
-                                    // this path refuses the delta so the covered
-                                    // prefix cannot advance over a live vector
-                                    // absent from the chain.
-                                    common::log_warn!(
-                                        "spann: delta for segment {segment} refused: live vector in covered range could not be read"
-                                    );
-                                    refused = true;
-                                    break;
-                                }
-                                for (seq, vector) in rows {
-                                    let id = seq as u64;
-                                    if tree.insert(id, &vector).is_err() {
-                                        refused = true;
-                                        break 'insert;
-                                    }
-                                    pending.next_if_eq(&id);
-                                    moved += 1;
-                                }
-                                tree.run_fixups(Some(&lookup), 8);
-                            }
-                            // A refused delta leaves every pending row available for retry.
-                            if refused || pending.peek().is_some() {
-                                continue;
-                            }
-                            // Drain the fixups the last batch queued, then take the
-                            // delta. `to_spann_delta` moves the slot columns out, so
-                            // the peak here is one delta and not two.
-                            tree.run_fixups(Some(&lookup), usize::MAX);
-                            if !tree.is_dirty() {
-                                continue;
-                            }
-                            let dirty: Vec<u32> =
-                                tree.dirty_keys().iter().map(|key| *key as u32).collect();
-                            let Some(delta) = tree.to_spann_delta() else {
-                                continue;
-                            };
-                            (delta, dirty, moved)
-                        };
-                        let delta_path = path.clone();
-                        let delta_segment = *segment;
-                        let result = crate::scheduler::scheduler()
-                            .spawn_blocking(move || {
-                                storage::format::create_dir_all_synced(&seg_dir)?;
-                                storage::knn_index::spann::write_dirty_to(
-                                    &delta,
-                                    &delta_path,
-                                    delta_segment,
-                                    &dirty,
-                                )
-                                .map_err(std::io::Error::other)
-                            })
-                            .await;
-                        let Ok(size) = result else {
-                            // The rows stay in the column, so the coverage check
-                            // answers them through `uncovered` until the next
-                            // checkpoint. Losing the tree is not losing the rows.
-                            continue;
-                        };
-                        // The window between "the delta chunk is on disk" and "the
-                        // catalog names it" is the one this path has to survive: a
-                        // crash there leaves a file no record lists (cleanup sweeps
-                        // it) and the rows in the column (the next checkpoint
-                        // republishes them). `INFINITY_CRASH_SPANN_DELTA` makes that
-                        // window reachable on purpose; `scripts/soak_kill9.sh` is
-                        // its only caller. `abort` and not `exit`: the point is to
-                        // die the way a `kill -9` does, with no destructors run.
-                        if std::env::var_os("INFINITY_CRASH_SPANN_DELTA").is_some() {
-                            eprintln!(
-                                "spann: injected crash after writing chunk {chunk_id} \
-                                 (segment {segment}) and before its record"
-                            );
-                            std::process::abort();
-                        }
-                        // §5.4's last step: the chain that now *includes* this
-                        // layer has to cover the segment - every row once, no
-                        // edge into a page no chunk holds, and exactly the rows
-                        // the directories claim. A chain that fails is not
-                        // recorded, so the old chain keeps answering and the rows
-                        // this chunk would have carried stay `uncovered` (they
-                        // are still in the column, so a query scores them
-                        // exactly). Recording it would trade a slow query for a
-                        // wrong one.
-                        let Ok(layer) = storage::knn_index::spann::FileIndex::open(&path, &opts)
-                        else {
-                            continue;
-                        };
-                        let chain_after =
-                            std::sync::Arc::new(chain.with_newest(std::sync::Arc::new(layer)));
-                        // Directory work only: `len` sums the reachable leaves'
-                        // member counts and `dangling` walks the child edges, so
-                        // this costs partitions, not rows. `coverage()` would also
-                        // read every leaf's slot page to look for a row in two
-                        // leaves - a writer invariant the storage tests pin, and
-                        // O(rows) page misses a checkpoint cannot pay.
-                        let dangling = chain_after.dangling();
-                        if !dangling.is_empty()
-                            || chain_after.len() as u64 != covered as u64 + moved
-                        {
-                            common::log_warn!(
-                                "spann: delta for segment {segment} refused: {} rows, \
-                                 expected {}, dangling {dangling:?}",
-                                chain_after.len(),
-                                covered as u64 + moved,
-                            );
-                            self.spann_stats(index_id as u64).record_refused();
-                            continue;
-                        }
-                        installed = Some(std::sync::Arc::new(crate::spann_mem::FileChain {
-                            chain: chain_after,
-                            covered: end_offset,
-                        }));
-                        (prefix, end_offset - prefix, size)
-                    };
-                    // The writer invariant "no row in two leaves" costs one slot
-                    // read per row, which a delta cannot pay (the comment above
-                    // the delta check explains it). A rebuild already streams
-                    // the column, so it is the one place the check is
-                    // affordable - behind a switch, because it doubles the
-                    // rebuild's I/O. A duplicate here is a bug in the split
-                    // path, and a `refused` counter is how it surfaces.
-                    if rebuild && std::env::var_os("INFINITY_SPANN_VERIFY_COVERAGE").is_some() {
-                        if let Some(opts) = opts.as_ref() {
-                            if let Ok(layer) =
-                                storage::knn_index::spann::FileIndex::open(&path, opts)
-                            {
-                                let chain = storage::knn_index::spann::ChunkChain::from_layers(
-                                    vec![std::sync::Arc::new(layer)],
-                                    opts,
-                                );
-                                let report = chain.coverage();
-                                if !report.duplicates.is_empty() {
-                                    eprintln!(
-                                        "spann: segment {segment} rebuilt with {} rows in two \
-                                         leaves: {:?}",
-                                        report.duplicates.len(),
-                                        &report.duplicates[..report.duplicates.len().min(8)]
-                                    );
-                                    self.spann_stats(index_id as u64).record_refused();
-                                }
-                            }
-                        }
-                    }
-                    // `spann_rebuilds` / `spann_deltas`: which path this
-                    // segment took, and how many dead rows it left behind (a
-                    // rebuild reclaims them, a delta does not).
-                    if rebuild {
-                        // A rebuild drops the dead rows, so the gauge goes to
-                        // zero: the tombstones stay in the delete journal until
-                        // the next flush of that journal, but the tree no
-                        // longer holds those rows.
-                        self.spann_stats(index_id as u64).record_rebuild(0);
-                    } else {
-                        self.spann_stats(index_id as u64).record_delta(0);
-                    }
-                    // A delta leaves the older chunks of the segment live, so the
-                    // chain keeps every row; only a rebuild supersedes them.
-                    let superseded = if rebuild { superseded } else { Vec::new() };
-                    // The new chunk is published below and is the one that has to
-                    // survive; everything the segment listed before it is dead. The
-                    // markers are written *after* the new record lands, so a crash in
-                    // between leaves the old snapshot live rather than leaving the
-                    // segment with none.
-                    if !superseded.is_empty() {
-                        spann_superseded.push((im.name.clone(), *segment, superseded, chunk_ts));
-                    }
-                    // A rebuild replaces the segment's answer wholesale, so the
-                    // handle is dropped and lazily reloaded. A delta has the chain
-                    // that now includes it in hand - installing that one is what
-                    // keeps the next checkpoint (and the next query) from opening
-                    // the same layers again.
-                    if let Some(tail) = tail {
-                        spann_tails.insert((index_id as u64, *segment), tail);
-                    }
-                    match installed {
-                        Some(chain) => spann_install.push((index_id as u64, *segment, chain)),
-                        None => spann_ready.push(index_id as u64),
-                    }
-                    vec![IndexChunk {
-                        chunk_id,
-                        base_name: String::new(),
-                        base_row_id: (u64::from(*segment) << 32) | base_offset,
-                        row_count,
-                        term_count: 0,
-                        index_size,
-                        commit_ts: chunk_ts,
-                    }]
-                } else if im.index_type.eq_ignore_ascii_case("HNSW")
-                    || im.index_type.eq_ignore_ascii_case("IVF")
-                {
-                    // Their dump transaction records physical row slots. File headers
-                    // count vectors and cannot reconstruct a range containing NULLs.
-                    continue;
-                } else {
-                    let deprecated = self.deprecated_chunk_ids(table, &im.name, *segment);
-                    publish_chunk_files(&seg_dir, *seg_rows, *segment, &deprecated)
-                };
-                if chunks.is_empty() {
-                    continue;
-                }
-                let chunks: Vec<_> = chunks
-                    .into_iter()
-                    .map(|c| IndexChunk {
-                        commit_ts: chunk_ts,
-                        ..c
-                    })
-                    .collect();
-                if im.index_type.eq_ignore_ascii_case("BMP") {
-                    // Defer mapping/installing until the chunk record commits:
-                    // the previous flat/pending reader stays searchable if the
-                    // catalog append below fails.
-                    let chunk_dir = root.join(format!("idx_{index_id}/seg_{segment}"));
-                    let paths: Vec<(u32, std::path::PathBuf)> = chunks
-                        .iter()
-                        .filter(|c| c.base_row_id >> 32 == u64::from(*segment))
-                        .map(|c| {
-                            (
-                                (c.base_row_id & 0xffff_ffff) as u32,
-                                chunk_dir.join(format!("chunk_{}.idx", c.chunk_id)),
-                            )
-                        })
-                        .collect();
-                    bmp_remap_requests.push((
-                        self.table_key(table),
-                        index_id as u64,
-                        *segment,
-                        paths,
-                    ));
-                }
-                published.push(IndexSegment {
-                    index_id: index_id as u64,
-                    segment_id: *segment,
-                    chunks,
-                });
+                self.publish_segment_chunks(&ctx, *segment, *seg_rows, force, only.1, outputs)
+                    .await?;
             }
         }
-        if published.is_empty() {
+        Ok(())
+    }
+
+    fn index_meta_matches(&self, table: &str, im: &catalog::IndexMeta, index_name: &str) -> bool {
+        if im.table != table && im.table != self.qualified_table(table) {
+            return false;
+        }
+        index_name == im.name
+    }
+
+    fn publish_index_id(&self, table: &str, im: &catalog::IndexMeta) -> Option<usize> {
+        if im.id > 0 {
+            return Some(im.id as usize);
+        }
+        self.index_position(table, &im.name).ok()
+    }
+
+    fn index_declared_type(&self, table: &str, im: &catalog::IndexMeta) -> String {
+        self.table_schema(table)
+            .ok()
+            .and_then(|schema| {
+                let ci = schema.iter().position(|c| c == &im.column)?;
+                self.column_types(table).ok()?.get(ci).cloned()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn publish_segment_chunks(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+        force_rebuild: bool,
+        chunk_ts: u64,
+        outputs: &mut ChunkPublishOutputs,
+    ) -> Result<()> {
+        let seg_dir = ctx.root.join(format!("idx_{}/seg_{segment}", ctx.index_id));
+        let kind = ctx.im.index_type.as_str();
+        let chunks = if kind.eq_ignore_ascii_case("BMP") {
+            self.publish_bmp_segment(ctx, segment, &seg_dir).await?
+        } else if kind.eq_ignore_ascii_case("PLAID") {
+            self.publish_plaid_segment(ctx, segment, chunk_ts).await?
+        } else if kind.eq_ignore_ascii_case("SMVE") || kind.eq_ignore_ascii_case("EMVB") {
+            self.publish_multivector_segment(ctx, segment, chunk_ts, &seg_dir, outputs)
+                .await?
+        } else if kind.eq_ignore_ascii_case("SPANN") {
+            self.publish_spann_segment(
+                ctx,
+                segment,
+                seg_rows,
+                force_rebuild,
+                chunk_ts,
+                &seg_dir,
+                outputs,
+            )
+            .await?
+        } else if kind.eq_ignore_ascii_case("HNSW") || kind.eq_ignore_ascii_case("IVF") {
+            None
+        } else {
+            Some(self.publish_generic_segment(ctx, segment, seg_rows, &seg_dir))
+        };
+        let Some(chunks) = chunks else {
+            return Ok(());
+        };
+        if chunks.is_empty() {
             return Ok(());
         }
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .map(|c| IndexChunk {
+                commit_ts: chunk_ts,
+                ..c
+            })
+            .collect();
+        if kind.eq_ignore_ascii_case("BMP") {
+            // Defer mapping/installing until the chunk record commits: the
+            // previous flat/pending reader stays searchable if the catalog
+            // append below fails.
+            let paths: Vec<(u32, std::path::PathBuf)> = chunks
+                .iter()
+                .filter(|c| c.base_row_id >> 32 == u64::from(segment))
+                .map(|c| {
+                    (
+                        (c.base_row_id & 0xffff_ffff) as u32,
+                        seg_dir.join(format!("chunk_{}.idx", c.chunk_id)),
+                    )
+                })
+                .collect();
+            outputs.bmp_remap_requests.push((
+                self.table_key(ctx.table),
+                ctx.index_id as u64,
+                segment,
+                paths,
+            ));
+        }
+        outputs.published.push(IndexSegment {
+            index_id: ctx.index_id as u64,
+            segment_id: segment,
+            chunks,
+        });
+        Ok(())
+    }
+
+    fn publish_generic_segment(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+        seg_dir: &std::path::Path,
+    ) -> Vec<IndexChunk> {
+        let deprecated = self.deprecated_chunk_ids(ctx.table, &ctx.im.name, segment);
+        publish_chunk_files(seg_dir, seg_rows, segment, &deprecated)
+    }
+
+    async fn publish_bmp_segment(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_dir: &std::path::Path,
+    ) -> Result<Option<Vec<IndexChunk>>> {
+        let seg_dir = seg_dir.to_path_buf();
+        let mut next_id = self.storage.catalog.take_next_chunk_id(
+            &ctx.db_id.to_string(),
+            &ctx.table_id.to_string(),
+            ctx.index_id as u64,
+            segment,
+        )?;
+        // The bytes the seal just encoded, one image per dump: the
+        // reference's chunk **is** that image (`BMPHandler::SaveToPtr`), so
+        // nothing is rebuilt from the rows here.
+        let pending = ctx.bmp_pending.get(&(ctx.index_id as u64));
+        // A seal is the **only** source of a BMP chunk: its bytes are
+        // `BMPHandler::SaveToPtr`'s image, which is what the reference's chunk
+        // holds. So nothing to publish means nothing to write, whoever asked -
+        // a checkpoint (which never touches an index) or a reopen's rebuild
+        // (the chunks on disk already cover every row, so it seals nothing).
+        //
+        // The rows-derived form below is the one exception: a segment with
+        // **no** chunk at all, an index that has never been dumped.
+        if pending.is_none_or(|chunks| chunks.is_empty())
+            && ctx
+                .recorded_chunks
+                .iter()
+                .any(|(id, chunks)| *id == segment && !chunks.is_empty())
+        {
+            return Ok(None);
+        }
+        if let Some(pending) = pending.filter(|chunks| !chunks.is_empty()).cloned() {
+            let existing = ctx.existing_chunks.clone();
+            let (chunks, failed) = crate::scheduler::scheduler()
+                .spawn_blocking(move || {
+                    publish_bmp_chunks(&seg_dir, &pending, segment, &existing, &mut next_id)
+                })
+                .await;
+            if !failed.is_empty() {
+                // Put the images nothing could write back at the **front** of
+                // the index's queue, so the next seal publication tries again.
+                let key = self.table_key(ctx.table);
+                if let Some(shared) = self
+                    .tables
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .and_then(|e| e.sparse.get(&(ctx.index_id as u64)))
+                    .cloned()
+                {
+                    let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
+                    let mut requeued = failed;
+                    requeued.append(&mut guard.pending);
+                    guard.pending = requeued;
+                }
+            }
+            return Ok(Some(chunks));
+        }
+        let by_segment = self
+            .sparse_rows_by_block(ctx.table, &ctx.im.column, crate::index_block_size(ctx.im))
+            .remove(&segment)
+            .unwrap_or_default();
+        let bound = crate::sparse_declared_bound(ctx.declared).unwrap_or(0);
+        let width = crate::sparse_idx_width(ctx.declared);
+        let block_size = crate::index_block_size(ctx.im);
+        let existing = ctx.existing_chunks.clone();
+        let chunks = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                publish_bmp_chunks_from_rows(
+                    &seg_dir,
+                    by_segment,
+                    segment,
+                    bound,
+                    width,
+                    block_size,
+                    &existing,
+                    &mut next_id,
+                )
+            })
+            .await?;
+        Ok(Some(chunks))
+    }
+
+    async fn publish_plaid_segment(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        chunk_ts: u64,
+    ) -> Result<Option<Vec<IndexChunk>>> {
+        // `PopulatePlaidIndexInner` / `DumpSegmentMemIndex`'s `kPLAID`: the
+        // built memory index is dumped into the chunk the record names.
+        // `write_plaid_index` appends only the rows past the chunks already on
+        // disk, so the create-index publish writes the first chunk and a later
+        // dump the rest.
+        let before = self.index_segment_chunks(ctx, segment).len();
+        let _ = self
+            .seal_index_tail(ctx.table, ctx.im, None, None, false)
+            .await;
+        let chunks = self
+            .index_segment_chunks(ctx, segment)
+            .into_iter()
+            .skip(before)
+            .map(|(id, info)| IndexChunk {
+                chunk_id: id as u32,
+                base_name: info.base_name.clone(),
+                base_row_id: info.base_row_id,
+                row_count: info.row_count,
+                term_count: info.term_count,
+                index_size: info.index_size,
+                commit_ts: chunk_ts,
+            })
+            .collect();
+        Ok(Some(chunks))
+    }
+
+    fn index_segment_chunks(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+    ) -> Vec<(u64, catalog::layout::ChunkInfo)> {
+        catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &ctx.db_id.to_string(),
+            &ctx.table_id.to_string(),
+            &ctx.index_id.to_string(),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(s, _)| *s == segment)
+        .map(|(_, chunks)| chunks)
+        .unwrap_or_default()
+    }
+
+    async fn publish_multivector_segment(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        chunk_ts: u64,
+        seg_dir: &std::path::Path,
+        outputs: &mut ChunkPublishOutputs,
+    ) -> Result<Option<Vec<IndexChunk>>> {
+        // These two write their chunk through their own file worker in the
+        // reference (`smve_index_file_worker`, `emvb_index_file_worker`), but
+        // the file name is still `chunk_{id}.idx` with the id
+        // `GetAndSetNextChunkID` hands out (`ChunkIndexMeta::IndexFileName`) -
+        // never a literal `chunk_0`, which two dumps would share.
+        let mut existing: Vec<(u64, catalog::layout::ChunkInfo)> = ctx
+            .recorded_chunks
+            .iter()
+            .find(|(seg, _)| *seg == segment)
+            .map(|(_, chunks)| chunks.clone())
+            .unwrap_or_default();
+        existing.sort_by_key(|(id, info)| (info.base_row_id & 0xffff_ffff, *id));
+        let mut coverage = 0u64;
+        let mut chain_ok = true;
+        for (_, info) in &existing {
+            if info.base_row_id & 0xffff_ffff != coverage {
+                chain_ok = false;
+                break;
+            }
+            coverage = coverage.saturating_add(info.row_count);
+        }
+        let requested_start = if chain_ok && existing.len() < SMVE_MAX_DELTA_CHUNKS {
+            usize::try_from(coverage).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let Some((bytes, actual_start, count)) = self
+            .multivector_chunk(
+                ctx.table,
+                ctx.index_id as u64,
+                &ctx.im.index_type,
+                segment,
+                requested_start,
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        let set = SegmentSet {
+            db_id: ctx.db_id.to_string(),
+            table_id: ctx.table_id.to_string(),
+            segments: Vec::new(),
+        };
+        let seg_shift = u64::from(segment) << 32;
+        let (chunk_id, base_row_id, chunk_row_count) = if actual_start == 0 {
+            let chunk_id = if let Some((id, _)) = existing.last() {
+                *id as u32
+            } else {
+                self.storage.catalog.take_next_chunk_id(
+                    &set.db_id,
+                    &set.table_id,
+                    ctx.index_id as u64,
+                    segment,
+                )?
+            };
+            let superseded: Vec<u32> = existing
+                .iter()
+                .filter(|(id, _)| *id != u64::from(chunk_id))
+                .map(|(id, _)| *id as u32)
+                .collect();
+            if !superseded.is_empty() {
+                outputs
+                    .spann_superseded
+                    .push((ctx.im.name.clone(), segment, superseded, chunk_ts));
+            }
+            (chunk_id, seg_shift, count)
+        } else {
+            let chunk_id = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                ctx.index_id as u64,
+                segment,
+            )?;
+            (
+                chunk_id,
+                seg_shift | (actual_start as u64 & 0xffff_ffff),
+                count,
+            )
+        };
+        let index_size = bytes.len() as u64;
+        if Self::publish_chunk_file(seg_dir.join(format!("chunk_{chunk_id}.idx")), bytes)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(vec![IndexChunk {
+            chunk_id,
+            base_name: String::new(),
+            base_row_id,
+            row_count: u64::from(chunk_row_count),
+            term_count: 0,
+            index_size,
+            commit_ts: chunk_ts,
+        }]))
+    }
+
+    async fn publish_spann_segment(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+        force_rebuild: bool,
+        chunk_ts: u64,
+        seg_dir: &std::path::Path,
+        outputs: &mut ChunkPublishOutputs,
+    ) -> Result<Option<Vec<IndexChunk>>> {
+        // An operator cancel is taken at the segment boundary: the chunk being
+        // written is dropped unrecorded, so the old chain keeps answering and
+        // the next pass retries.
+        if self.spann_stats(ctx.index_id as u64).take_cancel() {
+            return Ok(None);
+        }
+        // A sealed segment is immutable, so a live chunk that already covers
+        // this segment's live rows **and was built with the catalog's
+        // options** is still the answer, and rebuilding it would only
+        // re-derive the same tree.
+        let state = self.spann_segment_state(ctx, segment, seg_dir);
+        if self.spann_segment_reusable(&state, force_rebuild, seg_rows) {
+            return Ok(None);
+        }
+        let (chunk_id, path, superseded) =
+            self.spann_allocate_chunk(ctx, segment, seg_dir, &state.live_chunks)?;
+        // The tree is rebuilt from the column and the chunk describes one
+        // snapshot of the segment, so a dump always makes the index cover every
+        // live row again.
+        let max_layers = self.max_open_chunks_per_index().max(2);
+        let over_cap = state.live_chunks.len() >= max_layers;
+        if self.spann_defer_rebuild(ctx, force_rebuild, &state, over_cap, seg_rows, chunk_ts) {
+            return Ok(None);
+        }
+        let rebuild = force_rebuild || state.chain.is_none() || state.pending_rows == 0 || over_cap;
+        if self.spann_defer_async_build(ctx, &state, rebuild, force_rebuild, chunk_ts) {
+            return Ok(None);
+        }
+        let Some(outcome) = self
+            .spann_build_segment(
+                ctx, segment, seg_rows, chunk_id, &path, seg_dir, &state, rebuild,
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        if rebuild {
+            self.spann_verify_coverage(ctx.index_id as u64, segment, &path, state.opts.as_ref());
+            // A rebuild drops the dead rows, so the gauge goes to zero: the
+            // tombstones stay in the delete journal until the next flush of
+            // that journal, but the tree no longer holds those rows.
+            self.spann_stats(ctx.index_id as u64).record_rebuild(0);
+        } else {
+            self.spann_stats(ctx.index_id as u64).record_delta(0);
+        }
+        // A delta leaves the older chunks of the segment live, so the chain
+        // keeps every row; only a rebuild supersedes them.
+        let superseded = if rebuild { superseded } else { Vec::new() };
+        if !superseded.is_empty() {
+            outputs
+                .spann_superseded
+                .push((ctx.im.name.clone(), segment, superseded, chunk_ts));
+        }
+        // A rebuild replaces the segment's answer wholesale, so the handle is
+        // dropped and lazily reloaded. A delta has the chain that now includes
+        // it in hand - installing that one keeps the next checkpoint (and the
+        // next query) from opening the same layers again.
+        if let Some(tail) = state.tail {
+            outputs
+                .spann_tails
+                .insert((ctx.index_id as u64, segment), tail);
+        }
+        match outcome.installed {
+            Some(chain) => outputs
+                .spann_install
+                .push((ctx.index_id as u64, segment, chain)),
+            None => outputs.spann_ready.push(ctx.index_id as u64),
+        }
+        Ok(Some(vec![IndexChunk {
+            chunk_id,
+            base_name: String::new(),
+            base_row_id: (u64::from(segment) << 32) | outcome.base_offset,
+            row_count: outcome.row_count,
+            term_count: 0,
+            index_size: outcome.index_size,
+            commit_ts: chunk_ts,
+        }]))
+    }
+
+    fn spann_segment_state(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_dir: &std::path::Path,
+    ) -> SpannSegmentState {
+        // A segment whose **mem index** still holds rows is never reusable:
+        // the count test cannot see an insert that a delete balanced. A row id
+        // names its segment in the high half (`seq = segment << 32 | offset`),
+        // so this is a scan of the (row-bounded) mem list, not of the table.
+        let pending_in_segment = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&self.table_key(ctx.table))
+                .and_then(|entry| entry.spann_mem.get(&(ctx.index_id as u64)))
+                .is_some_and(|tail| tail.has_segment(segment))
+        };
+        let opts = crate::spann_mem::options_from(&ctx.im.options).ok();
+        // The rows written since the last dump. When there are any, this
+        // checkpoint publishes *them* as a delta chunk instead of rebuilding
+        // the segment's tree.
+        let tail = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&self.table_key(ctx.table))
+                .and_then(|entry| entry.spann_mem.get(&(ctx.index_id as u64)))
+                .cloned()
+        };
+        let pending_rows = tail.as_ref().map(|tail| tail.len()).unwrap_or(0);
+        // The segment's chunks, **newest first**: what a delta extends, and
+        // what the reuse test asks for coverage.
+        let mut live_chunks = self.live_chunk_files(ctx.table, &ctx.im.name, segment, seg_dir);
+        live_chunks.sort_by_key(|a| std::cmp::Reverse(a.0));
+        // The chain that is already answering, if the handle holds one for
+        // this segment with exactly these chunks.
+        let current =
+            self.spann_current_chain(ctx.table, ctx.index_id as u64, segment, live_chunks.len());
+        let chain = current.or_else(|| Self::spann_open_chain(&live_chunks, opts.as_ref()));
+        let covered = chain.as_ref().map(|chain| chain.len()).unwrap_or(0);
+        let header_ok = Self::spann_chunk_header_ok(&live_chunks, opts.as_ref());
+        SpannSegmentState {
+            pending_in_segment,
+            opts,
+            tail,
+            chain,
+            live_chunks,
+            covered,
+            header_ok,
+            pending_rows,
+        }
+    }
+
+    fn spann_current_chain(
+        &self,
+        table: &str,
+        index_id: u64,
+        segment: u32,
+        layers: usize,
+    ) -> Option<Arc<storage::knn_index::spann::ChunkChain>> {
+        let tables = self.tables.lock().unwrap();
+        let entry = tables.get(&self.table_key(table))?;
+        let handle = entry.spann.get(&index_id)?.as_ref();
+        let crate::spann_mem::SpannHandle::File(chains) = handle else {
+            return None;
+        };
+        chains
+            .iter()
+            .find(|entry| entry.chain.segment() == segment)
+            .map(|entry| Arc::clone(&entry.chain))
+            .filter(|chain| chain.layers() == layers)
+    }
+
+    fn spann_open_chain(
+        live_chunks: &[(u64, std::path::PathBuf)],
+        opts: Option<&index::spann::Options>,
+    ) -> Option<Arc<storage::knn_index::spann::ChunkChain>> {
+        let opts = opts?;
+        let paths: Vec<std::path::PathBuf> =
+            live_chunks.iter().map(|(_, path)| path.clone()).collect();
+        if paths.is_empty() {
+            return None;
+        }
+        storage::knn_index::spann::ChunkChain::open(&paths, opts)
+            .ok()
+            .map(Arc::new)
+    }
+
+    fn spann_chunk_header_ok(
+        live_chunks: &[(u64, std::path::PathBuf)],
+        opts: Option<&index::spann::Options>,
+    ) -> bool {
+        let Some((_, path)) = live_chunks.first() else {
+            return false;
+        };
+        let Some(opts) = opts else {
+            return false;
+        };
+        storage::knn_index::spann::read_header(path).is_ok_and(|h| {
+            h.metric == opts.metric && h.encode == opts.encode && h.seed == opts.seed
+        })
+    }
+
+    fn spann_segment_reusable(
+        &self,
+        state: &SpannSegmentState,
+        force_rebuild: bool,
+        seg_rows: u64,
+    ) -> bool {
+        !force_rebuild
+            && state.pending_rows == 0
+            && !state.pending_in_segment
+            && state.covered as u64 >= seg_rows
+            && state.header_ok
+    }
+
+    fn spann_allocate_chunk(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_dir: &std::path::Path,
+        live_chunks: &[(u64, std::path::PathBuf)],
+    ) -> Result<(u32, std::path::PathBuf, Vec<u32>)> {
+        let chunk_id = self.storage.catalog.take_next_chunk_id(
+            &ctx.db_id.to_string(),
+            &ctx.table_id.to_string(),
+            ctx.index_id as u64,
+            segment,
+        )?;
+        let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+        // The snapshots this rebuild replaces keep their bytes until
+        // `cleanup_index_chunks` runs; the marker only removes the record.
+        let superseded: Vec<u32> = live_chunks.iter().map(|(id, _)| *id as u32).collect();
+        Ok((chunk_id, path, superseded))
+    }
+
+    fn spann_defer_rebuild(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        force_rebuild: bool,
+        state: &SpannSegmentState,
+        over_cap: bool,
+        seg_rows: u64,
+        chunk_ts: u64,
+    ) -> bool {
+        let gap = (state.covered as u64) < seg_rows;
+        let stale = !state.header_ok;
+        // A rebuild is `O(rows · log(rows/max) · dims)` - minutes on a large
+        // segment - so it does not run inside the checkpoint that noticed it:
+        // the chain keeps answering, and the optimize pass (a background task)
+        // does the rebuild off the request path. Only a chain that covers
+        // **fewer** rows than the column holds is rebuilt here.
+        let candidate = !force_rebuild && state.chain.is_some() && !gap && (over_cap || stale);
+        candidate && self.submit_spann_rebuild(ctx.table, ctx.table_id, &ctx.im.name, chunk_ts)
+    }
+
+    fn spann_defer_async_build(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        state: &SpannSegmentState,
+        rebuild: bool,
+        force_rebuild: bool,
+        chunk_ts: u64,
+    ) -> bool {
+        // An asynchronous build hands the rebuild to the background task and
+        // returns: the segment stays uncovered, the exact scan answers it, and
+        // the chain appears when the task finishes. Only the **first** build
+        // takes this path - a checkpoint's delta is cheap and stays inline.
+        let candidate = rebuild
+            && !force_rebuild
+            && state.chain.is_none()
+            && self
+                .context
+                .spann_async_build
+                .load(std::sync::atomic::Ordering::Relaxed);
+        candidate && self.submit_spann_rebuild(ctx.table, ctx.table_id, &ctx.im.name, chunk_ts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spann_build_segment(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+        chunk_id: u32,
+        path: &std::path::Path,
+        seg_dir: &std::path::Path,
+        state: &SpannSegmentState,
+        rebuild: bool,
+    ) -> Option<SpannBuildOutcome> {
+        if !rebuild {
+            return self
+                .spann_build_delta(ctx, segment, seg_rows, chunk_id, path, seg_dir, state)
+                .await;
+        }
+        // `spann_build_progress`: 0 is idle, non-zero is "a segment is being
+        // streamed". The build is a single call into the index crate, so this
+        // is the granularity an operator can act on.
+        let stats = self.spann_stats(ctx.index_id as u64);
+        stats.set_build_progress(1);
+        let table = ctx.table.to_owned();
+        let column = ctx.im.column.clone();
+        let options = ctx.im.options.clone();
+        let path = path.to_path_buf();
+        let seg_dir = seg_dir.to_path_buf();
+        let built = self
+            .flush_leaf(move |engine| {
+                storage::format::create_dir_all_synced(&seg_dir)
+                    .map_err(|e| Error::io(&seg_dir, e))?;
+                Ok(engine.spann_chunk(&table, &column, &options, segment, &path))
+            })
+            .await;
+        stats.set_build_progress(0);
+        let (index_size, row_count) = built.ok().flatten()?;
+        Some(SpannBuildOutcome {
+            base_offset: 0,
+            row_count,
+            index_size,
+            installed: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spann_build_delta(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+        chunk_id: u32,
+        path: &std::path::Path,
+        seg_dir: &std::path::Path,
+        state: &SpannSegmentState,
+    ) -> Option<SpannBuildOutcome> {
+        let prefix = self.spann_delta_prefix(ctx, segment, seg_rows)?;
+        let inputs = self.spann_delta_inputs(ctx, segment, seg_rows, prefix, state)?;
+        let (delta, dirty, moved) = self.spann_build_delta_tree(ctx, segment, prefix, &inputs)?;
+        let chain = inputs.chain.clone();
+        let opts = inputs.opts.clone();
+        let end_offset = inputs.end_offset;
+        self.spann_finish_delta(
+            ctx,
+            segment,
+            chunk_id,
+            path,
+            seg_dir,
+            delta,
+            dirty,
+            moved,
+            &chain,
+            &opts,
+            state.covered,
+            end_offset,
+            prefix,
+        )
+        .await
+    }
+
+    fn spann_delta_prefix(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+    ) -> Option<u64> {
+        let mut previous = ctx
+            .recorded_chunks
+            .iter()
+            .find(|(s, _)| *s == segment)
+            .map(|(_, entries)| entries.clone())
+            .unwrap_or_default();
+        match crate::engine::index_build::chunk_prefix(segment, &mut previous, seg_rows) {
+            Ok(prefix) if prefix < seg_rows => Some(prefix),
+            Ok(_) => None,
+            Err(reason) => {
+                common::log_error!(
+                    "SPANN dump: {}.{} segment {segment}: {reason}; skipping delta",
+                    ctx.table,
+                    ctx.im.name
+                );
+                None
+            }
+        }
+    }
+
+    fn spann_delta_inputs(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        seg_rows: u64,
+        prefix: u64,
+        state: &SpannSegmentState,
+    ) -> Option<SpannDeltaInputs> {
+        let tail = state.tail.clone()?;
+        let chain = state.chain.clone()?;
+        let opts = state.opts.clone()?;
+        let ci = self
+            .table_schema(ctx.table)
+            .ok()
+            .and_then(|schema| schema.iter().position(|name| name == &ctx.im.column))?;
+        // The new rows may still be in the append buffer, where the mapped
+        // column source refuses to answer. `BlockCursor::vectors` is the read
+        // the exact rescoring of a query uses.
+        let (dim, element_type) = self
+            .column_types(ctx.table)
+            .ok()
+            .and_then(|types| types.get(ci).cloned())
+            .and_then(|decl| crate::blocks::embedding_shape(&decl))?;
+        // The ids this segment's delta covers: its own rows that are not
+        // already dead. Another segment's rows stay uncovered until their own
+        // dump, and a deleted-before-publish row is skipped because a delete is
+        // a tombstone, not an un-append.
+        let segment_base = u64::from(segment) << 32;
+        let suffix = segment_base + prefix..segment_base + seg_rows;
+        let ids: Vec<_> = tail
+            .row_ids()
+            .into_iter()
+            .filter(|id| suffix.contains(id))
+            .collect();
+        let &last = ids.last()?;
+        let end_offset = u64::from(last as u32) + 1;
+        Some(SpannDeltaInputs {
+            chain,
+            opts,
+            ci,
+            dim,
+            element_type,
+            ids,
+            end_offset,
+        })
+    }
+
+    fn spann_build_delta_tree(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        prefix: u64,
+        inputs: &SpannDeltaInputs,
+    ) -> Option<(index::spann::SpannIndex, Vec<u32>, u64)> {
+        // The tree is **not** materialised: the pages are read through the
+        // chain as the descent visits them and dropped again under the byte
+        // budget.
+        let mut tree = index::spann::page_tree::PageTree::new(
+            inputs.dim,
+            inputs.opts.clone(),
+            index::spann::quantize::Rotation::new(inputs.dim, inputs.opts.seed),
+            inputs.chain.as_ref(),
+            u64::from(inputs.chain.root()),
+            inputs.chain.max_key() + 1,
+            self.spann_page_budget(),
+            self.spann_dirty_budget(),
+        )
+        .ok()?;
+        let cursor = self.block_cursor(ctx.table).ok()?;
+        // `vectors` returns **owned** `f32` vectors, so asking it for a whole
+        // segment is `dim x 4` per row of peak heap. Batches bound that to one
+        // batch, and the fixups read their rows back one at a time.
+        const INSERT_BATCH: usize = 2048;
+        let cursor = std::cell::RefCell::new(cursor);
+        let lookup = |id: u64| -> Option<Vec<f32>> {
+            let mut cursor = cursor.borrow_mut();
+            cursor
+                .vectors(inputs.ci, inputs.dim, inputs.element_type, &[id])
+                .ok()?
+                .pop()
+                .map(|(_, vector)| vector)
+        };
+        let mut moved = 0u64;
+        let mut pending = inputs.ids.iter().copied().peekable();
+        let mut refused = false;
+        let segment_base = u64::from(segment) << 32;
+        let end_offset = inputs.end_offset;
+        // The catalog counts physical slots. Read the entire proposed range,
+        // including live vectors absent from the tail snapshot.
+        'insert: for first in (prefix..end_offset).step_by(INSERT_BATCH) {
+            let stop = (first + INSERT_BATCH as u64).min(end_offset);
+            let batch: Vec<_> = (segment_base + first..segment_base + stop).collect();
+            let Ok((rows, complete)) = cursor.borrow_mut().vectors_checked(
+                inputs.ci,
+                inputs.dim,
+                inputs.element_type,
+                &batch,
+            ) else {
+                refused = true;
+                break;
+            };
+            if !complete {
+                // A live slot in the proposed covered range could not be read
+                // (missing block, decode failure, malformed buffered cell).
+                // NULL and deleted slots do not clear `complete`; this path
+                // refuses the delta so the covered prefix cannot advance over a
+                // live vector absent from the chain.
+                common::log_warn!(
+                    "spann: delta for segment {segment} refused: live vector in covered range could not be read"
+                );
+                refused = true;
+                break;
+            }
+            for (seq, vector) in rows {
+                let id = seq as u64;
+                if tree.insert(id, &vector).is_err() {
+                    refused = true;
+                    break 'insert;
+                }
+                pending.next_if_eq(&id);
+                moved += 1;
+            }
+            tree.run_fixups(Some(&lookup), 8);
+        }
+        // A refused delta leaves every pending row available for retry.
+        if refused || pending.peek().is_some() {
+            return None;
+        }
+        // Drain the fixups the last batch queued, then take the delta.
+        // `to_spann_delta` moves the slot columns out, so the peak here is one
+        // delta and not two.
+        tree.run_fixups(Some(&lookup), usize::MAX);
+        if !tree.is_dirty() {
+            return None;
+        }
+        let dirty: Vec<u32> = tree.dirty_keys().iter().map(|key| *key as u32).collect();
+        let delta = tree.to_spann_delta()?;
+        Some((delta, dirty, moved))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spann_finish_delta(
+        &self,
+        ctx: &IndexChunkContext<'_>,
+        segment: u32,
+        chunk_id: u32,
+        path: &std::path::Path,
+        seg_dir: &std::path::Path,
+        delta: index::spann::SpannIndex,
+        dirty: Vec<u32>,
+        moved: u64,
+        chain: &storage::knn_index::spann::ChunkChain,
+        opts: &index::spann::Options,
+        covered: usize,
+        end_offset: u64,
+        prefix: u64,
+    ) -> Option<SpannBuildOutcome> {
+        let delta_path = path.to_path_buf();
+        let delta_seg_dir = seg_dir.to_path_buf();
+        let result = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                storage::format::create_dir_all_synced(&delta_seg_dir)?;
+                storage::knn_index::spann::write_dirty_to(&delta, &delta_path, segment, &dirty)
+                    .map_err(std::io::Error::other)
+            })
+            .await;
+        // The rows stay in the column, so the coverage check answers them
+        // through `uncovered` until the next checkpoint. Losing the tree is
+        // not losing the rows.
+        let Ok(size) = result else {
+            return None;
+        };
+        // The window between "the delta chunk is on disk" and "the catalog
+        // names it" is the one this path has to survive: a crash there leaves
+        // a file no record lists (cleanup sweeps it) and the rows in the
+        // column (the next checkpoint republishes them).
+        // `INFINITY_CRASH_SPANN_DELTA` makes that window reachable on purpose.
+        if std::env::var_os("INFINITY_CRASH_SPANN_DELTA").is_some() {
+            eprintln!(
+                "spann: injected crash after writing chunk {chunk_id} \
+                 (segment {segment}) and before its record"
+            );
+            std::process::abort();
+        }
+        // §5.4's last step: the chain that now *includes* this layer has to
+        // cover the segment - every row once, no edge into a page no chunk
+        // holds, and exactly the rows the directories claim. A chain that fails
+        // is not recorded, so the old chain keeps answering and the rows this
+        // chunk would have carried stay `uncovered`.
+        let layer = storage::knn_index::spann::FileIndex::open(path, opts).ok()?;
+        let chain_after = Arc::new(chain.with_newest(Arc::new(layer)));
+        // Directory work only: `len` sums the reachable leaves' member counts
+        // and `dangling` walks the child edges, so this costs partitions, not
+        // rows.
+        let dangling = chain_after.dangling();
+        if !dangling.is_empty() || chain_after.len() as u64 != covered as u64 + moved {
+            common::log_warn!(
+                "spann: delta for segment {segment} refused: {} rows, \
+                 expected {}, dangling {dangling:?}",
+                chain_after.len(),
+                covered as u64 + moved,
+            );
+            self.spann_stats(ctx.index_id as u64).record_refused();
+            return None;
+        }
+        Some(SpannBuildOutcome {
+            base_offset: prefix,
+            row_count: end_offset - prefix,
+            index_size: size,
+            installed: Some(Arc::new(crate::spann_mem::FileChain {
+                chain: chain_after,
+                covered: end_offset,
+            })),
+        })
+    }
+
+    fn spann_verify_coverage(
+        &self,
+        index_id: u64,
+        segment: u32,
+        path: &std::path::Path,
+        opts: Option<&index::spann::Options>,
+    ) {
+        if std::env::var_os("INFINITY_SPANN_VERIFY_COVERAGE").is_none() {
+            return;
+        }
+        // A rebuild already streams the column, so it is the one place the
+        // "no row in two leaves" check is affordable - behind a switch,
+        // because it doubles the rebuild's I/O.
+        let Some(opts) = opts else {
+            return;
+        };
+        let Ok(layer) = storage::knn_index::spann::FileIndex::open(path, opts) else {
+            return;
+        };
+        let chain = storage::knn_index::spann::ChunkChain::from_layers(vec![Arc::new(layer)], opts);
+        let report = chain.coverage();
+        if report.duplicates.is_empty() {
+            return;
+        }
+        eprintln!(
+            "spann: segment {segment} rebuilt with {} rows in two \
+             leaves: {:?}",
+            report.duplicates.len(),
+            &report.duplicates[..report.duplicates.len().min(8)]
+        );
+        self.spann_stats(index_id).record_refused();
+    }
+
+    /// Appends the chunk records in the catalog and retires the SPANN tail
+    /// ranges they now cover.
+    fn append_published_index_chunks(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        published: &[IndexSegment],
+        spann_tails: &std::collections::HashMap<(u64, u32), Arc<crate::spann_mem::SpannTail>>,
+    ) -> Result<()> {
         // **Append**, never replace: the records a writer already published
         // under an id `GetAndSetNextChunkID` handed out are the chunk list, and
         // rewriting the whole list here would drop the ones whose ids differ
-        // from the directory names this mirror happened to produce. Only a
-        // chunk without a record is added (`AddNewChunkIndex1`).
+        // from the directory names this mirror happened to produce.
         let set = SegmentSet {
             db_id: db_id.to_string(),
             table_id: table_id.to_string(),
             segments: Vec::new(),
         };
-        for index in &published {
-            let existing: std::collections::HashMap<u64, u64> = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &set.db_id,
-                &set.table_id,
-                &index.index_id.to_string(),
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .find(|(segment, _)| *segment == index.segment_id)
-            .map(|(_, chunks)| {
-                chunks
-                    .into_iter()
-                    .map(|(id, info)| (id, info.row_count))
-                    .collect()
-            })
-            .unwrap_or_default();
+        for index in published {
+            let existing = self.read_published_chunk_counts(&set, index);
             for chunk in &index.chunks {
                 // A record that already exists is the chunk list; but the file
                 // it names can have been rewritten in place, and then the
-                // record's `row_count` is stale. A sparse dump reuses a block's
-                // chunk id and grows the file from 100 to 200 rows, so treating
-                // "the id is listed" as "the record is current" left the catalog
-                // describing half the rows. Write when anything differs.
+                // record's `row_count` is stale. Write when anything differs.
                 if existing.get(&(chunk.chunk_id as u64)) == Some(&chunk.row_count) {
                     continue;
                 }
@@ -4114,10 +4818,39 @@ impl Engine {
                 }
             }
         }
-        // Install mapped readers only after every chunk record has landed in the
-        // catalog. A failed record append leaves the current flat/pending reader
-        // searchable instead of exposing a mapped snapshot the catalog lost.
-        for (key, index_id, segment, paths) in bmp_remap_requests {
+        Ok(())
+    }
+
+    fn read_published_chunk_counts(
+        &self,
+        set: &SegmentSet,
+        index: &IndexSegment,
+    ) -> std::collections::HashMap<u64, u64> {
+        catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &set.db_id,
+            &set.table_id,
+            &index.index_id.to_string(),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(segment, _)| *segment == index.segment_id)
+        .map(|(_, chunks)| {
+            chunks
+                .into_iter()
+                .map(|(id, info)| (id, info.row_count))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Installs mapped BMP readers only after every chunk record has landed in
+    /// the catalog.
+    async fn install_pending_bmp_readers(
+        &self,
+        requests: Vec<(String, u64, u32, Vec<(u32, std::path::PathBuf)>)>,
+    ) {
+        for (key, index_id, segment, paths) in requests {
             let shared = {
                 let tables = self.tables.lock().unwrap();
                 tables
@@ -4144,44 +4877,55 @@ impl Engine {
                         .collect::<Vec<_>>()
                 })
                 .await;
-            if !opened.is_empty() {
-                let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
-                for (first, reader) in opened {
-                    guard.install_mapped_reader(u64::from(segment), first, reader);
-                }
+            if opened.is_empty() {
+                continue;
+            }
+            let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
+            for (first, reader) in opened {
+                guard.install_mapped_reader(u64::from(segment), first, reader);
             }
         }
-        // The replacement is in the catalog now, so the snapshots it supersedes can
-        // leave the segment's list: `Cleanup` deletes their bytes once no reader
-        // holds them (`reclaim_deprecated_chunks`). One live chunk per segment is
-        // then the invariant, which is why `merge_optimizable_indexes` needs no
-        // SPANN branch - there is never a second chunk to fold.
-        for (index_name, segment, superseded, ts) in spann_superseded {
+    }
+
+    fn retire_superseded_spann_chunks(
+        &self,
+        table: &str,
+        superseded: Vec<(String, u32, Vec<u32>, u64)>,
+    ) {
+        // The replacement is in the catalog now, so the snapshots it supersedes
+        // can leave the segment's list: `Cleanup` deletes their bytes once no
+        // reader holds them (`reclaim_deprecated_chunks`).
+        for (index_name, segment, superseded, ts) in superseded {
             let _ = self.deprecate_chunks(table, &index_name, segment, &superseded, ts);
         }
-        // The published chunks cover the rows the mem index was holding, and they
-        // are the segment's tree now: the heap copy is exactly what a dump exists
-        // to retire, so the handle is swapped for the mapped form here rather than
-        // on the next query (`docs/SPANN_DESIGN.md` §6.4 - a checkpoint is where
-        // the memory form hands over to the file form, as it is for HNSW).
+    }
+
+    fn install_spann_chains(
+        &self,
+        table: &str,
+        chains: Vec<(u64, u32, Arc<crate::spann_mem::FileChain>)>,
+    ) {
+        if chains.is_empty() {
+            return;
+        }
         let mut spann_removed_heap = false;
-        if !spann_install.is_empty() {
+        {
             let key = self.table_key(table);
             let mut tables = self.tables.lock().unwrap();
             if let Some(entry) = tables.get_mut(&key) {
-                for (id, segment, chain) in std::mem::take(&mut spann_install) {
+                for (id, segment, chain) in chains {
                     let Some(handle) = entry.spann.get(&id).cloned() else {
-                        // Nothing mapped: the next query loads from the catalog,
-                        // which already lists this chunk.
+                        // Nothing mapped: the next query loads from the
+                        // catalog, which already lists this chunk.
                         continue;
                     };
                     let crate::spann_mem::SpannHandle::File(chains) = handle.as_ref() else {
-                        // A heap tree cannot answer for the chain the checkpoint
-                        // just installed, and the tail rows it retired are no
-                        // longer in the tail either. Drop the stale handle so
-                        // the next query reloads the mapped chain from the
-                        // catalog (which already lists this chunk) instead of
-                        // answering short from the old heap snapshot.
+                        // A heap tree cannot answer for the chain the
+                        // checkpoint just installed, and the tail rows it
+                        // retired are no longer in the tail either. Drop the
+                        // stale handle so the next query reloads the mapped
+                        // chain from the catalog instead of answering short
+                        // from the old heap snapshot.
                         entry.spann.remove(&id);
                         spann_removed_heap = true;
                         continue;
@@ -4194,38 +4938,40 @@ impl Engine {
                         Some(at) => chains[at] = chain,
                         None => chains.push(chain),
                     }
-                    entry.spann.insert(
-                        id,
-                        std::sync::Arc::new(crate::spann_mem::SpannHandle::File(chains)),
-                    );
+                    entry
+                        .spann
+                        .insert(id, Arc::new(crate::spann_mem::SpannHandle::File(chains)));
                 }
             }
         }
         if spann_removed_heap {
             self.refresh_memindex_charge(table);
         }
-        if !spann_ready.is_empty() {
-            let key = self.table_key(table);
-            let mut ready = spann_ready;
-            ready.sort_unstable();
-            ready.dedup();
-            for id in ready {
-                if self.spann_lazy_load(table, id).await.is_some() {
-                    continue;
-                }
-                // Nothing to map (every record of this pass failed to land): a
-                // heap tree that no longer covers its segment would answer a
-                // stale top-k, so it goes and the coverage check falls back to
-                // the exact scan.
-                let mut tables = self.tables.lock().unwrap();
-                if let Some(entry) = tables.get_mut(&key) {
-                    entry.spann.remove(&id);
-                }
-                drop(tables);
-                self.refresh_memindex_charge(table);
-            }
+    }
+
+    async fn finish_spann_ready(&self, table: &str, ready: Vec<u64>) {
+        if ready.is_empty() {
+            return;
         }
-        Ok(())
+        let key = self.table_key(table);
+        let mut ready = ready;
+        ready.sort_unstable();
+        ready.dedup();
+        for id in ready {
+            if self.spann_lazy_load(table, id).await.is_some() {
+                continue;
+            }
+            // Nothing to map (every record of this pass failed to land): a
+            // heap tree that no longer covers its segment would answer a stale
+            // top-k, so it goes and the coverage check falls back to the exact
+            // scan.
+            let mut tables = self.tables.lock().unwrap();
+            if let Some(entry) = tables.get_mut(&key) {
+                entry.spann.remove(&id);
+            }
+            drop(tables);
+            self.refresh_memindex_charge(table);
+        }
     }
 
     pub(crate) fn sparse_rows_by_block(
@@ -4528,334 +5274,390 @@ impl Engine {
         if appends.is_empty() && deletes.is_empty() && patches.is_empty() {
             return Ok(());
         }
-        let mut order: Vec<String> = Vec::new();
-        let mut rows: std::collections::HashMap<String, Vec<(usize, Vec<Value>)>> =
-            Default::default();
-        // Keep physical row order for the journal. COPY can put a later
-        // segment on disk while earlier INSERTs still live only in the WAL.
-        let mut recovered_batches: std::collections::HashMap<String, Vec<(usize, u64, u64)>> =
-            Default::default();
-        let mut on_disk_by_table: std::collections::HashMap<
-            String,
-            std::collections::HashSet<usize>,
-        > = Default::default();
-        // The schema each table went through, read once per table from the
-        // catalog (see `Catalog::column_timeline`).
-        let mut timelines: std::collections::HashMap<String, Vec<(u64, Vec<u64>)>> =
-            Default::default();
+        let mut state = ReplayState::default();
         for append in &appends {
-            let table = self.qualified_table(&append.table);
-            // The frame names the table **id** it was written for. A snapshot
-            // restore re-creates the table under a new id (and a dropped name
-            // can come back the same way), so rows of a frame that names an
-            // older id belong to a table that no longer exists - replaying them
-            // appended the pre-restore rows on top of the restored ones.
-            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-                continue;
-            };
-            if append.table_id != u64::MAX && append.table_id != meta.id {
-                continue;
-            }
-            // The ids the frame's cells belong to, and the ones the buffer
-            // is positional against.
-            let mut current_ids = meta.ids.clone();
-            current_ids.sort_unstable();
-            let timeline = timelines.entry(table.clone()).or_insert_with(|| {
-                self.storage
-                    .catalog
-                    .column_timeline(&table)
-                    .unwrap_or_default()
-            });
-            let frame_ids = ids_at(timeline, append.commit_ts, &current_ids);
-            let types = meta.types.clone();
-            // A row the block files already hold is not re-appended: the frame
-            // may describe a commit that reached the blocks before the crash
-            // (a DDL rewrite logs its rows and then writes them), and buffering
-            // it again would show the row twice.
-            let on_disk = match on_disk_by_table.entry(table.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let rows = self.read_blocks_including_deleted(&table)?;
-                    entry.insert(rows.into_iter().map(|(seq, _)| seq).collect())
-                }
-            };
-            // The cells are attributed to the ids the frame was written with,
-            // **not** reordered onto the current schema: a cell whose column
-            // was dropped since still belongs to that column, and a checkpoint
-            // bounded before the DROP still has to write it
-            // (`docs/ALTER_CHECKPOINT_RACE.md` §5). Reordering here discarded
-            // it, which is what made a pre-DROP row read a value from the
-            // wrong column once the buffer became columnar.
-            // The frame's schema is resolved **once**: `schema_at` reads the
-            // table, scans its column records and applies the drop markers, so
-            // asking per row * per column turned a 65,536-row append into
-            // 655,360 catalog reconstructions during recovery.
-            let frame_schema = self
-                .storage
-                .catalog
-                .schema_at(&table, append.commit_ts)
-                .ok()
-                .flatten();
-            let frame_types: std::collections::HashMap<u64, String> = frame_schema
-                .as_ref()
-                .map(|m| m.ids.iter().copied().zip(m.types.iter().cloned()).collect())
-                .unwrap_or_default();
-            let live_types: std::collections::HashMap<u64, String> = current_ids
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(at, id)| (id, types.get(at).cloned().unwrap_or_default()))
-                .collect();
-            let mut attributed: Vec<(usize, std::collections::BTreeMap<u64, Value>)> =
-                Vec::with_capacity(append.rows.len());
-            // Typed FLOAT32 replay keeps the existing side-map fast path.
-            let mut typed_vectors: Vec<(u64, usize, Vec<f32>)> = Vec::new();
-            let declared_of = |id: &u64| -> String {
-                frame_types
-                    .get(id)
-                    .cloned()
-                    .or_else(|| live_types.get(id).cloned())
-                    .unwrap_or_default()
-            };
-            match &append.rows {
-                txn::ReplayedRows::Text(rows) => {
-                    for (seq, text) in rows {
-                        if on_disk.contains(&(*seq as usize)) {
-                            continue;
-                        }
-                        let cells = common::row_text::split(text);
-                        let mut placed: std::collections::BTreeMap<u64, Value> = Default::default();
-                        for (at, id) in frame_ids.iter().enumerate() {
-                            let Some(cell) = cells.get(at) else { break };
-                            let declared = declared_of(id);
-                            if let Ok(value) =
-                                self.decode_cell(&table, &[declared], 0, cell.as_ref())
-                            {
-                                placed.insert(*id, value);
-                            }
-                        }
-                        attributed.push((*seq as usize, placed));
-                    }
-                }
-                txn::ReplayedRows::Typed { block, ranges } => {
-                    if let Some(decoded) = storage::wal::block::to_data_block(block) {
-                        let wal_columns = block;
-                        let block = &decoded;
-                        let held = block.row_count();
-                        let columns: Vec<(u64, String, bool)> = frame_ids
-                            .iter()
-                            .enumerate()
-                            .take(block.column_count())
-                            .map(|(at_wal, id)| {
-                                let declared = declared_of(id);
-                                let wal_float32 = matches!(
-                                    wal_columns[at_wal].data_type.type_info,
-                                    storage::wal::ddl_def::TypeInfo::Embedding {
-                                        element_type:
-                                            storage::wal::ddl_def::EmbeddingDataType::Float,
-                                        ..
-                                    }
-                                );
-                                let embedding_float32 =
-                                    crate::blocks::value_shape::embedding_shape(&declared)
-                                        .map(|(_, code)| code == 6)
-                                        .unwrap_or(false)
-                                        && wal_float32;
-                                (*id, declared, embedding_float32)
-                            })
-                            .collect();
-                        let mut row = 0usize;
-                        for (base, count) in ranges {
-                            for offset in 0..*count {
-                                let seq = base + offset;
-                                let at_row = row;
-                                row += 1;
-                                if held > 0 && at_row >= held {
-                                    continue;
-                                }
-                                if on_disk.contains(&(seq as usize)) {
-                                    continue;
-                                }
-                                let mut placed: std::collections::BTreeMap<u64, Value> =
-                                    Default::default();
-                                for (at, (id, declared, embedding_float32)) in
-                                    columns.iter().enumerate()
-                                {
-                                    let cell = block.get_value(at, at_row);
-                                    if *embedding_float32 {
-                                        if let Some(storage::data_block::BlockValue::Embedding(v)) =
-                                            cell
-                                        {
-                                            typed_vectors.push((*id, seq as usize, v));
-                                            placed.insert(*id, Value::Null);
-                                        } else {
-                                            placed.insert(
-                                                *id,
-                                                Self::replay_cell_value(cell, declared),
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                    let value = Self::replay_embedding_cell(
-                                        &wal_columns[at],
-                                        at_row,
-                                        declared,
-                                    )
-                                    .unwrap_or_else(|| Self::replay_cell_value(cell, declared));
-                                    placed.insert(*id, value);
-                                }
-                                attributed.push((seq as usize, placed));
-                            }
-                        }
-                    }
-                }
-            }
-            let Some((first, _)) = attributed.first() else {
-                continue;
-            };
-            recovered_batches.entry(table.clone()).or_default().push((
-                *first,
-                attributed.len() as u64,
-                append.commit_ts,
-            ));
-            // Straight into the columnar buffer, with the attribution the frame
-            // gave: the live schema only supplies the defaults a row's own
-            // schema could not.
-            let live_defaults = self.table_defaults(&table).unwrap_or_default();
-            // recover_mem_index fills the SPANN tail after replay, once the
-            // buffered rows and the persisted chunk coverage are both known.
-            {
-                let mut tables = self.tables.lock().unwrap();
-                let entry = tables.entry(self.table_key(&table)).or_default();
-                entry.buffer_attributed_rows(attributed, &current_ids, &live_defaults);
-                for (column_id, rows) in typed_vectors.into_iter().fold(
-                    std::collections::BTreeMap::new(),
-                    |mut acc, (id, seq, v)| {
-                        acc.entry(id).or_insert_with(Vec::new).push((seq, v));
-                        acc
-                    },
-                ) {
-                    entry.pending_rows.put_vectors(column_id, rows);
-                }
-                entry.pending_bytes = entry.pending_rows.bytes();
-                entry.note_write();
-            }
-            if !rows.contains_key(&table) {
-                order.push(table.clone());
-            }
+            self.replay_one_append(append, &mut state)?;
         }
-        for (table, batches) in recovered_batches {
+        for (table, batches) in std::mem::take(&mut state.recovered_batches) {
             self.load_journals(&table, batches);
         }
         for delete in &deletes {
-            let table = self.qualified_table(&delete.table);
-            // A tombstone for an id the table no longer has (see the append
-            // loop) cannot mark a row of the table that exists now.
-            match self.storage.catalog.get_table_by_name(&table) {
-                Ok(Some(meta)) if delete.table_id == u64::MAX || delete.table_id == meta.id => {}
-                _ => continue,
-            }
-            let ids: Vec<usize> = delete.row_ids.iter().map(|id| *id as usize).collect();
-            self.note_deleted_ids(&table, &ids);
-            self.settle_delete_ts(&table, ids.len(), delete.commit_ts);
-            if !rows.contains_key(&table) {
-                order.push(table.clone());
-            }
-            rows.entry(table).or_default();
+            self.replay_one_delete(delete, &mut state);
         }
-        for table in order {
-            let extra = rows.remove(&table).unwrap_or_default();
+        for table in std::mem::take(&mut state.order) {
+            let extra = state.rows.remove(&table).unwrap_or_default();
             self.refresh_block_mirror_extra(&table, &extra)?;
         }
         for patch in &patches {
-            // An in-place update cell: the frame carries the rewritten row's
-            // typed block and the column ids to take from it. The row is not
-            // appended or deleted; the cell goes to the patch journal at the
-            // frame's commit ts, exactly like the live bottom half does.
-            //
-            // Resolve by stable table identity when the frame carries one: a
-            // table renamed after this frame was written no longer answers to
-            // `patch.table`, and a different table may now own that old name.
-            // Never let the old name redirect the patch to that other table.
-            if patch.table_id == u64::MAX {
-                continue;
-            }
-            let old_name = self.qualified_table(&patch.table);
-            let db = old_name
-                .split_once('.')
-                .map(|(db, _)| db.to_string())
-                .unwrap_or_else(|| self.current_db.lock().unwrap().clone());
-            if self.database_id(&db).to_string() != patch.db_id {
-                continue;
-            }
-            let Some(meta) = self
-                .storage
-                .catalog
-                .tables_of_database(&db)
-                .ok()
-                .and_then(|tables| tables.into_iter().find(|t| t.id == patch.table_id))
-            else {
-                continue;
-            };
-            if meta.id != patch.table_id {
-                continue;
-            }
-            let table = if meta.name.contains('.') {
-                meta.name.clone()
-            } else {
-                format!("{db}.{}", meta.name)
-            };
-            let Some(block) = storage::wal::block::to_data_block(&patch.block) else {
-                continue;
-            };
-            let declared: Vec<String> = patch
-                .columns
-                .iter()
-                .map(|column_id| {
-                    meta.ids
-                        .iter()
-                        .position(|id| id == column_id)
-                        .and_then(|at| meta.types.get(at).cloned())
-                        .unwrap_or_default()
-                })
-                .collect();
-            let mut cells: Vec<(u64, u64, Value)> = Vec::new();
-            for (row_index, row) in patch.row_ids.iter().enumerate() {
-                if row_index >= block.row_count() {
-                    break;
-                }
-                for (col_index, &column_id) in patch.columns.iter().enumerate() {
-                    if col_index >= block.column_count() {
-                        continue;
-                    }
-                    let declared_type = declared.get(col_index).map(String::as_str).unwrap_or("");
-                    let value = patch
-                        .block
-                        .get(col_index)
-                        .and_then(|column| {
-                            Self::replay_embedding_cell(column, row_index, declared_type)
-                        })
-                        .unwrap_or_else(|| {
-                            Self::replay_cell_value(
-                                block.get_value(col_index, row_index),
-                                declared_type,
-                            )
-                        });
-                    cells.push((*row, column_id, value));
-                }
-            }
-            self.note_patched_cells(&table, &cells, patch.commit_ts)?;
-            let mut changed_names: Vec<String> = Vec::new();
-            for &column_id in &patch.columns {
-                if let Some(at) = meta.ids.iter().position(|id| *id == column_id) {
-                    if let Some(name) = meta.columns.get(at) {
-                        changed_names.push(name.clone());
-                    }
-                }
-            }
-            self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
+            self.replay_one_patch(patch)?;
         }
         Ok(())
+    }
+
+    fn replay_one_append(
+        &self,
+        append: &txn::ReplayedAppend,
+        state: &mut ReplayState,
+    ) -> Result<()> {
+        let table = self.qualified_table(&append.table);
+        // The frame names the table **id** it was written for. A snapshot
+        // restore re-creates the table under a new id (and a dropped name can
+        // come back the same way), so rows of a frame that names an older id
+        // belong to a table that no longer exists - replaying them appended the
+        // pre-restore rows on top of the restored ones.
+        let Some(meta) = self.replay_table_meta(&table, append.table_id) else {
+            return Ok(());
+        };
+        // The ids the frame's cells belong to, and the ones the buffer is
+        // positional against.
+        let mut current_ids = meta.ids.clone();
+        current_ids.sort_unstable();
+        let timeline = self.replay_timeline(&table, &mut state.timelines);
+        let frame_ids = ids_at(timeline, append.commit_ts, &current_ids);
+        let types = meta.types.clone();
+        // A row the block files already hold is not re-appended: the frame may
+        // describe a commit that reached the blocks before the crash (a DDL
+        // rewrite logs its rows and then writes them), and buffering it again
+        // would show the row twice.
+        let on_disk = self.replay_on_disk(&table, &mut state.on_disk_by_table)?;
+        // The frame's schema is resolved **once**: `schema_at` reads the table,
+        // scans its column records and applies the drop markers, so asking per
+        // row * per column turned a 65,536-row append into 655,360 catalog
+        // reconstructions during recovery.
+        let frame_schema = self
+            .storage
+            .catalog
+            .schema_at(&table, append.commit_ts)
+            .ok()
+            .flatten();
+        let frame_types: std::collections::HashMap<u64, String> = frame_schema
+            .as_ref()
+            .map(|m| m.ids.iter().copied().zip(m.types.iter().cloned()).collect())
+            .unwrap_or_default();
+        let live_types: std::collections::HashMap<u64, String> = current_ids
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(at, id)| (id, types.get(at).cloned().unwrap_or_default()))
+            .collect();
+        let declared_of = |id: &u64| -> String {
+            frame_types
+                .get(id)
+                .cloned()
+                .or_else(|| live_types.get(id).cloned())
+                .unwrap_or_default()
+        };
+        let mut attributed = match &append.rows {
+            txn::ReplayedRows::Text(rows) => {
+                self.replay_text_rows(&table, &frame_ids, &declared_of, rows, on_disk)
+            }
+            txn::ReplayedRows::Typed { block, ranges } => {
+                self.replay_typed_rows(&frame_ids, &declared_of, block, ranges, on_disk)
+            }
+        };
+        let Some((first, _)) = attributed.rows.first() else {
+            return Ok(());
+        };
+        state
+            .recovered_batches
+            .entry(table.clone())
+            .or_default()
+            .push((*first, attributed.rows.len() as u64, append.commit_ts));
+        // Straight into the columnar buffer, with the attribution the frame
+        // gave: the live schema only supplies the defaults a row's own schema
+        // could not.
+        let live_defaults = self.table_defaults(&table).unwrap_or_default();
+        // recover_mem_index fills the SPANN tail after replay, once the buffered
+        // rows and the persisted chunk coverage are both known.
+        {
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(self.table_key(&table)).or_default();
+            entry.buffer_attributed_rows(
+                std::mem::take(&mut attributed.rows),
+                &current_ids,
+                &live_defaults,
+            );
+            for (column_id, rows) in attributed.typed_vectors.into_iter().fold(
+                std::collections::BTreeMap::new(),
+                |mut acc, (id, seq, v)| {
+                    acc.entry(id).or_insert_with(Vec::new).push((seq, v));
+                    acc
+                },
+            ) {
+                entry.pending_rows.put_vectors(column_id, rows);
+            }
+            entry.pending_bytes = entry.pending_rows.bytes();
+            entry.note_write();
+        }
+        if !state.rows.contains_key(&table) {
+            state.order.push(table.clone());
+        }
+        Ok(())
+    }
+
+    fn replay_table_meta(&self, table: &str, table_id: u64) -> Option<catalog::TableMeta> {
+        let meta = self.storage.catalog.get_table_by_name(table).ok()??;
+        if table_id != u64::MAX && table_id != meta.id {
+            return None;
+        }
+        Some(meta)
+    }
+
+    fn replay_timeline<'a>(
+        &self,
+        table: &str,
+        timelines: &'a mut std::collections::HashMap<String, Vec<(u64, Vec<u64>)>>,
+    ) -> &'a Vec<(u64, Vec<u64>)> {
+        if !timelines.contains_key(table) {
+            let timeline = self
+                .storage
+                .catalog
+                .column_timeline(table)
+                .unwrap_or_default();
+            timelines.insert(table.to_string(), timeline);
+        }
+        timelines.get(table).unwrap()
+    }
+
+    fn replay_on_disk<'a>(
+        &self,
+        table: &str,
+        cache: &'a mut std::collections::HashMap<String, std::collections::HashSet<usize>>,
+    ) -> Result<&'a std::collections::HashSet<usize>> {
+        if !cache.contains_key(table) {
+            let rows = self.read_blocks_including_deleted(table)?;
+            cache.insert(
+                table.to_string(),
+                rows.into_iter().map(|(seq, _)| seq).collect(),
+            );
+        }
+        Ok(cache.get(table).unwrap())
+    }
+
+    fn replay_text_rows<F: Fn(&u64) -> String>(
+        &self,
+        table: &str,
+        frame_ids: &[u64],
+        declared_of: &F,
+        rows: &[(u64, String)],
+        on_disk: &std::collections::HashSet<usize>,
+    ) -> ReplayedAttribution {
+        let mut attributed = ReplayedAttribution::default();
+        for (seq, text) in rows {
+            if on_disk.contains(&(*seq as usize)) {
+                continue;
+            }
+            let cells = common::row_text::split(text);
+            let mut placed: std::collections::BTreeMap<u64, Value> = Default::default();
+            for (at, id) in frame_ids.iter().enumerate() {
+                let Some(cell) = cells.get(at) else { break };
+                let declared = declared_of(id);
+                if let Ok(value) = self.decode_cell(table, &[declared], 0, cell.as_ref()) {
+                    placed.insert(*id, value);
+                }
+            }
+            attributed.rows.push((*seq as usize, placed));
+        }
+        attributed
+    }
+
+    fn replay_typed_rows<F: Fn(&u64) -> String>(
+        &self,
+        frame_ids: &[u64],
+        declared_of: &F,
+        wal_columns: &[storage::wal::block::BlockColumn],
+        ranges: &[(u64, u64)],
+        on_disk: &std::collections::HashSet<usize>,
+    ) -> ReplayedAttribution {
+        let Some(decoded) = storage::wal::block::to_data_block(wal_columns) else {
+            return ReplayedAttribution::default();
+        };
+        let block = &decoded;
+        let held = block.row_count();
+        let columns: Vec<(u64, String, bool)> = frame_ids
+            .iter()
+            .enumerate()
+            .take(block.column_count())
+            .map(|(at_wal, id)| {
+                let declared = declared_of(id);
+                let wal_float32 = matches!(
+                    wal_columns[at_wal].data_type.type_info,
+                    storage::wal::ddl_def::TypeInfo::Embedding {
+                        element_type: storage::wal::ddl_def::EmbeddingDataType::Float,
+                        ..
+                    }
+                );
+                let embedding_float32 = crate::blocks::value_shape::embedding_shape(&declared)
+                    .map(|(_, code)| code == 6)
+                    .unwrap_or(false)
+                    && wal_float32;
+                (*id, declared, embedding_float32)
+            })
+            .collect();
+        let mut attributed = ReplayedAttribution::default();
+        let mut row = 0usize;
+        for (base, count) in ranges {
+            for offset in 0..*count {
+                let seq = base + offset;
+                let at_row = row;
+                row += 1;
+                if held > 0 && at_row >= held {
+                    continue;
+                }
+                if on_disk.contains(&(seq as usize)) {
+                    continue;
+                }
+                let mut placed: std::collections::BTreeMap<u64, Value> = Default::default();
+                for (at, (id, declared, embedding_float32)) in columns.iter().enumerate() {
+                    let cell = block.get_value(at, at_row);
+                    if *embedding_float32 {
+                        if let Some(storage::data_block::BlockValue::Embedding(v)) = cell {
+                            attributed.typed_vectors.push((*id, seq as usize, v));
+                            placed.insert(*id, Value::Null);
+                        } else {
+                            placed.insert(*id, Self::replay_cell_value(cell, declared));
+                        }
+                        continue;
+                    }
+                    let value = Self::replay_embedding_cell(&wal_columns[at], at_row, declared)
+                        .unwrap_or_else(|| Self::replay_cell_value(cell, declared));
+                    placed.insert(*id, value);
+                }
+                attributed.rows.push((seq as usize, placed));
+            }
+        }
+        attributed
+    }
+
+    fn replay_one_delete(&self, delete: &txn::ReplayedDelete, state: &mut ReplayState) {
+        let table = self.qualified_table(&delete.table);
+        // A tombstone for an id the table no longer has (see the append loop)
+        // cannot mark a row of the table that exists now.
+        let Some(meta) = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        if delete.table_id != u64::MAX && delete.table_id != meta.id {
+            return;
+        }
+        let ids: Vec<usize> = delete.row_ids.iter().map(|id| *id as usize).collect();
+        self.note_deleted_ids(&table, &ids);
+        self.settle_delete_ts(&table, ids.len(), delete.commit_ts);
+        if !state.rows.contains_key(&table) {
+            state.order.push(table.clone());
+        }
+        state.rows.entry(table).or_default();
+    }
+
+    fn replay_one_patch(&self, patch: &txn::ReplayedPatch) -> Result<()> {
+        let Some((table, meta)) = self.replay_patch_table(patch) else {
+            return Ok(());
+        };
+        let Some(block) = storage::wal::block::to_data_block(&patch.block) else {
+            return Ok(());
+        };
+        let cells = Self::replay_patch_cells(patch, &meta, &block);
+        self.note_patched_cells(&table, &cells, patch.commit_ts)?;
+        let changed_names = Self::replay_patch_changed_names(&meta, &patch.columns);
+        self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
+        Ok(())
+    }
+
+    fn replay_patch_table(
+        &self,
+        patch: &txn::ReplayedPatch,
+    ) -> Option<(String, catalog::TableMeta)> {
+        // Resolve by stable table identity when the frame carries one: a table
+        // renamed after this frame was written no longer answers to
+        // `patch.table`, and a different table may now own that old name.
+        if patch.table_id == u64::MAX {
+            return None;
+        }
+        let old_name = self.qualified_table(&patch.table);
+        let db = old_name
+            .split_once('.')
+            .map(|(db, _)| db.to_string())
+            .unwrap_or_else(|| self.current_db.lock().unwrap().clone());
+        if self.database_id(&db).to_string() != patch.db_id {
+            return None;
+        }
+        let meta = self
+            .storage
+            .catalog
+            .tables_of_database(&db)
+            .ok()?
+            .into_iter()
+            .find(|t| t.id == patch.table_id)?;
+        if meta.id != patch.table_id {
+            return None;
+        }
+        let table = if meta.name.contains('.') {
+            meta.name.clone()
+        } else {
+            format!("{db}.{}", meta.name)
+        };
+        Some((table, meta))
+    }
+
+    fn replay_patch_cells(
+        patch: &txn::ReplayedPatch,
+        meta: &catalog::TableMeta,
+        block: &storage::data_block::DataBlock,
+    ) -> Vec<(u64, u64, Value)> {
+        let declared: Vec<String> = patch
+            .columns
+            .iter()
+            .map(|column_id| {
+                meta.ids
+                    .iter()
+                    .position(|id| id == column_id)
+                    .and_then(|at| meta.types.get(at).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut cells: Vec<(u64, u64, Value)> = Vec::new();
+        for (row_index, row) in patch.row_ids.iter().enumerate() {
+            if row_index >= block.row_count() {
+                break;
+            }
+            for (col_index, &column_id) in patch.columns.iter().enumerate() {
+                if col_index >= block.column_count() {
+                    continue;
+                }
+                let declared_type = declared.get(col_index).map(String::as_str).unwrap_or("");
+                let value = patch
+                    .block
+                    .get(col_index)
+                    .and_then(|column| {
+                        Self::replay_embedding_cell(column, row_index, declared_type)
+                    })
+                    .unwrap_or_else(|| {
+                        Self::replay_cell_value(
+                            block.get_value(col_index, row_index),
+                            declared_type,
+                        )
+                    });
+                cells.push((*row, column_id, value));
+            }
+        }
+        cells
+    }
+
+    fn replay_patch_changed_names(meta: &catalog::TableMeta, columns: &[u64]) -> Vec<String> {
+        let mut changed_names: Vec<String> = Vec::new();
+        for &column_id in columns {
+            if let Some(at) = meta.ids.iter().position(|id| *id == column_id) {
+                if let Some(name) = meta.columns.get(at) {
+                    changed_names.push(name.clone());
+                }
+            }
+        }
+        changed_names
     }
 
     /// A matching embedding slot from a WAL column's raw bytes, bypassing the
@@ -6627,20 +7429,119 @@ impl Engine {
         // every row. Splitting the body per cell copied the whole block's
         // `[data][bitmap]` once per cell, which made a block read
         // O(rows x block_bytes): 40,000 rows spent 68% of the time in memmove.
-        struct Prepared<'a> {
-            /// Borrowed slices of the block: splitting a body is arithmetic, and
-            /// copying it made a ten-row query allocate and copy every column
-            /// body of every block it touched (~160 KB per query here).
-            body_data: &'a [u8],
-            body_null: &'a [u8],
-            kind: OutlineKind,
-            outline: &'a [u8],
-            shape: Option<(usize, i32)>,
-            layout: ColumnLayout,
-            /// The `PQ`/`IVFPQ` codec for a compact multivector column.
-            pq_codec: Option<storage::definition::multivector::MultiVectorCodec>,
+        let prepared = Self::prepare_decode_columns(
+            ids, type_text, types, columns, wanted, bounded, row_count,
+        )?;
+        // One row buffer for the whole block: a row the predicate rejects never
+        // becomes its own `Vec`, which is what a selective scan spent most of
+        // its time allocating.
+        let mut scratch: Vec<Value> = Vec::with_capacity(types.len());
+        let count = rows_wanted.map_or(row_count, |rows| rows.len().min(row_count));
+        materialization::reserve(count.saturating_mul(size_of::<(usize, Vec<Value>)>()))
+            .map_err(|_| DecodeFailure::Undecodable)?;
+        let mut out = Vec::with_capacity(count);
+        // The slots of this block the index kept, ascending. Row ids inside a
+        // block are consecutive, so a cursor over a sorted list answers "is this
+        // slot wanted" in O(1) amortised - a `HashSet` test per slot hashed
+        // 2048 integers per block, which `perf` showed inside this loop.
+        let wanted_slots: Option<Vec<usize>> = rows_wanted.map(|rows| {
+            let base =
+                ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
+            let mut slots: Vec<usize> = rows
+                .iter()
+                .filter(|seq| **seq >= base && **seq < base + DEFAULT_BLOCK_CAPACITY)
+                .map(|seq| *seq - base)
+                .collect();
+            slots.sort_unstable();
+            slots
+        });
+        // An index answered: only the slots it kept are decoded, so the loop
+        // walks *those* slots instead of the block's whole window.
+        let mut all_at = 0usize;
+        let mut kept_at = 0usize;
+        loop {
+            let Some(row) = Self::next_decode_row(
+                wanted_slots.as_deref(),
+                &mut kept_at,
+                &mut all_at,
+                row_count,
+            ) else {
+                break;
+            };
+            let seq = ((id.segment_id as usize) << 32)
+                | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + row);
+            if bounded {
+                materialization::reserve(types.len().saturating_mul(64))
+                    .map_err(|_| DecodeFailure::Undecodable)?;
+            }
+            scratch.clear();
+            let cells = &mut scratch;
+            for (col, column_type) in types.iter().enumerate() {
+                let Some(column) = prepared[col].as_ref() else {
+                    cells.push(Value::Null);
+                    continue;
+                };
+                let column_id = ids.get(col).copied().unwrap_or(col as u64);
+                // Apply a visible in-place update before the stored-cell
+                // decode, including the bounded VARCHAR fast path below.
+                if let Some(value) = Self::patched_cell_value(
+                    patch,
+                    patched_cols.as_ref(),
+                    col,
+                    column_id,
+                    seq,
+                    &type_text[col],
+                    *column_type,
+                    column,
+                    bounded,
+                )? {
+                    cells.push(value);
+                    continue;
+                }
+                if let Some(value) =
+                    Self::reserve_and_fast_text_cell(column, *column_type, row, bounded)?
+                {
+                    cells.push(value);
+                    continue;
+                }
+                let codebook = codebooks.get(col).and_then(|c| c.as_deref());
+                let value = Self::decode_stored_cell(
+                    column,
+                    &type_text[col],
+                    *column_type,
+                    row,
+                    column.outline,
+                    codebook,
+                )?;
+                cells.push(value);
+            }
+            match keep {
+                Some(keep) => {
+                    if keep(cells) {
+                        out.push((seq, cells.clone()));
+                    }
+                }
+                // No predicate: the row takes its buffer with it, which is the
+                // one allocation a scanned row always paid.
+                None => {
+                    out.push((seq, std::mem::take(&mut scratch)));
+                    scratch = Vec::with_capacity(types.len());
+                }
+            }
         }
-        let mut prepared: Vec<Option<Prepared>> = Vec::with_capacity(types.len());
+        Ok(out)
+    }
+
+    fn prepare_decode_columns<'a>(
+        ids: &[u64],
+        type_text: &[String],
+        types: &[i32],
+        columns: &'a dyn BlockColumns,
+        wanted: Option<&[usize]>,
+        bounded: bool,
+        row_count: usize,
+    ) -> std::result::Result<Vec<Option<DecodeColumn<'a>>>, DecodeFailure> {
+        let mut prepared: Vec<Option<DecodeColumn<'a>>> = Vec::with_capacity(types.len());
         for (col, column_type) in types.iter().enumerate() {
             if let Some(wanted) = wanted {
                 if !wanted.contains(&col) {
@@ -6668,7 +7569,7 @@ impl Engine {
             } else {
                 None
             };
-            prepared.push(Some(Prepared {
+            prepared.push(Some(DecodeColumn {
                 body_data,
                 body_null,
                 kind,
@@ -6678,321 +7579,295 @@ impl Engine {
                 pq_codec,
             }));
         }
-        // One row buffer for the whole block: a row the predicate rejects never
-        // becomes its own `Vec`, which is what a selective scan spent most of
-        // its time allocating.
-        let mut scratch: Vec<Value> = Vec::with_capacity(types.len());
-        let count = rows_wanted.map_or(row_count, |rows| rows.len().min(row_count));
-        materialization::reserve(count.saturating_mul(size_of::<(usize, Vec<Value>)>()))
-            .map_err(|_| DecodeFailure::Undecodable)?;
-        let mut out = Vec::with_capacity(count);
-        // The slots of this block the index kept, ascending. Row ids inside a
-        // block are consecutive, so a cursor over a sorted list answers "is this
-        // slot wanted" in O(1) amortised - a `HashSet` test per slot hashed
-        // 2048 integers per block, which `perf` showed inside this loop.
-        let wanted_slots: Option<Vec<usize>> = rows_wanted.map(|rows| {
-            let base =
-                ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
-            let mut slots: Vec<usize> = rows
-                .iter()
-                .filter(|seq| **seq >= base && **seq < base + DEFAULT_BLOCK_CAPACITY)
-                .map(|seq| *seq - base)
-                .collect();
-            slots.sort_unstable();
-            slots
-        });
-        // An index answered: only the slots it kept are decoded, so the loop
-        // walks *those* slots instead of the block's whole window. Scanning
-        // `0..row_count` and testing each slot cost a point read 8192
-        // iterations to decode one row (~8 us per row on an index scan).
-        let mut all_at = 0usize;
-        let mut kept_at = 0usize;
-        loop {
-            let row = match &wanted_slots {
-                Some(slots) => {
-                    // The index may name a row this block does not hold: a row
-                    // committed after the block was written lives in the append
-                    // buffer, and a recovered engine merges it from there. Slots
-                    // are sorted ascending, so the first one at or past the
-                    // block's row count ends the walk -- decoding it anyway read
-                    // past the column bodies and produced zeroed values (a
-                    // recovered row came back as `c1 = 0`).
-                    let mut found = None;
-                    while let Some(slot) = slots.get(kept_at) {
-                        kept_at += 1;
-                        if *slot < row_count {
-                            found = Some(*slot);
-                            break;
-                        }
-                    }
-                    match found {
-                        Some(slot) => slot,
-                        None => break,
-                    }
+        Ok(prepared)
+    }
+
+    fn next_decode_row(
+        wanted_slots: Option<&[usize]>,
+        kept_at: &mut usize,
+        all_at: &mut usize,
+        row_count: usize,
+    ) -> Option<usize> {
+        if let Some(slots) = wanted_slots {
+            // The index may name a row this block does not hold: a row
+            // committed after the block was written lives in the append
+            // buffer, and a recovered engine merges it from there. Slots are
+            // sorted ascending, so the first one at or past the block's row
+            // count ends the walk -- decoding it anyway read past the column
+            // bodies and produced zeroed values (a recovered row came back as
+            // `c1 = 0`).
+            while let Some(slot) = slots.get(*kept_at) {
+                *kept_at += 1;
+                if *slot < row_count {
+                    return Some(*slot);
                 }
-                None => {
-                    if all_at >= row_count {
-                        break;
-                    }
-                    all_at += 1;
-                    all_at - 1
-                }
-            };
-            let seq = ((id.segment_id as usize) << 32)
-                | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + row);
-            if bounded {
-                materialization::reserve(types.len().saturating_mul(64))
+            }
+            return None;
+        }
+        if *all_at >= row_count {
+            return None;
+        }
+        *all_at += 1;
+        Some(*all_at - 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn patched_cell_value<'a>(
+        patch: Option<PatchRead<'a>>,
+        patched_cols: Option<&Vec<bool>>,
+        col: usize,
+        column_id: u64,
+        seq: usize,
+        type_text_col: &str,
+        column_type: i32,
+        column: &DecodeColumn<'_>,
+        bounded: bool,
+    ) -> std::result::Result<Option<Value>, DecodeFailure> {
+        if !patched_cols.is_some_and(|cols| cols[col]) {
+            return Ok(None);
+        }
+        let Some(value) = patch.and_then(|p| p.get(seq as u64, column_id)) else {
+            return Ok(None);
+        };
+        if let Some((dim, elem)) = column.shape {
+            return Self::patched_embedding_cell(
+                value,
+                dim,
+                elem,
+                type_text_col,
+                column_type,
+                bounded,
+            )
+            .map(Some);
+        }
+        Self::charge_patched_cell_bytes(value, column_type, bounded)?;
+        Ok(Some(value.clone()))
+    }
+
+    fn charge_patched_cell_bytes(
+        value: &Value,
+        column_type: i32,
+        bounded: bool,
+    ) -> std::result::Result<(), DecodeFailure> {
+        if !bounded {
+            return Ok(());
+        }
+        match value {
+            Value::Str(text) => {
+                let factor = if column_type == 22 { 64 } else { 2 };
+                materialization::reserve(text.len().saturating_mul(factor))
                     .map_err(|_| DecodeFailure::Undecodable)?;
             }
-            scratch.clear();
-            let cells = &mut scratch;
-            for (col, column_type) in types.iter().enumerate() {
-                let Some(column) = prepared[col].as_ref() else {
-                    cells.push(Value::Null);
-                    continue;
-                };
-                let column_id = ids.get(col).copied().unwrap_or(col as u64);
-                // Apply a visible in-place update before the stored-cell
-                // decode, including the bounded VARCHAR fast path below: that
-                // path returns early and would otherwise show the old text (or
-                // miss a patch that replaces non-null text with NULL).
-                if patched_cols.as_ref().is_some_and(|cols| cols[col]) {
-                    if let Some(value) = patch.and_then(|p| p.get(seq as u64, column_id)) {
-                        let owned;
-                        let value = if let Some((dim, elem)) = column.shape {
-                            match value {
-                                Value::Null => value,
-                                Value::Embedding { .. } => {
-                                    if bounded {
-                                        if let Value::Embedding { bytes, .. } = value {
-                                            materialization::reserve(
-                                                bytes.len().saturating_mul(64),
-                                            )
-                                            .map_err(|_| DecodeFailure::Undecodable)?;
-                                        }
-                                    }
-                                    value
-                                }
-                                other => {
-                                    let renders_null = matches!(
-                                        other,
-                                        Value::Str(text) if text.eq_ignore_ascii_case("null")
-                                    );
-                                    if bounded && !renders_null {
-                                        let width =
-                                            storage::definition::format::embedding_size(elem, dim);
-                                        materialization::reserve(width.saturating_mul(64))
-                                            .map_err(|_| DecodeFailure::Undecodable)?;
-                                    }
-                                    let rendered;
-                                    let text = match other {
-                                        Value::Str(text) => text.as_str(),
-                                        _ => {
-                                            rendered = other.to_slt_string();
-                                            rendered.as_str()
-                                        }
-                                    };
-                                    match encode_value_with_shape(
-                                        &type_text[col],
-                                        Some((dim, elem)),
-                                        *column_type,
-                                        text,
-                                    ) {
-                                        Ok(Some(bytes)) => {
-                                            owned = Value::Embedding {
-                                                dimension: dim,
-                                                element_type: elem,
-                                                bytes,
-                                            };
-                                        }
-                                        Ok(None) => owned = Value::Null,
-                                        Err(_) => {
-                                            owned = Value::Embedding {
-                                                dimension: dim,
-                                                element_type: elem,
-                                                bytes: vec![
-                                                    0u8;
-                                                    storage::definition::format::embedding_size(
-                                                        elem, dim,
-                                                    )
-                                                ],
-                                            };
-                                        }
-                                    }
-                                    &owned
-                                }
-                            }
-                        } else {
-                            if bounded {
-                                match value {
-                                    Value::Str(text) => {
-                                        let factor = if *column_type == 22 { 64 } else { 2 };
-                                        materialization::reserve(text.len().saturating_mul(factor))
-                                            .map_err(|_| DecodeFailure::Undecodable)?;
-                                    }
-                                    Value::Embedding { bytes, .. } => {
-                                        materialization::reserve(bytes.len().saturating_mul(64))
-                                            .map_err(|_| DecodeFailure::Undecodable)?;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            value
-                        };
-                        cells.push(value.clone());
-                        continue;
-                    }
-                }
-                let body_data = column.body_data;
-                let body_null = column.body_null;
-                let outline = column.outline;
-                if bounded
-                    && !(body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0)
-                {
-                    if column.kind == OutlineKind::None
-                        && matches!(column.layout, ColumnLayout::VarLen(16))
-                    {
-                        let bytes = varchar_slot_bytes(body_data, row, outline)
-                            .ok_or(DecodeFailure::Undecodable)?;
-                        let factor = if *column_type == 22 { 64 } else { 2 };
-                        materialization::reserve(bytes.len().saturating_mul(factor))
-                            .map_err(|_| DecodeFailure::Undecodable)?;
-                        if *column_type == 9 {
-                            let text = std::str::from_utf8(bytes)
-                                .map_err(|_| DecodeFailure::Undecodable)?;
-                            cells.push(Value::Str(text.to_owned()));
-                            continue;
-                        }
-                    } else if let (Some(_), ColumnLayout::Fixed(width)) =
-                        (column.shape, column.layout)
-                    {
-                        materialization::reserve(width.saturating_mul(64))
-                            .map_err(|_| DecodeFailure::Undecodable)?;
-                    }
-                }
-                let value =
-                    if body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0 {
-                        Value::Null
-                    } else if let Some((dim, elem)) = column.shape {
-                        // An embedding cell keeps its raw stored bytes all the
-                        // way to the Thrift writer, matching the C++ columnar
-                        // path. Rendering 1024 floats to decimal text here only
-                        // for the server to parse them back was the whole cost
-                        // of returning a vector column.
-                        let width = storage::definition::format::embedding_size(elem, dim);
-                        let at = row * width;
-                        match body_data.get(at..at + width) {
-                            Some(bytes) => Value::Embedding {
-                                dimension: dim,
-                                element_type: elem,
-                                bytes: bytes.to_vec(),
-                            },
-                            None => Value::Null,
-                        }
-                    } else if column.kind == OutlineKind::None {
-                        match column.layout {
-                            ColumnLayout::CompactBit => {
-                                match body_data.get(row / 8).map(|b| b & (1 << (row % 8)) != 0) {
-                                    Some(bit) => Value::Bool(bit),
-                                    None => Value::Null,
-                                }
-                            }
-                            ColumnLayout::Fixed(width) => {
-                                match decode_scalar_value(*column_type, width, body_data, row) {
-                                    Some(value) => value,
-                                    // A fixed layout this decoder does not cover
-                                    // (`DATE`, `TIME`, `DATETIME`): keep the text.
-                                    None => decode_value_shaped(
-                                        &type_text[col],
-                                        *column_type,
-                                        body_data,
-                                        row,
-                                        outline,
-                                        column.shape,
-                                    )
-                                    .map(parse_owned_value)
-                                    .unwrap_or(Value::Null),
-                                }
-                            }
-                            ColumnLayout::VarLen(_) => decoded_text_value(
-                                decode_value_shaped(
-                                    &type_text[col],
-                                    *column_type,
-                                    body_data,
-                                    row,
-                                    outline,
-                                    column.shape,
-                                ),
-                                *column_type,
-                            ),
-                        }
-                    } else {
-                        // Tensor / sparse / array slots point into the column's
-                        // outline; their cells exist only as text.
-                        let text = match column.kind {
-                            OutlineKind::Tensor => {
-                                let at = row * 8;
-                                let slot = body_data.get(at..at + 8).unwrap_or(&[]);
-                                if let Err(error) = check_multivector_codebook(
-                                    &type_text[col],
-                                    column.pq_codec,
-                                    tensor_slot_count(slot),
-                                    codebooks.get(col).and_then(|c| c.as_deref()),
-                                ) {
-                                    return Err(DecodeFailure::Codebook(error));
-                                }
-                                decode_tensor_value(
-                                    &type_text[col],
-                                    slot,
-                                    outline,
-                                    codebooks.get(col).and_then(|c| c.as_deref()),
-                                )
-                            }
-                            OutlineKind::TensorArray => {
-                                let at = row * 8;
-                                decode_tensorarray_value(
-                                    &type_text[col],
-                                    body_data.get(at..at + 8).unwrap_or(&[]),
-                                    outline,
-                                )
-                            }
-                            OutlineKind::Sparse => {
-                                let at = row * 16;
-                                decode_sparse_value(
-                                    &type_text[col],
-                                    body_data.get(at..at + 16).unwrap_or(&[]),
-                                    outline,
-                                )
-                            }
-                            OutlineKind::Array => {
-                                let at = row * 8;
-                                decode_array_value(
-                                    &type_text[col],
-                                    body_data.get(at..at + 8).unwrap_or(&[]),
-                                    outline,
-                                )
-                            }
-                            OutlineKind::None => None,
-                        };
-                        text.map(parse_owned_value).unwrap_or(Value::Null)
-                    };
-                cells.push(value);
+            Value::Embedding { bytes, .. } => {
+                materialization::reserve(bytes.len().saturating_mul(64))
+                    .map_err(|_| DecodeFailure::Undecodable)?;
             }
-            match keep {
-                Some(keep) => {
-                    if keep(cells) {
-                        out.push((seq, cells.clone()));
-                    }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn patched_embedding_cell(
+        value: &Value,
+        dim: usize,
+        elem: i32,
+        type_text_col: &str,
+        column_type: i32,
+        bounded: bool,
+    ) -> std::result::Result<Value, DecodeFailure> {
+        match value {
+            Value::Null => Ok(Value::Null),
+            Value::Embedding { bytes, .. } => {
+                if bounded {
+                    materialization::reserve(bytes.len().saturating_mul(64))
+                        .map_err(|_| DecodeFailure::Undecodable)?;
                 }
-                // No predicate: the row takes its buffer with it, which is the
-                // one allocation a scanned row always paid.
-                None => {
-                    out.push((seq, std::mem::take(&mut scratch)));
-                    scratch = Vec::with_capacity(types.len());
+                Ok(value.clone())
+            }
+            other => {
+                let renders_null =
+                    matches!(other, Value::Str(text) if text.eq_ignore_ascii_case("null"));
+                if bounded && !renders_null {
+                    let width = storage::definition::format::embedding_size(elem, dim);
+                    materialization::reserve(width.saturating_mul(64))
+                        .map_err(|_| DecodeFailure::Undecodable)?;
+                }
+                let rendered;
+                let text = match other {
+                    Value::Str(text) => text.as_str(),
+                    _ => {
+                        rendered = other.to_slt_string();
+                        rendered.as_str()
+                    }
+                };
+                match encode_value_with_shape(type_text_col, Some((dim, elem)), column_type, text) {
+                    Ok(Some(bytes)) => Ok(Value::Embedding {
+                        dimension: dim,
+                        element_type: elem,
+                        bytes,
+                    }),
+                    Ok(None) => Ok(Value::Null),
+                    Err(_) => Ok(Value::Embedding {
+                        dimension: dim,
+                        element_type: elem,
+                        bytes: vec![0u8; storage::definition::format::embedding_size(elem, dim)],
+                    }),
                 }
             }
         }
-        Ok(out)
+    }
+
+    fn reserve_and_fast_text_cell(
+        column: &DecodeColumn<'_>,
+        column_type: i32,
+        row: usize,
+        bounded: bool,
+    ) -> std::result::Result<Option<Value>, DecodeFailure> {
+        if !bounded {
+            return Ok(None);
+        }
+        if column.body_null.len() > row / 8 && column.body_null[row / 8] & (1 << (row % 8)) == 0 {
+            return Ok(None);
+        }
+        if column.kind == OutlineKind::None && matches!(column.layout, ColumnLayout::VarLen(16)) {
+            let bytes = varchar_slot_bytes(column.body_data, row, column.outline)
+                .ok_or(DecodeFailure::Undecodable)?;
+            let factor = if column_type == 22 { 64 } else { 2 };
+            materialization::reserve(bytes.len().saturating_mul(factor))
+                .map_err(|_| DecodeFailure::Undecodable)?;
+            if column_type == 9 {
+                let text = std::str::from_utf8(bytes).map_err(|_| DecodeFailure::Undecodable)?;
+                return Ok(Some(Value::Str(text.to_owned())));
+            }
+            return Ok(None);
+        }
+        if let (Some(_), ColumnLayout::Fixed(width)) = (column.shape, column.layout) {
+            materialization::reserve(width.saturating_mul(64))
+                .map_err(|_| DecodeFailure::Undecodable)?;
+        }
+        Ok(None)
+    }
+
+    fn decode_stored_cell(
+        column: &DecodeColumn<'_>,
+        type_text_col: &str,
+        column_type: i32,
+        row: usize,
+        outline: &[u8],
+        codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    ) -> std::result::Result<Value, DecodeFailure> {
+        if column.body_null.len() > row / 8 && column.body_null[row / 8] & (1 << (row % 8)) == 0 {
+            return Ok(Value::Null);
+        }
+        if let Some((dim, elem)) = column.shape {
+            // An embedding cell keeps its raw stored bytes all the way to the
+            // Thrift writer, matching the C++ columnar path.
+            let width = storage::definition::format::embedding_size(elem, dim);
+            let at = row * width;
+            return Ok(match column.body_data.get(at..at + width) {
+                Some(bytes) => Value::Embedding {
+                    dimension: dim,
+                    element_type: elem,
+                    bytes: bytes.to_vec(),
+                },
+                None => Value::Null,
+            });
+        }
+        if column.kind == OutlineKind::None {
+            return Ok(match column.layout {
+                ColumnLayout::CompactBit => {
+                    match column
+                        .body_data
+                        .get(row / 8)
+                        .map(|b| b & (1 << (row % 8)) != 0)
+                    {
+                        Some(bit) => Value::Bool(bit),
+                        None => Value::Null,
+                    }
+                }
+                ColumnLayout::Fixed(width) => {
+                    match decode_scalar_value(column_type, width, column.body_data, row) {
+                        Some(value) => value,
+                        // A fixed layout this decoder does not cover (`DATE`,
+                        // `TIME`, `DATETIME`): keep the text.
+                        None => decode_value_shaped(
+                            type_text_col,
+                            column_type,
+                            column.body_data,
+                            row,
+                            outline,
+                            column.shape,
+                        )
+                        .map(parse_owned_value)
+                        .unwrap_or(Value::Null),
+                    }
+                }
+                ColumnLayout::VarLen(_) => decoded_text_value(
+                    decode_value_shaped(
+                        type_text_col,
+                        column_type,
+                        column.body_data,
+                        row,
+                        outline,
+                        column.shape,
+                    ),
+                    column_type,
+                ),
+            });
+        }
+        // Tensor / sparse / array slots point into the column's outline; their
+        // cells exist only as text.
+        let text = Self::decode_outline_cell_text(column, type_text_col, row, outline, codebook)?;
+        Ok(text.map(parse_owned_value).unwrap_or(Value::Null))
+    }
+
+    fn decode_outline_cell_text(
+        column: &DecodeColumn<'_>,
+        type_text_col: &str,
+        row: usize,
+        outline: &[u8],
+        codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    ) -> std::result::Result<Option<String>, DecodeFailure> {
+        match column.kind {
+            OutlineKind::Tensor => {
+                let at = row * 8;
+                let slot = column.body_data.get(at..at + 8).unwrap_or(&[]);
+                if let Err(error) = check_multivector_codebook(
+                    type_text_col,
+                    column.pq_codec,
+                    tensor_slot_count(slot),
+                    codebook,
+                ) {
+                    return Err(DecodeFailure::Codebook(error));
+                }
+                Ok(decode_tensor_value(type_text_col, slot, outline, codebook))
+            }
+            OutlineKind::TensorArray => {
+                let at = row * 8;
+                Ok(decode_tensorarray_value(
+                    type_text_col,
+                    column.body_data.get(at..at + 8).unwrap_or(&[]),
+                    outline,
+                ))
+            }
+            OutlineKind::Sparse => {
+                let at = row * 16;
+                Ok(decode_sparse_value(
+                    type_text_col,
+                    column.body_data.get(at..at + 16).unwrap_or(&[]),
+                    outline,
+                ))
+            }
+            OutlineKind::Array => {
+                let at = row * 8;
+                Ok(decode_array_value(
+                    type_text_col,
+                    column.body_data.get(at..at + 8).unwrap_or(&[]),
+                    outline,
+                ))
+            }
+            OutlineKind::None => Ok(None),
+        }
     }
 
     /// The embedding column of `rows_wanted` as `f32`, one block at a time.
@@ -7923,7 +8798,6 @@ impl Engine {
                 return None;
             }
         };
-        let page_full = |rows| page.is_some_and(|page| rows >= page.end);
         let predicate = page.and_then(|page| {
             page.predicate
                 .map(|predicate| (predicate, page.predicate_columns))
@@ -7936,259 +8810,49 @@ impl Engine {
             .collect();
         let mut out_of_order = false;
         let mut last = 0usize;
-        let mut shown_slots: Vec<usize> = Vec::new();
-        for id in &blocks {
-            if page_full(seqs.len()) {
-                break;
-            }
-            if let Some(limit) = limit.as_deref_mut() {
-                limit.charge(0)?;
-            }
-            let patch_guard = patch_handle.read().unwrap();
-            let read_patch =
-                (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-            let Ok(block) = self.block_map(&table, &root, *id) else {
-                // Never answer a partial batch: a bounded scan would under-fill
-                // the page and a mask could silently drop a whole block's rows.
-                return None;
-            };
-            let version = block.version();
-            let row_count: usize = version
-                .created
-                .last()
-                .map(|c| c.cumulative_row_count as usize)
-                .unwrap_or(0);
-            let created_at = Self::created_at(version, read_ts);
-            let seq_base = ((id.segment_id as u64) << 32)
-                | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
-            // A predicate on a fixed-width column is applied here, on the
-            // mapped bytes: decoding every row into `Value`s and comparing
-            // afterwards is what made a filtered scan cost more than an
-            // unfiltered one. A column with committed in-place updates cannot
-            // use the raw bytes (they still hold the pre-update cells): the
-            // filter falls back to the decoded values.
-            let scan = bounds.and_then(|bounds| {
-                let column_id = meta.ids.get(bounds.pos).copied()?;
-                if read_patch.is_some_and(|p| p.has_column(column_id)) {
-                    return None;
-                }
-                Self::column_scan(&block, &meta, &types, bounds)
-            });
-            // The slots this block shows, ascending: one pass over the
-            // version decides them and every column decodes just those.
-            shown_slots.clear();
-            let mut filter_outlines_charged = false;
-            for slot in 0..row_count {
-                if page_full(seqs.len()) {
-                    break;
-                }
-                if Self::slot_visible(version, slot, created_at, read_ts) {
-                    let seq = ((id.segment_id as usize) << 32)
-                        | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + slot);
-                    if dead.contains(seq as u64) {
-                        continue;
-                    }
-                    if let Some(scan) = &scan {
-                        if !scan.matches(slot) {
-                            continue;
-                        }
-                    }
-                    if let Some((predicate, positions)) = predicate {
-                        for &pos in positions {
-                            let mut column = column_buffer(&meta.types[pos]);
-                            match Self::decode_block_column_limited(
-                                &meta.ids,
-                                &meta.types,
-                                &types,
-                                &codebooks,
-                                block.as_ref(),
-                                pos,
-                                &[slot],
-                                &mut column,
-                                limit.as_deref_mut(),
-                                !filter_outlines_charged,
-                                seq_base,
-                                read_patch,
-                            ) {
-                                Ok(Some(())) => {}
-                                Ok(None) => return None,
-                                Err(error) => {
-                                    *codebook_error = Some(error);
-                                    return None;
-                                }
-                            }
-                            filter_row[pos] = column.value_at(0);
-                        }
-                        filter_outlines_charged = true;
-                        if !predicate.eval_predicate(&filter_row) {
-                            continue;
-                        }
-                    }
-                    if let Some(limit) = limit.as_deref_mut() {
-                        limit.charge(32)?;
-                    }
-                    shown_slots.push(slot);
-                    if seq < last {
-                        out_of_order = true;
-                    }
-                    last = seq;
-                    seqs.push(seq);
-                }
-            }
-            for (out, pos) in wanted.iter().enumerate() {
-                match Self::decode_block_column_limited(
-                    &meta.ids,
-                    &meta.types,
-                    &types,
-                    &codebooks,
-                    block.as_ref(),
-                    *pos,
-                    &shown_slots,
-                    &mut data[out],
-                    limit.as_deref_mut(),
-                    !filter_outlines_charged
-                        || predicate.is_none_or(|(_, columns)| !columns.contains(pos)),
-                    seq_base,
-                    read_patch,
-                ) {
-                    Ok(Some(())) => {}
-                    Ok(None) => return None,
-                    Err(error) => {
-                        *codebook_error = Some(error);
-                        return None;
-                    }
-                }
-            }
-        }
+        let ctx = ReadColumnsCtx {
+            table: &table,
+            meta: &meta,
+            types: &types,
+            root: &root,
+            read_ts,
+            dead: &dead,
+            patch_handle: &patch_handle,
+            codebooks: &codebooks,
+            wanted,
+            bounds,
+            predicate,
+            page_end: page.map(|page| page.end),
+        };
+        self.read_columns_blocks(
+            &ctx,
+            &blocks,
+            &mut seqs,
+            &mut data,
+            &mut filter_row,
+            &mut out_of_order,
+            &mut last,
+            &mut limit,
+            codebook_error,
+        )?;
         // Rows a commit appended since the last checkpoint live in the append
         // buffer; they are `Value`s, so they are appended as they are. The
         // buffer is walked in place: copying it first cost a full row copy per
         // scan (20k buffered rows made every query 20 ms slower).
-        let view = self.append_view(&table, read_ts);
-        let order = self.table_schema_ids(&table).unwrap_or_default();
-        let fill = self.fill_values(&table, &order);
-        let declared = self.column_types(&table).unwrap_or_default();
-        let buffered_empty = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .get(&self.table_key(&table))
-                .map(|entry| entry.pending_rows.is_empty())
-                .unwrap_or(true)
-        };
-        if !buffered_empty {
-            let tables = self.tables.lock().unwrap();
-            let entry = tables.get(&self.table_key(&table));
-            for (pending, index) in entry.into_iter().flat_map(|entry| {
-                (0..entry.pending_rows.len()).map(|index| (&entry.pending_rows, index))
-            }) {
-                if page_full(seqs.len()) {
-                    break;
-                }
-                if index % DEFAULT_BLOCK_CAPACITY == 0 {
-                    if let Some(limit) = limit.as_deref_mut() {
-                        limit.charge(0)?;
-                    }
-                }
-                let seq = pending.row_id(index);
-                if dead.contains(seq as u64) {
-                    continue;
-                }
-                if let Some(view) = &view {
-                    if !view.covers(seq, read_ts) {
-                        continue;
-                    }
-                }
-                let cell = |pos: usize, limit: Option<&mut ColumnBudget<'_>>| {
-                    let col_id = order.get(pos).copied();
-                    if let Some(limit) = limit {
-                        if let Some(vector) = col_id.and_then(|id| pending.vector_at(index, id)) {
-                            limit.charge(crate::engine::state::PendingRows::vector_text_bytes(
-                                vector,
-                            ))?;
-                        }
-                    }
-                    let value = col_id
-                        .and_then(|id| {
-                            if let Some(vector) = pending.vector_at(index, id) {
-                                let decl = declared.get(pos).map(String::as_str).unwrap_or("");
-                                return Some(std::borrow::Cow::Owned(
-                                    Self::pending_typed_embedding(decl, vector),
-                                ));
-                            }
-                            let raw = pending.cell(index, id)?;
-                            let converted = declared
-                                .get(pos)
-                                .and_then(|d| Self::pending_embedding_value(d, raw.as_ref()));
-                            Some(match converted {
-                                Some(value) => std::borrow::Cow::Owned(value),
-                                None => raw,
-                            })
-                        })
-                        .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed));
-                    Some(value)
-                };
-                if let Some((predicate, positions)) = predicate {
-                    for &pos in positions {
-                        let value = cell(pos, limit.as_deref_mut())?;
-                        if let Some(limit) = limit.as_deref_mut() {
-                            let bytes = match value.as_deref() {
-                                Some(Value::Str(value)) => value.len().saturating_mul(2),
-                                Some(Value::Embedding { bytes, .. }) => {
-                                    bytes.len().saturating_mul(2)
-                                }
-                                _ => 0,
-                            };
-                            limit.charge(32usize.saturating_add(bytes))?;
-                        }
-                        filter_row[pos] = value
-                            .map(std::borrow::Cow::into_owned)
-                            .unwrap_or(Value::Null);
-                    }
-                    if !predicate.eval_predicate(&filter_row) {
-                        continue;
-                    }
-                }
-                if seq < last {
-                    out_of_order = true;
-                }
-                last = seq;
-                if let Some(limit) = limit.as_deref_mut() {
-                    limit.charge(32)?;
-                }
-                seqs.push(seq);
-                for (out, pos) in wanted.iter().enumerate() {
-                    let value = cell(*pos, limit.as_deref_mut())?;
-                    if let Some(limit) = limit.as_deref_mut() {
-                        let bytes = match value.as_deref() {
-                            Some(Value::Str(value)) => value.len().saturating_mul(2),
-                            Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
-                            _ => 0,
-                        };
-                        limit.charge(32usize.saturating_add(bytes))?;
-                    }
-                    match value {
-                        Some(v) => data[out].push_value(&v),
-                        None => data[out].push_null(),
-                    }
-                }
-            }
-        }
+        self.append_columns_buffered_rows(
+            &ctx,
+            &mut seqs,
+            &mut data,
+            &mut filter_row,
+            &mut out_of_order,
+            &mut last,
+            &mut limit,
+        )?;
         if blocks.is_empty() && seqs.is_empty() && limit.is_none() {
             return None;
         }
         let row_count = seqs.len();
-        if out_of_order && row_count > 0 {
-            let mut order: Vec<usize> = (0..row_count).collect();
-            order.sort_by_key(|i| seqs[*i]);
-            let sorted_seqs: Vec<usize> = order.iter().map(|&i| seqs[i]).collect();
-            seqs = sorted_seqs;
-            for column in &mut data {
-                if let Some(limit) = limit.as_deref_mut() {
-                    limit.charge(column.allocated_bytes())?;
-                }
-                *column = permute_column(column, &order);
-            }
-        }
+        Self::finish_column_order(&mut seqs, &mut data, out_of_order, &mut limit)?;
         Some((
             seqs,
             Batch::new(
@@ -8201,6 +8865,525 @@ impl Engine {
             ),
         ))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn read_columns_blocks(
+        &self,
+        ctx: &ReadColumnsCtx<'_>,
+        blocks: &[BlockId],
+        seqs: &mut Vec<usize>,
+        data: &mut [ColumnData],
+        filter_row: &mut [Value],
+        out_of_order: &mut bool,
+        last: &mut usize,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        codebook_error: &mut Option<Error>,
+    ) -> Option<()> {
+        let mut shown_slots: Vec<usize> = Vec::new();
+        for block_id in blocks {
+            if ctx.page_end.is_some_and(|end| seqs.len() >= end) {
+                break;
+            }
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(0)?;
+            }
+            self.read_columns_one_block(
+                ctx,
+                *block_id,
+                &mut shown_slots,
+                seqs,
+                data,
+                filter_row,
+                out_of_order,
+                last,
+                limit,
+                codebook_error,
+            )?;
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_columns_one_block(
+        &self,
+        ctx: &ReadColumnsCtx<'_>,
+        block_id: BlockId,
+        shown_slots: &mut Vec<usize>,
+        seqs: &mut Vec<usize>,
+        data: &mut [ColumnData],
+        filter_row: &mut [Value],
+        out_of_order: &mut bool,
+        last: &mut usize,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        codebook_error: &mut Option<Error>,
+    ) -> Option<()> {
+        let patch_guard = ctx.patch_handle.read().unwrap();
+        let read_patch =
+            (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, ctx.read_ts));
+        let Ok(block) = self.block_map(ctx.table, ctx.root, block_id) else {
+            // Never answer a partial batch: a bounded scan would under-fill the
+            // page and a mask could silently drop a whole block's rows.
+            return None;
+        };
+        let version = block.version();
+        let row_count: usize = version
+            .created
+            .last()
+            .map(|c| c.cumulative_row_count as usize)
+            .unwrap_or(0);
+        let created_at = Self::created_at(version, ctx.read_ts);
+        let seq_base = ((block_id.segment_id as u64) << 32)
+            | (u64::from(block_id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
+        // A predicate on a fixed-width column is applied here, on the mapped
+        // bytes: decoding every row into `Value`s and comparing afterwards is
+        // what made a filtered scan cost more than an unfiltered one. A column
+        // with committed in-place updates cannot use the raw bytes: the filter
+        // falls back to the decoded values.
+        let scan = ctx.bounds.and_then(|bounds| {
+            let column_id = ctx.meta.ids.get(bounds.pos).copied()?;
+            if read_patch.is_some_and(|p| p.has_column(column_id)) {
+                return None;
+            }
+            Self::column_scan(block.as_ref(), ctx.meta, ctx.types, bounds)
+        });
+        shown_slots.clear();
+        let filter_outlines_charged = Self::collect_block_slots(
+            ctx,
+            block.as_ref(),
+            block_id,
+            version,
+            row_count,
+            created_at,
+            scan.as_ref(),
+            seq_base,
+            seqs,
+            shown_slots,
+            filter_row,
+            out_of_order,
+            last,
+            limit,
+            codebook_error,
+            read_patch,
+        )?;
+        Self::decode_shown_columns(
+            ctx,
+            block.as_ref(),
+            shown_slots,
+            data,
+            filter_outlines_charged,
+            seq_base,
+            read_patch,
+            limit,
+            codebook_error,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_block_slots(
+        ctx: &ReadColumnsCtx<'_>,
+        columns: &dyn BlockColumns,
+        block_id: BlockId,
+        version: &storage::definition::format::BlockVersionFile,
+        row_count: usize,
+        created_at: usize,
+        scan: Option<&ColumnScan<'_>>,
+        seq_base: u64,
+        seqs: &mut Vec<usize>,
+        shown_slots: &mut Vec<usize>,
+        filter_row: &mut [Value],
+        out_of_order: &mut bool,
+        last: &mut usize,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        codebook_error: &mut Option<Error>,
+        read_patch: Option<PatchRead<'_>>,
+    ) -> Option<bool> {
+        let mut filter_outlines_charged = false;
+        for slot in 0..row_count {
+            if ctx.page_end.is_some_and(|end| seqs.len() >= end) {
+                break;
+            }
+            if !Self::slot_visible(version, slot, created_at, ctx.read_ts) {
+                continue;
+            }
+            let seq = ((block_id.segment_id as usize) << 32)
+                | (block_id.block_id as usize * DEFAULT_BLOCK_CAPACITY + slot);
+            if ctx.dead.contains(seq as u64) {
+                continue;
+            }
+            if scan.is_some_and(|scan| !scan.matches(slot)) {
+                continue;
+            }
+            if let Some((_, positions)) = ctx.predicate {
+                if !Self::eval_block_predicate(
+                    ctx,
+                    columns,
+                    positions,
+                    filter_row,
+                    slot,
+                    seq_base,
+                    &mut filter_outlines_charged,
+                    limit,
+                    codebook_error,
+                    read_patch,
+                )? {
+                    continue;
+                }
+            }
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(32)?;
+            }
+            shown_slots.push(slot);
+            if seq < *last {
+                *out_of_order = true;
+            }
+            *last = seq;
+            seqs.push(seq);
+        }
+        Some(filter_outlines_charged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_block_predicate(
+        ctx: &ReadColumnsCtx<'_>,
+        columns: &dyn BlockColumns,
+        positions: &[usize],
+        filter_row: &mut [Value],
+        slot: usize,
+        seq_base: u64,
+        filter_outlines_charged: &mut bool,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        codebook_error: &mut Option<Error>,
+        read_patch: Option<PatchRead<'_>>,
+    ) -> Option<bool> {
+        let Some((predicate, _)) = ctx.predicate else {
+            return Some(true);
+        };
+        for &pos in positions {
+            let mut column = column_buffer(&ctx.meta.types[pos]);
+            match Self::decode_block_column_limited(
+                &ctx.meta.ids,
+                &ctx.meta.types,
+                ctx.types,
+                ctx.codebooks,
+                columns,
+                pos,
+                &[slot],
+                &mut column,
+                limit.as_deref_mut(),
+                !*filter_outlines_charged,
+                seq_base,
+                read_patch,
+            ) {
+                Ok(Some(())) => {}
+                Ok(None) => return None,
+                Err(error) => {
+                    *codebook_error = Some(error);
+                    return None;
+                }
+            }
+            filter_row[pos] = column.value_at(0);
+        }
+        *filter_outlines_charged = true;
+        Some(predicate.eval_predicate(filter_row))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_shown_columns(
+        ctx: &ReadColumnsCtx<'_>,
+        columns: &dyn BlockColumns,
+        shown_slots: &[usize],
+        data: &mut [ColumnData],
+        filter_outlines_charged: bool,
+        seq_base: u64,
+        read_patch: Option<PatchRead<'_>>,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        codebook_error: &mut Option<Error>,
+    ) -> Option<()> {
+        for (out, pos) in ctx.wanted.iter().enumerate() {
+            let charge_outline = !filter_outlines_charged
+                || ctx
+                    .predicate
+                    .is_none_or(|(_, columns)| !columns.contains(pos));
+            match Self::decode_block_column_limited(
+                &ctx.meta.ids,
+                &ctx.meta.types,
+                ctx.types,
+                ctx.codebooks,
+                columns,
+                *pos,
+                shown_slots,
+                &mut data[out],
+                limit.as_deref_mut(),
+                charge_outline,
+                seq_base,
+                read_patch,
+            ) {
+                Ok(Some(())) => {}
+                Ok(None) => return None,
+                Err(error) => {
+                    *codebook_error = Some(error);
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_columns_buffered_rows(
+        &self,
+        ctx: &ReadColumnsCtx<'_>,
+        seqs: &mut Vec<usize>,
+        data: &mut [ColumnData],
+        filter_row: &mut [Value],
+        out_of_order: &mut bool,
+        last: &mut usize,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<()> {
+        let view = self.append_view(ctx.table, ctx.read_ts);
+        let order = self.table_schema_ids(ctx.table).unwrap_or_default();
+        let fill = self.fill_values(ctx.table, &order);
+        let declared = self.column_types(ctx.table).unwrap_or_default();
+        let buffered_empty = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&self.table_key(ctx.table))
+                .map(|entry| entry.pending_rows.is_empty())
+                .unwrap_or(true)
+        };
+        if buffered_empty {
+            return Some(());
+        }
+        let tables = self.tables.lock().unwrap();
+        let entry = tables.get(&self.table_key(ctx.table));
+        for (pending, index) in entry.into_iter().flat_map(|entry| {
+            (0..entry.pending_rows.len()).map(|index| (&entry.pending_rows, index))
+        }) {
+            if ctx.page_end.is_some_and(|end| seqs.len() >= end) {
+                break;
+            }
+            Self::charge_buffered_block_head(limit, index)?;
+            let seq = pending.row_id(index);
+            if !Self::buffered_row_visible(ctx, view.as_ref(), seq) {
+                continue;
+            }
+            Self::process_buffered_row(
+                ctx,
+                pending,
+                index,
+                seq,
+                &order,
+                &fill,
+                &declared,
+                filter_row,
+                data,
+                seqs,
+                out_of_order,
+                last,
+                limit,
+            )?;
+        }
+        Some(())
+    }
+
+    fn charge_buffered_block_head(
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        index: usize,
+    ) -> Option<()> {
+        if index % DEFAULT_BLOCK_CAPACITY != 0 {
+            return Some(());
+        }
+        if let Some(limit) = limit.as_deref_mut() {
+            limit.charge(0)?;
+        }
+        Some(())
+    }
+
+    fn buffered_row_visible(
+        ctx: &ReadColumnsCtx<'_>,
+        view: Option<&AppendView>,
+        seq: usize,
+    ) -> bool {
+        if ctx.dead.contains(seq as u64) {
+            return false;
+        }
+        match view {
+            Some(view) => view.covers(seq, ctx.read_ts),
+            None => true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_buffered_row<'a>(
+        ctx: &ReadColumnsCtx<'_>,
+        pending: &'a crate::engine::state::PendingRows,
+        index: usize,
+        seq: usize,
+        order: &[u64],
+        fill: &'a [Value],
+        declared: &[String],
+        filter_row: &mut [Value],
+        data: &mut [ColumnData],
+        seqs: &mut Vec<usize>,
+        out_of_order: &mut bool,
+        last: &mut usize,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<()> {
+        if let Some((predicate, positions)) = ctx.predicate {
+            if !Self::eval_buffered_predicate(
+                pending, index, positions, order, fill, declared, predicate, filter_row, limit,
+            )? {
+                return Some(());
+            }
+        }
+        if seq < *last {
+            *out_of_order = true;
+        }
+        *last = seq;
+        if let Some(limit) = limit.as_deref_mut() {
+            limit.charge(32)?;
+        }
+        seqs.push(seq);
+        Self::push_buffered_values(
+            pending, index, ctx.wanted, order, fill, declared, data, limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buffered_cell<'a>(
+        pending: &'a crate::engine::state::PendingRows,
+        index: usize,
+        pos: usize,
+        order: &[u64],
+        fill: &'a [Value],
+        declared: &[String],
+        limit: Option<&mut ColumnBudget<'_>>,
+    ) -> Option<Option<std::borrow::Cow<'a, Value>>> {
+        let col_id = order.get(pos).copied();
+        if let Some(limit) = limit {
+            if let Some(vector) = col_id.and_then(|id| pending.vector_at(index, id)) {
+                limit.charge(crate::engine::state::PendingRows::vector_text_bytes(vector))?;
+            }
+        }
+        let value = col_id
+            .and_then(|id| {
+                if let Some(vector) = pending.vector_at(index, id) {
+                    let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                    return Some(std::borrow::Cow::Owned(Engine::pending_typed_embedding(
+                        decl, vector,
+                    )));
+                }
+                let raw = pending.cell(index, id)?;
+                let converted = declared
+                    .get(pos)
+                    .and_then(|d| Engine::pending_embedding_value(d, raw.as_ref()));
+                Some(match converted {
+                    Some(value) => std::borrow::Cow::Owned(value),
+                    None => raw,
+                })
+            })
+            .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed));
+        Some(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_buffered_predicate<'a>(
+        pending: &'a crate::engine::state::PendingRows,
+        index: usize,
+        positions: &[usize],
+        order: &[u64],
+        fill: &'a [Value],
+        declared: &[String],
+        predicate: &Expr,
+        filter_row: &mut [Value],
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<bool> {
+        for &pos in positions {
+            let value = Self::buffered_cell(
+                pending,
+                index,
+                pos,
+                order,
+                fill,
+                declared,
+                limit.as_deref_mut(),
+            )?;
+            if let Some(limit) = limit.as_deref_mut() {
+                let bytes = match value.as_deref() {
+                    Some(Value::Str(value)) => value.len().saturating_mul(2),
+                    Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
+                    _ => 0,
+                };
+                limit.charge(32usize.saturating_add(bytes))?;
+            }
+            filter_row[pos] = value
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or(Value::Null);
+        }
+        Some(predicate.eval_predicate(filter_row))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_buffered_values<'a>(
+        pending: &'a crate::engine::state::PendingRows,
+        index: usize,
+        wanted: &[usize],
+        order: &[u64],
+        fill: &'a [Value],
+        declared: &[String],
+        data: &mut [ColumnData],
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<()> {
+        for (out, pos) in wanted.iter().enumerate() {
+            let value = Self::buffered_cell(
+                pending,
+                index,
+                *pos,
+                order,
+                fill,
+                declared,
+                limit.as_deref_mut(),
+            )?;
+            if let Some(limit) = limit.as_deref_mut() {
+                let bytes = match value.as_deref() {
+                    Some(Value::Str(value)) => value.len().saturating_mul(2),
+                    Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
+                    _ => 0,
+                };
+                limit.charge(32usize.saturating_add(bytes))?;
+            }
+            match value {
+                Some(v) => data[out].push_value(&v),
+                None => data[out].push_null(),
+            }
+        }
+        Some(())
+    }
+
+    fn finish_column_order(
+        seqs: &mut Vec<usize>,
+        data: &mut [ColumnData],
+        out_of_order: bool,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<()> {
+        let row_count = seqs.len();
+        if !out_of_order || row_count == 0 {
+            return Some(());
+        }
+        let mut order: Vec<usize> = (0..row_count).collect();
+        order.sort_by_key(|i| seqs[*i]);
+        let sorted_seqs: Vec<usize> = order.iter().map(|&i| seqs[i]).collect();
+        *seqs = sorted_seqs;
+        for column in data {
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(column.allocated_bytes())?;
+            }
+            *column = permute_column(column, &order);
+        }
+        Some(())
+    }
+
     /// The rows at `rows` only, decoded in rowid order, as typed column
     /// buffers.
     ///
@@ -8499,6 +9682,42 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn limited_column_spec<'a>(
+        ids: &[u64],
+        type_text: &[String],
+        types: &[i32],
+        columns: &'a dyn BlockColumns,
+        pos: usize,
+    ) -> Option<LimitedColumn<'a>> {
+        let column_type = *types.get(pos)?;
+        let column_id = ids.get(pos).copied().unwrap_or(pos as u64);
+        let (raw_body, raw_outline) = columns.column(column_id)?;
+        let layout = layout_of(&type_text[pos], column_type)?;
+        let (data, null_bitmap) =
+            storage::definition::format::split_body_refs(raw_body, DEFAULT_BLOCK_CAPACITY, layout);
+        let kind = outline_kind(&type_text[pos]);
+        let shape = embedding_shape(&type_text[pos]);
+        let pq_codec = if kind == OutlineKind::Tensor {
+            storage::definition::multivector::codec_of_type_text(&type_text[pos])
+                .ok()
+                .filter(|codec| codec.is_pq())
+        } else {
+            None
+        };
+        Some(LimitedColumn {
+            column_type,
+            column_id,
+            raw_outline,
+            data,
+            null_bitmap,
+            layout,
+            kind,
+            shape,
+            pq_codec,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decode_block_column_limited_opt(
         ids: &[u64],
         type_text: &[String],
@@ -8514,264 +9733,339 @@ impl Engine {
         patch: Option<PatchRead<'_>>,
         codebook_error: &mut Option<Error>,
     ) -> Option<()> {
-        let column_type = types.get(pos)?;
-        let column_id = ids.get(pos).copied().unwrap_or(pos as u64);
-        let patch = patch.filter(|p| p.has_column(column_id));
-        let (raw_body, raw_outline) = columns.column(column_id)?;
-        let layout = layout_of(&type_text[pos], *column_type)?;
-        let (data, null_bitmap) =
-            storage::definition::format::split_body_refs(raw_body, DEFAULT_BLOCK_CAPACITY, layout);
-        let kind = outline_kind(&type_text[pos]);
-        let shape = embedding_shape(&type_text[pos]);
-        let pq_codec = if kind == OutlineKind::Tensor {
-            storage::definition::multivector::codec_of_type_text(&type_text[pos])
-                .ok()
-                .filter(|codec| codec.is_pq())
-        } else {
-            None
-        };
-        if charge_outline && kind != OutlineKind::None && !slots.is_empty() {
+        let spec = Self::limited_column_spec(ids, type_text, types, columns, pos)?;
+        let patch = patch.filter(|p| p.has_column(spec.column_id));
+        if charge_outline && spec.kind != OutlineKind::None && !slots.is_empty() {
             if let Some(limit) = limit.as_deref_mut() {
-                limit.charge(raw_outline.len().saturating_mul(64))?;
+                limit.charge(spec.raw_outline.len().saturating_mul(64))?;
             }
         }
+        let type_text_pos = &type_text[pos];
         for row in slots.iter().copied() {
-            if let Some(limit) = limit.as_deref_mut() {
-                limit.charge(32)?;
-            }
-            // A committed in-place update replaces the decoded cell (including
-            // turning a stored value into SQL NULL and back). The loop's
-            // fixed 32-byte charge stays; a variable-length replacement also
-            // charges its payload exactly as a stored VARCHAR/JSON cell does.
-            if let Some(p) = patch {
-                if let Some(value) = p.get(seq_base + row as u64, column_id) {
-                    let owned;
-                    let value = if let Some((dim, elem)) = shape {
-                        match value {
-                            Value::Null => value,
-                            Value::Embedding { .. } => {
-                                if let Some(limit) = limit.as_deref_mut() {
-                                    if let Value::Embedding { bytes, .. } = value {
-                                        limit.charge(bytes.len().saturating_mul(64))?;
-                                    }
-                                }
-                                value
-                            }
-                            other => {
-                                let renders_null = matches!(
-                                    other,
-                                    Value::Str(text) if text.eq_ignore_ascii_case("null")
-                                );
-                                let width = storage::definition::format::embedding_size(elem, dim);
-                                if let Some(limit) = limit.as_deref_mut() {
-                                    if !renders_null {
-                                        limit.charge(width.saturating_mul(64))?;
-                                    }
-                                }
-                                let rendered;
-                                let text = match other {
-                                    Value::Str(text) => text.as_str(),
-                                    _ => {
-                                        rendered = other.to_slt_string();
-                                        rendered.as_str()
-                                    }
-                                };
-                                match encode_value_with_shape(
-                                    &type_text[pos],
-                                    Some((dim, elem)),
-                                    *column_type,
-                                    text,
-                                ) {
-                                    Ok(Some(bytes)) => {
-                                        owned = Value::Embedding {
-                                            dimension: dim,
-                                            element_type: elem,
-                                            bytes,
-                                        };
-                                    }
-                                    Ok(None) => owned = Value::Null,
-                                    Err(_) => {
-                                        owned = Value::Embedding {
-                                            dimension: dim,
-                                            element_type: elem,
-                                            bytes: vec![0u8; width],
-                                        };
-                                    }
-                                }
-                                &owned
-                            }
-                        }
-                    } else {
-                        if let Some(limit) = limit.as_deref_mut() {
-                            match value {
-                                Value::Str(text) => {
-                                    let factor = if *column_type == 22 { 64 } else { 2 };
-                                    limit.charge(text.len().saturating_mul(factor))?;
-                                }
-                                Value::Embedding { bytes, .. } => {
-                                    limit.charge(bytes.len().saturating_mul(64))?;
-                                }
-                                _ => {}
-                            }
-                        }
-                        value
-                    };
-                    out.push_value(value);
-                    continue;
-                }
-            }
-            let null = null_bitmap.len() > row / 8 && null_bitmap[row / 8] & (1 << (row % 8)) == 0;
-            if null {
-                out.push_null();
-                continue;
-            }
-            if let Some(limit) = limit.as_deref_mut() {
-                if matches!(layout, ColumnLayout::VarLen(16)) {
-                    let bytes = varchar_slot_bytes(data, row, raw_outline)?;
-                    let factor = if *column_type == 22 { 64 } else { 2 };
-                    limit.charge(bytes.len().saturating_mul(factor))?;
-                    if *column_type == 9 {
-                        // PostgreSQL derives NULL from the on-disk validity bitmap.
-                        // A valid varchar cell may contain the four bytes "null".
-                        let ColumnData::Utf8 { text, .. } = out else {
-                            return None;
-                        };
-                        text.push(std::str::from_utf8(bytes).ok()?);
-                        out.push_valid(true);
-                        continue;
-                    }
-                } else if shape.is_some() {
-                    if let ColumnLayout::Fixed(width) = layout {
-                        limit.charge(width.saturating_mul(64))?;
-                    }
-                }
-            }
-            if let Some((dim, elem)) = shape {
-                let width = storage::definition::format::embedding_size(elem, dim);
-                let at = row * width;
-                match data.get(at..at + width) {
-                    Some(bytes) => out.push_embedding(dim, elem, bytes),
-                    None => out.push_null(),
-                }
-                continue;
-            }
-            // A tensor / multivector / sparse / array cell is a slot into the
-            // column's outline: the value exists only as text, and `Utf8` is the
-            // buffer its declared type maps to (`column_buffer`). Declining the
-            // column here made a one-column projection of such a table fall back
-            // to the whole operator chain (`try_projection` -> `None`), which is
-            // what the multivector round-trip test catches. The row path decodes
-            // the same slots (`decode_rows_of`), so both agree on the text.
-            if kind != OutlineKind::None {
-                let text = match kind {
-                    OutlineKind::Tensor => {
-                        let at = row * 8;
-                        let slot = data.get(at..at + 8).unwrap_or(&[]);
-                        if let Err(error) = check_multivector_codebook(
-                            &type_text[pos],
-                            pq_codec,
-                            tensor_slot_count(slot),
-                            codebooks.get(pos).and_then(|c| c.as_deref()),
-                        ) {
-                            *codebook_error = Some(error);
-                            return None;
-                        }
-                        decode_tensor_value(
-                            &type_text[pos],
-                            slot,
-                            raw_outline,
-                            codebooks.get(pos).and_then(|c| c.as_deref()),
-                        )
-                    }
-                    OutlineKind::TensorArray => {
-                        let at = row * 8;
-                        decode_tensorarray_value(
-                            &type_text[pos],
-                            data.get(at..at + 8).unwrap_or(&[]),
-                            raw_outline,
-                        )
-                    }
-                    OutlineKind::Sparse => {
-                        let at = row * 16;
-                        decode_sparse_value(
-                            &type_text[pos],
-                            data.get(at..at + 16).unwrap_or(&[]),
-                            raw_outline,
-                        )
-                    }
-                    OutlineKind::Array => {
-                        let at = row * 8;
-                        decode_array_value(
-                            &type_text[pos],
-                            data.get(at..at + 8).unwrap_or(&[]),
-                            raw_outline,
-                        )
-                    }
-                    OutlineKind::None => None,
-                };
-                out.push_value(&text.map(parse_owned_value).unwrap_or(Value::Null));
-                continue;
-            }
-            // A text column is written straight into its buffer: the cell never
-            // becomes a `Value` and, for varchar, never a `String` either.
-            if matches!(out, ColumnData::Utf8 { .. }) {
-                let ColumnData::Utf8 { text, .. } = out else {
-                    unreachable!()
-                };
-                let ok = decode_text_cell(
-                    &type_text[pos],
-                    *column_type,
-                    layout,
-                    data,
-                    row,
-                    raw_outline,
-                    text,
-                )?;
-                // The cell is in the text buffer, so the bitmap owes one bit:
-                // appended here it stays the same length as the buffer, which a
-                // "patch the last bit" call could not guarantee.
-                out.push_valid(ok);
-                continue;
-            }
-            let value = match kind {
-                OutlineKind::None => match layout {
-                    ColumnLayout::CompactBit => data
-                        .get(row / 8)
-                        .map(|b| Value::Bool(b & (1 << (row % 8)) != 0))
-                        .unwrap_or(Value::Null),
-                    ColumnLayout::Fixed(width) => {
-                        match decode_scalar_value(*column_type, width, data, row) {
-                            Some(v) => v,
-                            None => decode_value_shaped(
-                                &type_text[pos],
-                                *column_type,
-                                data,
-                                row,
-                                raw_outline,
-                                shape,
-                            )
-                            .map(parse_owned_value)
-                            .unwrap_or(Value::Null),
-                        }
-                    }
-                    ColumnLayout::VarLen(_) => decoded_text_value(
-                        decode_value_shaped(
-                            &type_text[pos],
-                            *column_type,
-                            data,
-                            row,
-                            raw_outline,
-                            shape,
-                        ),
-                        *column_type,
-                    ),
-                },
-                _ => return None,
-            };
-            out.push_value(&value);
+            Self::decode_limited_slot(
+                &spec,
+                type_text_pos,
+                pos,
+                codebooks,
+                patch,
+                seq_base,
+                row,
+                out,
+                &mut limit,
+                codebook_error,
+            )?;
         }
         Some(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_limited_slot(
+        spec: &LimitedColumn<'_>,
+        type_text_pos: &str,
+        pos: usize,
+        codebooks: &ColumnCodebooks,
+        patch: Option<PatchRead<'_>>,
+        seq_base: u64,
+        row: usize,
+        out: &mut ColumnData,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+        codebook_error: &mut Option<Error>,
+    ) -> Option<()> {
+        if let Some(limit) = limit.as_deref_mut() {
+            limit.charge(32)?;
+        }
+        // A committed in-place update replaces the decoded cell (including
+        // turning a stored value into SQL NULL and back).
+        if let Some(value) =
+            Self::limited_patched_value(spec, type_text_pos, patch, seq_base, row, limit)?
+        {
+            out.push_value(&value);
+            return Some(());
+        }
+        if spec.is_null(row) {
+            out.push_null();
+            return Some(());
+        }
+        if Self::limited_reserve_or_text(spec, row, out, limit)? {
+            return Some(());
+        }
+        if let Some((dim, elem)) = spec.shape {
+            Self::limited_push_embedding(spec, dim, elem, row, out);
+            return Some(());
+        }
+        if spec.kind != OutlineKind::None {
+            let codebook = codebooks.get(pos).and_then(|c| c.as_deref());
+            let text = match Self::limited_outline_text(spec, type_text_pos, row, codebook) {
+                Ok(text) => text,
+                Err(error) => {
+                    *codebook_error = Some(error);
+                    return None;
+                }
+            };
+            out.push_value(&text.map(parse_owned_value).unwrap_or(Value::Null));
+            return Some(());
+        }
+        if matches!(out, ColumnData::Utf8 { .. }) {
+            Self::limited_push_text(spec, type_text_pos, row, out)?;
+            return Some(());
+        }
+        let value = Self::limited_scalar_value(spec, type_text_pos, row)?;
+        out.push_value(&value);
+        Some(())
+    }
+
+    fn limited_push_embedding(
+        spec: &LimitedColumn<'_>,
+        dim: usize,
+        elem: i32,
+        row: usize,
+        out: &mut ColumnData,
+    ) {
+        let width = storage::definition::format::embedding_size(elem, dim);
+        let at = row * width;
+        match spec.data.get(at..at + width) {
+            Some(bytes) => out.push_embedding(dim, elem, bytes),
+            None => out.push_null(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn limited_patched_value(
+        spec: &LimitedColumn<'_>,
+        type_text_pos: &str,
+        patch: Option<PatchRead<'_>>,
+        seq_base: u64,
+        row: usize,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<Option<Value>> {
+        let Some(p) = patch else {
+            return Some(None);
+        };
+        let Some(value) = p.get(seq_base + row as u64, spec.column_id) else {
+            return Some(None);
+        };
+        if let Some((dim, elem)) = spec.shape {
+            return Self::limited_patched_embedding(
+                value,
+                dim,
+                elem,
+                type_text_pos,
+                spec.column_type,
+                limit,
+            )
+            .map(Some);
+        }
+        if let Some(limit) = limit.as_deref_mut() {
+            match value {
+                Value::Str(text) => {
+                    let factor = if spec.column_type == 22 { 64 } else { 2 };
+                    limit.charge(text.len().saturating_mul(factor))?;
+                }
+                Value::Embedding { bytes, .. } => {
+                    limit.charge(bytes.len().saturating_mul(64))?;
+                }
+                _ => {}
+            }
+        }
+        Some(Some(value.clone()))
+    }
+
+    fn limited_patched_embedding(
+        value: &Value,
+        dim: usize,
+        elem: i32,
+        type_text_pos: &str,
+        column_type: i32,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<Value> {
+        match value {
+            Value::Null => Some(Value::Null),
+            Value::Embedding { bytes, .. } => {
+                if let Some(limit) = limit.as_deref_mut() {
+                    limit.charge(bytes.len().saturating_mul(64))?;
+                }
+                Some(value.clone())
+            }
+            other => {
+                let renders_null =
+                    matches!(other, Value::Str(text) if text.eq_ignore_ascii_case("null"));
+                let width = storage::definition::format::embedding_size(elem, dim);
+                if let Some(limit) = limit.as_deref_mut() {
+                    if !renders_null {
+                        limit.charge(width.saturating_mul(64))?;
+                    }
+                }
+                let rendered;
+                let text = match other {
+                    Value::Str(text) => text.as_str(),
+                    _ => {
+                        rendered = other.to_slt_string();
+                        rendered.as_str()
+                    }
+                };
+                match encode_value_with_shape(type_text_pos, Some((dim, elem)), column_type, text) {
+                    Ok(Some(bytes)) => Some(Value::Embedding {
+                        dimension: dim,
+                        element_type: elem,
+                        bytes,
+                    }),
+                    Ok(None) => Some(Value::Null),
+                    Err(_) => Some(Value::Embedding {
+                        dimension: dim,
+                        element_type: elem,
+                        bytes: vec![0u8; width],
+                    }),
+                }
+            }
+        }
+    }
+
+    fn limited_reserve_or_text(
+        spec: &LimitedColumn<'_>,
+        row: usize,
+        out: &mut ColumnData,
+        limit: &mut Option<&mut ColumnBudget<'_>>,
+    ) -> Option<bool> {
+        let Some(limit) = limit.as_deref_mut() else {
+            return Some(false);
+        };
+        if matches!(spec.layout, ColumnLayout::VarLen(16)) {
+            let bytes = varchar_slot_bytes(spec.data, row, spec.raw_outline)?;
+            let factor = if spec.column_type == 22 { 64 } else { 2 };
+            limit.charge(bytes.len().saturating_mul(factor))?;
+            if spec.column_type == 9 {
+                // PostgreSQL derives NULL from the on-disk validity bitmap. A
+                // valid varchar cell may contain the four bytes "null".
+                let ColumnData::Utf8 { text, .. } = out else {
+                    return None;
+                };
+                text.push(std::str::from_utf8(bytes).ok()?);
+                out.push_valid(true);
+                return Some(true);
+            }
+        } else if spec.shape.is_some() && matches!(spec.layout, ColumnLayout::Fixed(_)) {
+            if let ColumnLayout::Fixed(width) = spec.layout {
+                limit.charge(width.saturating_mul(64))?;
+            }
+        }
+        Some(false)
+    }
+
+    fn limited_outline_text(
+        spec: &LimitedColumn<'_>,
+        type_text_pos: &str,
+        row: usize,
+        codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    ) -> Result<Option<String>> {
+        let text = match spec.kind {
+            OutlineKind::Tensor => {
+                let at = row * 8;
+                let slot = spec.data.get(at..at + 8).unwrap_or(&[]);
+                check_multivector_codebook(
+                    type_text_pos,
+                    spec.pq_codec,
+                    tensor_slot_count(slot),
+                    codebook,
+                )?;
+                decode_tensor_value(type_text_pos, slot, spec.raw_outline, codebook)
+            }
+            OutlineKind::TensorArray => {
+                let at = row * 8;
+                decode_tensorarray_value(
+                    type_text_pos,
+                    spec.data.get(at..at + 8).unwrap_or(&[]),
+                    spec.raw_outline,
+                )
+            }
+            OutlineKind::Sparse => {
+                let at = row * 16;
+                decode_sparse_value(
+                    type_text_pos,
+                    spec.data.get(at..at + 16).unwrap_or(&[]),
+                    spec.raw_outline,
+                )
+            }
+            OutlineKind::Array => {
+                let at = row * 8;
+                decode_array_value(
+                    type_text_pos,
+                    spec.data.get(at..at + 8).unwrap_or(&[]),
+                    spec.raw_outline,
+                )
+            }
+            OutlineKind::None => None,
+        };
+        Ok(text)
+    }
+
+    fn limited_push_text(
+        spec: &LimitedColumn<'_>,
+        type_text_pos: &str,
+        row: usize,
+        out: &mut ColumnData,
+    ) -> Option<()> {
+        let ColumnData::Utf8 { text, .. } = out else {
+            unreachable!()
+        };
+        let ok = decode_text_cell(
+            type_text_pos,
+            spec.column_type,
+            spec.layout,
+            spec.data,
+            row,
+            spec.raw_outline,
+            text,
+        )?;
+        // The cell is in the text buffer, so the bitmap owes one bit: appended
+        // here it stays the same length as the buffer, which a "patch the last
+        // bit" call could not guarantee.
+        out.push_valid(ok);
+        Some(())
+    }
+
+    fn limited_scalar_value(
+        spec: &LimitedColumn<'_>,
+        type_text_pos: &str,
+        row: usize,
+    ) -> Option<Value> {
+        match spec.kind {
+            OutlineKind::None => Some(match spec.layout {
+                ColumnLayout::CompactBit => spec
+                    .data
+                    .get(row / 8)
+                    .map(|b| Value::Bool(b & (1 << (row % 8)) != 0))
+                    .unwrap_or(Value::Null),
+                ColumnLayout::Fixed(width) => {
+                    match decode_scalar_value(spec.column_type, width, spec.data, row) {
+                        Some(v) => v,
+                        None => decode_value_shaped(
+                            type_text_pos,
+                            spec.column_type,
+                            spec.data,
+                            row,
+                            spec.raw_outline,
+                            spec.shape,
+                        )
+                        .map(parse_owned_value)
+                        .unwrap_or(Value::Null),
+                    }
+                }
+                ColumnLayout::VarLen(_) => decoded_text_value(
+                    decode_value_shaped(
+                        type_text_pos,
+                        spec.column_type,
+                        spec.data,
+                        row,
+                        spec.raw_outline,
+                        spec.shape,
+                    ),
+                    spec.column_type,
+                ),
+            }),
+            _ => None,
+        }
+    }
+
     /// Every row of the table as the engine works with it: the block files'
     /// cells (decoded by `decode_rows_of_values`) plus the append buffer's,
     /// which are `Value`s already.
@@ -12203,13 +13497,9 @@ impl Engine {
         dir: Option<&std::path::Path>,
         tail: Option<&[(u64, Vec<Vec<f32>>)]>,
     ) -> Result<Option<PlaidChunkBuild>> {
-        let mut total = 0usize;
-        let mut sample: Vec<f32> = Vec::new();
-        let mut sampled = 0usize;
         let sample_limit = (PLAID_TRAIN_SAMPLE_BYTES / (dims * 4)).max(1);
+        let mut sample = PlaidSampleBuilder::new(sample_limit, dims);
         if reuse.is_none() {
-            sample.reserve(sample_limit * dims);
-            let mut rng = 0x9E37_79B9_7F4A_7C15u64;
             // The **tail** is the chunk's corpus when the caller has one: these
             // are exactly the rows this dump is about to write, so walking the
             // column again (`for_each_tensor_doc`) would decode every one of
@@ -12217,267 +13507,159 @@ impl Engine {
             // dump serialises what memory already holds.
             if let Some(docs) = tail {
                 for (_, tokens) in docs {
-                    for token in tokens {
-                        total += 1;
-                        if token.len() != dims {
-                            continue;
-                        }
-                        if sampled < sample_limit {
-                            sample.extend_from_slice(token);
-                            sampled += 1;
-                        } else {
-                            rng ^= rng << 13;
-                            rng ^= rng >> 7;
-                            rng ^= rng << 17;
-                            let at = (rng % total as u64) as usize;
-                            if at < sample_limit {
-                                sample[at * dims..(at + 1) * dims].copy_from_slice(token);
-                            }
-                        }
-                    }
+                    sample.add_tokens(tokens, dims, sample_limit);
                 }
             } else {
                 self.for_each_tensor_doc(table, col, dims, skip, None, &mut |_seq, doc| {
-                    for token in doc {
-                        total += 1;
-                        if token.len() != dims {
-                            continue;
-                        }
-                        if sampled < sample_limit {
-                            sample.extend_from_slice(token);
-                            sampled += 1;
-                        } else {
-                            // Reservoir sampling: a corpus larger than the cap
-                            // trains on a uniform sample of the whole stream, not
-                            // on its first `cap` tokens (a clustered tail would
-                            // then own every centroid).
-                            rng ^= rng << 13;
-                            rng ^= rng >> 7;
-                            rng ^= rng << 17;
-                            let at = (rng % total as u64) as usize;
-                            if at < sample_limit {
-                                sample[at * dims..(at + 1) * dims].copy_from_slice(token);
-                            }
-                        }
-                    }
+                    sample.add_tokens(doc, dims, sample_limit);
                     DocStep::Continue
                 })
                 .await?;
             }
         }
-        let mut index = match reuse {
-            Some(first_chunk) => {
-                let mut index = PlaidIndex::new(
-                    0,
-                    dims as u32,
-                    first_chunk.nbits,
-                    first_chunk.n_centroids(),
-                    first_chunk.is_colbertsar_mode(),
-                )?;
-                index.copy_centroids_from(
-                    first_chunk.centroids_data(),
-                    first_chunk.centroid_norms_neg_half(),
-                    first_chunk.n_centroids(),
-                    first_chunk.quantizer(),
-                    false,
-                )?;
-                index
-            }
-            None => {
-                if total == 0 || sampled == 0 {
-                    return Ok(None);
-                }
-                let mut k = if options.n_centroids == 0 {
-                    PlaidIndex::compute_auto_n_centroids(total as u64)
-                } else {
-                    options.n_centroids
-                };
-                // Mirror `PlaidIndexInMem::BuildIndexFromScratch`: downgrade
-                // below the k-means data bound, keep the multiple-of-8 alignment.
-                while k > 8 && total < 32 * k as usize {
-                    k >>= 1;
-                }
-                k = k.div_ceil(8) * 8;
-                if (k as usize) > total {
-                    return Err(Error::Invalid(format!(
-                        "not enough tensors for a PLAID index on '{table}' column #{col}: {total} < {k}"
-                    )));
-                }
-                let mut index =
-                    PlaidIndex::new(0, dims as u32, options.nbits, k, options.colbertsar)?;
-                index.train(k, &sample, sampled, 4)?;
-                index
-            }
+        let total = sample.total;
+        let sampled = sample.sampled;
+        let Some(index) = Self::plaid_index_for_build(
+            table,
+            col,
+            dims,
+            options,
+            reuse,
+            total,
+            sampled,
+            &sample.sample,
+        )?
+        else {
+            return Ok(None);
         };
         // The sample was the largest transient of pass 1; training is done.
         drop(sample);
-        let batch_bytes = {
-            #[cfg(test)]
-            {
-                let over =
-                    PLAID_BUILD_BATCH_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-                if over == 0 {
-                    PLAID_BUILD_BATCH_BYTES
-                } else {
-                    over
-                }
-            }
-            #[cfg(not(test))]
-            {
-                PLAID_BUILD_BATCH_BYTES
-            }
-        };
-        let batch_limit = (batch_bytes / (dims * 4)).max(1);
-        let mut flat: Vec<f32> = Vec::with_capacity(batch_limit * dims);
-        let mut lens: Vec<u32> = Vec::new();
-        let mut batch_tokens = 0usize;
-        let mut docs = 0u32;
+        let batch_limit = (Self::plaid_batch_bytes() / (dims * 4)).max(1);
         // `PlaidIndexInMem::Update`'s outlier buffer: a document that sits
         // farther from the codec than the codec's own scale is buffered, and the
         // centroid set is expanded only when `PLAID_OUTLIER_BUFFER` of them have
-        // accumulated. Expanding re-encodes nothing - the new ids are appended -
-        // where retraining the codec would invalidate every chunk already
-        // written.
-        let mut outliers: Vec<f32> = match (dir, reuse) {
+        // accumulated.
+        let outliers = match (dir, reuse) {
             (Some(dir), Some(_)) => Self::load_plaid_outliers(dir, dims),
             _ => Vec::new(),
         };
         let threshold_sq = reuse.map_or(0.0, |codec| {
             crate::blocks::index_chunk::plaid_outlier_threshold_sq(codec, dims)
         });
-        // One sample per build, not per batch: the probe is brute force over the
-        // codec (a nearest-centroid scan), and the buffer only needs a hundred
-        // documents to be representative. A per-batch probe would cost more than
-        // the encoding it guards.
-        let mut probed = false;
-        // The row id each document came from, in document order: a chunk file
-        // carries vectors and nothing else, so this list is the only exact
-        // statement of which rows its documents are. `write_plaid_index` saves
-        // it beside the chunk (`rows_{id}.bin`) and a reload uses it instead of
-        // re-deriving the rows from a document count.
-        let mut rows: Vec<u64> = Vec::new();
-        // One batch at a time, so the insert can be handed to the blocking pool
-        // between batches. The callback's job is only to fill the buffers and
-        // answer `Pause` when one is full: the insert itself is a ~149 ms CPU
-        // job (measured, 1024-dim, 8192 tokens) and must not run on a worker -
-        // the pool is sized to the cores, so a parked worker parks a task.
+        let mut builder = PlaidIndexBuilder {
+            engine: self,
+            index: Some(index),
+            dims,
+            reuse_is_some: reuse.is_some(),
+            threshold_sq,
+            flat: Vec::with_capacity(batch_limit * dims),
+            lens: Vec::new(),
+            batch_tokens: 0,
+            docs: 0,
+            // The row id each document came from, in document order: a chunk
+            // file carries vectors and nothing else, so this list is the only
+            // exact statement of which rows its documents are.
+            rows: Vec::new(),
+            // One sample per build, not per batch: the probe is brute force over
+            // the codec, and the buffer only needs a hundred documents to be
+            // representative.
+            probed: false,
+            outliers,
+            batch_limit,
+        };
         match tail {
             // The tail already holds every document this chunk will carry, so
             // there is nothing to walk: fill the same batches out of it.
-            Some(tail_docs) => {
-                for (seq, tokens) in tail_docs {
-                    if tokens.is_empty() {
-                        continue;
-                    }
-                    if batch_tokens > 0 && batch_tokens + tokens.len() > batch_limit {
-                        if !probed && reuse.is_some() {
-                            probed = true;
-                            Self::absorb_plaid_outliers(
-                                &mut index,
-                                &mut outliers,
-                                &flat,
-                                dims,
-                                threshold_sq,
-                            );
-                        }
-                        let (batch_flat, batch_lens) =
-                            (std::mem::take(&mut flat), std::mem::take(&mut lens));
-                        match self.insert_plaid_batch(index, batch_flat, batch_lens).await {
-                            Ok((back, count)) => {
-                                index = back;
-                                docs += count;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        batch_tokens = 0;
-                    }
-                    rows.push(*seq);
-                    for token in tokens {
-                        flat.extend_from_slice(token);
-                    }
-                    lens.push(tokens.len() as u32);
-                    batch_tokens += tokens.len();
-                }
-            }
-            None => {
-                let mut resume: Option<WalkCursor> = None;
-                loop {
-                    let ended = self
-                        .for_each_tensor_doc(table, col, dims, skip, resume, &mut |seq, doc| {
-                            if doc.is_empty() {
-                                return DocStep::Continue;
-                            }
-                            // The fullness test comes before the bookkeeping, so a
-                            // document that does not fit leaves no trace: the walk
-                            // resumes at it and delivers it into the next batch. Doing
-                            // the push first duplicated it on every resume.
-                            if batch_tokens > 0 && batch_tokens + doc.len() > batch_limit {
-                                return DocStep::Pause;
-                            }
-                            rows.push(seq);
-                            for token in doc {
-                                flat.extend_from_slice(token);
-                            }
-                            lens.push(doc.len() as u32);
-                            batch_tokens += doc.len();
-                            DocStep::Continue
-                        })
-                        .await?;
-                    // Insert what the walk accumulated, whether it paused or finished.
-                    if !lens.is_empty() {
-                        if !probed && reuse.is_some() {
-                            probed = true;
-                            Self::absorb_plaid_outliers(
-                                &mut index,
-                                &mut outliers,
-                                &flat,
-                                dims,
-                                threshold_sq,
-                            );
-                        }
-                        let (batch_flat, batch_lens) =
-                            (std::mem::take(&mut flat), std::mem::take(&mut lens));
-                        match self.insert_plaid_batch(index, batch_flat, batch_lens).await {
-                            Ok((back, count)) => {
-                                index = back;
-                                docs += count;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        batch_tokens = 0;
-                    }
-                    match ended {
-                        WalkEnd::Paused(cursor) => {
-                            resume = Some(cursor);
-                        }
-                        WalkEnd::Finished => break,
-                    }
-                }
-            }
+            Some(tail_docs) => builder.run_tail(tail_docs).await?,
+            None => builder.run_walk(table, col, dims, skip).await?,
         }
-        if !lens.is_empty() {
-            if !probed && reuse.is_some() {
-                Self::absorb_plaid_outliers(&mut index, &mut outliers, &flat, dims, threshold_sq);
-            }
-            index.add_multiple_docs_embeddings(&flat, &lens)?;
-            docs += lens.len() as u32;
-        }
-        if docs == 0 {
+        builder.finish_pending()?;
+        if builder.docs == 0 {
             return Ok(None);
         }
         // Whatever did not fill the buffer waits for the next dump.
         if let Some(dir) = dir {
             let dir = dir.to_owned();
+            let outliers = std::mem::take(&mut builder.outliers);
             crate::scheduler::scheduler()
                 .spawn_blocking(move || Self::save_plaid_outliers(&dir, &outliers))
                 .await?;
         }
+        let index = builder.index.take().expect("plaid index");
         Ok(Some((
-            docs,
+            builder.docs,
             index.total_embedding_num() as usize,
             index,
-            rows,
+            builder.rows,
         )))
+    }
+
+    fn plaid_batch_bytes() -> usize {
+        #[cfg(test)]
+        {
+            let over = PLAID_BUILD_BATCH_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            if over == 0 {
+                PLAID_BUILD_BATCH_BYTES
+            } else {
+                over
+            }
+        }
+        #[cfg(not(test))]
+        {
+            PLAID_BUILD_BATCH_BYTES
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plaid_index_for_build(
+        table: &str,
+        col: usize,
+        dims: usize,
+        options: &PlaidOptions,
+        reuse: Option<&PlaidIndex>,
+        total: usize,
+        sampled: usize,
+        sample: &[f32],
+    ) -> Result<Option<PlaidIndex>> {
+        let Some(first_chunk) = reuse else {
+            if total == 0 || sampled == 0 {
+                return Ok(None);
+            }
+            let mut k = if options.n_centroids == 0 {
+                PlaidIndex::compute_auto_n_centroids(total as u64)
+            } else {
+                options.n_centroids
+            };
+            // Mirror `PlaidIndexInMem::BuildIndexFromScratch`: downgrade below
+            // the k-means data bound, keep the multiple-of-8 alignment.
+            while k > 8 && total < 32 * k as usize {
+                k >>= 1;
+            }
+            k = k.div_ceil(8) * 8;
+            if (k as usize) > total {
+                return Err(Error::Invalid(format!(
+                    "not enough tensors for a PLAID index on '{table}' column #{col}: {total} < {k}"
+                )));
+            }
+            let mut index = PlaidIndex::new(0, dims as u32, options.nbits, k, options.colbertsar)?;
+            index.train(k, sample, sampled, 4)?;
+            return Ok(Some(index));
+        };
+        let mut index = PlaidIndex::new(
+            0,
+            dims as u32,
+            first_chunk.nbits,
+            first_chunk.n_centroids(),
+            first_chunk.is_colbertsar_mode(),
+        )?;
+        index.copy_centroids_from(
+            first_chunk.centroids_data(),
+            first_chunk.centroid_norms_neg_half(),
+            first_chunk.n_centroids(),
+            first_chunk.quantizer(),
+            false,
+        )?;
+        Ok(Some(index))
     }
 
     /// Where a chunk's document-to-row list lives, beside the chunk file.
@@ -13161,234 +14343,300 @@ impl Engine {
             if chunks.len() < 2 {
                 continue;
             }
-            let seg_dir = root.join(format!("seg_{segment}"));
-            // Measure every source through the chunk store when a record has
-            // no size; if any size cannot be established skip the merge.
-            let mut chunk_bytes = 0usize;
-            let mut size_ok = true;
-            for (chunk_id, info) in &chunks {
-                let size = if info.index_size > 0 {
-                    info.index_size as usize
-                } else {
-                    let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-                    match storage::chunk_store::chunk_store().open(&path) {
-                        Ok(map) => map.len(),
-                        Err(_) => {
-                            size_ok = false;
-                            break;
-                        }
-                    }
-                };
-                chunk_bytes = chunk_bytes.saturating_add(size);
-            }
-            if !size_ok || chunk_bytes == 0 {
-                continue;
-            }
-            // The merge decodes every chunk's sparse documents and then builds
-            // the new image; a very large segment can transiently need several
-            // times the chunk bytes. Refuse to start when that peak would push
-            // the process past the configured/cgroup ceiling instead of
-            // OOM-killing a production process; the next optimize retries.
-            let configured = self
-                .context
-                .memory_limit
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let cgroup = crate::memory::cgroup_memory_limit_bytes().unwrap_or(0);
-            let limit = match (configured, cgroup) {
-                (0, 0) => 0,
-                (0, c) => c,
-                (s, 0) => s,
-                (s, c) => s.min(c),
-            };
-            if limit > 0 {
-                let needed = chunk_bytes.saturating_mul(6).saturating_add(8 << 20);
-                let rss = crate::engine::state::process_rss_bytes();
-                if rss.saturating_add(needed as u64) > limit.saturating_mul(85) / 100 {
-                    common::log_warn!(
-                        "BMP optimize: skipping merge of {table}.{index_name} segment {segment}: estimated peak {} MiB would exceed memory ceiling (rss {} MiB, limit {} MiB)",
-                        needed / (1 << 20),
-                        rss / (1 << 20),
-                        limit / (1 << 20)
-                    );
-                    continue;
-                }
-            }
-            let dead = self.deleted_set(&table_name);
-            let seg_shift = u64::from(segment) << 32;
-            let mut bytes: Option<Vec<u8>> = None;
-            let mut base_row_id = 0u64;
-            let mut row_count = 0u32;
-            let mut source_failed = false;
-            let mut verified_ids: Vec<u32> = Vec::new();
-            // Fast path: no tombstones and chunks' actual document-id bounds
-            // are disjoint and increasing. Stream rows from each mapped chunk
-            // directly into a lossless encoder without retaining the segment.
-            if chunks.len() >= 2 {
-                let mut sorted: Vec<(u64, &catalog::layout::ChunkInfo)> =
-                    chunks.iter().map(|(id, info)| (*id, info)).collect();
-                sorted.sort_by_key(|(id, info)| (info.base_row_id, *id));
-                let mut readers = Vec::with_capacity(sorted.len());
-                verified_ids.reserve(sorted.len());
-                for (chunk_id, _) in &sorted {
-                    let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-                    match storage::bmp::BmpReader::open(&path, width) {
-                        Ok(reader) => {
-                            readers.push(reader);
-                            verified_ids.push(*chunk_id as u32);
-                        }
-                        Err(_) => {
-                            source_failed = true;
-                            break;
-                        }
-                    }
-                }
-                if !source_failed && readers.len() == chunks.len() {
-                    let mut bounds = Vec::with_capacity(readers.len());
-                    for reader in &readers {
-                        match reader.doc_id_bounds() {
-                            Some(bound) => bounds.push(bound),
-                            None => {
-                                source_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    let disjoint = !source_failed && bounds.windows(2).all(|w| w[0].1 < w[1].0);
-                    if disjoint {
-                        let term_num = readers
-                            .iter()
-                            .map(storage::bmp::BmpReader::term_space)
-                            .max()
-                            .unwrap_or(1)
-                            .max(1);
-                        let mut encoder =
-                            storage::bmp::BmpStreamEncoder::new_lossless(block_size, term_num);
-                        let mut first_row = None;
-                        let mut count = 0u32;
-                        let mut visited_total = 0u64;
-                        let mut expected_total = 0u64;
-                        for reader in &readers {
-                            let before = visited_total;
-                            expected_total =
-                                expected_total.saturating_add(reader.doc_count() as u64);
-                            reader.for_each_sparse_doc(|row, entries| {
-                                visited_total = visited_total.saturating_add(1);
-                                if dead.contains(seg_shift | (row & 0xffff_ffff)) {
-                                    return;
-                                }
-                                if first_row.is_none() {
-                                    first_row = Some(row);
-                                }
-                                encoder.push_doc(row, entries);
-                                count = count.saturating_add(1);
-                            });
-                            if (visited_total - before) != reader.doc_count() as u64 {
-                                source_failed = true;
-                                break;
-                            }
-                        }
-                        if !source_failed
-                            && count > 0
-                            && visited_total == expected_total
-                            && verified_ids.len() == chunks.len()
-                        {
-                            bytes = Some(encoder.finish());
-                            base_row_id = seg_shift | (first_row.unwrap_or(0) & 0xffff_ffff);
-                            row_count = count;
-                        } else if !source_failed {
-                            source_failed = true;
-                        }
-                    }
-                }
-            }
-            if source_failed {
-                continue;
-            }
-            if bytes.is_none() {
-                let mut docs: Vec<storage::bmp::SparseDoc> = Vec::new();
-                let mut readable = 0usize;
-                verified_ids.clear();
-                for (chunk_id, _) in &chunks {
-                    let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-                    let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
-                        source_failed = true;
-                        break;
-                    };
-                    let decoded = reader.decode_sparse_docs();
-                    if decoded.len() != reader.doc_count() {
-                        source_failed = true;
-                        break;
-                    }
-                    readable += 1;
-                    verified_ids.push(*chunk_id as u32);
-                    docs.extend(decoded);
-                }
-                if source_failed || readable != chunks.len() || verified_ids.len() != chunks.len() {
-                    continue;
-                }
-                docs.sort_by_key(|(row_id, _)| *row_id);
-                let mut deduped: Vec<storage::bmp::SparseDoc> = Vec::with_capacity(docs.len());
-                for doc in docs {
-                    match deduped.last_mut() {
-                        Some(last) if last.0 == doc.0 => *last = doc,
-                        _ => deduped.push(doc),
-                    }
-                }
-                let docs: Vec<storage::bmp::SparseDoc> = deduped
-                    .into_iter()
-                    .filter(|(row_id, _)| !dead.contains(seg_shift | (*row_id & 0xffff_ffff)))
-                    .collect();
-                if docs.is_empty() {
-                    continue;
-                }
-                let max_term = docs
-                    .iter()
-                    .flat_map(|(_, entries)| entries.iter().map(|(t, _)| *t + 1))
-                    .max()
-                    .unwrap_or(0)
-                    .max(1) as usize;
-                bytes = Some(storage::bmp::encode_bmp_lossless(
-                    block_size, width, &docs, max_term,
-                ));
-                base_row_id = seg_shift | (docs[0].0 & 0xffff_ffff);
-                row_count = docs.len() as u32;
-            }
-            let Some(bytes) = bytes else {
-                continue;
-            };
-            let next_id = self.storage.catalog.take_next_chunk_id(
-                &set.db_id,
-                &set.table_id,
-                index_id as u64,
-                segment,
-            )?;
-            storage::format::create_dir_all_synced(&seg_dir).map_err(|e| Error::io(&seg_dir, e))?;
-            let path = seg_dir.join(format!("chunk_{next_id}.idx"));
-            storage::format::write_synced(&path, &bytes).map_err(|e| Error::io(&path, e))?;
-            self.record_chunk(
+            let Some(rewrite) = self.merge_bmp_segment(
+                &table_name,
+                index_name,
+                index_id,
                 &set,
-                crate::engine::RecordedChunk {
-                    index_id: index_id as u64,
-                    chunk_id: next_id,
-                    segment,
-                    base_row_id,
-                    row_count: u64::from(row_count),
-                    index_size: bytes.len() as u64,
-                },
-            )?;
-            if verified_ids.len() != chunks.len() {
-                continue;
-            }
-            let deprecate_ids = verified_ids;
-            rewrites.push(ChunkRewrite {
+                &root,
+                width,
+                block_size,
                 segment,
-                chunk_id: next_id,
-                base_row_id,
-                row_count,
-                deprecate_ids,
-            });
+                &chunks,
+            )?
+            else {
+                continue;
+            };
+            rewrites.push(rewrite);
         }
         Ok(rewrites)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_bmp_segment(
+        &self,
+        table_name: &str,
+        index_name: &str,
+        index_id: usize,
+        set: &SegmentSet,
+        root: &std::path::Path,
+        width: storage::bmp::IdxWidth,
+        block_size: usize,
+        segment: u32,
+        chunks: &[(u64, catalog::layout::ChunkInfo)],
+    ) -> Result<Option<ChunkRewrite>> {
+        let seg_dir = root.join(format!("seg_{segment}"));
+        // Measure every source through the chunk store when a record has no
+        // size; if any size cannot be established skip the merge.
+        let Some(chunk_bytes) = Self::bmp_chunk_total_bytes(chunks, &seg_dir) else {
+            return Ok(None);
+        };
+        // The merge decodes every chunk's sparse documents and then builds the
+        // new image; a very large segment can transiently need several times the
+        // chunk bytes. Refuse to start when that peak would push the process
+        // past the configured/cgroup ceiling instead of OOM-killing a production
+        // process; the next optimize retries.
+        if !self.bmp_merge_within_memory_limit(table_name, index_name, segment, chunk_bytes) {
+            return Ok(None);
+        }
+        let dead = self.deleted_set(table_name);
+        let seg_shift = u64::from(segment) << 32;
+        // Fast path: no tombstones and chunks' actual document-id bounds are
+        // disjoint and increasing. Stream rows from each mapped chunk directly
+        // into a lossless encoder without retaining the segment.
+        let merged =
+            match Self::bmp_merge_try_fast(&seg_dir, chunks, width, block_size, seg_shift, &dead) {
+                BmpMergeAttempt::Retry => return Ok(None),
+                BmpMergeAttempt::Done(merged) => merged,
+                BmpMergeAttempt::Fallback => {
+                    let Some(merged) = Self::bmp_merge_fallback(
+                        &seg_dir, chunks, width, block_size, seg_shift, &dead,
+                    ) else {
+                        return Ok(None);
+                    };
+                    merged
+                }
+            };
+        let next_id = self.storage.catalog.take_next_chunk_id(
+            &set.db_id,
+            &set.table_id,
+            index_id as u64,
+            segment,
+        )?;
+        storage::format::create_dir_all_synced(&seg_dir).map_err(|e| Error::io(&seg_dir, e))?;
+        let path = seg_dir.join(format!("chunk_{next_id}.idx"));
+        storage::format::write_synced(&path, &merged.bytes).map_err(|e| Error::io(&path, e))?;
+        self.record_chunk(
+            set,
+            crate::engine::RecordedChunk {
+                index_id: index_id as u64,
+                chunk_id: next_id,
+                segment,
+                base_row_id: merged.base_row_id,
+                row_count: u64::from(merged.row_count),
+                index_size: merged.bytes.len() as u64,
+            },
+        )?;
+        if merged.verified_ids.len() != chunks.len() {
+            return Ok(None);
+        }
+        let deprecate_ids = merged.verified_ids;
+        Ok(Some(ChunkRewrite {
+            segment,
+            chunk_id: next_id,
+            base_row_id: merged.base_row_id,
+            row_count: merged.row_count,
+            deprecate_ids,
+        }))
+    }
+
+    fn bmp_chunk_total_bytes(
+        chunks: &[(u64, catalog::layout::ChunkInfo)],
+        seg_dir: &std::path::Path,
+    ) -> Option<usize> {
+        let mut total = 0usize;
+        for (chunk_id, info) in chunks {
+            let size = if info.index_size > 0 {
+                info.index_size as usize
+            } else {
+                let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+                storage::chunk_store::chunk_store().open(&path).ok()?.len()
+            };
+            total = total.saturating_add(size);
+        }
+        if total == 0 {
+            None
+        } else {
+            Some(total)
+        }
+    }
+
+    fn bmp_merge_within_memory_limit(
+        &self,
+        table: &str,
+        index_name: &str,
+        segment: u32,
+        chunk_bytes: usize,
+    ) -> bool {
+        let configured = self
+            .context
+            .memory_limit
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let cgroup = crate::memory::cgroup_memory_limit_bytes().unwrap_or(0);
+        let limit = match (configured, cgroup) {
+            (0, 0) => 0,
+            (0, c) => c,
+            (s, 0) => s,
+            (s, c) => s.min(c),
+        };
+        if limit == 0 {
+            return true;
+        }
+        let needed = chunk_bytes.saturating_mul(6).saturating_add(8 << 20);
+        let rss = crate::engine::state::process_rss_bytes();
+        if rss.saturating_add(needed as u64) <= limit.saturating_mul(85) / 100 {
+            return true;
+        }
+        common::log_warn!(
+            "BMP optimize: skipping merge of {table}.{index_name} segment {segment}: estimated peak {} MiB would exceed memory ceiling (rss {} MiB, limit {} MiB)",
+            needed / (1 << 20),
+            rss / (1 << 20),
+            limit / (1 << 20)
+        );
+        false
+    }
+
+    fn bmp_merge_try_fast(
+        seg_dir: &std::path::Path,
+        chunks: &[(u64, catalog::layout::ChunkInfo)],
+        width: storage::bmp::IdxWidth,
+        block_size: usize,
+        seg_shift: u64,
+        dead: &common::RowBitmap,
+    ) -> BmpMergeAttempt {
+        let mut sorted: Vec<(u64, &catalog::layout::ChunkInfo)> =
+            chunks.iter().map(|(id, info)| (*id, info)).collect();
+        sorted.sort_by_key(|(id, info)| (info.base_row_id, *id));
+        let mut readers = Vec::with_capacity(sorted.len());
+        let mut verified_ids = Vec::with_capacity(sorted.len());
+        for (chunk_id, _) in &sorted {
+            let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+            let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
+                return BmpMergeAttempt::Retry;
+            };
+            readers.push(reader);
+            verified_ids.push(*chunk_id as u32);
+        }
+        let mut bounds = Vec::with_capacity(readers.len());
+        for reader in &readers {
+            let Some(bound) = reader.doc_id_bounds() else {
+                return BmpMergeAttempt::Retry;
+            };
+            bounds.push(bound);
+        }
+        if !bounds.windows(2).all(|w| w[0].1 < w[1].0) {
+            return BmpMergeAttempt::Fallback;
+        }
+        let term_num = readers
+            .iter()
+            .map(storage::bmp::BmpReader::term_space)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut encoder = storage::bmp::BmpStreamEncoder::new_lossless(block_size, term_num);
+        let mut first_row = None;
+        let mut count = 0u32;
+        let mut visited_total = 0u64;
+        let mut expected_total = 0u64;
+        for reader in &readers {
+            let before = visited_total;
+            expected_total = expected_total.saturating_add(reader.doc_count() as u64);
+            reader.for_each_sparse_doc(|row, entries| {
+                visited_total = visited_total.saturating_add(1);
+                if dead.contains(seg_shift | (row & 0xffff_ffff)) {
+                    return;
+                }
+                if first_row.is_none() {
+                    first_row = Some(row);
+                }
+                encoder.push_doc(row, entries);
+                count = count.saturating_add(1);
+            });
+            if (visited_total - before) != reader.doc_count() as u64 {
+                return BmpMergeAttempt::Retry;
+            }
+        }
+        if count == 0 || visited_total != expected_total || verified_ids.len() != chunks.len() {
+            return BmpMergeAttempt::Retry;
+        }
+        BmpMergeAttempt::Done(BmpMerged {
+            bytes: encoder.finish(),
+            base_row_id: seg_shift | (first_row.unwrap_or(0) & 0xffff_ffff),
+            row_count: count,
+            verified_ids,
+        })
+    }
+
+    fn bmp_merge_fallback(
+        seg_dir: &std::path::Path,
+        chunks: &[(u64, catalog::layout::ChunkInfo)],
+        width: storage::bmp::IdxWidth,
+        block_size: usize,
+        seg_shift: u64,
+        dead: &common::RowBitmap,
+    ) -> Option<BmpMerged> {
+        let (docs, verified_ids) = Self::bmp_decode_merge_docs(seg_dir, chunks, width)?;
+        let docs = Self::bmp_merge_sparse_docs(docs, seg_shift, dead)?;
+        let max_term = docs
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().map(|(t, _)| *t + 1))
+            .max()
+            .unwrap_or(0)
+            .max(1) as usize;
+        let bytes = storage::bmp::encode_bmp_lossless(block_size, width, &docs, max_term);
+        Some(BmpMerged {
+            bytes,
+            base_row_id: seg_shift | (docs[0].0 & 0xffff_ffff),
+            row_count: docs.len() as u32,
+            verified_ids,
+        })
+    }
+
+    fn bmp_decode_merge_docs(
+        seg_dir: &std::path::Path,
+        chunks: &[(u64, catalog::layout::ChunkInfo)],
+        width: storage::bmp::IdxWidth,
+    ) -> Option<(Vec<storage::bmp::SparseDoc>, Vec<u32>)> {
+        let mut docs: Vec<storage::bmp::SparseDoc> = Vec::new();
+        let mut verified_ids = Vec::with_capacity(chunks.len());
+        for (chunk_id, _) in chunks {
+            let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+            let reader = storage::bmp::BmpReader::open(&path, width).ok()?;
+            let decoded = reader.decode_sparse_docs();
+            if decoded.len() != reader.doc_count() {
+                return None;
+            }
+            verified_ids.push(*chunk_id as u32);
+            docs.extend(decoded);
+        }
+        if verified_ids.len() != chunks.len() {
+            return None;
+        }
+        Some((docs, verified_ids))
+    }
+
+    fn bmp_merge_sparse_docs(
+        mut docs: Vec<storage::bmp::SparseDoc>,
+        seg_shift: u64,
+        dead: &common::RowBitmap,
+    ) -> Option<Vec<storage::bmp::SparseDoc>> {
+        docs.sort_by_key(|(row_id, _)| *row_id);
+        let mut deduped: Vec<storage::bmp::SparseDoc> = Vec::with_capacity(docs.len());
+        for doc in docs {
+            match deduped.last_mut() {
+                Some(last) if last.0 == doc.0 => *last = doc,
+                _ => deduped.push(doc),
+            }
+        }
+        let docs: Vec<storage::bmp::SparseDoc> = deduped
+            .into_iter()
+            .filter(|(row_id, _)| !dead.contains(seg_shift | (*row_id & 0xffff_ffff)))
+            .collect();
+        if docs.is_empty() {
+            None
+        } else {
+            Some(docs)
+        }
     }
 
     pub(crate) fn merge_plaid_index_selected(
@@ -13557,10 +14805,7 @@ impl Engine {
         // what this function writes is derived from what is already published.
         // It reads the chunk list, takes the highest `base_row_id + row_count`
         // as a document watermark, and writes the rows past it - none of which
-        // is atomic. `flush_lock` cannot exclude the second dump because every
-        // dump holds its read half, so two dumps that both see the same list
-        // write the same rows into two chunks (measured: 260 rows became 320
-        // documents across three chunks).
+        // is atomic.
         let index_id = self.index_position(&table, index_name)? as u64;
         let meta = self
             .storage
@@ -13583,130 +14828,118 @@ impl Engine {
             .await?;
         let chunks = self.read_plaid_chunks(&table, index_name)?;
         if chunks.is_empty() {
-            let col = self
-                .table_schema(&table)?
-                .iter()
-                .position(|c| c == &mirror.column)
-                .ok_or_else(|| Error::NotFound(format!("column '{}'", mirror.column)))?;
-            let Some((docs_len, count, index, rows)) = self
-                .build_plaid_chunk(
-                    &table,
-                    col,
-                    mirror.dims as usize,
-                    &options,
-                    0,
-                    None,
-                    Some(&mirror.dir),
-                    // A first chunk covers the whole column; the tail holds only
-                    // what was written since the table was created, so there is
-                    // nothing to serialise in its place.
-                    None,
-                )
-                .await?
-            else {
-                return Err(Error::Invalid(format!(
-                    "no tensors to index in '{table}.{}'",
-                    mirror.column
-                )));
-            };
-            // `GetAndSetNextChunkID`, never a literal `chunk_0`: the counter
-            // only moves forward, so an id a merge or `Cleanup` retired never
-            // comes back and two dumps never share a file.
-            let set = self.index_segment_set(&table);
-            let index_id = self.index_position(&table, index_name)? as u64;
-            // **Atomic**: `take_next_chunk_id` bumps the counter under a lock
-            // in the same batch it reads it. A read-then-write derivation handed
-            // two dumps the same id, and the second overwrote the first's
-            // `chunk_{id}.idx` **and** its `rows_{id}.bin`. The first dump's
-            // rows then had no file and no record left; a reload could not name
-            // them, and a self-query for one was answered short - the lane's
-            // `ix_26` miss.
-            let chunk_id =
-                self.storage
-                    .catalog
-                    .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
-            let dir = mirror.dir;
-            let writing = Arc::clone(&publication);
-            let written = crate::scheduler::scheduler()
-                .spawn_blocking(move || {
-                    let _writing = writing;
-                    let path = dir.join(format!("chunk_{chunk_id}.idx"));
-                    let written = Self::write_plaid_chunk_file(&path, &index)?;
-                    Self::write_plaid_chunk_rows(&dir, u64::from(chunk_id), &rows)?;
-                    // The reference reader opens this sidecar alongside the chunk.
-                    let path = dir.join("plaid_centroids.bin");
-                    storage::format::write_synced(&path, &index.save_plaid_centroids())
-                        .map_err(|e| Error::io(path, e))?;
-                    Ok::<_, Error>(written)
-                })
-                .await?;
-            // `row_cnt_` is the **document** count (`ChunkIndexMetaInfo`), which
-            // is what the chunk covers; `count` here is the token total.
-            self.record_chunk(
-                &set,
-                crate::engine::RecordedChunk {
-                    index_id,
-                    chunk_id,
-                    segment: 0,
-                    base_row_id: 0,
-                    row_count: docs_len as u64,
-                    index_size: written,
-                },
-            )?;
-            return Ok(count);
+            return self
+                .write_plaid_first_chunk(&table, index_name, &mirror, &options, &publication)
+                .await;
         }
         // The mirrored rows are the concatenation of the chunks, so a new dump
         // only carries the rows past that watermark.
-        //
-        // The watermark is read off the chunks' **records** (`base_row_id +
-        // row_count`), not deduced from their document counts. Counts alone
-        // cannot tell an incremental chain from an optimize merge -
-        // `plaid_merged_tail` has to guess - and a wrong guess re-copies rows a
-        // chunk already holds: three dumps of one 1645-row table left chunks of
-        // 706 + 939 + 706 documents, so the mirror held 2351 documents for 1645
-        // rows and no reader could ever call it complete, which sent every query
-        // back to rebuilding from the rows.
         let sizes: Vec<(u32, u32)> = chunks
             .iter()
             .map(|c| (c.index.doc_num(), c.index.total_embedding_num()))
             .collect();
-        let (counted, indexed) = plaid_coverage(&sizes);
-        let mut watermark = 0u64;
-        if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) {
-            let index_id = self.index_position(&table, index_name)? as u64;
-            if let Ok(levels) = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &self.database_id_of(&table).to_string(),
-                &meta.id.to_string(),
-                &index_id.to_string(),
-            ) {
-                for (_, entries) in levels {
-                    for (_, info) in entries {
-                        watermark = watermark.max(info.base_row_id + info.row_count);
-                    }
-                }
-            }
-        }
-        if watermark == 0 {
-            // Records written before the base was tracked carry `base_row_id: 0`
-            // on every chunk, so the count-based figure is the only one left.
-            watermark = u64::from(counted);
-        }
-        let watermark = watermark as usize;
-        let col = self
-            .table_schema(&table)?
+        let (_, indexed) = plaid_coverage(&sizes);
+        self.write_plaid_incremental_chunk(
+            &table,
+            index_name,
+            &mirror,
+            &options,
+            &chunks,
+            indexed as usize,
+            &publication,
+        )
+        .await
+    }
+
+    async fn write_plaid_first_chunk(
+        &self,
+        table: &str,
+        index_name: &str,
+        mirror: &PlaidMirror,
+        options: &PlaidOptions,
+        publication: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<usize> {
+        let col = self.plaid_column_position(table, &mirror.column)?;
+        let Some((docs_len, count, index, rows)) = self
+            .build_plaid_chunk(
+                table,
+                col,
+                mirror.dims as usize,
+                options,
+                0,
+                None,
+                Some(&mirror.dir),
+                // A first chunk covers the whole column; the tail holds only
+                // what was written since the table was created, so there is
+                // nothing to serialise in its place.
+                None,
+            )
+            .await?
+        else {
+            return Err(Error::Invalid(format!(
+                "no tensors to index in '{table}.{}'",
+                mirror.column
+            )));
+        };
+        // `GetAndSetNextChunkID`, never a literal `chunk_0`: the counter only
+        // moves forward, so an id a merge or `Cleanup` retired never comes back
+        // and two dumps never share a file.
+        let set = self.index_segment_set(table);
+        let index_id = self.index_position(table, index_name)? as u64;
+        // **Atomic**: `take_next_chunk_id` bumps the counter under a lock in
+        // the same batch it reads it.
+        let chunk_id =
+            self.storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
+        let dir = mirror.dir.clone();
+        let writing = Arc::clone(publication);
+        let written = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                let _writing = writing;
+                Self::plaid_write_chunk_artifacts(&dir, chunk_id, &index, &rows, true, false)
+            })
+            .await?;
+        // `row_cnt_` is the **document** count (`ChunkIndexMetaInfo`), which is
+        // what the chunk covers; `count` here is the token total.
+        self.record_chunk(
+            &set,
+            crate::engine::RecordedChunk {
+                index_id,
+                chunk_id,
+                segment: 0,
+                base_row_id: 0,
+                row_count: docs_len as u64,
+                index_size: written,
+            },
+        )?;
+        Ok(count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_plaid_incremental_chunk(
+        &self,
+        table: &str,
+        index_name: &str,
+        mirror: &PlaidMirror,
+        options: &PlaidOptions,
+        chunks: &[PlaidChunkFile],
+        indexed: usize,
+        publication: &Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<usize> {
+        // The watermark is read off the chunks' **records** (`base_row_id +
+        // row_count`), not deduced from their document counts.
+        let sizes: Vec<(u32, u32)> = chunks
             .iter()
-            .position(|c| c == &mirror.column)
-            .ok_or_else(|| Error::NotFound(format!("column '{}'", mirror.column)))?;
+            .map(|c| (c.index.doc_num(), c.index.total_embedding_num()))
+            .collect();
+        let (counted, _) = plaid_coverage(&sizes);
+        let watermark = self.plaid_watermark(table, index_name, counted)?;
+        let watermark = watermark as usize;
+        let col = self.plaid_column_position(table, &mirror.column)?;
         // `PlaidIndex::ShareGlobalCentroids`: a later chunk reuses the trained
-        // centroids and quantizer of the newest one. `watermark` is a document
-        // offset, so the walk skips exactly the documents the chunks already
-        // hold - and builds only the new ones, in bounded batches.
-        //
-        // The **widest** codec, not the first chunk's: `expand_centroids`
-        // appends to the centroid set, so a chunk written after an expansion
-        // holds a superset of the older ones. Encoding against an older set would
-        // still work, but it would throw the expansion away.
+        // centroids and quantizer of the newest one. The **widest** codec, not
+        // the first chunk's: `expand_centroids` appends to the centroid set.
         let codec = chunks
             .iter()
             .max_by_key(|chunk| chunk.index.n_centroids())
@@ -13714,44 +14947,25 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("no PLAID chunk for '{index_name}'")))?;
         let codec_centroids = codec.n_centroids();
         // A mirror whose chunks predate the row list cannot be reloaded once a
-        // row is deleted: the record's document offsets stop describing the
-        // table, the loader's count never matches, and every cold start retrains
-        // the index (minutes per launch). Rewrite it once as a whole - sharing
-        // the trained centroids, so nothing is thrown away - and the next open
-        // has a list to read.
-        let rewrite = self.plaid_chunk_rows(&table, index_name).is_none();
+        // row is deleted. Rewrite it once as a whole - sharing the trained
+        // centroids, so nothing is thrown away.
+        let rewrite = self.plaid_chunk_rows(table, index_name).is_none();
         let skip = if rewrite { 0 } else { watermark };
-        // A watermark past the column's live row count names more documents than
-        // the table has rows - a folded chunk's offsets run past it once rows are
-        // deleted, and a chunk written before the row lists existed is counted
-        // from a document order the table no longer has. Nothing above it can be
-        // a document, and `build_plaid_chunk` would discover that by walking the
-        // column and decoding every tensor (measured: 30 s per checkpoint, on
-        // every checkpoint, once the tail stopped being empty). The ids answer it
-        // in milliseconds.
-        if skip > 0 {
-            if let Some(live) = self.tensor_row_ids(&table, col) {
-                if skip >= live.len() {
-                    return Ok(indexed as usize);
-                }
-            }
+        // A watermark past the column's live row count names more documents
+        // than the table has rows. The ids answer it in milliseconds.
+        if self.plaid_skip_past_live(table, col, skip) {
+            return Ok(indexed);
         }
         // The rows this dump writes, straight out of the tail: the write path
         // put every appended document there, so when the two sets agree the
-        // build reads memory instead of walking the column (R1). A `rewrite`
-        // starts at 0 and covers the whole table, which the tail never does.
-        let tail_docs = if rewrite {
-            None
-        } else {
-            let index_id = self.index_position(&table, index_name)? as u64;
-            self.plaid_tail_rows(&table, index_id, skip, col)
-        };
+        // build reads memory instead of walking the column (R1).
+        let tail_docs = self.plaid_tail_docs_for_dump(table, index_name, col, skip, rewrite)?;
         let Some((docs, total, index, rows)) = self
             .build_plaid_chunk(
-                &table,
+                table,
                 col,
                 mirror.dims as usize,
-                &options,
+                options,
                 skip,
                 Some(codec),
                 Some(&mirror.dir),
@@ -13759,41 +14973,27 @@ impl Engine {
             )
             .await?
         else {
-            return Ok(indexed as usize);
+            return Ok(indexed);
         };
         // An expansion during this build has to outlive it: the sidecar is what
         // the next dump encodes against, and what a reference reader opens the
         // segment with.
         let update_centroids = index.n_centroids() > codec_centroids;
         // `GetAndSetNextChunkID`: the counter, not "one past the newest file".
-        let set = self.index_segment_set(&table);
-        let index_id = self.index_position(&table, index_name)? as u64;
-        // A dump writes a **new** chunk (`PlaidIndexInMem::Dump` +
-        // `GetAndSetNextChunkID`); it does not extend the newest one. Folding
-        // chunks is `OptimizePlaidIndex`'s job, on the optimize transaction -
-        // extending here made a checkpoint rewrite the newest chunk (an O(tail)
-        // copy per dump) and hid the growth from the loader, which then had to
-        // merge the whole chain on every open.
+        let set = self.index_segment_set(table);
+        let index_id = self.index_position(table, index_name)? as u64;
         let next =
             self.storage
                 .catalog
                 .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
-        let dir = mirror.dir;
-        // A cancelled caller can drop its guard while the blocking writer
-        // still owns the chunk. Cleanup must wait for the writer too.
-        let writing = Arc::clone(&publication);
+        let dir = mirror.dir.clone();
+        // A cancelled caller can drop its guard while the blocking writer still
+        // owns the chunk. Cleanup must wait for the writer too.
+        let writing = Arc::clone(publication);
         let written = crate::scheduler::scheduler()
             .spawn_blocking(move || {
                 let _writing = writing;
-                if update_centroids {
-                    let path = dir.join("plaid_centroids.bin");
-                    storage::format::write_synced(&path, &index.save_plaid_centroids())
-                        .map_err(|e| Error::io(path, e))?;
-                }
-                let path = dir.join(format!("chunk_{next}.idx"));
-                let written = Self::write_plaid_chunk_file(&path, &index)?;
-                Self::write_plaid_chunk_rows(&dir, u64::from(next), &rows)?;
-                Ok::<_, Error>(written)
+                Self::plaid_write_chunk_artifacts(&dir, next, &index, &rows, update_centroids, true)
             })
             .await?;
         // The record's `row_cnt_` is the document count, not the token total,
@@ -13814,18 +15014,100 @@ impl Engine {
             // This chunk holds every live row, so the chunks it replaced are
             // strictly subsumed: retiring their records keeps the next reader on
             // one file instead of eleven, and lets `Cleanup` drop their bytes.
-            // The files stay until then - a reader must never see a record
-            // whose bytes are gone.
             let old: Vec<u32> = chunks.iter().map(|chunk| chunk.id as u32).collect();
             let _ = self.deprecate_chunks(
-                &table,
+                table,
                 index_name,
                 0,
                 &old,
                 crate::engine::chunk_commit_ts(self),
             );
         }
-        Ok(indexed as usize + total)
+        Ok(indexed + total)
+    }
+
+    fn plaid_column_position(&self, table: &str, column: &str) -> Result<usize> {
+        self.table_schema(table)?
+            .iter()
+            .position(|c| c == column)
+            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))
+    }
+
+    fn plaid_watermark(&self, table: &str, index_name: &str, counted: u32) -> Result<u64> {
+        let mut watermark = 0u64;
+        if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
+            let index_id = self.index_position(table, index_name)? as u64;
+            if let Ok(levels) = catalog::layout::read_index_chunks(
+                self.storage.catalog.store().as_ref(),
+                &self.database_id_of(table).to_string(),
+                &meta.id.to_string(),
+                &index_id.to_string(),
+            ) {
+                for (_, entries) in levels {
+                    for (_, info) in entries {
+                        watermark = watermark.max(info.base_row_id + info.row_count);
+                    }
+                }
+            }
+        }
+        if watermark == 0 {
+            // Records written before the base was tracked carry `base_row_id: 0`
+            // on every chunk, so the count-based figure is the only one left.
+            watermark = u64::from(counted);
+        }
+        Ok(watermark)
+    }
+
+    fn plaid_skip_past_live(&self, table: &str, col: usize, skip: usize) -> bool {
+        if skip == 0 {
+            return false;
+        }
+        match self.tensor_row_ids(table, col) {
+            Some(live) => skip >= live.len(),
+            None => false,
+        }
+    }
+
+    fn plaid_tail_docs_for_dump(
+        &self,
+        table: &str,
+        index_name: &str,
+        col: usize,
+        skip: usize,
+        rewrite: bool,
+    ) -> Result<Option<Vec<(u64, Vec<Vec<f32>>)>>> {
+        if rewrite {
+            return Ok(None);
+        }
+        let index_id = self.index_position(table, index_name)? as u64;
+        Ok(self.plaid_tail_rows(table, index_id, skip, col))
+    }
+
+    fn plaid_write_chunk_artifacts(
+        dir: &std::path::Path,
+        chunk_id: u32,
+        index: &PlaidIndex,
+        rows: &[u64],
+        write_centroids: bool,
+        centroids_first: bool,
+    ) -> Result<u64> {
+        if write_centroids && centroids_first {
+            Self::write_plaid_centroids(dir, index)?;
+        }
+        let path = dir.join(format!("chunk_{chunk_id}.idx"));
+        let written = Self::write_plaid_chunk_file(&path, index)?;
+        Self::write_plaid_chunk_rows(dir, u64::from(chunk_id), rows)?;
+        if write_centroids && !centroids_first {
+            Self::write_plaid_centroids(dir, index)?;
+        }
+        Ok(written)
+    }
+
+    fn write_plaid_centroids(dir: &std::path::Path, index: &PlaidIndex) -> Result<()> {
+        // The reference reader opens this sidecar alongside the chunk.
+        let path = dir.join("plaid_centroids.bin");
+        storage::format::write_synced(&path, &index.save_plaid_centroids())
+            .map_err(|e| Error::io(path, e))
     }
 
     /// Reads back a mirror written by [`Self::write_plaid_index`]. A merged

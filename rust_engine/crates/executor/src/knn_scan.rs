@@ -219,6 +219,21 @@ fn covers_set(q: &KnnCandidateScan<'_>, covered: &HashSet<usize>) -> bool {
     q.rows.iter().all(|(seq, _)| covered.contains(seq))
 }
 
+enum KnnProbeOutcome {
+    NotHandled,
+    /// The branch answered the probe; the inner value is `None` when the
+    /// branch's answer was "fall back to the exact scan".
+    Answered(Option<KnnProbe>),
+}
+
+use KnnProbeOutcome::{Answered, NotHandled};
+
+struct HnswProbeSnapshot {
+    segments: Vec<std::sync::Arc<crate::blocks::LoadedVectorIndex>>,
+    trust_label_count: bool,
+    mems: Vec<std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>>,
+}
+
 impl Engine {
     /// The beam a statement runs with when it does not name one (M4's pacer in its
     /// static form): a fraction of the tree's leaves, clamped.
@@ -340,10 +355,6 @@ impl Engine {
 
     pub(crate) async fn knn_candidates(&self, q: &KnnCandidateScan<'_>) -> Option<KnnProbe> {
         let tkey = self.table_key(q.table);
-        // IVF: probe `nprobe` centroids of every sealed chunk (C++
-        // `IVF_Index_Storage::SearchIndex`). Candidates are scored exactly
-        // below, so ranking matches an exhaustive scan whenever the probe
-        // covers the true top-k.
         // An empty mask admits no row, so answer directly rather than returning
         // None and falling back to the exact scan. Do this before index lookup
         // or lazy load so every index type behaves the same.
@@ -355,477 +366,658 @@ impl Engine {
             });
         }
         let index_id = q.index_id?;
-        // spann: one tree per index id, held in memory (`TableEntry::spann`).
-        // The tree already speaks row ids, and the caller re-scores every
-        // candidate exactly, so the only failure mode is *coverage*: rows
-        // written after the tree was built are not in it and the exact scan
-        // has to run for those rows alone (`docs/SPANN_DESIGN.md` §9.7).
+        match self.knn_probe_spann(q, index_id, &tkey).await {
+            Answered(probe) => return probe,
+            NotHandled => {}
+        }
+        match self.knn_probe_ivf(q, index_id, &tkey).await {
+            Answered(probe) => return probe,
+            NotHandled => {}
+        }
+        match self.knn_probe_hnsw(q, index_id, &tkey) {
+            Answered(probe) => probe,
+            NotHandled => None,
+        }
+    }
+
+    /// SPANN: one tree per index id, held in memory (`TableEntry::spann`). The
+    /// tree speaks row ids, and the caller re-scores every candidate exactly,
+    /// so the only failure mode is *coverage*: rows written after the tree was
+    /// built are not in it and the exact scan has to run for those rows alone.
+    async fn knn_probe_spann(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        index_id: u64,
+        tkey: &str,
+    ) -> KnnProbeOutcome {
         let mut spann = {
             let tables = self.tables.lock().unwrap();
             tables
-                .get(&tkey)
+                .get(tkey)
                 .and_then(|e| e.spann.get(&index_id).cloned())
         };
         if spann.is_none() {
-            // After a restart the tree only exists in its chunk, and this is the
-            // first place that knows somebody wants it. The load maps every
-            // chunk and verifies its sections, so it is real I/O plus a CRC per
-            // file: it goes to the blocking pool rather than running on this
-            // runtime worker (AGENTS.md §7.2).
+            // After a restart the tree only exists in its chunk, and this is
+            // the first place that knows somebody wants it.
             spann = self.spann_lazy_load(q.table, index_id).await;
         }
-        if let Some(index) = spann {
-            if index.dim() != q.query.len() {
-                return None;
+        let Some(index) = spann else {
+            return NotHandled;
+        };
+        if index.dim() != q.query.len() {
+            return Answered(None);
+        }
+        let width = Self::search_width(
+            q.beam.or(q.options.nprobe.filter(|n| *n > 0)),
+            index.shape().0,
+        );
+        let multiplier = q
+            .options
+            .rerank_multiplier
+            .unwrap_or(crate::spann_mem::DEFAULT_RERANK_MULTIPLIER);
+        let budget = crate::spann_mem::candidate_budget(q.topn, width, multiplier);
+        let tail = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(tkey)
+                .and_then(|e| e.spann_mem.get(&index_id))
+                .cloned()
+        };
+        let mem_len = tail.as_ref().map(|t| t.len()).unwrap_or(0);
+        let members = index.len().saturating_add(mem_len);
+        let live = q.live_count.or_else(|| q.live_rows.map(<[usize]>::len));
+        let (width, budget) = Self::knn_spann_widen(width, budget, index.shape().0, live, members);
+        if materialization::reserve_elements::<(u64, f32)>(budget.saturating_mul(2)).is_err()
+            || materialization::reserve_elements::<usize>(budget.saturating_mul(3)).is_err()
+        {
+            return Answered(None);
+        }
+        let dim = q.query.len();
+        let allowed_explicit = q.allowed.and_then(|allowed| {
+            let admitted = usize::try_from(allowed.len()?).ok()?;
+            (admitted > 0 && allowed.rows().is_some()).then_some((allowed, admitted))
+        });
+        // Cost model: scoring the admitted rows reads one `dim × 4` vector each;
+        // walking the masked tree reads about one slot record per live row plus
+        // the vectors of the rows it hands to rerank.
+        let exact_admitted = allowed_explicit
+            .is_some_and(|(_, admitted)| Self::exact_admitted_cheaper(admitted, live, budget, dim));
+        if exact_admitted {
+            let Some(allowed) = q.allowed else {
+                return Answered(None);
+            };
+            if materialization::reserve_elements::<usize>(budget.saturating_mul(3)).is_err() {
+                return Answered(None);
             }
-            // §8.6: a 1-bit code orders distances to ~1%, so the index hands
-            // over a rerank pool sized by the reference's formula (the beam and
-            // the multiplier both widen it) and the exact rescoring picks the
-            // winner. The pool is an I/O budget: the caller streams it.
-            //
-            // `nprobe` is the IVF spelling of the same knob and the SDK sends it
-            // to every index type, so it is honoured as the width when the
-            // A statement may name a beam (`beam` or `nprobe`); otherwise the
-            // width follows the tree's size (`search_width`), not a constant. A
-            // constant is what made recall fall off as the table grew: the
-            // budget is a *fraction* of the leaves, so it has to grow with them.
-            let width = Self::search_width(
-                q.beam.or(q.options.nprobe.filter(|n| *n > 0)),
-                index.shape().0,
-            );
-            let multiplier = q
-                .options
-                .rerank_multiplier
-                .unwrap_or(crate::spann_mem::DEFAULT_RERANK_MULTIPLIER);
-            let budget = crate::spann_mem::candidate_budget(q.topn, width, multiplier);
-            // How many rows the tree names, and how many of the table's rows are
-            // live. The tail is looked up first because it contributes to both.
-            let tail = {
-                let tables = self.tables.lock().unwrap();
-                tables
-                    .get(&tkey)
-                    .and_then(|e| e.spann_mem.get(&index_id))
-                    .cloned()
-            };
-            let mem_len = tail.as_ref().map(|t| t.len()).unwrap_or(0);
-            let members = index.len().saturating_add(mem_len);
-            let live = q.live_count.or_else(|| q.live_rows.map(<[usize]>::len));
-            // The members are **slots** (`Rows::Chunk` keeps the slot of a
-            // deleted row, `blocks::vector_column`), and a candidate that lands
-            // on a tombstone decodes to nothing at rerank time. With most of the
-            // segment deleted, a beam and a pool sized for `topn` probe too few of
-            // the leaves that still hold a live row: the answer comes up short
-            // although live rows exist. Both are widened by the share of members
-            // that is still live - 1:1 for an undamaged tree - and both are work
-            // rather than rows, so the beam stops at the tree's leaf count and the
-            // pool at the I/O ceiling.
-            let (width, budget) = match live {
-                Some(live) if live > 0 && members > live => {
-                    let widen = |value: usize, ceiling: usize| {
-                        let scaled = ((value as u128) * (members as u128)).div_ceil(live as u128);
-                        (scaled as usize).clamp(value, ceiling.max(value))
-                    };
-                    (
-                        widen(width, index.shape().0),
-                        widen(
-                            budget,
-                            crate::spann_mem::MAX_RERANK_CANDIDATES.saturating_mul(4),
-                        ),
-                    )
-                }
-                _ => (width, budget),
-            };
-            materialization::reserve_elements::<(u64, f32)>(budget.saturating_mul(2)).ok()?;
-            materialization::reserve_elements::<usize>(budget.saturating_mul(3)).ok()?;
-            let dim = q.query.len();
-            let allowed_explicit = q.allowed.and_then(|allowed| {
-                let admitted = usize::try_from(allowed.len()?).ok()?;
-                (admitted > 0 && allowed.rows().is_some()).then_some((allowed, admitted))
-            });
-            // Cost model: scoring the admitted rows reads one `dim × 4` vector
-            // each; walking the masked tree reads about one slot record per live
-            // row plus the vectors of the rows it hands to rerank. This makes
-            // the threshold dimension-aware (≈3.4% at 1536d, ≈7% at 128d, ~all
-            // at 4d) instead of a fixed 4096 rows / 1/32 of the table.
-            let exact_admitted = allowed_explicit.is_some_and(|(_, admitted)| {
-                Self::exact_admitted_cheaper(admitted, live, budget, dim)
-            });
-            if exact_admitted {
-                let allowed = q.allowed.expect("allowed_explicit implies mask");
-                materialization::reserve_elements::<usize>(budget.saturating_mul(3)).ok()?;
-                let admitted_rows: Vec<usize> = allowed.iter().map(|id| id as usize).collect();
-                self.spann_stats(index_id)
-                    .record(admitted_rows.len(), width, budget);
-                self.spann_stats(index_id)
-                    .record_rerank(admitted_rows.len());
-                return answered(HashSet::new(), admitted_rows);
-            }
-            let wanted = q.topn.max(1);
-            let index_entries: Vec<(u64, f32, f32)> = match q.allowed {
-                Some(allowed) => {
-                    let mut found = index
-                        .search_filtered_intervals(q.query, budget, wanted, Some(width), allowed)
-                        .await;
-                    if found.len() < wanted {
-                        // The beam did not reach enough admitted rows. When a
-                        // full masked tree walk is the cheaper fallback (the
-                        // exact-admitted path above was already rejected), walk
-                        // every leaf that holds an admitted row; never widen the
-                        // exact vector scan beyond the cost model.
-                        found = index
-                            .search_admitted_exact_intervals(q.query, budget, allowed)
-                            .await;
-                    }
-                    found
-                }
-                None => index.search_intervals(q.query, budget, Some(width)).await,
-            };
-            // The tail (`tail` above): rows inserted since the last dump, held as
-            // a live tree. They carry interval bounds too; all entries merge
-            // before dynamic selection.
-            let mut tail_answered: HashSet<usize> = HashSet::new();
-            let mut entries = index_entries;
-            if let Some(tail) = &tail {
-                let tail_entries = match q.allowed {
-                    Some(allowed) => tail.search_filtered_intervals(q.query, budget, None, allowed),
-                    None => tail.search_intervals(q.query, budget, None),
-                };
-                for (id, _, _) in &tail_entries {
-                    tail_answered.insert(*id as usize);
-                }
-                entries = index::spann::search::merge_intervals(
-                    vec![entries, tail_entries],
-                    crate::spann_mem::MAX_INTERVAL_ENTRIES,
-                );
-            }
-            materialization::reserve_elements::<(u64, f32, f32)>(entries.len()).ok()?;
-            // Dynamic rescoring: U_k is the topn-th smallest upper bound; rows
-            // whose lower bound is above U_k cannot enter the exact top-k.
-            let (selected, _eligible) = if entries.is_empty() {
-                (Vec::new(), 0)
-            } else {
-                index::spann::search::choose_rescore(&entries, wanted, budget)
-            };
-            // §16.4 telemetry: entries scanned and the subset actually rescored.
+            let admitted_rows: Vec<usize> = allowed.iter().map(|id| id as usize).collect();
             self.spann_stats(index_id)
-                .record(entries.len(), width, budget);
-            self.spann_stats(index_id).record_rerank(selected.len());
-            let handled: HashSet<usize> = entries.iter().map(|(id, _, _)| *id as usize).collect();
-            let candidates: HashSet<usize> = selected.into_iter().map(|id| id as usize).collect();
-            let admitted_row =
-                |id: usize| q.allowed.is_none_or(|allowed| allowed.contains(id as u64));
-            // Uncovered rows: live rows the published tree does not cover.
-            // For a file-backed handle the coverage comes from the catalog's
-            // chunk records as a segment-local prefix (`SpannHandle::uncovered_ranges`),
-            // not by reading every leaf's id column: deletes leave the prefix
-            // intact and only reduce the live set, so a mostly-deleted sealed
-            // index no longer walks the whole tree's row ids on every query.
-            // The rows in the leftover ranges (a gap written before a
-            // checkpoint, a segment with no chunk) are enumerated from the
-            // blocks that intersect them alone.
-            let mut uncovered: Vec<usize> = Vec::new();
-            let mut uncovered_seen: HashSet<usize> = HashSet::new();
-            if let Some(tail) = &tail {
-                for id in tail.row_ids() {
-                    let id = id as usize;
-                    if admitted_row(id)
-                        && !tail_answered.contains(&id)
-                        && !candidates.contains(&id)
-                        && uncovered_seen.insert(id)
-                    {
-                        materialization::reserve_elements::<usize>(1).ok()?;
+                .record(admitted_rows.len(), width, budget);
+            self.spann_stats(index_id)
+                .record_rerank(admitted_rows.len());
+            return Answered(answered(HashSet::new(), admitted_rows));
+        }
+        let wanted = q.topn.max(1);
+        let mut tail_answered: HashSet<usize> = HashSet::new();
+        let entries = self
+            .knn_spann_entries(
+                q,
+                index.as_ref(),
+                tail.as_ref(),
+                &mut tail_answered,
+                width,
+                budget,
+                wanted,
+            )
+            .await;
+        if materialization::reserve_elements::<(u64, f32, f32)>(entries.len()).is_err() {
+            return Answered(None);
+        }
+        // Dynamic rescoring: U_k is the topn-th smallest upper bound; rows whose
+        // lower bound is above U_k cannot enter the exact top-k.
+        let (selected, _eligible) = if entries.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            index::spann::search::choose_rescore(&entries, wanted, budget)
+        };
+        // §16.4 telemetry: entries scanned and the subset actually rescored.
+        self.spann_stats(index_id)
+            .record(entries.len(), width, budget);
+        self.spann_stats(index_id).record_rerank(selected.len());
+        let handled: HashSet<usize> = entries.iter().map(|(id, _, _)| *id as usize).collect();
+        let candidates: HashSet<usize> = selected.into_iter().map(|id| id as usize).collect();
+        let Some(uncovered) = self.knn_spann_uncovered(
+            q,
+            index.as_ref(),
+            tail.as_ref(),
+            &tail_answered,
+            &handled,
+            &candidates,
+            members,
+        ) else {
+            return Answered(None);
+        };
+        Answered(answered(candidates, uncovered))
+    }
+
+    fn knn_spann_widen(
+        width: usize,
+        budget: usize,
+        leaves: usize,
+        live: Option<usize>,
+        members: usize,
+    ) -> (usize, usize) {
+        let Some(live) = live else {
+            return (width, budget);
+        };
+        if live == 0 || members <= live {
+            return (width, budget);
+        }
+        // The members are **slots** and a candidate that lands on a tombstone
+        // decodes to nothing at rerank time, so both the beam and the pool are
+        // widened by the share of members that is still live.
+        let widen = |value: usize, ceiling: usize| {
+            let scaled = ((value as u128) * (members as u128)).div_ceil(live as u128);
+            (scaled as usize).clamp(value, ceiling.max(value))
+        };
+        (
+            widen(width, leaves),
+            widen(
+                budget,
+                crate::spann_mem::MAX_RERANK_CANDIDATES.saturating_mul(4),
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn knn_spann_entries(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        index: &crate::spann_mem::SpannHandle,
+        tail: Option<&std::sync::Arc<crate::spann_mem::SpannTail>>,
+        tail_answered: &mut HashSet<usize>,
+        width: usize,
+        budget: usize,
+        wanted: usize,
+    ) -> Vec<(u64, f32, f32)> {
+        let index_entries: Vec<(u64, f32, f32)> = match q.allowed {
+            Some(allowed) => {
+                let mut found = index
+                    .search_filtered_intervals(q.query, budget, wanted, Some(width), allowed)
+                    .await;
+                if found.len() < wanted {
+                    // The beam did not reach enough admitted rows. When a full
+                    // masked tree walk is the cheaper fallback (the
+                    // exact-admitted path above was already rejected), walk
+                    // every leaf that holds an admitted row.
+                    found = index
+                        .search_admitted_exact_intervals(q.query, budget, allowed)
+                        .await;
+                }
+                found
+            }
+            None => index.search_intervals(q.query, budget, Some(width)).await,
+        };
+        let mut entries = index_entries;
+        if let Some(tail) = tail {
+            let tail_entries = match q.allowed {
+                Some(allowed) => tail.search_filtered_intervals(q.query, budget, None, allowed),
+                None => tail.search_intervals(q.query, budget, None),
+            };
+            for (id, _, _) in &tail_entries {
+                tail_answered.insert(*id as usize);
+            }
+            entries = index::spann::search::merge_intervals(
+                vec![entries, tail_entries],
+                crate::spann_mem::MAX_INTERVAL_ENTRIES,
+            );
+        }
+        entries
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn knn_spann_uncovered(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        index: &crate::spann_mem::SpannHandle,
+        tail: Option<&std::sync::Arc<crate::spann_mem::SpannTail>>,
+        tail_answered: &HashSet<usize>,
+        handled: &HashSet<usize>,
+        candidates: &HashSet<usize>,
+        members: usize,
+    ) -> Option<Vec<usize>> {
+        let mut uncovered: Vec<usize> = Vec::new();
+        let mut uncovered_seen: HashSet<usize> = HashSet::new();
+        Self::knn_spann_tail_uncovered(
+            q,
+            tail,
+            tail_answered,
+            candidates,
+            &mut uncovered,
+            &mut uncovered_seen,
+        )?;
+        let segments = match index {
+            crate::spann_mem::SpannHandle::File(_) => self.spann_probe_segment_extents(q.table),
+            crate::spann_mem::SpannHandle::Memory(_) => Vec::new(),
+        };
+        let ranges = match index.uncovered_ranges(&segments) {
+            Some(ranges) if !segments.is_empty() => Some(ranges),
+            _ => None,
+        };
+        match ranges {
+            Some(ranges) => {
+                self.knn_spann_range_uncovered(
+                    q,
+                    &ranges,
+                    handled,
+                    candidates,
+                    &mut uncovered,
+                    &mut uncovered_seen,
+                )?;
+            }
+            // A heap tree was built over every live row at build time: the only
+            // rows it cannot answer are the tail's (already added above).
+            None if matches!(index, crate::spann_mem::SpannHandle::Memory(_)) => {}
+            None => {
+                let tree_uncovered =
+                    self.knn_spann_tree_uncovered(q, index, tail_answered, members)?;
+                for id in tree_uncovered {
+                    if uncovered_seen.insert(id) {
                         uncovered.push(id);
                     }
                 }
             }
-            let segments = match index.as_ref() {
-                crate::spann_mem::SpannHandle::File(_) => self.spann_probe_segment_extents(q.table),
-                crate::spann_mem::SpannHandle::Memory(_) => Vec::new(),
-            };
-            let ranges = match index.uncovered_ranges(&segments) {
-                Some(ranges) if !segments.is_empty() => Some(ranges),
-                _ => None,
-            };
-            match ranges {
-                Some(ranges) => {
-                    if !ranges.is_empty() {
-                        materialization::reserve_elements::<usize>(ranges.len().saturating_mul(64))
-                            .ok()?;
-                        for id in self.live_row_ids_in_ranges(q.table, &ranges) {
-                            if admitted_row(id)
-                                && !handled.contains(&id)
-                                && !candidates.contains(&id)
-                                && uncovered_seen.insert(id)
-                            {
-                                materialization::reserve_elements::<usize>(1).ok()?;
-                                uncovered.push(id);
-                            }
-                        }
-                    }
-                }
-                // A heap tree was built over every live row at build time: the
-                // only rows it cannot answer are the tail's (already added
-                // above). A file handle that has no segment extents to subtract
-                // from cannot compute ranges, so it falls back to the tree's own
-                // row list below.
-                None if matches!(index.as_ref(), crate::spann_mem::SpannHandle::Memory(_)) => {}
-                None => {
-                    materialization::reserve_elements::<usize>(members.saturating_mul(2)).ok()?;
-                    let mut covered: HashSet<usize> =
-                        index.row_ids().into_iter().map(|id| id as usize).collect();
-                    covered.extend(tail_answered.iter().copied());
-                    for id in self.uncovered_rows(q, &covered)? {
-                        if uncovered_seen.insert(id) {
-                            uncovered.push(id);
-                        }
-                    }
-                }
-            }
-            return answered(candidates, uncovered);
         }
-        let snapshot_ivf = || {
-            let tables = self.tables.lock().unwrap();
-            let entry = tables.get(&tkey)?;
-            let segments = entry
-                .ivf
-                .get(&index_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let mem = entry
-                .ivf_mem
-                .get(&index_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if segments.is_empty() && mem.is_empty() {
-                return None;
-            }
-            materialization::reserve_elements::<std::sync::Arc<index::ivf::IvfSegment>>(
-                segments.len(),
-            )
-            .ok()?;
-            materialization::reserve_elements::<u64>(mem.len()).ok()?;
-            // The tail only provides candidate identities. Exact rescoring
-            // reads their vectors by id after the probe.
-            let mem: Vec<u64> = mem.iter().map(|(seq, _)| *seq).collect();
-            Some((segments.to_vec(), mem))
+        Some(uncovered)
+    }
+
+    fn knn_spann_tail_uncovered(
+        q: &KnnCandidateScan<'_>,
+        tail: Option<&std::sync::Arc<crate::spann_mem::SpannTail>>,
+        tail_answered: &HashSet<usize>,
+        candidates: &HashSet<usize>,
+        uncovered: &mut Vec<usize>,
+        uncovered_seen: &mut HashSet<usize>,
+    ) -> Option<()> {
+        let Some(tail) = tail else {
+            return Some(());
         };
-        let mut ivf = snapshot_ivf();
-        materialization::check_active().ok()?;
+        for id in tail.row_ids() {
+            let id = id as usize;
+            let admitted = q.allowed.is_none_or(|allowed| allowed.contains(id as u64));
+            if admitted
+                && !tail_answered.contains(&id)
+                && !candidates.contains(&id)
+                && uncovered_seen.insert(id)
+            {
+                materialization::reserve_elements::<usize>(1).ok()?;
+                uncovered.push(id);
+            }
+        }
+        Some(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn knn_spann_range_uncovered(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        ranges: &[(u64, u64)],
+        handled: &HashSet<usize>,
+        candidates: &HashSet<usize>,
+        uncovered: &mut Vec<usize>,
+        uncovered_seen: &mut HashSet<usize>,
+    ) -> Option<()> {
+        if ranges.is_empty() {
+            return Some(());
+        }
+        materialization::reserve_elements::<usize>(ranges.len().saturating_mul(64)).ok()?;
+        for id in self.live_row_ids_in_ranges(q.table, ranges) {
+            let admitted = q.allowed.is_none_or(|allowed| allowed.contains(id as u64));
+            if admitted
+                && !handled.contains(&id)
+                && !candidates.contains(&id)
+                && uncovered_seen.insert(id)
+            {
+                materialization::reserve_elements::<usize>(1).ok()?;
+                uncovered.push(id);
+            }
+        }
+        Some(())
+    }
+
+    fn knn_spann_tree_uncovered(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        index: &crate::spann_mem::SpannHandle,
+        tail_answered: &HashSet<usize>,
+        members: usize,
+    ) -> Option<Vec<usize>> {
+        materialization::reserve_elements::<usize>(members.saturating_mul(2)).ok()?;
+        let mut covered: HashSet<usize> =
+            index.row_ids().into_iter().map(|id| id as usize).collect();
+        covered.extend(tail_answered.iter().copied());
+        self.uncovered_rows(q, &covered)
+    }
+
+    async fn knn_probe_ivf(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        index_id: u64,
+        tkey: &str,
+    ) -> KnnProbeOutcome {
+        let mut ivf = self.knn_ivf_snapshot(tkey, index_id);
+        if materialization::check_active().is_err() {
+            return Answered(None);
+        }
         if ivf.as_ref().is_none_or(|(segs, _)| segs.is_empty()) {
-            let has_loaded_hnsw = {
-                let tables = self.tables.lock().unwrap();
-                tables
-                    .get(&tkey)
-                    .and_then(|e| e.vector.get(&index_id))
-                    .is_some_and(|v| !v.is_empty())
-            };
-            if !has_loaded_hnsw {
-                if let Ok(indexes) = self.storage.catalog.indexes_of_table(q.table) {
-                    if let Some(im) = indexes.into_iter().find(|im| im.id == index_id) {
-                        if im.index_type.eq_ignore_ascii_case("IVF")
-                            || im.index_type.eq_ignore_ascii_case("HNSW")
-                        {
-                            let reload_ivf = im.index_type.eq_ignore_ascii_case("IVF");
-                            if let Some(engine) = self.engine_handle() {
-                                crate::scheduler()
-                                    .spawn_blocking(move || engine.reload_vector_index_for(&im))
-                                    .await;
-                            } else {
-                                self.reload_vector_index_for(&im);
-                            }
-                            materialization::check_active().ok()?;
-                            if reload_ivf {
-                                ivf = snapshot_ivf();
-                                materialization::check_active().ok()?;
-                            }
-                        }
+            match self.knn_reload_vector_index(q.table, index_id, tkey).await {
+                Err(()) => return Answered(None),
+                Ok(true) => {
+                    ivf = self.knn_ivf_snapshot(tkey, index_id);
+                    if materialization::check_active().is_err() {
+                        return Answered(None);
                     }
                 }
+                Ok(false) => {}
             }
         }
-        if let Some((segments, mem)) = ivf {
-            let nprobe = q.options.nprobe.unwrap_or(1);
-            let budget = self.candidate_budget(q);
-            materialization::reserve_elements::<usize>(mem.len().saturating_mul(2)).ok()?;
-            let mut covered: std::collections::HashSet<usize> = Default::default();
-            let mut candidates: std::collections::HashSet<usize> = Default::default();
-            // The memory segment: q.rows written since the last mirror dump.
-            let allowed = |seq: u64| q.allowed.is_none_or(|mask| mask.contains(seq));
-            for seq in mem {
-                covered.insert(seq as usize);
-                if allowed(seq) {
-                    candidates.insert(seq as usize);
-                }
-            }
-            for seg in &segments {
-                let rows = seg.row_count();
-                materialization::reserve_elements::<(usize, u32, f32)>(rows).ok()?;
-                materialization::reserve_elements::<usize>(budget.min(rows)).ok()?;
-                for offset in seg.offsets() {
-                    covered.insert(offset as usize);
-                }
-                // The mask goes **into** the part scan (`IVF_Filter` in
-                // `ivf_index_search.cppm`): filtering the truncated list here
-                // instead left `topn * 4` slots filled with deleted rows, so a
-                // mostly-deleted segment answered an empty top-k.
-                for offset in seg.candidates_filtered(q.query, budget, nprobe, q.metric, q.allowed)
-                {
-                    candidates.insert(offset as usize);
-                }
-            }
-            // Rows written after the mirror are not covered; only those are
-            // read by the exact scan, not the table.
-            if covers_set(q, &covered) {
-                return answered(candidates, Vec::new());
-            }
-            let uncovered = self.uncovered_rows(q, &covered)?;
-            return answered(candidates, uncovered);
-        }
-        // Sealed segments. `CREATE INDEX` builds the graph into the memory
-        // segment (`hnsw_mem`) and a checkpoint seals it into a chunk, so a
-        // fresh index has no sealed segment at all - an empty list here must not
-        // skip the memory segment below, which is what made every query after
-        // `CREATE INDEX` fall back to a full table scan.
-        let (segments, trust_label_count) = {
-            let tables = self.tables.lock().unwrap();
-            let entry = tables.get(&tkey)?;
-            (
-                entry.vector.get(&index_id).cloned().unwrap_or_default(),
-                !entry.invalid_hnsw_coverage.contains(&index_id),
-            )
+        let Some((segments, mem)) = ivf else {
+            return NotHandled;
         };
-        // Every sealed segment is its own graph; the query searches each
-        // and merges the results through the reference's `MergeKnn`
-        // (`src/storage/knn_index/merge_knn.cppm`). The union of their
-        // labels must cover the live q.rows, else the exact scan runs.
-        // The in-memory segment: rows written after the last dump. The
-        // reference searches every segment and merges the results.
-        // Every **segment's** memory graph, not one per index: the reference
-        // keys `MemIndex` by `(index_id, segment)`, and a query merges what
-        // every segment answers (`MergeKnn`).
-        let mems: Vec<std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>> = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&tkey)
-            .map(|e| {
-                e.hnsw_mem
-                    .iter()
-                    .filter(|((id, _), _)| *id == index_id)
-                    .map(|(_, m)| std::sync::Arc::clone(m))
-                    .collect()
-            })
+        Answered(self.knn_ivf_answer(q, &segments, mem))
+    }
+
+    fn knn_ivf_snapshot(
+        &self,
+        tkey: &str,
+        index_id: u64,
+    ) -> Option<(Vec<std::sync::Arc<index::ivf::IvfSegment>>, Vec<u64>)> {
+        let tables = self.tables.lock().unwrap();
+        let entry = tables.get(tkey)?;
+        let segments = entry
+            .ivf
+            .get(&index_id)
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        // No graph at all: this column is answered by the exact scan. Returning
-        // `Some(empty)` here would be read as "the index covers nothing", and
-        // the caller (which defers decoding the rows) would then score none of
-        // them - that is what made every KNN query on a non-float embedding
-        // column return no rows.
-        if segments.is_empty() && mems.is_empty() {
+        let mem = entry
+            .ivf_mem
+            .get(&index_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if segments.is_empty() && mem.is_empty() {
             return None;
         }
-        let mut labelled = 0usize;
-        // `KnnSearchOption.ef_`: the candidate list size for the bottom
-        // layer (`WITH (ef = ...)`).
+        materialization::reserve_elements::<std::sync::Arc<index::ivf::IvfSegment>>(segments.len())
+            .ok()?;
+        materialization::reserve_elements::<u64>(mem.len()).ok()?;
+        // The tail only provides candidate identities. Exact rescoring reads
+        // their vectors by id after the probe.
+        let mem: Vec<u64> = mem.iter().map(|(seq, _)| *seq).collect();
+        Some((segments.to_vec(), mem))
+    }
+
+    /// Returns `Ok(true)` when an IVF index was reloaded (so the snapshot must
+    /// be retaken); `Err(())` aborts the probe on an inactive materialization.
+    async fn knn_reload_vector_index(
+        &self,
+        table: &str,
+        index_id: u64,
+        tkey: &str,
+    ) -> std::result::Result<bool, ()> {
+        let has_loaded_hnsw = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(tkey)
+                .and_then(|e| e.vector.get(&index_id))
+                .is_some_and(|v| !v.is_empty())
+        };
+        if has_loaded_hnsw {
+            return Ok(false);
+        }
+        let Ok(indexes) = self.storage.catalog.indexes_of_table(table) else {
+            return Ok(false);
+        };
+        let Some(im) = indexes.into_iter().find(|im| im.id == index_id) else {
+            return Ok(false);
+        };
+        if !(im.index_type.eq_ignore_ascii_case("IVF")
+            || im.index_type.eq_ignore_ascii_case("HNSW"))
+        {
+            return Ok(false);
+        }
+        let reload_ivf = im.index_type.eq_ignore_ascii_case("IVF");
+        if let Some(engine) = self.engine_handle() {
+            crate::scheduler::scheduler()
+                .spawn_blocking(move || engine.reload_vector_index_for(&im))
+                .await;
+        } else {
+            self.reload_vector_index_for(&im);
+        }
+        materialization::check_active().map_err(|_| ())?;
+        Ok(reload_ivf)
+    }
+
+    fn knn_ivf_answer(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        segments: &[std::sync::Arc<index::ivf::IvfSegment>],
+        mem: Vec<u64>,
+    ) -> Option<KnnProbe> {
+        let nprobe = q.options.nprobe.unwrap_or(1);
+        let budget = self.candidate_budget(q);
+        materialization::reserve_elements::<usize>(mem.len().saturating_mul(2)).ok()?;
+        let mut covered: HashSet<usize> = Default::default();
+        let mut candidates: HashSet<usize> = Default::default();
+        // The memory segment: q.rows written since the last mirror dump.
+        let allowed = |seq: u64| q.allowed.is_none_or(|mask| mask.contains(seq));
+        for seq in mem {
+            covered.insert(seq as usize);
+            if allowed(seq) {
+                candidates.insert(seq as usize);
+            }
+        }
+        for seg in segments {
+            let rows = seg.row_count();
+            materialization::reserve_elements::<(usize, u32, f32)>(rows).ok()?;
+            materialization::reserve_elements::<usize>(budget.min(rows)).ok()?;
+            for offset in seg.offsets() {
+                covered.insert(offset as usize);
+            }
+            // The mask goes **into** the part scan (`IVF_Filter` in
+            // `ivf_index_search.cppm`): filtering the truncated list here
+            // instead left `topn * 4` slots filled with deleted rows.
+            for offset in seg.candidates_filtered(q.query, budget, nprobe, q.metric, q.allowed) {
+                candidates.insert(offset as usize);
+            }
+        }
+        // Rows written after the mirror are not covered; only those are read by
+        // the exact scan, not the table.
+        if covers_set(q, &covered) {
+            return answered(candidates, Vec::new());
+        }
+        let uncovered = self.uncovered_rows(q, &covered)?;
+        answered(candidates, uncovered)
+    }
+
+    fn knn_probe_hnsw(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        index_id: u64,
+        tkey: &str,
+    ) -> KnnProbeOutcome {
+        let Some(snapshot) = self.knn_hnsw_snapshot(tkey, index_id) else {
+            return Answered(None);
+        };
+        let HnswProbeSnapshot {
+            segments,
+            trust_label_count,
+            mems,
+        } = snapshot;
+        // No graph at all: this column is answered by the exact scan.
+        if segments.is_empty() && mems.is_empty() {
+            return Answered(None);
+        }
         let search_option = index::hnsw_handler::KnnSearchOption { ef: q.options.ef };
-        // `encode=plain` HNSW already computes exact `f32` distances inside the
-        // graph, so it does not need a `topn * 4` rerank pool (which would
-        // also silently inflate `ef.max(k)` above the user's `WITH (ef = ...)`).
-        // Pre-scored hits are valid only when every graph is plain AND its
-        // metric matches the query metric.
         let query_metric = index::vector::Metric::parse(q.metric);
+        // `encode=plain` HNSW already computes exact `f32` distances inside the
+        // graph, so it does not need a `topn * 4` rerank pool.
+        let mut can_prescore = Self::hnsw_can_prescore(q, &segments, &mems, query_metric);
+        let k = if can_prescore {
+            q.topn.max(1)
+        } else {
+            self.candidate_budget(q)
+        };
+        // Fast path for a single sealed plain segment with no in-memory tail:
+        // skip `MergeKnn` and intermediate `hits` allocation.
+        if segments.len() == 1 && mems.is_empty() && can_prescore {
+            return self.knn_probe_hnsw_single(q, &segments[0], query_metric, k, trust_label_count);
+        }
+        if materialization::reserve_elements::<(usize, f64, f64)>(k.saturating_mul(2)).is_err() {
+            return Answered(None);
+        }
+        let mut merge = index::merge_knn::MergeKnn::new(1, k, index::merge_knn::Compare::Max, None);
+        merge.begin();
+        let Some(seg_labelled) =
+            Self::knn_hnsw_merge_segments(q, &segments, search_option, &mut merge, k)
+        else {
+            return Answered(None);
+        };
+        let Some(mem_labelled) =
+            Self::knn_hnsw_merge_mems(q, &mems, &mut merge, k, query_metric, &mut can_prescore)
+        else {
+            return Answered(None);
+        };
+        let labelled = seg_labelled + mem_labelled;
+        merge.end();
+        let candidates: HashSet<usize> = merge
+            .hits_by_idx(0)
+            .iter()
+            .map(|&(_, r)| r as usize)
+            .collect();
+        if trust_label_count && all_covered(q, labelled) {
+            let scored =
+                can_prescore.then(|| plain_scored_hits(merge.hits_by_idx(0), query_metric));
+            return Answered(answered_scored(candidates, Vec::new(), scored));
+        }
+        // The counts disagree, so which rows are missing has to be answered with
+        // the labels themselves.
+        let Some(covered) = self.knn_hnsw_covered(&segments, &mems, labelled) else {
+            return Answered(None);
+        };
+        let Some(uncovered) = self.uncovered_rows(q, &covered) else {
+            return Answered(None);
+        };
+        Answered(answered(candidates, uncovered))
+    }
+
+    fn hnsw_can_prescore(
+        q: &KnnCandidateScan<'_>,
+        segments: &[std::sync::Arc<crate::blocks::LoadedVectorIndex>],
+        mems: &[std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>],
+        query_metric: index::vector::Metric,
+    ) -> bool {
         let mut can_prescore = q.elem_is_f32
             && segments.iter().all(|seg| {
                 let idx = seg.index.index();
                 idx.encoding() == index::vector::HnswEncoding::Plain && idx.metric() == query_metric
             });
-        for mem in &mems {
+        for mem in mems {
             if let Ok(mem) = mem.try_lock() {
                 let idx = mem.index();
                 can_prescore &= idx.encoding() == index::vector::HnswEncoding::Plain
                     && idx.metric() == query_metric;
             }
         }
-        let k = if can_prescore {
-            q.topn.max(1)
-        } else {
-            self.candidate_budget(q)
-        };
-        let plain_scored = |hits: &[(f32, u64)]| -> Vec<(usize, f64, f64)> {
-            hits.iter()
-                .map(|&(d, row)| {
-                    let df = f64::from(d);
-                    let (sim, dist) = match query_metric {
-                        index::vector::Metric::Ip => (-df, df),
-                        index::vector::Metric::Cos => {
-                            let c = -df;
-                            (c, 1.0 - c)
-                        }
-                        index::vector::Metric::L2 => (1.0 / (1.0 + df), df),
-                    };
-                    (row as usize, sim, dist)
-                })
-                .collect()
-        };
-        // Fast path for a single sealed plain segment with no in-memory tail:
-        // skip `MergeKnn` and intermediate `hits` allocation.
-        if segments.len() == 1 && mems.is_empty() && can_prescore {
-            let seg = &segments[0];
-            if seg.index.dims() != q.query.len() {
-                return None;
-            }
-            labelled = seg.labels.len();
-            let seg_k = k.min(seg.labels.len().max(1));
-            materialization::reserve(
-                seg.index
-                    .index()
-                    .search_workspace_bytes(seg_k, q.options.ef),
-            )
-            .ok()?;
-            materialization::reserve_elements::<(usize, f64, f64)>(seg_k.saturating_mul(2)).ok()?;
-            let raw: Vec<(usize, f32)> = match q.allowed {
-                Some(allowed) => {
-                    seg.index
-                        .search_index_filtered(q.query, seg_k, search_option, &|node| {
-                            seg.labels
-                                .get(node)
-                                .is_some_and(|label| allowed.contains(u64::from(*label)))
-                        })
-                }
-                None => seg.index.search_index(q.query, seg_k, search_option),
-            };
-            let candidates: std::collections::HashSet<usize> = raw
-                .iter()
-                .map(|&(node, _)| seg.labels[node] as usize)
-                .collect();
-            if trust_label_count && all_covered(q, labelled) {
-                let scored: Vec<(usize, f64, f64)> = raw
-                    .iter()
-                    .map(|&(node, d)| {
-                        let df = f64::from(d);
-                        let (sim, dist) = match query_metric {
-                            index::vector::Metric::Ip => (-df, df),
-                            index::vector::Metric::Cos => {
-                                let c = -df;
-                                (c, 1.0 - c)
-                            }
-                            index::vector::Metric::L2 => (1.0 / (1.0 + df), df),
-                        };
-                        (seg.labels[node] as usize, sim, dist)
-                    })
-                    .collect();
-                return answered_scored(candidates, Vec::new(), Some(scored));
-            }
-            materialization::reserve_elements::<usize>(labelled).ok()?;
-            let mut covered: HashSet<usize> = HashSet::with_capacity(labelled);
-            covered.extend(seg.labels.iter().map(|label| *label as usize));
-            let uncovered = self.uncovered_rows(q, &covered)?;
-            return answered(candidates, uncovered);
+        can_prescore
+    }
+
+    fn knn_hnsw_snapshot(&self, tkey: &str, index_id: u64) -> Option<HnswProbeSnapshot> {
+        let tables = self.tables.lock().unwrap();
+        let entry = tables.get(tkey)?;
+        let segments = entry.vector.get(&index_id).cloned().unwrap_or_default();
+        let trust_label_count = !entry.invalid_hnsw_coverage.contains(&index_id);
+        let mems = entry
+            .hnsw_mem
+            .iter()
+            .filter(|((id, _), _)| *id == index_id)
+            .map(|(_, m)| std::sync::Arc::clone(m))
+            .collect();
+        Some(HnswProbeSnapshot {
+            segments,
+            trust_label_count,
+            mems,
+        })
+    }
+
+    fn knn_probe_hnsw_single(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        seg: &crate::blocks::LoadedVectorIndex,
+        query_metric: index::vector::Metric,
+        k: usize,
+        trust_label_count: bool,
+    ) -> KnnProbeOutcome {
+        if seg.index.dims() != q.query.len() {
+            return Answered(None);
         }
-        materialization::reserve_elements::<(usize, f64, f64)>(k.saturating_mul(2)).ok()?;
-        let mut merge = index::merge_knn::MergeKnn::new(1, k, index::merge_knn::Compare::Max, None);
-        merge.begin();
-        for seg in &segments {
+        let labelled = seg.labels.len();
+        let seg_k = k.min(seg.labels.len().max(1));
+        let search_option = index::hnsw_handler::KnnSearchOption { ef: q.options.ef };
+        if materialization::reserve(
+            seg.index
+                .index()
+                .search_workspace_bytes(seg_k, q.options.ef),
+        )
+        .is_err()
+            || materialization::reserve_elements::<(usize, f64, f64)>(seg_k.saturating_mul(2))
+                .is_err()
+        {
+            return Answered(None);
+        }
+        let raw: Vec<(usize, f32)> = match q.allowed {
+            Some(allowed) => {
+                seg.index
+                    .search_index_filtered(q.query, seg_k, search_option, &|node| {
+                        seg.labels
+                            .get(node)
+                            .is_some_and(|label| allowed.contains(u64::from(*label)))
+                    })
+            }
+            None => seg.index.search_index(q.query, seg_k, search_option),
+        };
+        let candidates: HashSet<usize> = raw
+            .iter()
+            .map(|&(node, _)| seg.labels[node] as usize)
+            .collect();
+        if trust_label_count && all_covered(q, labelled) {
+            let scored: Vec<(usize, f64, f64)> = raw
+                .iter()
+                .map(|&(node, d)| {
+                    let (sim, dist) = metric_scores(d, query_metric);
+                    (seg.labels[node] as usize, sim, dist)
+                })
+                .collect();
+            return Answered(answered_scored(candidates, Vec::new(), Some(scored)));
+        }
+        if materialization::reserve_elements::<usize>(labelled).is_err() {
+            return Answered(None);
+        }
+        let mut covered: HashSet<usize> = HashSet::with_capacity(labelled);
+        covered.extend(seg.labels.iter().map(|label| *label as usize));
+        let Some(uncovered) = self.uncovered_rows(q, &covered) else {
+            return Answered(None);
+        };
+        Answered(answered(candidates, uncovered))
+    }
+
+    fn knn_hnsw_merge_segments(
+        q: &KnnCandidateScan<'_>,
+        segments: &[std::sync::Arc<crate::blocks::LoadedVectorIndex>],
+        search_option: index::hnsw_handler::KnnSearchOption,
+        merge: &mut index::merge_knn::MergeKnn,
+        k: usize,
+    ) -> Option<usize> {
+        let mut labelled = 0usize;
+        for seg in segments {
             if seg.index.dims() != q.query.len() {
                 return None;
             }
@@ -858,63 +1050,86 @@ impl Engine {
                 .collect();
             merge.search(0, &hits);
         }
-        for mem in &mems {
+        Some(labelled)
+    }
+
+    fn knn_hnsw_merge_mems(
+        q: &KnnCandidateScan<'_>,
+        mems: &[std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>],
+        merge: &mut index::merge_knn::MergeKnn,
+        k: usize,
+        query_metric: index::vector::Metric,
+        can_prescore: &mut bool,
+    ) -> Option<usize> {
+        let mut labelled = 0usize;
+        for mem in mems {
             // `try_lock`: the query path is synchronous. A graph the build is
             // filling is skipped, which is what an empty one would report.
-            if let Ok(mem) = mem.try_lock() {
-                if mem.dims != q.query.len() {
-                    return None;
-                }
-                let idx = mem.index();
-                can_prescore &= idx.encoding() == index::vector::HnswEncoding::Plain
-                    && idx.metric() == query_metric;
-                // Coverage is what the segment *holds*, not what it returned: a
-                // `topn * 4` result set can never cover a table, so adding only
-                // the hits made every indexed query declare itself incomplete and
-                // fall back to the exact scan.
-                labelled += mem.rows().len();
-                materialization::reserve(idx.search_workspace_bytes(k, q.options.ef)).ok()?;
-                materialization::reserve_elements::<(usize, f32)>(k.min(mem.rows().len())).ok()?;
-                let hits = match q.allowed {
-                    Some(allowed) => {
-                        mem.search_filtered_with_ef(q.query, k, q.options.ef, &|row| {
-                            allowed.contains(row)
-                        })
-                    }
-                    None => mem.search_with_ef(q.query, k, q.options.ef),
-                };
-                for (row, dist) in hits {
-                    merge.add_result(0, dist, row);
-                }
+            let Ok(mem) = mem.try_lock() else {
+                continue;
+            };
+            if mem.dims != q.query.len() {
+                return None;
+            }
+            let idx = mem.index();
+            *can_prescore &= idx.encoding() == index::vector::HnswEncoding::Plain
+                && idx.metric() == query_metric;
+            // Coverage is what the segment *holds*, not what it returned.
+            labelled += mem.rows().len();
+            materialization::reserve(idx.search_workspace_bytes(k, q.options.ef)).ok()?;
+            materialization::reserve_elements::<(usize, f32)>(k.min(mem.rows().len())).ok()?;
+            let hits = match q.allowed {
+                Some(allowed) => mem.search_filtered_with_ef(q.query, k, q.options.ef, &|row| {
+                    allowed.contains(row)
+                }),
+                None => mem.search_with_ef(q.query, k, q.options.ef),
+            };
+            for (row, dist) in hits {
+                merge.add_result(0, dist, row);
             }
         }
-        merge.end();
-        let candidates: std::collections::HashSet<usize> = merge
-            .hits_by_idx(0)
-            .iter()
-            .map(|&(_, r)| r as usize)
-            .collect();
-        if trust_label_count && all_covered(q, labelled) {
-            let scored = can_prescore.then(|| plain_scored(merge.hits_by_idx(0)));
-            return answered_scored(candidates, Vec::new(), scored);
-        }
-        // The counts disagree, so which rows are missing has to be answered with
-        // the labels themselves: a delete leaves its row in the graph (the
-        // segments stay append-only until compaction), which makes `labelled`
-        // exceed the live count for a graph that still covers every live row.
+        Some(labelled)
+    }
+
+    fn knn_hnsw_covered(
+        &self,
+        segments: &[std::sync::Arc<crate::blocks::LoadedVectorIndex>],
+        mems: &[std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>],
+        labelled: usize,
+    ) -> Option<HashSet<usize>> {
         materialization::reserve_elements::<usize>(labelled).ok()?;
         let mut covered: HashSet<usize> = HashSet::with_capacity(labelled);
-        for seg in &segments {
+        for seg in segments {
             covered.extend(seg.labels.iter().map(|label| *label as usize));
         }
-        for mem in &mems {
+        for mem in mems {
             if let Ok(mem) = mem.try_lock() {
                 covered.extend(mem.rows().iter().map(|row| *row as usize));
             }
         }
-        let uncovered = self.uncovered_rows(q, &covered)?;
-        answered(candidates, uncovered)
+        Some(covered)
     }
+}
+
+fn metric_scores(distance: f32, metric: index::vector::Metric) -> (f64, f64) {
+    let df = f64::from(distance);
+    match metric {
+        index::vector::Metric::Ip => (-df, df),
+        index::vector::Metric::Cos => {
+            let c = -df;
+            (c, 1.0 - c)
+        }
+        index::vector::Metric::L2 => (1.0 / (1.0 + df), df),
+    }
+}
+
+fn plain_scored_hits(hits: &[(f32, u64)], metric: index::vector::Metric) -> Vec<(usize, f64, f64)> {
+    hits.iter()
+        .map(|&(d, row)| {
+            let (sim, dist) = metric_scores(d, metric);
+            (row as usize, sim, dist)
+        })
+        .collect()
 }
 
 /// The physical KNN scan: exact scoring and ranking of the scanned rows.
