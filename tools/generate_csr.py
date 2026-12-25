@@ -5,6 +5,7 @@ import os
 from generate_util.cli import run_generate, skip_if_exists
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import generate_sparse_data
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -29,19 +30,16 @@ def generate(generate_if_exists: bool, copy_dir: str):
     indptr, indices, data = generate_sparse_data(row_n, max_dim, sparsity)
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} ( c1 SPARSE(FLOAT, {max_dim}));\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT csr);\n"
+        write_ok(
+            slt_file, f"CREATE TABLE {table_name} ( c1 SPARSE(FLOAT, {max_dim}));\n"
         )
-        slt_file.write("\n")
+
+        write_ok(
+            slt_file,
+            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT csr);\n",
+        )
 
         slt_file.write("query I\n")
         slt_file.write(f"SELECT c1 FROM {table_name};\n")
@@ -57,9 +55,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
                     slt_file.write(",")
             slt_file.write("]\n")
         slt_file.write("\n")
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
     with open(csr_path, "wb") as csr_file:
         csr_file.write(row_n.to_bytes(8, "little"))

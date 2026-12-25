@@ -2,6 +2,7 @@ import os
 import random
 
 from generate_util.cli import run_generate
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -31,14 +32,11 @@ def generate(generate_if_exists: bool, copy_dir: str):
         )
         return
     with open(slt_path1, "w") as test_slt_file1, open(slt_path2, "w") as test_slt_file2:
-        test_slt_file1.write("statement ok\n")
-        test_slt_file1.write(f"DROP TABLE IF EXISTS {table_name1};\n")
-        test_slt_file1.write("\n")
-        test_slt_file1.write("statement ok\n")
-        test_slt_file1.write(
-            f'CREATE TABLE {table_name1} (c1 integer, c2 boolean) PROPERTIES (bloom_filter_columns = "c1,c2");\n'
+        write_ok(test_slt_file1, f"DROP TABLE IF EXISTS {table_name1};\n")
+        write_ok(
+            test_slt_file1,
+            f'CREATE TABLE {table_name1} (c1 integer, c2 boolean) PROPERTIES (bloom_filter_columns = "c1,c2");\n',
         )
-        test_slt_file1.write("\n")
         test_slt_file1.write("statement ok\n")
         test_slt_file1.write(
             f"COPY {table_name1} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
@@ -58,14 +56,11 @@ def generate(generate_if_exists: bool, copy_dir: str):
         test_slt_file1.write("statement ok\n")
         test_slt_file1.write(f"DROP TABLE {table_name1};\n")
 
-        test_slt_file2.write("statement ok\n")
-        test_slt_file2.write(f"DROP TABLE IF EXISTS {table_name2};\n")
-        test_slt_file2.write("\n")
-        test_slt_file2.write("statement ok\n")
-        test_slt_file2.write(
-            f'CREATE TABLE {table_name2} (c1 integer, c2 boolean) PROPERTIES (bloom_filter_columns = "c1,c2");\n'
+        write_ok(test_slt_file2, f"DROP TABLE IF EXISTS {table_name2};\n")
+        write_ok(
+            test_slt_file2,
+            f'CREATE TABLE {table_name2} (c1 integer, c2 boolean) PROPERTIES (bloom_filter_columns = "c1,c2");\n',
         )
-        test_slt_file2.write("\n")
         test_slt_file2.write("statement ok\n")
         test_slt_file2.write(
             f"COPY {table_name2} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"

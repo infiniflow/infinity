@@ -4,6 +4,7 @@ import os
 import random
 
 from generate_util.cli import run_generate
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exist: bool, copy_dir: str):
@@ -31,21 +32,17 @@ def generate(generate_if_exist: bool, copy_dir: str):
         return
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} (c1 INTEGER, c2 EMBEDDING(FLOAT, {dim}));\n"
+        write_ok(
+            slt_file,
+            f"CREATE TABLE {table_name} (c1 INTEGER, c2 EMBEDDING(FLOAT, {dim}));\n",
         )
-        slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE INDEX {index_name} ON {table_name}(c2) USING Hnsw WITH (M = {M}, ef_construction = {ef_construction}, metric = {metric});\n"
+        write_ok(
+            slt_file,
+            f"CREATE INDEX {index_name} ON {table_name}(c2) USING Hnsw WITH (M = {M}, ef_construction = {ef_construction}, metric = {metric});\n",
         )
-        slt_file.write("\n")
 
         row_id = 0
         for i in range(insert_n):
@@ -82,9 +79,7 @@ def generate(generate_if_exist: bool, copy_dir: str):
             slt_file.write(f"{row_id}\n")
             slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 if __name__ == "__main__":

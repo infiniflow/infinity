@@ -3,6 +3,7 @@
 
 from generate_util.cli import run_generate
 from generate_util.import_case import prepare_import_case
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -17,24 +18,17 @@ def generate(generate_if_exists: bool, copy_dir: str):
         return
     with open(slt_path, "w") as slt_file:
         for i in range(loop_n):
-            slt_file.write("statement ok\n")
-            slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-            slt_file.write("\n")
+            write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-            slt_file.write("statement ok\n")
-            slt_file.write(f"CREATE TABLE {table_name} (c1 INTEGER);\n")
-            slt_file.write("\n")
+            write_ok(slt_file, f"CREATE TABLE {table_name} (c1 INTEGER);\n")
 
             for _ in range(import_n):
-                slt_file.write("statement ok\n")
-                slt_file.write(
-                    f"COPY {table_name} FROM '{copy_dir}{csv_name}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+                write_ok(
+                    slt_file,
+                    f"COPY {table_name} FROM '{copy_dir}{csv_name}' WITH ( DELIMITER ',', FORMAT CSV );\n",
                 )
-                slt_file.write("\n")
 
-            slt_file.write("statement ok\n")
-            slt_file.write(f"DROP TABLE {table_name};\n")
-            slt_file.write("\n")
+            write_ok(slt_file, f"DROP TABLE {table_name};\n")
         # # The delete will throw exception when compacting, so add this to wait for sometime
         # slt_file.write("statement ok\n")
         # slt_file.write("SELECT * FROM {};\n".format(table_name))

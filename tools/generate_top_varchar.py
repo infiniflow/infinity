@@ -3,6 +3,7 @@ import random
 import string
 
 from generate_util.cli import run_generate, skip_if_exists
+from generate_util.slt import write_ok
 
 
 def my_get_random_string(i):
@@ -37,12 +38,8 @@ def generate(generate_if_exists: bool, copy_dir: str):
         random.shuffle(x)
         top_csv_file.writelines(f"{s},{i}\n" for s, i in x)
 
-        top_slt_file.write("statement ok\n")
-        top_slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        top_slt_file.write("\n")
-        top_slt_file.write("statement ok\n")
-        top_slt_file.write(f"CREATE TABLE {table_name} (c1 varchar, c2 integer);\n")
-        top_slt_file.write("\n")
+        write_ok(top_slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
+        write_ok(top_slt_file, f"CREATE TABLE {table_name} (c1 varchar, c2 integer);\n")
         top_slt_file.write("statement ok\n")
         top_slt_file.write(
             f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"

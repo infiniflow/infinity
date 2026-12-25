@@ -4,6 +4,7 @@
 import os
 
 from generate_util.cli import run_generate, skip_if_exists
+from generate_util.slt import write_ok
 
 
 def generate1(generate_if_exists: bool, copy_dir: str):
@@ -27,13 +28,9 @@ def generate1(generate_if_exists: bool, copy_dir: str):
         csv_file.writelines(f"{row}\n" for row in range(row_n))
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 INTEGER);\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"CREATE TABLE {table_name} (c1 INTEGER);\n")
 
         slt_file.write("query I\n")
         slt_file.write(
@@ -48,17 +45,11 @@ def generate1(generate_if_exists: bool, copy_dir: str):
         slt_file.write(f"{row_n}\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"SHOW TABLE {table_name} SEGMENT 0;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"SHOW TABLE {table_name} SEGMENT 0;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"SHOW TABLE {table_name} SEGMENT 1;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"SHOW TABLE {table_name} SEGMENT 1;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 def generate_big_columns_csv(num, filename):

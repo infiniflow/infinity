@@ -2,6 +2,7 @@ import { InfoCard } from '@/components/info-card';
 import { showConfigs, showVariables } from './actions';
 
 export const dynamic = 'force-dynamic';
+// import { getProducts } from '@/lib/db';
 
 function KeyValue({ name, value }: { name: string; value: unknown }) {
   return (
@@ -10,7 +11,29 @@ function KeyValue({ name, value }: { name: string; value: unknown }) {
     </p>
   );
 }
-// import { getProducts } from '@/lib/db';
+
+function EntriesCard({
+  title,
+  description,
+  entries,
+  omitErrorCode = false,
+}: {
+  title: string;
+  description: string;
+  entries: Record<string, unknown> | null | undefined;
+  omitErrorCode?: boolean;
+}) {
+  return (
+    <InfoCard title={title} description={description}>
+      {Object.entries(entries ?? {})
+        .filter(([key]) => !omitErrorCode || key !== 'error_code')
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => (
+          <KeyValue key={key} name={key} value={value} />
+        ))}
+    </InfoCard>
+  );
+}
 
 export default async function ProductsPage() {
   const configs = await showConfigs();
@@ -19,20 +42,17 @@ export default async function ProductsPage() {
   return (
     <div className="flex flex-col space-y-4">
       <InfoCard title="Briefs" description="Node briefs." />
-      <InfoCard title="Configures" description="System configures.">
-        {/* Render whatever the server actually returns: the previous list
-            was hard-coded for the C++ build and the Rust server answers six
-            of those keys, so most rows showed `undefined`. */}
-        {Object.entries(configs ?? {})
-          .filter(([key]) => key !== 'error_code')
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, value]) => <KeyValue key={key} name={key} value={value} />)}
-      </InfoCard>
-      <InfoCard title="Variables" description="System global variables.">
-        {Object.entries(variables ?? {})
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, value]) => <KeyValue key={key} name={key} value={value} />)}
-      </InfoCard>
+      <EntriesCard
+        title="Configures"
+        description="System configures."
+        entries={configs as Record<string, unknown> | null}
+        omitErrorCode
+      />
+      <EntriesCard
+        title="Variables"
+        description="System global variables."
+        entries={variables as Record<string, unknown> | null}
+      />
     </div>
   );
 }

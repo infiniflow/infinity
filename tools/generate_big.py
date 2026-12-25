@@ -2,6 +2,7 @@ import os
 import random
 
 from generate_util.cli import run_generate
+from generate_util.slt import write_ok
 
 
 def _write_big_table(
@@ -21,12 +22,8 @@ def _write_big_table(
         )
         return
     with open(slt_path, "w") as slt_file, open(csv_path, "w") as csv_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
-        slt_file.write("statement ok\n")
-        slt_file.write(f"{create_sql}\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
+        write_ok(slt_file, f"{create_sql}\n")
         slt_file.write("query I\n")
         slt_file.write(
             f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"

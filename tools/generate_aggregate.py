@@ -2,6 +2,7 @@ import os
 
 import numpy as np
 from generate_util.cli import run_generate, skip_if_exists
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -27,9 +28,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
             agg_file.write("\n")
 
         # write to slt
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
         slt_file.write("statement ok\n")
         slt_file.write(f"CREATE TABLE {table_name} (c1 int, c2 float);\n")

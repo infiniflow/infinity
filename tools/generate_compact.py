@@ -4,6 +4,7 @@ import os
 import random
 
 from generate_util.cli import run_generate, skip_if_exists
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -33,13 +34,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
         csv_file.writelines(f"{x1},{y1}\n" for x1, y1 in zip(x, y))
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 INTEGER, c2 BOOLEAN);\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"CREATE TABLE {table_name} (c1 INTEGER, c2 BOOLEAN);\n")
 
         slt_file.write("query I\n")
         slt_file.write(
@@ -48,13 +45,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
         slt_file.write("----\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DELETE FROM {table_name} WHERE c2 = False;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DELETE FROM {table_name} WHERE c2 = False;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COMPACT TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"COMPACT TABLE {table_name};\n")
 
         slt_file.write("query I\n")
         slt_file.write(f"SELECT COUNT(*) FROM {table_name};\n")
@@ -67,9 +60,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
         slt_file.write("----\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 if __name__ == "__main__":

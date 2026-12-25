@@ -4,6 +4,7 @@ import random
 from collections import defaultdict
 
 from generate_util.cli import run_generate, skip_if_exists
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -38,20 +39,15 @@ def generate(generate_if_exists: bool, copy_dir: str):
                 groupby_c2[c2].append(c1)
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
 
         for c_path in [copy_path, copy_path2]:
-            slt_file.write("statement ok\n")
-            slt_file.write(
-                f"COPY {table_name} FROM '{c_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+            write_ok(
+                slt_file,
+                f"COPY {table_name} FROM '{c_path}' WITH ( DELIMITER ',', FORMAT CSV );\n",
             )
-            slt_file.write("\n")
 
         slt_file.write("query III rowsort\n")
         slt_file.write(f"SELECT c2, COUNT(*), SUM(c1) FROM {table_name} GROUP BY c2;\n")
@@ -73,9 +69,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
         slt_file.writelines(select_res)
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
 
 if __name__ == "__main__":

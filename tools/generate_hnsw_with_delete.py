@@ -5,6 +5,7 @@ import os
 import random
 
 from generate_util.cli import run_generate, skip_if_exists
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy: bool):
@@ -87,15 +88,12 @@ def generate(generate_if_exists: bool, copy: bool):
         os.system(f"cp {csv_path} {copy_path}")
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} (c1 EMBEDDING(FLOAT, {embedding_len}), c2 INTEGER);\n"
+        write_ok(
+            slt_file,
+            f"CREATE TABLE {table_name} (c1 EMBEDDING(FLOAT, {embedding_len}), c2 INTEGER);\n",
         )
-        slt_file.write("\n")
 
         slt_file.write("query I\n")
         slt_file.write(
@@ -104,15 +102,12 @@ def generate(generate_if_exists: bool, copy: bool):
         slt_file.write("----\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DELETE FROM {table_name} WHERE c2 = 1;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DELETE FROM {table_name} WHERE c2 = 1;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE INDEX {index_name} ON {table_name}(c1) USING HNSW WITH (M = 100, ef_construction = 100, metric = l2);\n"
+        write_ok(
+            slt_file,
+            f"CREATE INDEX {index_name} ON {table_name}(c1) USING HNSW WITH (M = 100, ef_construction = 100, metric = l2);\n",
         )
-        slt_file.write("\n")
 
         for v_x in x:
             slt_file.write("query I\n")
@@ -126,9 +121,7 @@ def generate(generate_if_exists: bool, copy: bool):
                 slt_file.write(f"[{to_result_embedding(v_x)}]\n")
             slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DELETE FROM {table_name} WHERE c2 = 2;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DELETE FROM {table_name} WHERE c2 = 2;\n")
 
         random.shuffle(x)
         for v_x in x:
@@ -143,9 +136,7 @@ def generate(generate_if_exists: bool, copy: bool):
                 slt_file.write(f"[{to_result_embedding(v_x)}]\n")
             slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 if __name__ == "__main__":
