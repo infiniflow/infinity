@@ -100,11 +100,10 @@ func callThrift[Resp thriftResponse](action string, call func() (Resp, error)) (
 
 func callThriftMethod[Req any, Resp thriftResponse](
 	action string,
-	ctx context.Context,
 	method func(context.Context, *Req) (Resp, error),
 	req *Req,
 ) (Resp, error) {
-	resp, err := method(ctx, req)
+	resp, err := method(context.Background(), req)
 	var zero Resp
 	if err != nil {
 		return zero, NewInfinityException(

@@ -15,8 +15,6 @@
 package infinity
 
 import (
-	"context"
-
 	thriftapi "github.com/infiniflow/infinity-go-sdk/internal/thrift"
 )
 
@@ -77,8 +75,7 @@ func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, 
 	}
 
 	// Call thrift
-	ctx := context.Background()
-	_, err = callThriftMethod("create table", ctx, d.conn.client.CreateTable, req)
+	_, err = callThriftMethod("create table", d.conn.client.CreateTable, req)
 	if err != nil {
 		return nil, err
 	}
@@ -107,14 +104,7 @@ func (d *Database) DropTable(tableName string, conflictType ConflictType) (inter
 		ConflictType: dropConflict,
 	}
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("drop table", ctx, d.conn.client.DropTable, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("drop table", d.conn.client.DropTable, req)
 }
 
 // ListTables lists all tables
@@ -128,14 +118,7 @@ func (d *Database) ListTables() (interface{}, error) {
 	req.DbName = d.dbName
 	req.SessionID = d.conn.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("list tables", ctx, d.conn.client.ListTable, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("list tables", d.conn.client.ListTable, req)
 }
 
 // ShowTable shows table details
@@ -150,14 +133,7 @@ func (d *Database) ShowTable(tableName string) (interface{}, error) {
 	req.TableName = tableName
 	req.SessionID = d.conn.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show table", ctx, d.conn.client.ShowTable, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show table", d.conn.client.ShowTable, req)
 }
 
 // GetTable gets a table object
@@ -173,8 +149,7 @@ func (d *Database) GetTable(tableName string) (*Table, error) {
 	req.SessionID = d.conn.GetSessionID()
 
 	// Call thrift
-	ctx := context.Background()
-	_, err := callThriftMethod("get table", ctx, d.conn.client.GetTable, req)
+	_, err := callThriftMethod("get table", d.conn.client.GetTable, req)
 	if err != nil {
 		return nil, err
 	}
@@ -199,14 +174,7 @@ func (d *Database) CreateTableSnapshot(snapshotName string, tableName string) (i
 	req.TableName = tableName
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("create table snapshot", ctx, d.conn.client.CreateTableSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("create table snapshot", d.conn.client.CreateTableSnapshot, req)
 }
 
 // RestoreTableSnapshot restores a table from a snapshot
@@ -225,12 +193,5 @@ func (d *Database) RestoreTableSnapshot(snapshotName string) (interface{}, error
 	req.SnapshotName = snapshotName
 	req.Scope = "table"
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("restore table snapshot", ctx, d.conn.client.RestoreSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("restore table snapshot", d.conn.client.RestoreSnapshot, req)
 }

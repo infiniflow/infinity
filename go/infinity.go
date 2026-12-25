@@ -283,8 +283,7 @@ func (c *InfinityConnection) CreateDatabase(dbName string, conflictType Conflict
 	req.DbComment = comment
 
 	// Call thrift
-	ctx := context.Background()
-	_, err = callThriftMethod("create database", ctx, c.client.CreateDatabase, req)
+	_, err = callThriftMethod("create database", c.client.CreateDatabase, req)
 	if err != nil {
 		return nil, err
 	}
@@ -302,14 +301,7 @@ func (c *InfinityConnection) ListDatabases() (interface{}, error) {
 	req := thriftapi.NewListDatabaseRequest()
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("list databases", ctx, c.client.ListDatabase, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("list databases", c.client.ListDatabase, req)
 }
 
 // ShowDatabase shows details of a specific database
@@ -323,14 +315,7 @@ func (c *InfinityConnection) ShowDatabase(dbName string) (interface{}, error) {
 	req.DbName = dbName
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show database", ctx, c.client.ShowDatabase, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show database", c.client.ShowDatabase, req)
 }
 
 // DropDatabase drops a database
@@ -353,14 +338,7 @@ func (c *InfinityConnection) DropDatabase(dbName string, conflictType ConflictTy
 		ConflictType: dropConflict,
 	}
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("drop database", ctx, c.client.DropDatabase, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("drop database", c.client.DropDatabase, req)
 }
 
 // GetDatabase gets a database object
@@ -375,8 +353,7 @@ func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
 	req.SessionID = c.GetSessionID()
 
 	// Call thrift
-	ctx := context.Background()
-	_, err := callThriftMethod("get database", ctx, c.client.GetDatabase, req)
+	_, err := callThriftMethod("get database", c.client.GetDatabase, req)
 	if err != nil {
 		return nil, err
 	}
@@ -394,14 +371,7 @@ func (c *InfinityConnection) ShowCurrentNode() (interface{}, error) {
 	req := thriftapi.NewShowCurrentNodeRequest()
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show current node", ctx, c.client.ShowCurrentNode, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show current node", c.client.ShowCurrentNode, req)
 }
 
 // CreateDatabaseSnapshot creates a snapshot of a database
@@ -416,14 +386,7 @@ func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName 
 	req.DbName = dbName
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("create database snapshot", ctx, c.client.CreateDatabaseSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("create database snapshot", c.client.CreateDatabaseSnapshot, req)
 }
 
 // RestoreDatabaseSnapshot restores a database from a snapshot
@@ -438,14 +401,7 @@ func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (inter
 	req.SnapshotName = snapshotName
 	req.Scope = "database"
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("restore database snapshot", ctx, c.client.RestoreSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("restore database snapshot", c.client.RestoreSnapshot, req)
 }
 
 // CreateSystemSnapshot creates a system-wide snapshot
@@ -459,14 +415,7 @@ func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interfac
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("create system snapshot", ctx, c.client.CreateSystemSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("create system snapshot", c.client.CreateSystemSnapshot, req)
 }
 
 // RestoreSystemSnapshot restores the system from a snapshot
@@ -481,14 +430,7 @@ func (c *InfinityConnection) RestoreSystemSnapshot(snapshotName string) (interfa
 	req.SnapshotName = snapshotName
 	req.Scope = "system"
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("restore system snapshot", ctx, c.client.RestoreSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("restore system snapshot", c.client.RestoreSnapshot, req)
 }
 
 // ListSnapshots lists all snapshots
@@ -501,14 +443,7 @@ func (c *InfinityConnection) ListSnapshots() (interface{}, error) {
 	req := thriftapi.NewListSnapshotsRequest()
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("list snapshots", ctx, c.client.ListSnapshots, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("list snapshots", c.client.ListSnapshots, req)
 }
 
 // ShowSnapshot shows details of a specific snapshot
@@ -522,14 +457,7 @@ func (c *InfinityConnection) ShowSnapshot(snapshotName string) (interface{}, err
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show snapshot", ctx, c.client.ShowSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show snapshot", c.client.ShowSnapshot, req)
 }
 
 // DropSnapshot drops a snapshot
@@ -543,14 +471,7 @@ func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, err
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("drop snapshot", ctx, c.client.DropSnapshot, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("drop snapshot", c.client.DropSnapshot, req)
 }
 
 // Cleanup performs cleanup operations
@@ -642,14 +563,7 @@ func (c *InfinityConnection) SetConfig(configName string, configValue interface{
 	req.ConfigName = configName
 	req.ConfigValue = thriftConfigValue
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("set config", ctx, c.client.SetConfig, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("set config", c.client.SetConfig, req)
 }
 
 // ShowConfig shows a configuration value
@@ -664,8 +578,7 @@ func (c *InfinityConnection) ShowConfig(configName string) (*ConfigResponse, err
 	req.ConfigName = configName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show config", ctx, c.client.ShowConfig, req)
+	resp, err := callThriftMethod("show config", c.client.ShowConfig, req)
 	if err != nil {
 		return nil, err
 	}

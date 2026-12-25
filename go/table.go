@@ -51,8 +51,7 @@ func (t *Table) Rename(newTableName string) (interface{}, error) {
 	req.NewTableName_ = newTableName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("rename table", ctx, t.db.conn.client.RenameTable, req)
+	resp, err := callThriftMethod("rename table", t.db.conn.client.RenameTable, req)
 	if err != nil {
 		return nil, err
 	}
@@ -152,14 +151,7 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 	req.CreateOption = thriftapi.NewCreateOption()
 	req.CreateOption.ConflictType = createConflict
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("create index", ctx, t.db.conn.client.CreateIndex, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("create index", t.db.conn.client.CreateIndex, req)
 }
 
 // DropIndex drops an index
@@ -183,14 +175,7 @@ func (t *Table) DropIndex(indexName string, conflictType ConflictType) (interfac
 	req.DropOption = thriftapi.NewDropOption()
 	req.DropOption.ConflictType = dropConflict
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("drop index", ctx, t.db.conn.client.DropIndex, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("drop index", t.db.conn.client.DropIndex, req)
 }
 
 // ShowIndex shows index details
@@ -206,14 +191,7 @@ func (t *Table) ShowIndex(indexName string) (interface{}, error) {
 	req.TableName = t.tableName
 	req.IndexName = indexName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show index", ctx, t.db.conn.client.ShowIndex, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show index", t.db.conn.client.ShowIndex, req)
 }
 
 // ListIndexes lists all indexes
@@ -228,14 +206,7 @@ func (t *Table) ListIndexes() (interface{}, error) {
 	req.DbName = t.db.dbName
 	req.TableName = t.tableName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("list indexes", ctx, t.db.conn.client.ListIndex, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("list indexes", t.db.conn.client.ListIndex, req)
 }
 
 // DumpIndex dumps index information
@@ -251,14 +222,7 @@ func (t *Table) DumpIndex(indexName string) (interface{}, error) {
 	req.TableName = t.tableName
 	req.IndexName = indexName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("dump index", ctx, t.db.conn.client.DumpIndex, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("dump index", t.db.conn.client.DumpIndex, req)
 }
 
 // ShowColumns shows all columns
@@ -274,8 +238,7 @@ func (t *Table) ShowColumns() (interface{}, error) {
 	req.TableName = t.tableName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show columns", ctx, t.db.conn.client.ShowColumns, req)
+	resp, err := callThriftMethod("show columns", t.db.conn.client.ShowColumns, req)
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +260,7 @@ func (t *Table) ShowSegments() (interface{}, error) {
 	req.TableName = t.tableName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show segments", ctx, t.db.conn.client.ShowSegments, req)
+	resp, err := callThriftMethod("show segments", t.db.conn.client.ShowSegments, req)
 	if err != nil {
 		return nil, err
 	}
@@ -320,14 +282,7 @@ func (t *Table) ShowSegment(segmentID int) (interface{}, error) {
 	req.TableName = t.tableName
 	req.SegmentID = int64(segmentID)
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show segment", ctx, t.db.conn.client.ShowSegment, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show segment", t.db.conn.client.ShowSegment, req)
 }
 
 // ShowBlocks shows all blocks in a segment
@@ -344,8 +299,7 @@ func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
 	req.SegmentID = int64(segmentID)
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show blocks", ctx, t.db.conn.client.ShowBlocks, req)
+	resp, err := callThriftMethod("show blocks", t.db.conn.client.ShowBlocks, req)
 	if err != nil {
 		return nil, err
 	}
@@ -368,14 +322,7 @@ func (t *Table) ShowBlock(segmentID int, blockID int) (interface{}, error) {
 	req.SegmentID = int64(segmentID)
 	req.BlockID = int64(blockID)
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show block", ctx, t.db.conn.client.ShowBlock, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show block", t.db.conn.client.ShowBlock, req)
 }
 
 // ShowBlockColumn shows column information for a block
@@ -393,14 +340,7 @@ func (t *Table) ShowBlockColumn(segmentID int, blockID int, columnID int) (inter
 	req.BlockID = int64(blockID)
 	req.ColumnID = int64(columnID)
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("show block column", ctx, t.db.conn.client.ShowBlockColumn, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("show block column", t.db.conn.client.ShowBlockColumn, req)
 }
 
 // Insert inserts data
@@ -485,14 +425,7 @@ func (t *Table) Insert(data interface{}) (interface{}, error) {
 	req.TableName = t.tableName
 	req.Fields = fields
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("insert data", ctx, t.db.conn.client.Insert, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("insert data", t.db.conn.client.Insert, req)
 }
 
 // ImportData imports data from a file
@@ -539,14 +472,7 @@ func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interf
 	req.FileName = filePath
 	req.ImportOption = thriftImportOption
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("import data", ctx, t.db.conn.client.Import, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("import data", t.db.conn.client.Import, req)
 }
 
 // ExportData exports data to a file
@@ -597,14 +523,7 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 	req.ExportOption = thriftExportOption
 	req.Columns = columns
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("export data", ctx, t.db.conn.client.Export, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("export data", t.db.conn.client.Export, req)
 }
 
 // Delete deletes rows
@@ -633,14 +552,7 @@ func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
 	req.SessionID = t.db.conn.GetSessionID()
 	req.WhereExpr = whereExpr
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("delete rows", ctx, t.db.conn.client.Delete, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("delete rows", t.db.conn.client.Delete, req)
 }
 
 // Update updates rows matching the condition with the provided data
@@ -704,14 +616,7 @@ func (t *Table) Update(cond string, data map[string]interface{}) (interface{}, e
 	req.WhereExpr = whereExpr
 	req.UpdateExprArray = updateExprArray
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("update rows", ctx, t.db.conn.client.Update, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("update rows", t.db.conn.client.Update, req)
 }
 
 // ensureQueryBuilder reports whether the table can accept another query clause.
@@ -1326,14 +1231,7 @@ func (t *Table) Explain(explainType ExplainType) (interface{}, error) {
 	}
 	req.ExplainType = thriftExplainType
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("explain query", ctx, t.db.conn.client.Explain, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("explain query", t.db.conn.client.Explain, req)
 }
 
 // AlterIndex alters an index with the provided parameters
@@ -1363,14 +1261,7 @@ func (t *Table) AlterIndex(indexName string, optParams map[string]string) (inter
 	req.TableName = t.tableName
 	req.AlterIndexOptions = alterIndexOptions
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("alter index", ctx, t.db.conn.client.AlterIndex, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("alter index", t.db.conn.client.AlterIndex, req)
 }
 
 // AddColumns adds columns to the table
@@ -1392,14 +1283,7 @@ func (t *Table) AddColumns(columnDefs TableSchema) (interface{}, error) {
 	req.SessionID = t.db.conn.GetSessionID()
 	req.ColumnDefs = columnDefsList
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("add columns", ctx, t.db.conn.client.AddColumns, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("add columns", t.db.conn.client.AddColumns, req)
 }
 
 // DropColumns drops columns from the table
@@ -1426,14 +1310,7 @@ func (t *Table) DropColumns(columnNames interface{}) (interface{}, error) {
 	req.SessionID = t.db.conn.GetSessionID()
 	req.ColumnNames = columnNamesList
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("drop columns", ctx, t.db.conn.client.DropColumns, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("drop columns", t.db.conn.client.DropColumns, req)
 }
 
 // Compact compacts the table
@@ -1448,14 +1325,7 @@ func (t *Table) Compact() (interface{}, error) {
 	req.TableName = t.tableName
 	req.SessionID = t.db.conn.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := callThriftMethod("compact table", ctx, t.db.conn.client.Compact, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
+	return callThriftMethod("compact table", t.db.conn.client.Compact, req)
 }
 
 // QueryResult represents the result of a query
