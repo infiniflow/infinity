@@ -18,6 +18,8 @@ expression.workspace = true
 getrandom = "0.4"
 parser.workspace = true
 thrift = "0.17"
+storage.workspace = true
+catalog.workspace = true
 
 [[bin]]
 name = "emit-connect-call"
