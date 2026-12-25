@@ -1343,68 +1343,15 @@ func convertToThriftParsedExpr(expr *Expression) (*thriftapi.ParsedExpr, error) 
 			Arguments:    []*thriftapi.ParsedExpr{arg},
 		}
 
-	case ExprTypeLike:
-		// LIKE is represented as a function: like(column, pattern, escape)
-		funcExpr := &thriftapi.FunctionExpr{
-			FunctionName: "like",
+	case ExprTypeLike, ExprTypeNotLike:
+		name := "like"
+		if expr.Type == ExprTypeNotLike {
+			name = "not_like"
 		}
-		// Left operand is the column
-		leftArg, err := convertToThriftParsedExpr(expr.Left)
+		funcExpr, err := likeFunctionExpr(expr, name)
 		if err != nil {
 			return nil, err
 		}
-		funcExpr.Arguments = append(funcExpr.Arguments, leftArg)
-
-		// Pattern is the first argument
-		patternArg, err := convertToThriftParsedExpr(expr.Arguments[0])
-		if err != nil {
-			return nil, err
-		}
-		funcExpr.Arguments = append(funcExpr.Arguments, patternArg)
-
-		// Default escape character is backslash
-		escapeConst := &thriftapi.ConstantExpr{
-			LiteralType: thriftapi.LiteralType_String,
-			StrValue:    stringPtr("\\"),
-		}
-		escapeArg := &thriftapi.ParsedExpr{
-			Type: &thriftapi.ParsedExprType{
-				ConstantExpr: escapeConst,
-			},
-		}
-		funcExpr.Arguments = append(funcExpr.Arguments, escapeArg)
-		exprType.FunctionExpr = funcExpr
-
-	case ExprTypeNotLike:
-		// NOT LIKE is represented as a function: not_like(column, pattern, escape)
-		funcExpr := &thriftapi.FunctionExpr{
-			FunctionName: "not_like",
-		}
-		// Left operand is the column
-		leftArg, err := convertToThriftParsedExpr(expr.Left)
-		if err != nil {
-			return nil, err
-		}
-		funcExpr.Arguments = append(funcExpr.Arguments, leftArg)
-
-		// Pattern is the first argument
-		patternArg, err := convertToThriftParsedExpr(expr.Arguments[0])
-		if err != nil {
-			return nil, err
-		}
-		funcExpr.Arguments = append(funcExpr.Arguments, patternArg)
-
-		// Default escape character is backslash
-		escapeConst := &thriftapi.ConstantExpr{
-			LiteralType: thriftapi.LiteralType_String,
-			StrValue:    stringPtr("\\"),
-		}
-		escapeArg := &thriftapi.ParsedExpr{
-			Type: &thriftapi.ParsedExprType{
-				ConstantExpr: escapeConst,
-			},
-		}
-		funcExpr.Arguments = append(funcExpr.Arguments, escapeArg)
 		exprType.FunctionExpr = funcExpr
 
 	default:
@@ -1414,6 +1361,29 @@ func convertToThriftParsedExpr(expr *Expression) (*thriftapi.ParsedExpr, error) 
 	parsedExpr.Type = exprType
 	parsedExpr.AliasName = expr.Alias
 	return parsedExpr, nil
+}
+
+func likeFunctionExpr(expr *Expression, name string) (*thriftapi.FunctionExpr, error) {
+	funcExpr := &thriftapi.FunctionExpr{FunctionName: name}
+	leftArg, err := convertToThriftParsedExpr(expr.Left)
+	if err != nil {
+		return nil, err
+	}
+	funcExpr.Arguments = append(funcExpr.Arguments, leftArg)
+	patternArg, err := convertToThriftParsedExpr(expr.Arguments[0])
+	if err != nil {
+		return nil, err
+	}
+	funcExpr.Arguments = append(funcExpr.Arguments, patternArg)
+	escapeConst := &thriftapi.ConstantExpr{
+		LiteralType: thriftapi.LiteralType_String,
+		StrValue:    stringPtr("\\"),
+	}
+	escapeArg := &thriftapi.ParsedExpr{
+		Type: &thriftapi.ParsedExprType{ConstantExpr: escapeConst},
+	}
+	funcExpr.Arguments = append(funcExpr.Arguments, escapeArg)
+	return funcExpr, nil
 }
 
 // mapBinaryOperator maps SQL operators to function names
@@ -1811,6 +1781,30 @@ func parseElementType(typeStr string) (thriftapi.ElementType, error) {
 	}
 }
 
+func fillSparseConstant(expr *thriftapi.ConstantExpr, indices []int, values []float64) {
+	expr.LiteralType = thriftapi.LiteralType_SparseDoubleArray
+	expr.I64ArrayIdx = make([]int64, len(indices))
+	expr.F64ArrayValue = make([]float64, len(values))
+	for i, idx := range indices {
+		expr.I64ArrayIdx[i] = int64(idx)
+	}
+	for i, val := range values {
+		expr.F64ArrayValue[i] = val
+	}
+}
+
+func arrayConstantValues(elements []interface{}) ([]*thriftapi.ConstantExpr, error) {
+	children := make([]*thriftapi.ConstantExpr, 0, len(elements))
+	for _, elem := range elements {
+		childExpr, err := ParseConstantValue(elem)
+		if err != nil {
+			return nil, err
+		}
+		children = append(children, childExpr)
+	}
+	return children, nil
+}
+
 // ParseConstantValue parses a default value into thrift ConstantExpr
 func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 	expr := thriftapi.NewConstantExpr()
@@ -1851,57 +1845,29 @@ func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 	case nil:
 		expr.LiteralType = thriftapi.LiteralType_Null
 	case SparseVector:
-		// Handle SparseVector type
-		expr.LiteralType = thriftapi.LiteralType_SparseDoubleArray
-		expr.I64ArrayIdx = make([]int64, len(v.Indices))
-		expr.F64ArrayValue = make([]float64, len(v.Values))
-		for i, idx := range v.Indices {
-			expr.I64ArrayIdx[i] = int64(idx)
-		}
-		for i, val := range v.Values {
-			expr.F64ArrayValue[i] = val
-		}
+		fillSparseConstant(expr, v.Indices, v.Values)
 	case *SparseVector:
-		// Handle pointer to SparseVector
 		if v == nil {
 			expr.LiteralType = thriftapi.LiteralType_Null
 		} else {
-			expr.LiteralType = thriftapi.LiteralType_SparseDoubleArray
-			expr.I64ArrayIdx = make([]int64, len(v.Indices))
-			expr.F64ArrayValue = make([]float64, len(v.Values))
-			for i, idx := range v.Indices {
-				expr.I64ArrayIdx[i] = int64(idx)
-			}
-			for i, val := range v.Values {
-				expr.F64ArrayValue[i] = val
-			}
+			fillSparseConstant(expr, v.Indices, v.Values)
 		}
 	case Array:
-		// Handle Array type - convert to CurlyBracketsArray
+		children, err := arrayConstantValues(v.Elements)
+		if err != nil {
+			return nil, err
+		}
 		expr.LiteralType = thriftapi.LiteralType_CurlyBracketsArray
-		children := make([]*thriftapi.ConstantExpr, 0, len(v.Elements))
-		for _, elem := range v.Elements {
-			childExpr, err := ParseConstantValue(elem)
+		expr.CurlyBracketsArray = children
+	case *Array:
+		if v == nil {
+			expr.LiteralType = thriftapi.LiteralType_Null
+		} else {
+			children, err := arrayConstantValues(v.Elements)
 			if err != nil {
 				return nil, err
 			}
-			children = append(children, childExpr)
-		}
-		expr.CurlyBracketsArray = children
-	case *Array:
-		// Handle pointer to Array
-		if v == nil {
-			expr.LiteralType = thriftapi.LiteralType_Null
-		} else {
 			expr.LiteralType = thriftapi.LiteralType_CurlyBracketsArray
-			children := make([]*thriftapi.ConstantExpr, 0, len(v.Elements))
-			for _, elem := range v.Elements {
-				childExpr, err := ParseConstantValue(elem)
-				if err != nil {
-					return nil, err
-				}
-				children = append(children, childExpr)
-			}
 			expr.CurlyBracketsArray = children
 		}
 	default:

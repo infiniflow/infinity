@@ -4,49 +4,16 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"os"
-	"strconv"
 	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
+	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
 )
 
 const (
 	batchSize   = 2000
 	rowsPerStep = 5000
 )
-
-func envInt(key string, def int) int {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		log.Fatalf("invalid %s=%q: %v", key, v, err)
-	}
-	return n
-}
-
-func connectDeadline(host string, port int, timeout time.Duration) (*infinity.InfinityConnection, *infinity.Database, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := infinity.Connect(infinity.NetworkAddress{IP: host, Port: port})
-		if err == nil {
-			db, err := conn.GetDatabase("default_db")
-			if err == nil {
-				if _, err := db.ListTables(); err == nil {
-					return conn, db, nil
-				}
-			}
-			_, _ = conn.Disconnect()
-		}
-		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("connect %s:%d failed: %w", host, port, err)
-		}
-		time.Sleep(1 * time.Second)
-	}
-}
 
 func timed(label string, fn func() error) {
 	start := time.Now()
@@ -60,11 +27,11 @@ func timed(label string, fn func() error) {
 func main() {
 	hostFlag := flag.String("host", "127.0.0.1", "server host")
 	portFlag := flag.Int("port", 23817, "server port")
-	rowsFlag := flag.Int("rows", envInt("SEC_ROWS", 100000), "number of rows")
+	rowsFlag := flag.Int("rows", benchutil.EnvInt("SEC_ROWS", 100000), "number of rows")
 	flag.Parse()
 
 	rows := *rowsFlag
-	conn, db, err := connectDeadline(*hostFlag, *portFlag, 180*time.Second)
+	conn, db, err := benchutil.ConnectDeadlineVerified(*hostFlag, *portFlag, 180*time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}

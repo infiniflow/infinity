@@ -1,6 +1,7 @@
 package infinity
 
 import (
+	"context"
 	"fmt"
 
 	thriftapi "github.com/infiniflow/infinity-go-sdk/internal/thrift"
@@ -93,6 +94,29 @@ func callThrift[Resp thriftResponse](action string, call func() (Resp, error)) (
 	}
 	if resp.GetErrorCode() != 0 {
 		return zero, NewInfinityException(int(resp.GetErrorCode()), fmt.Sprintf("Failed to %s: %s", action, resp.GetErrorMsg()))
+	}
+	return resp, nil
+}
+
+func callThriftMethod[Req any, Resp thriftResponse](
+	action string,
+	ctx context.Context,
+	method func(context.Context, *Req) (Resp, error),
+	req *Req,
+) (Resp, error) {
+	resp, err := method(ctx, req)
+	var zero Resp
+	if err != nil {
+		return zero, NewInfinityException(
+			transportErrorCode(err),
+			fmt.Sprintf("Failed to %s: %v", action, err),
+		)
+	}
+	if resp.GetErrorCode() != 0 {
+		return zero, NewInfinityException(
+			int(resp.GetErrorCode()),
+			fmt.Sprintf("Failed to %s: %s", action, resp.GetErrorMsg()),
+		)
 	}
 	return resp, nil
 }

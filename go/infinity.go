@@ -284,20 +284,9 @@ func (c *InfinityConnection) CreateDatabase(dbName string, conflictType Conflict
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.CreateDatabase(ctx, req)
+	_, err = callThriftMethod("create database", ctx, c.client.CreateDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create database: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Database{conn: c, dbName: dbName}, nil
@@ -315,20 +304,9 @@ func (c *InfinityConnection) ListDatabases() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.ListDatabase(ctx, req)
+	resp, err := callThriftMethod("list databases", ctx, c.client.ListDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list databases: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list databases: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -347,20 +325,9 @@ func (c *InfinityConnection) ShowDatabase(dbName string) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.ShowDatabase(ctx, req)
+	resp, err := callThriftMethod("show database", ctx, c.client.ShowDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show database: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -388,20 +355,9 @@ func (c *InfinityConnection) DropDatabase(dbName string, conflictType ConflictTy
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.DropDatabase(ctx, req)
+	resp, err := callThriftMethod("drop database", ctx, c.client.DropDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop database: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -420,20 +376,9 @@ func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.GetDatabase(ctx, req)
+	_, err := callThriftMethod("get database", ctx, c.client.GetDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to get database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to get database: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Database{conn: c, dbName: dbName}, nil
@@ -451,20 +396,9 @@ func (c *InfinityConnection) ShowCurrentNode() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.ShowCurrentNode(ctx, req)
+	resp, err := callThriftMethod("show current node", ctx, c.client.ShowCurrentNode, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show current node: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show current node: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -484,20 +418,9 @@ func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName 
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.CreateDatabaseSnapshot(ctx, req)
+	resp, err := callThriftMethod("create database snapshot", ctx, c.client.CreateDatabaseSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create database snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create database snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -517,20 +440,9 @@ func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (inter
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.RestoreSnapshot(ctx, req)
+	resp, err := callThriftMethod("restore database snapshot", ctx, c.client.RestoreSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to restore database snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to restore database snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -549,20 +461,9 @@ func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interfac
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.CreateSystemSnapshot(ctx, req)
+	resp, err := callThriftMethod("create system snapshot", ctx, c.client.CreateSystemSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create system snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create system snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -582,20 +483,9 @@ func (c *InfinityConnection) RestoreSystemSnapshot(snapshotName string) (interfa
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.RestoreSnapshot(ctx, req)
+	resp, err := callThriftMethod("restore system snapshot", ctx, c.client.RestoreSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to restore system snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to restore system snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -613,20 +503,9 @@ func (c *InfinityConnection) ListSnapshots() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.ListSnapshots(ctx, req)
+	resp, err := callThriftMethod("list snapshots", ctx, c.client.ListSnapshots, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list snapshots: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list snapshots: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -645,20 +524,9 @@ func (c *InfinityConnection) ShowSnapshot(snapshotName string) (interface{}, err
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.ShowSnapshot(ctx, req)
+	resp, err := callThriftMethod("show snapshot", ctx, c.client.ShowSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -677,20 +545,9 @@ func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, err
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.DropSnapshot(ctx, req)
+	resp, err := callThriftMethod("drop snapshot", ctx, c.client.DropSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -787,20 +644,9 @@ func (c *InfinityConnection) SetConfig(configName string, configValue interface{
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.SetConfig(ctx, req)
+	resp, err := callThriftMethod("set config", ctx, c.client.SetConfig, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to set config: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to set config: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -819,20 +665,9 @@ func (c *InfinityConnection) ShowConfig(configName string) (*ConfigResponse, err
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := c.client.ShowConfig(ctx, req)
+	resp, err := callThriftMethod("show config", ctx, c.client.ShowConfig, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show config: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show config: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Extract config value from thrift ConfigValue

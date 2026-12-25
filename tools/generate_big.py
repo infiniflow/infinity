@@ -4,6 +4,45 @@ import random
 from generate_util.cli import run_generate
 
 
+def _write_big_table(
+    slt_path,
+    csv_path,
+    copy_path,
+    table_name,
+    create_sql,
+    num,
+    dim,
+    generate_if_exists,
+    row_writer,
+):
+    if os.path.exists(slt_path) and os.path.exists(csv_path) and not generate_if_exists:
+        print(
+            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
+        )
+        return
+    with open(slt_path, "w") as slt_file, open(csv_path, "w") as csv_file:
+        slt_file.write("statement ok\n")
+        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
+        slt_file.write("\n")
+        slt_file.write("statement ok\n")
+        slt_file.write(f"{create_sql}\n")
+        slt_file.write("\n")
+        slt_file.write("query I\n")
+        slt_file.write(
+            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+        )
+        slt_file.write("----\n")
+        slt_file.write("\n")
+        slt_file.write("query II\n")
+        slt_file.write(f"SELECT c1, c2 FROM {table_name};\n")
+        slt_file.write("----\n")
+        for i in range(num):
+            row_writer(i, slt_file, csv_file)
+        slt_file.write("\n")
+        slt_file.write("statement ok\n")
+        slt_file.write(f"DROP TABLE {table_name};\n")
+
+
 def generate_test_varchar(
     slt_path: str,
     csv_path: str,
@@ -12,44 +51,29 @@ def generate_test_varchar(
     dim: int,
     generate_if_exists: bool,
 ):
-    if os.path.exists(slt_path) and os.path.exists(csv_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
-        )
-        return
     low, high = 0, 100
     table_name = "big_varchar_table"
-    with open(slt_path, "w") as slt_file, open(csv_path, "w") as csv_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} ( c1 int, c2 varchar);\n")
-        slt_file.write("\n")
-
-        slt_file.write("query I\n")
-        slt_file.write(
-            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+    def write_row(_i, slt_file, csv_file):
+        integer = random.randint(low, high)
+        col_n = random.randint(dim // 2, dim)
+        varchar = "".join(
+            [chr(random.randint(ord("A"), ord("Z"))) for _ in range(col_n)]
         )
-        slt_file.write("----\n")
-        slt_file.write("\n")
+        csv_file.write(str(integer) + ',"' + varchar + '"\n')
+        slt_file.write(str(integer) + " " + varchar + "\n")
 
-        slt_file.write("query II\n")
-        slt_file.write(f"SELECT c1, c2 FROM {table_name};\n")
-        slt_file.write("----\n")
-        for _i in range(num):
-            integer = random.randint(low, high)
-            col_n = random.randint(dim // 2, dim)
-            varchar = "".join(
-                [chr(random.randint(ord("A"), ord("Z"))) for _ in range(col_n)]
-            )
-            csv_file.write(str(integer) + ',"' + varchar + '"\n')
-            slt_file.write(str(integer) + " " + varchar + "\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
+    _write_big_table(
+        slt_path,
+        csv_path,
+        copy_path,
+        table_name,
+        f"CREATE TABLE {table_name} ( c1 int, c2 varchar);",
+        num,
+        dim,
+        generate_if_exists,
+        write_row,
+    )
 
 
 def generate_test_embedding(
@@ -60,48 +84,30 @@ def generate_test_embedding(
     dim: int,
     generate_if_exists: bool,
 ):
-    if os.path.exists(slt_path) and os.path.exists(csv_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
-        )
-        return
     low, high = 0, 1000
     table_name = "big_embedding_table"
-    with open(slt_path, "w") as slt_file, open(csv_path, "w") as csv_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} ( c1 int, c2 embedding(int, {dim}));\n"
+    def write_row(_i, slt_file, csv_file):
+        integer = random.randint(low, high)
+        embedding = [random.randint(low, high) for _ in range(dim)]
+        csv_file.write(
+            str(integer) + ',"[' + ",".join([str(x) for x in embedding]) + ']"\n'
         )
-        slt_file.write("\n")
-
-        slt_file.write("query I\n")
         slt_file.write(
-            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+            str(integer) + " [" + ",".join([str(x) for x in embedding]) + "]\n"
         )
-        slt_file.write("----\n")
-        slt_file.write("\n")
 
-        slt_file.write("query II\n")
-        slt_file.write(f"SELECT c1, c2 FROM {table_name};\n")
-        slt_file.write("----\n")
-        for _i in range(num):
-            integer = random.randint(low, high)
-            col_n = dim
-            embedding = [random.randint(low, high) for _ in range(col_n)]
-            csv_file.write(
-                str(integer) + ',"[' + ",".join([str(x) for x in embedding]) + ']"\n'
-            )
-            slt_file.write(
-                str(integer) + " [" + ",".join([str(x) for x in embedding]) + "]\n"
-            )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
+    _write_big_table(
+        slt_path,
+        csv_path,
+        copy_path,
+        table_name,
+        f"CREATE TABLE {table_name} ( c1 int, c2 embedding(int, {dim}));",
+        num,
+        dim,
+        generate_if_exists,
+        write_row,
+    )
 
 
 def generate(generate_if_exists, copy_dir: str):

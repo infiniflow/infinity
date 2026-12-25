@@ -16,7 +16,6 @@ package infinity
 
 import (
 	"context"
-	"fmt"
 
 	thriftapi "github.com/infiniflow/infinity-go-sdk/internal/thrift"
 )
@@ -79,20 +78,9 @@ func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, 
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.CreateTable(ctx, req)
+	_, err = callThriftMethod("create table", ctx, d.conn.client.CreateTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Table{db: d, tableName: tableName}, nil
@@ -121,20 +109,9 @@ func (d *Database) DropTable(tableName string, conflictType ConflictType) (inter
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.DropTable(ctx, req)
+	resp, err := callThriftMethod("drop table", ctx, d.conn.client.DropTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -153,20 +130,9 @@ func (d *Database) ListTables() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.ListTable(ctx, req)
+	resp, err := callThriftMethod("list tables", ctx, d.conn.client.ListTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list tables: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list tables: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -186,20 +152,9 @@ func (d *Database) ShowTable(tableName string) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.ShowTable(ctx, req)
+	resp, err := callThriftMethod("show table", ctx, d.conn.client.ShowTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -219,20 +174,9 @@ func (d *Database) GetTable(tableName string) (*Table, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.GetTable(ctx, req)
+	_, err := callThriftMethod("get table", ctx, d.conn.client.GetTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to get table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to get table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Table{db: d, tableName: tableName}, nil
@@ -257,20 +201,9 @@ func (d *Database) CreateTableSnapshot(snapshotName string, tableName string) (i
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.CreateTableSnapshot(ctx, req)
+	resp, err := callThriftMethod("create table snapshot", ctx, d.conn.client.CreateTableSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create table snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create table snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -294,20 +227,9 @@ func (d *Database) RestoreTableSnapshot(snapshotName string) (interface{}, error
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := d.conn.client.RestoreSnapshot(ctx, req)
+	resp, err := callThriftMethod("restore table snapshot", ctx, d.conn.client.RestoreSnapshot, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to restore table snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to restore table snapshot: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil

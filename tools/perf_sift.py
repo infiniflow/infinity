@@ -54,7 +54,7 @@ DATASETS = {
 SCRATCH = os.path.join(REPO_ROOT, ".scratch")
 
 
-def read_fvecs(path, limit=None):
+def read_vecs(path, fmt, limit=None):
     out = []
     with open(path, "rb") as f:
         while True:
@@ -65,27 +65,18 @@ def read_fvecs(path, limit=None):
             body = f.read(4 * dim)
             if len(body) < 4 * dim:
                 break
-            out.append(struct.unpack(f"<{dim}f", body))
+            out.append(struct.unpack(f"<{dim}{fmt}", body))
             if limit and len(out) >= limit:
                 break
     return out
+
+
+def read_fvecs(path, limit=None):
+    return read_vecs(path, "f", limit)
 
 
 def read_ivecs(path, limit=None):
-    out = []
-    with open(path, "rb") as f:
-        while True:
-            head = f.read(4)
-            if len(head) < 4:
-                break
-            dim = struct.unpack("<i", head)[0]
-            body = f.read(4 * dim)
-            if len(body) < 4 * dim:
-                break
-            out.append(struct.unpack(f"<{dim}i", body))
-            if limit and len(out) >= limit:
-                break
-    return out
+    return read_vecs(path, "i", limit)
 
 
 def subset_fvecs(src, dst, rows, dims):

@@ -52,20 +52,9 @@ func (t *Table) Rename(newTableName string) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.RenameTable(ctx, req)
+	resp, err := callThriftMethod("rename table", ctx, t.db.conn.client.RenameTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to rename table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to rename table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Update table name on success
@@ -165,20 +154,9 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.CreateIndex(ctx, req)
+	resp, err := callThriftMethod("create index", ctx, t.db.conn.client.CreateIndex, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create index: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -207,20 +185,9 @@ func (t *Table) DropIndex(indexName string, conflictType ConflictType) (interfac
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.DropIndex(ctx, req)
+	resp, err := callThriftMethod("drop index", ctx, t.db.conn.client.DropIndex, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop index: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -241,20 +208,9 @@ func (t *Table) ShowIndex(indexName string) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowIndex(ctx, req)
+	resp, err := callThriftMethod("show index", ctx, t.db.conn.client.ShowIndex, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show index: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -274,20 +230,9 @@ func (t *Table) ListIndexes() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ListIndex(ctx, req)
+	resp, err := callThriftMethod("list indexes", ctx, t.db.conn.client.ListIndex, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list indexes: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list indexes: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -308,20 +253,9 @@ func (t *Table) DumpIndex(indexName string) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.DumpIndex(ctx, req)
+	resp, err := callThriftMethod("dump index", ctx, t.db.conn.client.DumpIndex, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to dump index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to dump index: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -341,20 +275,9 @@ func (t *Table) ShowColumns() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowColumns(ctx, req)
+	resp, err := callThriftMethod("show columns", ctx, t.db.conn.client.ShowColumns, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show columns: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show columns: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Build and return result
@@ -375,20 +298,9 @@ func (t *Table) ShowSegments() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowSegments(ctx, req)
+	resp, err := callThriftMethod("show segments", ctx, t.db.conn.client.ShowSegments, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show segments: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show segments: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Build and return result
@@ -410,20 +322,9 @@ func (t *Table) ShowSegment(segmentID int) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowSegment(ctx, req)
+	resp, err := callThriftMethod("show segment", ctx, t.db.conn.client.ShowSegment, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show segment: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show segment: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -444,20 +345,9 @@ func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowBlocks(ctx, req)
+	resp, err := callThriftMethod("show blocks", ctx, t.db.conn.client.ShowBlocks, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show blocks: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show blocks: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Build and return result
@@ -480,20 +370,9 @@ func (t *Table) ShowBlock(segmentID int, blockID int) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowBlock(ctx, req)
+	resp, err := callThriftMethod("show block", ctx, t.db.conn.client.ShowBlock, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show block: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show block: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -516,20 +395,9 @@ func (t *Table) ShowBlockColumn(segmentID int, blockID int, columnID int) (inter
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowBlockColumn(ctx, req)
+	resp, err := callThriftMethod("show block column", ctx, t.db.conn.client.ShowBlockColumn, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show block column: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show block column: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -619,20 +487,9 @@ func (t *Table) Insert(data interface{}) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Insert(ctx, req)
+	resp, err := callThriftMethod("insert data", ctx, t.db.conn.client.Insert, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to insert data: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to insert data: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -684,20 +541,9 @@ func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interf
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Import(ctx, req)
+	resp, err := callThriftMethod("import data", ctx, t.db.conn.client.Import, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to import data: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to import data: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -753,20 +599,9 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Export(ctx, req)
+	resp, err := callThriftMethod("export data", ctx, t.db.conn.client.Export, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to export data: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to export data: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -800,20 +635,9 @@ func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Delete(ctx, req)
+	resp, err := callThriftMethod("delete rows", ctx, t.db.conn.client.Delete, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to delete rows: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to delete rows: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -882,20 +706,9 @@ func (t *Table) Update(cond string, data map[string]interface{}) (interface{}, e
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Update(ctx, req)
+	resp, err := callThriftMethod("update rows", ctx, t.db.conn.client.Update, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to update rows: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to update rows: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -1515,20 +1328,9 @@ func (t *Table) Explain(explainType ExplainType) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Explain(ctx, req)
+	resp, err := callThriftMethod("explain query", ctx, t.db.conn.client.Explain, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to explain query: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to explain query: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -1563,20 +1365,9 @@ func (t *Table) AlterIndex(indexName string, optParams map[string]string) (inter
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.AlterIndex(ctx, req)
+	resp, err := callThriftMethod("alter index", ctx, t.db.conn.client.AlterIndex, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to alter index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to alter index: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -1603,20 +1394,9 @@ func (t *Table) AddColumns(columnDefs TableSchema) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.AddColumns(ctx, req)
+	resp, err := callThriftMethod("add columns", ctx, t.db.conn.client.AddColumns, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to add columns: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to add columns: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -1648,20 +1428,9 @@ func (t *Table) DropColumns(columnNames interface{}) (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.DropColumns(ctx, req)
+	resp, err := callThriftMethod("drop columns", ctx, t.db.conn.client.DropColumns, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop columns: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop columns: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
@@ -1681,20 +1450,9 @@ func (t *Table) Compact() (interface{}, error) {
 
 	// Call thrift
 	ctx := context.Background()
-	resp, err := t.db.conn.client.Compact(ctx, req)
+	resp, err := callThriftMethod("compact table", ctx, t.db.conn.client.Compact, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to compact table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to compact table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return resp, nil
