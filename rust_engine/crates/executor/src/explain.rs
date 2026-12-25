@@ -432,7 +432,7 @@ pub fn is_distinct_agg_plan(items: &[SelectItem], group_by: &[ExprAst]) -> bool 
     n_agg == 1
 }
 
-fn explain_table_alias_db(table: &str) -> (&str, &str) {
+pub(crate) fn explain_table_alias_db(table: &str) -> (&str, &str) {
     let alias = table.split('.').next_back().unwrap_or(table);
     let db = table
         .split_once('.')

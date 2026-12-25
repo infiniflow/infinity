@@ -418,6 +418,24 @@ fn last_op_per_key(mut items: Vec<BatchItem>) -> Vec<BatchItem> {
     out
 }
 
+fn parse_name_only_indexes(bytes: &[u8], table: &str) -> Vec<IndexMeta> {
+    let mut out = Vec::new();
+    for name in String::from_utf8_lossy(bytes).split(',') {
+        let name = name.trim();
+        if !name.is_empty() {
+            out.push(IndexMeta {
+                name: name.to_string(),
+                table: table.to_string(),
+                column: String::new(),
+                index_type: String::new(),
+                options: Vec::new(),
+                id: 0,
+            });
+        }
+    }
+    out
+}
+
 impl Catalog {
     /// Native metadata uses the C++ key space (plan §2.6.1 item ④).
     /// Optional PostgreSQL object IDs are stored under their own prefix.
@@ -636,19 +654,10 @@ impl Catalog {
                 let Some(bytes) = store.get(tag.as_bytes())? else {
                     continue;
                 };
-                for name in String::from_utf8_lossy(&bytes).split(',') {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        out.push(IndexMeta {
-                            name: name.to_string(),
-                            table: format!("{}.{}", t.db_name, t.table_name),
-                            column: String::new(),
-                            index_type: String::new(),
-                            options: Vec::new(),
-                            id: 0,
-                        });
-                    }
-                }
+                out.extend(parse_name_only_indexes(
+                    &bytes,
+                    &format!("{}.{}", t.db_name, t.table_name),
+                ));
             }
             Ok(out)
         })
@@ -831,19 +840,10 @@ impl Catalog {
                 "rust_name_only_indexes",
             );
             if let Some(bytes) = store.get(tag.as_bytes())? {
-                for name in String::from_utf8_lossy(&bytes).split(',') {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        out.push(IndexMeta {
-                            name: name.to_string(),
-                            table: format!("{}.{}", layout.db_name, layout.table_name),
-                            column: String::new(),
-                            index_type: String::new(),
-                            options: Vec::new(),
-                            id: 0,
-                        });
-                    }
-                }
+                out.extend(parse_name_only_indexes(
+                    &bytes,
+                    &format!("{}.{}", layout.db_name, layout.table_name),
+                ));
             }
             Ok(out)
         })
@@ -2585,19 +2585,10 @@ impl Catalog {
                 "rust_name_only_indexes",
             );
             if let Some(bytes) = store.get(tag.as_bytes())? {
-                for name in String::from_utf8_lossy(&bytes).split(',') {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        out.push(IndexMeta {
-                            name: name.to_string(),
-                            table: format!("{}.{}", t.db_name, t.table_name),
-                            column: String::new(),
-                            index_type: String::new(),
-                            options: Vec::new(),
-                            id: 0,
-                        });
-                    }
-                }
+                out.extend(parse_name_only_indexes(
+                    &bytes,
+                    &format!("{}.{}", t.db_name, t.table_name),
+                ));
             }
             Ok(out)
         })

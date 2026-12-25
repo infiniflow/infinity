@@ -5974,6 +5974,22 @@ impl Engine {
     // Checking only `incomplete` misses a build that both started and finished
     // while the probe retained old readers and a shared, mutable tail, and a
     // patch can mark the index stale after the probe took its snapshot.
+    fn index_column_type(
+        &self,
+        table: &str,
+        declared: &Option<String>,
+        col: Option<usize>,
+    ) -> String {
+        declared.clone().unwrap_or_else(|| {
+            col.and_then(|ci| {
+                self.column_types(table)
+                    .ok()
+                    .and_then(|t| t.get(ci).cloned())
+            })
+            .unwrap_or_default()
+        })
+    }
+
     fn secondary_probe_is_current(&self, tkey: &str, index_id: u64, generation: u64) -> bool {
         let tables = self.tables.lock().unwrap();
         tables.get(tkey).is_some_and(|entry| {
@@ -6028,14 +6044,7 @@ impl Engine {
         });
         let schema = self.table_schema(table).unwrap_or_default();
         let col = schema.iter().position(|c| c == column);
-        let column_type = declared.clone().unwrap_or_else(|| {
-            col.and_then(|ci| {
-                self.column_types(table)
-                    .ok()
-                    .and_then(|t| t.get(ci).cloned())
-            })
-            .unwrap_or_default()
-        });
+        let column_type = self.index_column_type(table, &declared, col);
         // A lookup whose key comparison is not guaranteed to agree with the
         // predicate must fall back to predicate evaluation instead of reporting
         // a complete (often empty) index answer. The predicate compares numbers
@@ -6090,14 +6099,7 @@ impl Engine {
         // `low_card_term_range`.)
         if let Some(segments) = &low {
             // As below: the registry's declared type is authoritative.
-            let column_type = declared.clone().unwrap_or_else(|| {
-                col.and_then(|ci| {
-                    self.column_types(table)
-                        .ok()
-                        .and_then(|t| t.get(ci).cloned())
-                })
-                .unwrap_or_default()
-            });
+            let column_type = self.index_column_type(table, &declared, col);
             if !column_type.trim().to_ascii_uppercase().starts_with("JSON") {
                 if let Some(probe) = text_to_key(&column_type, &want)
                     .map(storage::secondary_lowcard::LowCardKey::Fixed)
@@ -6117,12 +6119,7 @@ impl Engine {
             // The registry's declared type is authoritative: the catalog lookup
             // is keyed by a qualified table name, so an unqualified `table`
             // would classify the key as a `u64` and miss every `i32` chunk.
-            let ty = declared.clone().unwrap_or_else(|| {
-                self.column_types(table)
-                    .ok()
-                    .and_then(|types| col.and_then(|c| types.get(c).cloned()))
-                    .unwrap_or_default()
-            });
+            let ty = self.index_column_type(table, &declared, col);
             let ordered = integer_secondary_key(&ty, *v);
             if let Some(segments) = &disk {
                 for (base, reader) in segments {
@@ -6142,14 +6139,7 @@ impl Engine {
                 // The declared type the registry holds is the one the writer
                 // encoded with; the catalog lookup is only a fallback (it is
                 // keyed by a qualified table name, so it misses a bare one).
-                let column_type = declared.clone().unwrap_or_else(|| {
-                    col.and_then(|ci| {
-                        self.column_types(table)
-                            .ok()
-                            .and_then(|t| t.get(ci).cloned())
-                    })
-                    .unwrap_or_default()
-                });
+                let column_type = self.index_column_type(table, &declared, col);
                 let hashed = Key::U64(storage::secondary_segment::hash_varchar(&want));
                 let temporal = temporal_key(&column_type, &want);
                 if let Some(segments) = &disk {

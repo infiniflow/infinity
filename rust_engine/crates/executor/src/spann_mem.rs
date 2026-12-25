@@ -1072,6 +1072,27 @@ pub(crate) fn candidate_budget(topn: usize, beam: usize, multiplier: usize) -> u
 }
 
 impl crate::Engine {
+    fn all_spann_tails(&self) -> Vec<Arc<SpannTail>> {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .flat_map(|entry| entry.spann_mem.values().cloned())
+            .collect()
+    }
+
+    fn spann_handles(&self) -> Vec<(u64, Arc<SpannHandle>)> {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .flat_map(|entry| {
+                entry
+                    .spann
+                    .iter()
+                    .map(|(id, handle)| (*id, Arc::clone(handle)))
+            })
+            .collect()
+    }
+
     /// The counters `SHOW INDEX` reads for `index_id`, created on first use.
     pub(crate) fn spann_stats(&self, index_id: u64) -> Arc<SpannStats> {
         let mut map = self.context.spann_stats.lock().unwrap();
@@ -1085,13 +1106,7 @@ impl crate::Engine {
     /// backlog of over-full leaves behind it (visible as a lower recall, not as
     /// an error). Cheap when there is nothing to do - one lock per tail.
     pub(crate) fn spann_drain_fixups(&self, budget: usize) -> usize {
-        let tails: Vec<Arc<SpannTail>> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| entry.spann_mem.values().cloned())
-                .collect()
-        };
+        let tails = self.all_spann_tails();
         let mut total = 0usize;
         for tail in tails {
             total += self.spann_drain_tail_fixups(&tail, budget);
@@ -1172,14 +1187,9 @@ impl crate::Engine {
     /// The tick asks this before it takes a write lock, so an idle engine pays
     /// one short read per tail and nothing else.
     pub(crate) fn has_spann_fixups(&self) -> bool {
-        let tails: Vec<Arc<SpannTail>> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| entry.spann_mem.values().cloned())
-                .collect()
-        };
-        tails.iter().any(|tail| tail.pending_fixups() > 0)
+        self.all_spann_tails()
+            .iter()
+            .any(|tail| tail.pending_fixups() > 0)
     }
 
     /// Drops the resident mapped pages of **every** file-backed index, idle or
@@ -1187,18 +1197,7 @@ impl crate::Engine {
     /// fault its pages back in on the next query, which is the cost of staying
     /// alive.
     pub(crate) fn spann_release_pages_forced(&self) -> usize {
-        let handles: Vec<(u64, Arc<SpannHandle>)> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| {
-                    entry
-                        .spann
-                        .iter()
-                        .map(|(id, handle)| (*id, Arc::clone(handle)))
-                })
-                .collect()
-        };
+        let handles = self.spann_handles();
         let mut total = 0usize;
         for (id, handle) in handles {
             let bytes = handle.release_pages();
@@ -1218,18 +1217,7 @@ impl crate::Engine {
     /// back in on its next query, which is the cost this is meant to avoid. The
     /// chunks are immutable, so a concurrent reader is unaffected either way.
     pub(crate) fn spann_release_pages(&self) -> usize {
-        let handles: Vec<(u64, Arc<SpannHandle>)> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| {
-                    entry
-                        .spann
-                        .iter()
-                        .map(|(id, handle)| (*id, Arc::clone(handle)))
-                })
-                .collect()
-        };
+        let handles = self.spann_handles();
         let mut total = 0usize;
         for (id, handle) in handles {
             let stats = self.spann_stats(id);
