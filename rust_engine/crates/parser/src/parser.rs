@@ -530,55 +530,13 @@ impl Parser {
         self.advance();
         if self.eat_kw("SNAPSHOT") {
             let name = self.expect_name()?;
-            self.expect_kw("ON")?;
-            if self.eat_kw("TABLE") {
-                let table = self.expect_table_name()?;
-                return Ok(Statement::CreateSnapshot { name, table });
-            }
-            if self.eat_kw("DATABASE") {
-                let database = self.expect_ident()?;
-                return Ok(Statement::CreateDatabaseSnapshot { name, database });
-            }
-            self.expect_kw("SYSTEM")?;
-            return Ok(Statement::CreateSystemSnapshot { name });
+            return self.parse_create_snapshot_after(name);
         }
         if self.eat_kw("COLLECTION") {
-            let ine = self.eat_kw("IF");
-            let _ = self.eat_kw("NOT");
-            let _ = self.eat_kw("EXISTS");
-            let name = self.expect_table_name()?;
-            return Ok(Statement::CreateCollection {
-                name,
-                if_not_exists: ine,
-            });
+            return self.parse_create_collection_after();
         }
         if self.eat_kw("VIEW") {
-            let name = self.expect_table_name()?;
-            let mut columns = Vec::new();
-            if self.peek() == &Token::LParen {
-                self.advance();
-                while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                    if let Token::Ident(c) = self.peek().clone() {
-                        columns.push(c);
-                    }
-                    self.advance();
-                    if self.peek() == &Token::Comma {
-                        self.advance();
-                    }
-                }
-                self.expect(Token::RParen)?;
-            }
-            self.expect_kw("AS")?;
-            let sql_start = self.pos;
-            let query = self.statement()?;
-            let sql_end = self.pos;
-            let query_sql = render_tokens_as_sql(&self.toks[sql_start..sql_end]);
-            return Ok(Statement::CreateView {
-                name,
-                columns,
-                query: Box::new(query),
-                query_sql,
-            });
+            return self.parse_create_view_after();
         }
         if self.eat_kw("DATABASE") {
             // CREATE DATABASE [IF NOT EXISTS] name
@@ -586,159 +544,222 @@ impl Parser {
             let _ = self.eat_kw("NOT");
             let _ = self.eat_kw("EXISTS");
             let name = self.expect_ident()?;
-            Ok(Statement::CreateDatabase {
+            return Ok(Statement::CreateDatabase {
                 name,
                 if_not_exists: ine,
-            })
-        } else if self.eat_kw("INDEX") {
-            let ine = self.eat_kw("IF");
-            let _ = self.eat_kw("NOT");
-            let _ = self.eat_kw("EXISTS");
-            let name = self.expect_ident()?;
-            self.expect_kw("ON")?;
+            });
+        }
+        if self.eat_kw("INDEX") {
+            return self.parse_create_index_after();
+        }
+        self.expect_kw("TABLE")?;
+        self.parse_create_table_after()
+    }
+
+    fn parse_create_snapshot_after(&mut self, name: String) -> Result<Statement> {
+        self.expect_kw("ON")?;
+        if self.eat_kw("TABLE") {
             let table = self.expect_table_name()?;
-            self.expect(Token::LParen)?;
-            // a plain column, or a functional-index expression
-            let mut toks: Vec<Token> = Vec::new();
-            let mut depth = 0i32;
-            while !matches!(self.peek(), Token::Eof) {
-                match self.peek().clone() {
-                    Token::RParen if depth == 0 => break,
-                    Token::LParen => {
-                        depth += 1;
-                        toks.push(self.advance());
-                    }
-                    Token::RParen => {
-                        depth -= 1;
-                        toks.push(self.advance());
-                    }
-                    Token::Comma if depth == 0 => break,
-                    _ => {
-                        toks.push(self.advance());
-                    }
-                }
-            }
-            let column = index_column_from(&toks)?;
-            // tolerate additional index columns
+            return Ok(Statement::CreateSnapshot { name, table });
+        }
+        if self.eat_kw("DATABASE") {
+            let database = self.expect_ident()?;
+            return Ok(Statement::CreateDatabaseSnapshot { name, database });
+        }
+        self.expect_kw("SYSTEM")?;
+        Ok(Statement::CreateSystemSnapshot { name })
+    }
+
+    fn parse_create_collection_after(&mut self) -> Result<Statement> {
+        let ine = self.eat_kw("IF");
+        let _ = self.eat_kw("NOT");
+        let _ = self.eat_kw("EXISTS");
+        let name = self.expect_table_name()?;
+        Ok(Statement::CreateCollection {
+            name,
+            if_not_exists: ine,
+        })
+    }
+
+    fn parse_create_view_after(&mut self) -> Result<Statement> {
+        let name = self.expect_table_name()?;
+        let mut columns = Vec::new();
+        if self.peek() == &Token::LParen {
+            self.advance();
             while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                self.advance();
-            }
-            self.expect(Token::RParen)?;
-            // trailing `USING <kind>` / `WITH (k = v, …)`
-            let mut index_type = String::new();
-            let mut opts: Vec<(String, String)> = Vec::new();
-            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                if self.eat_kw("USING") {
-                    index_type = self.expect_ident()?;
-                    continue;
-                }
-                if self.eat_kw("WITH") {
-                    self.expect(Token::LParen)?;
-                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        // `"lvq"` is a quoted *name* to the lexer, and
-                        // an index option may legitimately be either a
-                        // name or a string; both spell the same text.
-                        let k = match self.advance() {
-                            Token::Ident(k) | Token::QuotedIdent(k) | Token::Str(k) => k,
-                            _ => continue,
-                        };
-                        if self.peek() == &Token::Op("=".into()) {
-                            self.advance();
-                        }
-                        let v = match self.advance() {
-                            Token::Ident(v) | Token::QuotedIdent(v) => v,
-                            Token::Int(i) => i.to_string(),
-                            Token::Float(f) => f.to_string(),
-                            Token::Str(v) => v,
-                            _ => String::new(),
-                        };
-                        opts.push((k.to_ascii_uppercase(), v));
-                        if self.peek() == &Token::Comma {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect(Token::RParen)?;
-                    continue;
+                if let Token::Ident(c) = self.peek().clone() {
+                    columns.push(c);
                 }
                 self.advance();
-            }
-            Ok(Statement::CreateIndex {
-                name,
-                table,
-                column,
-                index_type,
-                opts,
-                if_not_exists: ine,
-            })
-        } else {
-            self.expect_kw("TABLE")?;
-            // `CREATE TABLE IF NOT EXISTS <name>`: the `IF` belongs
-            // after `TABLE`. It used to be eaten before it, so the
-            // standard spelling failed to parse and the flag was always
-            // false.
-            let ine = self.eat_kw("IF");
-            if ine {
-                self.expect_kw("NOT")?;
-                self.expect_kw("EXISTS")?;
-            }
-            let name = self.expect_table_name()?;
-            if self.eat_kw("AS") {
-                let query = self.statement()?;
-                return Ok(Statement::CreateTableAs {
-                    name,
-                    columns: Vec::new(),
-                    query: Box::new(query),
-                });
-            }
-            self.expect(Token::LParen)?;
-            let columns = self.column_defs()?;
-            self.expect(Token::RParen)?;
-            // `CREATE TABLE t (a INT) AS SELECT …` is a syntax error
-            // in the reference ("unexpected AS, expecting end of
-            // file"): its grammar has no `CREATE TABLE … AS` form, so
-            // the port refuses it here rather than silently dropping
-            // the `AS <query>` tail.
-            if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("AS")) {
-                return self.err("syntax error, unexpected AS, expecting end of file");
-            }
-            // `WITH (k = v, …)`: the reference reads the table's
-            // properties from here (`bloom_filter_columns`). Anything
-            // else trailing the column list is tolerated and dropped,
-            // as the reference's grammar allows a bare `PROPERTIES`
-            // list it does not interpret either.
-            let mut opts: Vec<(String, String)> = Vec::new();
-            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                if self.eat_kw("WITH") || self.eat_kw("PROPERTIES") {
-                    opts.extend(self.option_list()?);
-                    continue;
-                }
-                if self.peek() == &Token::LParen {
-                    let mut depth = 0i32;
-                    loop {
-                        match self.advance() {
-                            Token::LParen => depth += 1,
-                            Token::RParen => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            Token::Eof | Token::Semicolon => break,
-                            _ => {}
-                        }
-                    }
-                } else {
+                if self.peek() == &Token::Comma {
                     self.advance();
                 }
             }
-            Ok(Statement::CreateTable {
+            self.expect(Token::RParen)?;
+        }
+        self.expect_kw("AS")?;
+        let sql_start = self.pos;
+        let query = self.statement()?;
+        let sql_end = self.pos;
+        let query_sql = render_tokens_as_sql(&self.toks[sql_start..sql_end]);
+        Ok(Statement::CreateView {
+            name,
+            columns,
+            query: Box::new(query),
+            query_sql,
+        })
+    }
+
+    fn parse_create_index_after(&mut self) -> Result<Statement> {
+        let ine = self.eat_kw("IF");
+        let _ = self.eat_kw("NOT");
+        let _ = self.eat_kw("EXISTS");
+        let name = self.expect_ident()?;
+        self.expect_kw("ON")?;
+        let table = self.expect_table_name()?;
+        self.expect(Token::LParen)?;
+        // a plain column, or a functional-index expression
+        let mut toks: Vec<Token> = Vec::new();
+        let mut depth = 0i32;
+        while !matches!(self.peek(), Token::Eof) {
+            match self.peek().clone() {
+                Token::RParen if depth == 0 => break,
+                Token::LParen => {
+                    depth += 1;
+                    toks.push(self.advance());
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    toks.push(self.advance());
+                }
+                Token::Comma if depth == 0 => break,
+                _ => {
+                    toks.push(self.advance());
+                }
+            }
+        }
+        let column = index_column_from(&toks)?;
+        // tolerate additional index columns
+        while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            self.advance();
+        }
+        self.expect(Token::RParen)?;
+        // trailing `USING <kind>` / `WITH (k = v, …)`
+        let mut index_type = String::new();
+        let mut opts: Vec<(String, String)> = Vec::new();
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            if self.eat_kw("USING") {
+                index_type = self.expect_ident()?;
+                continue;
+            }
+            if self.eat_kw("WITH") {
+                self.expect(Token::LParen)?;
+                self.parse_index_options(&mut opts)?;
+                self.expect(Token::RParen)?;
+                continue;
+            }
+            self.advance();
+        }
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            column,
+            index_type,
+            opts,
+            if_not_exists: ine,
+        })
+    }
+
+    fn parse_index_options(&mut self, opts: &mut Vec<(String, String)>) -> Result<()> {
+        while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            // `"lvq"` is a quoted *name* to the lexer, and an index option may
+            // legitimately be either a name or a string; both spell the same
+            // text.
+            let k = match self.advance() {
+                Token::Ident(k) | Token::QuotedIdent(k) | Token::Str(k) => k,
+                _ => continue,
+            };
+            if self.peek() == &Token::Op("=".into()) {
+                self.advance();
+            }
+            let v = match self.advance() {
+                Token::Ident(v) | Token::QuotedIdent(v) => v,
+                Token::Int(i) => i.to_string(),
+                Token::Float(f) => f.to_string(),
+                Token::Str(v) => v,
+                _ => String::new(),
+            };
+            opts.push((k.to_ascii_uppercase(), v));
+            if self.peek() == &Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_create_table_after(&mut self) -> Result<Statement> {
+        // `CREATE TABLE IF NOT EXISTS <name>`: the `IF` belongs after `TABLE`.
+        let ine = self.eat_kw("IF");
+        if ine {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+        }
+        let name = self.expect_table_name()?;
+        if self.eat_kw("AS") {
+            let query = self.statement()?;
+            return Ok(Statement::CreateTableAs {
                 name,
-                columns,
-                opts,
-                if_not_exists: ine,
-            })
+                columns: Vec::new(),
+                query: Box::new(query),
+            });
+        }
+        self.expect(Token::LParen)?;
+        let columns = self.column_defs()?;
+        self.expect(Token::RParen)?;
+        // `CREATE TABLE t (a INT) AS SELECT …` is a syntax error in the
+        // reference ("unexpected AS, expecting end of file").
+        if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("AS")) {
+            return self.err("syntax error, unexpected AS, expecting end of file");
+        }
+        // `WITH (k = v, …)`: the reference reads the table's properties from
+        // here (`bloom_filter_columns`). Anything else trailing the column list
+        // is tolerated and dropped.
+        let mut opts: Vec<(String, String)> = Vec::new();
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            if self.eat_kw("WITH") || self.eat_kw("PROPERTIES") {
+                opts.extend(self.option_list()?);
+                continue;
+            }
+            if self.peek() == &Token::LParen {
+                self.skip_paren_group();
+            } else {
+                self.advance();
+            }
+        }
+        Ok(Statement::CreateTable {
+            name,
+            columns,
+            opts,
+            if_not_exists: ine,
+        })
+    }
+
+    fn skip_paren_group(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.advance() {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::Eof | Token::Semicolon => break,
+                _ => {}
+            }
         }
     }
 
@@ -1025,83 +1046,14 @@ impl Parser {
         let distinct = self.eat_kw("DISTINCT");
         let (items, aliases) = self.select_items()?;
         // `SELECT …, body HIGHLIGHT body, doctitle FROM …`
-        let highlight = if self.eat_kw("HIGHLIGHT") {
-            let mut cols = Vec::new();
-            while let Token::Ident(c) = self.peek().clone() {
-                self.advance();
-                cols.push(c);
-                if self.peek() == &Token::Comma {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            cols
-        } else {
-            Vec::new()
-        };
+        let highlight = self.parse_select_highlight();
         let from = if self.eat_kw("FROM") {
             Some(self.table_ref()?)
         } else {
             None
         };
-        // Chained joins: `FROM a JOIN b ON … JOIN c ON …`. The AST keeps
-        // the first join; the rest are parsed so the statement is valid.
-        let mut join = None;
-        loop {
-            let save = self.pos;
-            let kind = if self.eat_kw("INNER") {
-                JoinKind::Inner
-            } else if self.eat_kw("LEFT") {
-                let _ = self.eat_kw("OUTER");
-                JoinKind::Left
-            } else if self.eat_kw("RIGHT") {
-                let _ = self.eat_kw("OUTER");
-                JoinKind::Right
-            } else if self.eat_kw("FULL") {
-                let _ = self.eat_kw("OUTER");
-                JoinKind::Full
-            } else if self.eat_kw("OUTER") {
-                JoinKind::Full
-            } else if self.eat_kw("NATURAL") {
-                JoinKind::Natural
-            } else if self.eat_kw("CROSS") {
-                JoinKind::Cross
-            } else {
-                JoinKind::Inner
-            };
-            if !self.eat_kw("JOIN") {
-                self.pos = save;
-                break;
-            }
-            let table = self.table_ref()?;
-            let (left, right) = if kind == JoinKind::Natural {
-                (String::new(), String::new())
-            } else if self.eat_kw("ON") {
-                join_keys(&self.predicate()?)
-            } else if self.eat_kw("USING") {
-                let cols = self.paren_list_text()?;
-                let mut it = cols.split(',').map(|c| c.trim().to_string());
-                (it.next().unwrap_or_default(), it.next().unwrap_or_default())
-            } else {
-                return self.err("expected ON or USING after JOIN");
-            };
-            if join.is_none() {
-                join = Some(JoinClause {
-                    table,
-                    left,
-                    right,
-                    kind,
-                });
-            }
-        }
-        let join = join;
-        // `FROM t1, t2, …`: a cross product expressed with commas.
-        let mut cross_tables = Vec::new();
-        while self.peek() == &Token::Comma {
-            self.advance();
-            cross_tables.push(self.table_ref()?);
-        }
+        let join = self.parse_select_joins()?;
+        let cross_tables = self.parse_select_cross_tables()?;
         let search = if self.eat_kw("SEARCH") {
             Some(Box::new(self.search_clause()?))
         } else {
@@ -1112,91 +1064,10 @@ impl Parser {
         } else {
             None
         };
-        let group_by = if self.eat_kw("GROUP") {
-            self.expect_kw("BY")?;
-            // group keys may be plain columns or arbitrary expressions
-            let mut keys = vec![self.expr()?];
-            while self.peek() == &Token::Comma {
-                self.advance();
-                keys.push(self.expr()?);
-            }
-            keys
-        } else {
-            Vec::new()
-        };
-        let having = if self.eat_kw("HAVING") {
-            // C++ `parser.y:1575`: `HAVING` without `GROUP BY` is a
-            // syntax error ("HAVING clause should follow after GROUP BY
-            // clause"). Accepting it made `SELECT 1 FROM t HAVING
-            // COUNT(*) > 100` return rows, which the reference rejects.
-            if group_by.is_empty() {
-                return Err(Error::Invalid(
-                    "syntax error: HAVING clause should follow after GROUP BY clause".into(),
-                ));
-            }
-            Some(Box::new(self.predicate()?))
-        } else {
-            None
-        };
-        let order_by = if self.eat_kw("ORDER") {
-            self.expect_kw("BY")?;
-            let mut keys: Vec<OrderKey> = Vec::new();
-            loop {
-                // The reference's grammar is `order_by_expr : expr
-                // order_by_type` (`parser.y:1596-1600`), so an ORDER BY
-                // term is an arbitrary expression: `abs(a)`, `-a`,
-                // `(a)`, `a * 2`. Parsing only a leading identifier here
-                // used to drop both the expression and the direction.
-                let expr = self.expr()?;
-                let column = match &expr {
-                    ExprAst::Column(c) => c.clone(),
-                    other => expr_text(other),
-                };
-                let asc = if self.eat_kw("DESC") {
-                    false
-                } else {
-                    let _ = self.eat_kw("ASC");
-                    true
-                };
-                keys.push(OrderKey {
-                    column,
-                    asc,
-                    expr: Some(expr),
-                });
-                if self.peek() == &Token::Comma {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            keys
-        } else {
-            Vec::new()
-        };
-        let mut limit = None;
-        let mut limit_expr = None;
-        let mut offset = None;
-        let mut offset_expr = None;
-        let ctes = Vec::new();
-        if self.eat_kw("LIMIT") {
-            let (n, e) = self.limit_value()?;
-            limit = n;
-            limit_expr = e;
-            if self.eat_kw("OFFSET") {
-                let (n, e) = self.limit_value()?;
-                offset = n;
-                offset_expr = e;
-            }
-        } else if self.eat_kw("OFFSET") {
-            let (n, e) = self.limit_value()?;
-            offset = n;
-            offset_expr = e;
-            if self.eat_kw("LIMIT") {
-                let (n, e) = self.limit_value()?;
-                limit = n;
-                limit_expr = e;
-            }
-        }
+        let group_by = self.parse_select_group_by()?;
+        let having = self.parse_select_having(&group_by)?;
+        let order_by = self.parse_select_order_by()?;
+        let (limit, limit_expr, offset, offset_expr) = self.parse_select_limit_offset()?;
         if (offset.is_some() || offset_expr.is_some()) && limit.is_none() && limit_expr.is_none() {
             return self.err("OFFSET requires LIMIT");
         }
@@ -1219,11 +1090,192 @@ impl Parser {
             search,
             distinct,
             highlight,
-            ctes,
+            ctes: Vec::new(),
             cross_tables,
             limit_expr,
             offset_expr,
         })
+    }
+
+    fn parse_select_highlight(&mut self) -> Vec<String> {
+        if !self.eat_kw("HIGHLIGHT") {
+            return Vec::new();
+        }
+        let mut cols = Vec::new();
+        while let Token::Ident(c) = self.peek().clone() {
+            self.advance();
+            cols.push(c);
+            if self.peek() == &Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        cols
+    }
+
+    fn parse_select_joins(&mut self) -> Result<Option<JoinClause>> {
+        // Chained joins: `FROM a JOIN b ON … JOIN c ON …`. The AST keeps the
+        // first join; the rest are parsed so the statement is valid.
+        let mut join = None;
+        loop {
+            let save = self.pos;
+            let kind = self.parse_join_kind();
+            if !self.eat_kw("JOIN") {
+                self.pos = save;
+                break;
+            }
+            let table = self.table_ref()?;
+            let (left, right) = self.parse_join_condition(kind)?;
+            if join.is_none() {
+                join = Some(JoinClause {
+                    table,
+                    left,
+                    right,
+                    kind,
+                });
+            }
+        }
+        Ok(join)
+    }
+
+    fn parse_join_kind(&mut self) -> JoinKind {
+        if self.eat_kw("INNER") {
+            JoinKind::Inner
+        } else if self.eat_kw("LEFT") {
+            let _ = self.eat_kw("OUTER");
+            JoinKind::Left
+        } else if self.eat_kw("RIGHT") {
+            let _ = self.eat_kw("OUTER");
+            JoinKind::Right
+        } else if self.eat_kw("FULL") {
+            let _ = self.eat_kw("OUTER");
+            JoinKind::Full
+        } else if self.eat_kw("OUTER") {
+            JoinKind::Full
+        } else if self.eat_kw("NATURAL") {
+            JoinKind::Natural
+        } else if self.eat_kw("CROSS") {
+            JoinKind::Cross
+        } else {
+            JoinKind::Inner
+        }
+    }
+
+    fn parse_join_condition(&mut self, kind: JoinKind) -> Result<(String, String)> {
+        if kind == JoinKind::Natural {
+            return Ok((String::new(), String::new()));
+        }
+        if self.eat_kw("ON") {
+            return Ok(join_keys(&self.predicate()?));
+        }
+        if self.eat_kw("USING") {
+            let cols = self.paren_list_text()?;
+            let mut it = cols.split(',').map(|c| c.trim().to_string());
+            return Ok((it.next().unwrap_or_default(), it.next().unwrap_or_default()));
+        }
+        self.err("expected ON or USING after JOIN")
+    }
+
+    fn parse_select_cross_tables(&mut self) -> Result<Vec<String>> {
+        // `FROM t1, t2, …`: a cross product expressed with commas.
+        let mut cross_tables = Vec::new();
+        while self.peek() == &Token::Comma {
+            self.advance();
+            cross_tables.push(self.table_ref()?);
+        }
+        Ok(cross_tables)
+    }
+
+    fn parse_select_group_by(&mut self) -> Result<Vec<ExprAst>> {
+        if !self.eat_kw("GROUP") {
+            return Ok(Vec::new());
+        }
+        self.expect_kw("BY")?;
+        // group keys may be plain columns or arbitrary expressions
+        let mut keys = vec![self.expr()?];
+        while self.peek() == &Token::Comma {
+            self.advance();
+            keys.push(self.expr()?);
+        }
+        Ok(keys)
+    }
+
+    fn parse_select_having(&mut self, group_by: &[ExprAst]) -> Result<Option<Box<Predicate>>> {
+        if !self.eat_kw("HAVING") {
+            return Ok(None);
+        }
+        // C++ `parser.y:1575`: `HAVING` without `GROUP BY` is a syntax error.
+        if group_by.is_empty() {
+            return Err(Error::Invalid(
+                "syntax error: HAVING clause should follow after GROUP BY clause".into(),
+            ));
+        }
+        Ok(Some(Box::new(self.predicate()?)))
+    }
+
+    fn parse_select_order_by(&mut self) -> Result<Vec<OrderKey>> {
+        if !self.eat_kw("ORDER") {
+            return Ok(Vec::new());
+        }
+        self.expect_kw("BY")?;
+        let mut keys: Vec<OrderKey> = Vec::new();
+        loop {
+            // The reference's grammar is `order_by_expr : expr order_by_type`
+            // (`parser.y:1596-1600`), so an ORDER BY term is an arbitrary
+            // expression: `abs(a)`, `-a`, `(a)`, `a * 2`.
+            let expr = self.expr()?;
+            let column = match &expr {
+                ExprAst::Column(c) => c.clone(),
+                other => expr_text(other),
+            };
+            let asc = if self.eat_kw("DESC") {
+                false
+            } else {
+                let _ = self.eat_kw("ASC");
+                true
+            };
+            keys.push(OrderKey {
+                column,
+                asc,
+                expr: Some(expr),
+            });
+            if self.peek() == &Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(keys)
+    }
+
+    fn parse_select_limit_offset(
+        &mut self,
+    ) -> Result<(Option<u64>, Option<ExprAst>, Option<u64>, Option<ExprAst>)> {
+        let mut limit = None;
+        let mut limit_expr = None;
+        let mut offset = None;
+        let mut offset_expr = None;
+        if self.eat_kw("LIMIT") {
+            let (n, e) = self.limit_value()?;
+            limit = n;
+            limit_expr = e;
+            if self.eat_kw("OFFSET") {
+                let (n, e) = self.limit_value()?;
+                offset = n;
+                offset_expr = e;
+            }
+        } else if self.eat_kw("OFFSET") {
+            let (n, e) = self.limit_value()?;
+            offset = n;
+            offset_expr = e;
+            if self.eat_kw("LIMIT") {
+                let (n, e) = self.limit_value()?;
+                limit = n;
+                limit_expr = e;
+            }
+        }
+        Ok((limit, limit_expr, offset, offset_expr))
     }
 
     /// The `"DELETE"` arm of [`Self::statement`].
@@ -1691,294 +1743,297 @@ impl Parser {
 
     /// Parses a scalar atom: column ref, literal (incl. array), or function call.
     fn atom(&mut self) -> Result<ExprAst> {
-        // unary minus / plus
-        if let Token::Op(op) = self.peek().clone() {
-            if op == "-" || op == "+" {
-                self.advance();
-                let inner = self.atom()?;
-                if op == "-" {
-                    return Ok(match inner {
-                        ExprAst::Literal(Literal::Int(i)) => ExprAst::Literal(Literal::Int(-i)),
-                        ExprAst::Literal(Literal::Float(f)) => ExprAst::Literal(Literal::Float(-f)),
-                        other => ExprAst::Binary(
-                            Box::new(ExprAst::Literal(Literal::Int(0))),
-                            BinOp::Sub,
-                            Box::new(other),
-                        ),
-                    });
-                }
-                return Ok(inner);
-            }
+        if let Some(value) = self.try_unary_sign()? {
+            return Ok(value);
         }
         match self.peek().clone() {
             Token::Int(_) | Token::Float(_) | Token::Str(_) => {
                 Ok(ExprAst::Literal(self.literal()?))
             }
-            Token::LParen if self.is_subquery_start() => self.subquery_expr(),
             Token::LParen => {
-                self.advance();
-                // A parenthesised expression may be a *predicate*
-                // (`(a > 1 OR b < 2)`, `(filter_text(...) OR num > 2)`), not
-                // just arithmetic, so try a predicate first and fall back to a
-                // scalar expression.
-                let save = self.pos;
-                if let Ok(p) = self.predicate() {
-                    if self.peek() == &Token::RParen {
-                        // A bare value comes back as `IsTrue(expr)`.
-                        let e = match &p {
-                            Predicate::IsTrue(e) => Some(e.clone()),
-                            other => predicate_to_expr(other),
-                        };
-                        if let Some(e) = e {
-                            self.advance();
-                            return Ok(e);
-                        }
-                    }
+                if self.is_subquery_start() {
+                    self.subquery_expr()
+                } else {
+                    self.atom_parenthesized()
                 }
-                self.pos = save;
-                let inner = self.expr()?;
-                self.expect(Token::RParen)?;
-                Ok(inner)
             }
             Token::LBracket => Ok(ExprAst::Literal(self.array_literal()?)),
             Token::LBrace => Ok(ExprAst::Literal(self.brace_literal()?)),
-            // A quoted name is always a **name**: never a keyword and never a
-            // literal. `"null"` is the column called `null`; `"abs"(a)` is a
-            // call to the function named `abs`. Rewriting it to `Ident` here
-            // and skipping the keyword arms below is what keeps it a name.
-            Token::QuotedIdent(s) => {
-                self.advance();
-                if matches!(self.toks.get(self.pos), Some(Token::LParen)) {
-                    self.expect(Token::LParen)?;
-                    let mut args = Vec::new();
-                    if self.peek() != &Token::RParen {
-                        loop {
-                            args.push(self.expr()?);
-                            if self.peek() == &Token::Comma {
-                                self.advance();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(Token::RParen)?;
-                    return Ok(ExprAst::Func { name: s, args });
-                }
-                // A qualified quoted column (`"t"."a"`, `t."a"`) is a name
-                // like any other; the identifier branch below already walks
-                // the dots, and this one used to return the first segment and
-                // leave the `.` to fail as trailing input.
-                let mut name = s;
-                while matches!(self.peek(), Token::Op(o) if o == ".") {
-                    self.advance();
-                    match self.advance() {
-                        Token::Ident(part) | Token::QuotedIdent(part) => {
-                            name.push('.');
-                            name.push_str(&part);
-                        }
-                        _ => break,
-                    }
-                }
-                Ok(ExprAst::Column(name.to_ascii_lowercase()))
-            }
-            Token::Ident(s) => {
-                if s.eq_ignore_ascii_case("CASE") {
-                    self.advance();
-                    return self.case_expr();
-                }
-                if s.eq_ignore_ascii_case("NULL") {
-                    self.advance();
-                    return Ok(ExprAst::Literal(Literal::Null));
-                }
-                if s.eq_ignore_ascii_case("TRUE") || s.eq_ignore_ascii_case("FALSE") {
-                    self.advance();
-                    return Ok(ExprAst::Literal(Literal::Str(s.to_ascii_lowercase())));
-                }
-                // `CAST(expr AS TYPE)` / `TRY_CAST(...)`: encode the type name as a
-                // string literal argument.
-                if s.eq_ignore_ascii_case("CAST") || s.eq_ignore_ascii_case("TRY_CAST") {
-                    self.advance();
-                    self.expect(Token::LParen)?;
-                    let inner = self.expr()?;
-                    self.expect_kw("AS")?;
-                    let ty = self.expect_ident()?;
-                    // consume an optional balanced parameter list (e.g. `VARCHAR(10)`)
-                    if self.peek() == &Token::LParen {
-                        let mut depth = 0i32;
-                        loop {
-                            match self.advance() {
-                                Token::LParen => depth += 1,
-                                Token::RParen => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                Token::Eof | Token::Semicolon => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    self.expect(Token::RParen)?;
-                    return Ok(ExprAst::Func {
-                        name: "CAST".to_string(),
-                        args: vec![
-                            inner,
-                            ExprAst::Literal(Literal::Str(ty.to_ascii_uppercase())),
-                        ],
-                    });
-                }
-                // `EXTRACT(field FROM source)`.
-                if s.eq_ignore_ascii_case("EXTRACT") {
-                    self.advance();
-                    self.expect(Token::LParen)?;
-                    let field = match self.advance() {
-                        Token::Ident(f) => f,
-                        Token::Str(f) => f,
-                        _ => return self.err("expected a field name in EXTRACT"),
-                    };
-                    self.expect_kw("FROM")?;
-                    let src = self.expr()?;
-                    self.expect(Token::RParen)?;
-                    // The reference rewrites `EXTRACT(<field> FROM …)` to a
-                    // function named `extract_<field>`.
-                    return Ok(ExprAst::Func {
-                        name: format!("extract_{}", field.to_ascii_lowercase()),
-                        args: vec![src],
-                    });
-                }
-                // `INTERVAL <n> <UNIT>` (unquoted form), e.g. `INTERVAL -100 YEAR`.                // `INTERVAL <n> <UNIT>` (unquoted form), e.g. `INTERVAL -100 YEAR`.
-                if s.eq_ignore_ascii_case("INTERVAL")
-                    && !matches!(self.toks.get(self.pos + 1), Some(Token::Str(_)))
-                {
-                    self.advance();
-                    let mut sign = 1i64;
-                    if let Token::Op(op) = self.peek().clone() {
-                        if op == "-" {
-                            self.advance();
-                            sign = -1;
-                        } else if op == "+" {
-                            self.advance();
-                        }
-                    }
-                    let n = match self.advance() {
-                        Token::Int(i) => i,
-                        Token::Float(f) => f as i64,
-                        _ => 0,
-                    };
-                    let unit = self.expect_ident()?.to_ascii_uppercase();
-                    return Ok(ExprAst::Func {
-                        name: "INTERVAL".to_string(),
-                        args: vec![ExprAst::Literal(Literal::Str(format!(
-                            "{} {}",
-                            sign * n,
-                            unit
-                        )))],
-                    });
-                }
-                // `EXTRACT(<field> FROM <expr>)`
-                if s.eq_ignore_ascii_case("EXTRACT") {
-                    self.advance();
-                    self.expect(Token::LParen)?;
-                    let field = self.expr()?;
-                    self.expect_kw("FROM")?;
-                    let src = self.expr()?;
-                    self.expect(Token::RParen)?;
-                    return Ok(ExprAst::Func {
-                        name: "EXTRACT".to_string(),
-                        args: vec![field, src],
-                    });
-                }
-                // An aggregate in an expression position (`HAVING COUNT(*) > 1`,
-                // `SELECT SUM(DISTINCT c1) + 1`): the aggregate keeps its
-                // DISTINCT flag and its `(*)` marker.
-                if matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
-                    && is_agg_name(&s.to_ascii_uppercase())
-                {
-                    self.advance(); // the name
-                    let agg = self.aggregate_name(s)?;
-                    let star = agg.args.is_empty() && agg.arg_exprs.is_empty();
-                    let args: Vec<ExprAst> = agg
-                        .args
-                        .iter()
-                        .zip(agg.arg_exprs.iter())
-                        .map(|(text, expr)| match expr {
-                            Some(e) => e.clone(),
-                            None => ExprAst::Column(text.clone()),
-                        })
-                        .collect();
-                    return Ok(ExprAst::Agg {
-                        func: agg.func,
-                        args,
-                        distinct: agg.distinct,
-                        star,
-                    });
-                }
-                // Typed date/time literals can also appear inside expressions.
-                if matches!(
-                    s.to_ascii_uppercase().as_str(),
-                    "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" | "INTERVAL" | "JSON"
-                ) && matches!(self.toks.get(self.pos + 1), Some(Token::Str(_)))
-                {
-                    self.advance();
-                    let kind = s.to_ascii_uppercase();
-                    let inner = self.literal()?;
-                    return Ok(ExprAst::Literal(match inner {
-                        Literal::Str(v) => Literal::Str(typed_literal_value(&kind, &v)?),
-                        other => other,
-                    }));
-                }
-                if matches!(self.toks.get(self.pos + 1), Some(Token::LParen)) {
-                    self.advance();
-                    self.expect(Token::LParen)?;
-                    let mut args = Vec::new();
-                    if self.peek() != &Token::RParen {
-                        loop {
-                            args.push(self.expr()?);
-                            if self.peek() == &Token::Comma {
-                                self.advance();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(Token::RParen)?;
-                    if (s.eq_ignore_ascii_case("FILTER_FULLTEXT")
-                        || s.eq_ignore_ascii_case("FILTER_TEXT"))
-                        && args.len() >= 3
-                    {
-                        if let ExprAst::Literal(Literal::Str(opts)) = &args[2] {
-                            let has_topn = opts.split(';').any(|p| {
-                                p.split_once('=')
-                                    .map(|(k, _)| k.trim().eq_ignore_ascii_case("topn"))
-                                    .unwrap_or(false)
-                            });
-                            if has_topn {
-                                return self.err("topn is not a valid filter_fulltext option");
-                            }
-                            validate_fulltext_options(opts)?;
-                        }
-                    }
-                    Ok(ExprAst::Func { name: s, args })
-                } else {
-                    self.advance();
-                    // A qualified column may be dotted (`t1.c1`).
-                    let mut name = s;
-                    while matches!(self.peek(), Token::Op(o) if o == ".") {
-                        self.advance();
-                        match self.advance() {
-                            Token::Ident(part) | Token::QuotedIdent(part) => {
-                                name.push('.');
-                                name.push_str(&part);
-                            }
-                            _ => break,
-                        }
-                    }
-                    Ok(ExprAst::Column(name))
-                }
-            }
+            Token::QuotedIdent(s) => self.atom_quoted_ident(s),
+            Token::Ident(s) => self.atom_ident(s),
             _ => self.err("expected expression"),
         }
+    }
+
+    fn try_unary_sign(&mut self) -> Result<Option<ExprAst>> {
+        let Some(Token::Op(op)) = Some(self.peek().clone()) else {
+            return Ok(None);
+        };
+        if !(op == "-" || op == "+") {
+            return Ok(None);
+        }
+        self.advance();
+        let inner = self.atom()?;
+        if op == "-" {
+            return Ok(Some(match inner {
+                ExprAst::Literal(Literal::Int(i)) => ExprAst::Literal(Literal::Int(-i)),
+                ExprAst::Literal(Literal::Float(f)) => ExprAst::Literal(Literal::Float(-f)),
+                other => ExprAst::Binary(
+                    Box::new(ExprAst::Literal(Literal::Int(0))),
+                    BinOp::Sub,
+                    Box::new(other),
+                ),
+            }));
+        }
+        Ok(Some(inner))
+    }
+
+    fn atom_parenthesized(&mut self) -> Result<ExprAst> {
+        self.advance();
+        // A parenthesised expression may be a *predicate* (`(a > 1 OR b < 2)`,
+        // `(filter_text(...) OR num > 2)`), not just arithmetic, so try a
+        // predicate first and fall back to a scalar expression.
+        let save = self.pos;
+        if let Ok(p) = self.predicate() {
+            if self.peek() == &Token::RParen {
+                // A bare value comes back as `IsTrue(expr)`.
+                let e = match &p {
+                    Predicate::IsTrue(e) => Some(e.clone()),
+                    other => predicate_to_expr(other),
+                };
+                if let Some(e) = e {
+                    self.advance();
+                    return Ok(e);
+                }
+            }
+        }
+        self.pos = save;
+        let inner = self.expr()?;
+        self.expect(Token::RParen)?;
+        Ok(inner)
+    }
+
+    fn atom_quoted_ident(&mut self, s: String) -> Result<ExprAst> {
+        self.advance();
+        if matches!(self.toks.get(self.pos), Some(Token::LParen)) {
+            self.expect(Token::LParen)?;
+            let args = self.parse_call_args()?;
+            self.expect(Token::RParen)?;
+            return Ok(ExprAst::Func { name: s, args });
+        }
+        // A qualified quoted column (`"t"."a"`, `t."a"`) is a name like any
+        // other: the identifier branch walks the dots.
+        let name = self.finish_dotted_name(s);
+        Ok(ExprAst::Column(name.to_ascii_lowercase()))
+    }
+
+    fn atom_ident(&mut self, s: String) -> Result<ExprAst> {
+        if s.eq_ignore_ascii_case("CASE") {
+            self.advance();
+            return self.case_expr();
+        }
+        if s.eq_ignore_ascii_case("NULL") {
+            self.advance();
+            return Ok(ExprAst::Literal(Literal::Null));
+        }
+        if s.eq_ignore_ascii_case("TRUE") || s.eq_ignore_ascii_case("FALSE") {
+            self.advance();
+            return Ok(ExprAst::Literal(Literal::Str(s.to_ascii_lowercase())));
+        }
+        // `CAST(expr AS TYPE)` / `TRY_CAST(...)`: encode the type name as a
+        // string literal argument.
+        if s.eq_ignore_ascii_case("CAST") || s.eq_ignore_ascii_case("TRY_CAST") {
+            self.advance();
+            return self.atom_cast_expr();
+        }
+        // `EXTRACT(field FROM source)`.
+        if s.eq_ignore_ascii_case("EXTRACT") {
+            self.advance();
+            return self.atom_extract_expr();
+        }
+        // `INTERVAL <n> <UNIT>` (unquoted form), e.g. `INTERVAL -100 YEAR`.
+        if s.eq_ignore_ascii_case("INTERVAL")
+            && !matches!(self.toks.get(self.pos + 1), Some(Token::Str(_)))
+        {
+            self.advance();
+            return self.atom_interval_expr();
+        }
+        // An aggregate in an expression position (`HAVING COUNT(*) > 1`,
+        // `SELECT SUM(DISTINCT c1) + 1`): the aggregate keeps its DISTINCT flag
+        // and its `(*)` marker.
+        if matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
+            && is_agg_name(&s.to_ascii_uppercase())
+        {
+            self.advance();
+            return self.atom_aggregate_expr(s);
+        }
+        // Typed date/time literals can also appear inside expressions.
+        if matches!(
+            s.to_ascii_uppercase().as_str(),
+            "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" | "INTERVAL" | "JSON"
+        ) && matches!(self.toks.get(self.pos + 1), Some(Token::Str(_)))
+        {
+            self.advance();
+            return self.atom_typed_literal_expr(s);
+        }
+        if matches!(self.toks.get(self.pos + 1), Some(Token::LParen)) {
+            self.advance();
+            return self.atom_call_expr(s);
+        }
+        self.advance();
+        // A qualified column may be dotted (`t1.c1`).
+        let name = self.finish_dotted_name(s);
+        Ok(ExprAst::Column(name))
+    }
+
+    fn finish_dotted_name(&mut self, mut name: String) -> String {
+        while matches!(self.peek(), Token::Op(o) if o == ".") {
+            self.advance();
+            match self.advance() {
+                Token::Ident(part) | Token::QuotedIdent(part) => {
+                    name.push('.');
+                    name.push_str(&part);
+                }
+                _ => break,
+            }
+        }
+        name
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<ExprAst>> {
+        let mut args = Vec::new();
+        if self.peek() != &Token::RParen {
+            loop {
+                args.push(self.expr()?);
+                if self.peek() == &Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    fn atom_cast_expr(&mut self) -> Result<ExprAst> {
+        self.expect(Token::LParen)?;
+        let inner = self.expr()?;
+        self.expect_kw("AS")?;
+        let ty = self.expect_ident()?;
+        // consume an optional balanced parameter list (e.g. `VARCHAR(10)`)
+        if self.peek() == &Token::LParen {
+            self.skip_paren_group();
+        }
+        self.expect(Token::RParen)?;
+        Ok(ExprAst::Func {
+            name: "CAST".to_string(),
+            args: vec![
+                inner,
+                ExprAst::Literal(Literal::Str(ty.to_ascii_uppercase())),
+            ],
+        })
+    }
+
+    fn atom_extract_expr(&mut self) -> Result<ExprAst> {
+        self.expect(Token::LParen)?;
+        let field = match self.advance() {
+            Token::Ident(f) => f,
+            Token::Str(f) => f,
+            _ => return self.err("expected a field name in EXTRACT"),
+        };
+        self.expect_kw("FROM")?;
+        let src = self.expr()?;
+        self.expect(Token::RParen)?;
+        // The reference rewrites `EXTRACT(<field> FROM …)` to a function named
+        // `extract_<field>`.
+        Ok(ExprAst::Func {
+            name: format!("extract_{}", field.to_ascii_lowercase()),
+            args: vec![src],
+        })
+    }
+
+    fn atom_interval_expr(&mut self) -> Result<ExprAst> {
+        let mut sign = 1i64;
+        if let Token::Op(op) = self.peek().clone() {
+            if op == "-" {
+                self.advance();
+                sign = -1;
+            } else if op == "+" {
+                self.advance();
+            }
+        }
+        let n = match self.advance() {
+            Token::Int(i) => i,
+            Token::Float(f) => f as i64,
+            _ => 0,
+        };
+        let unit = self.expect_ident()?.to_ascii_uppercase();
+        Ok(ExprAst::Func {
+            name: "INTERVAL".to_string(),
+            args: vec![ExprAst::Literal(Literal::Str(format!(
+                "{} {}",
+                sign * n,
+                unit
+            )))],
+        })
+    }
+
+    fn atom_aggregate_expr(&mut self, s: String) -> Result<ExprAst> {
+        let agg = self.aggregate_name(s)?;
+        let star = agg.args.is_empty() && agg.arg_exprs.is_empty();
+        let args: Vec<ExprAst> = agg
+            .args
+            .iter()
+            .zip(agg.arg_exprs.iter())
+            .map(|(text, expr)| match expr {
+                Some(e) => e.clone(),
+                None => ExprAst::Column(text.clone()),
+            })
+            .collect();
+        Ok(ExprAst::Agg {
+            func: agg.func,
+            args,
+            distinct: agg.distinct,
+            star,
+        })
+    }
+
+    fn atom_typed_literal_expr(&mut self, s: String) -> Result<ExprAst> {
+        let kind = s.to_ascii_uppercase();
+        let inner = self.literal()?;
+        Ok(ExprAst::Literal(match inner {
+            Literal::Str(v) => Literal::Str(typed_literal_value(&kind, &v)?),
+            other => other,
+        }))
+    }
+
+    fn atom_call_expr(&mut self, s: String) -> Result<ExprAst> {
+        self.expect(Token::LParen)?;
+        let args = self.parse_call_args()?;
+        self.expect(Token::RParen)?;
+        self.validate_filter_call_args(&s, &args)?;
+        Ok(ExprAst::Func { name: s, args })
+    }
+
+    fn validate_filter_call_args(&mut self, s: &str, args: &[ExprAst]) -> Result<()> {
+        if !(s.eq_ignore_ascii_case("FILTER_FULLTEXT") || s.eq_ignore_ascii_case("FILTER_TEXT"))
+            || args.len() < 3
+        {
+            return Ok(());
+        }
+        let ExprAst::Literal(Literal::Str(opts)) = &args[2] else {
+            return Ok(());
+        };
+        let has_topn = opts.split(';').any(|p| {
+            p.split_once('=')
+                .map(|(k, _)| k.trim().eq_ignore_ascii_case("topn"))
+                .unwrap_or(false)
+        });
+        if has_topn {
+            return self.err("topn is not a valid filter_fulltext option");
+        }
+        validate_fulltext_options(opts)?;
+        Ok(())
     }
 
     /// Parses `[a, b, …]`, `[a b c]` or a sparse `[i:v, …]`. Elements are stored as
@@ -2049,137 +2104,173 @@ impl Parser {
         loop {
             // `QUERY('…')` is a bare search term; `MATCH <KIND> (…)` is the
             // keyword form (TEXT / VECTOR / …).
-            let is_query =
-                matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("QUERY"));
-            if is_query {
-                self.advance();
-                self.expect(Token::LParen)?;
-                let column = match self.expr()? {
-                    ExprAst::Column(c) => c,
-                    ExprAst::Literal(Literal::Str(s)) => s,
-                    _ => return self.err("expected query text"),
-                };
-                let mut args = Vec::new();
-                while self.peek() == &Token::Comma {
-                    self.advance();
-                    args.push(self.expr()?);
-                }
-                self.expect(Token::RParen)?;
-                out.matches.push(MatchClause {
-                    kind: "QUERY".into(),
-                    column,
-                    args,
-                    filter: None,
-                });
+            if self.search_is_query() {
+                self.parse_search_query_clause(&mut out)?;
             } else {
-                self.expect_kw("MATCH")?;
-                let kind = self.expect_ident()?.to_ascii_uppercase();
-                self.expect(Token::LParen)?;
-                let column = match self.expr()? {
-                    ExprAst::Column(c) => c,
-                    ExprAst::Literal(Literal::Str(s)) => s,
-                    _ => return self.err("expected match column"),
-                };
-                let mut args = Vec::new();
-                let mut filter = None;
-                while self.peek() == &Token::Comma {
-                    self.advance();
-                    if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("WHERE")) {
-                        self.advance();
-                        filter = Some(self.predicate()?);
-                        break;
-                    }
-                    args.push(self.expr()?);
-                }
-                self.expect(Token::RParen)?;
-                if kind.eq_ignore_ascii_case("TEXT") && args.len() >= 2 {
-                    if let ExprAst::Literal(Literal::Str(opts)) = &args[1] {
-                        validate_fulltext_options(opts)?;
-                    }
-                }
-                // `MATCH VECTOR (col, vec, 'elem', 'metric', k)`: the metric must
-                // suit the element type (`hamming` only for bit vectors).
-                if kind.eq_ignore_ascii_case("VECTOR") && args.len() >= 3 {
-                    if let (
-                        ExprAst::Literal(Literal::Str(elem)),
-                        ExprAst::Literal(Literal::Str(metric)),
-                    ) = (&args[1], &args[2])
-                    {
-                        let elem = elem.to_ascii_lowercase();
-                        let metric = metric.to_ascii_lowercase();
-                        let is_bit = elem.eq_ignore_ascii_case("bit");
-                        if is_bit && metric != "hamming" {
-                            return self.err("bit vectors support only the hamming metric");
-                        }
-                        if !is_bit && metric == "hamming" {
-                            return self.err("hamming metric requires a bit vector");
-                        }
-                    }
-                }
-                out.matches.push(MatchClause {
-                    kind,
-                    column,
-                    args,
-                    filter,
-                });
+                self.parse_search_match_clause(&mut out)?;
             }
-            if self.eat_kw("WITH") {
-                out.with_opts = Some(self.paren_list_text()?);
+            self.parse_search_modifiers(&mut out)?;
+            if !self.search_next_term() {
+                self.parse_search_fusions(&mut out)?;
+                break;
             }
-            if self.eat_kw("USING") {
-                self.expect_kw("INDEX")?;
-                out.using_index = Some(self.paren_list_text()?);
-            }
-            // `IGNORE INDEX` disables index selection
-            if self.eat_kw("IGNORE") {
-                self.expect_kw("INDEX")?;
-            }
-            let next_is_term = self.peek() == &Token::Comma
-                && matches!(self.toks.get(self.pos + 1), Some(Token::Ident(s))
-                    if s.eq_ignore_ascii_case("MATCH") || s.eq_ignore_ascii_case("QUERY"));
-            if next_is_term {
-                self.advance(); // comma
-                continue;
-            }
-            // Zero or more `FUSION(…)` tails; `… , FUSION('rrf'), FUSION('match_tensor', …)`
-            // chains them. The last one decides the final score in the executor.
-            loop {
-                let fusion_here =
-                    matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("FUSION"));
-                let comma_fusion = self.peek() == &Token::Comma
-                    && matches!(self.toks.get(self.pos + 1), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("FUSION"));
-                if !fusion_here && !comma_fusion {
-                    break;
-                }
-                if self.peek() == &Token::Comma {
-                    self.advance();
-                }
-                self.eat_kw("FUSION");
-                self.expect(Token::LParen)?;
-                out.fusion = Some(match self.expr()? {
-                    ExprAst::Literal(Literal::Str(s)) => s,
-                    ExprAst::Column(c) => c,
-                    _ => String::new(),
-                });
-                if self.peek() == &Token::Comma {
-                    self.advance();
-                    out.fusion_params = Some(match self.expr()? {
-                        ExprAst::Literal(Literal::Str(s)) => s,
-                        ExprAst::Column(c) => c,
-                        _ => String::new(),
-                    });
-                } else {
-                    out.fusion_params = None;
-                }
-                out.fusions.push((
-                    out.fusion.clone().unwrap_or_default(),
-                    out.fusion_params.clone().unwrap_or_default(),
-                ));
-                self.expect(Token::RParen)?;
-            }
-            break;
+            self.advance(); // comma
         }
         Ok(out)
+    }
+
+    fn search_is_query(&self) -> bool {
+        matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("QUERY"))
+    }
+
+    fn parse_search_query_clause(&mut self, out: &mut SearchClause) -> Result<()> {
+        self.advance();
+        self.expect(Token::LParen)?;
+        let column = match self.expr()? {
+            ExprAst::Column(c) => c,
+            ExprAst::Literal(Literal::Str(s)) => s,
+            _ => return self.err("expected query text"),
+        };
+        let mut args = Vec::new();
+        while self.peek() == &Token::Comma {
+            self.advance();
+            args.push(self.expr()?);
+        }
+        self.expect(Token::RParen)?;
+        out.matches.push(MatchClause {
+            kind: "QUERY".into(),
+            column,
+            args,
+            filter: None,
+        });
+        Ok(())
+    }
+
+    fn parse_search_match_clause(&mut self, out: &mut SearchClause) -> Result<()> {
+        self.expect_kw("MATCH")?;
+        let kind = self.expect_ident()?.to_ascii_uppercase();
+        self.expect(Token::LParen)?;
+        let column = match self.expr()? {
+            ExprAst::Column(c) => c,
+            ExprAst::Literal(Literal::Str(s)) => s,
+            _ => return self.err("expected match column"),
+        };
+        let mut args = Vec::new();
+        let mut filter = None;
+        while self.peek() == &Token::Comma {
+            self.advance();
+            if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("WHERE")) {
+                self.advance();
+                filter = Some(self.predicate()?);
+                break;
+            }
+            args.push(self.expr()?);
+        }
+        self.expect(Token::RParen)?;
+        Self::validate_search_match_args(&kind, &args)?;
+        out.matches.push(MatchClause {
+            kind,
+            column,
+            args,
+            filter,
+        });
+        Ok(())
+    }
+
+    fn validate_search_match_args(kind: &str, args: &[ExprAst]) -> Result<()> {
+        if kind.eq_ignore_ascii_case("TEXT") && args.len() >= 2 {
+            if let ExprAst::Literal(Literal::Str(opts)) = &args[1] {
+                validate_fulltext_options(opts)?;
+            }
+        }
+        // `MATCH VECTOR (col, vec, 'elem', 'metric', k)`: the metric must suit
+        // the element type (`hamming` only for bit vectors).
+        if kind.eq_ignore_ascii_case("VECTOR") && args.len() >= 3 {
+            if let (ExprAst::Literal(Literal::Str(elem)), ExprAst::Literal(Literal::Str(metric))) =
+                (&args[1], &args[2])
+            {
+                let elem = elem.to_ascii_lowercase();
+                let metric = metric.to_ascii_lowercase();
+                let is_bit = elem.eq_ignore_ascii_case("bit");
+                if is_bit && metric != "hamming" {
+                    return Err(Error::Invalid(
+                        "bit vectors support only the hamming metric".into(),
+                    ));
+                }
+                if !is_bit && metric == "hamming" {
+                    return Err(Error::Invalid(
+                        "hamming metric requires a bit vector".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_search_modifiers(&mut self, out: &mut SearchClause) -> Result<()> {
+        if self.eat_kw("WITH") {
+            out.with_opts = Some(self.paren_list_text()?);
+        }
+        if self.eat_kw("USING") {
+            self.expect_kw("INDEX")?;
+            out.using_index = Some(self.paren_list_text()?);
+        }
+        // `IGNORE INDEX` disables index selection
+        if self.eat_kw("IGNORE") {
+            self.expect_kw("INDEX")?;
+        }
+        Ok(())
+    }
+
+    fn search_next_term(&self) -> bool {
+        self.peek() == &Token::Comma
+            && matches!(self.toks.get(self.pos + 1), Some(Token::Ident(s))
+                if s.eq_ignore_ascii_case("MATCH") || s.eq_ignore_ascii_case("QUERY"))
+    }
+
+    fn parse_search_fusions(&mut self, out: &mut SearchClause) -> Result<()> {
+        // Zero or more `FUSION(…)` tails; `… , FUSION('rrf'),
+        // FUSION('match_tensor', …)` chains them.
+        loop {
+            if !self.search_fusion_here() {
+                break;
+            }
+            if self.peek() == &Token::Comma {
+                self.advance();
+            }
+            self.eat_kw("FUSION");
+            self.expect(Token::LParen)?;
+            out.fusion = Some(self.parse_fusion_word()?);
+            if self.peek() == &Token::Comma {
+                self.advance();
+                out.fusion_params = Some(self.parse_fusion_word()?);
+            } else {
+                out.fusion_params = None;
+            }
+            out.fusions.push((
+                out.fusion.clone().unwrap_or_default(),
+                out.fusion_params.clone().unwrap_or_default(),
+            ));
+            self.expect(Token::RParen)?;
+        }
+        Ok(())
+    }
+
+    fn search_fusion_here(&self) -> bool {
+        let fusion_here =
+            matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("FUSION"));
+        let comma_fusion = self.peek() == &Token::Comma
+            && matches!(self.toks.get(self.pos + 1), Some(Token::Ident(s))
+                if s.eq_ignore_ascii_case("FUSION"));
+        fusion_here || comma_fusion
+    }
+
+    fn parse_fusion_word(&mut self) -> Result<String> {
+        Ok(match self.expr()? {
+            ExprAst::Literal(Literal::Str(s)) => s,
+            ExprAst::Column(c) => c,
+            _ => String::new(),
+        })
     }
 
     /// Reads a single COPY option value (string / identifier / number).
@@ -2506,171 +2597,17 @@ impl Parser {
         let mut aliases: Vec<Option<String>> = Vec::new();
         let mut items = Vec::new();
         loop {
-            let item = match self.peek() {
-                Token::Star => {
-                    self.advance();
-                    SelectItem::Star
-                }
-                Token::LParen => SelectItem::Expr(self.expr()?),
-                Token::Ident(n) if n.eq_ignore_ascii_case("NOT") => {
-                    self.advance();
-                    match select_item_to_expr(&self.select_items().map(|(mut v, _)| {
-                        if v.is_empty() {
-                            SelectItem::Literal(Literal::Null)
-                        } else {
-                            v.remove(0)
-                        }
-                    })?) {
-                        Some(inner) => SelectItem::Expr(ExprAst::Not(Box::new(inner))),
-                        None => SelectItem::Literal(Literal::Null),
-                    }
-                }
-                Token::Int(_) | Token::Float(_) | Token::Str(_) => {
-                    SelectItem::Literal(self.literal()?)
-                }
-                // A quoted name is a select-list name, so it can be aggregated
-                // (`SELECT "c"`), projected as an expression (`SELECT "c" + 1`)
-                // or, with no operator, a plain column.
-                Token::QuotedIdent(_) => match self.expr()? {
-                    ExprAst::Column(c) => SelectItem::Column(c),
-                    other => SelectItem::Expr(other),
-                },
-                // A leading unary sign (`SELECT -a`, `SELECT -1`).
-                Token::Op(op) if op == "-" || op == "+" => SelectItem::Expr(self.expr()?),
-                Token::Ident(s) if s.eq_ignore_ascii_case("NULL") => {
-                    SelectItem::Literal(self.literal()?)
-                }
-                Token::Ident(_) => {
-                    if matches!(self.toks.get(self.pos + 1), Some(Token::LParen)) {
-                        let name = match self.peek() {
-                            Token::Ident(s) => s.to_ascii_uppercase(),
-                            _ => unreachable!(),
-                        };
-                        if is_agg_name(&name) {
-                            let n = self.expect_ident()?;
-                            SelectItem::Aggregate(self.aggregate_name(n)?)
-                        } else {
-                            // let `atom` handle CAST and generic function calls
-                            match self.atom()? {
-                                ExprAst::Func { name, args } => SelectItem::Func { name, args },
-                                other => SelectItem::Expr(other),
-                            }
-                        }
-                    } else if matches!(
-                        self.toks.get(self.pos + 1),
-                        Some(Token::Op(o)) if matches!(o.as_str(), "=" | "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=")
-                    ) {
-                        // `c1 > 0.1 and c2 < 3.0` — a projected predicate.
-                        let p = self.predicate()?;
-                        match predicate_to_expr(&p) {
-                            Some(e) => SelectItem::Expr(e),
-                            None => return self.err("unsupported expression in select list"),
-                        }
-                    } else if matches!(self.toks.get(self.pos + 1), Some(Token::Op(_))) {
-                        // `c1 + 1` / `c2 * 2.0` — a projected expression, not a
-                        // bare column.
-                        match self.expr()? {
-                            ExprAst::Column(c) => SelectItem::Column(c),
-                            other => SelectItem::Expr(other),
-                        }
-                    } else {
-                        SelectItem::Column(self.expect_ident()?)
-                    }
-                }
-                _ => return self.err("expected select item"),
-            };
+            let item = self.select_item_head()?;
             // Absorb a trailing `IS [NOT] NULL` (projected as a boolean expression).
-            let item = if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("IS")) {
-                match select_item_to_expr(&item) {
-                    Some(inner) => {
-                        self.advance(); // IS
-                        let neg = self.eat_kw("NOT");
-                        self.expect_kw("NULL")?;
-                        SelectItem::Func {
-                            name: if neg { "IS_NOT_NULL" } else { "IS_NULL" }.to_string(),
-                            args: vec![inner],
-                        }
-                    }
-                    None => item,
-                }
-            } else {
-                item
-            };
+            let item = self.select_item_is_null(item)?;
             // Absorb boolean connectives (`expr AND expr` / `expr OR expr`).
-            let item = {
-                let mut acc = item;
-                loop {
-                    let is_and =
-                        matches!(self.peek(), Token::Ident(k) if k.eq_ignore_ascii_case("AND"));
-                    let is_or =
-                        matches!(self.peek(), Token::Ident(k) if k.eq_ignore_ascii_case("OR"));
-                    if !is_and && !is_or {
-                        break;
-                    }
-                    let left = match select_item_to_expr(&acc) {
-                        Some(l) => l,
-                        None => break,
-                    };
-                    self.advance();
-                    // the right-hand side is a predicate (`num > 2`) or a value
-                    let save = self.pos;
-                    let right = match self.comparison().ok().and_then(|p| predicate_to_expr(&p)) {
-                        Some(e) => e,
-                        None => {
-                            self.pos = save;
-                            let right_item = match self.select_items() {
-                                Ok((mut v, _)) if !v.is_empty() => v.remove(0),
-                                _ => SelectItem::Literal(Literal::Null),
-                            };
-                            select_item_to_expr(&right_item)
-                                .unwrap_or(ExprAst::Literal(Literal::Null))
-                        }
-                    };
-                    acc = SelectItem::Expr(if is_and {
-                        ExprAst::And(Box::new(left), Box::new(right))
-                    } else {
-                        ExprAst::Or(Box::new(left), Box::new(right))
-                    });
-                }
-                acc
-            };
+            let item = self.select_item_boolean_tail(item)?;
             // Absorb a trailing comparison (projected as a boolean expression).
-            let item = match self.peek().clone() {
-                Token::Op(s) if cmp_op(&s).is_some() => match select_item_to_expr(&item) {
-                    Some(left) => {
-                        let op = cmp_op(&s).unwrap();
-                        self.advance();
-                        let right = self.expr()?;
-                        SelectItem::Expr(ExprAst::Cmp(Box::new(left), op, Box::new(right)))
-                    }
-                    None => item,
-                },
-                _ => item,
-            };
+            let item = self.select_item_comparison_tail(item)?;
             // Absorb a trailing arithmetic expression (`MAX(c1)+SUM(c2)`).
-            let needs_more = match self.peek() {
-                Token::Star => true,
-                Token::Op(s) => s == "+" || s == "-" || s == "/" || s == "%",
-                _ => false,
-            };
-            let item = if needs_more {
-                match select_item_to_expr(&item) {
-                    Some(left) => SelectItem::Expr(self.continue_binary(left)?),
-                    None => item,
-                }
-            } else {
-                item
-            };
+            let item = self.select_item_binary_tail(item)?;
             items.push(item);
-            // capture an output alias: `<expr> AS name`
-            let mut alias = None;
-            if self.eat_kw("AS") {
-                if let Token::Ident(n) = self.peek().clone() {
-                    alias = Some(n);
-                    self.advance();
-                }
-            }
-            aliases.push(alias);
+            aliases.push(self.parse_select_alias());
             if self.peek() == &Token::Comma {
                 self.advance();
             } else {
@@ -2678,6 +2615,178 @@ impl Parser {
             }
         }
         Ok((items, aliases))
+    }
+
+    fn parse_select_alias(&mut self) -> Option<String> {
+        let mut alias = None;
+        if self.eat_kw("AS") {
+            if let Token::Ident(n) = self.peek().clone() {
+                alias = Some(n);
+                self.advance();
+            }
+        }
+        alias
+    }
+
+    fn select_item_head(&mut self) -> Result<SelectItem> {
+        let item = match self.peek() {
+            Token::Star => {
+                self.advance();
+                SelectItem::Star
+            }
+            Token::LParen => SelectItem::Expr(self.expr()?),
+            Token::Ident(n) if n.eq_ignore_ascii_case("NOT") => {
+                self.advance();
+                match select_item_to_expr(&self.select_items().map(|(mut v, _)| {
+                    if v.is_empty() {
+                        SelectItem::Literal(Literal::Null)
+                    } else {
+                        v.remove(0)
+                    }
+                })?) {
+                    Some(inner) => SelectItem::Expr(ExprAst::Not(Box::new(inner))),
+                    None => SelectItem::Literal(Literal::Null),
+                }
+            }
+            Token::Int(_) | Token::Float(_) | Token::Str(_) => SelectItem::Literal(self.literal()?),
+            // A quoted name is a select-list name.
+            Token::QuotedIdent(_) => match self.expr()? {
+                ExprAst::Column(c) => SelectItem::Column(c),
+                other => SelectItem::Expr(other),
+            },
+            // A leading unary sign (`SELECT -a`, `SELECT -1`).
+            Token::Op(op) if op == "-" || op == "+" => SelectItem::Expr(self.expr()?),
+            Token::Ident(s) if s.eq_ignore_ascii_case("NULL") => {
+                SelectItem::Literal(self.literal()?)
+            }
+            Token::Ident(_) => self.select_item_ident()?,
+            _ => return self.err("expected select item"),
+        };
+        Ok(item)
+    }
+
+    fn select_item_ident(&mut self) -> Result<SelectItem> {
+        if matches!(self.toks.get(self.pos + 1), Some(Token::LParen)) {
+            let name = match self.peek() {
+                Token::Ident(s) => s.to_ascii_uppercase(),
+                _ => unreachable!(),
+            };
+            if is_agg_name(&name) {
+                let n = self.expect_ident()?;
+                return Ok(SelectItem::Aggregate(self.aggregate_name(n)?));
+            }
+            // let `atom` handle CAST and generic function calls
+            return Ok(match self.atom()? {
+                ExprAst::Func { name, args } => SelectItem::Func { name, args },
+                other => SelectItem::Expr(other),
+            });
+        }
+        if matches!(
+            self.toks.get(self.pos + 1),
+            Some(Token::Op(o)) if is_comparison_op_text(o)
+        ) {
+            // `c1 > 0.1 and c2 < 3.0` — a projected predicate.
+            let p = self.predicate()?;
+            return match predicate_to_expr(&p) {
+                Some(e) => Ok(SelectItem::Expr(e)),
+                None => self.err("unsupported expression in select list"),
+            };
+        }
+        if matches!(self.toks.get(self.pos + 1), Some(Token::Op(_))) {
+            // `c1 + 1` / `c2 * 2.0` — a projected expression, not a bare column.
+            return Ok(match self.expr()? {
+                ExprAst::Column(c) => SelectItem::Column(c),
+                other => SelectItem::Expr(other),
+            });
+        }
+        Ok(SelectItem::Column(self.expect_ident()?))
+    }
+
+    fn select_item_is_null(&mut self, item: SelectItem) -> Result<SelectItem> {
+        let is_null = matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("IS"));
+        if !is_null {
+            return Ok(item);
+        }
+        let Some(inner) = select_item_to_expr(&item) else {
+            return Ok(item);
+        };
+        self.advance(); // IS
+        let neg = self.eat_kw("NOT");
+        self.expect_kw("NULL")?;
+        Ok(SelectItem::Func {
+            name: if neg { "IS_NOT_NULL" } else { "IS_NULL" }.to_string(),
+            args: vec![inner],
+        })
+    }
+
+    fn select_item_boolean_tail(&mut self, item: SelectItem) -> Result<SelectItem> {
+        let mut acc = item;
+        loop {
+            let is_and = matches!(self.peek(), Token::Ident(k) if k.eq_ignore_ascii_case("AND"));
+            let is_or = matches!(self.peek(), Token::Ident(k) if k.eq_ignore_ascii_case("OR"));
+            if !is_and && !is_or {
+                break;
+            }
+            let Some(left) = select_item_to_expr(&acc) else {
+                break;
+            };
+            self.advance();
+            let right = self.select_item_boolean_rhs()?;
+            acc = SelectItem::Expr(if is_and {
+                ExprAst::And(Box::new(left), Box::new(right))
+            } else {
+                ExprAst::Or(Box::new(left), Box::new(right))
+            });
+        }
+        Ok(acc)
+    }
+
+    fn select_item_boolean_rhs(&mut self) -> Result<ExprAst> {
+        // the right-hand side is a predicate (`num > 2`) or a value
+        let save = self.pos;
+        if let Some(e) = self.comparison().ok().and_then(|p| predicate_to_expr(&p)) {
+            return Ok(e);
+        }
+        self.pos = save;
+        let right_item = match self.select_items() {
+            Ok((mut v, _)) if !v.is_empty() => v.remove(0),
+            _ => SelectItem::Literal(Literal::Null),
+        };
+        Ok(select_item_to_expr(&right_item).unwrap_or(ExprAst::Literal(Literal::Null)))
+    }
+
+    fn select_item_comparison_tail(&mut self, item: SelectItem) -> Result<SelectItem> {
+        let Token::Op(s) = self.peek().clone() else {
+            return Ok(item);
+        };
+        let Some(op) = cmp_op(&s) else {
+            return Ok(item);
+        };
+        let Some(left) = select_item_to_expr(&item) else {
+            return Ok(item);
+        };
+        self.advance();
+        let right = self.expr()?;
+        Ok(SelectItem::Expr(ExprAst::Cmp(
+            Box::new(left),
+            op,
+            Box::new(right),
+        )))
+    }
+
+    fn select_item_binary_tail(&mut self, item: SelectItem) -> Result<SelectItem> {
+        let needs_more = match self.peek() {
+            Token::Star => true,
+            Token::Op(s) => s == "+" || s == "-" || s == "/" || s == "%",
+            _ => false,
+        };
+        if !needs_more {
+            return Ok(item);
+        }
+        let Some(left) = select_item_to_expr(&item) else {
+            return Ok(item);
+        };
+        Ok(SelectItem::Expr(self.continue_binary(left)?))
     }
 
     fn aggregate_name(&mut self, name: String) -> Result<SelectAgg> {
@@ -3261,6 +3370,10 @@ pub fn normalize_datetime(kind: &str, raw: &str) -> String {
             time_norm.unwrap_or_else(|| "00:00:00".to_string())
         ),
     }
+}
+
+fn is_comparison_op_text(s: &str) -> bool {
+    ["=", "==", "!=", "<>", "<", ">", "<=", ">="].contains(&s)
 }
 
 fn cmp_op(s: &str) -> Option<CmpOp> {
