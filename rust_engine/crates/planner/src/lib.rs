@@ -436,25 +436,7 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
     Ok(match e {
         ExprAst::Column(c) => Expr::Column(scope.resolve(c)?.0),
         ExprAst::Literal(l) => Expr::Literal(Value::from_literal(l)),
-        ExprAst::Binary(a, op, b) => Expr::Binary(
-            Box::new(compile_expr_in(a, scope)?),
-            *op,
-            Box::new(compile_expr_in(b, scope)?),
-        ),
-        ExprAst::Cmp(a, op, b) => Expr::Cmp(
-            Box::new(compile_expr_in(a, scope)?),
-            *op,
-            Box::new(compile_expr_in(b, scope)?),
-        ),
-        ExprAst::Not(a) => Expr::Not(Box::new(compile_expr_in(a, scope)?)),
-        ExprAst::And(a, b) => Expr::And(
-            Box::new(compile_expr_in(a, scope)?),
-            Box::new(compile_expr_in(b, scope)?),
-        ),
-        ExprAst::Or(a, b) => Expr::Or(
-            Box::new(compile_expr_in(a, scope)?),
-            Box::new(compile_expr_in(b, scope)?),
-        ),
+        ExprAst::Func { name, args } => compile_function_expr(name, args, scope)?,
         // An aggregate is collected before compilation (`gather_agg`), so one
         // reaching here means the statement is not an aggregate query.
         ExprAst::Agg { .. } => {
@@ -462,8 +444,37 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                 "an aggregate is not allowed in this expression".into(),
             ));
         }
-        ExprAst::Func { name, args } => compile_function_expr(name, args, scope)?,
+        compound => compile_compound_expr_in(compound, scope)?,
     })
+}
+
+fn compile_compound_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
+    Ok(match e {
+        ExprAst::Binary(a, op, b) => {
+            let (a, b) = compile_expr_pair_in(a, b, scope)?;
+            Expr::Binary(Box::new(a), *op, Box::new(b))
+        }
+        ExprAst::Cmp(a, op, b) => {
+            let (a, b) = compile_expr_pair_in(a, b, scope)?;
+            Expr::Cmp(Box::new(a), *op, Box::new(b))
+        }
+        ExprAst::Not(a) => Expr::Not(Box::new(compile_expr_in(a, scope)?)),
+        ExprAst::And(a, b) => {
+            let (a, b) = compile_expr_pair_in(a, b, scope)?;
+            Expr::And(Box::new(a), Box::new(b))
+        }
+        ExprAst::Or(a, b) => {
+            let (a, b) = compile_expr_pair_in(a, b, scope)?;
+            Expr::Or(Box::new(a), Box::new(b))
+        }
+        _ => return Err(Error::Invalid("invalid expression".into())),
+    })
+}
+
+fn compile_expr_pair_in(a: &ExprAst, b: &ExprAst, scope: &ColumnScope<'_>) -> Result<(Expr, Expr)> {
+    let ca = compile_expr_in(a, scope)?;
+    let cb = compile_expr_in(b, scope)?;
+    Ok((ca, cb))
 }
 
 fn compile_function_expr(name: &str, args: &[ExprAst], scope: &ColumnScope<'_>) -> Result<Expr> {
@@ -471,23 +482,43 @@ fn compile_function_expr(name: &str, args: &[ExprAst], scope: &ColumnScope<'_>) 
     // name at compile time.
     let up = name.to_ascii_uppercase();
     validate_cast_function_expr(&up, args)?;
+    if let Some(expr) = compile_named_special_expr(&up, args, scope)? {
+        return Ok(expr);
+    }
+    validate_special_function_scope(&up, scope)?;
+    if let Some(expr) = compile_hidden_pseudo_expr(&up, scope) {
+        return Ok(expr);
+    }
+    // A scalar call is only built through the registry, so an unknown name
+    // fails here rather than evaluating to NULL per row.
+    compile_scalar_call(name, args, scope)
+}
+
+fn compile_named_special_expr(
+    up: &str,
+    args: &[ExprAst],
+    scope: &ColumnScope<'_>,
+) -> Result<Option<Expr>> {
     if up == "FILTER_TEXT" || up == "FILTER_FULLTEXT" {
         if let Some(expr) = compile_fulltext_filter_expr(args, scope)? {
-            return Ok(expr);
+            return Ok(Some(expr));
         }
     }
     // `regex(col, '…')` resolves the column at compile time.
     if up == "REGEX" {
         if let (Some(ExprAst::Column(col)), Some(pat)) = (args.first(), args.get(1)) {
             if let Some(i) = scope.position(col) {
-                return Ok(Expr::Regex(i, Box::new(compile_expr_in(pat, scope)?)));
+                return Ok(Some(Expr::Regex(i, Box::new(compile_expr_in(pat, scope)?))));
             }
         }
     }
-    validate_special_function_scope(&up, scope)?;
+    Ok(None)
+}
+
+fn compile_hidden_pseudo_expr(up: &str, scope: &ColumnScope<'_>) -> Option<Expr> {
     // SEARCH MATCH pseudo-columns are exposed as hidden scan columns, and the
     // two timestamps are hidden scan columns of every table.
-    let hidden = match up.as_str() {
+    let hidden = match up {
         "ROW_ID" => Some("#_row_id"),
         "SIMILARITY" => Some("#_similarity"),
         "DISTANCE" => Some("#_distance"),
@@ -496,13 +527,12 @@ fn compile_function_expr(name: &str, args: &[ExprAst], scope: &ColumnScope<'_>) 
         "DELETE_TIMESTAMP" => Some("#_delete_timestamp"),
         _ => None,
     };
-    if let Some(h) = hidden {
-        if let Some(i) = scope.position(h) {
-            return Ok(Expr::Column(i));
-        }
-    }
-    // A scalar call is only built through the registry, so an unknown name
-    // fails here rather than evaluating to NULL per row.
+    let hidden = hidden?;
+    let i = scope.position(hidden)?;
+    Some(Expr::Column(i))
+}
+
+fn compile_scalar_call(name: &str, args: &[ExprAst], scope: &ColumnScope<'_>) -> Result<Expr> {
     let compiled: Vec<Expr> = args
         .iter()
         .map(|a| compile_expr_in(a, scope))
@@ -610,11 +640,6 @@ pub fn predicate_expr(pred: &Predicate, schema: &[String]) -> Result<Expr> {
 
 fn predicate_expr_in(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> {
     Ok(match pred {
-        Predicate::Cmp(l, op, r) => Expr::Cmp(
-            Box::new(compile_expr_in(l, scope)?),
-            *op,
-            Box::new(compile_expr_in(r, scope)?),
-        ),
         // `TRUE`/`FALSE` are parsed as their text form (the literal enum has no
         // boolean), so a bare one has to become a real boolean here; otherwise
         // `WHERE TRUE` evaluates as a non-empty string and selects nothing.
@@ -626,30 +651,49 @@ fn predicate_expr_in(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> 
             Expr::Literal(Value::Bool(false))
         }
         Predicate::IsTrue(ExprAst::Literal(Literal::Null)) => Expr::Literal(Value::Null),
+        other => compile_predicate_expr_in(other, scope)?,
+    })
+}
+
+fn compile_predicate_expr_in(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> {
+    match pred {
+        Predicate::Bool(a, BoolOp::And, b) => {
+            let ca = predicate_expr_in(a, scope)?;
+            let cb = predicate_expr_in(b, scope)?;
+            Ok(Expr::And(Box::new(ca), Box::new(cb)))
+        }
+        Predicate::Bool(a, BoolOp::Or, b) => {
+            let ca = predicate_expr_in(a, scope)?;
+            let cb = predicate_expr_in(b, scope)?;
+            Ok(Expr::Or(Box::new(ca), Box::new(cb)))
+        }
+        Predicate::Not(p) => Ok(Expr::Not(Box::new(predicate_expr_in(p, scope)?))),
+        leaf => compile_predicate_leaf(leaf, scope),
+    }
+}
+
+fn compile_predicate_leaf(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> {
+    Ok(match pred {
+        Predicate::Cmp(l, op, r) => {
+            let (cl, cr) = compile_expr_pair_in(l, r, scope)?;
+            Expr::Cmp(Box::new(cl), *op, Box::new(cr))
+        }
         Predicate::IsTrue(e) => compile_expr_in(e, scope)?,
         Predicate::IsNull(e, neg) => Expr::IsNull(Box::new(compile_expr_in(e, scope)?), *neg),
-        Predicate::Like(a, pat, esc, neg) => Expr::Like(
-            Box::new(compile_expr_in(a, scope)?),
-            Box::new(compile_expr_in(pat, scope)?),
-            *esc,
-            *neg,
-        ),
-        Predicate::In(a, vals, neg) => Expr::In(
-            Box::new(compile_expr_in(a, scope)?),
-            vals.iter()
+        Predicate::Like(a, pat, esc, neg) => {
+            let ca = compile_expr_in(a, scope)?;
+            let cp = compile_expr_in(pat, scope)?;
+            Expr::Like(Box::new(ca), Box::new(cp), *esc, *neg)
+        }
+        Predicate::In(a, vals, neg) => {
+            let ca = compile_expr_in(a, scope)?;
+            let compiled: Vec<Expr> = vals
+                .iter()
                 .map(|v| compile_expr_in(v, scope))
-                .collect::<Result<Vec<_>>>()?,
-            *neg,
-        ),
-        Predicate::Bool(a, BoolOp::And, b) => Expr::And(
-            Box::new(predicate_expr_in(a, scope)?),
-            Box::new(predicate_expr_in(b, scope)?),
-        ),
-        Predicate::Bool(a, BoolOp::Or, b) => Expr::Or(
-            Box::new(predicate_expr_in(a, scope)?),
-            Box::new(predicate_expr_in(b, scope)?),
-        ),
-        Predicate::Not(p) => Expr::Not(Box::new(predicate_expr_in(p, scope)?)),
+                .collect::<Result<Vec<_>>>()?;
+            Expr::In(Box::new(ca), compiled, *neg)
+        }
+        _ => return Err(Error::Invalid("unexpected predicate".into())),
     })
 }
 
@@ -684,7 +728,7 @@ fn gather_having_aggs(
     base: usize,
 ) -> Result<()> {
     match p {
-        Predicate::Cmp(a, _, b) => {
+        Predicate::Cmp(a, _, b) | Predicate::Like(a, b, _, _) => {
             gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
             gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
@@ -695,10 +739,6 @@ fn gather_having_aggs(
         Predicate::Not(a) => gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?,
         Predicate::IsTrue(e) | Predicate::IsNull(e, _) => {
             gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?
-        }
-        Predicate::Like(a, b, _, _) => {
-            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
         Predicate::In(e, list, _) => {
             gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?;
@@ -811,81 +851,108 @@ fn gather_agg(
             args,
             distinct,
             star,
-        } => {
-            if *star {
-                let label = agg_label(*func, &[]);
-                let key = agg_key(*func, &[], *distinct);
-                if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-                    slot.insert(base + aggs.len());
-                    aggs.push((*func, Vec::new(), *distinct, label));
-                }
-                return Ok(());
-            }
-            let texts: Vec<String> = args.iter().map(key_text).collect();
-            let label = agg_label(*func, &texts);
-            let key = agg_key(*func, &texts, *distinct);
-            if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-                // A computed argument was projected as a trailing column by the
-                // caller, so it resolves through `pre_pos`; a plain one is a
-                // table column.
-                let idxs: Vec<usize> = args
-                    .iter()
-                    .map(|a| match a {
-                        ExprAst::Column(c) => scope.resolve(c).map(|(idx, _)| idx),
-                        other => pre_pos
-                            .get(&key_text(other))
-                            .map(|i| base_cols + *i)
-                            .ok_or_else(|| {
-                                Error::Invalid(format!(
-                                    "aggregate argument '{}' was not projected",
-                                    key_text(other)
-                                ))
-                            }),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                slot.insert(base + aggs.len());
-                aggs.push((*func, idxs, *distinct, label));
-            }
-        }
+        } => gather_agg_node(
+            *func, args, *distinct, *star, scope, pre_pos, base_cols, aggs, index, base,
+        )?,
         ExprAst::Func { name, args } => {
-            if let Some(f) = AggFunc::from_name(name) {
-                let arg_vec: Vec<String> = args
-                    .iter()
-                    .filter_map(|a| match a {
-                        ExprAst::Column(c) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let label = agg_label(f, &arg_vec);
-                let key = agg_key(f, &arg_vec, false);
-                if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
-                    let idxs: Vec<usize> = arg_vec
-                        .iter()
-                        .map(|c| scope.resolve(c).map(|(idx, _)| idx))
-                        .collect::<Result<Vec<_>>>()?;
-                    slot.insert(base + aggs.len());
-                    aggs.push((f, idxs, false, label));
-                }
-            } else {
-                for a in args {
-                    gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-                }
-            }
+            gather_func_agg(name, args, scope, pre_pos, base_cols, aggs, index, base)?
         }
-        ExprAst::Binary(a, _, b) => {
-            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
-        }
-        ExprAst::Cmp(a, _, b) => {
+        ExprAst::Binary(a, _, b)
+        | ExprAst::Cmp(a, _, b)
+        | ExprAst::And(a, b)
+        | ExprAst::Or(a, b) => {
             gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
             gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
         ExprAst::Not(a) => gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?,
-        ExprAst::And(a, b) | ExprAst::Or(a, b) => {
-            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
-            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
-        }
         _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_agg_node(
+    func: AggFunc,
+    args: &[ExprAst],
+    distinct: bool,
+    star: bool,
+    scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
+    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    index: &mut std::collections::HashMap<String, usize>,
+    base: usize,
+) -> Result<()> {
+    if star {
+        let label = agg_label(func, &[]);
+        let key = agg_key(func, &[], distinct);
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+            slot.insert(base + aggs.len());
+            aggs.push((func, Vec::new(), distinct, label));
+        }
+        return Ok(());
+    }
+    let texts: Vec<String> = args.iter().map(key_text).collect();
+    let label = agg_label(func, &texts);
+    let key = agg_key(func, &texts, distinct);
+    if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+        // A computed argument was projected as a trailing column by the
+        // caller, so it resolves through `pre_pos`; a plain one is a
+        // table column.
+        let idxs: Vec<usize> = args
+            .iter()
+            .map(|a| match a {
+                ExprAst::Column(c) => scope.resolve(c).map(|(idx, _)| idx),
+                other => pre_pos
+                    .get(&key_text(other))
+                    .map(|i| base_cols + *i)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "aggregate argument '{}' was not projected",
+                            key_text(other)
+                        ))
+                    }),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        slot.insert(base + aggs.len());
+        aggs.push((func, idxs, distinct, label));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_func_agg(
+    name: &str,
+    args: &[ExprAst],
+    scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
+    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    index: &mut std::collections::HashMap<String, usize>,
+    base: usize,
+) -> Result<()> {
+    if let Some(f) = AggFunc::from_name(name) {
+        let arg_vec: Vec<String> = args
+            .iter()
+            .filter_map(|a| match a {
+                ExprAst::Column(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        let label = agg_label(f, &arg_vec);
+        let key = agg_key(f, &arg_vec, false);
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+            let idxs: Vec<usize> = arg_vec
+                .iter()
+                .map(|c| scope.resolve(c).map(|(idx, _)| idx))
+                .collect::<Result<Vec<_>>>()?;
+            slot.insert(base + aggs.len());
+            aggs.push((f, idxs, false, label));
+        }
+    } else {
+        for a in args {
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
     }
     Ok(())
 }
@@ -896,38 +963,53 @@ fn compile_agg_predicate(
     agg_index: &std::collections::HashMap<String, usize>,
     group_by: &[String],
 ) -> Result<Expr> {
+    match pred {
+        Predicate::Bool(a, BoolOp::And, b) => {
+            let ca = compile_agg_predicate(a, agg_index, group_by)?;
+            let cb = compile_agg_predicate(b, agg_index, group_by)?;
+            Ok(Expr::And(Box::new(ca), Box::new(cb)))
+        }
+        Predicate::Bool(a, BoolOp::Or, b) => {
+            let ca = compile_agg_predicate(a, agg_index, group_by)?;
+            let cb = compile_agg_predicate(b, agg_index, group_by)?;
+            Ok(Expr::Or(Box::new(ca), Box::new(cb)))
+        }
+        Predicate::Not(a) => Ok(Expr::Not(Box::new(compile_agg_predicate(
+            a, agg_index, group_by,
+        )?))),
+        leaf => compile_agg_predicate_leaf(leaf, agg_index, group_by),
+    }
+}
+
+fn compile_agg_predicate_leaf(
+    pred: &Predicate,
+    agg_index: &std::collections::HashMap<String, usize>,
+    group_by: &[String],
+) -> Result<Expr> {
     Ok(match pred {
-        Predicate::Cmp(l, op, r) => Expr::Cmp(
-            Box::new(compile_agg_expr(l, agg_index, group_by)?),
-            *op,
-            Box::new(compile_agg_expr(r, agg_index, group_by)?),
-        ),
+        Predicate::Cmp(l, op, r) => {
+            let cl = compile_agg_expr(l, agg_index, group_by)?;
+            let cr = compile_agg_expr(r, agg_index, group_by)?;
+            Expr::Cmp(Box::new(cl), *op, Box::new(cr))
+        }
         Predicate::IsTrue(e) => compile_agg_expr(e, agg_index, group_by)?,
         Predicate::IsNull(e, neg) => {
             Expr::IsNull(Box::new(compile_agg_expr(e, agg_index, group_by)?), *neg)
         }
-        Predicate::Like(a, b, esc, neg) => Expr::Like(
-            Box::new(compile_agg_expr(a, agg_index, group_by)?),
-            Box::new(compile_agg_expr(b, agg_index, group_by)?),
-            *esc,
-            *neg,
-        ),
-        Predicate::In(a, vals, neg) => Expr::In(
-            Box::new(compile_agg_expr(a, agg_index, group_by)?),
-            vals.iter()
+        Predicate::Like(a, b, esc, neg) => {
+            let ca = compile_agg_expr(a, agg_index, group_by)?;
+            let cb = compile_agg_expr(b, agg_index, group_by)?;
+            Expr::Like(Box::new(ca), Box::new(cb), *esc, *neg)
+        }
+        Predicate::In(a, vals, neg) => {
+            let ca = compile_agg_expr(a, agg_index, group_by)?;
+            let compiled: Vec<Expr> = vals
+                .iter()
                 .map(|v| compile_agg_expr(v, agg_index, group_by))
-                .collect::<Result<Vec<_>>>()?,
-            *neg,
-        ),
-        Predicate::Bool(a, BoolOp::And, b) => Expr::And(
-            Box::new(compile_agg_predicate(a, agg_index, group_by)?),
-            Box::new(compile_agg_predicate(b, agg_index, group_by)?),
-        ),
-        Predicate::Bool(a, BoolOp::Or, b) => Expr::Or(
-            Box::new(compile_agg_predicate(a, agg_index, group_by)?),
-            Box::new(compile_agg_predicate(b, agg_index, group_by)?),
-        ),
-        Predicate::Not(a) => Expr::Not(Box::new(compile_agg_predicate(a, agg_index, group_by)?)),
+                .collect::<Result<Vec<_>>>()?;
+            Expr::In(Box::new(ca), compiled, *neg)
+        }
+        _ => return Err(Error::Invalid("unexpected predicate".into())),
     })
 }
 
@@ -944,79 +1026,112 @@ fn compile_agg_expr(
     if let Some(i) = group_by.iter().position(|g| *g == text) {
         return Ok(Expr::Column(i));
     }
-    Ok(match e {
-        ExprAst::Column(c) => {
-            return Err(Error::Invalid(format!(
-                "column '{c}' must appear in GROUP BY or inside an aggregate"
-            )));
-        }
-        ExprAst::Literal(l) => Expr::Literal(Value::from_literal(l)),
-        ExprAst::Binary(a, op, b) => Expr::Binary(
-            Box::new(compile_agg_expr(a, agg_index, group_by)?),
-            *op,
-            Box::new(compile_agg_expr(b, agg_index, group_by)?),
-        ),
-        ExprAst::Cmp(a, op, b) => Expr::Cmp(
-            Box::new(compile_agg_expr(a, agg_index, group_by)?),
-            *op,
-            Box::new(compile_agg_expr(b, agg_index, group_by)?),
-        ),
-        ExprAst::Not(a) => Expr::Not(Box::new(compile_agg_expr(a, agg_index, group_by)?)),
-        ExprAst::And(a, b) => Expr::And(
-            Box::new(compile_agg_expr(a, agg_index, group_by)?),
-            Box::new(compile_agg_expr(b, agg_index, group_by)?),
-        ),
-        ExprAst::Or(a, b) => Expr::Or(
-            Box::new(compile_agg_expr(a, agg_index, group_by)?),
-            Box::new(compile_agg_expr(b, agg_index, group_by)?),
-        ),
-        // An aggregate that is part of a larger expression
-        // (`SUM(DISTINCT c1) + 1`) resolves through the same registry key
-        // `gather_agg` recorded, so it keeps its DISTINCT flag.
+    match e {
+        ExprAst::Column(c) => Err(Error::Invalid(format!(
+            "column '{c}' must appear in GROUP BY or inside an aggregate"
+        ))),
+        ExprAst::Literal(l) => Ok(Expr::Literal(Value::from_literal(l))),
         ExprAst::Agg {
             func,
             args,
             distinct,
             star,
-        } => {
-            let texts: Vec<String> = if *star {
-                Vec::new()
-            } else {
-                args.iter().map(key_text).collect()
-            };
-            let label = agg_label(*func, &texts);
-            let key = agg_key(*func, &texts, *distinct);
-            let idx = *agg_index
-                .get(&key)
-                .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
-            Expr::Column(idx)
+        } => compile_agg_node_expr(*func, args, *distinct, *star, agg_index),
+        ExprAst::Func { name, args } => compile_agg_func_expr(name, args, agg_index, group_by),
+        compound => compile_agg_compound_expr(compound, agg_index, group_by),
+    }
+}
+
+fn compile_agg_node_expr(
+    func: AggFunc,
+    args: &[ExprAst],
+    distinct: bool,
+    star: bool,
+    agg_index: &std::collections::HashMap<String, usize>,
+) -> Result<Expr> {
+    // An aggregate that is part of a larger expression
+    // (`SUM(DISTINCT c1) + 1`) resolves through the same registry key
+    // `gather_agg` recorded, so it keeps its DISTINCT flag.
+    let texts: Vec<String> = if star {
+        Vec::new()
+    } else {
+        args.iter().map(key_text).collect()
+    };
+    let label = agg_label(func, &texts);
+    let key = agg_key(func, &texts, distinct);
+    let idx = *agg_index
+        .get(&key)
+        .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
+    Ok(Expr::Column(idx))
+}
+
+fn compile_agg_func_expr(
+    name: &str,
+    args: &[ExprAst],
+    agg_index: &std::collections::HashMap<String, usize>,
+    group_by: &[String],
+) -> Result<Expr> {
+    if let Some(f) = AggFunc::from_name(name) {
+        let arg_vec: Vec<String> = args
+            .iter()
+            .filter_map(|a| match a {
+                ExprAst::Column(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        let label = agg_label(f, &arg_vec);
+        let key = agg_key(f, &arg_vec, false);
+        let idx = *agg_index
+            .get(&key)
+            .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
+        Ok(Expr::Column(idx))
+    } else {
+        // Same registry check as `compile_expr`: a scalar call that is not
+        // a collected aggregate still has to name a known function.
+        let compiled: Vec<Expr> = args
+            .iter()
+            .map(|a| compile_agg_expr(a, agg_index, group_by))
+            .collect::<Result<Vec<_>>>()?;
+        expression::registry::func(name, compiled).map_err(Error::Invalid)
+    }
+}
+
+fn compile_agg_compound_expr(
+    e: &ExprAst,
+    agg_index: &std::collections::HashMap<String, usize>,
+    group_by: &[String],
+) -> Result<Expr> {
+    Ok(match e {
+        ExprAst::Binary(a, op, b) => {
+            let (ca, cb) = compile_agg_expr_pair(a, b, agg_index, group_by)?;
+            Expr::Binary(Box::new(ca), *op, Box::new(cb))
         }
-        ExprAst::Func { name, args } => {
-            if let Some(f) = AggFunc::from_name(name) {
-                let arg_vec: Vec<String> = args
-                    .iter()
-                    .filter_map(|a| match a {
-                        ExprAst::Column(c) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let label = agg_label(f, &arg_vec);
-                let key = agg_key(f, &arg_vec, false);
-                let idx = *agg_index
-                    .get(&key)
-                    .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
-                Expr::Column(idx)
-            } else {
-                // Same registry check as `compile_expr`: a scalar call that is not
-                // a collected aggregate still has to name a known function.
-                let compiled: Vec<Expr> = args
-                    .iter()
-                    .map(|a| compile_agg_expr(a, agg_index, group_by))
-                    .collect::<Result<Vec<_>>>()?;
-                expression::registry::func(name, compiled).map_err(Error::Invalid)?
-            }
+        ExprAst::Cmp(a, op, b) => {
+            let (ca, cb) = compile_agg_expr_pair(a, b, agg_index, group_by)?;
+            Expr::Cmp(Box::new(ca), *op, Box::new(cb))
         }
+        ExprAst::Not(a) => Expr::Not(Box::new(compile_agg_expr(a, agg_index, group_by)?)),
+        ExprAst::And(a, b) => {
+            let (ca, cb) = compile_agg_expr_pair(a, b, agg_index, group_by)?;
+            Expr::And(Box::new(ca), Box::new(cb))
+        }
+        ExprAst::Or(a, b) => {
+            let (ca, cb) = compile_agg_expr_pair(a, b, agg_index, group_by)?;
+            Expr::Or(Box::new(ca), Box::new(cb))
+        }
+        _ => return Err(Error::Invalid("unexpected expression".into())),
     })
+}
+
+fn compile_agg_expr_pair(
+    a: &ExprAst,
+    b: &ExprAst,
+    agg_index: &std::collections::HashMap<String, usize>,
+    group_by: &[String],
+) -> Result<(Expr, Expr)> {
+    let ca = compile_agg_expr(a, agg_index, group_by)?;
+    let cb = compile_agg_expr(b, agg_index, group_by)?;
+    Ok((ca, cb))
 }
 
 /// A canonical text for an expression, used to match select items against
@@ -1065,17 +1180,7 @@ fn key_text(e: &ExprAst) -> String {
     match e {
         ExprAst::Column(c) => c.clone(),
         ExprAst::Literal(l) => name_literal(l),
-        // `CAST(x AS type)` prints as the reference's `Cast(x AS Type)`.
-        ExprAst::Func { name, args } if name.eq_ignore_ascii_case("cast") && args.len() == 2 => {
-            // `CAST(x AS T)` and the REST spelling `cast(x, T)` both print as
-            // the reference's `Cast(x AS T)`.
-            let ty = match &args[1] {
-                ExprAst::Literal(parser::Literal::Str(s)) => type_name(s),
-                ExprAst::Column(c) => type_name(c),
-                _ => String::new(),
-            };
-            format!("Cast({} AS {ty})", key_text(&args[0]))
-        }
+        ExprAst::Func { name, args } => key_func_text(name, args),
         // An aggregate's key text is its registry label, so an aggregate that
         // is part of a larger expression matches the one `gather_agg` recorded.
         ExprAst::Agg {
@@ -1083,69 +1188,8 @@ fn key_text(e: &ExprAst) -> String {
             args,
             distinct: _,
             star,
-        } => {
-            if *star {
-                agg_label(*func, &[])
-            } else {
-                let texts: Vec<String> = args.iter().map(key_text).collect();
-                agg_label(*func, &texts)
-            }
-        }
-        ExprAst::Func { name, args } => {
-            // The search pseudo-columns are named by their bare upper-case name
-            // (`SIMILARITY`, `DISTANCE`, `SCORE`, `ROW_ID`), as the SDK reads them.
-            let pseudo = name.to_ascii_uppercase();
-            if matches!(
-                pseudo.as_str(),
-                "SIMILARITY" | "DISTANCE" | "SCORE" | "ROW_ID"
-            ) {
-                return pseudo;
-            }
-            // The full-text filter functions print as `FILTER_FULLTEXT('col', 'q')`
-            // in the reference; other scalar functions keep the lower-case name.
-            let up = name.to_ascii_uppercase();
-            if up == "FILTER_TEXT" || up == "FILTER_FULLTEXT" {
-                let rendered = args
-                    .iter()
-                    .map(|a| match a {
-                        ExprAst::Literal(parser::Literal::Str(s)) => format!("'{s}'"),
-                        _ => key_text(a),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return format!("FILTER_FULLTEXT({rendered})");
-            }
-            format!(
-                "{}({})",
-                name.to_ascii_lowercase(),
-                args.iter().map(key_text).collect::<Vec<_>>().join(", ")
-            )
-        }
-        // Unary minus is parsed as `0 - x`; print it as `-x` (a function
-        // operand keeps its parentheses and upper-case name, as the reference
-        // prints `-(ABS(num))`).
-        ExprAst::Binary(a, parser::BinOp::Sub, b)
-            if matches!(**a, ExprAst::Literal(parser::Literal::Int(0))) =>
-        {
-            match b.as_ref() {
-                ExprAst::Func { name, args } => format!(
-                    "-({}({}))",
-                    name.to_ascii_uppercase(),
-                    args.iter().map(key_text).collect::<Vec<_>>().join(", ")
-                ),
-                other => format!("-{}", key_text(other)),
-            }
-        }
-        ExprAst::Binary(a, op, b) => {
-            let sym = match op {
-                parser::BinOp::Add => "+",
-                parser::BinOp::Sub => "-",
-                parser::BinOp::Mul => "*",
-                parser::BinOp::Div => "/",
-                parser::BinOp::Mod => "%",
-            };
-            format!("({} {} {})", key_text(a), sym, key_text(b))
-        }
+        } => key_agg_text(*func, args, *star),
+        ExprAst::Binary(a, op, b) => key_binary_text(a, op, b),
         ExprAst::Cmp(a, op, b) => {
             format!("{} {} {}", key_text(a), op.as_str(), key_text(b))
         }
@@ -1153,6 +1197,81 @@ fn key_text(e: &ExprAst) -> String {
         ExprAst::And(a, b) => format!("({} AND {})", key_operand(a), key_operand(b)),
         ExprAst::Or(a, b) => format!("({} OR {})", key_operand(a), key_operand(b)),
     }
+}
+
+fn key_func_text(name: &str, args: &[ExprAst]) -> String {
+    // `CAST(x AS type)` prints as the reference's `Cast(x AS Type)`.
+    // `CAST(x AS T)` and the REST spelling `cast(x, T)` both print as
+    // the reference's `Cast(x AS T)`.
+    if name.eq_ignore_ascii_case("cast") && args.len() == 2 {
+        let ty = match &args[1] {
+            ExprAst::Literal(parser::Literal::Str(s)) => type_name(s),
+            ExprAst::Column(c) => type_name(c),
+            _ => String::new(),
+        };
+        return format!("Cast({} AS {ty})", key_text(&args[0]));
+    }
+    // The search pseudo-columns are named by their bare upper-case name
+    // (`SIMILARITY`, `DISTANCE`, `SCORE`, `ROW_ID`), as the SDK reads them.
+    let pseudo = name.to_ascii_uppercase();
+    if matches!(
+        pseudo.as_str(),
+        "SIMILARITY" | "DISTANCE" | "SCORE" | "ROW_ID"
+    ) {
+        return pseudo;
+    }
+    // The full-text filter functions print as `FILTER_FULLTEXT('col', 'q')`
+    // in the reference; other scalar functions keep the lower-case name.
+    let up = name.to_ascii_uppercase();
+    if up == "FILTER_TEXT" || up == "FILTER_FULLTEXT" {
+        let rendered = args
+            .iter()
+            .map(|a| match a {
+                ExprAst::Literal(parser::Literal::Str(s)) => format!("'{s}'"),
+                _ => key_text(a),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("FILTER_FULLTEXT({rendered})");
+    }
+    format!(
+        "{}({})",
+        name.to_ascii_lowercase(),
+        args.iter().map(key_text).collect::<Vec<_>>().join(", ")
+    )
+}
+
+fn key_agg_text(func: AggFunc, args: &[ExprAst], star: bool) -> String {
+    if star {
+        agg_label(func, &[])
+    } else {
+        let texts: Vec<String> = args.iter().map(key_text).collect();
+        agg_label(func, &texts)
+    }
+}
+
+fn key_binary_text(a: &ExprAst, op: &parser::BinOp, b: &ExprAst) -> String {
+    // Unary minus is parsed as `0 - x`; print it as `-x` (a function
+    // operand keeps its parentheses and upper-case name, as the reference
+    // prints `-(ABS(num))`).
+    if matches!(*op, parser::BinOp::Sub) && matches!(a, ExprAst::Literal(parser::Literal::Int(0))) {
+        return match b {
+            ExprAst::Func { name, args } => format!(
+                "-({}({}))",
+                name.to_ascii_uppercase(),
+                args.iter().map(key_text).collect::<Vec<_>>().join(", ")
+            ),
+            other => format!("-{}", key_text(other)),
+        };
+    }
+    let sym = match op {
+        parser::BinOp::Add => "+",
+        parser::BinOp::Sub => "-",
+        parser::BinOp::Mul => "*",
+        parser::BinOp::Div => "/",
+        parser::BinOp::Mod => "%",
+    };
+    format!("({} {} {})", key_text(a), sym, key_text(b))
 }
 
 /// A logical operator's operands are parenthesised when they are comparisons.
@@ -1451,48 +1570,13 @@ fn plan_select_aggregate(
     // `COUNT(CAST(c3 AS INTEGER))`) are materialised as extra input columns.
     let mut pre_exprs: Vec<ExprAst> = Vec::new();
     let mut pre_pos: std::collections::HashMap<String, usize> = Default::default();
-    for it in items {
-        if let SelectItem::Aggregate(a) = it {
-            for oe in a.arg_exprs.iter().flatten() {
-                pre_pos.entry(key_text(oe)).or_insert_with(|| {
-                    let i = pre_exprs.len();
-                    pre_exprs.push(oe.clone());
-                    i
-                });
-            }
-        }
-        // An aggregate nested in a larger expression (`SUM(c1 + 1) + 0`)
-        // reaches the planner as `ExprAst::Agg`, so its computed arguments have
-        // to be materialised the same way.
-        if let SelectItem::Expr(e) = it {
-            collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
-        }
-    }
-    // `HAVING` can carry an aggregate the select list never mentions
-    // (`HAVING SUM(b + 1) > 1`).
-    if let Some(h) = having {
-        for e in predicate_exprs(h) {
-            collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
-        }
-    }
+    collect_select_pre_exprs(items, having, &mut pre_exprs, &mut pre_pos);
     let base_cols = schema.len();
     let mut agg_schema = schema.to_vec();
     agg_schema.extend(pre_exprs.iter().map(key_text));
     let agg_scope = ColumnScope::bound(&agg_schema, context);
     let scope = ColumnScope::bound(schema, context);
-    if !pre_exprs.is_empty() {
-        let mut exprs: Vec<Expr> = (0..schema.len()).map(Expr::Column).collect();
-        let mut names: Vec<String> = schema.to_vec();
-        for e in &pre_exprs {
-            exprs.push(compile_expr_in(e, &scope)?);
-            names.push(key_text(e));
-        }
-        plan = LogicalPlan::Projection {
-            input: Box::new(plan),
-            exprs,
-            names,
-        };
-    }
+    plan = add_pre_expr_projection(plan, &pre_exprs, schema, &scope)?;
     // Group keys may be plain columns or arbitrary expressions; keep both a
     // canonical key text (for matching select items) and the compiled form.
     let group_texts: Vec<String> = group_by.iter().map(key_text).collect();
@@ -1503,53 +1587,16 @@ fn plan_select_aggregate(
     let base = group_by.len();
     let mut aggs: Vec<(AggFunc, Vec<usize>, bool, String)> = Vec::new();
     let mut agg_index: std::collections::HashMap<String, usize> = Default::default();
-    for it in items {
-        match it {
-            SelectItem::Aggregate(a) => {
-                let label = agg_label(a.func, &a.args);
-                let key = agg_key(a.func, &a.args, a.distinct);
-                if let std::collections::hash_map::Entry::Vacant(slot) = agg_index.entry(key) {
-                    let idxs: Vec<usize> = a
-                        .args
-                        .iter()
-                        .enumerate()
-                        .map(|(j, c)| match a.arg_exprs.get(j).and_then(|o| o.as_ref()) {
-                            Some(e) => Ok(base_cols + pre_pos[&key_text(e)]),
-                            None => agg_scope.resolve(c).map(|(idx, _)| idx),
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    slot.insert(base + aggs.len());
-                    aggs.push((a.func, idxs, a.distinct, label));
-                }
-            }
-            SelectItem::Expr(e) => {
-                gather_agg(
-                    e,
-                    &agg_scope,
-                    &pre_pos,
-                    base_cols,
-                    &mut aggs,
-                    &mut agg_index,
-                    base,
-                )?;
-            }
-            SelectItem::Column(c) => {
-                if !group_texts.iter().any(|g| g == c) {
-                    return Err(Error::Invalid(format!(
-                        "column '{c}' must appear in GROUP BY or inside an aggregate"
-                    )));
-                }
-            }
-            // scalar functions inside an aggregate query are tolerated but not
-            // part of the aggregate output yet; skip them.
-            SelectItem::Func { .. } => {}
-            SelectItem::Star | SelectItem::Literal(_) => {
-                return Err(Error::Invalid(
-                    "star/literal not allowed with aggregation".into(),
-                ));
-            }
-        }
-    }
+    register_select_aggregates(
+        items,
+        &group_texts,
+        &agg_scope,
+        &pre_pos,
+        base_cols,
+        base,
+        &mut aggs,
+        &mut agg_index,
+    )?;
     // An aggregate that appears **only** in HAVING (`HAVING COUNT(*) > 1`)
     // still has to be evaluated, so it joins the aggregate node before the
     // predicate is compiled against the registry.
@@ -1572,7 +1619,7 @@ fn plan_select_aggregate(
         group_names: group_texts.clone(),
         aggs,
     };
-    let mut out_names = agg_names.clone();
+    let out_names = agg_names.clone();
     // HAVING filters the aggregate output (group columns + aggregate results).
     if let Some(h) = having {
         let pred = compile_agg_predicate(h, &agg_index, &group_texts)?;
@@ -1581,23 +1628,155 @@ fn plan_select_aggregate(
             predicate: pred,
         };
     }
+    project_aggregate_items(plan, out_names, items, &agg_index, &group_texts, &agg_names)
+}
+
+fn collect_select_pre_exprs(
+    items: &[SelectItem],
+    having: Option<&Predicate>,
+    pre_exprs: &mut Vec<ExprAst>,
+    pre_pos: &mut std::collections::HashMap<String, usize>,
+) {
+    for it in items {
+        if let SelectItem::Aggregate(a) = it {
+            for oe in a.arg_exprs.iter().flatten() {
+                pre_pos.entry(key_text(oe)).or_insert_with(|| {
+                    let i = pre_exprs.len();
+                    pre_exprs.push(oe.clone());
+                    i
+                });
+            }
+        }
+        // An aggregate nested in a larger expression (`SUM(c1 + 1) + 0`)
+        // reaches the planner as `ExprAst::Agg`, so its computed arguments have
+        // to be materialised the same way.
+        if let SelectItem::Expr(e) = it {
+            collect_agg_pre_exprs(e, pre_exprs, pre_pos);
+        }
+    }
+    // `HAVING` can carry an aggregate the select list never mentions
+    // (`HAVING SUM(b + 1) > 1`).
+    if let Some(h) = having {
+        for e in predicate_exprs(h) {
+            collect_agg_pre_exprs(e, pre_exprs, pre_pos);
+        }
+    }
+}
+
+fn add_pre_expr_projection(
+    plan: LogicalPlan,
+    pre_exprs: &[ExprAst],
+    schema: &[String],
+    scope: &ColumnScope<'_>,
+) -> Result<LogicalPlan> {
+    if pre_exprs.is_empty() {
+        return Ok(plan);
+    }
+    let mut exprs: Vec<Expr> = (0..schema.len()).map(Expr::Column).collect();
+    let mut names: Vec<String> = schema.to_vec();
+    for e in pre_exprs {
+        exprs.push(compile_expr_in(e, scope)?);
+        names.push(key_text(e));
+    }
+    Ok(LogicalPlan::Projection {
+        input: Box::new(plan),
+        exprs,
+        names,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_select_aggregates(
+    items: &[SelectItem],
+    group_texts: &[String],
+    agg_scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
+    base: usize,
+    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    agg_index: &mut std::collections::HashMap<String, usize>,
+) -> Result<()> {
+    for it in items {
+        match it {
+            SelectItem::Aggregate(a) => {
+                register_select_aggregate(a, base_cols, base, agg_scope, pre_pos, aggs, agg_index)?;
+            }
+            SelectItem::Expr(e) => {
+                gather_agg(e, agg_scope, pre_pos, base_cols, aggs, agg_index, base)?;
+            }
+            SelectItem::Column(c) => {
+                if !group_texts.iter().any(|g| g == c) {
+                    return Err(Error::Invalid(format!(
+                        "column '{c}' must appear in GROUP BY or inside an aggregate"
+                    )));
+                }
+            }
+            // scalar functions inside an aggregate query are tolerated but not
+            // part of the aggregate output yet; skip them.
+            SelectItem::Func { .. } => {}
+            SelectItem::Star | SelectItem::Literal(_) => {
+                return Err(Error::Invalid(
+                    "star/literal not allowed with aggregation".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_select_aggregate(
+    a: &parser::SelectAgg,
+    base_cols: usize,
+    base: usize,
+    agg_scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    agg_index: &mut std::collections::HashMap<String, usize>,
+) -> Result<()> {
+    let label = agg_label(a.func, &a.args);
+    let key = agg_key(a.func, &a.args, a.distinct);
+    if let std::collections::hash_map::Entry::Vacant(slot) = agg_index.entry(key) {
+        let idxs: Vec<usize> = a
+            .args
+            .iter()
+            .enumerate()
+            .map(|(j, c)| match a.arg_exprs.get(j).and_then(|o| o.as_ref()) {
+                Some(e) => Ok(base_cols + pre_pos[&key_text(e)]),
+                None => agg_scope.resolve(c).map(|(idx, _)| idx),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        slot.insert(base + aggs.len());
+        aggs.push((a.func, idxs, a.distinct, label));
+    }
+    Ok(())
+}
+
+fn project_aggregate_items(
+    plan: LogicalPlan,
+    out_names: Vec<String>,
+    items: &[SelectItem],
+    agg_index: &std::collections::HashMap<String, usize>,
+    group_texts: &[String],
+    agg_names: &[String],
+) -> Result<(LogicalPlan, Vec<String>)> {
     // Always project the select list so duplicate aggregates and column order
     // are preserved one output column per select item.
-    if !items.is_empty() {
-        let mut exprs = Vec::new();
-        let mut names = Vec::new();
-        for it in items {
-            exprs.push(item_agg_expr(it, &agg_index, &group_texts, &agg_names)?);
-            names.push(item_label(it));
-        }
-        plan = LogicalPlan::Projection {
-            input: Box::new(plan),
-            exprs,
-            names: names.clone(),
-        };
-        out_names = names;
+    if items.is_empty() {
+        return Ok((plan, out_names));
     }
-    Ok((plan, out_names))
+    let mut exprs = Vec::new();
+    let mut names = Vec::new();
+    for it in items {
+        exprs.push(item_agg_expr(it, agg_index, group_texts, agg_names)?);
+        names.push(item_label(it));
+    }
+    let plan = LogicalPlan::Projection {
+        input: Box::new(plan),
+        exprs,
+        names: names.clone(),
+    };
+    Ok((plan, names))
 }
 
 fn plan_select_projection(
