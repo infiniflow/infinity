@@ -737,13 +737,17 @@ fn validate_typed_rows<T>(rows: &[Vec<T>], width: usize) -> Option<()> {
     Some(())
 }
 
-fn fill_literal_port_block(
-    rows: &[Vec<Literal>],
+fn fill_port_block<T, F>(
+    rows: &[T],
     types: &[String],
     declared: &[storage::wal::ddl_def::DataType],
     port_indexes: &[usize],
     adapted: &mut [Option<storage::wal::block::BlockColumn>],
-) -> Option<()> {
+    mut literal_of: F,
+) -> Option<()>
+where
+    F: FnMut(&T, usize) -> Option<Literal>,
+{
     use storage::data_block::{Column, DataBlock};
     use storage::wal::block;
     let mut columns = Vec::with_capacity(port_indexes.len());
@@ -758,10 +762,11 @@ fn fill_literal_port_block(
     let mut block = DataBlock::new(columns, rows.len());
     for row in rows {
         for (slot, &i) in port_indexes.iter().enumerate() {
+            let literal = literal_of(row, i)?;
             block
                 .append_value(
                     slot,
-                    literal_to_block_value(&row[i], &logical_types[slot], &port_types[slot])?,
+                    literal_to_block_value(&literal, &logical_types[slot], &port_types[slot])?,
                 )
                 .ok()?;
         }
@@ -774,6 +779,18 @@ fn fill_literal_port_block(
         adapted[port_indexes[slot]] = Some(column);
     }
     Some(())
+}
+
+fn fill_literal_port_block(
+    rows: &[Vec<Literal>],
+    types: &[String],
+    declared: &[storage::wal::ddl_def::DataType],
+    port_indexes: &[usize],
+    adapted: &mut [Option<storage::wal::block::BlockColumn>],
+) -> Option<()> {
+    fill_port_block(rows, types, declared, port_indexes, adapted, |row, i| {
+        Some(row[i].clone())
+    })
 }
 
 fn direct_literal_column(
@@ -847,37 +864,9 @@ fn fill_value_port_block(
     port_indexes: &[usize],
     adapted: &mut [Option<storage::wal::block::BlockColumn>],
 ) -> Option<()> {
-    use storage::data_block::{Column, DataBlock};
-    use storage::wal::block;
-    let mut columns = Vec::with_capacity(port_indexes.len());
-    let mut logical_types = Vec::with_capacity(port_indexes.len());
-    let mut port_types = Vec::with_capacity(port_indexes.len());
-    for &i in port_indexes {
-        let lt = port_logical_type(&types[i])?;
-        columns.push(Column::new(lt)?);
-        logical_types.push(lt);
-        port_types.push(declared[i].clone());
-    }
-    let mut block = DataBlock::new(columns, rows.len());
-    for row in rows {
-        for (slot, &i) in port_indexes.iter().enumerate() {
-            let lit = value_to_literal(row[i].clone());
-            block
-                .append_value(
-                    slot,
-                    literal_to_block_value(&lit, &logical_types[slot], &port_types[slot])?,
-                )
-                .ok()?;
-        }
-    }
-    block.finalize();
-    for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
-        .into_iter()
-        .enumerate()
-    {
-        adapted[port_indexes[slot]] = Some(column);
-    }
-    Some(())
+    fill_port_block(rows, types, declared, port_indexes, adapted, |row, i| {
+        Some(value_to_literal(row[i].clone()))
+    })
 }
 
 fn build_embedding_column(
@@ -8125,67 +8114,16 @@ impl PendingRows {
         &mut self,
         rows: impl IntoIterator<Item = (usize, Vec<Value>)>,
         mut cell_of: F,
-        mut default_of: D,
+        default_of: D,
     ) where
         F: FnMut(&[Value]) -> Vec<(u64, Value)>,
         D: FnMut(u64) -> Value,
     {
         // `(row id, column id -> value)` per row, cells ascending by id.
-        let mut batch: Vec<(usize, std::collections::BTreeMap<u64, Value>)> = rows
+        let attributed = rows
             .into_iter()
-            .map(|(seq, values)| (seq, cell_of(&values).into_iter().collect()))
-            .collect();
-        if batch.is_empty() {
-            return;
-        }
-        // Every column this batch mentions, plus every column already here:
-        // the union is the buffer's width after the batch.
-        let mut wanted: std::collections::BTreeSet<u64> = self.columns.keys().copied().collect();
-        for (_, cells) in &batch {
-            wanted.extend(cells.keys().copied());
-        }
-        // A column that appears for the first time is back-filled for the rows
-        // already buffered; a column already here keeps its cells. The
-        // back-fill is **charged**: those cells are in the buffer, and a batch
-        // of old-schema rows followed by one new-schema row otherwise adds a
-        // default per old row without reporting it, so `unsealed_bytes`
-        // under-states what the buffer holds.
-        let have = self.len();
-        for id in &wanted {
-            if !self.columns.contains_key(id) {
-                let fill = default_of(*id);
-                self.bytes += value_bytes(&fill) * have;
-                self.columns.insert(*id, vec![fill; have]);
-            }
-        }
-        let cols: Vec<u64> = self.columns.keys().copied().collect();
-        batch.sort_by_key(|(seq, _)| *seq);
-        for (seq, cells) in batch {
-            let k = self.row_ids.partition_point(|held| *held < seq);
-            let at_tail = k == self.row_ids.len();
-            if at_tail {
-                self.row_ids.push(seq);
-            } else {
-                self.row_ids.insert(k, seq);
-            }
-            for id in &cols {
-                let value = cells.get(id).cloned().unwrap_or_else(|| default_of(*id));
-                // Every stored cell counts, the default filled in for a column
-                // the row does not mention included: it is a cell the buffer
-                // now holds.
-                self.bytes += value_bytes(&value);
-                if at_tail {
-                    self.columns.get_mut(id).unwrap().push(value);
-                } else {
-                    self.columns.get_mut(id).unwrap().insert(k, value);
-                }
-                self.forget_vector(*id, seq);
-            }
-        }
-        debug_assert!(
-            self.columns.values().all(|c| c.len() == self.len()),
-            "a column vector drifted from the row count"
-        );
+            .map(|(seq, values)| (seq, cell_of(&values).into_iter().collect()));
+        self.buffer_attributed(attributed, default_of);
     }
 
     /// Appends rows whose cells are already attributed to column ids.

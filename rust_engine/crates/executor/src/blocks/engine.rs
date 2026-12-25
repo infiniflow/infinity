@@ -818,6 +818,13 @@ struct BmpMerged {
     verified_ids: Vec<u32>,
 }
 
+struct BlockColumnView<'a> {
+    row_count: usize,
+    body_data: &'a [u8],
+    body_null: &'a [u8],
+    outline: &'a [u8],
+}
+
 impl Engine {
     /// Root of the C++-format block mirror. The C++ engine keeps the table
     /// data under `<data_dir>/data/db_{db}/…`, next to `<data_dir>/catalog`.
@@ -1467,6 +1474,27 @@ impl Engine {
             .await
     }
 
+    fn qualified_meta(&self, table: &str) -> Result<(String, catalog::TableMeta)> {
+        let table = self.qualified_table(table);
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        Ok((table, meta))
+    }
+
+    fn read_columns_context(&self, table: &str) -> Option<(String, catalog::TableMeta, Vec<i32>)> {
+        let table = self.qualified_table(table);
+        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let types: Vec<i32> = meta
+            .types
+            .iter()
+            .map(|t| column_type_of(t))
+            .collect::<Option<Vec<_>>>()?;
+        Some((table, meta, types))
+    }
+
     fn write_import_block_sync(
         &self,
         table: &str,
@@ -1475,32 +1503,8 @@ impl Engine {
         block_id: u16,
         rows: &[(usize, RowCells<'static>)],
     ) -> Result<()> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| {
-                column_type_of(t).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "column type '{t}' is not supported by the C++ block writer"
-                    ))
-                })
-            })
-            .collect::<Result<_>>()?;
-        let layouts: Vec<ColumnLayout> = meta
-            .types
-            .iter()
-            .zip(&types)
-            .map(|(t, ct)| {
-                layout_of(t, *ct)
-                    .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
-            })
-            .collect::<Result<_>>()?;
+        let (table, meta) = self.qualified_meta(table)?;
+        let (types, layouts) = Self::mirror_column_layouts(&meta)?;
         // An import block's bitmap covers exactly its rows, as the reference's
         // imported `DataBlock` does (`ColumnBody::build_with`'s import rule).
         let db_id = self.database_id_of(&table);
@@ -1640,12 +1644,7 @@ impl Engine {
         // it must never touch a `tokio::sync::Mutex` - taking the gate is the
         // caller's job, and the async entry (`write_blocks_bounded_async`)
         // awaits it.
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let encode_meta = self.mirror_encode_meta(&table, &meta, bound_ts)?;
         let repair_live_columns = Self::mirror_repair_flag(&meta, &encode_meta);
         let (types, layouts) = Self::mirror_column_layouts(&encode_meta)?;
@@ -5957,26 +5956,7 @@ impl Engine {
         if first >= meta.types.len() {
             return Ok(());
         }
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| {
-                column_type_of(t).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "column type '{t}' is not supported by the C++ block writer"
-                    ))
-                })
-            })
-            .collect::<Result<_>>()?;
-        let layouts: Vec<ColumnLayout> = meta
-            .types
-            .iter()
-            .zip(&types)
-            .map(|(t, ct)| {
-                layout_of(t, *ct)
-                    .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
-            })
-            .collect::<Result<_>>()?;
+        let (types, layouts) = Self::mirror_column_layouts(&meta)?;
         let defaults = self.table_defaults(&table)?;
         // The cell text the mirror would write for the default: the same
         // `Value` -> text round trip a rewrite used, so the bytes match.
@@ -7892,6 +7872,32 @@ impl Engine {
     ///
     /// Only a plain `f32` column has this form; anything else returns `None` and
     /// the caller takes the owned decode.
+    fn block_columns_view<'a>(
+        ids: &[u64],
+        col: usize,
+        declared: &[String],
+        storage: &[i32],
+        version: &storage::definition::format::BlockVersionFile,
+        columns: &'a dyn BlockColumns,
+    ) -> Option<BlockColumnView<'a>> {
+        let row_count: usize = version
+            .created
+            .last()
+            .map(|c| c.cumulative_row_count as usize)
+            .unwrap_or(0);
+        let column_id = ids.get(col).copied().unwrap_or(col as u64);
+        let (body, outline) = columns.column(column_id)?;
+        let layout = layout_of(declared.get(col)?, *storage.get(col)?)?;
+        let (body_data, body_null) =
+            storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
+        Some(BlockColumnView {
+            row_count,
+            body_data,
+            body_null,
+            outline,
+        })
+    }
+
     pub(crate) fn block_f32_body<'a>(
         &self,
         ids: &[u64],
@@ -7902,19 +7908,19 @@ impl Engine {
         if vector.element_type != 6 {
             return None;
         }
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
-        let column_id = ids.get(vector.col).copied().unwrap_or(vector.col as u64);
-        let (body, _outline) = columns.column(column_id)?;
-        let layout = layout_of(
-            vector.declared.get(vector.col)?,
-            *vector.storage.get(vector.col)?,
+        let BlockColumnView {
+            row_count,
+            body_data,
+            body_null,
+            ..
+        } = Self::block_columns_view(
+            ids,
+            vector.col,
+            vector.declared,
+            vector.storage,
+            version,
+            columns,
         )?;
-        let (body_data, body_null) =
-            storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
         let width = vector.dim.checked_mul(4)?;
         let mut slots: Vec<usize> = Vec::with_capacity(row_count.min(64));
         for slot in 0..row_count {
@@ -7947,19 +7953,19 @@ impl Engine {
         version: &storage::definition::format::BlockVersionFile,
         columns: &'a dyn BlockColumns,
     ) -> Option<(&'a [u8], &'a [u8], Vec<usize>)> {
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
-        let column_id = ids.get(tensor.col).copied().unwrap_or(tensor.col as u64);
-        let (body, outline) = columns.column(column_id)?;
-        let layout = layout_of(
-            tensor.declared.get(tensor.col)?,
-            *tensor.storage.get(tensor.col)?,
+        let BlockColumnView {
+            row_count,
+            body_data,
+            body_null,
+            outline,
+        } = Self::block_columns_view(
+            ids,
+            tensor.col,
+            tensor.declared,
+            tensor.storage,
+            version,
+            columns,
         )?;
-        let (body_data, body_null) =
-            storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
         let mut slots: Vec<usize> = Vec::with_capacity(row_count.min(64));
         for slot in 0..row_count {
             if version.deleted.stamp(slot) != 0 {
@@ -8016,19 +8022,19 @@ impl Engine {
         rows_wanted: Option<&[usize]>,
         failed: &mut bool,
     ) -> Option<Vec<(usize, Vec<f32>)>> {
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
-        let column_id = ids.get(vector.col).copied().unwrap_or(vector.col as u64);
-        let (body, _outline) = columns.column(column_id)?;
-        let layout = layout_of(
-            vector.declared.get(vector.col)?,
-            *vector.storage.get(vector.col)?,
+        let BlockColumnView {
+            row_count,
+            body_data,
+            body_null,
+            ..
+        } = Self::block_columns_view(
+            ids,
+            vector.col,
+            vector.declared,
+            vector.storage,
+            version,
+            columns,
         )?;
-        let (body_data, body_null) =
-            storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
         let base =
             ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
         let slots: Vec<usize> = match rows_wanted {
@@ -8582,13 +8588,7 @@ impl Engine {
         table: &str,
         bounds: &ColumnBounds,
     ) -> Option<Vec<usize>> {
-        let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()?;
+        let (table, meta, types) = self.read_columns_context(table)?;
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
         // The bounds scan reads the raw fixed-width bytes: when the column has
@@ -8777,13 +8777,7 @@ impl Engine {
         page: Option<&BoundedPage<'_>>,
         codebook_error: &mut Option<Error>,
     ) -> Option<(Vec<usize>, Batch)> {
-        let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()?;
+        let (table, meta, types) = self.read_columns_context(table)?;
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
         let blocks = self.visible_block_ids(&table);
@@ -9414,13 +9408,7 @@ impl Engine {
         rows: &[u64],
         codebook_error: &mut Option<Error>,
     ) -> Option<Batch> {
-        let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
-        let types: Vec<i32> = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()?;
+        let (table, meta, types) = self.read_columns_context(table)?;
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
@@ -10100,12 +10088,7 @@ impl Engine {
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         read_ts: u64,
     ) -> Result<BlockValueRows> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let types: Vec<i32> = meta
             .types
             .iter()
@@ -10633,12 +10616,7 @@ impl Engine {
         new_chunk: bool,
         force_append: bool,
     ) -> Result<(usize, Vec<ChunkRewrite>)> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let index_id = self.index_position(&table, index_name)?;
         let index_meta = self
             .storage
@@ -11653,12 +11631,7 @@ impl Engine {
     /// family under `{data_dir}/data/db_{db}/tbl_{tbl}/idx_{id}/seg_0/`,
     /// returning the number of documents indexed.
     pub fn write_fulltext_index(&self, table: &str, index_name: &str) -> Result<usize> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let im = self
             .storage
             .catalog
@@ -12514,12 +12487,7 @@ impl Engine {
     }
 
     async fn write_ivf_chunks(&self, table: &str, index_name: &str, tail: bool) -> Result<usize> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let index_id = self.index_position(&table, index_name)?;
         let index = self
             .storage
@@ -12924,12 +12892,7 @@ impl Engine {
     /// Reads back a mirror written by [`Self::write_ivf_index`], returning
     /// the centroids and `(row id, vector)` pairs.
     pub fn read_ivf_index(&self, table: &str, index_name: &str) -> Result<(Vec<f32>, VectorRows)> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let index_id = self.index_position(&table, index_name)?;
         // The catalog's chunk list, not a literal `chunk_0.idx`: the id comes
         // from `GetAndSetNextChunkID`, so the file is named after it.
@@ -13787,12 +13750,7 @@ impl Engine {
 
     /// Where a table's PLAID mirror lives and what it indexes.
     pub(crate) fn plaid_mirror(&self, table: &str, index_name: &str) -> Result<PlaidMirror> {
-        let table = self.qualified_table(table);
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let (table, meta) = self.qualified_meta(table)?;
         let index_id = self.index_position(&table, index_name)?;
         let column = self
             .storage

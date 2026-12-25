@@ -360,74 +360,37 @@ trait IntegralKey: Copy + Default + PartialEq + Eq + PartialOrd + std::fmt::Debu
     fn from_key(key: Key) -> Self;
 }
 
-impl IntegralKey for u64 {
-    const SENTINEL: Self = u64::MAX;
-    const SENTINEL_PREV: Self = u64::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        self.wrapping_sub(key) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::U64(v) => v,
-            other => other.as_f64() as u64,
+macro_rules! impl_integral_key {
+    ($ty:ty, $unsigned:ty, $variant:ident, $sentinel:expr, $prev:expr) => {
+        impl IntegralKey for $ty {
+            const SENTINEL: Self = $sentinel;
+            const SENTINEL_PREV: Self = $prev;
+            fn next(self) -> Self {
+                self.wrapping_add(1)
+            }
+            fn as_i128(self) -> i128 {
+                self as i128
+            }
+            fn approx_diff(self, key: Self) -> f64 {
+                (self as $unsigned).wrapping_sub(key as $unsigned) as f64
+            }
+            fn push_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+            fn from_key(key: Key) -> Self {
+                match key {
+                    Key::$variant(v) => v,
+                    other => other.as_f64() as $ty,
+                }
+            }
         }
-    }
+    };
 }
 
-impl IntegralKey for i32 {
-    const SENTINEL: Self = i32::MAX;
-    const SENTINEL_PREV: Self = i32::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u32).wrapping_sub(key as u32) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I32(v) => v,
-            other => other.as_f64() as i32,
-        }
-    }
-}
-
-impl IntegralKey for i16 {
-    const SENTINEL: Self = i16::MAX;
-    const SENTINEL_PREV: Self = i16::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u16).wrapping_sub(key as u16) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I16(v) => v,
-            other => other.as_f64() as i16,
-        }
-    }
-}
+impl_integral_key!(u64, u64, U64, u64::MAX, u64::MAX - 1);
+impl_integral_key!(i32, u32, I32, i32::MAX, i32::MAX - 1);
+impl_integral_key!(i16, u16, I16, i16::MAX, i16::MAX - 1);
+impl_integral_key!(i64, u64, I64, i64::MAX, i64::MAX - 1);
 
 impl IntegralKey for i8 {
     const SENTINEL: Self = i8::MAX;
@@ -448,29 +411,6 @@ impl IntegralKey for i8 {
         match key {
             Key::I8(v) => v,
             other => other.as_f64() as i8,
-        }
-    }
-}
-
-impl IntegralKey for i64 {
-    const SENTINEL: Self = i64::MAX;
-    const SENTINEL_PREV: Self = i64::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u64).wrapping_sub(key as u64) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I64(v) => v,
-            other => other.as_f64() as i64,
         }
     }
 }
