@@ -445,6 +445,732 @@ fn is_unmatchable_scan(plan: &LogicalPlan, catalog: &planner::index_scan::IndexC
         })
 }
 
+struct TextSearchSpec {
+    params: String,
+    threshold: Option<f64>,
+    bm25_k1: f64,
+    bm25_b: f64,
+    delta_term: f64,
+    delta_phrase: f64,
+    require_all: bool,
+    has_operator_opt: bool,
+    query: String,
+    topn_positional: Option<usize>,
+}
+
+struct TextSearchRuntime {
+    topn: usize,
+    naive_scan: bool,
+    boolean: bool,
+    msm_spec: Option<String>,
+    multi_field_msm: bool,
+}
+
+struct ParsedTextUnits {
+    tokenizer: TextTokenizer,
+    field_specs: Vec<(usize, f64, TextTokenizer)>,
+    units: Vec<(bool, Vec<String>, f64, u32)>,
+    min_should: usize,
+    rank_features: RankFeatureGroups,
+}
+
+struct TextFieldStream<'a> {
+    text: &'a TextIndex,
+    cursors: Vec<MergeCursor<'a>>,
+    n_docs: usize,
+    avg_len: f64,
+    dfs: Vec<usize>,
+}
+
+struct StreamLoopParams<'a> {
+    field_specs: &'a [(usize, f64, TextTokenizer)],
+    units: &'a [(bool, Vec<String>, f64, u32)],
+    query_terms: &'a [String],
+    boolean: bool,
+    require_all: bool,
+    min_should: usize,
+    keyword_field: bool,
+    bm25: (f64, f64),
+    deltas: (f64, f64),
+    threshold: Option<f64>,
+    n_docs: usize,
+}
+
+struct UnitScoreEnv<'a> {
+    query_terms: &'a [String],
+    n_docs: usize,
+    len: f32,
+    avg_len: f32,
+    bm25_k1: f32,
+    bm25_b: f32,
+    delta_term: f32,
+    delta_phrase: f32,
+    field_boost: f32,
+    require_all: bool,
+}
+
+enum FilterAction {
+    Stop,
+    Skip,
+    Keep,
+}
+
+fn split_match_options<'a>(params: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    params.split(';').filter_map(|p| p.split_once('='))
+}
+
+fn match_option<'a>(params: &'a str, name: &str) -> Option<&'a str> {
+    split_match_options(params)
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+fn parse_match_arguments(m: &MatchClause) -> (Option<usize>, String) {
+    let mut topn_positional: Option<usize> = None;
+    let mut options: Option<String> = None;
+    for arg in m.args.iter().skip(1) {
+        if let Some(n) = super::state::arg_usize(arg) {
+            topn_positional = Some(n);
+            continue;
+        }
+        if let ExprAst::Literal(Literal::Str(text)) = arg {
+            options = Some(text.clone());
+        }
+    }
+    (topn_positional, options.unwrap_or_default())
+}
+
+fn parse_bm25_option(params: &str, name: &str) -> f64 {
+    match_option(params, name)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0)
+}
+
+fn parse_block_max_option(params: &str) -> Result<bool> {
+    match match_option(params, "block_max")
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("auto") | Some("heap") | Some("heap_bmw") | Some("true")
+        | Some("bmw") | Some("compare") => Ok(false),
+        Some("false") | Some("batch") => Ok(true),
+        Some(other) => Err(Error::Syntax(format!(
+            "block_max option must be empty, auto, heap_bmw, bmw, true, batch, false, or compare, got '{other}'"
+        ))),
+    }
+}
+
+fn parse_text_search_spec(m: &MatchClause) -> Result<TextSearchSpec> {
+    let (topn_positional, params) = parse_match_arguments(m);
+    // `threshold=<f>` keeps only documents scoring at least `f`; a non-positive
+    // threshold filters nothing (`term_doc_iterator_impl.cpp:118`).
+    let threshold: Option<f64> = match_option(&params, "threshold")
+        .and_then(|v| v.parse().ok())
+        .filter(|t| *t > 0.0);
+    // `bm25_param_delta_term` / `bm25_param_delta_phrase` add `idf * delta` to
+    // each matching unit; `bm25_param_delta` sets both.
+    let (bm25_k1, bm25_b) = parse_bm25_k1_b(&params)?;
+    let delta_both = parse_bm25_option(&params, "bm25_param_delta");
+    let delta_term = parse_bm25_option(&params, "bm25_param_delta_term") + delta_both;
+    let delta_phrase = parse_bm25_option(&params, "bm25_param_delta_phrase") + delta_both;
+    let require_all =
+        match_option(&params, "operator").is_some_and(|v| v.eq_ignore_ascii_case("and"));
+    let has_operator_opt = match_option(&params, "operator").is_some();
+    let query = arg_str(m.args.first()).unwrap_or_default();
+    Ok(TextSearchSpec {
+        params,
+        threshold,
+        bm25_k1,
+        bm25_b,
+        delta_term,
+        delta_phrase,
+        require_all,
+        has_operator_opt,
+        query,
+        topn_positional,
+    })
+}
+
+fn text_search_runtime(spec: &TextSearchSpec, cols: &[usize]) -> Result<TextSearchRuntime> {
+    let topn = parse_topn_param(&spec.params)
+        .or(spec.topn_positional)
+        .unwrap_or(10);
+    let naive_scan = parse_block_max_option(&spec.params)?;
+    let boolean =
+        match_option(&spec.params, "similarity").is_some_and(|v| v.eq_ignore_ascii_case("boolean"));
+    let msm_spec = super::state::search_option(&spec.params, "minimum_should_match");
+    let multi_field_msm = !boolean && cols.len() > 1 && msm_spec.is_some();
+    Ok(TextSearchRuntime {
+        topn,
+        naive_scan,
+        boolean,
+        msm_spec,
+        multi_field_msm,
+    })
+}
+
+fn parse_text_field_specs(
+    engine: &Engine,
+    table: &str,
+    schema: &[String],
+    column_spec: &str,
+) -> Vec<(usize, f64, TextTokenizer)> {
+    column_spec
+        .split(',')
+        .filter_map(|spec| {
+            let name = spec
+                .split('^')
+                .next()
+                .unwrap_or(spec)
+                .split('@')
+                .next()
+                .unwrap_or(spec)
+                .trim();
+            let boost = spec
+                .split('^')
+                .nth(1)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(1.0);
+            let ci = schema.iter().position(|s| s == name)?;
+            Some((ci, boost, engine.index_tokenizer(table, name)))
+        })
+        .collect()
+}
+
+fn compute_min_should(
+    require_all: bool,
+    msm_spec: Option<&str>,
+    unit_count: usize,
+    term_count: usize,
+) -> usize {
+    if require_all {
+        unit_count
+    } else {
+        msm_spec.map_or(1, |spec| minimum_should_match(spec, term_count))
+    }
+}
+
+fn wand_search_eligible(parsed: &ParsedTextUnits) -> bool {
+    parsed.rank_features.is_empty()
+        && !parsed.tokenizer.keyword()
+        && !parsed.field_specs.is_empty()
+        && parsed.units.iter().all(|(_, toks, _, _)| !toks.is_empty())
+}
+
+fn wand_units_for_field<'a>(
+    text: &'a TextIndex,
+    boost: f64,
+    units: &[(bool, Vec<String>, f64, u32)],
+    boolean: bool,
+    delta_phrase: f64,
+) -> Vec<WandUnit<'a>> {
+    // `TermDocIterator::InitBM25Info`: `total_df_` is the document count, the
+    // division is `float`, and the result is stored back into a `float`.
+    let n = text.total_docs().max(1) as f32;
+    let idf_of = |term: &str| {
+        let df = text.term_df(term).max(1) as f32;
+        let ratio = ((n - df) + 0.5) / (df + 0.5);
+        (1.0f64 + f64::from(ratio)).ln() as f32
+    };
+    // The field boost, rounded once: the reference pushes every factor down as
+    // a `float` and multiplies `float *= float`.
+    let field_boost = boost as f32;
+    let mut wand_units: Vec<WandUnit<'a>> = Vec::with_capacity(units.len());
+    for (phrase, toks, uboost, slop) in units {
+        let weight: f32 = if boolean {
+            field_boost
+        } else {
+            field_boost * (*uboost as f32)
+        };
+        if boolean {
+            for term in toks {
+                let cursor = text.term_stream(term);
+                if cursor.df() == 0 {
+                    continue;
+                }
+                wand_units.push(WandUnit {
+                    stream: WandStream::Term(cursor),
+                    weight: boost as f32,
+                    idf: 0.0,
+                    delta: None,
+                });
+            }
+            continue;
+        }
+        if *phrase && toks.len() > 1 {
+            let children: Vec<TermStream<'a>> = toks
+                .iter()
+                .map(|t| text.term_stream_capture(t, true))
+                .collect();
+            let cursor = PhraseCursor::new(children, *slop);
+            let idf: f32 = toks.iter().map(|t| idf_of(t)).sum();
+            wand_units.push(WandUnit {
+                stream: WandStream::Phrase(cursor),
+                weight,
+                idf,
+                delta: Some(delta_phrase as f32),
+            });
+            continue;
+        }
+        // One cursor per token: a bare word the analyzer splits (`e-mail`) is an
+        // `OR` of its tokens; a token this column lacks still gets its cursor.
+        for term in toks {
+            let cursor = text.term_stream(term);
+            wand_units.push(WandUnit {
+                stream: WandStream::Term(cursor),
+                weight,
+                idf: idf_of(term),
+                delta: None,
+            });
+        }
+    }
+    wand_units
+}
+
+fn compute_wand_min_should(
+    require_all: bool,
+    min_should: usize,
+    units: &[(bool, Vec<String>, f64, u32)],
+    boolean: bool,
+) -> usize {
+    if !require_all {
+        return min_should;
+    }
+    units
+        .iter()
+        .map(|(phrase, toks, _, _)| {
+            if *phrase && toks.len() > 1 && !boolean {
+                1
+            } else {
+                toks.len()
+            }
+        })
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wand_engine<'a>(
+    fields: Vec<WandField<'a>>,
+    topn: usize,
+    dead: &'a common::RowBitmap,
+    delta_term: f64,
+    wand_min_should: usize,
+    mode: wand::WandMode,
+    filter: Option<&'a wand::DocFilter>,
+    bm25_k1: f64,
+    bm25_b: f64,
+    threshold: Option<f64>,
+    naive_scan: bool,
+) -> Result<Vec<(usize, f64)>> {
+    wand::BlockMaxWandIterator::reserve_workspace(&fields)?;
+    let mut iterator = wand::BlockMaxWandIterator::new(
+        fields,
+        topn.max(1),
+        dead,
+        delta_term as f32,
+        wand_min_should,
+        mode,
+    );
+    if let Some(filter) = filter {
+        iterator = iterator.with_filter(filter);
+    }
+    if bm25_k1 != 1.2 || bm25_b != 0.75 {
+        iterator = iterator.with_bm25_params(bm25_k1 as f32, bm25_b as f32);
+    }
+    // `threshold=` raises the pruning bar; the bar is rounded to `f32` **once**
+    // and that same value is what the final filter uses.
+    let threshold_f32 = threshold.map(|t| t as f32);
+    if let Some(t) = threshold_f32 {
+        iterator = iterator.with_threshold(t);
+    }
+    if naive_scan {
+        iterator = iterator.with_naive();
+    }
+    let hits = iterator.run_bounded()?;
+    materialization::reserve_elements::<(usize, f64)>(hits.len())?;
+    Ok(hits
+        .into_iter()
+        .map(|(seq, score)| (seq as usize, score))
+        .filter(|(_, score)| threshold_f32.map(|t| *score > f64::from(t)).unwrap_or(true))
+        .collect())
+}
+
+fn unique_query_terms(units: &[(bool, Vec<String>, f64, u32)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, unit, _, _) in units {
+        for term in unit {
+            if !out.contains(term) {
+                out.push(term.clone());
+            }
+        }
+    }
+    out
+}
+
+fn average_text_len(n: usize, corpus_len: u64) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let a = corpus_len as f64 / n as f64;
+    if a <= 0.0 {
+        1.0
+    } else {
+        a
+    }
+}
+
+fn build_text_field_stream<'a>(text: &'a TextIndex, query_terms: &[String]) -> TextFieldStream<'a> {
+    let cursors: Vec<MergeCursor<'a>> = query_terms.iter().map(|t| text.term_cursor(t)).collect();
+    let n = text.total_docs();
+    let avg = average_text_len(n, text.corpus_len());
+    let dfs = cursors.iter().map(|c| c.df()).collect();
+    TextFieldStream {
+        text,
+        cursors,
+        n_docs: n,
+        avg_len: avg,
+        dfs,
+    }
+}
+
+fn next_stream_doc(fields: &mut [TextFieldStream<'_>]) -> Option<u64> {
+    let mut doc: Option<u64> = None;
+    for field in fields.iter_mut() {
+        for cursor in field.cursors.iter_mut() {
+            if let Some(d) = cursor.doc() {
+                doc = Some(doc.map_or(d, |best| best.min(d)));
+            }
+        }
+    }
+    doc
+}
+
+fn filter_stream_doc(
+    fields: &mut [TextFieldStream<'_>],
+    filter: Option<&wand::DocFilter>,
+    doc: u64,
+) -> FilterAction {
+    let Some(filter) = filter else {
+        return FilterAction::Keep;
+    };
+    if filter.contains(doc) {
+        return FilterAction::Keep;
+    }
+    // A row the filter rejects can never be scored: push every cursor past it.
+    let Some(next) = filter.next_ge(doc + 1) else {
+        return FilterAction::Stop;
+    };
+    for field in fields.iter_mut() {
+        for cursor in field.cursors.iter_mut() {
+            if cursor.doc().is_some_and(|d| d < next) {
+                cursor.advance(next);
+            }
+        }
+    }
+    FilterAction::Skip
+}
+
+fn advance_stream_doc(fields: &mut [TextFieldStream<'_>], doc: u64) {
+    for field in fields.iter_mut() {
+        for cursor in field.cursors.iter_mut() {
+            if cursor.doc() == Some(doc) {
+                cursor.advance(doc + 1);
+            }
+        }
+    }
+}
+
+fn stream_tf(cursors: &mut [MergeCursor<'_>], ti: usize, doc: u64) -> Option<u32> {
+    let c = cursors.get_mut(ti)?;
+    (c.doc() == Some(doc)).then(|| c.tf())
+}
+
+fn stream_idf(dfs: &[usize], n_docs: usize, ti: usize) -> f32 {
+    let df = dfs.get(ti).copied().unwrap_or(0).max(1) as f32;
+    let ratio = ((n_docs as f32 - df) + 0.5) / (df + 0.5);
+    (1.0f64 + f64::from(ratio)).ln() as f32
+}
+
+fn score_keyword_unit_hits(
+    cursors: &mut [MergeCursor<'_>],
+    units: &[(bool, Vec<String>, f64, u32)],
+    query_terms: &[String],
+    doc: u64,
+    unit_hits: &mut [bool],
+) -> bool {
+    let mut any = false;
+    for (ui, (_, unit, _, _)) in units.iter().enumerate() {
+        let hit = unit.iter().any(|t| {
+            query_terms
+                .iter()
+                .position(|q| q == t)
+                .is_some_and(|ti| stream_tf(cursors, ti, doc).is_some())
+        });
+        if hit {
+            unit_hits[ui] = true;
+            any = true;
+        }
+    }
+    any
+}
+
+fn score_phrase_unit(
+    unit_terms: &[String],
+    slop: u32,
+    field: &mut TextFieldStream<'_>,
+    doc: u64,
+    env: &UnitScoreEnv<'_>,
+    weight: f32,
+    phrase_positions: &mut Vec<Vec<u32>>,
+) -> Result<Option<f32>> {
+    let required = unit_terms.len();
+    if phrase_positions.len() < required {
+        phrase_positions.resize(required, Vec::new());
+    }
+    for (k, term) in unit_terms.iter().enumerate() {
+        phrase_positions[k].clear();
+        let Some(ti) = env.query_terms.iter().position(|q| q == term) else {
+            continue;
+        };
+        let Some(cursor) = field.cursors.get_mut(ti) else {
+            continue;
+        };
+        if cursor.doc() == Some(doc) {
+            materialization::reserve_elements::<u32>((cursor.tf() as usize).saturating_mul(2))?;
+            phrase_positions[k].extend_from_slice(cursor.positions());
+        }
+    }
+    // `"a b"~N`: a sloppy phrase scores with the fractional frequency the
+    // reference's `GetSloppyPhraseMatchData` produces.
+    let freq: f32 = if slop == 0 {
+        phrase_freq_lists(&phrase_positions[..required], required) as f32
+    } else {
+        phrase_freq_lists_sloppy(&phrase_positions[..required], required, slop)
+    };
+    if freq <= 0.0 {
+        return Ok(None);
+    }
+    // `PhraseDocIterator::InitBM25Info` sums the terms' idf in `float`.
+    let dfs = &field.dfs;
+    let idf_sum: f32 = unit_terms
+        .iter()
+        .map(|t| {
+            let ti = env
+                .query_terms
+                .iter()
+                .position(|q| q == t)
+                .unwrap_or(usize::MAX);
+            if ti == usize::MAX {
+                0.0
+            } else {
+                stream_idf(dfs, env.n_docs, ti)
+            }
+        })
+        .sum();
+    let norm = (env.bm25_k1 + 1.0) * freq
+        / (freq + env.bm25_k1 * (1.0 - env.bm25_b + env.bm25_b * env.len / env.avg_len));
+    Ok(Some(idf_sum * (norm + env.delta_phrase) * weight))
+}
+
+fn score_stream_unit(
+    unit: &(bool, Vec<String>, f64, u32),
+    ui: usize,
+    field: &mut TextFieldStream<'_>,
+    doc: u64,
+    env: &UnitScoreEnv<'_>,
+    unit_hits: &mut [bool],
+    phrase_positions: &mut Vec<Vec<u32>>,
+) -> Result<f32> {
+    let (phrase, terms, uboost, slop) = unit;
+    let weight = env.field_boost * (*uboost as f32);
+    if (*phrase || env.require_all) && terms.len() > 1 {
+        let Some(score) =
+            score_phrase_unit(terms, *slop, field, doc, env, weight, phrase_positions)?
+        else {
+            return Ok(0.0);
+        };
+        unit_hits[ui] = true;
+        return Ok(score);
+    }
+    let mut score = 0.0f32;
+    for term in terms {
+        let Some(ti) = env.query_terms.iter().position(|q| q == term) else {
+            continue;
+        };
+        let Some(tf) = stream_tf(&mut field.cursors, ti, doc) else {
+            continue;
+        };
+        unit_hits[ui] = true;
+        let idf = stream_idf(&field.dfs, env.n_docs, ti);
+        let tf = tf as f32;
+        let norm = (env.bm25_k1 + 1.0) * tf
+            / (tf + env.bm25_k1 * (1.0 - env.bm25_b + env.bm25_b * env.len / env.avg_len));
+        score += idf * (norm + env.delta_term) * weight;
+    }
+    Ok(score)
+}
+
+fn score_stream_field(
+    field: &mut TextFieldStream<'_>,
+    field_boost: f64,
+    params: &StreamLoopParams<'_>,
+    doc: u64,
+    unit_hits: &mut [bool],
+    phrase_positions: &mut Vec<Vec<u32>>,
+) -> Result<f32> {
+    let boost = field_boost as f32;
+    if params.keyword_field {
+        let any = score_keyword_unit_hits(
+            &mut field.cursors,
+            params.units,
+            params.query_terms,
+            doc,
+            unit_hits,
+        );
+        return Ok(if any { boost } else { 0.0 });
+    }
+    let len = field.text.doc_len_opt(doc).unwrap_or(0) as f32;
+    let avg_len = field.avg_len as f32;
+    let env = UnitScoreEnv {
+        query_terms: params.query_terms,
+        n_docs: params.n_docs,
+        len,
+        avg_len,
+        bm25_k1: params.bm25.0 as f32,
+        bm25_b: params.bm25.1 as f32,
+        delta_term: params.deltas.0 as f32,
+        delta_phrase: params.deltas.1 as f32,
+        field_boost: boost,
+        require_all: params.require_all,
+    };
+    let mut score = 0.0f32;
+    for (ui, unit) in params.units.iter().enumerate() {
+        score += score_stream_unit(unit, ui, field, doc, &env, unit_hits, phrase_positions)?;
+    }
+    Ok(score)
+}
+
+fn score_boolean_stream_doc(
+    fields: &mut [TextFieldStream<'_>],
+    field_specs: &[(usize, f64, TextTokenizer)],
+    doc: u64,
+    min_should: usize,
+    rank_bonus: f64,
+    threshold: Option<f64>,
+) -> Option<f64> {
+    let mut bhits = 0usize;
+    let mut bscore = 0.0f64;
+    for (f, (_, boost, d)) in field_specs.iter().enumerate() {
+        let mut matched = 0usize;
+        for cursor in fields[f].cursors.iter_mut() {
+            if cursor.doc() == Some(doc) {
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            bhits += matched;
+            bscore += boost * if d.keyword() { 1.0 } else { matched as f64 };
+        }
+    }
+    let bscore = bscore + rank_bonus;
+    if bhits >= min_should && bhits > 0 && threshold.map(|t| bscore > t).unwrap_or(true) {
+        Some(bscore)
+    } else {
+        None
+    }
+}
+
+fn stream_hit_count(
+    require_all: bool,
+    units: &[(bool, Vec<String>, f64, u32)],
+    unit_hits: &[bool],
+) -> usize {
+    if require_all {
+        // one count per required clause
+        unit_hits.iter().filter(|m| **m).count()
+    } else {
+        units
+            .iter()
+            .zip(unit_hits.iter())
+            .filter(|(_, m)| **m)
+            .map(|((_, u, _, _), _)| u.len())
+            .sum()
+    }
+}
+
+fn score_bm25_stream_doc(
+    fields: &mut [TextFieldStream<'_>],
+    params: &StreamLoopParams<'_>,
+    doc: u64,
+    rank_bonus: f64,
+    phrase_positions: &mut Vec<Vec<u32>>,
+) -> Result<Option<f64>> {
+    let mut score = 0.0f32;
+    let mut unit_hits = vec![false; params.units.len()];
+    for (f, (_, boost, _)) in params.field_specs.iter().enumerate() {
+        score += score_stream_field(
+            &mut fields[f],
+            *boost,
+            params,
+            doc,
+            &mut unit_hits,
+            phrase_positions,
+        )?;
+    }
+    let hits = stream_hit_count(params.require_all, params.units, &unit_hits);
+    score += rank_bonus as f32;
+    let above = params.threshold.map(|t| score > t as f32).unwrap_or(true);
+    if hits >= params.min_should && hits > 0 && above {
+        Ok(Some(f64::from(score)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_stream_loop(
+    fields: &mut [TextFieldStream<'_>],
+    filter: Option<&wand::DocFilter>,
+    dead: &common::RowBitmap,
+    rank_scores: &super::text_query::RankFeatureScores,
+    params: StreamLoopParams<'_>,
+) -> Result<Vec<(usize, f64)>> {
+    let mut scored: Vec<(usize, f64)> = Vec::new();
+    // Reused per document: each phrase unit's terms' positions.
+    let mut phrase_positions: Vec<Vec<u32>> = Vec::new();
+    loop {
+        let Some(doc) = next_stream_doc(fields) else {
+            break;
+        };
+        match filter_stream_doc(fields, filter, doc) {
+            FilterAction::Stop => break,
+            FilterAction::Skip => continue,
+            FilterAction::Keep => {}
+        }
+        if !dead.contains(doc) {
+            let rank_bonus = rank_scores.bonus(doc);
+            let score = if params.boolean {
+                score_boolean_stream_doc(
+                    fields,
+                    params.field_specs,
+                    doc,
+                    params.min_should,
+                    rank_bonus,
+                    params.threshold,
+                )
+            } else {
+                score_bm25_stream_doc(fields, &params, doc, rank_bonus, &mut phrase_positions)?
+            };
+            if let Some(score) = score {
+                materialization::reserve_elements::<(usize, f64)>(1)?;
+                scored.push((doc as usize, score));
+            }
+        }
+        // Every cursor parked on this document moves past it.
+        advance_stream_doc(fields, doc);
+    }
+    Ok(scored)
+}
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -11273,122 +11999,95 @@ impl Engine {
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
         let schema = self.table_schema(table)?;
-        // A full-text search runs through an index; without one the C++ engine
-        // refuses the statement.
-        if m.kind.eq_ignore_ascii_case("text") {
-            // Per table, not `list_indexes()`: that call scans the whole index
-            // catalog (every table's records) on every text query, and it has no
-            // cache. `indexes_of_table` is one bounded prefix scan cached per
-            // table, so a warm query pays a hash lookup.
-            let indexes = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-                .unwrap_or_default();
-            for col in match_columns(&m.column) {
-                let has = indexes
-                    .iter()
-                    .any(|im| im.column == col && im.index_type.eq_ignore_ascii_case("FULLTEXT"));
-                if !has {
-                    return Err(Error::Invalid(format!(
-                        "fulltext index does not exist for column '{col}'"
-                    )));
-                }
-            }
-            // The analyzer maps, read here once and fallibly for every form of
-            // the search (plain, field query, boolean field query): a reader
-            // below that found them unfilled analyzed the query with the
-            // default analyzer.
-            self.try_hydrate_analyzers(table)?;
-        }
+        self.validate_text_search_indexes(table, m)?;
         // `SEARCH MATCH TEXT (col, query [, topn] [, options])`: the reference
         // puts the row count in the third slot and the option string in the
         // fourth, so the arguments after the query are told apart by type.
-        // Reading `args[1]` unconditionally used to take `topn` as the option
-        // string, which silently disabled every option (`operator`,
-        // `threshold`, `block_max`, `filter`, `similarity`, `rank_features`,
-        // `minimum_should_match`, `bm25_param_*`).
-        let mut topn_positional: Option<usize> = None;
-        let mut options: Option<String> = None;
-        for arg in m.args.iter().skip(1) {
-            if let Some(n) = super::state::arg_usize(arg) {
-                topn_positional = Some(n);
-                continue;
-            }
-            if let ExprAst::Literal(Literal::Str(text)) = arg {
-                options = Some(text.clone());
+        let spec = parse_text_search_spec(m)?;
+        let (in_filter, opt_filter) =
+            self.collect_text_filters(table, m, &schema, pred, &spec.params)?;
+        let cols: Vec<usize> = match_columns(&m.column)
+            .iter()
+            .filter_map(|c| schema.iter().position(|s| s == c))
+            .collect();
+        if cols.is_empty() {
+            return self
+                .search_text_without_columns(
+                    table,
+                    &schema,
+                    m,
+                    pred,
+                    in_filter.as_ref(),
+                    opt_filter.as_ref(),
+                    &spec,
+                    hidden,
+                    columns,
+                )
+                .await;
+        }
+        let rows = self
+            .search_text_on_columns(
+                table,
+                &schema,
+                m,
+                pred,
+                in_filter.as_ref(),
+                opt_filter.as_ref(),
+                &spec,
+                columns,
+                &cols,
+            )
+            .await?;
+        Ok((rows, hidden.to_vec()))
+    }
+
+    fn validate_text_search_indexes(&self, table: &str, m: &MatchClause) -> Result<()> {
+        // A full-text search runs through an index; without one the C++ engine
+        // refuses the statement.
+        if !m.kind.eq_ignore_ascii_case("text") {
+            return Ok(());
+        }
+        // Per table, not `list_indexes()`: that call scans the whole index
+        // catalog (every table's records) on every text query, and it has no
+        // cache. `indexes_of_table` is one bounded prefix scan cached per
+        // table, so a warm query pays a hash lookup.
+        let indexes = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .unwrap_or_default();
+        for col in match_columns(&m.column) {
+            let has = indexes
+                .iter()
+                .any(|im| im.column == col && im.index_type.eq_ignore_ascii_case("FULLTEXT"));
+            if !has {
+                return Err(Error::Invalid(format!(
+                    "fulltext index does not exist for column '{col}'"
+                )));
             }
         }
-        let params = options.unwrap_or_default();
-        // `threshold=<f>` keeps only documents scoring at least `f`
-        let threshold: Option<f64> = params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("threshold"))
-            .and_then(|(_, v)| v.trim().parse().ok())
-            // The reference's `threshold_ <= 0.0f` shortcut
-            // (`term_doc_iterator_impl.cpp:118`): a non-positive threshold
-            // filters nothing.
-            .filter(|t| *t > 0.0);
-        // `bm25_param_delta_term` / `bm25_param_delta_phrase` add
-        // `idf * delta` to each matching unit: `TermDocIterator::InitBM25Info`
-        // folds them into `f4 = delta / (k1 + 1)` which is added to the
-        // frequency term and then scaled by `idf * (k1 + 1) * weight`.
-        let bm25_param_opt = |name: &str| -> Option<f64> {
-            params
-                .split(';')
-                .filter_map(|p| p.split_once('='))
-                .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-                .and_then(|(_, v)| v.trim().parse().ok())
-        };
-        let bm25_param = |name: &str| -> f64 { bm25_param_opt(name).unwrap_or(0.0) };
-        let (bm25_k1, bm25_b) = parse_bm25_k1_b(&params)?;
-        // `bm25_param_delta` is a shorthand that sets both
-        // (`bound_select_statement_impl.cpp:256-257`).
-        let delta_both = bm25_param("bm25_param_delta");
-        let delta_term = bm25_param("bm25_param_delta_term") + delta_both;
-        let delta_phrase = bm25_param("bm25_param_delta_phrase") + delta_both;
-        // `operator=and` requires every query term (`or` is the default)
-        let require_all = params.split(';').any(|p| {
-            p.split_once('=')
-                .map(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("operator")
-                        && v.trim().eq_ignore_ascii_case("and")
-                })
-                .unwrap_or(false)
-        });
-        let query = arg_str(m.args.first()).unwrap_or_default();
-        // An explicit `operator=` selects the term-list grammar (`kAnd`/`kOr`),
-        // which is what decides whether the query string is parsed as a boolean
-        // expression at all.
-        let has_operator_opt = params.split(';').any(|p| {
-            p.split_once('=')
-                .map(|(k, _)| k.trim().eq_ignore_ascii_case("operator"))
-                .unwrap_or(false)
-        });
-        // A query that ends in a boolean keyword is **not** an error here. The
-        // reference's grammar reads `query clause` (juxtaposition) as an `Or`, so
-        // `revolution and` is two clauses and returns hits; only a *dangling*
-        // uppercase `AND`/`OR`/`NOT` reaches its parser and fails there, with its
-        // own message. This port used to reject on a case-insensitive match
-        // before parsing, which turned the very common trailing English word
-        // "and"/"or" into an error - 35 of 1000 enwiki queries - where the
-        // reference returned rows.
+        // The analyzer maps, read here once and fallibly for every form of the
+        // search: a reader below must not analyze with the default analyzer.
+        self.try_hydrate_analyzers(table)
+    }
+
+    fn collect_text_filters(
+        &self,
+        table: &str,
+        m: &MatchClause,
+        schema: &[String],
+        pred: Option<&Expr>,
+        params: &str,
+    ) -> Result<(Option<Expr>, Option<Expr>)> {
         let in_filter = match m.filter.as_ref() {
-            Some(p) => Some(planner::predicate_expr(p, &schema)?),
+            Some(p) => Some(planner::predicate_expr(p, schema)?),
             None => None,
         };
         // `filter=…` in the MATCH TEXT options narrows the candidates.
-        let opt_filter = match params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("filter"))
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
+        let opt_filter = match match_option(params, "filter").filter(|v| !v.is_empty()) {
             Some(f) => Some(planner::predicate_expr(
-                &parse_filter_predicate(&f)?,
-                &schema,
+                &parse_filter_predicate(f)?,
+                schema,
             )?),
             None => None,
         };
@@ -11398,197 +12097,122 @@ impl Engine {
         {
             self.validate_fulltext_filter_indexes(table, filter)?;
         }
-        let cols: Vec<usize> = match_columns(&m.column)
-            .iter()
-            .filter_map(|c| schema.iter().position(|s| s == c))
-            .collect();
-        if cols.is_empty() {
-            // A column-less clause may still name fields inside the query.
-            if let Some(groups) = parse_field_query(&query) {
-                return self
-                    .search_field_query(
-                        table,
-                        &groups,
-                        &query,
-                        pred,
-                        in_filter.as_ref(),
-                        opt_filter.as_ref(),
-                        &params,
-                        hidden,
-                        columns,
-                    )
-                    .await;
-            }
-            // ...and otherwise falls back to `default_field=<col>`, which is
-            // what the SDK's `match_text("", q, n, {"default_field": "body"})`
-            // sends: an empty field list means "the default field", not "no
-            // field". Without this the plain keyword below has nothing to be
-            // searched in and the statement silently returned no rows.
-            let fallback = super::state::search_option(&params, "default_field");
-            match fallback.and_then(|name| schema.iter().position(|s| s == &name)) {
-                Some(ci) => {
-                    let name = schema[ci].clone();
-                    // Re-dispatch with the field filled in, so the single-field
-                    // path below does the tokenising, scoring and boosting.
-                    let mut m2 = m.clone();
-                    m2.column = name;
-                    // The re-dispatch is recursive, so the future is boxed.
-                    return Box::pin(
-                        self.search_text_terms_inner(table, &m2, pred, hidden, columns),
-                    )
-                    .await;
-                }
-                None => return Ok((Vec::new(), hidden.to_vec())),
-            }
-        }
-        let topn = parse_topn_param(&params).or(topn_positional).unwrap_or(10);
-        // `block_max=…`: the reference's `EarlyTermAlgo` switch
-        // (`bound_select_statement_impl.cpp:168-183`). The port has one block-max
-        // iterator, so every accepted value selects it except the no-pruning
-        // ones (`false` / `batch`), which score every candidate. `compare` is the
-        // reference's diagnostic three-way run; here it is the normal path.
-        let naive_scan = match params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("block_max"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            None | Some("") | Some("auto") | Some("heap") | Some("heap_bmw") | Some("true")
-            | Some("bmw") | Some("compare") => false,
-            Some("false") | Some("batch") => true,
-            Some(other) => {
-                return Err(Error::Syntax(format!(
-                    "block_max option must be empty, auto, heap_bmw, bmw, true, batch, false, or compare, got '{other}'"
-                )))
-            }
-        };
-        let boolean = params.split(';').any(|p| {
-            p.split_once('=')
-                .map(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("similarity")
-                        && v.trim().eq_ignore_ascii_case("boolean")
-                })
-                .unwrap_or(false)
-        });
-        // The query-string grammar (`a AND b`, `a OR b`, `a AND NOT b`,
-        // `(a OR b) AND c`, `column:term`, `"a b"~2`): build the reference's
-        // query tree and evaluate it (`QueryBuilder::CreateSearch`). A plain
-        // term list keeps the block-max WAND path below. The branch sits after the
-        // option parsing so the predicate, `filter=` and `similarity` are known.
-        // An explicit `operator=` selects the **term-list** grammar: the
-        // reference's `FulltextQueryOperatorOption` is `kAnd`/`kOr` there and
-        // `kInfinitySyntax` only when the option is absent
-        // (`bound_select_statement_impl.cpp:200-210`), so the query string is
-        // analysed into terms instead of being parsed. `TO BE OR NOT` with
-        // `operator=and` is four ANDed terms, not a boolean expression.
-        let msm_spec = super::state::search_option(&params, "minimum_should_match");
-        // Parse once per field with its own analyzer. Both the percentage and
-        // the matching clauses must refer to the same expanded query tree.
-        let multi_field_msm = !boolean && cols.len() > 1 && msm_spec.is_some();
-        if query.trim().is_empty() {
-            return Ok((Vec::new(), hidden.to_vec()));
-        }
-        if multi_field_msm || (!has_operator_opt && super::text_query::has_query_syntax(&query)) {
-            // `similarity=boolean` has no definition on the tree path (it scores
-            // each field separately and counts matched terms, which is the WAND
-            // path's channel), so it stays an error instead of being silently
-            // dropped.
-            if boolean {
-                return Err(Error::Invalid(
-                    "similarity=boolean is not supported with the query-string grammar \
-                     (a AND b / a OR b / column:term)"
-                        .into(),
-                ));
-            }
-            // `minimum_should_match` is a count of matched root clauses, which
-            // `MinimumShouldMatchIterator` answers over the query tree
-            // (`minimum_should_match_iterator_impl.cpp`); `rank_features` is
-            // added to each hit's score from the tag payloads, as the WAND path
-            // does. `block_max` only picks an early-termination algorithm
-            // (`bound_select_statement_impl.cpp:169-190`), so every value
-            // yields the same rows; the tree path scores every candidate.
-            let rank_features = self.parse_rank_features(table, &schema, &params)?;
-            // The predicate / `filter=` / `IN (…)` narrow the candidates before
-            // the tree ranks and truncates, exactly like the WAND path.
-            let dead = self.tombstone_set(table)?;
-            let allowed = self
-                .allowed_rows(table, pred, in_filter.as_ref(), opt_filter.as_ref(), &dead)
-                .await?;
-            use crate::invertedindex::search::query_builder::OperatorOption;
-            let operator = if require_all {
-                OperatorOption::And
-            } else if has_operator_opt {
-                OperatorOption::Or
-            } else {
-                OperatorOption::InfinitySyntax
-            };
-            if let Some(hits) = self
-                .search_text_query_tree(TextQueryArgs {
+        Ok((in_filter, opt_filter))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_text_without_columns(
+        &self,
+        table: &str,
+        schema: &[String],
+        m: &MatchClause,
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
+        spec: &TextSearchSpec,
+        hidden: &[String],
+        columns: &[String],
+    ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
+        // A column-less clause may still name fields inside the query.
+        if let Some(groups) = parse_field_query(&spec.query) {
+            return self
+                .search_field_query(
                     table,
-                    columns: &m.column,
-                    query: &query,
-                    topn,
-                    delta_term,
-                    delta_phrase,
-                    threshold,
-                    bm25: (bm25_k1, bm25_b),
-                    allowed: allowed.as_ref(),
-                    minimum_should_match: msm_spec.as_deref(),
-                    rank_features: &rank_features,
-                    operator,
-                    naive_scan,
-                })
+                    &groups,
+                    &spec.query,
+                    pred,
+                    in_filter,
+                    opt_filter,
+                    &spec.params,
+                    hidden,
+                    columns,
+                )
+                .await;
+        }
+        // ...and otherwise falls back to `default_field=<col>`, which is what
+        // the SDK's `match_text("", q, n, {"default_field": "body"})` sends.
+        let fallback = super::state::search_option(&spec.params, "default_field");
+        match fallback.and_then(|name| schema.iter().position(|s| s == &name)) {
+            Some(ci) => {
+                let name = schema[ci].clone();
+                // Re-dispatch with the field filled in, so the single-field
+                // path below does the tokenising, scoring and boosting.
+                let mut m2 = m.clone();
+                m2.column = name;
+                // The re-dispatch is recursive, so the future is boxed.
+                Box::pin(self.search_text_terms_inner(table, &m2, pred, hidden, columns)).await
+            }
+            None => Ok((Vec::new(), hidden.to_vec())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_text_on_columns(
+        &self,
+        table: &str,
+        schema: &[String],
+        m: &MatchClause,
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
+        spec: &TextSearchSpec,
+        columns: &[String],
+        cols: &[usize],
+    ) -> Result<Vec<Vec<Value>>> {
+        let runtime = text_search_runtime(spec, cols)?;
+        if spec.query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        // The query-string grammar (`a AND b`, `a OR b`, `(a OR b) AND c`,
+        // `column:term`, `"a b"~2`) builds the reference's query tree. An
+        // explicit `operator=` selects the term-list grammar instead.
+        let use_tree = runtime.multi_field_msm
+            || (!spec.has_operator_opt && super::text_query::has_query_syntax(&spec.query));
+        if use_tree {
+            if let Some(rows) = self
+                .search_text_tree_path(
+                    table, schema, m, pred, in_filter, opt_filter, spec, columns, &runtime,
+                )
                 .await?
             {
-                materialization::reserve_elements::<u64>(hits.len())?;
-                materialization::reserve_elements::<(usize, Vec<Value>)>(hits.len())?;
-                let wanted: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
-                let read_cols = search_output_columns(columns, &schema);
-                let mut by_id: HashMap<usize, Vec<Value>> = self
-                    .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
-                    .into_iter()
-                    .collect();
-                let mut out = Vec::new();
-                for (seq, score) in hits {
-                    let Some(row) = by_id.remove(&(seq as usize)) else {
-                        continue;
-                    };
-                    materialization::reserve_row(&row)?;
-                    materialization::reserve_elements::<Value>(columns.len())?;
-                    let mut row = Self::project_search_row(row, columns, &schema);
-                    Self::layout_search_row(&mut row, columns, seq as usize, score, 0.0, true);
-                    out.push(row);
-                }
-                // An empty tree result is the answer: falling through to the
-                // plain-term path would answer a different question.
-                return Ok((out, hidden.to_vec()));
+                return Ok(rows);
             }
         }
-        // `whitespace`/`keyword` split only on whitespace (so `2023-01-01` stays
-        // one token); `whitespace-<chars>` splits **only** on the listed
-        // delimiters (the C++ `WhitespaceAnalyzer` does not also split on
-        // whitespace — see `whitespace_analyzer_impl.cpp`); a column indexed
-        // with a real analyzer (`ik`, `rag-chinese`, `ngram`, …) tokenises with
-        // that analyzer; anything else uses the standard tokenizer.
-        //
-        // The `stemmer` is a third setting to look for. `standard-<language>`
-        // keeps the default delimiters and analyzer (so `delims` and `analyzer`
-        // both stay `None`) and differs from plain `standard` solely by that
-        // field. A tokeniser chosen on the first two alone therefore stayed on
-        // the default English stemmer while the query-tree path analysed the
-        // same word with the column's language (`analyzer_of_index`), so one
-        // query had two spellings: under `standard-french` a bare `manger`
-        // searched the English stem and missed the rows `mangé`/`mangeais` that
-        // the parenthesized form found through the French stem.
+        let Some(parsed) = self.text_search_units(table, schema, m, spec, &runtime)? else {
+            return Ok(Vec::new());
+        };
+        if let Some(rows) = self
+            .try_text_wand_search(
+                table, schema, columns, pred, in_filter, opt_filter, spec, &runtime, &parsed,
+            )
+            .await?
+        {
+            return Ok(rows);
+        }
+        self.search_text_stream(
+            table, schema, columns, pred, in_filter, opt_filter, spec, &runtime, &parsed,
+        )
+        .await
+    }
+
+    fn text_search_units(
+        &self,
+        table: &str,
+        schema: &[String],
+        m: &MatchClause,
+        spec: &TextSearchSpec,
+        runtime: &TextSearchRuntime,
+    ) -> Result<Option<ParsedTextUnits>> {
+        // `whitespace`/`keyword` split only on whitespace; a column indexed with
+        // a real analyzer (`ik`, `rag-chinese`, `ngram`, …) tokenises with that
+        // analyzer; anything else uses the standard tokenizer.
         let tokenizer: TextTokenizer = match_columns(&m.column)
             .iter()
             .map(|c| self.index_tokenizer(table, c))
             .find(|tok| tok.has_settings())
             .unwrap_or_default();
-        // One unit per quoted phrase / bare word. The analyzer decides what a
-        // `"a b"` group tokenises to, so quotes are stripped first.
-        let units: Vec<(bool, Vec<String>, f64, u32)> = query_units(&query)
+        // One unit per quoted phrase / bare word.
+        let units: Vec<(bool, Vec<String>, f64, u32)> = query_units(&spec.query)
             .into_iter()
             .map(|(phrase, text, boost, slop)| {
                 (phrase, tokenize_text(&text, &tokenizer), boost, slop)
@@ -11596,619 +12220,366 @@ impl Engine {
             .filter(|(_, toks, _, _)| !toks.is_empty())
             .collect();
         // One entry per matched column: `(schema index, field boost, tokeniser)`.
-        // `similarity=boolean` scores each field on its own, so a `keyword`
-        // column next to a `standard` one must not share the other's analyzer.
-        let field_specs: Vec<(usize, f64, TextTokenizer)> = m
-            .column
-            .split(',')
-            .filter_map(|spec| {
-                let name = spec
-                    .split('^')
-                    .next()
-                    .unwrap_or(spec)
-                    .split('@')
-                    .next()
-                    .unwrap_or(spec)
-                    .trim();
-                let boost = spec
-                    .split('^')
-                    .nth(1)
-                    .and_then(|v| v.trim().parse::<f64>().ok())
-                    .unwrap_or(1.0);
-                let ci = schema.iter().position(|s| s == name)?;
-                Some((ci, boost, self.index_tokenizer(table, name)))
-            })
-            .collect();
+        let field_specs = parse_text_field_specs(self, table, schema, &m.column);
         let terms: Vec<String> = units
             .iter()
             .flat_map(|(_, u, _, _)| u.iter().cloned())
             .collect();
         if terms.is_empty() {
-            return Ok((Vec::new(), hidden.to_vec()));
+            return Ok(None);
         }
-        let min_should = if require_all {
-            units.len()
-        } else {
-            msm_spec
-                .as_deref()
-                .map_or(1, |spec| minimum_should_match(spec, terms.len()))
-        };
-        // `rank_features`: the WAND loop below adds the per-document bonus.
-        let rank_features = self.parse_rank_features(table, &schema, &params)?;
-        // Block-max WAND: an OR query over one or more fields never needs a
-        // row's token vectors — the posting lists alone answer it. Filters
-        // become a dead set, and `minimum_should_match` / `delta_term` /
-        // boolean similarity are applied inside the scoring loop. BM25 scores
-        // each field separately and sums, like `BM25Ranker`.
-        if rank_features.is_empty()
-            && !tokenizer.keyword()
-            && !field_specs.is_empty()
-            && units.iter().all(|(_, toks, _, _)| !toks.is_empty())
-        {
-            // The one `await` of this branch, taken **before** any index guard:
-            // the guards below are `RwLockReadGuard`s (not `Send`), so an
-            // `.await` after them would make this future non-`Send`.
-            //
-            // Tombstones still feed the corpus statistics (as the reference's
-            // segments do until compaction) but never rank.
-            let dead = self.tombstone_set(table)?;
-            // A filter removes documents before ranking. Its answer is a row list
-            // the iterator can seek with (`DocFilter`), which is what turns a
-            // rejected candidate from "decode the block bound, score, drop" into
-            // "hop every cursor past it".
-            let filter = self
-                .allowed_rows(table, pred, in_filter.as_ref(), opt_filter.as_ref(), &dead)
-                .await?;
-            // One lazy posting stream per (field, term): nothing is materialised,
-            // so the WAND cursors pay only for the documents they visit. The
-            // guards stay alive for the whole scan because the streams borrow
-            // the indexes.
-            let mut indexes = Vec::with_capacity(field_specs.len());
-            for (ci, boost, _) in &field_specs {
-                let name = schema[*ci].clone();
-                // Read the cache: a query does not build an index (see
-                // `cached_text_index_for`).
-                indexes.push((*boost, self.cached_text_index_for(table, &name).await?));
-            }
-            let held =
-                super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
-                    .await;
-            let mut fields: Vec<WandField<'_>> = Vec::with_capacity(indexes.len());
-            for (boost, index) in &indexes {
-                let text = held.get(index);
-                // `TermDocIterator::InitBM25Info` (`term_doc_iterator_impl.cpp:
-                // 62-71`): `total_df_` is the document count, the division is
-                // `float`, and the result is stored back into a `float`.
-                let n = text.total_docs().max(1) as f32;
-                let idf_of = |term: &str| {
-                    let df = text.term_df(term).max(1) as f32;
-                    let ratio = ((n - df) + 0.5) / (df + 0.5);
-                    (1.0f64 + f64::from(ratio)).ln() as f32
-                };
-                // One cursor per token of a bare word, so this is a lower bound:
-                // the same word may contribute more than one. It only sizes the
-                // allocation.
-                let mut wand_units: Vec<WandUnit<'_>> = Vec::with_capacity(units.len());
-                // The field boost, rounded once: the reference pushes every
-                // factor down as a `float` and multiplies `float *= float`
-                // (`query_node.cppm:87`, `PushDownWeight(float)`), and the
-                // streaming arms below read this same `f32` value. Multiplying
-                // the two in `f64` first and rounding the product gave a
-                // different weight for the same query (`1.00000004` squared is
-                // `1.0000001192` that way and `1.0` the other), so the two
-                // paths could score one document differently.
-                let field_boost = *boost as f32;
-                for (phrase, toks, uboost, slop) in &units {
-                    // Boolean similarity ignores per-term boosts (one point per
-                    // matched unit, weighted by the field boost).
-                    // `weight_` is a `float` on every iterator
-                    // (`term_doc_iterator_impl.cpp:106`).
-                    let weight: f32 = if boolean {
-                        field_boost
-                    } else {
-                        field_boost * (*uboost as f32)
-                    };
-                    if boolean {
-                        // `similarity=boolean` counts matched *terms*, not units:
-                        // a phrase contributes one cursor per term, and the
-                        // adjacency requirement does not apply.
-                        for term in toks {
-                            let cursor = text.term_stream(term);
-                            if cursor.df() == 0 {
-                                continue;
-                            }
-                            wand_units.push(WandUnit {
-                                stream: WandStream::Term(cursor),
-                                weight: *boost as f32,
-                                idf: 0.0,
-                                delta: None,
-                            });
-                        }
-                        continue;
-                    }
-                    if *phrase && toks.len() > 1 {
-                        // One cursor per phrase: it lands only on documents
-                        // where the terms are consecutive, and its block bound
-                        // is the minimum over the terms' (BlockMaxPhraseScore).
-                        let children: Vec<TermStream<'_>> = toks
-                            .iter()
-                            .map(|t| text.term_stream_capture(t, true))
-                            .collect();
-                        let cursor = PhraseCursor::new(children, *slop);
-                        // `PhraseDocIterator::InitBM25Info` sums the terms'
-                        // idf in `float` (`phrase_doc_iterator_impl.cpp:48`).
-                        let idf: f32 = toks.iter().map(|t| idf_of(t)).sum();
-                        wand_units.push(WandUnit {
-                            stream: WandStream::Phrase(cursor),
-                            weight,
-                            idf,
-                            delta: Some(delta_phrase as f32),
-                        });
-                        continue;
-                    }
-                    // One cursor per token: a bare word the analyzer splits
-                    // (`e-mail`) is an `OR` of its tokens in the reference
-                    // (`SearchDriver::AnalyzeAndBuildQueryNode`). A token this
-                    // column lacks still gets its cursor: `BlockMaxWandIterator`
-                    // drops the empty stream but keeps its position, and the
-                    // position is what names the token in every column when
-                    // `operator=and` counts the matched tokens.
-                    for term in toks {
-                        let cursor = text.term_stream(term);
-                        wand_units.push(WandUnit {
-                            stream: WandStream::Term(cursor),
-                            weight,
-                            idf: idf_of(term),
-                            delta: None,
-                        });
-                    }
-                }
-                fields.push(WandField {
-                    n_docs: text.total_docs(),
-                    total_len: text.corpus_len(),
-                    units: wand_units,
-                });
-            }
-            let mode = if boolean {
-                wand::WandMode::Boolean
-            } else {
-                wand::WandMode::Bm25
-            };
-            // Under `operator=and` the reference ANDs every analysed term, so
-            // each token cursor of a bare word is a required clause. A quoted
-            // phrase is one cursor here, so it counts once; `similarity=boolean`
-            // gives a phrase one cursor per token, so there each token counts.
-            //
-            // The count comes from `units`, not from the cursors pushed above,
-            // and that is deliberate. The boolean branch drops a token whose
-            // `df` is zero; counting only what it pushed would lower the bar and
-            // let a query with an absent token match, where the reference's
-            // `PhraseQueryNode`/`AndQueryNode` return a null iterator (no rows)
-            // when any child term has no postings. Deriving the clause from the
-            // word's token count keeps that "a missing token requires the whole
-            // clause" behaviour, so it must not be re-based on `cursors.len()`.
-            let wand_min_should = if require_all {
-                units
-                    .iter()
-                    .map(|(phrase, toks, _, _)| {
-                        if *phrase && toks.len() > 1 && !boolean {
-                            1
-                        } else {
-                            toks.len()
-                        }
-                    })
-                    .sum()
-            } else {
-                min_should
-            };
-            wand::BlockMaxWandIterator::reserve_workspace(&fields)?;
-            let mut iterator = wand::BlockMaxWandIterator::new(
-                fields,
-                topn.max(1),
-                &dead,
-                delta_term as f32,
-                wand_min_should,
-                mode,
-            );
-            if let Some(filter) = filter.as_ref() {
-                iterator = iterator.with_filter(filter);
-            }
-            if bm25_k1 != 1.2 || bm25_b != 0.75 {
-                iterator = iterator.with_bm25_params(bm25_k1 as f32, bm25_b as f32);
-            }
-            // `threshold=` raises the pruning bar, like the reference's
-            // `UpdateScoreThreshold` (`blockmax_wand_iterator_impl.cpp:233`).
-            // The iterator, its scores and the reference's `threshold_` are all
-            // `f32`, so the bar is rounded to `f32` **once** and that same value
-            // is what the final filter uses. Two bars for one query make
-            // `block_max` decide the answer: `threshold=0.99999999` rounds to
-            // `1.0`, so a document scoring exactly `1.0` clears the pruning bar
-            // and was then dropped by the `f64` comparison, while
-            // `block_max=false` - which applies only that comparison - kept it.
-            let threshold_f32 = threshold.map(|t| t as f32);
-            if let Some(t) = threshold_f32 {
-                iterator = iterator.with_threshold(t);
-            }
-            if naive_scan {
-                iterator = iterator.with_naive();
-            }
-            let hits = iterator.run_bounded()?;
-            materialization::reserve_elements::<(usize, f64)>(hits.len())?;
-            let scored: Vec<(usize, f64)> = hits
-                .into_iter()
-                .map(|(seq, score)| (seq as usize, score))
-                .filter(|(_, score)| threshold_f32.map(|t| *score > f64::from(t)).unwrap_or(true))
-                .collect();
-            // For plain OR terms this path is the whole answer: an empty result
-            // is empty, and falling through would redo the same work on the
-            // generic posting path.
-            if scored.is_empty() {
-                return Ok((Vec::new(), hidden.to_vec()));
-            }
-            {
-                materialization::reserve_elements::<u64>(scored.len())?;
-                materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
-                let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
-                let read_cols = search_output_columns(columns, &schema);
-                let mut by_id: HashMap<usize, Vec<Value>> = self
-                    .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
-                    .into_iter()
-                    .collect();
-                {
-                    // A hit whose row cannot be resolved ate a top-n slot: the
-                    // postings name an id no block owns (a retired id left in a
-                    // chunk, a cache of a layout the merge moved). The query
-                    // answers short without saying why, so print what would let
-                    // a run be read back (`INF_FT_TRACE`).
-                    let key = index_key(table, &schema[field_specs[0].0]);
-                    if by_id.len() < wanted.len() && ft_trace_enabled(&key) {
-                        let missing: Vec<u64> = wanted
-                            .iter()
-                            .copied()
-                            .filter(|id| !by_id.contains_key(&(*id as usize)))
-                            .collect();
-                        let (segs, built, min_ts, epoch) = {
-                            // `text_built` is keyed by the record's id, not by the
-                            // column: resolve the same record `MATCH` used above.
-                            let index_id = self
-                                .fulltext_record(table, &schema[field_specs[0].0])
-                                .map(|(id, _)| id);
-                            let tables = self.tables.lock().unwrap();
-                            match tables.get(&self.table_key(table)) {
-                                Some(entry) => (
-                                    entry.segments.keys().copied().collect::<Vec<_>>(),
-                                    index_id.and_then(|id| entry.text_built.get(&id)).copied(),
-                                    entry.text_min_ts,
-                                    entry.text_epoch,
-                                ),
-                                None => (Vec::new(), None, 0, 0),
-                            }
-                        };
-                        common::log_warn!(
-                            "[FT] {key} MATCH unfetchable: topn={} missing={missing:?} read_ts={} epoch={epoch} min_ts={min_ts} built={built:?} live={segs:?}",
-                            wanted.len(),
-                            crate::read_ts()
-                        );
-                    }
-                }
-                let mut out = Vec::new();
-                for (seq, score) in scored {
-                    let Some(row) = by_id.remove(&seq) else {
-                        continue;
-                    };
-                    materialization::reserve_row(&row)?;
-                    materialization::reserve_elements::<Value>(columns.len())?;
-                    let mut row = Self::project_search_row(row, columns, &schema);
-                    Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
-                    out.push(row);
-                }
-                // An empty tree result is the answer: falling through to the
-                // plain-term path would answer a different question.
-                return Ok((out, hidden.to_vec()));
-            }
+        let min_should = compute_min_should(
+            spec.require_all,
+            runtime.msm_spec.as_deref(),
+            units.len(),
+            terms.len(),
+        );
+        // `rank_features`: the scoring paths add the per-document bonus.
+        let rank_features = self.parse_rank_features(table, schema, &spec.params)?;
+        Ok(Some(ParsedTextUnits {
+            tokenizer,
+            field_specs,
+            units,
+            min_should,
+            rank_features,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_text_tree_path(
+        &self,
+        table: &str,
+        schema: &[String],
+        m: &MatchClause,
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
+        spec: &TextSearchSpec,
+        columns: &[String],
+        runtime: &TextSearchRuntime,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        // `similarity=boolean` has no definition on the tree path, so it stays
+        // an error instead of being silently dropped.
+        if runtime.boolean {
+            return Err(Error::Invalid(
+                "similarity=boolean is not supported with the query-string grammar \
+                 (a AND b / a OR b / column:term)"
+                    .into(),
+            ));
         }
-        // Everything below runs off the inverted index. The postings give the
-        // candidate documents, each document's term frequency per field, the
-        // corpus statistics (`n_docs`, average field length, df) and - through
-        // the position lists - the phrase frequencies, so a multi-word or
-        // phrase query never re-tokenises a row. A row is read only when the
-        // query needs a value from it: a filter, or `rank_features`.
-        let query_terms: Vec<String> = {
-            let mut out: Vec<String> = Vec::new();
-            for (_, unit, _, _) in &units {
-                for term in unit {
-                    if !out.contains(term) {
-                        out.push(term.clone());
-                    }
-                }
-            }
-            out
-        };
-        // Deleted rows keep contributing to the corpus statistics (as the
-        // reference's segments do until compaction) but never rank.
+        let rank_features = self.parse_rank_features(table, schema, &spec.params)?;
+        // The predicate / `filter=` / `IN (…)` narrow the candidates before the
+        // tree ranks and truncates, exactly like the WAND path.
         let dead = self.tombstone_set(table)?;
-        // The filters are evaluated once, into the row list the cursors seek
-        // with; only `rank_features` still needs a row per candidate.
-        //
-        // This is the **only** `await` left in this function, and it has to
-        // happen here: the index read guards taken below are `RwLockReadGuard`s,
-        // which are not `Send`, so holding one across an `.await` would make the
-        // whole future non-`Send` and a SELECT could not run on a runtime
-        // worker.
-        let filter = self
-            .allowed_rows(table, pred, in_filter.as_ref(), opt_filter.as_ref(), &dead)
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
             .await?;
-        // Streaming scoring: one merge cursor per (field, query term). A
-        // cursor walks its term's postings in document order and serves the
-        // positions of the document it is parked on, so neither the posting
-        // lists nor a per-document position map is ever materialised.
+        use crate::invertedindex::search::query_builder::OperatorOption;
+        let operator = if spec.require_all {
+            OperatorOption::And
+        } else if spec.has_operator_opt {
+            OperatorOption::Or
+        } else {
+            OperatorOption::InfinitySyntax
+        };
+        let hits = self
+            .search_text_query_tree(TextQueryArgs {
+                table,
+                columns: &m.column,
+                query: &spec.query,
+                topn: runtime.topn,
+                delta_term: spec.delta_term,
+                delta_phrase: spec.delta_phrase,
+                threshold: spec.threshold,
+                bm25: (spec.bm25_k1, spec.bm25_b),
+                allowed: allowed.as_ref(),
+                minimum_should_match: runtime.msm_spec.as_deref(),
+                rank_features: &rank_features,
+                operator,
+                naive_scan: runtime.naive_scan,
+            })
+            .await?;
+        let Some(hits) = hits else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.text_query_tree_result(table, schema, columns, hits)?,
+        ))
+    }
+
+    fn text_query_tree_result(
+        &self,
+        table: &str,
+        schema: &[String],
+        columns: &[String],
+        hits: Vec<(u64, f64)>,
+    ) -> Result<Vec<Vec<Value>>> {
+        materialization::reserve_elements::<u64>(hits.len())?;
+        materialization::reserve_elements::<(usize, Vec<Value>)>(hits.len())?;
+        let wanted: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
+        let read_cols = search_output_columns(columns, schema);
+        let mut by_id: HashMap<usize, Vec<Value>> = self
+            .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
+            .into_iter()
+            .collect();
+        let mut out = Vec::new();
+        for (seq, score) in hits {
+            let Some(row) = by_id.remove(&(seq as usize)) else {
+                continue;
+            };
+            materialization::reserve_row(&row)?;
+            materialization::reserve_elements::<Value>(columns.len())?;
+            let mut row = Self::project_search_row(row, columns, schema);
+            Self::layout_search_row(&mut row, columns, seq as usize, score, 0.0, true);
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    async fn load_field_text_indexes(
+        &self,
+        table: &str,
+        schema: &[String],
+        field_specs: &[(usize, f64, TextTokenizer)],
+    ) -> Result<Vec<(f64, SharedTextIndex)>> {
         let mut indexes = Vec::with_capacity(field_specs.len());
-        for (ci, boost, _) in &field_specs {
+        for (ci, boost, _) in field_specs {
             let name = schema[*ci].clone();
-            // Read the cache: a query does not build an index (see
-            // `cached_text_index_for`).
+            // Read the cache: a query does not build an index.
             indexes.push((*boost, self.cached_text_index_for(table, &name).await?));
         }
-        let rank_scores = self
-            .rank_feature_scores(table, &schema, &rank_features)
+        Ok(indexes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_text_wand_search(
+        &self,
+        table: &str,
+        schema: &[String],
+        columns: &[String],
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
+        spec: &TextSearchSpec,
+        runtime: &TextSearchRuntime,
+        parsed: &ParsedTextUnits,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        if !wand_search_eligible(parsed) {
+            return Ok(None);
+        }
+        // The one `await` of this branch, taken **before** any index guard: the
+        // guards below are `RwLockReadGuard`s (not `Send`), so an `.await` after
+        // them would make this future non-`Send`.
+        let dead = self.tombstone_set(table)?;
+        let filter = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
+        let indexes = self
+            .load_field_text_indexes(table, schema, &parsed.field_specs)
             .await?;
         let held =
             super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
                 .await;
-        let mut field_texts: Vec<&TextIndex> = Vec::with_capacity(indexes.len());
-        let mut field_cursors: Vec<Vec<MergeCursor<'_>>> = Vec::with_capacity(indexes.len());
-        let mut field_stats: Vec<(usize, f64)> = Vec::with_capacity(indexes.len());
-        let mut dfs: Vec<Vec<usize>> = Vec::with_capacity(indexes.len());
-        for (_, index) in &indexes {
-            let text = held.get(index);
-            let cursors: Vec<MergeCursor<'_>> =
-                query_terms.iter().map(|t| text.term_cursor(t)).collect();
-            let n = text.total_docs();
-            let avg = if n == 0 {
-                1.0
-            } else {
-                let a = text.corpus_len() as f64 / n as f64;
-                if a <= 0.0 {
-                    1.0
-                } else {
-                    a
+        let fields: Vec<WandField<'_>> = indexes
+            .iter()
+            .map(|(boost, index)| {
+                let text = held.get(index);
+                WandField {
+                    n_docs: text.total_docs(),
+                    total_len: text.corpus_len(),
+                    units: wand_units_for_field(
+                        text,
+                        *boost,
+                        &parsed.units,
+                        runtime.boolean,
+                        spec.delta_phrase,
+                    ),
                 }
+            })
+            .collect();
+        let wand_min_should = compute_wand_min_should(
+            spec.require_all,
+            parsed.min_should,
+            &parsed.units,
+            runtime.boolean,
+        );
+        let mode = if runtime.boolean {
+            wand::WandMode::Boolean
+        } else {
+            wand::WandMode::Bm25
+        };
+        let scored = run_wand_engine(
+            fields,
+            runtime.topn,
+            &dead,
+            spec.delta_term,
+            wand_min_should,
+            mode,
+            filter.as_ref(),
+            spec.bm25_k1,
+            spec.bm25_b,
+            spec.threshold,
+            runtime.naive_scan,
+        )?;
+        // For plain OR terms this path is the whole answer: an empty result is
+        // empty, and falling through would redo the same work.
+        if scored.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(Some(self.materialize_wand_rows(
+            table,
+            schema,
+            columns,
+            parsed.field_specs[0].0,
+            scored,
+        )?))
+    }
+
+    fn materialize_wand_rows(
+        &self,
+        table: &str,
+        schema: &[String],
+        columns: &[String],
+        first_field_col: usize,
+        scored: Vec<(usize, f64)>,
+    ) -> Result<Vec<Vec<Value>>> {
+        materialization::reserve_elements::<u64>(scored.len())?;
+        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
+        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
+        let read_cols = search_output_columns(columns, schema);
+        let mut by_id: HashMap<usize, Vec<Value>> = self
+            .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
+            .into_iter()
+            .collect();
+        self.trace_unfetchable_text_hits(table, schema, first_field_col, &wanted, &by_id);
+        let mut out = Vec::new();
+        for (seq, score) in scored {
+            let Some(row) = by_id.remove(&seq) else {
+                continue;
             };
-            dfs.push(cursors.iter().map(|c| c.df()).collect());
-            field_cursors.push(cursors);
-            field_stats.push((n, avg));
-            field_texts.push(text);
+            materialization::reserve_row(&row)?;
+            materialization::reserve_elements::<Value>(columns.len())?;
+            let mut row = Self::project_search_row(row, columns, schema);
+            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
+            out.push(row);
         }
-        let n_docs = field_stats.first().map(|(n, _)| *n).unwrap_or(1).max(1);
-        let avg_lens: Vec<f64> = field_stats.iter().map(|(_, a)| *a).collect();
-        // A `keyword`/`whitespace` field scores constantly: one field-boost
-        // point per matching document (not per query term).
-        let keyword_field = tokenizer.keyword();
-        let mut scored: Vec<(usize, f64)> = Vec::new();
-        // Reused per document: each phrase unit's terms' positions.
-        let mut phrase_positions: Vec<Vec<u32>> = Vec::new();
-        loop {
-            let mut doc: Option<u64> = None;
-            for field in field_cursors.iter_mut() {
-                for cursor in field.iter_mut() {
-                    if let Some(d) = cursor.doc() {
-                        doc = Some(doc.map_or(d, |best: u64| best.min(d)));
-                    }
-                }
-            }
-            let Some(doc) = doc else { break };
-            // A row the filter rejects can never be scored: push every cursor
-            // past it instead of fetching and evaluating it one at a time.
-            if let Some(filter) = filter.as_ref() {
-                if !filter.contains(doc) {
-                    let Some(next) = filter.next_ge(doc + 1) else {
-                        break;
-                    };
-                    for field in field_cursors.iter_mut() {
-                        for cursor in field.iter_mut() {
-                            if cursor.doc().is_some_and(|d| d < next) {
-                                cursor.advance(next);
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            if !dead.contains(doc) {
-                // `rank_features=<col>^<tag>^<weight>` adds `weight_of_tag * weight`,
-                // where `weight_of_tag` is the posting's doc payload decoded with
-                // `SmallFloat::UInt16ToFloat122`.
-                let rank_bonus = rank_scores.bonus(doc);
-                // `similarity=boolean` scores each field on its own: a
-                // `keyword`/`whitespace` field contributes its boost once, a
-                // standard field one boost per matching term.
-                if boolean {
-                    let (mut bhits, mut bscore) = (0usize, 0.0f64);
-                    for (f, (_, boost, d)) in field_specs.iter().enumerate() {
-                        let mut matched = 0usize;
-                        for cursor in field_cursors[f].iter_mut() {
-                            if cursor.doc() == Some(doc) {
-                                matched += 1;
-                            }
-                        }
-                        if matched > 0 {
-                            bhits += matched;
-                            bscore += boost * if d.keyword() { 1.0 } else { matched as f64 };
-                        }
-                    }
-                    let bscore = bscore + rank_bonus;
-                    if bhits >= min_should
-                        && bhits > 0
-                        && threshold.map(|t| bscore > t).unwrap_or(true)
-                    {
-                        materialization::reserve_elements::<(usize, f64)>(1)?;
-                        scored.push((doc as usize, bscore));
-                    }
-                } else {
-                    // `float sum_score` in the reference
-                    // (`blockmax_wand_iterator_impl.cpp:402`).
-                    let mut score = 0.0f32;
-                    // Units matched in *any* field, for `minimum_should_match`.
-                    let mut unit_hits = vec![false; units.len()];
-                    for (f, (_, boost, _)) in field_specs.iter().enumerate() {
-                        let boost = *boost as f32;
-                        let len = field_texts[f].doc_len_opt(doc).unwrap_or(0) as f32;
-                        let avg_len = avg_lens[f] as f32;
-                        let idf_of = |ti: usize| -> f32 {
-                            let df = dfs[f].get(ti).copied().unwrap_or(0).max(1) as f32;
-                            let ratio = ((n_docs as f32 - df) + 0.5) / (df + 0.5);
-                            (1.0f64 + f64::from(ratio)).ln() as f32
-                        };
-                        let bm25_k1 = bm25_k1 as f32;
-                        let bm25_b = bm25_b as f32;
-                        let delta_term = delta_term as f32;
-                        let delta_phrase = delta_phrase as f32;
-                        let cursors = &mut field_cursors[f];
-                        let tf_of =
-                            |cursors: &mut Vec<MergeCursor<'_>>, ti: usize| -> Option<u32> {
-                                let c = cursors.get_mut(ti)?;
-                                (c.doc() == Some(doc)).then(|| c.tf())
-                            };
-                        if keyword_field {
-                            let mut any = false;
-                            for (ui, (_, unit, _, _)) in units.iter().enumerate() {
-                                let hit = unit.iter().any(|t| {
-                                    query_terms
-                                        .iter()
-                                        .position(|q| q == t)
-                                        .is_some_and(|ti| tf_of(cursors, ti).is_some())
-                                });
-                                if hit {
-                                    unit_hits[ui] = true;
-                                    any = true;
-                                }
-                            }
-                            if any {
-                                score += boost;
-                            }
-                            continue;
-                        }
-                        for (ui, (phrase, unit, uboost, slop)) in units.iter().enumerate() {
-                            let uboost = *uboost;
-                            if (*phrase || require_all) && unit.len() > 1 {
-                                // A phrase scores like one term whose `tf` is the phrase
-                                // frequency and whose `idf` is the sum over its terms
-                                // (Lucene `PhraseWeight`); the frequency comes from the
-                                // index's position lists, not from the row's text.
-                                if phrase_positions.len() < unit.len() {
-                                    phrase_positions.resize(unit.len(), Vec::new());
-                                }
-                                for (k, term) in unit.iter().enumerate() {
-                                    phrase_positions[k].clear();
-                                    let Some(ti) = query_terms.iter().position(|q| q == term)
-                                    else {
-                                        continue;
-                                    };
-                                    let Some(cursor) = cursors.get_mut(ti) else {
-                                        continue;
-                                    };
-                                    if cursor.doc() == Some(doc) {
-                                        materialization::reserve_elements::<u32>(
-                                            (cursor.tf() as usize).saturating_mul(2),
-                                        )?;
-                                        phrase_positions[k].extend_from_slice(cursor.positions());
-                                    }
-                                }
-                                // `"a b"~N`: a sloppy phrase scores with the
-                                // fractional frequency the reference's
-                                // `GetSloppyPhraseMatchData` produces.
-                                let freq: f32 = if *slop == 0 {
-                                    phrase_freq_lists(&phrase_positions[..unit.len()], unit.len())
-                                        as f32
-                                } else {
-                                    phrase_freq_lists_sloppy(
-                                        &phrase_positions[..unit.len()],
-                                        unit.len(),
-                                        *slop,
-                                    )
-                                };
-                                if freq <= 0.0 {
-                                    continue;
-                                }
-                                unit_hits[ui] = true;
-                                // `PhraseDocIterator::InitBM25Info` sums the
-                                // terms' idf in `float`
-                                // (`phrase_doc_iterator_impl.cpp:48`).
-                                let idf_sum: f32 = unit
-                                    .iter()
-                                    .map(|t| {
-                                        let ti = query_terms
-                                            .iter()
-                                            .position(|q| q == t)
-                                            .unwrap_or(usize::MAX);
-                                        if ti == usize::MAX {
-                                            0.0
-                                        } else {
-                                            idf_of(ti)
-                                        }
-                                    })
-                                    .sum();
-                                let norm = (bm25_k1 + 1.0) * freq
-                                    / (freq + bm25_k1 * (1.0 - bm25_b + bm25_b * len / avg_len));
-                                score += idf_sum * (norm + delta_phrase) * (boost * uboost as f32);
-                                continue;
-                            }
-                            for term in unit {
-                                let Some(ti) = query_terms.iter().position(|q| q == term) else {
-                                    continue;
-                                };
-                                let Some(tf) = tf_of(cursors, ti) else {
-                                    continue;
-                                };
-                                unit_hits[ui] = true;
-                                let idf = idf_of(ti);
-                                let tf = tf as f32;
-                                let norm = (bm25_k1 + 1.0) * tf
-                                    / (tf + bm25_k1 * (1.0 - bm25_b + bm25_b * len / avg_len));
-                                score += idf * (norm + delta_term) * (boost * uboost as f32);
-                            }
-                        }
-                    }
-                    let hits: usize = if require_all {
-                        // one count per required clause
-                        unit_hits.iter().filter(|m| **m).count()
-                    } else {
-                        units
-                            .iter()
-                            .zip(unit_hits.iter())
-                            .filter(|(_, m)| **m)
-                            .map(|((_, u, _, _), _)| u.len())
-                            .sum()
-                    };
-                    score += rank_bonus as f32;
-                    if hits >= min_should
-                        && hits > 0
-                        && threshold.map(|t| score > t as f32).unwrap_or(true)
-                    {
-                        materialization::reserve_elements::<(usize, f64)>(1)?;
-                        scored.push((doc as usize, f64::from(score)));
-                    }
-                }
-            }
-            // Every cursor parked on this document moves past it.
-            for field in field_cursors.iter_mut() {
-                for cursor in field.iter_mut() {
-                    if cursor.doc() == Some(doc) {
-                        cursor.advance(doc + 1);
-                    }
-                }
-            }
+        Ok(out)
+    }
+
+    fn trace_unfetchable_text_hits(
+        &self,
+        table: &str,
+        schema: &[String],
+        first_field_col: usize,
+        wanted: &[u64],
+        by_id: &HashMap<usize, Vec<Value>>,
+    ) {
+        // A hit whose row cannot be resolved ate a top-n slot: the postings name
+        // an id no block owns. The query answers short without saying why, so
+        // print what would let a run be read back (`INF_FT_TRACE`).
+        let key = index_key(table, &schema[first_field_col]);
+        if by_id.len() >= wanted.len() || !ft_trace_enabled(&key) {
+            return;
         }
+        let missing: Vec<u64> = wanted
+            .iter()
+            .copied()
+            .filter(|id| !by_id.contains_key(&(*id as usize)))
+            .collect();
+        let index_id = self
+            .fulltext_record(table, &schema[first_field_col])
+            .map(|(id, _)| id);
+        let (segs, built, min_ts, epoch) = {
+            let tables = self.tables.lock().unwrap();
+            match tables.get(&self.table_key(table)) {
+                Some(entry) => (
+                    entry.segments.keys().copied().collect::<Vec<_>>(),
+                    index_id.and_then(|id| entry.text_built.get(&id)).copied(),
+                    entry.text_min_ts,
+                    entry.text_epoch,
+                ),
+                None => (Vec::new(), None, 0, 0),
+            }
+        };
+        common::log_warn!(
+            "[FT] {key} MATCH unfetchable: topn={} missing={missing:?} read_ts={} epoch={epoch} min_ts={min_ts} built={built:?} live={segs:?}",
+            wanted.len(),
+            crate::read_ts()
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_text_stream(
+        &self,
+        table: &str,
+        schema: &[String],
+        columns: &[String],
+        pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
+        spec: &TextSearchSpec,
+        runtime: &TextSearchRuntime,
+        parsed: &ParsedTextUnits,
+    ) -> Result<Vec<Vec<Value>>> {
+        let query_terms = unique_query_terms(&parsed.units);
+        // Deleted rows keep contributing to the corpus statistics but never rank.
+        let dead = self.tombstone_set(table)?;
+        let filter = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
+        let indexes = self
+            .load_field_text_indexes(table, schema, &parsed.field_specs)
+            .await?;
+        let rank_scores = self
+            .rank_feature_scores(table, schema, &parsed.rank_features)
+            .await?;
+        let held =
+            super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
+                .await;
+        let mut fields: Vec<TextFieldStream<'_>> = indexes
+            .iter()
+            .map(|(_, index)| build_text_field_stream(held.get(index), &query_terms))
+            .collect();
+        let n_docs = fields.first().map(|f| f.n_docs).unwrap_or(1).max(1);
+        let mut scored = run_stream_loop(
+            &mut fields,
+            filter.as_ref(),
+            &dead,
+            &rank_scores,
+            StreamLoopParams {
+                field_specs: &parsed.field_specs,
+                units: &parsed.units,
+                query_terms: &query_terms,
+                boolean: runtime.boolean,
+                require_all: spec.require_all,
+                min_should: parsed.min_should,
+                keyword_field: parsed.tokenizer.keyword(),
+                bm25: (spec.bm25_k1, spec.bm25_b),
+                deltas: (spec.delta_term, spec.delta_phrase),
+                threshold: spec.threshold,
+                n_docs,
+            },
+        )?;
         scored.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
-        scored.truncate(topn);
+        scored.truncate(runtime.topn);
+        self.materialize_scored_text_rows(table, schema, columns, scored)
+    }
+
+    fn materialize_scored_text_rows(
+        &self,
+        table: &str,
+        schema: &[String],
+        columns: &[String],
+        scored: Vec<(usize, f64)>,
+    ) -> Result<Vec<Vec<Value>>> {
         materialization::reserve_elements::<u64>(scored.len())?;
         materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
         let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
-        let read_cols = search_output_columns(columns, &schema);
+        let read_cols = search_output_columns(columns, schema);
         let mut by_id: HashMap<usize, Vec<Value>> = self
             .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
             .into_iter()
@@ -12218,11 +12589,11 @@ impl Engine {
             let row = by_id.remove(&seq).unwrap_or_default();
             materialization::reserve_row(&row)?;
             materialization::reserve_elements::<Value>(columns.len())?;
-            let mut row = Self::project_search_row(row, columns, &schema);
+            let mut row = Self::project_search_row(row, columns, schema);
             Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
             out.push(row);
         }
-        Ok((out, hidden.to_vec()))
+        Ok(out)
     }
 
     /// `rank_features=<col>^<tag>^<weight>,…`: each document's `<col>` value is a
