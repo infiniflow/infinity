@@ -1075,13 +1075,6 @@ fn decimal_text(value: i128, scale: i64) -> String {
 }
 
 /// `fmt_num` of the insert path: whole numbers lose their `.0`.
-fn num_text(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value}")
-    }
-}
 
 /// `TensorType` / `MultiVectorType` rows as `[[..],[..]]`
 /// (`TensorType::Tensor2String`), which is what the insert path stores.
@@ -1105,7 +1098,10 @@ fn tensor_text(column: &BlockColumn, slot: u64, heap: &[u8]) -> Option<String> {
     let groups: Vec<String> = values
         .chunks(dim.max(1))
         .map(|chunk| {
-            let cells: Vec<String> = chunk.iter().map(|v| num_text(*v as f64)).collect();
+            let cells: Vec<String> = chunk
+                .iter()
+                .map(|v| common::float_fmt::fmt_num(*v as f64))
+                .collect();
             format!("[{}]", cells.join(","))
         })
         .collect();
@@ -1147,7 +1143,7 @@ fn sparse_text(column: &BlockColumn, slot: [u8; 16], heap: &[u8]) -> Option<Stri
             ) {
                 cells.push(format!("{index}:{value:.6}"));
             } else {
-                cells.push(format!("{index}:{}", num_text(value)));
+                cells.push(format!("{index}:{}", common::float_fmt::fmt_num(value)));
             }
         }
     }

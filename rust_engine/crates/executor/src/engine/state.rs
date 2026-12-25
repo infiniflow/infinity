@@ -275,6 +275,33 @@ pub(crate) fn array_leaf_depths(text: &str) -> Vec<usize> {
     depths
 }
 
+fn split_grouped(s: &str, braces: bool, clamp_depth: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        let opens = c == '[' || (braces && c == '{');
+        let closes = c == ']' || (braces && c == '}');
+        if opens {
+            depth += 1;
+            cur.push(c);
+        } else if closes {
+            if !clamp_depth || depth > 0 {
+                depth -= 1;
+            }
+            cur.push(c);
+        } else if c == ',' && depth == 0 {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// The elements of a brace array literal `{a,b,c}` (as `.slt` text), in order,
 /// or `None` when the value is not brace-delimited.
 pub(crate) fn brace_array_elems(cell: &str) -> Option<Vec<String>> {
@@ -285,29 +312,12 @@ pub(crate) fn brace_array_elems(cell: &str) -> Option<Vec<String>> {
     }
     // Nested arrays (`{{1,2},{3,4}}`) only split at depth 0; an unmatched
     // closing brace is literal text, not a depth change.
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut cur = String::new();
-    for c in inner.chars() {
-        match c {
-            '{' | '[' => {
-                depth += 1;
-                cur.push(c);
-            }
-            '}' | ']' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-                cur.push(c);
-            }
-            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    Some(out.iter().map(|s| s.trim().to_string()).collect())
+    Some(
+        split_grouped(inner, true, true)
+            .iter()
+            .map(|s| s.trim().to_string())
+            .collect(),
+    )
 }
 
 /// The innermost numeric groups of an array literal, in order, each as its list
@@ -3354,40 +3364,40 @@ impl<'a> Source<'a> {
                 let (max_tf, pct) = cur.block_max()?;
                 Some((last_row, max_tf, pct))
             }
-            Source::Mem { list, lens, at, .. } => {
-                // Blocks start at the list's head, 128 postings each, exactly the
-                // reference's `MAX_DOC_PER_RECORD` runs (`doc_list_encoder`).
-                let block = WAND_BLOCK;
-                let start = *at / block * block;
-                let end = (start + block).min(list.len());
-                let slice = list.get(start..end)?;
-                let mut max_tf = 0u32;
-                let mut best_pct = 0u16;
-                for (row, tf, _, _) in slice {
-                    max_tf = max_tf.max(*tf);
-                    let len = lens.get(row).copied().unwrap_or(1).max(1);
-                    let pct = (f64::from(*tf) / f64::from(len) * f64::from(u16::MAX)).ceil() as u16;
-                    best_pct = best_pct.max(pct.max(1));
-                }
-                Some((slice.last()?.0, max_tf, best_pct))
-            }
+            Source::Mem { list, lens, at, .. } => wand_block_bound(
+                list,
+                *at,
+                |e| e.0,
+                |e| e.1,
+                |e| lens.get(&e.0).copied().unwrap_or(1),
+            ),
             Source::Owned { list, at, .. } => {
-                let block = WAND_BLOCK;
-                let start = *at / block * block;
-                let end = (start + block).min(list.len());
-                let slice = list.get(start..end)?;
-                let mut max_tf = 0u32;
-                let mut best_pct = 0u16;
-                for (_, tf, len) in slice {
-                    max_tf = max_tf.max(*tf);
-                    let pct = (f64::from(*tf) / f64::from((*len).max(1)) * f64::from(u16::MAX))
-                        .ceil() as u16;
-                    best_pct = best_pct.max(pct.max(1));
-                }
-                Some((slice.last()?.0, max_tf, best_pct))
+                wand_block_bound(list, *at, |e| e.0, |e| e.1, |e| e.2)
             }
         }
     }
+}
+
+fn wand_block_bound<T>(
+    list: &[T],
+    at: usize,
+    row: impl Fn(&T) -> u64,
+    tf: impl Fn(&T) -> u32,
+    len: impl Fn(&T) -> u32,
+) -> Option<(u64, u32, u16)> {
+    let block = WAND_BLOCK;
+    let start = at / block * block;
+    let end = (start + block).min(list.len());
+    let slice = list.get(start..end)?;
+    let mut max_tf = 0u32;
+    let mut best_pct = 0u16;
+    for item in slice {
+        let tf = tf(item);
+        max_tf = max_tf.max(tf);
+        let pct = (f64::from(tf) / f64::from(len(item).max(1)) * f64::from(u16::MAX)).ceil() as u16;
+        best_pct = best_pct.max(pct.max(1));
+    }
+    Some((row(slice.last()?), max_tf, best_pct))
 }
 
 /// One term's postings across every source, merged ascending by row id with the
@@ -4783,23 +4793,33 @@ pub(crate) struct WandUnit<'a> {
 /// indexes over 250k wide rows; without a cap the postings alone reached ~20 GB.
 pub(crate) const TEXT_INDEX_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
-/// The in-memory budget of one column's inverted index, overridable for tests.
-///
-/// Past this budget the resident tail is spilled to a sorted run (the
-/// reference's `CommitOffline`) and indexing continues, so a chunk can be built
-/// from several runs - the **offline** dump (`OfflineDump`, multi-source merge)
-/// instead of the realtime one. 512 MiB is unreachable from a test, and the
-/// cross-engine gate has to drive that path on a few tens of thousands of rows,
-/// so it lowers the budget through the environment.
-pub(crate) fn text_index_budget_bytes() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("INFINITY_TEXT_INDEX_BUDGET_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(TEXT_INDEX_BUDGET_BYTES)
-    })
+macro_rules! env_cap_fn {
+    ($name:ident, $var:literal, $default:expr) => {
+        pub(crate) fn $name() -> usize {
+            static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *CAP.get_or_init(|| {
+                std::env::var($var)
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or($default)
+            })
+        }
+    };
 }
+
+// The in-memory budget of one column's inverted index, overridable for tests.
+//
+// Past this budget the resident tail is spilled to a sorted run (the
+// reference's `CommitOffline`) and indexing continues, so a chunk can be built
+// from several runs - the **offline** dump (`OfflineDump`, multi-source merge)
+// instead of the realtime one. 512 MiB is unreachable from a test, and the
+// cross-engine gate has to drive that path on a few tens of thousands of rows,
+// so it lowers the budget through the environment.
+env_cap_fn!(
+    text_index_budget_bytes,
+    "INFINITY_TEXT_INDEX_BUDGET_BYTES",
+    TEXT_INDEX_BUDGET_BYTES
+);
 
 /// The postings in the sealed segments and unsealed tail, with stale
 /// re-indexed rows removed.
@@ -5067,40 +5087,24 @@ pub(crate) struct MvTailEmvb {
 /// `residual_pq_subspace_bits = 8`.
 pub(crate) const EMVB_BUILD_THRESHOLD: usize = 32 * 256;
 
-/// The threshold, overridable for tests that need to exercise the build.
-pub(crate) fn emvb_build_threshold() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("INFINITY_EMVB_BUILD_THRESHOLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(EMVB_BUILD_THRESHOLD)
-    })
-}
+// The threshold, overridable for tests that need to exercise the build.
+env_cap_fn!(
+    emvb_build_threshold,
+    "INFINITY_EMVB_BUILD_THRESHOLD",
+    EMVB_BUILD_THRESHOLD
+);
 
-/// Heap a PLAID index may take before this port declines to build it.
-pub(crate) fn plaid_memory_budget() -> usize {
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("INFINITY_PLAID_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512 * 1024 * 1024)
-    })
-}
+// Heap a PLAID index may take before this port declines to build it.
+env_cap_fn!(
+    plaid_memory_budget,
+    "INFINITY_PLAID_MAX_BYTES",
+    512 * 1024 * 1024
+);
 
-/// Heap an SMVE (projection matrix + encoded documents + BMP) may occupy.
-/// Over budget the in-memory SMVE falls back to the exact scan instead of
-/// growing without bound.
-pub(crate) fn smve_memory_budget() -> usize {
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        std::env::var("INFINITY_SMVE_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1_000_000_000)
-    })
-}
+// Heap an SMVE (projection matrix + encoded documents + BMP) may occupy.
+// Over budget the in-memory SMVE falls back to the exact scan instead of
+// growing without bound.
+env_cap_fn!(smve_memory_budget, "INFINITY_SMVE_MAX_BYTES", 1_000_000_000);
 
 /// Effective SMVE heap cap: never more than a quarter of the cgroup memory
 /// ceiling when the container declares one, in addition to the explicit cap.
@@ -5727,7 +5731,7 @@ impl MultiVectorIndex {
                 // statement admits take part in the search.
                 materialization::reserve_elements::<u64>((index.doc_num() as usize).div_ceil(64))?;
                 let mask = self.plaid_filter_mask(index.doc_num() as usize, dead, allowed);
-                let result = search_plaid_one(
+                hits.extend(plaid_search_hits(
                     index,
                     &flat,
                     query.len(),
@@ -5737,24 +5741,15 @@ impl MultiVectorIndex {
                     has_exact,
                     plaid,
                     &mask,
-                )?;
-                materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
-                hits.extend(
-                    result
-                        .ids
-                        .iter()
-                        .zip(&result.scores)
-                        .filter_map(|(id, score)| {
-                            self.plaid_seqs.get(*id as usize).map(|seq| (*seq, *score))
-                        }),
-                );
+                    |id| self.plaid_seqs.get(id as usize).copied(),
+                )?);
             }
         }
         for chunk in &self.plaid_chunks {
             indexed = true;
             materialization::reserve_elements::<u64>(chunk.row_ids.len().div_ceil(64))?;
             let mask = plaid_mask_rows(&chunk.row_ids, dead, allowed);
-            let result = search_plaid_one(
+            hits.extend(plaid_search_hits(
                 &chunk.index,
                 &flat,
                 query.len(),
@@ -5764,17 +5759,8 @@ impl MultiVectorIndex {
                 has_exact,
                 plaid,
                 &mask,
-            )?;
-            materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
-            hits.extend(
-                result
-                    .ids
-                    .iter()
-                    .zip(&result.scores)
-                    .filter_map(|(id, score)| {
-                        chunk.row_ids.get(*id as usize).map(|seq| (*seq, *score))
-                    }),
-            );
+                |id| chunk.row_ids.get(id as usize).copied(),
+            )?);
         }
         if !indexed {
             return Ok(None);
@@ -6231,6 +6217,30 @@ fn search_plaid_one(
             n_full,
         ))
     }
+}
+
+fn plaid_search_hits(
+    index: &index::plaid::PlaidIndex,
+    flat: &[f32],
+    query_len: usize,
+    topn: usize,
+    n_doc: usize,
+    n_full: usize,
+    has_exact: bool,
+    plaid: &PlaidSearchOptions,
+    mask: &index::plaid::Bitmask,
+    resolve: impl Fn(u32) -> Option<u64>,
+) -> Result<Vec<(u64, f32)>> {
+    let result = search_plaid_one(
+        index, flat, query_len, topn, n_doc, n_full, has_exact, plaid, mask,
+    )?;
+    materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
+    Ok(result
+        .ids
+        .iter()
+        .zip(&result.scores)
+        .filter_map(|(id, score)| resolve(*id).map(|seq| (seq, *score)))
+        .collect())
 }
 
 fn sort_topk_hits(mut hits: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
@@ -11974,15 +11984,8 @@ pub(crate) fn decode_delimiter(v: &str) -> char {
 
 /// Shared with `expression`'s lazy embedding rendering so the two crates cannot
 /// drift on C++-compatible float formatting.
+pub(crate) use common::float_fmt::fmt_num;
 pub(crate) use common::{fmt_f32_cpp, fmt_f64_cpp};
-
-pub(crate) fn fmt_num(f: f64) -> String {
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{}", f as i64)
-    } else {
-        format!("{f}")
-    }
-}
 
 /// A positional integer argument (`SEARCH MATCH TEXT (col, query, <topn>, …)`).
 /// Only an integer literal counts: a string like `'10'` there is an option.
@@ -12238,27 +12241,7 @@ pub(crate) fn parse_bit_leaves(text: &str) -> Vec<Vec<f64>> {
 
 /// Splits `a,[b,c],d` on top-level commas (ignoring commas inside brackets).
 pub(crate) fn split_top_level(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut cur = String::new();
-    for c in s.chars() {
-        match c {
-            '[' => {
-                depth += 1;
-                cur.push(c);
-            }
-            ']' => {
-                depth -= 1;
-                cur.push(c);
-            }
-            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
+    split_grouped(s, false, false)
 }
 
 /// MaxSim: sum over query vectors of the best (max) dot against the doc vectors
@@ -13730,8 +13713,16 @@ fn vector_score_impl<T: ScoreFloat>(
         .zip(v)
         .map(|(a, b)| a.score_f64() * b.score_f64())
         .sum();
-    let nq: f64 = q.iter().map(|a| a.score_f64() * a.score_f64()).sum();
-    let nv: f64 = v.iter().map(|a| a.score_f64() * a.score_f64()).sum();
+    let nq: f64 = q
+        .iter()
+        .map(|a| a.score_f64() * a.score_f64())
+        .sum::<f64>()
+        .sqrt();
+    let nv: f64 = v
+        .iter()
+        .map(|a| a.score_f64() * a.score_f64())
+        .sum::<f64>()
+        .sqrt();
     match metric {
         "ip" => (dot, -dot),
         "cosine" => {

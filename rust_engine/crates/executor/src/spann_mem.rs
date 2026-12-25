@@ -900,6 +900,25 @@ pub(crate) struct SpannStatsSnapshot {
     pub build_progress: u64,
 }
 
+macro_rules! fetch_add_stat {
+    ($method:ident, $field:ident, $arg:ident) => {
+        pub(crate) fn $method(&self, $arg: u64) {
+            self.$field
+                .fetch_add($arg, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+}
+
+macro_rules! record_dead_rows {
+    ($method:ident, $field:ident) => {
+        pub(crate) fn $method(&self, dead_rows: u64) {
+            use std::sync::atomic::Ordering;
+            self.$field.fetch_add(1, Ordering::Relaxed);
+            self.dead_rows.store(dead_rows, Ordering::Relaxed);
+        }
+    };
+}
+
 impl SpannStats {
     pub(crate) fn record(&self, candidates: usize, beam: usize, budget: usize) {
         use std::sync::atomic::Ordering;
@@ -945,39 +964,19 @@ impl SpannStats {
         }
     }
 
-    /// A segment's tree was rewritten from the column (`superseded` non-empty).
-    pub(crate) fn record_rebuild(&self, dead_rows: u64) {
-        use std::sync::atomic::Ordering;
-        self.rebuilds.fetch_add(1, Ordering::Relaxed);
-        // A rebuild reclaims every dead row of the segment, so the gauge is the
-        // checkpoint's fresh count, not a subtraction from the old one.
-        self.dead_rows.store(dead_rows, Ordering::Relaxed);
-    }
-
-    /// One delta layer was published on top of a chain.
-    pub(crate) fn record_delta(&self, dead_rows: u64) {
-        use std::sync::atomic::Ordering;
-        self.deltas.fetch_add(1, Ordering::Relaxed);
-        self.dead_rows.store(dead_rows, Ordering::Relaxed);
-    }
-
-    /// The coverage/dangling check refused a layer.
+    // A segment's tree was rewritten from the column (`superseded` non-empty).
+    record_dead_rows!(record_rebuild, rebuilds);
+    // One delta layer was published on top of a chain.
+    record_dead_rows!(record_delta, deltas);
+    // The coverage/dangling check refused a layer.
     pub(crate) fn record_refused(&self) {
         self.refused
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-
-    /// Orphan chunk files reclaimed by cleanup.
-    pub(crate) fn record_orphans(&self, files: u64) {
-        self.orphans
-            .fetch_add(files, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Mapped bytes returned to the kernel.
-    pub(crate) fn record_released(&self, bytes: u64) {
-        self.released
-            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Orphan chunk files reclaimed by cleanup.
+    fetch_add_stat!(record_orphans, orphans, files);
+    // Mapped bytes returned to the kernel.
+    fetch_add_stat!(record_released, released, bytes);
 
     /// `permille` of the running build; `0` clears it (build finished or never
     /// started).
@@ -1069,6 +1068,23 @@ pub(crate) fn candidate_budget(topn: usize, beam: usize, multiplier: usize) -> u
     // return a short top-k. The floor wins.
     let ceiling = MAX_RERANK_CANDIDATES.max(results);
     (results + extra).clamp(results, ceiling)
+}
+
+macro_rules! clamped_context_accessors {
+    ($field:ident, $get:ident, $set:ident) => {
+        pub(crate) fn $get(&self) -> usize {
+            self.context
+                .$field
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(1)
+        }
+
+        pub fn $set(&self, value: usize) {
+            self.context
+                .$field
+                .store(value.max(1), std::sync::atomic::Ordering::Relaxed);
+        }
+    };
 }
 
 impl crate::Engine {
@@ -1234,37 +1250,20 @@ impl crate::Engine {
         total
     }
 
-    /// `max_open_chunks_per_index` (§18): the live-chunk count that makes an
-    /// optimize pass fold a segment's chunks into one.
-    pub(crate) fn max_open_chunks_per_index(&self) -> usize {
-        self.context
-            .max_open_chunks_per_index
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    pub fn set_max_open_chunks_per_index(&self, chunks: usize) {
-        self.context
-            .max_open_chunks_per_index
-            .store(chunks.max(1), std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Rows a PLAID mirror chunk accumulates before a dump starts a new file
-    /// (`chunk_target_rows`): the tail-absorption target.
-    pub(crate) fn plaid_chunk_target_rows(&self) -> usize {
-        self.context
-            .plaid_chunk_target_rows
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    /// Sets the PLAID chunk target for this engine (tests force a second chunk
-    /// out of a small table; a deployment tunes how many files a mirror keeps).
-    pub fn set_plaid_chunk_target_rows(&self, rows: usize) {
-        self.context
-            .plaid_chunk_target_rows
-            .store(rows.max(1), std::sync::atomic::Ordering::Relaxed);
-    }
+    // `max_open_chunks_per_index` (§18): the live-chunk count that makes an
+    // optimize pass fold a segment's chunks into one.
+    clamped_context_accessors!(
+        max_open_chunks_per_index,
+        max_open_chunks_per_index,
+        set_max_open_chunks_per_index
+    );
+    // Rows a PLAID mirror chunk accumulates before a dump starts a new file
+    // (`chunk_target_rows`): the tail-absorption target.
+    clamped_context_accessors!(
+        plaid_chunk_target_rows,
+        plaid_chunk_target_rows,
+        set_plaid_chunk_target_rows
+    );
 
     /// The directory a segment's spann chunk is written to
     /// (`idx_{index_id}/seg_{segment}` - the same layout HNSW uses).
@@ -1274,15 +1273,7 @@ impl crate::Engine {
         index_name: &str,
         segment: u32,
     ) -> Option<std::path::PathBuf> {
-        let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
-        let index_id = self.index_position(&table, index_name).ok()?;
-        let db_id = self.database_id_of(&table);
-        Some(
-            self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join(format!("idx_{index_id}/seg_{segment}")),
-        )
+        self.index_mirror_segment_dir(table, index_name, segment)
     }
 
     /// The `SHOW INDEX` telemetry for one spann index (§16.4), appended to the

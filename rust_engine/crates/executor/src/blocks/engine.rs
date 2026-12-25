@@ -12041,16 +12041,26 @@ impl Engine {
         Ok(())
     }
 
-    /// The directory holding `table`'s HNSW mirror, if the table exists.
-    pub(crate) fn hnsw_dir(&self, table: &str, index_name: &str) -> Option<PathBuf> {
+    /// The directory of one segment of an index mirror.
+    pub(crate) fn index_mirror_segment_dir(
+        &self,
+        table: &str,
+        index_name: &str,
+        segment: u32,
+    ) -> Option<PathBuf> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
         let index_id = self.index_position(&table, index_name).ok()?;
         let db_id = self.database_id_of(&table);
-        Some(
-            self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}/idx_{index_id}/seg_0", meta.id)),
-        )
+        Some(self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
+            meta.id
+        )))
+    }
+
+    /// The directory holding `table`'s HNSW mirror, if the table exists.
+    pub(crate) fn hnsw_dir(&self, table: &str, index_name: &str) -> Option<PathBuf> {
+        self.index_mirror_segment_dir(table, index_name, 0)
     }
 
     /// The chunk ids of one segment index that an optimize deprecated and

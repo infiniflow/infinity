@@ -121,3 +121,12 @@ fn fmt_cpp_float<T: std::fmt::Display>(sci: &str, negative: bool, value: T) -> S
 #[cfg(test)]
 #[path = "float_fmt_tests_ut.rs"]
 mod tests;
+
+/// A double rendered as an integer when it is one, else via `Display`.
+pub fn fmt_num(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{}", f as i64)
+    } else {
+        format!("{f}")
+    }
+}
