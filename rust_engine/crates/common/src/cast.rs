@@ -177,13 +177,18 @@ pub fn integer_try_cast_to_varlen<S: IntSource>(source: S) -> Result<String, Num
 
 const VARCHAR_INLINE_LEN: usize = 13;
 
-/// C++ `BindIntegerCast<SourceType>`.
-pub fn bind_integer_cast(source: LogicalType, target: LogicalType) -> Result<CastOp, CastError> {
+fn reject_same_type(source: LogicalType, target: LogicalType) -> Result<(), CastError> {
     if source == target {
         return Err(CastError::Unrecoverable(
             "Can't cast from the same type".into(),
         ));
     }
+    Ok(())
+}
+
+/// C++ `BindIntegerCast<SourceType>`.
+pub fn bind_integer_cast(source: LogicalType, target: LogicalType) -> Result<CastOp, CastError> {
+    reject_same_type(source, target)?;
     match target {
         LogicalType::TinyInt
         | LogicalType::SmallInt
@@ -346,11 +351,7 @@ pub fn float_try_cast_to_varlen<S: FloatSource>(source: S) -> String {
 
 /// C++ `BindFloatCast<SourceType>`.
 pub fn bind_float_cast(source: LogicalType, target: LogicalType) -> Result<CastOp, CastError> {
-    if source == target {
-        return Err(CastError::Unrecoverable(
-            "Can't cast from the same type".into(),
-        ));
-    }
+    reject_same_type(source, target)?;
     match target {
         LogicalType::TinyInt
         | LogicalType::SmallInt
@@ -459,57 +460,42 @@ impl VarcharTarget for bool {
     }
 }
 
-macro_rules! varchar_int_target {
-    ($ty:ty) => {
-        impl VarcharTarget for $ty {
-            fn parse_varchar(text: &str) -> Option<Self> {
-                text.parse::<$ty>().ok()
+macro_rules! varchar_number_target {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl VarcharTarget for $ty {
+                fn parse_varchar(text: &str) -> Option<Self> {
+                    text.parse::<$ty>().ok()
+                }
             }
-        }
+        )+
     };
 }
-varchar_int_target!(i8);
-varchar_int_target!(i16);
-varchar_int_target!(i32);
-varchar_int_target!(i64);
-
-macro_rules! varchar_float_target {
-    ($ty:ty) => {
-        impl VarcharTarget for $ty {
-            fn parse_varchar(text: &str) -> Option<Self> {
-                text.parse::<$ty>().ok()
-            }
-        }
-    };
-}
-varchar_float_target!(f32);
-varchar_float_target!(f64);
+varchar_number_target!(i8, i16, i32, i64, f32, f64);
 
 /// C++ `TryCastVarchar::Run` (also used by `TryCastVarcharVector`).
 pub fn varchar_try_cast<T: VarcharTarget>(text: &str) -> Option<T> {
     T::parse_varchar(text)
 }
 
+fn embedding_cast_info(
+    value: &DataType,
+    source: &DataType,
+    target: &DataType,
+) -> Result<crate::types::EmbeddingInfo, CastError> {
+    match (value.ty(), value.info()) {
+        (LogicalType::Embedding(_), Some(TypeInfo::Embedding(info))) => Ok(info),
+        _ => Err(CastError::Recoverable(format!(
+            "Attempt to cast from {} to {}",
+            source, target
+        ))),
+    }
+}
+
 /// C++ `BindEmbeddingCast`.
 pub fn bind_embedding_cast(source: &DataType, target: &DataType) -> Result<CastOp, CastError> {
-    let source_info = match (source.ty(), source.info()) {
-        (LogicalType::Embedding(_), Some(TypeInfo::Embedding(info))) => info,
-        _ => {
-            return Err(CastError::Recoverable(format!(
-                "Attempt to cast from {} to {}",
-                source, target
-            )))
-        }
-    };
-    let target_info = match (target.ty(), target.info()) {
-        (LogicalType::Embedding(_), Some(TypeInfo::Embedding(info))) => info,
-        _ => {
-            return Err(CastError::Recoverable(format!(
-                "Attempt to cast from {} to {}",
-                source, target
-            )))
-        }
-    };
+    let source_info = embedding_cast_info(source, source, target)?;
+    let target_info = embedding_cast_info(target, source, target)?;
     if source_info.dimension() != target_info.dimension() {
         return Err(CastError::Recoverable(format!(
             "Attempt to cast from {} to {}",

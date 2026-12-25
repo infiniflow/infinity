@@ -654,7 +654,7 @@ fn compute_min_should(
     if require_all {
         unit_count
     } else {
-        msm_spec.map_or(1, |spec| minimum_should_match(spec, term_count))
+        msm_spec.map_or(1, |spec| expression::minimum_should_match(spec, term_count))
     }
 }
 
@@ -2203,7 +2203,7 @@ fn field_query_is_boolean(params: &str) -> bool {
 
 fn field_query_min_should(params: &str, units_total: usize) -> usize {
     match_option(params, "minimum_should_match")
-        .map(|v| minimum_should_match(v, units_total))
+        .map(|v| expression::minimum_should_match(v, units_total))
         .unwrap_or(1)
 }
 
@@ -14494,7 +14494,7 @@ impl Engine {
             field_query_bm25_params(params)?;
         let total_terms = query_term_count(&tree);
         let min_should = match_option(params, "minimum_should_match")
-            .map(|v| minimum_should_match(v, total_terms))
+            .map(|v| expression::minimum_should_match(v, total_terms))
             .unwrap_or(0);
         let topn = parse_topn_param(params).unwrap_or(10);
         let dead = self.tombstone_set(table)?;
@@ -18374,22 +18374,14 @@ fn eval_filter_with_fulltext(
                 eval_filter_with_fulltext(a, row, row_id, resolved),
                 eval_filter_with_fulltext(b, row, row_id, resolved),
             );
-            match (x, y) {
-                (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-                _ => Value::Null,
-            }
+            expression::sql_and(x, y)
         }
         Expr::Or(a, b) => {
             let (x, y) = (
                 eval_filter_with_fulltext(a, row, row_id, resolved),
                 eval_filter_with_fulltext(b, row, row_id, resolved),
             );
-            match (x, y) {
-                (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-                _ => Value::Null,
-            }
+            expression::sql_or(x, y)
         }
         Expr::Not(a) => match eval_filter_with_fulltext(a, row, row_id, resolved) {
             Value::Bool(b) => Value::Bool(!b),

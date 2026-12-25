@@ -224,6 +224,19 @@ impl CmpOp {
             CmpOp::Ge => ">=",
         }
     }
+
+    /// Whether an [`std::cmp::Ordering`] satisfies `self` (the `Cmp` truth table).
+    pub fn matches(self, ord: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering;
+        match self {
+            CmpOp::Eq => ord == Ordering::Equal,
+            CmpOp::Ne => ord != Ordering::Equal,
+            CmpOp::Lt => ord == Ordering::Less,
+            CmpOp::Le => ord != Ordering::Greater,
+            CmpOp::Gt => ord == Ordering::Greater,
+            CmpOp::Ge => ord != Ordering::Less,
+        }
+    }
 }
 
 /// An aggregate function.

@@ -787,10 +787,9 @@ impl Catalog {
             let mut newest: HashMap<String, (u64, String)> = HashMap::new();
             for (k, v) in store.scan_prefix(prefix.as_bytes())? {
                 let key = String::from_utf8_lossy(&k).to_string();
-                let fields: Vec<&str> = key.split('|').collect();
-                if fields.len() != 6 {
+                let Some(fields) = crate::layout::split_index_key(&key) else {
                     continue;
-                }
+                };
                 let Ok(ts) = fields[5].parse::<u64>() else {
                     continue;
                 };

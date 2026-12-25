@@ -107,6 +107,29 @@ pub(crate) enum Num {
     I(i64),
 }
 
+fn sorted_block_runs(ids: &[u64]) -> Vec<(u32, u16, Vec<usize>)> {
+    let mut sorted: Vec<usize> = ids.iter().map(|id| *id as usize).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs = Vec::new();
+    let mut at = 0usize;
+    while at < sorted.len() {
+        let seq = sorted[at];
+        let segment = (seq >> 32) as u32;
+        let block_no = ((seq & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY) as u16;
+        let mut end = at + 1;
+        while end < sorted.len()
+            && (sorted[end] >> 32) as u32 == segment
+            && ((sorted[end] & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY) as u16 == block_no
+        {
+            end += 1;
+        }
+        runs.push((segment, block_no, sorted[at..end].to_vec()));
+        at = end;
+    }
+    runs
+}
+
 pub(crate) struct BlockCursor<'a> {
     pub(crate) engine: &'a Engine,
     /// Fully-qualified table name (`db.table`), the form the row keys use.
@@ -282,28 +305,11 @@ impl<'a> BlockCursor<'a> {
         wanted_cols: Option<&[usize]>,
         complete: &mut bool,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
-        let mut sorted: Vec<usize> = ids.iter().map(|id| *id as usize).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(sorted.len());
-        let mut at = 0usize;
-        while at < sorted.len() {
-            let seq = sorted[at];
-            let segment = (seq >> 32) as u32;
-            let block_no = ((seq & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY) as u16;
-            let mut end = at + 1;
-            while end < sorted.len()
-                && (sorted[end] >> 32) as u32 == segment
-                && ((sorted[end] & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY) as u16 == block_no
-            {
-                end += 1;
-            }
-            let run = &sorted[at..end];
-            at = end;
+        let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(ids.len());
+        for (segment, block_no, run) in sorted_block_runs(ids) {
             // The buffer is consulted once for the whole run, not per row.
             let live: std::collections::HashSet<usize> = run
-                .iter()
-                .copied()
+                .into_iter()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
             let mut pending = self.engine.buffered_rows_for(&self.table, &live)?;
@@ -869,27 +875,10 @@ impl<'a> BlockCursor<'a> {
         ids: &[u64],
         complete: &mut bool,
     ) -> Result<Vec<(usize, Vec<f32>)>> {
-        let mut sorted: Vec<usize> = ids.iter().map(|id| *id as usize).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut out: Vec<(usize, Vec<f32>)> = Vec::with_capacity(sorted.len());
-        let mut at = 0usize;
-        while at < sorted.len() {
-            let seq = sorted[at];
-            let segment = (seq >> 32) as u32;
-            let block_no = ((seq & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY) as u16;
-            let mut end = at + 1;
-            while end < sorted.len()
-                && (sorted[end] >> 32) as u32 == segment
-                && ((sorted[end] & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY) as u16 == block_no
-            {
-                end += 1;
-            }
-            let run = &sorted[at..end];
-            at = end;
+        let mut out: Vec<(usize, Vec<f32>)> = Vec::with_capacity(ids.len());
+        for (segment, block_no, run) in sorted_block_runs(ids) {
             let live: std::collections::HashSet<usize> = run
-                .iter()
-                .copied()
+                .into_iter()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
             let mut wanted = live;

@@ -33,7 +33,6 @@ use std::sync::Arc;
 
 use common::Result;
 use expression::Expr;
-use parser::CmpOp;
 
 use crate::column::{ColumnPruner, ColumnRemapper, LazyLoad};
 use crate::index_scan::{ApplyFastRoughFilter, IndexCatalog};
@@ -376,6 +375,9 @@ pub fn normalize(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
+#[cfg(test)]
+use parser::CmpOp;
+
 /// Evaluates a comparison of two literals to a constant boolean, if possible.
 fn const_bool(expr: &Expr) -> Option<bool> {
     let Expr::Cmp(a, op, b) = expr else {
@@ -385,15 +387,7 @@ fn const_bool(expr: &Expr) -> Option<bool> {
         return None;
     };
     let ord = x.partial_cmp_value(y)?;
-    use std::cmp::Ordering::*;
-    Some(match op {
-        CmpOp::Eq => ord == Equal,
-        CmpOp::Ne => ord != Equal,
-        CmpOp::Lt => ord == Less,
-        CmpOp::Le => ord != Greater,
-        CmpOp::Gt => ord == Greater,
-        CmpOp::Ge => ord != Less,
-    })
+    Some(op.matches(ord))
 }
 
 #[cfg(test)]

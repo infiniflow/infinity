@@ -29,15 +29,7 @@ use parser::CmpOp;
 
 /// Whether an [`std::cmp::Ordering`] satisfies `op` (the `Cmp` truth table).
 fn order_matches(ord: std::cmp::Ordering, op: CmpOp) -> bool {
-    use std::cmp::Ordering;
-    match op {
-        CmpOp::Eq => ord == Ordering::Equal,
-        CmpOp::Ne => ord != Ordering::Equal,
-        CmpOp::Lt => ord == Ordering::Less,
-        CmpOp::Le => ord != Ordering::Greater,
-        CmpOp::Gt => ord == Ordering::Greater,
-        CmpOp::Ge => ord != Ordering::Less,
-    }
+    op.matches(ord)
 }
 
 /// A validity bitmap: one bit per row, set means the cell is present.

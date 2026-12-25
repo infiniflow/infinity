@@ -302,7 +302,7 @@ pub(crate) fn flat_or_hits(
     let Ok(QueryNode::Or(leaves)) = tree.clone().optimize() else {
         return Ok(None);
     };
-    let minimum = super::state::minimum_should_match(msm, leaves.len());
+    let minimum = expression::minimum_should_match(msm, leaves.len());
     let mut groups = Vec::new();
     let mut positions = HashMap::new();
     for leaf in &leaves {

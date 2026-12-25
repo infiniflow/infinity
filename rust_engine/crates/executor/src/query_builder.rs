@@ -473,7 +473,7 @@ impl<'a> QueryBuilder<'a> {
         let minimum_should_match = context
             .minimum_should_match
             .as_deref()
-            .map(|spec| crate::engine::state::minimum_should_match(spec, optimized.leaf_count()))
+            .map(|spec| expression::minimum_should_match(spec, optimized.leaf_count()))
             .unwrap_or(0);
         let has_keyword = matches!(&optimized, QueryNode::Or(children) if children.iter().any(|c| matches!(c, QueryNode::Keyword { .. })));
         if minimum_should_match > 1 || (has_keyword && minimum_should_match == 1) {

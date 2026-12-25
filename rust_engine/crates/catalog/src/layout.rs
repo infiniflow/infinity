@@ -637,26 +637,16 @@ fn table_of(table: &str) -> &str {
 /// half-formed one.
 /// One field of a JSON object, for the nested `ivf_option` blob.
 fn json_field<'a>(parent: Option<&'a Json>, key: &str) -> Option<&'a Json> {
-    match parent? {
-        Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
+    value_format::field(parent?, key)
 }
 
 /// The name [`ivf_element_code`] reads back for a `plain_storage_data_type_`
 /// ordinal (`embedding_type.h:33`).
 fn ivf_element_name(code: i64) -> &'static str {
-    match code {
-        value_format::element::BIT => "bit",
-        value_format::element::INT8 => "int8",
-        value_format::element::INT16 => "int16",
-        value_format::element::INT32 => "int32",
-        value_format::element::INT64 => "int64",
-        value_format::element::FLOAT64 => "double",
-        value_format::element::UINT8 => "uint8",
-        value_format::element::FLOAT16 => "float16",
-        value_format::element::BFLOAT16 => "bfloat16",
-        _ => "float32",
+    if code == value_format::element::FLOAT32 {
+        "float32"
+    } else {
+        element_name(code).unwrap_or("float32")
     }
 }
 
@@ -2079,6 +2069,11 @@ pub fn read_table_indexes(
     read_indexes_with_prefix(store, prefix.as_bytes())
 }
 
+pub(crate) fn split_index_key(key: &str) -> Option<Vec<&str>> {
+    let fields: Vec<&str> = key.split('|').collect();
+    (fields.len() == 6).then_some(fields)
+}
+
 fn read_indexes_with_prefix(store: &dyn MetaStore, prefix: &[u8]) -> Result<Vec<IndexDefValue>> {
     // `catalog|idx|{db}|{tbl}|{name}|{ts}` -> `(ts, id)`, newest per name.
     let mut newest: std::collections::HashMap<(String, String, String), (u64, String)> =
@@ -2087,10 +2082,9 @@ fn read_indexes_with_prefix(store: &dyn MetaStore, prefix: &[u8]) -> Result<Vec<
         let key = String::from_utf8_lossy(&k).to_string();
         // Six fields: the value is the numeric index id that locates the
         // `index_base` tag.
-        let fields: Vec<&str> = key.split('|').collect();
-        if fields.len() != 6 {
+        let Some(fields) = split_index_key(&key) else {
             continue;
-        }
+        };
         let Ok(ts) = fields[5].parse::<u64>() else {
             continue;
         };
@@ -3309,6 +3303,23 @@ impl ChunkInfo {
 /// chunk info)])`.
 pub type SegmentIndex = (u32, Vec<(u64, ChunkInfo)>);
 
+fn scan_numeric_suffixes<T: std::str::FromStr + Ord>(
+    store: &dyn MetaStore,
+    prefix: &str,
+) -> Result<Vec<T>> {
+    let mut ids: Vec<T> = Vec::new();
+    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
+        let text = String::from_utf8_lossy(&key);
+        if let Some(suffix) = text.strip_prefix(prefix) {
+            if let Ok(id) = suffix.parse::<T>() {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 fn segment_ids_for_index(
     store: &dyn MetaStore,
     db_id: &str,
@@ -3316,17 +3327,7 @@ fn segment_ids_for_index(
     index_id: &str,
 ) -> Result<Vec<u32>> {
     let prefix = format!("idx_seg|{db_id}|{table_id}|{index_id}|");
-    let mut ids: Vec<u32> = Vec::new();
-    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
-        let text = String::from_utf8_lossy(&key);
-        if let Some(suffix) = text.strip_prefix(&prefix) {
-            if let Ok(id) = suffix.parse::<u32>() {
-                ids.push(id);
-            }
-        }
-    }
-    ids.sort_unstable();
-    Ok(ids)
+    scan_numeric_suffixes(store, &prefix)
 }
 
 fn chunk_ids_for_segment(
@@ -3337,17 +3338,7 @@ fn chunk_ids_for_segment(
     segment_id: u32,
 ) -> Result<Vec<u64>> {
     let prefix = key::catalog_index_chunk_prefix(db_id, table_id, index_id, segment_id);
-    let mut ids: Vec<u64> = Vec::new();
-    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
-        let text = String::from_utf8_lossy(&key);
-        if let Some(suffix) = text.strip_prefix(&prefix) {
-            if let Ok(id) = suffix.parse::<u64>() {
-                ids.push(id);
-            }
-        }
-    }
-    ids.sort_unstable();
-    Ok(ids)
+    scan_numeric_suffixes(store, &prefix)
 }
 
 /// `TableIndexMeta::MapMetaToSnapShotInfo`'s segment layer
@@ -3698,20 +3689,20 @@ pub fn index_options_of(def: &IndexDefValue) -> Vec<(String, String)> {
     index_meta_with_table(def, String::new()).options
 }
 
+fn json_number_text(v: Option<&Json>) -> Option<String> {
+    v.map(|v| match v {
+        Json::Int(i) => i.to_string(),
+        Json::Float(f) => f.to_string(),
+        other => other.compact(),
+    })
+}
+
 /// Expands the nested `ivf_option` record back into the individual
 /// `IndexMeta` options `index_def_for` reads.
 fn extend_ivf_options(option: &Json, options: &mut Vec<(String, String)>) {
-    let field = json_field;
-    let number = |v: Option<&Json>| -> Option<String> {
-        v.map(|v| match v {
-            Json::Int(i) => i.to_string(),
-            Json::Float(f) => f.to_string(),
-            other => other.compact(),
-        })
-    };
-    let centroid = field(Some(option), "centroid_option_");
-    let storage = field(Some(option), "storage_option_");
-    if let Some(metric) = field(Some(option), "metric_").and_then(|v| match v {
+    let centroid = json_field(Some(option), "centroid_option_");
+    let storage = json_field(Some(option), "storage_option_");
+    if let Some(metric) = json_field(Some(option), "metric_").and_then(|v| match v {
         Json::Int(i) => Some(*i),
         _ => None,
     }) {
@@ -3720,28 +3711,20 @@ fn extend_ivf_options(option: &Json, options: &mut Vec<(String, String)>) {
             value_format::metric_name(metric).to_string(),
         ));
     }
-    if let Some(ratio) = number(field(centroid, "centroids_num_ratio_")) {
+    if let Some(ratio) = json_number_text(json_field(centroid, "centroids_num_ratio_")) {
         options.push(("CENTROIDS_NUM_RATIO".to_string(), ratio));
     }
-    if let Some(v) = number(field(centroid, "min_points_per_centroid_")) {
+    if let Some(v) = json_number_text(json_field(centroid, "min_points_per_centroid_")) {
         options.push(("MIN_POINTS_PER_CENTROID".to_string(), v));
     }
-    if let Some(v) = number(field(centroid, "max_points_per_centroid_")) {
+    if let Some(v) = json_number_text(json_field(centroid, "max_points_per_centroid_")) {
         options.push(("MAX_POINTS_PER_CENTROID".to_string(), v));
     }
     extend_ivf_storage_options(storage, options);
 }
 
 fn extend_ivf_storage_options(storage: Option<&Json>, options: &mut Vec<(String, String)>) {
-    let field = json_field;
-    let number = |v: Option<&Json>| -> Option<String> {
-        v.map(|v| match v {
-            Json::Int(i) => i.to_string(),
-            Json::Float(f) => f.to_string(),
-            other => other.compact(),
-        })
-    };
-    let storage_type = field(storage, "type_").and_then(|v| match v {
+    let storage_type = json_field(storage, "type_").and_then(|v| match v {
         Json::Int(i) => Some(*i),
         _ => None,
     });
@@ -3751,7 +3734,7 @@ fn extend_ivf_storage_options(storage: Option<&Json>, options: &mut Vec<(String,
                 "STORAGE_TYPE".to_string(),
                 "scalar_quantization".to_string(),
             ));
-            if let Some(v) = number(field(storage, "scalar_quantization_bits_")) {
+            if let Some(v) = json_number_text(json_field(storage, "scalar_quantization_bits_")) {
                 options.push(("SCALAR_QUANTIZATION_BITS".to_string(), v));
             }
         }
@@ -3760,19 +3743,25 @@ fn extend_ivf_storage_options(storage: Option<&Json>, options: &mut Vec<(String,
                 "STORAGE_TYPE".to_string(),
                 "product_quantization".to_string(),
             ));
-            if let Some(v) = number(field(storage, "product_quantization_subspace_num_")) {
+            if let Some(v) =
+                json_number_text(json_field(storage, "product_quantization_subspace_num_"))
+            {
                 options.push(("PRODUCT_QUANTIZATION_SUBSPACE_NUM".to_string(), v));
             }
-            if let Some(v) = number(field(storage, "product_quantization_subspace_bits_")) {
+            if let Some(v) =
+                json_number_text(json_field(storage, "product_quantization_subspace_bits_"))
+            {
                 options.push(("PRODUCT_QUANTIZATION_SUBSPACE_BITS".to_string(), v));
             }
         }
         _ => {
             options.push(("STORAGE_TYPE".to_string(), "plain".to_string()));
-            if let Some(code) = field(storage, "plain_storage_data_type_").and_then(|v| match v {
-                Json::Int(i) => Some(*i),
-                _ => None,
-            }) {
+            if let Some(code) =
+                json_field(storage, "plain_storage_data_type_").and_then(|v| match v {
+                    Json::Int(i) => Some(*i),
+                    _ => None,
+                })
+            {
                 options.push((
                     "PLAIN_STORAGE_DATA_TYPE".to_string(),
                     ivf_element_name(code).to_string(),

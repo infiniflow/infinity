@@ -239,6 +239,20 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
     }
 }
 
+fn table_tail(this: &TxnOp, previous: &TxnOp, check_snapshot: bool) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. }
+            if check_snapshot && Some(t.as_str()) == this.table() =>
+        {
+            Some(Retry)
+        }
+        _ => None,
+    }
+}
+
 fn rule_append_import(this: &TxnOp, table: &str, previous: &TxnOp) -> Option<Conflict> {
     use Conflict::{NoRetry, Retry};
     let is_append = matches!(this, TxnOp::Append { .. });
@@ -249,16 +263,13 @@ fn rule_append_import(this: &TxnOp, table: &str, previous: &TxnOp) -> Option<Con
         TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } if t == table => {
             Some(NoRetry)
         }
-        TxnOp::DropTable { table: t, .. } if t == table => Some(NoRetry),
         TxnOp::RenameTable { old, .. } if is_append && old == table => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
-        _ => None,
+        _ => table_tail(this, previous, true),
     }
 }
 
 fn rule_delete(this: &TxnOp, rows: &[u64], previous: &TxnOp) -> Option<Conflict> {
-    use Conflict::{NoRetry, Retry};
+    use Conflict::Retry;
     match previous {
         TxnOp::Compact { .. } if this.same_table(previous) => Some(Retry),
         TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
@@ -267,15 +278,12 @@ fn rule_delete(this: &TxnOp, rows: &[u64], previous: &TxnOp) -> Option<Conflict>
         TxnOp::Update { rows: theirs, .. } if this.same_table(previous) => {
             intersects(rows, theirs).then_some(Retry)
         }
-        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
-        _ => None,
+        _ => table_tail(this, previous, true),
     }
 }
 
 fn rule_update(this: &TxnOp, rows: &[u64], segments: &[u32], previous: &TxnOp) -> Option<Conflict> {
-    use Conflict::{NoRetry, Retry};
+    use Conflict::Retry;
     match previous {
         TxnOp::Compact { .. }
         | TxnOp::CreateIndex { .. }
@@ -293,10 +301,7 @@ fn rule_update(this: &TxnOp, rows: &[u64], segments: &[u32], previous: &TxnOp) -
         TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
             intersects(rows, theirs).then_some(Retry)
         }
-        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
-        _ => None,
+        _ => table_tail(this, previous, true),
     }
 }
 
@@ -318,10 +323,7 @@ fn rule_compact(this: &TxnOp, table: &str, segments: &[u32], previous: &TxnOp) -
             .iter()
             .any(|entry| entry.table == *table && segments.contains(&entry.segment))
             .then_some(NoRetry),
-        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
-        _ => None,
+        _ => table_tail(this, previous, true),
     }
 }
 
@@ -341,9 +343,7 @@ fn rule_dump_mem_index(
         {
             Some(NoRetry)
         }
-        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        _ => None,
+        _ => table_tail(this, previous, false),
     }
 }
 
@@ -434,21 +434,15 @@ fn rule_create_index(
             .iter()
             .any(|c| theirs.contains(c))
             .then_some(NoRetry),
-        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
-        _ => None,
+        _ => table_tail(this, previous, true),
     }
 }
 
 fn rule_drop_index(this: &TxnOp, table: &str, index: &str, previous: &TxnOp) -> Option<Conflict> {
-    use Conflict::{NoRetry, Retry};
+    use Conflict::NoRetry;
     match previous {
         TxnOp::DropIndex { table: t, index: i } if t == table && i == index => Some(NoRetry),
-        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
-        _ => None,
+        _ => table_tail(this, previous, true),
     }
 }
 
@@ -490,7 +484,6 @@ fn rule_create_table(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
 fn rule_drop_database(db: &str, previous: &TxnOp) -> Option<Conflict> {
     match previous {
         TxnOp::DropDatabase { db: d } if d == db => Some(Conflict::NoRetry),
-        TxnOp::Snapshot { .. } => None,
         _ => None,
     }
 }

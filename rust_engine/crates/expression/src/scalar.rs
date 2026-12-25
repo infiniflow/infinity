@@ -107,6 +107,21 @@ pub struct ScalarFunctionSet {
     pub functions: Vec<ScalarFunction>,
 }
 
+macro_rules! zero_arg_function_set {
+    ($fn_name:ident, $name:literal, $return_type:expr) => {
+        pub fn $fn_name() -> Self {
+            Self {
+                name: $name.to_string(),
+                functions: vec![ScalarFunction {
+                    name: $name.to_string(),
+                    arguments: Vec::new(),
+                    return_type: $return_type,
+                }],
+            }
+        }
+    };
+}
+
 impl ScalarFunctionSet {
     /// `RegisterAddFunction`: every `+` overload in registration order.
     pub fn add_function_set() -> Self {
@@ -146,41 +161,15 @@ impl ScalarFunctionSet {
         }
     }
 
-    /// `RegisterCurrentDateFunction`: `current_date()`.
-    pub fn current_date_function_set() -> Self {
-        Self {
-            name: "current_date".to_string(),
-            functions: vec![ScalarFunction {
-                name: "current_date".to_string(),
-                arguments: Vec::new(),
-                return_type: ScalarType::Date,
-            }],
-        }
-    }
-
-    /// `RegisterCurrentTimeFunction`: `current_time()`.
-    pub fn current_time_function_set() -> Self {
-        Self {
-            name: "current_time".to_string(),
-            functions: vec![ScalarFunction {
-                name: "current_time".to_string(),
-                arguments: Vec::new(),
-                return_type: ScalarType::Time,
-            }],
-        }
-    }
-
-    /// `RegisterCurrentTimestampFunction`: `current_timestamp()`.
-    pub fn current_timestamp_function_set() -> Self {
-        Self {
-            name: "current_timestamp".to_string(),
-            functions: vec![ScalarFunction {
-                name: "current_timestamp".to_string(),
-                arguments: Vec::new(),
-                return_type: ScalarType::Timestamp,
-            }],
-        }
-    }
+    // `RegisterCurrentDateFunction`, `RegisterCurrentTimeFunction` and
+    // `RegisterCurrentTimestampFunction`: zero-argument current*() overloads.
+    zero_arg_function_set!(current_date_function_set, "current_date", ScalarType::Date);
+    zero_arg_function_set!(current_time_function_set, "current_time", ScalarType::Time);
+    zero_arg_function_set!(
+        current_timestamp_function_set,
+        "current_timestamp",
+        ScalarType::Timestamp
+    );
 
     /// `RegisterEpochFunction`: `epoch(Date|DateTime|Timestamp)->BigInt`.
     pub fn epoch_function_set() -> Self {
@@ -247,48 +236,47 @@ impl TypedColumn {
     }
 }
 
-/// C++ `AddFunction::Run` for every width with a registered overload:
-/// `checked_add`, NULL when the result overflows or is not finite.
-pub fn add(left: &TypedColumn, right: &TypedColumn) -> Option<TypedColumn> {
-    Some(match (left, right) {
-        (TypedColumn::TinyInt(a), TypedColumn::TinyInt(b)) => TypedColumn::TinyInt(
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.zip(*y).and_then(|(x, y)| x.checked_add(y)))
-                .collect(),
-        ),
-        (TypedColumn::SmallInt(a), TypedColumn::SmallInt(b)) => TypedColumn::SmallInt(
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.zip(*y).and_then(|(x, y)| x.checked_add(y)))
-                .collect(),
-        ),
-        (TypedColumn::Integer(a), TypedColumn::Integer(b)) => TypedColumn::Integer(
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.zip(*y).and_then(|(x, y)| x.checked_add(y)))
-                .collect(),
-        ),
-        (TypedColumn::BigInt(a), TypedColumn::BigInt(b)) => TypedColumn::BigInt(
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.zip(*y).and_then(|(x, y)| x.checked_add(y)))
-                .collect(),
-        ),
-        (TypedColumn::Float(a), TypedColumn::Float(b)) => TypedColumn::Float(
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.zip(*y).map(|(x, y)| x + y).filter(|sum| sum.is_finite()))
-                .collect(),
-        ),
-        (TypedColumn::Double(a), TypedColumn::Double(b)) => TypedColumn::Double(
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.zip(*y).map(|(x, y)| x + y).filter(|sum| sum.is_finite()))
-                .collect(),
-        ),
-        _ => return None,
-    })
+fn map_binary<T: Copy, U>(
+    a: &[Option<T>],
+    b: &[Option<T>],
+    f: impl Fn(T, T) -> Option<U>,
+) -> Vec<Option<U>> {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.zip(*y).and_then(|(x, y)| f(x, y)))
+        .collect()
+}
+
+macro_rules! elementwise_add {
+    ($($variant:ident => $op:expr),+ $(,)?) => {
+        /// C++ `AddFunction::Run` for every width with a registered overload:
+        /// `checked_add`, NULL when the result overflows or is not finite.
+        pub fn add(left: &TypedColumn, right: &TypedColumn) -> Option<TypedColumn> {
+            Some(match (left, right) {
+                $(
+                    (TypedColumn::$variant(a), TypedColumn::$variant(b)) => {
+                        TypedColumn::$variant(map_binary(a, b, $op))
+                    }
+                )+
+                _ => return None,
+            })
+        }
+    };
+}
+
+elementwise_add! {
+    TinyInt => |x: i8, y: i8| x.checked_add(y),
+    SmallInt => |x: i16, y: i16| x.checked_add(y),
+    Integer => |x: i32, y: i32| x.checked_add(y),
+    BigInt => |x: i64, y: i64| x.checked_add(y),
+    Float => |x: f32, y: f32| {
+        let sum = x + y;
+        sum.is_finite().then_some(sum)
+    },
+    Double => |x: f64, y: f64| {
+        let sum = x + y;
+        sum.is_finite().then_some(sum)
+    },
 }
 
 #[cfg(test)]

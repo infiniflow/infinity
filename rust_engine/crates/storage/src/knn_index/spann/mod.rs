@@ -1027,65 +1027,7 @@ impl FileIndex {
         self.layout.header.partitions
     }
 
-    /// Same descent as `SpannIndex::search`, but every partition is read from
-    /// the mapping (`§8.4`: beam per level, radius bound, exact rescoring by the
-    /// caller).
-    pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, None).into_sorted()
-    }
-
-    /// [`Self::search`] with the statement's filter bitmap, tested per slot while
-    /// the page is being read (`§12.5`): a filtered query must not have to widen
-    /// its candidate pool to the size of the table.
-    pub fn search_filtered(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_sorted()
-    }
-
-    pub fn search_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, None).into_intervals()
-    }
-
-    pub fn search_filtered_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_intervals()
-    }
-
-    /// The admitted rows this chunk holds, scored exactly.
-    ///
-    /// `SpannHandle::search_filtered` calls this once its widened beam still
-    /// came back short: the beam is a work bound, not a correctness one, so a
-    /// selective filter must fall back to the whole tree rather than answer
-    /// fewer than `k` rows while admitted rows exist.
-    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_sorted()
-    }
-
-    pub fn search_admitted_exact_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_intervals()
-    }
+    index::spann_search_methods!();
 
     fn run_search(
         &self,

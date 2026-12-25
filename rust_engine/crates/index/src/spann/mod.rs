@@ -55,6 +55,65 @@ use std::fmt::{self, Display};
 use crate::vector::Metric;
 use common::RowMask;
 
+/// The six public search entry points shared by every SPANN tree impl.
+#[macro_export]
+macro_rules! spann_search_methods {
+    () => {
+        pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
+            self.run_search(q, k, beam, None).into_sorted()
+        }
+
+        pub fn search_filtered(
+            &self,
+            q: &[f32],
+            k: usize,
+            beam: Option<usize>,
+            allowed: &::common::RowMask,
+        ) -> Vec<(u64, f32)> {
+            self.run_search(q, k, beam, Some(allowed)).into_sorted()
+        }
+
+        pub fn search_intervals(
+            &self,
+            q: &[f32],
+            k: usize,
+            beam: Option<usize>,
+        ) -> Vec<(u64, f32, f32)> {
+            self.run_search(q, k, beam, None).into_intervals()
+        }
+
+        pub fn search_filtered_intervals(
+            &self,
+            q: &[f32],
+            k: usize,
+            beam: Option<usize>,
+            allowed: &::common::RowMask,
+        ) -> Vec<(u64, f32, f32)> {
+            self.run_search(q, k, beam, Some(allowed)).into_intervals()
+        }
+
+        pub fn search_admitted_exact(
+            &self,
+            q: &[f32],
+            k: usize,
+            allowed: &::common::RowMask,
+        ) -> Vec<(u64, f32)> {
+            self.run_search(q, k, Some(usize::MAX), Some(allowed))
+                .into_sorted()
+        }
+
+        pub fn search_admitted_exact_intervals(
+            &self,
+            q: &[f32],
+            k: usize,
+            allowed: &::common::RowMask,
+        ) -> Vec<(u64, f32, f32)> {
+            self.run_search(q, k, Some(usize::MAX), Some(allowed))
+                .into_intervals()
+        }
+    };
+}
+
 /// Partition identifier. `u32` because the metadata table is 64 B per partition
 /// and the root is fixed at 0.
 pub type PartitionKey = u32;
@@ -412,68 +471,7 @@ impl SpannIndex {
         ids
     }
 
-    /// Approximate k-NN. `beam = None` uses `Options::base_beam`; `Some(usize::MAX)`
-    /// disables the beam truncation (only the radius bound prunes), which is the
-    /// `encode = none` exactness check.
-    pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, None).into_sorted()
-    }
-
-    /// [`Self::search`] restricted to the rows `allowed` admits, with the mask
-    /// tested per slot (`Partition::search_into`).
-    pub fn search_filtered(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_sorted()
-    }
-
-    /// [`Self::search_filtered`] with the beam disabled: every leaf that holds
-    /// an admitted row is probed.
-    ///
-    /// `SpannHandle::search_filtered` calls this once its widened beam still
-    /// came back short. The beam is a work bound, not a correctness one, so a
-    /// selective filter must fall back to the whole tree rather than answer
-    /// fewer than `k` rows while admitted rows exist.
-    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_sorted()
-    }
-
-    /// The surviving candidates with their `(id, lower, upper)` score
-    /// intervals. Dynamic rescoring (`choose_rescore`) picks the subset that
-    /// must be scored exactly from these bounds.
-    pub fn search_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, None).into_intervals()
-    }
-
-    pub fn search_filtered_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_intervals()
-    }
-
-    pub fn search_admitted_exact_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_intervals()
-    }
+    crate::spann_search_methods!();
 
     fn run_search(
         &self,

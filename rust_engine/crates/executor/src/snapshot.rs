@@ -193,6 +193,23 @@ pub(crate) async fn resolve_snapshot_root(path: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
+macro_rules! restore_snapshot_fn {
+    ($name:ident, $apply:ident) => {
+        pub async fn $name(&self, name: &str) -> Result<()> {
+            let pin = self.pin_snapshot(name)?;
+            let name = name.to_owned();
+            self.run_admitted(move |engine| {
+                Box::pin(async move {
+                    let _pin = pin;
+                    let command = engine.$apply(&name, false).await?;
+                    engine.log_snapshot(command).await
+                })
+            })
+            .await
+        }
+    };
+}
+
 impl Engine {
     /// Engines can share a snapshot root. Serialize deletion of a name with
     /// restores in this process, including the interval before their first poll
@@ -464,37 +481,62 @@ impl Engine {
         .await
     }
 
+    fn database_snapshot_json(
+        &self,
+        db: &str,
+        db_id: u64,
+        snapshot_ts: TxnTimeStamp,
+        name: &str,
+        table_snapshots: Vec<Json>,
+    ) -> Json {
+        Json::Obj(vec![
+            ("database_name".into(), Json::Str(db.to_string())),
+            ("db_comment".into(), Json::Str(String::new())),
+            ("db_id_str".into(), Json::Str(db_id.to_string())),
+            (
+                "db_next_table_id_str".into(),
+                Json::Str(self.next_table_id_str(db)),
+            ),
+            ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
+            ("snapshot_name".into(), Json::Str(name.to_string())),
+            ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
+            ("table_snapshots".into(), Json::Arr(table_snapshots)),
+            ("version".into(), Json::Int(1)),
+        ])
+    }
+
+    async fn table_snapshots_in_db(
+        &self,
+        dir: &Arc<SnapshotDir>,
+        name: &str,
+        db_id: u64,
+        db: &str,
+        snapshot_ts: TxnTimeStamp,
+    ) -> Result<Vec<Json>> {
+        let mut table_snapshots = Vec::new();
+        for meta in self.storage.catalog.list_tables()? {
+            let (meta_db, _) = split_qualified(&meta.name);
+            if !meta_db.eq_ignore_ascii_case(db) {
+                continue;
+            }
+            table_snapshots.push(
+                self.write_table_snapshot(dir, name, db_id, &meta, snapshot_ts)
+                    .await?,
+            );
+        }
+        Ok(table_snapshots)
+    }
+
     async fn create_database_snapshot_owned(&self, name: &str, db: &str) -> Result<()> {
         let db_id = self.database_id(db);
         let snapshot_ts = self.begin_ts();
         let dir = self.prepare_snapshot_dir(name).await?;
         let mut applied = false;
         let result = async {
-            let mut table_snapshots = Vec::new();
-            for meta in self.storage.catalog.list_tables()? {
-                let (meta_db, _) = split_qualified(&meta.name);
-                if !meta_db.eq_ignore_ascii_case(db) {
-                    continue;
-                }
-                table_snapshots.push(
-                    self.write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
-                        .await?,
-                );
-            }
-            let json = Json::Obj(vec![
-                ("database_name".into(), Json::Str(db.to_string())),
-                ("db_comment".into(), Json::Str(String::new())),
-                ("db_id_str".into(), Json::Str(db_id.to_string())),
-                (
-                    "db_next_table_id_str".into(),
-                    Json::Str(self.next_table_id_str(db)),
-                ),
-                ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
-                ("snapshot_name".into(), Json::Str(name.to_string())),
-                ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
-                ("table_snapshots".into(), Json::Arr(table_snapshots)),
-                ("version".into(), Json::Int(1)),
-            ]);
+            let table_snapshots = self
+                .table_snapshots_in_db(&dir, name, db_id, db, snapshot_ts)
+                .await?;
+            let json = self.database_snapshot_json(db, db_id, snapshot_ts, name, table_snapshots);
             self.write_snapshot_json(&dir, name, &json).await?;
             let durability = self
                 .log_snapshot_result(WalCmd::CreateDbSnapshot {
@@ -532,31 +574,16 @@ impl Engine {
         let result = async {
             for db in &databases {
                 let db_id = self.database_id(db);
-                let mut table_snapshots = Vec::new();
-                for meta in self.storage.catalog.list_tables()? {
-                    let (meta_db, _) = split_qualified(&meta.name);
-                    if !meta_db.eq_ignore_ascii_case(db) {
-                        continue;
-                    }
-                    table_snapshots.push(
-                        self.write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
-                            .await?,
-                    );
-                }
-                db_snapshots.push(Json::Obj(vec![
-                    ("database_name".into(), Json::Str(db.clone())),
-                    ("db_comment".into(), Json::Str(String::new())),
-                    ("db_id_str".into(), Json::Str(db_id.to_string())),
-                    (
-                        "db_next_table_id_str".into(),
-                        Json::Str(self.next_table_id_str(db)),
-                    ),
-                    ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
-                    ("snapshot_name".into(), Json::Str(name.to_string())),
-                    ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
-                    ("table_snapshots".into(), Json::Arr(table_snapshots)),
-                    ("version".into(), Json::Int(1)),
-                ]));
+                let table_snapshots = self
+                    .table_snapshots_in_db(&dir, name, db_id, db, snapshot_ts)
+                    .await?;
+                db_snapshots.push(self.database_snapshot_json(
+                    db,
+                    db_id,
+                    snapshot_ts,
+                    name,
+                    table_snapshots,
+                ));
             }
             let json = Json::Obj(vec![
                 ("database_snapshots".into(), Json::Arr(db_snapshots)),
@@ -603,21 +630,10 @@ impl Engine {
         Ok(())
     }
 
-    /// `RESTORE TABLE SNAPSHOT <name>`: recreates the table from the snapshot's
-    /// metadata and copies its files back, then logs
-    /// `RESTORE_TABLE_SNAPSHOT`.
-    pub async fn restore_table_snapshot(&self, name: &str) -> Result<()> {
-        let pin = self.pin_snapshot(name)?;
-        let name = name.to_owned();
-        self.run_admitted(move |engine| {
-            Box::pin(async move {
-                let _pin = pin;
-                let command = engine.apply_table_snapshot(&name, false).await?;
-                engine.log_snapshot(command).await
-            })
-        })
-        .await
-    }
+    // `RESTORE TABLE SNAPSHOT <name>`: recreates the table from the snapshot's
+    // metadata and copies its files back, then logs
+    // `RESTORE_TABLE_SNAPSHOT`.
+    restore_snapshot_fn!(restore_table_snapshot, apply_table_snapshot);
 
     /// The restore itself, without the log entry.
     ///
@@ -647,20 +663,9 @@ impl Engine {
         })
     }
 
-    /// `RESTORE DATABASE SNAPSHOT <name>`, logged as
-    /// `RESTORE_DATABASE_SNAPSHOT` with one nested table command per table.
-    pub async fn restore_database_snapshot(&self, name: &str) -> Result<()> {
-        let pin = self.pin_snapshot(name)?;
-        let name = name.to_owned();
-        self.run_admitted(move |engine| {
-            Box::pin(async move {
-                let _pin = pin;
-                let command = engine.apply_database_snapshot(&name, false).await?;
-                engine.log_snapshot(command).await
-            })
-        })
-        .await
-    }
+    // `RESTORE DATABASE SNAPSHOT <name>`, logged as
+    // `RESTORE_DATABASE_SNAPSHOT` with one nested table command per table.
+    restore_snapshot_fn!(restore_database_snapshot, apply_database_snapshot);
 
     /// See [`Self::apply_table_snapshot`]: the database-level restore without
     /// the log entry, for replay.
@@ -677,20 +682,9 @@ impl Engine {
         self.finish_database_restore(result, &restored).await
     }
 
-    /// `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
-    /// with one nested database command per database.
-    pub async fn restore_system_snapshot(&self, name: &str) -> Result<()> {
-        let pin = self.pin_snapshot(name)?;
-        let name = name.to_owned();
-        self.run_admitted(move |engine| {
-            Box::pin(async move {
-                let _pin = pin;
-                let command = engine.apply_system_snapshot(&name, false).await?;
-                engine.log_snapshot(command).await
-            })
-        })
-        .await
-    }
+    // `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
+    // with one nested database command per database.
+    restore_snapshot_fn!(restore_system_snapshot, apply_system_snapshot);
 
     /// See [`Self::apply_table_snapshot`]: the system-level restore without the
     /// log entry, for replay.

@@ -458,61 +458,7 @@ impl ChunkChain {
         out
     }
 
-    /// Approximate k-NN over the whole chain. Same best-first walk as
-    /// [`FileIndex::search`], with every key resolved through [`Self::meta`].
-    pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, None).into_sorted()
-    }
-
-    pub fn search_filtered(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_sorted()
-    }
-
-    pub fn search_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, None).into_intervals()
-    }
-
-    pub fn search_filtered_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_intervals()
-    }
-
-    /// The admitted rows this chain holds, scored exactly.
-    ///
-    /// `SpannHandle::search_filtered` calls this once its widened beam still
-    /// came back short: the beam is a work bound, not a correctness one, so a
-    /// selective filter must fall back to walking every leaf rather than answer
-    /// fewer than `k` rows while admitted rows exist.
-    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_sorted()
-    }
-
-    pub fn search_admitted_exact_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_intervals()
-    }
+    index::spann_search_methods!();
 
     fn run_search(
         &self,

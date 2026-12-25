@@ -2080,57 +2080,6 @@ pub(crate) fn invalidates_result_cache(stmt: &Statement) -> bool {
 /// last one that applies wins. Each clause is `[n<]value` where `value` is a
 /// non-negative count, a negative count (`optional - n`), or a percentage of
 /// the optional count (negative percentages subtract from it).
-pub(crate) fn minimum_should_match(spec: &str, optional: usize) -> usize {
-    if optional == 0 {
-        return 0;
-    }
-    let clause_value = |value: &str| -> Option<usize> {
-        let (num, pct) = match value.strip_suffix('%') {
-            Some(n) => (n, true),
-            None => (value, false),
-        };
-        let n: i64 = num.trim().parse().ok()?;
-        if pct {
-            let scaled = (optional as f64 * n.unsigned_abs() as f64 / 100.0).floor() as i64;
-            Some(if n < 0 {
-                (optional as i64 - scaled).max(0) as usize
-            } else {
-                scaled.max(0) as usize
-            })
-        } else {
-            Some(if n < 0 {
-                (optional as i64 + n).max(0) as usize
-            } else {
-                n as usize
-            })
-        }
-    };
-    let mut required = 1usize.min(optional);
-    for clause in spec.split_whitespace() {
-        match clause.split_once('<') {
-            Some((cond, rest)) => {
-                let cond: i64 = match cond.trim().parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if optional as i64 > cond {
-                    match clause_value(rest.trim()) {
-                        Some(v) => required = v.min(optional),
-                        None => continue,
-                    }
-                } else {
-                    required = optional;
-                }
-            }
-            None => match clause_value(clause) {
-                Some(v) => required = v.min(optional),
-                None => continue,
-            },
-        }
-    }
-    required
-}
-
 /// True when the select list references the `ROW_ID()` pseudo-column.
 pub(crate) fn uses_row_id(items: &[SelectItem]) -> bool {
     fn in_expr(e: &ExprAst) -> bool {

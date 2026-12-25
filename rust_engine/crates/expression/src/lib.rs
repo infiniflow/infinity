@@ -240,23 +240,13 @@ fn match_cell_text(row: &[Value], i: usize) -> String {
 
 fn eval_cmp(x: Value, op: CmpOp, y: Value) -> Value {
     match x.partial_cmp_value(&y) {
-        Some(ord) => {
-            let r = match op {
-                CmpOp::Eq => ord == Ordering::Equal,
-                CmpOp::Ne => ord != Ordering::Equal,
-                CmpOp::Lt => ord == Ordering::Less,
-                CmpOp::Le => ord != Ordering::Greater,
-                CmpOp::Gt => ord == Ordering::Greater,
-                CmpOp::Ge => ord != Ordering::Less,
-            };
-            Value::Bool(r)
-        }
+        Some(ord) => Value::Bool(op.matches(ord)),
         // A NULL operand makes the comparison unknown (falsy in WHERE).
         None => Value::Null,
     }
 }
 
-fn sql_and(x: Value, y: Value) -> Value {
+pub fn sql_and(x: Value, y: Value) -> Value {
     match (x, y) {
         (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
         (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
@@ -264,7 +254,7 @@ fn sql_and(x: Value, y: Value) -> Value {
     }
 }
 
-fn sql_or(x: Value, y: Value) -> Value {
+pub fn sql_or(x: Value, y: Value) -> Value {
     match (x, y) {
         (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
         (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
@@ -346,15 +336,19 @@ struct Dt {
     has_time: bool,
 }
 
-fn parse_dt(s: &str) -> Option<Dt> {
-    let s = s.trim();
-    let (dp, tp) = if let Some((a, b)) = s.split_once(' ') {
+fn split_date_time(s: &str) -> (Option<&str>, Option<&str>) {
+    if let Some((a, b)) = s.split_once(' ') {
         (Some(a), Some(b))
     } else if s.contains(':') {
         (None, Some(s))
     } else {
         (Some(s), None)
-    };
+    }
+}
+
+fn parse_dt(s: &str) -> Option<Dt> {
+    let s = s.trim();
+    let (dp, tp) = split_date_time(s);
     let (y, mo, d) = match dp {
         Some(dp) => {
             let p: Vec<&str> = dp.split('-').collect();
@@ -667,13 +661,7 @@ struct DtFields {
 fn dt_fields(s: &str) -> DtFields {
     let mut f = DtFields::default();
     let s = s.trim();
-    let (date_part, time_part) = if let Some((a, b)) = s.split_once(' ') {
-        (Some(a), Some(b))
-    } else if s.contains(':') {
-        (None, Some(s))
-    } else {
-        (Some(s), None)
-    };
+    let (date_part, time_part) = split_date_time(s);
     if let Some(d) = date_part {
         // a leading '-' denotes a BC year
         let (neg, dd) = match d.strip_prefix('-') {

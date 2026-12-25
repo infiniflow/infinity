@@ -781,7 +781,8 @@ pub fn pcre2_global_replace_with_position(
             }
             (result, mapping)
         }
-        "" => {
+        "" | r"\C" => {
+            let consume_byte = pattern == r"\C";
             let mut result = Vec::with_capacity(text.len());
             let mut mapping = Vec::with_capacity(text.len());
             let mut last_match_end = 0usize;
@@ -804,34 +805,14 @@ pub fn pcre2_global_replace_with_position(
                     (match_start as u32, match_start as u32),
                     replacement.len(),
                 ));
-                last_match_end = match_start;
-                // Zero-length match: move forward one byte, as the reference does.
-                current_pos += 1;
-            }
-            (result, mapping)
-        }
-        r"\C" => {
-            let mut result = Vec::with_capacity(text.len());
-            let mut mapping = Vec::with_capacity(text.len());
-            let mut last_match_end = 0usize;
-            let mut current_pos = 0usize;
-            let mut subject_validated = false;
-            while current_pos < text.len() {
-                let at_character_boundary = text[current_pos] & 0xC0 != 0x80;
-                if subject_validated && !at_character_boundary {
-                    copy_identity(text, last_match_end, text.len(), &mut result, &mut mapping);
-                    break;
+                if consume_byte {
+                    last_match_end = match_start + 1;
+                    current_pos = last_match_end;
+                } else {
+                    last_match_end = match_start;
+                    // Zero-length match: move forward one byte, as the reference does.
+                    current_pos += 1;
                 }
-                subject_validated = true;
-                let match_start = current_pos;
-                copy_identity(text, last_match_end, match_start, &mut result, &mut mapping);
-                result.extend_from_slice(replacement.as_bytes());
-                mapping.extend(std::iter::repeat_n(
-                    (match_start as u32, match_start as u32),
-                    replacement.len(),
-                ));
-                last_match_end = match_start + 1;
-                current_pos = last_match_end;
             }
             (result, mapping)
         }
@@ -1186,31 +1167,41 @@ pub(crate) fn numbers_end(chars: &[char], start: usize) -> usize {
     end
 }
 
-/// C++: `CharacterUtil::IsChinese`.
-pub(crate) fn is_ik_chinese(c: char) -> bool {
-    let code = c as u32;
-    (0x4E00..=0x9FFF).contains(&code)
-        || (0x3400..=0x4DBF).contains(&code)
-        || (0x20000..=0x2A6DF).contains(&code)
-        || (0x2A700..=0x2B73F).contains(&code)
-        || (0x2B740..=0x2B81F).contains(&code)
-        || (0x2B820..=0x2CEAF).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0x2F800..=0x2FA1F).contains(&code)
+const IK_CHINESE_RANGES: [(u32, u32); 8] = [
+    (0x4E00, 0x9FFF),
+    (0x3400, 0x4DBF),
+    (0x20000, 0x2A6DF),
+    (0x2A700, 0x2B73F),
+    (0x2B740, 0x2B81F),
+    (0x2B820, 0x2CEAF),
+    (0xF900, 0xFAFF),
+    (0x2F800, 0x2FA1F),
+];
+
+const IK_JK_RANGES: [(u32, u32); 8] = [
+    (0x3190, 0x319F),
+    (0x3040, 0x309F),
+    (0x30A0, 0x30FF),
+    (0xFF61, 0xFF9F),
+    (0x1100, 0x11F9),
+    (0x3131, 0x318E),
+    (0xAC00, 0xD7A3),
+    (0xFF01, 0xFFEE),
+];
+
+macro_rules! range_check {
+    ($name:ident, $ranges:ident) => {
+        pub(crate) fn $name(c: char) -> bool {
+            let code = c as u32;
+            $ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
+        }
+    };
 }
 
-/// C++: `CharacterUtil::IsJK`.
-pub(crate) fn is_ik_jk(c: char) -> bool {
-    let code = c as u32;
-    (0x3190..=0x319F).contains(&code)
-        || (0x3040..=0x309F).contains(&code)
-        || (0x30A0..=0x30FF).contains(&code)
-        || (0xFF61..=0xFF9F).contains(&code)
-        || (0x1100..=0x11F9).contains(&code)
-        || (0x3131..=0x318E).contains(&code)
-        || (0xAC00..=0xD7A3).contains(&code)
-        || (0xFF01..=0xFFEE).contains(&code)
-}
+// C++: `CharacterUtil::IsChinese`.
+range_check!(is_ik_chinese, IK_CHINESE_RANGES);
+// C++: `CharacterUtil::IsJK`.
+range_check!(is_ik_jk, IK_JK_RANGES);
 
 /// C++: `Dictionary` (`ik/dict_impl.cpp`) — the main and extension word sets.
 pub(crate) struct IkDict {
