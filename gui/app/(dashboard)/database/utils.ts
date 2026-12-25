@@ -1,6 +1,5 @@
 import { INode } from 'react-accessible-treeview';
 import { Leaf } from './constants';
-import { TreeParentId } from './interface';
 
 export const updateTreeData = (
   list: INode[],
@@ -53,8 +52,4 @@ export const buildLeafData = (parent: string) => {
       parent
     }
   ];
-};
-
-export const getParentIdById = (data: INode[], id: TreeParentId) => {
-  return data.find((x) => x.id === id)?.parent;
 };

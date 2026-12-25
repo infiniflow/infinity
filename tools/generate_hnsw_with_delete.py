@@ -1,9 +1,9 @@
 # generate 'test/sql/dml/delete/test_delete_with_hnsw_big.slt' and 'test/data/csv/test_delete_with_hnsw_big.csv'
 
 
-import argparse
 import os
 import random
+from generate_util.cli import run_generate
 
 
 def generate(generate_if_exists: bool, copy: bool):
@@ -151,21 +151,4 @@ def generate(generate_if_exists: bool, copy: bool):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate top data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=bool,
-        default=True,
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

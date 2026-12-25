@@ -1,8 +1,8 @@
 # generate 'test/sql/dml/import/test_slt_import_more_than_one_segment.slt'
 # generate 'test/data/csv/test_slt_import_more_than_one_segment.csv'
 
-import argparse
 import os
+from generate_util.cli import run_generate
 
 
 def generate1(generate_if_exists: bool, copy_dir: str):
@@ -94,23 +94,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Generate more than 8192 * 1024 rows for testing import"
-    )
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

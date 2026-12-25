@@ -1,8 +1,8 @@
 # generate 'test/sql/dml/import/test_csr.slt' & 'test/data/csr/test.csr'
 
-import argparse
 import os
 
+from generate_util.cli import run_generate
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import generate_sparse_data
 
@@ -72,22 +72,6 @@ def generate(generate_if_exists: bool, copy_dir: str):
         indices.tofile(csr_file)
         data.tofile(csr_file)
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate fvecs data for test")
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)
+

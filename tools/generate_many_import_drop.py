@@ -1,8 +1,9 @@
 # generate 'test/sql/dml/compact/test_big_many_import_drop.slt'
 
-import argparse
 import os
 import random
+
+from generate_util.cli import run_generate
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -71,23 +72,5 @@ def generate(generate_if_exists: bool, copy_dir: str):
         # slt_file.write("----\n")
         # slt_file.write("\n")
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate many import for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

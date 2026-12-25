@@ -1,10 +1,4 @@
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from '@/components/ui/card';
+import { InfoCard } from '@/components/info-card';
 import { showConfigs, showVariables } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -16,46 +10,29 @@ export default async function ProductsPage() {
 
   return (
     <div className="flex flex-col space-y-4">
-      <Card>
-        <CardHeader>
-          <CardTitle>Briefs</CardTitle>
-          <CardDescription>Node briefs.</CardDescription>
-        </CardHeader>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Configures</CardTitle>
-          <CardDescription>System configures.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {/* Render whatever the server actually returns: the previous list
-              was hard-coded for the C++ build and the Rust server answers six
-              of those keys, so most rows showed `undefined`. */}
-          {Object.entries(configs ?? {})
-            .filter(([key]) => key !== 'error_code')
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([key, value]) => (
-              <p key={key}>
-                {key}: {String(value)}
-              </p>
-            ))}
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Variables</CardTitle>
-          <CardDescription>System global variables.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {Object.entries(variables ?? {})
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([key, value]) => (
-              <p key={key}>
-                {key}: {String(value)}
-              </p>
-            ))}
-        </CardContent>
-      </Card>
+      <InfoCard title="Briefs" description="Node briefs." />
+      <InfoCard title="Configures" description="System configures.">
+        {/* Render whatever the server actually returns: the previous list
+            was hard-coded for the C++ build and the Rust server answers six
+            of those keys, so most rows showed `undefined`. */}
+        {Object.entries(configs ?? {})
+          .filter(([key]) => key !== 'error_code')
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, value]) => (
+            <p key={key}>
+              {key}: {String(value)}
+            </p>
+          ))}
+      </InfoCard>
+      <InfoCard title="Variables" description="System global variables.">
+        {Object.entries(variables ?? {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, value]) => (
+            <p key={key}>
+              {key}: {String(value)}
+            </p>
+          ))}
+      </InfoCard>
     </div>
   );
 }

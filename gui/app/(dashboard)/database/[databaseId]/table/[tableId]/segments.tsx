@@ -2,9 +2,9 @@
 
 import { ITableSegment } from '@/lib/databse-interface';
 import { ColumnDef } from '@tanstack/react-table';
-import { useFetchTableSegments } from 'app/(dashboard)/database/hooks';
-import { DataTable } from 'app/(dashboard)/database/infinity-table';
-import { PureDatabaseRouteParams } from 'app/(dashboard)/database/interface';
+import { useFetchTableSegments } from '../../../../database/hooks';
+import { DataTable } from '../../../../database/infinity-table';
+import { PureDatabaseRouteParams } from '../../../../database/interface';
 
 export const columns: ColumnDef<ITableSegment>[] = [
   {

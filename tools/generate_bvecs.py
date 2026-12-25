@@ -1,8 +1,8 @@
-import argparse
 import os
 import random
 
 import numpy as np
+from generate_util.cli import run_generate
 from generate_util.format_data import format_float1
 
 
@@ -62,23 +62,5 @@ def generate(generate_if_exists: bool, copy_dir: str):
         slt_file.write(f"DROP TABLE {table_name};\n")
     random.random()
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate bvecs data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

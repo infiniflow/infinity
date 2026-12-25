@@ -2,10 +2,10 @@
 
 import { ITableColumns } from '@/lib/databse-interface';
 import { ColumnDef } from '@tanstack/react-table';
-import { useFetchTableColumns } from 'app/(dashboard)/database/hooks';
-import { DataTable } from 'app/(dashboard)/database/infinity-table';
-import { PureDatabaseRouteParams } from 'app/(dashboard)/database/interface';
-import { DataTableColumnHeader } from 'app/(dashboard)/database/table-column-header';
+import { useFetchTableColumns } from '../../../../database/hooks';
+import { DataTable } from '../../../../database/infinity-table';
+import { PureDatabaseRouteParams } from '../../../../database/interface';
+import { DataTableColumnHeader } from '../../../../database/table-column-header';
 
 export const columns: ColumnDef<ITableColumns>[] = [
   {

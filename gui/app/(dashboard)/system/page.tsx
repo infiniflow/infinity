@@ -1,10 +1,4 @@
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from '@/components/ui/card';
+import { InfoCard } from '@/components/info-card';
 import { showConfigs, showVariables } from '../actions';
 
 export const dynamic = 'force-dynamic';
@@ -15,18 +9,8 @@ export default async function ProductsPage() {
 
   return (
     <div>
-      <Card>
-        <CardHeader>
-          <CardTitle>Briefs</CardTitle>
-          <CardDescription>Node briefs.</CardDescription>
-        </CardHeader>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Configures</CardTitle>
-          <CardDescription>System configures.</CardDescription>
-        </CardHeader>
-        <CardContent>
+      <InfoCard title="Briefs" description="Node briefs." />
+      <InfoCard title="Configures" description="System configures.">
           <p> buffer_manager_size: {configs['buffer_manager_size']} </p>
           <p> cleanup_interval: {configs['cleanup_interval']} </p>
           <p> client_port: {configs['client_port']} </p>
@@ -64,14 +48,8 @@ export default async function ProductsPage() {
           <p> wal_compact_threshold: {configs['wal_compact_threshold']} </p>
           <p> wal_dir: {configs['wal_dir']} </p>
           <p> wal_flush: {configs['wal_flush']} </p>
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Variables</CardTitle>
-          <CardDescription>System global variables.</CardDescription>
-        </CardHeader>
-        <CardContent>
+      </InfoCard>
+      <InfoCard title="Variables" description="System global variables.">
           <p> active_txn_count: {variables['active_txn_count:']} </p>
           <p> active_wal_filename: {variables['active_wal_filename']} </p>
           <p> bg_task_count: {variables['bg_task_count']} </p>
@@ -96,8 +74,7 @@ export default async function ProductsPage() {
           <p> total_commit_count: {variables['total_commit_count']} </p>
           <p> total_rollback_count: {variables['total_rollback_count']} </p>
           <p> unused_buffer_object: {variables['unused_buffer_object']} </p>
-        </CardContent>
-      </Card>
+      </InfoCard>
     </div>
   );
 }

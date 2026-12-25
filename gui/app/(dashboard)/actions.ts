@@ -52,16 +52,6 @@ export const dropDatabase = async (params: {
   }
 };
 
-export const showDatabase = async (params: { database_name: string }) => {
-  try {
-    const x = await get(`${ApiUrl.database}/${params.database_name}`);
-    console.log('🚀 ~ x:', x);
-    return x;
-  } catch (error) {
-    console.log('🚀 ~ error:', error);
-  }
-};
-
 //#region table
 
 export const listTable = async (database_name: string) => {
@@ -122,23 +112,6 @@ export const dropTable = async ({
   }
 };
 
-export const showTable = async ({
-  database_name,
-  table_name
-}: {
-  database_name: string;
-  table_name: string;
-}) => {
-  try {
-    const x = await get(
-      `${ApiUrl.databases}/${database_name}/${ApiUrl.tables}/${table_name}`
-    );
-    return x;
-  } catch (error) {
-    console.log('🚀 ~ error:', error);
-  }
-};
-
 export const showConfigs = async () => {
   try {
     const x = await get(`${ApiUrl.configs}`);
@@ -161,19 +134,19 @@ export const showVariables = async () => {
   }
 };
 
-export const showTableColumns = async ({
-  database_name,
-  table_name
-}: {
-  database_name: string;
-  table_name: string;
-}): Promise<ITableColumns[]> => {
+const fetchTableList = async <T,>(
+  database_name: string,
+  table_name: string,
+  suffix: string,
+  key: string,
+  map: (item: any) => T = (item) => item as T
+): Promise<T[]> => {
   try {
     const x = await get(
-      `${ApiUrl.databases}/${database_name}/${ApiUrl.tables}/${table_name}/${ApiUrl.columns}`
+      `${ApiUrl.databases}/${database_name}/${ApiUrl.tables}/${table_name}/${suffix}`
     );
-    if (isResponseListExist(x, 'columns')) {
-      return x.columns;
+    if (isResponseListExist(x, key)) {
+      return (x?.[key] ?? []).map(map);
     }
     return [];
   } catch (error: unknown) {
@@ -182,50 +155,47 @@ export const showTableColumns = async ({
   }
 };
 
-export const showTableIndexes = async ({
+export const showTableColumns = ({
   database_name,
   table_name
 }: {
   database_name: string;
   table_name: string;
-}): Promise<ITableIndex[]> => {
-  try {
-    const x = await get(
-      `${ApiUrl.databases}/${database_name}/${ApiUrl.tables}/${table_name}/${ApiUrl.indexes}`
-    );
-    if (isResponseListExist(x, 'indexes')) {
-      // The server names the projected columns `index_column_names`.
-      return x.indexes.map((index: any) => ({
-        index_name: index.index_name,
-        index_type: index.index_type ?? '-',
-        columns: index.index_column_names ?? index.columns ?? '-'
-      }));
-    }
-    return [];
-  } catch (error: unknown) {
-    console.log('🚀 ~ error:', error);
-    return [];
-  }
-};
+}): Promise<ITableColumns[]> =>
+  fetchTableList(database_name, table_name, ApiUrl.columns, 'columns');
 
-export const showTableSegments = async ({
+export const showTableIndexes = ({
   database_name,
   table_name
 }: {
   database_name: string;
   table_name: string;
-}): Promise<ITableSegment[]> => {
-  try {
-    const x = await get(
-      `${ApiUrl.databases}/${database_name}/${ApiUrl.tables}/${table_name}/${ApiUrl.segments}`
-    );
-    if (isResponseListExist(x, 'segments')) {
-      return x?.segments ?? [];
-    }
-    return [];
-  } catch (error: unknown) {
-    console.log('🚀 ~ error:', error);
-    return [];
-  }
-};
+}): Promise<ITableIndex[]> =>
+  fetchTableList(
+    database_name,
+    table_name,
+    ApiUrl.indexes,
+    'indexes',
+    // The server names the projected columns `index_column_names`.
+    (index: any) => ({
+      index_name: index.index_name,
+      index_type: index.index_type ?? '-',
+      columns: index.index_column_names ?? index.columns ?? '-'
+    })
+  );
+
+export const showTableSegments = ({
+  database_name,
+  table_name
+}: {
+  database_name: string;
+  table_name: string;
+}): Promise<ITableSegment[]> =>
+  fetchTableList(
+    database_name,
+    table_name,
+    ApiUrl.segments,
+    'segments',
+    (segment: ITableSegment) => segment
+  );
 //#endregion

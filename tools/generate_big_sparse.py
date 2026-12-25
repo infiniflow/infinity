@@ -1,11 +1,11 @@
 # generate 'test/sql/dml/import/test_import_big_sparse.slt' & 'test/sql/dml/import/test_insert_big_sparse.slt' & 'test/sql/dql/knn/sparse/test_knn_sparse_bmp_big.slt'
 # genrate 'test/data/csv/test_sparse/big_sparse.csv'
 
-import argparse
 import os
 
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import find_topk, generate_sparse_data
+from generate_util.cli import run_generate
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -197,20 +197,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate fvecs data for test")
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)
