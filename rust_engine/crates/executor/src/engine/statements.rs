@@ -13,6 +13,14 @@
 // limitations under the License.
 
 use super::*;
+
+fn sort_scored_desc(scored: &mut [(usize, f64)]) {
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+}
 use crate::engine::pg_compat::materialization;
 
 #[cfg(test)]
@@ -3409,6 +3417,30 @@ fn gate_holder(addr: usize) -> Option<String> {
 /// Every registered holder, `addr -> what`. Printed beside a report whose
 /// `holder=None`, so the address the waiter asked about can be compared against
 /// the ones actually registered - a gate taken through a path that does not
+fn deadlock_delay() -> Option<u64> {
+    std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+}
+
+macro_rules! start_rw_deadlock_report {
+    ($secs:expr, $what:expr, $kind:expr) => {
+        crate::scheduler::scheduler().spawn_task({
+            let what = $what.to_string();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs($secs)).await;
+                eprintln!(
+                    "[DEADLOCK] {what}: still waiting for the {} after {}s\n{:#?}",
+                    $kind,
+                    $secs,
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
+        })
+    };
+}
+
 /// register, or an address that differs by one deref, both look like "nobody
 /// holds it" otherwise.
 fn gate_holders_snapshot(addr: usize) -> String {
@@ -3439,11 +3471,7 @@ pub(crate) async fn lock_or_report<'a, T>(
     gate: &'a tokio::sync::Mutex<T>,
     what: &str,
 ) -> GateGuard<'a, T> {
-    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-    else {
+    let Some(secs) = deadlock_delay() else {
         return GateGuard {
             guard: gate.lock().await,
             addr: 0,
@@ -3521,23 +3549,10 @@ pub(crate) async fn lock_or_report_write<'a, T>(
 where
     T: ?Sized,
 {
-    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-    else {
+    let Some(secs) = deadlock_delay() else {
         return lock.write().await;
     };
-    let report = crate::scheduler::scheduler().spawn_task({
-        let what = what.to_string();
-        async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            eprintln!(
-                "[DEADLOCK] {what}: still waiting for the write lock after {secs}s\n{:#?}",
-                std::backtrace::Backtrace::force_capture()
-            );
-        }
-    });
+    let report = start_rw_deadlock_report!(secs, what, "write lock");
     let guard = lock.write().await;
     report.abort();
     guard
@@ -3551,23 +3566,10 @@ pub(crate) async fn lock_or_report_read<'a, T>(
 where
     T: ?Sized,
 {
-    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-    else {
+    let Some(secs) = deadlock_delay() else {
         return lock.read().await;
     };
-    let report = crate::scheduler::scheduler().spawn_task({
-        let what = what.to_string();
-        async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            eprintln!(
-                "[DEADLOCK] {what}: still waiting for the read lock after {secs}s\n{:#?}",
-                std::backtrace::Backtrace::force_capture()
-            );
-        }
-    });
+    let report = start_rw_deadlock_report!(secs, what, "read lock");
     let guard = lock.read().await;
     report.abort();
     guard
@@ -6088,6 +6090,21 @@ impl Engine {
     /// An import streams its batches through one transaction, so it keeps the
     /// encoded `(row id, text)` pairs rather than a second copy of the parsed
     /// rows; they are decoded here, once the commit has finished with them.
+    fn publish_chunk<F>(
+        &self,
+        table: &str,
+        published: &mut Vec<(usize, Vec<Value>)>,
+        also: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
+    {
+        also(table, published)?;
+        self.refresh_block_mirror_extra(table, published)?;
+        published.clear();
+        Ok(())
+    }
+
     pub(crate) fn publish_encoded_rows<T: AsRef<[u8]>>(
         &self,
         table: &str,
@@ -6136,14 +6153,11 @@ impl Engine {
                 }
             }
             if published.len() >= CHUNK {
-                also(table, &published)?;
-                self.refresh_block_mirror_extra(table, &published)?;
-                published.clear();
+                self.publish_chunk(table, &mut published, &mut also)?;
             }
         }
         if !published.is_empty() {
-            also(table, &published)?;
-            self.refresh_block_mirror_extra(table, &published)?;
+            self.publish_chunk(table, &mut published, &mut also)?;
         }
         Ok(())
     }
@@ -6185,14 +6199,11 @@ impl Engine {
             }
             published.push((seq_at(k), values));
             if published.len() >= CHUNK {
-                also(table, &published)?;
-                self.refresh_block_mirror_extra(table, &published)?;
-                published.clear();
+                self.publish_chunk(table, &mut published, &mut also)?;
             }
         }
         if !published.is_empty() {
-            also(table, &published)?;
-            self.refresh_block_mirror_extra(table, &published)?;
+            self.publish_chunk(table, &mut published, &mut also)?;
         }
         Ok(())
     }
@@ -6220,14 +6231,11 @@ impl Engine {
         for (k, row) in rows.iter().enumerate() {
             published.push((seq_at(k), row.clone()));
             if published.len() >= CHUNK {
-                also(table, &published)?;
-                self.refresh_block_mirror_extra(table, &published)?;
-                published.clear();
+                self.publish_chunk(table, &mut published, &mut also)?;
             }
         }
         if !published.is_empty() {
-            also(table, &published)?;
-            self.refresh_block_mirror_extra(table, &published)?;
+            self.publish_chunk(table, &mut published, &mut also)?;
         }
         Ok(())
     }
@@ -8999,12 +9007,16 @@ impl Engine {
     /// the column has several, which is what the reference's
     /// `TableIndexMeta::GetIndexBase` resolves for a plain `MATCH TEXT`.
     pub(crate) fn fulltext_index_id(&self, table: &str, column: &str) -> Option<u64> {
+        self.index_id_by_kind(table, column, "FULLTEXT")
+    }
+
+    fn index_id_by_kind(&self, table: &str, column: &str, kind: &str) -> Option<u64> {
         self.storage
             .catalog
             .indexes_of_table(&self.qualified_table(table))
             .ok()?
             .into_iter()
-            .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case("FULLTEXT"))
+            .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case(kind))
             .map(|im| im.id)
             .filter(|id| *id > 0)
     }
@@ -10272,6 +10284,14 @@ impl Engine {
         tables.get(tkey).and_then(|e| e.mv.get(&index_id)).cloned()
     }
 
+    fn column_position(&self, table: &str, column: &str) -> Result<usize> {
+        let schema = self.table_schema(table)?;
+        schema
+            .iter()
+            .position(|c| c == column)
+            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))
+    }
+
     fn multivector_index_context(
         &self,
         table: &str,
@@ -10279,11 +10299,7 @@ impl Engine {
         index_id: u64,
         key: &str,
     ) -> Result<(usize, std::path::PathBuf, String, String)> {
-        let schema = self.table_schema(table)?;
-        let ci = schema
-            .iter()
-            .position(|c| c == column)
-            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
+        let ci = self.column_position(table, column)?;
         let dir = self.dir.join("multivector").join(key.replace('/', "_"));
         // The options, the kind and the chunk list all belong to this index's
         // own record: two indexes on one column are two `PlaidIndex`es, and a
@@ -11684,11 +11700,7 @@ impl Engine {
         if seqs.is_empty() {
             return Ok(Vec::new());
         }
-        let schema = self.table_schema(table)?;
-        let ci = schema
-            .iter()
-            .position(|c| c == column)
-            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
+        let ci = self.column_position(table, column)?;
         let mut cursor = crate::blocks::BlockCursor::new(self, table)?;
         materialization::reserve_elements::<(u64, f32)>(seqs.len())?;
         let mut out = Vec::with_capacity(seqs.len());
@@ -11753,14 +11765,7 @@ impl Engine {
 
     /// The catalog id of the BMP index on `column` (a column carries one).
     fn sparse_index_id(&self, table: &str, column: &str) -> Option<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .ok()?
-            .into_iter()
-            .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case("BMP"))
-            .map(|im| im.id)
-            .filter(|id| *id > 0)
+        self.index_id_by_kind(table, column, "BMP")
     }
 
     /// Builds (once) the sparse BMP index of a column, dumping every segment so
@@ -11842,11 +11847,7 @@ impl Engine {
         // The counter the write paths maintain, like `multivector_index_for`:
         // `row_count` walks every block version file and slot.
         let reserved = self.sparse_reserved_rows(table, column, &tkey)?;
-        let schema = self.table_schema(table)?;
-        let ci = schema
-            .iter()
-            .position(|c| c == column)
-            .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
+        let ci = self.column_position(table, column)?;
         let store = self
             .storage
             .catalog
@@ -13758,23 +13759,44 @@ impl Engine {
         columns: &[String],
         hits: Vec<(u64, f64)>,
     ) -> Result<Vec<Vec<Value>>> {
-        materialization::reserve_elements::<u64>(hits.len())?;
-        materialization::reserve_elements::<(usize, Vec<Value>)>(hits.len())?;
-        let wanted: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
+        let scored = hits
+            .into_iter()
+            .map(|(seq, score)| (seq as usize, score))
+            .collect();
+        self.materialize_ranked_rows(table, schema, columns, scored, None, true)
+    }
+
+    fn materialize_ranked_rows(
+        &self,
+        table: &str,
+        schema: &[String],
+        columns: &[String],
+        scored: Vec<(usize, f64)>,
+        trace_col: Option<usize>,
+        skip_missing: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        materialization::reserve_elements::<u64>(scored.len())?;
+        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
+        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
         let read_cols = search_output_columns(columns, schema);
         let mut by_id: HashMap<usize, Vec<Value>> = self
             .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
             .into_iter()
             .collect();
+        if let Some(first_field_col) = trace_col {
+            self.trace_unfetchable_text_hits(table, schema, first_field_col, &wanted, &by_id);
+        }
         let mut out = Vec::new();
-        for (seq, score) in hits {
-            let Some(row) = by_id.remove(&(seq as usize)) else {
-                continue;
+        for (seq, score) in scored {
+            let row = match by_id.remove(&seq) {
+                Some(row) => row,
+                None if skip_missing => continue,
+                None => Vec::new(),
             };
             materialization::reserve_row(&row)?;
             materialization::reserve_elements::<Value>(columns.len())?;
             let mut row = Self::project_search_row(row, columns, schema);
-            Self::layout_search_row(&mut row, columns, seq as usize, score, 0.0, true);
+            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
             out.push(row);
         }
         Ok(out)
@@ -13887,27 +13909,7 @@ impl Engine {
         first_field_col: usize,
         scored: Vec<(usize, f64)>,
     ) -> Result<Vec<Vec<Value>>> {
-        materialization::reserve_elements::<u64>(scored.len())?;
-        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
-        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
-        let read_cols = search_output_columns(columns, schema);
-        let mut by_id: HashMap<usize, Vec<Value>> = self
-            .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
-            .into_iter()
-            .collect();
-        self.trace_unfetchable_text_hits(table, schema, first_field_col, &wanted, &by_id);
-        let mut out = Vec::new();
-        for (seq, score) in scored {
-            let Some(row) = by_id.remove(&seq) else {
-                continue;
-            };
-            materialization::reserve_row(&row)?;
-            materialization::reserve_elements::<Value>(columns.len())?;
-            let mut row = Self::project_search_row(row, columns, schema);
-            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
-            out.push(row);
-        }
-        Ok(out)
+        self.materialize_ranked_rows(table, schema, columns, scored, Some(first_field_col), true)
     }
 
     fn trace_unfetchable_text_hits(
@@ -14004,11 +14006,7 @@ impl Engine {
                 n_docs,
             },
         )?;
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        sort_scored_desc(&mut scored);
         scored.truncate(runtime.topn);
         self.materialize_scored_text_rows(table, schema, columns, scored)
     }
@@ -14020,24 +14018,7 @@ impl Engine {
         columns: &[String],
         scored: Vec<(usize, f64)>,
     ) -> Result<Vec<Vec<Value>>> {
-        materialization::reserve_elements::<u64>(scored.len())?;
-        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
-        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
-        let read_cols = search_output_columns(columns, schema);
-        let mut by_id: HashMap<usize, Vec<Value>> = self
-            .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
-            .into_iter()
-            .collect();
-        let mut out = Vec::new();
-        for (seq, score) in scored {
-            let row = by_id.remove(&seq).unwrap_or_default();
-            materialization::reserve_row(&row)?;
-            materialization::reserve_elements::<Value>(columns.len())?;
-            let mut row = Self::project_search_row(row, columns, schema);
-            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
-            out.push(row);
-        }
-        Ok(out)
+        self.materialize_ranked_rows(table, schema, columns, scored, None, false)
     }
 
     /// `rank_features=<col>^<tag>^<weight>,…`: each document's `<col>` value is a
@@ -14347,11 +14328,7 @@ impl Engine {
             &field_cols,
             min_should,
         )?;
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        sort_scored_desc(&mut scored);
         scored.truncate(topn);
         Ok((
             self.field_search_hits(table, scored, columns, &schema)?,
@@ -14444,24 +14421,7 @@ impl Engine {
         columns: &[String],
         schema: &[String],
     ) -> Result<Vec<Vec<Value>>> {
-        materialization::reserve_elements::<u64>(scored.len())?;
-        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
-        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
-        let read_cols = search_output_columns(columns, schema);
-        let mut by_id: HashMap<usize, Vec<Value>> = self
-            .fetch_some_rows_with_ids_wanted(table, &wanted, Some(&read_cols))?
-            .into_iter()
-            .collect();
-        let mut out = Vec::new();
-        for (seq, score) in scored {
-            let row = by_id.remove(&seq).unwrap_or_default();
-            materialization::reserve_row(&row)?;
-            materialization::reserve_elements::<Value>(columns.len())?;
-            let mut row = Self::project_search_row(row, columns, schema);
-            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
-            out.push(row);
-        }
-        Ok(out)
+        self.materialize_scored_text_rows(table, schema, columns, scored)
     }
 
     /// BM25 path for a column-less field-qualified query. The query string is
@@ -14531,11 +14491,7 @@ impl Engine {
             (delta_term, delta_phrase),
             (bm25_k1, bm25_b),
         )?;
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        sort_scored_desc(&mut scored);
         scored.truncate(topn);
         Ok((
             self.field_search_hits(table, scored, columns, &schema)?,
@@ -15751,10 +15707,43 @@ impl Engine {
         let Some(index) = index.filter(|i| multivector_index_usable(i, false)) else {
             return Ok(None);
         };
+        self.multi_vector_match_output(
+            table,
+            &column,
+            dims,
+            &query,
+            index,
+            topn,
+            threshold,
+            columns,
+            schema,
+            in_filter,
+            search_filter,
+            params,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn multi_vector_match_output(
+        &self,
+        table: &str,
+        column: &str,
+        dims: usize,
+        query: &[Vec<f32>],
+        index: Arc<std::sync::RwLock<MultiVectorIndex>>,
+        topn: usize,
+        threshold: Option<f64>,
+        columns: &[String],
+        schema: &[String],
+        in_filter: Option<&Expr>,
+        search_filter: Option<&Expr>,
+        params: &str,
+    ) -> Result<Option<Vec<Vec<Value>>>> {
         let filters: Vec<&Expr> = [in_filter, search_filter].into_iter().flatten().collect();
         let out = self
             .search_multivector_index(
-                table, &column, dims, &query, index, topn, threshold, columns, schema, &filters,
+                table, column, dims, query, index, topn, threshold, columns, schema, &filters,
                 params,
             )
             .await?;
@@ -15811,14 +15800,21 @@ impl Engine {
         let Some(index) = index.filter(|i| multivector_index_usable(i, true)) else {
             return Ok(None);
         };
-        let filters: Vec<&Expr> = [in_filter, search_filter].into_iter().flatten().collect();
-        let out = self
-            .search_multivector_index(
-                table, &column, dims, &query, index, topn, threshold, columns, schema, &filters,
-                params,
-            )
-            .await?;
-        Ok(Some(out))
+        self.multi_vector_match_output(
+            table,
+            &column,
+            dims,
+            &query,
+            index,
+            topn,
+            threshold,
+            columns,
+            schema,
+            in_filter,
+            search_filter,
+            params,
+        )
+        .await
     }
 
     fn fetch_match_candidates(

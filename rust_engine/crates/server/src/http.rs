@@ -1843,6 +1843,57 @@ pub fn route<'a>(
     Box::pin(route_inner(engine, peer, method, path, body))
 }
 
+macro_rules! route_table_doc {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str, $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_async {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_sync {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $body:block) => {
+        fn $name($engine: &Arc<Engine>, $db: &str, $table: &str) -> (u16, String) $body
+    };
+}
+macro_rules! route_collection {
+    ($name:ident, $engine:ident, $peer:ident, $method:ident, $parts:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $peer: &PeerManager, $method: &str, $parts: &[&str], $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_snapshot_doc {
+    ($name:ident, $engine:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_index_doc {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $index:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str, $index: &str, $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_index_sync {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $index:ident, $body:block) => {
+        fn $name($engine: &Arc<Engine>, $db: &str, $table: &str, $index: &str) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_parts_doc {
+    ($name:ident, $engine:ident, $parts:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $parts: &[&str], $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_database_doc {
+    ($name:ident, $engine:ident, $db:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $db: &str, $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_instance_route {
+    ($name:ident, $engine:ident, $peer:ident, $method:ident, $parts:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $peer: &PeerManager, $method: &str, $parts: &[&str], $doc: &Json) -> (u16, String) $body
+    };
+}
+
 async fn route_inner(
     engine: &Arc<Engine>,
     peer: &PeerManager,
@@ -1907,13 +1958,7 @@ fn request_path_parts(path: &str) -> Vec<&str> {
         .collect()
 }
 
-async fn route_resource(
-    engine: &Arc<Engine>,
-    peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_resource, engine, peer, method, parts, doc, {
     match parts.first().copied() {
         Some("databases") => route_databases(engine, peer, method, parts, doc).await,
         Some("configs") => route_configs(engine, peer, method, parts, doc).await,
@@ -1923,7 +1968,7 @@ async fn route_resource(
         Some("admin") => route_admin(engine, peer, method, parts, doc).await,
         _ => not_found(),
     }
-}
+});
 
 /// Runs statements the handler built itself.
 ///
@@ -1943,15 +1988,9 @@ async fn run_ast(
         .map_err(|e| engine_err(&e))
 }
 
-/// `/databases*`: the database-level routes, plus a dispatch into the
-/// router that owns the resource named by the segment after the table.
-async fn route_databases(
-    engine: &Arc<Engine>,
-    peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+// `/databases*`: the database-level routes, plus a dispatch into the
+// router that owns the resource named by the segment after the table.
+route_collection!(route_databases, engine, peer, method, parts, doc, {
     match (method, parts) {
         ("GET", ["databases"]) => database_list_json(engine),
         ("POST", ["databases", db]) => database_create_route(engine, db, doc).await,
@@ -1977,7 +2016,7 @@ async fn route_databases(
         }
         _ => not_found(),
     }
-}
+});
 
 fn database_list_json(engine: &Arc<Engine>) -> (u16, String) {
     let names: Vec<String> = engine.catalog().list_databases().unwrap_or_default();
@@ -1988,7 +2027,7 @@ fn database_list_json(engine: &Arc<Engine>) -> (u16, String) {
     )
 }
 
-async fn database_create_route(engine: &Arc<Engine>, db: &str, doc: &Json) -> (u16, String) {
+route_database_doc!(database_create_route, engine, db, doc, {
     let Some(db) = ident(db) else {
         return (404, String::new());
     };
@@ -2014,9 +2053,9 @@ async fn database_create_route(engine: &Arc<Engine>, db: &str, doc: &Json) -> (u
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
-async fn database_delete_route(engine: &Arc<Engine>, db: &str, doc: &Json) -> (u16, String) {
+route_database_doc!(database_delete_route, engine, db, doc, {
     let Some(db) = ident(db) else {
         return (404, String::new());
     };
@@ -2031,7 +2070,7 @@ async fn database_delete_route(engine: &Arc<Engine>, db: &str, doc: &Json) -> (u
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
 fn database_get_route(engine: &Arc<Engine>, db: &str) -> (u16, String) {
     let Some(db) = ident(db) else {
@@ -2055,15 +2094,9 @@ fn database_get_route(engine: &Arc<Engine>, db: &str) -> (u16, String) {
     )
 }
 
-/// O
-#[allow(clippy::too_many_arguments)]
-async fn route_tables(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+// O
+
+route_collection!(route_tables, engine, _peer, method, parts, doc, {
     match method {
         "POST" => route_tables_post(engine, parts, doc).await,
         "DELETE" => route_tables_delete(engine, parts, doc).await,
@@ -2071,13 +2104,13 @@ async fn route_tables(
         "PUT" => route_tables_put(engine, parts, doc).await,
         _ => not_found(),
     }
-}
+});
 
 fn not_found() -> (u16, String) {
     (404, "{\"error\":\"not found\"}".to_string())
 }
 
-async fn route_tables_post(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> (u16, String) {
+route_table_parts_doc!(route_tables_post, engine, parts, doc, {
     match parts {
         ["databases", db, "tables", table] => route_tables_create(engine, db, table, doc).await,
         ["databases", db, "tables", table, "rename"] => {
@@ -2085,9 +2118,9 @@ async fn route_tables_post(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> 
         }
         _ => not_found(),
     }
-}
+});
 
-async fn route_tables_delete(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> (u16, String) {
+route_table_parts_doc!(route_tables_delete, engine, parts, doc, {
     if let ["databases", db, "tables", table] = parts {
         let (Some(db), Some(table)) = (ident(db), ident(table)) else {
             return (404, String::new());
@@ -2105,9 +2138,9 @@ async fn route_tables_delete(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -
             .map_or_else(|e| e, |_| (200, ok_json()));
     }
     not_found()
-}
+});
 
-async fn route_tables_get(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> (u16, String) {
+route_table_parts_doc!(route_tables_get, engine, parts, doc, {
     match parts {
         ["databases", db, "tables"] => route_tables_list(engine, db),
         ["databases", db, "tables", table, "meta"] => {
@@ -2117,9 +2150,9 @@ async fn route_tables_get(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> (
         ["databases", db, "table", table] => route_tables_export(engine, db, table, doc).await,
         _ => not_found(),
     }
-}
+});
 
-async fn route_tables_put(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> (u16, String) {
+route_table_parts_doc!(route_tables_put, engine, parts, doc, {
     match parts {
         ["databases", db, "tables", table] => route_tables_import(engine, db, table, doc).await,
         ["databases", db, "tables", table, "compact"] => {
@@ -2137,14 +2170,9 @@ async fn route_tables_put(engine: &Arc<Engine>, parts: &[&str], doc: &Json) -> (
         }
         _ => not_found(),
     }
-}
+});
 
-async fn route_tables_create(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_tables_create, engine, db, table, doc, {
     let Some(db) = ident(db) else {
         return err_response(3003, "invalid database name");
     };
@@ -2184,7 +2212,7 @@ async fn route_tables_create(
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
 fn parse_create_table_columns(
     fields: &[Json],
@@ -2271,7 +2299,7 @@ fn join_json_strings(items: &[String]) -> String {
         .join(",")
 }
 
-fn route_tables_show(engine: &Arc<Engine>, db: &str, table: &str) -> (u16, String) {
+route_table_sync!(route_tables_show, engine, db, table, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2294,14 +2322,9 @@ fn route_tables_show(engine: &Arc<Engine>, db: &str, table: &str) -> (u16, Strin
         }
         _ => err_response(3022, &format!("table '{table}' does not exist")),
     }
-}
+});
 
-async fn route_tables_meta(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_tables_meta, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2313,7 +2336,7 @@ async fn route_tables_meta(
         Ok(results) => render_explain_rows(results),
         Err(e) => e,
     }
-}
+});
 
 fn explain_statement_from_doc(
     doc: &Json,
@@ -2385,12 +2408,7 @@ fn explain_row_json(cols: &[String], row: &[String]) -> String {
     entry
 }
 
-async fn route_tables_import(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_tables_import, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2426,7 +2444,7 @@ async fn route_tables_import(
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
 fn json_header_option(doc: &Json) -> bool {
     doc.get("header")
@@ -2437,12 +2455,7 @@ fn json_header_option(doc: &Json) -> bool {
         .unwrap_or(false)
 }
 
-async fn route_tables_export(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_tables_export, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2454,7 +2467,7 @@ async fn route_tables_export(
         Ok(()) => (200, ok_json()),
         Err(e) => e,
     }
-}
+});
 
 struct TableExportDoc {
     file: String,
@@ -2586,12 +2599,7 @@ fn export_count(results: Vec<QueryResult>) -> i64 {
         .unwrap_or(0)
 }
 
-async fn route_tables_rename(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_tables_rename, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2610,9 +2618,9 @@ async fn route_tables_rename(
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
-async fn route_tables_compact(engine: &Arc<Engine>, db: &str, table: &str) -> (u16, String) {
+route_table_async!(route_tables_compact, engine, db, table, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2620,17 +2628,11 @@ async fn route_tables_compact(engine: &Arc<Engine>, db: &str, table: &str) -> (u
         Ok(()) => (200, ok_json()),
         Err(e) => engine_err(&e),
     }
-}
+});
 
-/// A
-#[allow(clippy::too_many_arguments)]
-async fn route_columns(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+// A
+
+route_collection!(route_columns, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("POST", ["databases", db, "tables", table, "columns"]) => {
             route_add_columns(engine, db, table, doc).await
@@ -2643,14 +2645,9 @@ async fn route_columns(
         }
         _ => not_found(),
     }
-}
+});
 
-async fn route_add_columns(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_add_columns, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2665,7 +2662,7 @@ async fn route_add_columns(
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
 fn parse_alter_columns(doc: &Json) -> std::result::Result<Vec<parser::ColumnDef>, (u16, String)> {
     let fields = match doc.get("fields").and_then(Json::as_arr) {
@@ -2706,12 +2703,7 @@ fn column_not_null_alter(f: &Json) -> bool {
         .unwrap_or(false)
 }
 
-async fn route_drop_columns(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_drop_columns, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2733,9 +2725,9 @@ async fn route_drop_columns(
         }
     }
     (200, ok_json())
-}
+});
 
-async fn route_list_columns(engine: &Arc<Engine>, db: &str, table: &str) -> (u16, String) {
+route_table_async!(route_list_columns, engine, db, table, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2757,7 +2749,7 @@ async fn route_list_columns(engine: &Arc<Engine>, db: &str, table: &str) -> (u16
         }
         Err(e) => e,
     }
-}
+});
 
 fn column_row_json(r: &[String]) -> String {
     let name = r.first().map(String::as_str).unwrap_or("");
@@ -2782,15 +2774,9 @@ fn column_row_json(r: &[String]) -> String {
     )
 }
 
-/// A
-#[allow(clippy::too_many_arguments)]
-async fn route_indexes(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+// A
+
+route_collection!(route_indexes, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("POST", ["databases", db, "tables", table, "indexes", index]) => {
             route_create_index(engine, db, table, index, doc).await
@@ -2812,15 +2798,9 @@ async fn route_indexes(
         }
         _ => not_found(),
     }
-}
+});
 
-async fn route_create_index(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    index: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_index_doc!(route_create_index, engine, db, table, index, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2856,7 +2836,7 @@ async fn route_create_index(
         }
         Err(e) => e,
     }
-}
+});
 
 fn index_route_target(doc: &Json) -> &str {
     doc.get("fields")
@@ -2896,7 +2876,7 @@ fn index_route_params(info: &Json) -> Vec<(String, String)> {
     raw
 }
 
-fn route_alter_index(engine: &Arc<Engine>, db: &str, table: &str, index: &str) -> (u16, String) {
+route_table_index_sync!(route_alter_index, engine, db, table, index, {
     let (Some(_db), Some(table), Some(index)) = (ident(db), ident(table), ident(index)) else {
         return (404, String::new());
     };
@@ -2910,15 +2890,9 @@ fn route_alter_index(engine: &Arc<Engine>, db: &str, table: &str, index: &str) -
         return err_response(3023, &format!("index '{index}' does not exist"));
     }
     (200, ok_json())
-}
+});
 
-async fn route_drop_index(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    index: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_index_doc!(route_drop_index, engine, db, table, index, doc, {
     let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index)) else {
         return (404, String::new());
     };
@@ -2934,7 +2908,7 @@ async fn route_drop_index(
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
 async fn route_dump_index(
     engine: &Arc<Engine>,
@@ -2952,7 +2926,7 @@ async fn route_dump_index(
     }
 }
 
-fn route_list_indexes(engine: &Arc<Engine>, db: &str, table: &str) -> (u16, String) {
+route_table_sync!(route_list_indexes, engine, db, table, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2979,9 +2953,9 @@ fn route_list_indexes(engine: &Arc<Engine>, db: &str, table: &str) -> (u16, Stri
             "{{\"error_code\":0,\"error_msg\":\"OK\",\"indexes\":[{objs}],\"index_names\":[{list}]}}"
         ),
     )
-}
+});
 
-fn route_show_index(engine: &Arc<Engine>, db: &str, table: &str, index: &str) -> (u16, String) {
+route_table_index_sync!(route_show_index, engine, db, table, index, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -2996,7 +2970,7 @@ fn route_show_index(engine: &Arc<Engine>, db: &str, table: &str, index: &str) ->
         Some(i) => (200, index_info_json(engine, &full, &db, &table, &i)),
         None => err_response(3023, &format!("index '{index}' does not exist")),
     }
-}
+});
 
 fn index_info_json(
     engine: &Arc<Engine>,
@@ -3029,15 +3003,9 @@ fn index_info_json(
     )
 }
 
-/// A
-#[allow(clippy::too_many_arguments)]
-async fn route_docs(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+// A
+
+route_collection!(route_docs, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("POST", ["databases", db, "tables", table, "docs"]) => {
             route_docs_insert(engine, db, table, doc).await
@@ -3053,14 +3021,9 @@ async fn route_docs(
         }
         _ => not_found(),
     }
-}
+});
 
-async fn route_docs_insert(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_docs_insert, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -3089,7 +3052,7 @@ async fn route_docs_insert(
         ),
         Err(e) => e,
     }
-}
+});
 
 fn docs_insert_rows(doc: &Json) -> Vec<Json> {
     match doc {
@@ -3192,12 +3155,7 @@ async fn execute_docs_insert(
     Ok(n)
 }
 
-async fn route_docs_delete(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_docs_delete, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -3220,14 +3178,9 @@ async fn route_docs_delete(
         ),
         Err(e) => e,
     }
-}
+});
 
-async fn route_docs_update(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_docs_update, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -3257,7 +3210,7 @@ async fn route_docs_update(
     run_ast(engine, stmt, "")
         .await
         .map_or_else(|e| e, |_| (200, ok_json()))
-}
+});
 
 fn docs_update_assignments(
     update: &[(String, Json)],
@@ -3276,12 +3229,7 @@ fn docs_update_assignments(
     Ok(assignments)
 }
 
-async fn route_docs_search(
-    engine: &Arc<Engine>,
-    db: &str,
-    table: &str,
-    doc: &Json,
-) -> (u16, String) {
+route_table_doc!(route_docs_search, engine, db, table, doc, {
     let (Some(db), Some(table)) = (ident(db), ident(table)) else {
         return (404, String::new());
     };
@@ -3310,7 +3258,7 @@ async fn route_docs_search(
         }
         Err(e) => e,
     }
-}
+});
 
 fn docs_output_types(types: &[(String, String)], cols: &[String]) -> Vec<String> {
     cols.iter()
@@ -3477,13 +3425,7 @@ async fn route_segments(
     }
 }
 
-async fn route_configs(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_configs, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("GET", ["configs"]) => (200, configs_json(engine)),
         ("GET", ["configs", name]) => match engine.config_get(name) {
@@ -3531,15 +3473,9 @@ async fn route_configs(
         // `{"error_code":0,"<name>":"<value>",…}` — not a list.
         _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
-}
+});
 
-async fn route_variables(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_variables, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("GET", ["variables", scope]) if variables_scope(scope).is_some() => {
             let scope = variables_scope(scope).expect("checked above");
@@ -3602,15 +3538,9 @@ async fn route_variables(
         //      `Create*SnapshotHandler`, http_server_impl.cpp:3491-3860) ----
         _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
-}
+});
 
-async fn route_snapshots(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_snapshots, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("GET", ["snapshots"]) => snapshot_list_json(engine),
         ("GET", ["snapshots", name]) => snapshot_show_json(engine, name),
@@ -3635,7 +3565,7 @@ async fn route_snapshots(
         }
         _ => not_found(),
     }
-}
+});
 
 fn snapshot_list_json(engine: &Arc<Engine>) -> (u16, String) {
     match engine.snapshot_names() {
@@ -3681,7 +3611,7 @@ async fn run_snapshot_stmt(engine: &Arc<Engine>, stmt: Statement) -> (u16, Strin
         .map_or_else(|e| e, |_| (200, ok_json()))
 }
 
-async fn snapshot_create_table_route(engine: &Arc<Engine>, doc: &Json) -> (u16, String) {
+route_snapshot_doc!(snapshot_create_table_route, engine, doc, {
     let db = doc
         .get("db_name")
         .and_then(Json::as_str)
@@ -3702,33 +3632,33 @@ async fn snapshot_create_table_route(engine: &Arc<Engine>, doc: &Json) -> (u16, 
         table: format!("{db}.{table}"),
     };
     run_snapshot_stmt(engine, stmt).await
-}
+});
 
-async fn snapshot_restore_route(engine: &Arc<Engine>, doc: &Json) -> (u16, String) {
+route_snapshot_doc!(snapshot_restore_route, engine, doc, {
     let snapshot = match snapshot_required(doc) {
         Ok(n) => n,
         Err(e) => return e,
     };
     run_snapshot_stmt(engine, Statement::RestoreSnapshot { name: snapshot }).await
-}
+});
 
-async fn snapshot_create_system_route(engine: &Arc<Engine>, doc: &Json) -> (u16, String) {
+route_snapshot_doc!(snapshot_create_system_route, engine, doc, {
     let snapshot = match snapshot_required(doc) {
         Ok(n) => n,
         Err(e) => return e,
     };
     run_snapshot_stmt(engine, Statement::CreateSystemSnapshot { name: snapshot }).await
-}
+});
 
-async fn snapshot_restore_system_route(engine: &Arc<Engine>, doc: &Json) -> (u16, String) {
+route_snapshot_doc!(snapshot_restore_system_route, engine, doc, {
     let snapshot = match snapshot_required(doc) {
         Ok(n) => n,
         Err(e) => return e,
     };
     run_snapshot_stmt(engine, Statement::RestoreSystemSnapshot { name: snapshot }).await
-}
+});
 
-async fn snapshot_create_database_route(engine: &Arc<Engine>, doc: &Json) -> (u16, String) {
+route_snapshot_doc!(snapshot_create_database_route, engine, doc, {
     let db = doc
         .get("db_name")
         .and_then(Json::as_str)
@@ -3745,9 +3675,9 @@ async fn snapshot_create_database_route(engine: &Arc<Engine>, doc: &Json) -> (u1
         database: db.to_string(),
     };
     run_snapshot_stmt(engine, stmt).await
-}
+});
 
-async fn snapshot_restore_database_route(engine: &Arc<Engine>, doc: &Json) -> (u16, String) {
+route_snapshot_doc!(snapshot_restore_database_route, engine, doc, {
     let snapshot = match snapshot_required(doc) {
         Ok(n) => n,
         Err(e) => return e,
@@ -3757,15 +3687,9 @@ async fn snapshot_restore_database_route(engine: &Arc<Engine>, doc: &Json) -> (u
         Statement::RestoreDatabaseSnapshot { name: snapshot },
     )
     .await
-}
+});
 
-async fn route_instance(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    _doc: &Json,
-) -> (u16, String) {
+route_instance_route!(route_instance, engine, _peer, method, parts, _doc, {
     match method {
         "POST" if parts == ["instance", "flush"] => match engine.flush().await {
             Ok(()) => (200, ok_json()),
@@ -3774,7 +3698,7 @@ async fn route_instance(
         "GET" => route_instance_get(engine, parts),
         _ => not_found(),
     }
-}
+});
 
 fn route_instance_get(engine: &Arc<Engine>, parts: &[&str]) -> (u16, String) {
     if parts.first() != Some(&"instance") {

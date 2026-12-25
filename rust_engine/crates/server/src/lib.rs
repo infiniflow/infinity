@@ -747,36 +747,54 @@ impl Server {
 
 /// Reads the args of a `Connect` CALL (after the message head): `{1: ConnectRequest{1: i64}}`.
 fn read_connect_args(ip: &mut TwIn<&mut impl Read>) -> Result<i64> {
-    let f = ip.read_field_begin()?;
-    let cv = if f.field_type == TType::Struct {
-        ip.read_struct_begin()?;
-        let f2 = ip.read_field_begin()?;
-        let cv = if f2.field_type == TType::I64 {
-            ip.read_i64()?
-        } else {
-            0
-        };
-        let _ = ip.read_field_end();
-        let _ = ip.read_field_begin();
-        ip.read_struct_end()?;
-        cv
-    } else {
-        0
-    };
-    let _ = ip.read_field_end();
-    let _ = ip.read_field_begin();
-    ip.read_struct_end()?;
-    Ok(cv)
+    read_i64_struct_arg(ip, false)
 }
 
 /// Reads the args of a `CommonRequest` CALL (after the message head): `{1: CommonRequest{1: i64}}`.
 fn read_common_args(ip: &mut TwIn<&mut impl Read>) -> Result<i64> {
-    ip.read_struct_begin()?;
+    read_i64_struct_arg(ip, true)
+}
+
+fn read_list<T, R: Read>(
+    ip: &mut TwIn<&mut R>,
+    mut read: impl FnMut(&mut TwIn<&mut R>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let l = ip.read_list_begin()?;
+    let mut out = Vec::with_capacity(l.size.max(0) as usize);
+    for _ in 0..l.size {
+        out.push(read(ip)?);
+    }
+    ip.read_list_end()?;
+    Ok(out)
+}
+
+fn read_string_request_bytes(mut reader: &[u8]) -> Result<(i64, HashMap<i16, String>)> {
+    let mut ip = TwIn::new(&mut reader, true);
+    read_string_request(&mut ip)
+}
+
+fn read_sid_name_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
+    let (mut sid, mut name) = (0i64, String::new());
+    ip.read_request_fields(|ip, f| {
+        match (f.id, f.field_type) {
+            (Some(1), TType::I64) => sid = ip.read_i64()?,
+            (Some(2), TType::String) => name = ip.read_string()?,
+            _ => ip.skip(f.field_type)?,
+        }
+        Ok(())
+    })?;
+    Ok((sid, name))
+}
+
+fn read_i64_struct_arg(ip: &mut TwIn<&mut impl Read>, outer_started: bool) -> Result<i64> {
+    if outer_started {
+        ip.read_struct_begin()?;
+    }
     let f = ip.read_field_begin()?;
-    let sid = if f.field_type == TType::Struct {
+    let value = if f.field_type == TType::Struct {
         ip.read_struct_begin()?;
         let f2 = ip.read_field_begin()?;
-        let sid = if f2.field_type == TType::I64 {
+        let value = if f2.field_type == TType::I64 {
             ip.read_i64()?
         } else {
             0
@@ -784,14 +802,14 @@ fn read_common_args(ip: &mut TwIn<&mut impl Read>) -> Result<i64> {
         let _ = ip.read_field_end();
         let _ = ip.read_field_begin();
         ip.read_struct_end()?;
-        sid
+        value
     } else {
         0
     };
     let _ = ip.read_field_end();
     let _ = ip.read_field_begin();
     ip.read_struct_end()?;
-    Ok(sid)
+    Ok(value)
 }
 
 /// Skips an args struct (for unknown methods).
@@ -903,6 +921,19 @@ pub(crate) enum ArmResponse {
 /// The arms live in one function per family (`dispatch_catalog`,
 /// `dispatch_write`, …) so that adding an RPC grows a family rather than this
 /// dispatcher; the name sets are disjoint, so the order does not matter.
+
+macro_rules! dispatch_reader_arm {
+    ($name:ident, $reader:ident, $engine:ident, $body:block) => {
+        async fn $name($reader: &[u8], $engine: Option<Arc<Engine>>) -> Result<ArmResponse> $body
+    };
+}
+
+macro_rules! dispatch_named_arm {
+    ($name:ident, $name_arg:ident, $reader:ident, $engine:ident, $body:block) => {
+        async fn $name($name_arg: &str, $reader: &[u8], $engine: Option<Arc<Engine>>) -> Result<ArmResponse> $body
+    };
+}
+
 async fn dispatch_arm(
     name: &str,
     reader: &[u8],
@@ -1041,7 +1072,7 @@ async fn dispatch_catalog(
     }
 }
 
-async fn dispatch_create_table(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_create_table, reader, engine, {
     let mut reader = reader;
 
     let req = {
@@ -1050,9 +1081,9 @@ async fn dispatch_create_table(reader: &[u8], engine: Option<Arc<Engine>>) -> Re
     };
     let resp = run_create_table(engine.as_deref(), &req).await;
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_list_database(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_list_database, reader, engine, {
     let mut reader = reader;
 
     let _sid = {
@@ -1071,9 +1102,9 @@ async fn dispatch_list_database(reader: &[u8], engine: Option<Arc<Engine>>) -> R
         None => vec!["default_db".to_string()],
     };
     Ok(ArmResponse::List(names))
-}
+});
 
-async fn dispatch_show_table(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_show_table, reader, engine, {
     let mut reader = reader;
 
     let (db, table, _sid) = {
@@ -1125,7 +1156,7 @@ async fn dispatch_show_table(reader: &[u8], engine: Option<Arc<Engine>>) -> Resu
         segment_count: segments,
         row_count,
     })
-}
+});
 
 struct DbTableArgs {
     sid: i64,
@@ -1180,11 +1211,7 @@ impl DbTableArgs {
     }
 }
 
-async fn dispatch_db_table_ops(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
+dispatch_named_arm!(dispatch_db_table_ops, name, reader, engine, {
     let a = DbTableArgs::read(reader)?;
     let resp = match name {
         "CreateDatabase" => create_database_op(engine, &a).await,
@@ -1196,7 +1223,7 @@ async fn dispatch_db_table_ops(
         _ => ok_response(a.sid),
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
 fn invalid_db_response(a: &DbTableArgs) -> CommonResponse {
     CommonResponse {
@@ -1298,7 +1325,7 @@ async fn drop_index_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonRe
     .await
 }
 
-async fn dispatch_add_columns(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_add_columns, reader, engine, {
     let mut reader = reader;
 
     let (db, table, cols, sid) = {
@@ -1317,9 +1344,9 @@ async fn dispatch_add_columns(reader: &[u8], engine: Option<Arc<Engine>>) -> Res
     )
     .await;
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_drop_columns(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_drop_columns, reader, engine, {
     let mut reader = reader;
 
     let (db, table, names, sid) = {
@@ -1343,9 +1370,9 @@ async fn dispatch_drop_columns(reader: &[u8], engine: Option<Arc<Engine>>) -> Re
         }
     }
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_show_segments(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_show_segments, reader, engine, {
     let mut reader = reader;
 
     let (sid, db, table) = {
@@ -1371,9 +1398,9 @@ async fn dispatch_show_segments(reader: &[u8], engine: Option<Arc<Engine>>) -> R
     let types: Vec<String> = SHOW_SEGMENTS_TYPES.iter().map(|t| t.to_string()).collect();
     let resp = select_response_from_typed(&columns, &types, &rows);
     Ok(ArmResponse::Select(resp))
-}
+});
 
-async fn dispatch_show_blocks(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_show_blocks, reader, engine, {
     let mut reader = reader;
 
     let (sid, db, table, segment) = {
@@ -1391,15 +1418,10 @@ async fn dispatch_show_blocks(reader: &[u8], engine: Option<Arc<Engine>>) -> Res
     let types: Vec<String> = SHOW_BLOCKS_TYPES.iter().map(|t| t.to_string()).collect();
     let resp = select_response_from_typed(&columns, &types, &rows);
     Ok(ArmResponse::Select(resp))
-}
+});
 
-async fn dispatch_show_columns(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
-    let mut reader = reader;
-
-    let (_sid, fields) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_reader_arm!(dispatch_show_columns, reader, engine, {
+    let (_sid, fields) = read_string_request_bytes(reader)?;
     let db = fields.get(&1).cloned().unwrap_or_default();
     let table = fields.get(&2).cloned().unwrap_or_default();
     let full = full_table_name(&db, &table);
@@ -1457,15 +1479,10 @@ async fn dispatch_show_columns(reader: &[u8], engine: Option<Arc<Engine>>) -> Re
         },
     };
     Ok(ArmResponse::Select(resp))
-}
+});
 
-async fn dispatch_list_table(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
-    let mut reader = reader;
-
-    let (_sid, fields) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_reader_arm!(dispatch_list_table, reader, engine, {
+    let (_sid, fields) = read_string_request_bytes(reader)?;
     let db = fields.get(&1).cloned().unwrap_or_default();
     let prefix = format!("{db}.");
     // Same reason as `ListDatabase`: the catalog walk is RocksDB I/O.
@@ -1487,15 +1504,10 @@ async fn dispatch_list_table(reader: &[u8], engine: Option<Arc<Engine>>) -> Resu
         None => Vec::new(),
     };
     Ok(ArmResponse::List(names))
-}
+});
 
-async fn dispatch_show_database(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
-    let mut reader = reader;
-
-    let (_sid, fields) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_reader_arm!(dispatch_show_database, reader, engine, {
+    let (_sid, fields) = read_string_request_bytes(reader)?;
     let db = fields.get(&1).cloned().unwrap_or_default();
     let prefix = format!("{db}.");
     // Same reason as `ListDatabase`.
@@ -1516,7 +1528,7 @@ async fn dispatch_show_database(reader: &[u8], engine: Option<Arc<Engine>>) -> R
         table_count,
         comment: String::new(),
     })
-}
+});
 
 async fn dispatch_show_current_node(reader: &[u8], peer: &PeerManager) -> Result<ArmResponse> {
     let mut reader = reader;
@@ -1532,21 +1544,17 @@ async fn dispatch_show_current_node(reader: &[u8], peer: &PeerManager) -> Result
     })
 }
 
-/// Secondary and full-text indexes.
-async fn dispatch_index(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
+// Secondary and full-text indexes.
+dispatch_named_arm!(dispatch_index, name, reader, engine, {
     match name {
         "ShowIndex" => dispatch_show_index(reader, engine).await,
         "ListIndex" => dispatch_list_index(reader, engine).await,
         "CreateIndex" => dispatch_create_index(reader, engine).await,
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
     }
-}
+});
 
-async fn dispatch_show_index(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_show_index, reader, engine, {
     let mut reader = reader;
     let (db, table, index_name, _sid) = {
         let mut ip = TwIn::new(&mut reader, true);
@@ -1594,7 +1602,7 @@ async fn dispatch_show_index(reader: &[u8], engine: Option<Arc<Engine>>) -> Resu
         segment_index_count: info.as_ref().map(|i| i.segment_index_count.to_string()),
         column_id: info.as_ref().map(|i| i.column_id.clone()),
     })
-}
+});
 
 struct ShowIndexWire {
     other_parameters: String,
@@ -1630,12 +1638,8 @@ async fn show_index_lookup(
         .await
 }
 
-async fn dispatch_list_index(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
-    let mut reader = reader;
-    let (_sid, fields) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_reader_arm!(dispatch_list_index, reader, engine, {
+    let (_sid, fields) = read_string_request_bytes(reader)?;
     // `ListIndexRequest { 1: db_name, 2: table_name, ... }`: the
     // database has to name the table.
     let db = fields.get(&1).cloned().unwrap_or_default();
@@ -1652,7 +1656,7 @@ async fn dispatch_list_index(reader: &[u8], engine: Option<Arc<Engine>>) -> Resu
         .map(|im| im.name)
         .collect();
     Ok(ArmResponse::List(names))
-}
+});
 
 async fn list_indexes_for_table(eng: Arc<Engine>, named: String) -> Vec<catalog::IndexMeta> {
     executor::scheduler()
@@ -1669,7 +1673,7 @@ async fn list_indexes_for_table(eng: Arc<Engine>, named: String) -> Vec<catalog:
         .unwrap_or_default()
 }
 
-async fn dispatch_create_index(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_create_index, reader, engine, {
     let mut reader = reader;
     let req = {
         let mut ip = TwIn::new(&mut reader, true);
@@ -1687,7 +1691,7 @@ async fn dispatch_create_index(reader: &[u8], engine: Option<Arc<Engine>>) -> Re
         run_create_index(engine.as_ref(), &full, &req, &target).await
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
 async fn run_create_index(
     engine: Option<&Arc<Engine>>,
@@ -1727,12 +1731,8 @@ async fn run_create_index(
     resp
 }
 
-/// Row writes and the bulk copy paths.
-async fn dispatch_write(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
+// Row writes and the bulk copy paths.
+dispatch_named_arm!(dispatch_write, name, reader, engine, {
     match name {
         "Delete" => dispatch_delete(reader, engine).await,
         "Update" => dispatch_update(reader, engine).await,
@@ -1741,9 +1741,9 @@ async fn dispatch_write(
         "Import" => dispatch_import(reader, engine).await,
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
     }
-}
+});
 
-async fn dispatch_delete(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_delete, reader, engine, {
     let mut reader = reader;
 
     let req = {
@@ -1777,9 +1777,9 @@ async fn dispatch_delete(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<A
         error_msg: msg,
         deleted_rows: deleted,
     })
-}
+});
 
-async fn dispatch_update(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_update, reader, engine, {
     let mut reader = reader;
 
     let req = {
@@ -1801,9 +1801,9 @@ async fn dispatch_update(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<A
         }
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_insert(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_insert, reader, engine, {
     let mut reader = reader;
 
     let req = {
@@ -1899,9 +1899,9 @@ async fn dispatch_insert(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<A
         }
     }
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_export(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_export, reader, engine, {
     let mut reader = reader;
     let req = {
         let mut ip = TwIn::new(&mut reader, true);
@@ -1954,7 +1954,7 @@ async fn dispatch_export(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<A
         }
     }
     Ok(ArmResponse::Common(resp))
-}
+});
 
 fn copy_format_name(file_type: i32) -> &'static str {
     match file_type {
@@ -2014,7 +2014,7 @@ fn export_written_rows(rs: Vec<QueryResult>) -> i64 {
         .unwrap_or(0)
 }
 
-async fn dispatch_import(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_import, reader, engine, {
     let mut reader = reader;
 
     let req = {
@@ -2064,7 +2064,7 @@ async fn dispatch_import(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<A
         },
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
 fn apply_request_names(columns: &mut [String], names: &[String], star: bool) {
     if columns.len() == names.len() {
@@ -2103,20 +2103,16 @@ fn try_columnar_response(
     Some(response)
 }
 
-/// Select and Explain.
-async fn dispatch_query(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
+// Select and Explain.
+dispatch_named_arm!(dispatch_query, name, reader, engine, {
     match name {
         "Select" => dispatch_select(reader, engine).await,
         "Explain" => dispatch_explain(reader, engine).await,
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
     }
-}
+});
 
-async fn dispatch_select(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_select, reader, engine, {
     let rpc_started = std::time::Instant::now();
     let req = match decode_select_request(reader) {
         Ok(SelectDecoded::Request(r)) => r,
@@ -2128,7 +2124,7 @@ async fn dispatch_select(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<A
     };
     let resp = execute_select_request(engine, req, rpc_started).await;
     Ok(ArmResponse::Select(resp))
-}
+});
 
 enum SelectDecoded {
     Request(SelectReq),
@@ -2374,7 +2370,7 @@ fn encode_select_results(
     resp
 }
 
-async fn dispatch_explain(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_explain, reader, engine, {
     let mut reader = reader;
 
     let (req, etype) = {
@@ -2419,14 +2415,10 @@ async fn dispatch_explain(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<
         },
     };
     Ok(ArmResponse::Select(resp))
-}
+});
 
-/// Flush, cleanup, compaction, optimize and the config knobs.
-async fn dispatch_maintenance(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
+// Flush, cleanup, compaction, optimize and the config knobs.
+dispatch_named_arm!(dispatch_maintenance, name, reader, engine, {
     match name {
         "Flush" | "Cleanup" => dispatch_flush_cleanup(name, reader, engine).await,
         "Compact" => dispatch_compact(reader, engine).await,
@@ -2441,19 +2433,10 @@ async fn dispatch_maintenance(
         "ShowConfig" => dispatch_show_config(reader, engine).await,
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
     }
-}
+});
 
-async fn dispatch_flush_cleanup(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
-    let mut reader = reader;
-
-    let (sid, _) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_named_arm!(dispatch_flush_cleanup, name, reader, engine, {
+    let (sid, _) = read_string_request_bytes(reader)?;
     let resp = match engine.as_ref() {
         Some(eng) => match if name == "Cleanup" {
             eng.cleanup().await
@@ -2470,15 +2453,10 @@ async fn dispatch_flush_cleanup(
         },
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_compact(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
-    let mut reader = reader;
-
-    let (sid, fields) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_reader_arm!(dispatch_compact, reader, engine, {
+    let (sid, fields) = read_string_request_bytes(reader)?;
     let (db, table) = (
         fields.get(&2).cloned().unwrap_or_default(),
         fields.get(&3).cloned().unwrap_or_default(),
@@ -2499,19 +2477,10 @@ async fn dispatch_compact(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<
         },
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_misc_maintenance(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
-    let mut reader = reader;
-
-    let (sid, fields) = {
-        let mut ip = TwIn::new(&mut reader, true);
-        read_string_request(&mut ip)?
-    };
+dispatch_named_arm!(dispatch_misc_maintenance, name, reader, engine, {
+    let (sid, fields) = read_string_request_bytes(reader)?;
     let get = |id: i16| fields.get(&id).cloned().unwrap_or_default();
     let resp = if name == "RenameTable" {
         let (db, table, new_name) = (get(1), get(2), get(3));
@@ -2593,9 +2562,9 @@ async fn dispatch_misc_maintenance(
         ok_response(sid)
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_set_config(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_set_config, reader, engine, {
     let mut reader = reader;
 
     let (sid, name, value, kind) = {
@@ -2640,9 +2609,9 @@ async fn dispatch_set_config(reader: &[u8], engine: Option<Arc<Engine>>) -> Resu
         }
     };
     Ok(ArmResponse::Common(resp))
-}
+});
 
-async fn dispatch_show_config(reader: &[u8], engine: Option<Arc<Engine>>) -> Result<ArmResponse> {
+dispatch_reader_arm!(dispatch_show_config, reader, engine, {
     let mut reader = reader;
 
     let (_sid, name) = {
@@ -2661,14 +2630,10 @@ async fn dispatch_show_config(reader: &[u8], engine: Option<Arc<Engine>>) -> Res
             _ => None,
         });
     Ok(ArmResponse::ShowConfig { name, value })
-}
+});
 
-/// Snapshot creation, restore and listing.
-async fn dispatch_snapshot(
-    name: &str,
-    reader: &[u8],
-    engine: Option<Arc<Engine>>,
-) -> Result<ArmResponse> {
+// Snapshot creation, restore and listing.
+dispatch_named_arm!(dispatch_snapshot, name, reader, engine, {
     let mut reader = reader;
     match name {
         "CreateDatabaseSnapshot" | "CreateSystemSnapshot" | "RestoreSnapshot" => {
@@ -2742,7 +2707,7 @@ async fn dispatch_snapshot(
         }
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
     }
-}
+});
 
 /// The `ElementType` name the engine expects inside `EMBEDDING(<elem>,<dim>)`.
 fn element_type_name(elem: i32) -> &'static str {
@@ -3909,7 +3874,13 @@ fn row_cell<'a>(r: &'a [Value], ci: usize, exclude_embedding: bool) -> Option<&'
     })
 }
 
-fn column_field_array(declared: &str, rows: &[Vec<Value>], ci: usize, name: &str) -> ColumnField {
+fn column_field_rows(
+    rows: &[Vec<Value>],
+    ci: usize,
+    name: &str,
+    column_type: i32,
+    mut pack: impl FnMut(&mut Vec<u8>, Option<&str>),
+) -> ColumnField {
     let mut chunk: Vec<u8> = Vec::new();
     let mut masks = Vec::with_capacity(rows.len());
     for r in rows {
@@ -3917,13 +3888,19 @@ fn column_field_array(declared: &str, rows: &[Vec<Value>], ci: usize, name: &str
         let text = value.map(cell_text);
         let cell = text.as_deref();
         masks.push(cell.is_some());
+        pack(&mut chunk, cell);
+    }
+    make_column_field(column_type, name, chunk, masks)
+}
+
+fn column_field_array(declared: &str, rows: &[Vec<Value>], ci: usize, name: &str) -> ColumnField {
+    column_field_rows(rows, ci, name, 21, |chunk, cell| {
         let levels = array_level_types(declared);
         match cell {
-            Some(c) => pack_array_value(&mut chunk, &levels, c),
+            Some(c) => pack_array_value(chunk, &levels, c),
             None => chunk.extend_from_slice(&0u32.to_le_bytes()),
         }
-    }
-    make_column_field(21, name, chunk, masks)
+    })
 }
 
 fn column_field_sparse(
@@ -3933,17 +3910,10 @@ fn column_field_sparse(
     element_type: i32,
     index_type: i32,
 ) -> ColumnField {
-    let mut chunk: Vec<u8> = Vec::new();
-    let mut masks = Vec::with_capacity(rows.len());
-    for r in rows {
-        let value = row_cell(r, ci, false);
-        let text = value.map(cell_text);
-        let cell = text.as_deref();
-        masks.push(cell.is_some());
+    column_field_rows(rows, ci, name, 13, |chunk, cell| {
         let (idx, val) = cell.map(parse_sparse_literal).unwrap_or_default();
-        pack_sparse_row(&mut chunk, index_type, element_type, &idx, &val);
-    }
-    make_column_field(13, name, chunk, masks)
+        pack_sparse_row(chunk, index_type, element_type, &idx, &val);
+    })
 }
 
 fn pack_sparse_row(
@@ -3992,22 +3962,15 @@ fn column_field_tensor(
     dimension: i32,
     element_type: i32,
 ) -> ColumnField {
-    let mut chunk: Vec<u8> = Vec::new();
-    let mut masks = Vec::with_capacity(rows.len());
-    for r in rows {
-        let value = row_cell(r, ci, false);
-        let text = value.map(cell_text);
-        let cell = text.as_deref();
-        masks.push(cell.is_some());
+    column_field_rows(rows, ci, name, column_type, |chunk, cell| {
         pack_tensor_row(
-            &mut chunk,
+            chunk,
             column_type,
             dimension,
             element_type,
             cell.unwrap_or(""),
         );
-    }
-    make_column_field(column_type, name, chunk, masks)
+    })
 }
 
 fn pack_tensor_row(
@@ -4198,23 +4161,11 @@ fn read_column_field_field(
 }
 
 fn read_bytes_list(i: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<u8>>> {
-    let l = i.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        out.push(i.read_bytes()?);
-    }
-    i.read_list_end()?;
-    Ok(out)
+    read_list(i, |i| i.read_bytes())
 }
 
 fn read_bool_list(i: &mut TwIn<&mut impl Read>) -> Result<Vec<bool>> {
-    let l = i.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        out.push(i.read_bool()?);
-    }
-    i.read_list_end()?;
-    Ok(out)
+    read_list(i, |i| i.read_bool())
 }
 
 /// The `PhysicalType` variant a non-scalar column carries (`DataType.physical_type`).
@@ -5469,27 +5420,17 @@ fn read_search_expr_field(
 }
 
 fn read_match_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<MatchClause>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        if let Some(m) = read_generic_match(ip)? {
-            out.push(m);
-        }
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    Ok(read_list(ip, |ip| read_generic_match(ip))?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 fn read_fusion_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, String)>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        if let Some(fs) = read_fusion_expr(ip)? {
-            out.push(fs);
-        }
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    Ok(read_list(ip, |ip| read_fusion_expr(ip))?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 /// Reads a `GenericMatchExpr` union into one `MATCH …` term.
@@ -6729,25 +6670,17 @@ fn read_select_items(
 }
 
 fn read_highlight_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<String>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        if let PExpr::Column(c) = read_pexpr(ip)? {
-            out.push(c);
-        }
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    let items = read_list(ip, |ip| {
+        Ok(match read_pexpr(ip)? {
+            PExpr::Column(c) => Some(c),
+            _ => None,
+        })
+    })?;
+    Ok(items.into_iter().flatten().collect())
 }
 
 fn read_group_by_exprs(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<ExprAst>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        out.push(pexpr_ast(&read_pexpr(ip)?));
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| Ok(pexpr_ast(&read_pexpr(ip)?)))
 }
 
 fn read_select_filter_field(
@@ -7641,6 +7574,38 @@ pub enum ValueLit {
     Brackets(Vec<ValueLit>),
 }
 
+fn format_scalar_list<T: ToString>(values: &[T]) -> String {
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+fn format_tensor<T: ToString>(rows: &[Vec<T>]) -> String {
+    format!(
+        "[{}]",
+        rows.iter()
+            .map(|row| format_scalar_list(row))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+fn format_tensor_array<T: ToString>(tensor: &[Vec<Vec<T>>]) -> String {
+    format!(
+        "[{}]",
+        tensor
+            .iter()
+            .map(|t| format_tensor(t))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 impl ValueLit {
     /// This value as the parser's [`parser::Literal`], which is what the
     /// executor's insert and update paths take.
@@ -7691,44 +7656,12 @@ impl ValueLit {
             ),
             // A tensor array is a list of sub-tensors; the encoder reads the
             // same bracketed text a tensor does.
-            ValueLit::IntTensorArray(t) => parser::Literal::Array(
-                t.iter()
-                    .map(|rows| {
-                        format!(
-                            "[{}]",
-                            rows.iter()
-                                .map(|r| format!(
-                                    "[{}]",
-                                    r.iter()
-                                        .map(|x| x.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    })
-                    .collect(),
-            ),
-            ValueLit::FloatTensorArray(t) => parser::Literal::Array(
-                t.iter()
-                    .map(|rows| {
-                        format!(
-                            "[{}]",
-                            rows.iter()
-                                .map(|r| format!(
-                                    "[{}]",
-                                    r.iter()
-                                        .map(|x| x.to_string())
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                    })
-                    .collect(),
-            ),
+            ValueLit::IntTensorArray(t) => {
+                parser::Literal::Array(t.iter().map(|t| format_tensor(t)).collect())
+            }
+            ValueLit::FloatTensorArray(t) => {
+                parser::Literal::Array(t.iter().map(|t| format_tensor(t)).collect())
+            }
         }
     }
 
@@ -7764,88 +7697,12 @@ impl ValueLit {
                 }
             }
             ValueLit::Null => "NULL".to_string(),
-            ValueLit::IntArray(v) => {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
-            ValueLit::FloatArray(v) => {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
-            ValueLit::IntTensor(v) => format!(
-                "[{}]",
-                v.iter()
-                    .map(|r| format!(
-                        "[{}]",
-                        r.iter()
-                            .map(|x| x.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            ValueLit::FloatTensor(v) => format!(
-                "[{}]",
-                v.iter()
-                    .map(|r| format!(
-                        "[{}]",
-                        r.iter()
-                            .map(|x| x.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            ValueLit::IntTensorArray(v) => format!(
-                "[{}]",
-                v.iter()
-                    .map(|t| format!(
-                        "[{}]",
-                        t.iter()
-                            .map(|r| format!(
-                                "[{}]",
-                                r.iter()
-                                    .map(|x| x.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            ValueLit::FloatTensorArray(v) => format!(
-                "[{}]",
-                v.iter()
-                    .map(|t| format!(
-                        "[{}]",
-                        t.iter()
-                            .map(|r| format!(
-                                "[{}]",
-                                r.iter()
-                                    .map(|x| x.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            ValueLit::IntArray(v) => format_scalar_list(v),
+            ValueLit::FloatArray(v) => format_scalar_list(v),
+            ValueLit::IntTensor(v) => format_tensor(v),
+            ValueLit::FloatTensor(v) => format_tensor(v),
+            ValueLit::IntTensorArray(v) => format_tensor_array(v),
+            ValueLit::FloatTensorArray(v) => format_tensor_array(v),
             ValueLit::Brackets(items) => format!(
                 "{{{}}}",
                 items
@@ -8008,79 +7865,37 @@ fn constant_collection_value(f: ConstantFields) -> ValueLit {
 
 /// Reads a `list<ConstantExpr>` (the brace-bracketed `Array(...)` payload).
 fn read_constant_expr_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<ValueLit>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(read_constant_expr(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_constant_expr(ip))
 }
 
 /// Reads a `list<i64>`.
 fn read_i64_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<i64>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(ip.read_i64()?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| ip.read_i64())
 }
 
 /// Reads a `list<double>`.
 fn read_f64_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<f64>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(ip.read_double()?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| ip.read_double())
 }
 
 /// Reads a `list<list<i64>>`.
 fn read_i64_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<i64>>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(read_i64_list(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_i64_list(ip))
 }
 
 /// Reads a `list<list<double>>`.
 fn read_f64_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<f64>>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(read_f64_list(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_f64_list(ip))
 }
 
 /// Reads a `list<list<list<i64>>>` (tensor array).
 fn read_i64_list_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<Vec<i64>>>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(read_i64_list_list(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_i64_list_list(ip))
 }
 
 /// Reads a `list<list<list<double>>>` (tensor array).
 fn read_f64_list_list_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<Vec<Vec<f64>>>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::with_capacity(l.size.max(0) as usize);
-    for _ in 0..l.size {
-        out.push(read_f64_list_list(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_f64_list_list(ip))
 }
 
 /// The SDK flattens its tensor before encoding the two FDE arguments on the wire.
@@ -8354,13 +8169,7 @@ fn read_index_info_field(
 }
 
 fn read_index_params(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, String)>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        out.push(read_init_parameter(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_init_parameter(ip))
 }
 
 fn read_index_function(ip: &mut TwIn<&mut impl Read>, out: &mut CreateIndexReq) -> Result<()> {
@@ -8578,16 +8387,7 @@ pub fn write_list_database_response(w: &mut impl Write, seq: i32, names: &[Strin
 /// (`ListSnapshotsResponse.snapshots` is a list of `Snapshot` structs).
 /// `ShowSnapshotRequest { 1: session_id, 2: snapshot_name }`.
 fn read_snapshot_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
-    let (mut sid, mut name) = (0i64, String::new());
-    ip.read_request_fields(|ip, f| {
-        match (f.id, f.field_type) {
-            (Some(1), TType::I64) => sid = ip.read_i64()?,
-            (Some(2), TType::String) => name = ip.read_string()?,
-            _ => ip.skip(f.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((sid, name))
+    read_sid_name_args(ip)
 }
 
 /// The subset of `DeleteRequest` needed to run `DELETE`.
@@ -8731,13 +8531,7 @@ pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
 }
 
 fn read_update_assignments(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<(String, ValueLit)>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        out.push(read_update_expr(ip)?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| read_update_expr(ip))
 }
 
 pub fn read_update_call(r: &mut impl Read) -> Result<(i32, UpdateReq)> {
@@ -8903,13 +8697,7 @@ fn read_export_field(
 }
 
 fn read_string_list(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<String>> {
-    let l = ip.read_list_begin()?;
-    let mut out = Vec::new();
-    for _ in 0..l.size {
-        out.push(ip.read_string()?);
-    }
-    ip.read_list_end()?;
-    Ok(out)
+    read_list(ip, |ip| ip.read_string())
 }
 
 fn read_export_option(ip: &mut TwIn<&mut impl Read>, a: &mut ExportArgs) -> Result<()> {
@@ -8987,16 +8775,7 @@ fn read_config_arm(ip: &mut TwIn<&mut impl Read>, vf: &TFieldIdentifier) -> Resu
 
 /// `ShowConfigRequest { 1: session_id, 2: config_name }`.
 fn read_show_config_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
-    let (mut sid, mut name) = (0i64, String::new());
-    ip.read_request_fields(|ip, f| {
-        match (f.id, f.field_type) {
-            (Some(1), TType::I64) => sid = ip.read_i64()?,
-            (Some(2), TType::String) => name = ip.read_string()?,
-            _ => ip.skip(f.field_type)?,
-        }
-        Ok(())
-    })?;
-    Ok((sid, name))
+    read_sid_name_args(ip)
 }
 
 /// `AddColumnsRequest { 1: db, 2: table, 3: list<ColumnDef>, 4: session_id }`.
