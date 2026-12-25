@@ -1,3 +1,5 @@
+"""Generate the embedding parquet import/export fixture."""
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq

@@ -1,9 +1,8 @@
 #! /usr/bin/env python3
 import os
 import sys
-import time
 
-from run_util import parse_pytest_args, run_pytest_case
+from run_util import parse_pytest_args, run_cli, run_pytest_case
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str, test_case: str = ""):
@@ -28,13 +27,7 @@ if __name__ == "__main__":
     if not os.path.exists(test_case):
         print(f"Test case path not found: {test_case}")
         sys.exit(-1)
-    print("Start Http API testing...")
-    start = time.time()
-    try:
-        python_sdk_test(python_test_dir, args.pytest_mark, test_case)
-    except Exception as e:
-        print(e)
-        sys.exit(-1)
-    end = time.time()
-    print("Test finished.")
-    print(f"Time cost: {end - start}s")
+    run_cli(
+        "Start Http API testing...",
+        lambda: python_sdk_test(python_test_dir, args.pytest_mark, test_case),
+    )

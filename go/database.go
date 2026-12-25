@@ -40,6 +40,23 @@ type ColumnDefinition struct {
 // TableSchema defines the schema of a table
 type TableSchema []*ColumnDefinition
 
+func (d *Database) ensureConnected() error {
+	if d.conn == nil || !d.conn.IsConnected() {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
+func (d *Database) ensureOpen() error {
+	if d.conn == nil {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is nil")
+	}
+	if !d.conn.IsConnected() {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
 // Database represents a database for operations
 type Database struct {
 	conn   *InfinityConnection
@@ -48,8 +65,8 @@ type Database struct {
 
 // CreateTable creates a new table
 func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, conflictType ConflictType) (*Table, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to CreateConflict
@@ -85,8 +102,8 @@ func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, 
 
 // DropTable drops a table
 func (d *Database) DropTable(tableName string, conflictType ConflictType) (interface{}, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to DropConflict
@@ -109,8 +126,8 @@ func (d *Database) DropTable(tableName string, conflictType ConflictType) (inter
 
 // ListTables lists all tables
 func (d *Database) ListTables() (interface{}, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -123,8 +140,8 @@ func (d *Database) ListTables() (interface{}, error) {
 
 // ShowTable shows table details
 func (d *Database) ShowTable(tableName string) (interface{}, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -138,8 +155,8 @@ func (d *Database) ShowTable(tableName string) (interface{}, error) {
 
 // GetTable gets a table object
 func (d *Database) GetTable(tableName string) (*Table, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create get table request
@@ -159,12 +176,8 @@ func (d *Database) GetTable(tableName string) (*Table, error) {
 
 // CreateTableSnapshot creates a snapshot of a table
 func (d *Database) CreateTableSnapshot(snapshotName string, tableName string) (interface{}, error) {
-	if d.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is nil")
-	}
-
-	if !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -179,12 +192,8 @@ func (d *Database) CreateTableSnapshot(snapshotName string, tableName string) (i
 
 // RestoreTableSnapshot restores a table from a snapshot
 func (d *Database) RestoreTableSnapshot(snapshotName string) (interface{}, error) {
-	if d.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is nil")
-	}
-
-	if !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request

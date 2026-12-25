@@ -53,6 +53,13 @@ func Connect(uri URI) (*InfinityConnection, error) {
 	}
 }
 
+func (c *InfinityConnection) ensureConnected() error {
+	if !c.isConnected {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
 // InfinityConnection represents a connection to Infinity server
 type InfinityConnection struct {
 	uri         URI
@@ -262,8 +269,8 @@ func (c *InfinityConnection) SetSessionID(sessionID int64) {
 
 // CreateDatabase creates a new database
 func (c *InfinityConnection) CreateDatabase(dbName string, conflictType ConflictType, comment string) (*Database, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to CreateConflict
@@ -293,8 +300,8 @@ func (c *InfinityConnection) CreateDatabase(dbName string, conflictType Conflict
 
 // ListDatabases lists all databases
 func (c *InfinityConnection) ListDatabases() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -306,8 +313,8 @@ func (c *InfinityConnection) ListDatabases() (interface{}, error) {
 
 // ShowDatabase shows details of a specific database
 func (c *InfinityConnection) ShowDatabase(dbName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -320,8 +327,8 @@ func (c *InfinityConnection) ShowDatabase(dbName string) (interface{}, error) {
 
 // DropDatabase drops a database
 func (c *InfinityConnection) DropDatabase(dbName string, conflictType ConflictType) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to DropConflict
@@ -343,8 +350,8 @@ func (c *InfinityConnection) DropDatabase(dbName string, conflictType ConflictTy
 
 // GetDatabase gets a database object
 func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create get database request
@@ -363,8 +370,8 @@ func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
 
 // ShowCurrentNode shows current node information
 func (c *InfinityConnection) ShowCurrentNode() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -376,8 +383,8 @@ func (c *InfinityConnection) ShowCurrentNode() (interface{}, error) {
 
 // CreateDatabaseSnapshot creates a snapshot of a database
 func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -391,8 +398,8 @@ func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName 
 
 // RestoreDatabaseSnapshot restores a database from a snapshot
 func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -406,8 +413,8 @@ func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (inter
 
 // CreateSystemSnapshot creates a system-wide snapshot
 func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -420,8 +427,8 @@ func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interfac
 
 // RestoreSystemSnapshot restores the system from a snapshot
 func (c *InfinityConnection) RestoreSystemSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -435,8 +442,8 @@ func (c *InfinityConnection) RestoreSystemSnapshot(snapshotName string) (interfa
 
 // ListSnapshots lists all snapshots
 func (c *InfinityConnection) ListSnapshots() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -448,8 +455,8 @@ func (c *InfinityConnection) ListSnapshots() (interface{}, error) {
 
 // ShowSnapshot shows details of a specific snapshot
 func (c *InfinityConnection) ShowSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -462,8 +469,8 @@ func (c *InfinityConnection) ShowSnapshot(snapshotName string) (interface{}, err
 
 // DropSnapshot drops a snapshot
 func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -476,8 +483,8 @@ func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, err
 
 // Cleanup performs cleanup operations
 func (c *InfinityConnection) Cleanup() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 	// TODO: Implement thrift call
 	return nil, nil
@@ -485,8 +492,8 @@ func (c *InfinityConnection) Cleanup() (interface{}, error) {
 
 // Optimize optimizes a table
 func (c *InfinityConnection) Optimize(dbName string, tableName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 	// TODO: Implement thrift call
 	return nil, nil
@@ -544,8 +551,8 @@ func (c *InfinityConnection) FlushCatalog() error {
 
 // SetConfig sets a configuration value
 func (c *InfinityConnection) SetConfig(configName string, configValue interface{}) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert configValue to thrift ConfigValue
@@ -568,8 +575,8 @@ func (c *InfinityConnection) SetConfig(configName string, configValue interface{
 
 // ShowConfig shows a configuration value
 func (c *InfinityConnection) ShowConfig(configName string) (*ConfigResponse, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request

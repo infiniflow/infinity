@@ -1,3 +1,5 @@
+"""Generate the sparse parquet import/export fixture."""
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 from generate_util.cli import run_generate

@@ -39,3 +39,7 @@ def write_parquet_import_slt(
             f"statement error\nCOPY {table_name_err} FROM '{copy_path}' WITH (FORMAT PARQUET);\n\n"
         )
         ok(f"DROP TABLE {table_name_err};")
+
+
+def write_query(slt_file, query: str, expected: str, query_type: str = "I") -> None:
+    slt_file.write(f"\nquery {query_type}\n{query}\n----\n{expected}\n")

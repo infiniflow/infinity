@@ -3,6 +3,7 @@
 import argparse
 import subprocess
 import sys
+import time
 
 
 def run_pytest(args, *, finish_message="pysdk test finished.", error_message=None):
@@ -61,3 +62,15 @@ def parse_pytest_args(description, default_mark, *, with_test_case=True):
     if with_test_case:
         parser.add_argument("--test_case", type=str, required=False)
     return parser.parse_args()
+
+
+def run_cli(start_message, action):
+    print(start_message)
+    start = time.time()
+    try:
+        action()
+    except Exception as e:
+        print(e)
+        sys.exit(-1)
+    print("Test finished.")
+    print(f"Time cost: {time.time() - start}s")
