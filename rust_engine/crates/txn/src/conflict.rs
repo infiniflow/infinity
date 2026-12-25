@@ -210,274 +210,307 @@ fn segments_intersect(a: &[u32], b: &[u32]) -> bool {
 
 #[allow(clippy::too_many_lines)]
 fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
-    use Conflict::{NoRetry, Retry};
     match this {
-        // `new_txn_impl.cpp:3347-3424`: appends conflict with schema and index
-        // changes on the same table (table level - the row range is not even
-        // allocated yet), and with a snapshot of it.
-        TxnOp::Append { table } => match previous {
-            TxnOp::CreateIndex { table: t, .. } | TxnOp::DropIndex { table: t, .. }
-                if t == table =>
-            {
-                Some(Retry)
-            }
-            TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } if t == table => {
-                Some(NoRetry)
-            }
-            TxnOp::DropTable { table: t, .. } if t == table => Some(NoRetry),
-            TxnOp::RenameTable { old, .. } if old == table => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3426-3495`: the same, without the rename rule.
-        TxnOp::Import { table } => match previous {
-            TxnOp::CreateIndex { table: t, .. } | TxnOp::DropIndex { table: t, .. }
-                if t == table =>
-            {
-                Some(Retry)
-            }
-            TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } if t == table => {
-                Some(NoRetry)
-            }
-            TxnOp::DropTable { table: t, .. } if t == table => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
-            _ => None,
-        },
-        // `new_txn_impl.cpp:4135-4203`: row level against other deletes and
-        // updates, table level against a compaction.
-        TxnOp::Delete { rows, .. } => match previous {
-            TxnOp::Compact { .. } if this.same_table(previous) => Some(Retry),
-            TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
-                intersects(rows, theirs).then_some(Retry)
-            }
-            TxnOp::Update { rows: theirs, .. } if this.same_table(previous) => {
-                intersects(rows, theirs).then_some(Retry)
-            }
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
-                Some(Retry)
-            }
-            _ => None,
-        },
-        // `new_txn_impl.cpp:4269-4375`: delete-vs-update is row level,
-        // update-vs-update is table level, dump is segment level.
-        TxnOp::Update { rows, segments, .. } => match previous {
-            TxnOp::Compact { .. }
-            | TxnOp::CreateIndex { .. }
-            | TxnOp::DropIndex { .. }
-            | TxnOp::AddColumn { .. }
-            | TxnOp::DropColumn { .. }
-                if this.same_table(previous) =>
-            {
-                Some(Retry)
-            }
-            TxnOp::DumpMemIndex {
-                segments: theirs, ..
-            } if this.same_table(previous) => segments_intersect(segments, theirs).then_some(Retry),
-            // Update-vs-update is table level, not row level.
-            TxnOp::Update { .. } if this.same_table(previous) => Some(Retry),
-            TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
-                intersects(rows, theirs).then_some(Retry)
-            }
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
-                Some(Retry)
-            }
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3666-3767`.
-        TxnOp::Compact { table, segments } => match previous {
-            TxnOp::Compact { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::CreateIndex { .. }
-            | TxnOp::DropIndex { .. }
-            | TxnOp::AddColumn { .. }
-            | TxnOp::DropColumn { .. }
-            | TxnOp::Delete { .. }
-            | TxnOp::Update { .. }
-                if this.same_table(previous) =>
-            {
-                Some(Retry)
-            }
-            // `new_txn_impl.cpp:3722-3734`: the pair matches on the optimize
-            // entry's own segment, and re-running cannot help.
-            TxnOp::OptimizeIndex { entries } => entries
-                .iter()
-                .any(|entry| entry.table == *table && segments.contains(&entry.segment))
-                .then_some(NoRetry),
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
-                Some(Retry)
-            }
-            _ => None,
-        },
-        // Each dump seals and publishes only the named index. Older snapshots
-        // can keep an unrelated dump in the candidate list after it commits.
-        TxnOp::DumpMemIndex { table, index, .. } => match previous {
-            TxnOp::DumpMemIndex {
-                table: t, index: i, ..
-            }
-            | TxnOp::DropIndex { table: t, index: i }
-                if t == table && i == index =>
-            {
-                Some(NoRetry)
-            }
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3949-4087`: the pass knows every index segment it
-        // rewrote, so each rule matches on the entry that names the object.
-        TxnOp::OptimizeIndex { entries } => match previous {
-            // "Even if a previous optimize transaction has committed, it may
-            // still be in the conflict detection list if there are older
-            // uncommitted transactions. The next optimize will detect this
-            // conflict." - unconditional.
-            TxnOp::OptimizeIndex { .. } => Some(Retry),
-            TxnOp::Append { .. } | TxnOp::Update { .. } if this.same_table(previous) => Some(Retry),
-            TxnOp::Compact {
-                table,
-                segments: theirs,
-            } => entries
-                .iter()
-                .any(|entry| entry.table == *table && theirs.contains(&entry.segment))
-                .then_some(Retry),
-            TxnOp::DumpMemIndex { table, index, .. } => entries
-                .iter()
-                .any(|entry| entry.table == *table && entry.index == *index)
-                .then_some(Retry),
-            TxnOp::DropIndex { table, index } => {
-                // "If there are multiple databases or multiple tables involved
-                // in index optimization, the optimization is processed for all
-                // indexes" - it then conflicts with any drop.
-                if this.tables().len() > 1
-                    || entries
-                        .iter()
-                        .any(|entry| entry.table == *table && entry.index == *index)
-                {
-                    Some(NoRetry)
-                } else {
-                    None
-                }
-            }
-            TxnOp::DropTable { table, .. } if this.covers_table(table) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if this.covers_table(t) => Some(Retry),
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3769-3857`.
+        TxnOp::Append { table } | TxnOp::Import { table } => {
+            rule_append_import(this, table, previous)
+        }
+        TxnOp::Delete { rows, .. } => rule_delete(this, rows, previous),
+        TxnOp::Update { rows, segments, .. } => rule_update(this, rows, segments, previous),
+        TxnOp::Compact { table, segments } => rule_compact(this, table, segments, previous),
+        TxnOp::DumpMemIndex { table, index, .. } => {
+            rule_dump_mem_index(this, table, index, previous)
+        }
+        TxnOp::OptimizeIndex { entries } => rule_optimize_index(this, entries, previous),
         TxnOp::CreateIndex {
             table,
             index,
             columns,
-        } => match previous {
-            TxnOp::CreateIndex {
-                table: t, index: i, ..
-            } if t == table && i == index => Some(NoRetry),
-            TxnOp::Append { .. }
-            | TxnOp::Import { .. }
-            | TxnOp::Compact { .. }
-            | TxnOp::Update { .. }
-                if this.same_table(previous) =>
-            {
-                Some(Retry)
-            }
-            TxnOp::DropColumn {
-                table: t,
-                columns: theirs,
-            } if t == table => columns
-                .iter()
-                .any(|c| theirs.contains(c))
-                .then_some(NoRetry),
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3859-3907`.
-        TxnOp::DropIndex { table, index } => match previous {
-            TxnOp::DropIndex { table: t, index: i } if t == table && i == index => Some(NoRetry),
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
-                Some(Retry)
-            }
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3909-3947`.
-        TxnOp::DropTable { .. } => match previous {
-            TxnOp::DropTable { .. } | TxnOp::DropDatabase { .. }
-                if self::conflict_between_drop(this, previous) =>
+        } => rule_create_index(this, table, index, columns, previous),
+        TxnOp::DropIndex { table, index } => rule_drop_index(this, table, index, previous),
+        TxnOp::DropTable { .. } => rule_drop_table(this, previous),
+        TxnOp::RenameTable { old, new, .. } => rule_rename_table(this, old, new, previous),
+        TxnOp::CreateTable { .. } => rule_create_table(this, previous),
+        TxnOp::DropDatabase { db } => rule_drop_database(db, previous),
+        TxnOp::Snapshot { name, .. } => rule_snapshot(name, previous),
+        TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } => {
+            rule_schema_change(t, previous)
+        }
+        TxnOp::CreateDatabase { .. } | TxnOp::Cleanup | TxnOp::Checkpoint | TxnOp::Other => None,
+    }
+}
+
+fn rule_append_import(this: &TxnOp, table: &str, previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    let is_append = matches!(this, TxnOp::Append { .. });
+    match previous {
+        TxnOp::CreateIndex { table: t, .. } | TxnOp::DropIndex { table: t, .. } if t == table => {
+            Some(Retry)
+        }
+        TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } if t == table => {
+            Some(NoRetry)
+        }
+        TxnOp::DropTable { table: t, .. } if t == table => Some(NoRetry),
+        TxnOp::RenameTable { old, .. } if is_append && old == table => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_delete(this: &TxnOp, rows: &[u64], previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::Compact { .. } if this.same_table(previous) => Some(Retry),
+        TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
+            intersects(rows, theirs).then_some(Retry)
+        }
+        TxnOp::Update { rows: theirs, .. } if this.same_table(previous) => {
+            intersects(rows, theirs).then_some(Retry)
+        }
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_update(this: &TxnOp, rows: &[u64], segments: &[u32], previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::Compact { .. }
+        | TxnOp::CreateIndex { .. }
+        | TxnOp::DropIndex { .. }
+        | TxnOp::AddColumn { .. }
+        | TxnOp::DropColumn { .. }
+            if this.same_table(previous) =>
+        {
+            Some(Retry)
+        }
+        TxnOp::DumpMemIndex {
+            segments: theirs, ..
+        } if this.same_table(previous) => segments_intersect(segments, theirs).then_some(Retry),
+        TxnOp::Update { .. } if this.same_table(previous) => Some(Retry),
+        TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
+            intersects(rows, theirs).then_some(Retry)
+        }
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_compact(this: &TxnOp, table: &str, segments: &[u32], previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::Compact { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::CreateIndex { .. }
+        | TxnOp::DropIndex { .. }
+        | TxnOp::AddColumn { .. }
+        | TxnOp::DropColumn { .. }
+        | TxnOp::Delete { .. }
+        | TxnOp::Update { .. }
+            if this.same_table(previous) =>
+        {
+            Some(Retry)
+        }
+        TxnOp::OptimizeIndex { entries } => entries
+            .iter()
+            .any(|entry| entry.table == *table && segments.contains(&entry.segment))
+            .then_some(NoRetry),
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_dump_mem_index(
+    this: &TxnOp,
+    table: &str,
+    index: &str,
+    previous: &TxnOp,
+) -> Option<Conflict> {
+    use Conflict::NoRetry;
+    match previous {
+        TxnOp::DumpMemIndex {
+            table: t, index: i, ..
+        }
+        | TxnOp::DropIndex { table: t, index: i }
+            if t == table && i == index =>
+        {
+            Some(NoRetry)
+        }
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        _ => None,
+    }
+}
+
+fn rule_optimize_index(
+    this: &TxnOp,
+    entries: &[OptimizeEntry],
+    previous: &TxnOp,
+) -> Option<Conflict> {
+    if let Some(conflict) = rule_optimize_index_sources(this, entries, previous) {
+        return Some(conflict);
+    }
+    rule_optimize_index_drops(this, entries, previous)
+}
+
+fn rule_optimize_index_sources(
+    this: &TxnOp,
+    entries: &[OptimizeEntry],
+    previous: &TxnOp,
+) -> Option<Conflict> {
+    use Conflict::Retry;
+    match previous {
+        TxnOp::OptimizeIndex { .. } => Some(Retry),
+        TxnOp::Append { .. } | TxnOp::Update { .. } if this.same_table(previous) => Some(Retry),
+        TxnOp::Compact {
+            table,
+            segments: theirs,
+        } => entries
+            .iter()
+            .any(|entry| entry.table == *table && theirs.contains(&entry.segment))
+            .then_some(Retry),
+        TxnOp::DumpMemIndex { table, index, .. } => entries
+            .iter()
+            .any(|entry| entry.table == *table && entry.index == *index)
+            .then_some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_optimize_index_drops(
+    this: &TxnOp,
+    entries: &[OptimizeEntry],
+    previous: &TxnOp,
+) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::DropIndex { table, index } => {
+            if this.tables().len() > 1
+                || entries
+                    .iter()
+                    .any(|entry| entry.table == *table && entry.index == *index)
             {
                 Some(NoRetry)
+            } else {
+                None
             }
-            TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
-                Some(Retry)
-            }
-            _ => None,
-        },
-        // `new_txn_impl.cpp:4205-4267`.
-        TxnOp::RenameTable { old, new, .. } => match previous {
-            TxnOp::CreateTable { table, .. } if table == new => Some(NoRetry),
-            TxnOp::RenameTable { old: o, .. } if o == old => Some(NoRetry),
-            TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if t == old || t == new => Some(Retry),
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3215-3243`.
-        TxnOp::CreateTable { .. } => match previous {
-            TxnOp::RenameTable { new: n, .. } if Some(n.as_str()) == this.table() => Some(NoRetry),
-            TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
-            TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
-                Some(Retry)
-            }
-            _ => None,
-        },
-        // `new_txn_impl.cpp:3160-3186`.
-        TxnOp::DropDatabase { db } => match previous {
-            TxnOp::DropDatabase { db: d } if d == db => Some(NoRetry),
-            TxnOp::Snapshot { .. } => None,
-            _ => None,
-        },
-        // `new_txn_impl.cpp:4377-4534`.
-        TxnOp::Snapshot { name, .. } => match previous {
-            TxnOp::Snapshot { name: n, .. } if n == name => Some(NoRetry),
-            TxnOp::Cleanup => Some(Retry),
-            _ => None,
-        },
-        // The reference has no overload of its own for a schema change: the
-        // appends, updates, compactions and index creations on the table see it
-        // through their rules. Two `ALTER TABLE`s serialise on the catalog.
-        //
-        // **Append** is the exception, and it has to be: the appending rules
-        // above fire only when the append commits *second*. An append that is
-        // already in flight - it took its commit ts, wrote its WAL entry with
-        // the old column count, and has not finished its bottom half - is
-        // invisible to a `DROP`/`ADD COLUMN` that commits after it, and its
-        // rows then reach the block buffer at the old width while the catalog
-        // has the new one. `AppendInBlock` cannot see that either, so the block
-        // is encoded one cell off (`c3` taking the dropped `c2`'s value). The
-        // reference closes the window with the block's `unique_lock`
-        // (`new_txn_data_impl.cpp:938` vs `:1367`); this port has no block lock,
-        // so the schema change retries instead - by the time it runs again the
-        // append's bottom is done and the buffer matches the schema it is about
-        // to publish. `Retry`, not `NoRetry`: the statement itself is legal.
-        TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } => match previous {
-            TxnOp::Append { table: a } | TxnOp::Import { table: a }
-                if a == t || a == bare_name(t) =>
-            {
-                Some(Retry)
-            }
-            // Two schema changes on one table are judged by the catalog, which
-            // serialises them; nothing else needs to be caught here.
-            _ => None,
-        },
-        TxnOp::CreateDatabase { .. } | TxnOp::Cleanup | TxnOp::Checkpoint | TxnOp::Other => None,
+        }
+        TxnOp::DropTable { table, .. } if this.covers_table(table) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if this.covers_table(t) => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_create_index(
+    this: &TxnOp,
+    table: &str,
+    index: &str,
+    columns: &[String],
+    previous: &TxnOp,
+) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::CreateIndex {
+            table: t, index: i, ..
+        } if t == table && i == index => Some(NoRetry),
+        TxnOp::Append { .. }
+        | TxnOp::Import { .. }
+        | TxnOp::Compact { .. }
+        | TxnOp::Update { .. }
+            if this.same_table(previous) =>
+        {
+            Some(Retry)
+        }
+        TxnOp::DropColumn {
+            table: t,
+            columns: theirs,
+        } if t == table => columns
+            .iter()
+            .any(|c| theirs.contains(c))
+            .then_some(NoRetry),
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if t == table => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_drop_index(this: &TxnOp, table: &str, index: &str, previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::DropIndex { table: t, index: i } if t == table && i == index => Some(NoRetry),
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_drop_table(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::DropTable { .. } | TxnOp::DropDatabase { .. }
+            if self::conflict_between_drop(this, previous) =>
+        {
+            Some(NoRetry)
+        }
+        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_rename_table(this: &TxnOp, old: &str, new: &str, previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::CreateTable { table, .. } if table == new => Some(NoRetry),
+        TxnOp::RenameTable { old: o, .. } if o == old => Some(NoRetry),
+        TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if t == old || t == new => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_create_table(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
+    use Conflict::{NoRetry, Retry};
+    match previous {
+        TxnOp::RenameTable { new: n, .. } if Some(n.as_str()) == this.table() => Some(NoRetry),
+        TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
+        TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => Some(Retry),
+        _ => None,
+    }
+}
+
+fn rule_drop_database(db: &str, previous: &TxnOp) -> Option<Conflict> {
+    match previous {
+        TxnOp::DropDatabase { db: d } if d == db => Some(Conflict::NoRetry),
+        TxnOp::Snapshot { .. } => None,
+        _ => None,
+    }
+}
+
+fn rule_snapshot(name: &str, previous: &TxnOp) -> Option<Conflict> {
+    match previous {
+        TxnOp::Snapshot { name: n, .. } if n == name => Some(Conflict::NoRetry),
+        TxnOp::Cleanup => Some(Conflict::Retry),
+        _ => None,
+    }
+}
+
+fn rule_schema_change(table: &str, previous: &TxnOp) -> Option<Conflict> {
+    match previous {
+        TxnOp::Append { table: a } | TxnOp::Import { table: a }
+            if a == table || a == bare_name(table) =>
+        {
+            Some(Conflict::Retry)
+        }
+        _ => None,
     }
 }
 
