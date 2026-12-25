@@ -2,6 +2,14 @@ import { InfoCard } from '@/components/info-card';
 import { showConfigs, showVariables } from './actions';
 
 export const dynamic = 'force-dynamic';
+
+function KeyValue({ name, value }: { name: string; value: unknown }) {
+  return (
+    <p>
+      {name}: {String(value)}
+    </p>
+  );
+}
 // import { getProducts } from '@/lib/db';
 
 export default async function ProductsPage() {
@@ -18,20 +26,12 @@ export default async function ProductsPage() {
         {Object.entries(configs ?? {})
           .filter(([key]) => key !== 'error_code')
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, value]) => (
-            <p key={key}>
-              {key}: {String(value)}
-            </p>
-          ))}
+          .map(([key, value]) => <KeyValue key={key} name={key} value={value} />)}
       </InfoCard>
       <InfoCard title="Variables" description="System global variables.">
         {Object.entries(variables ?? {})
           .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, value]) => (
-            <p key={key}>
-              {key}: {String(value)}
-            </p>
-          ))}
+          .map(([key, value]) => <KeyValue key={key} name={key} value={value} />)}
       </InfoCard>
     </div>
   );
