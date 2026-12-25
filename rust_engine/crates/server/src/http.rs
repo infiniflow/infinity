@@ -74,11 +74,7 @@ impl HttpServer {
     }
 
     pub fn local_addr(&self) -> Result<String> {
-        Ok(self
-            .listener
-            .local_addr()
-            .map_err(|e| Error::io("<addr>", e))?
-            .to_string())
+        listener_local_addr(&self.listener)
     }
 
     /// Serves HTTP on the **caller's** runtime.
@@ -110,25 +106,14 @@ impl HttpServer {
 }
 
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // RFC 8259 forbids a raw U+0000..=U+001F in a string, and a `/query`
-            // answer can carry one: `SELECT '\u{1}'` returns the control
-            // character in a cell. Writing it through produced a body no client
-            // could parse.
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            _ => out.push(c),
-        }
-    }
-    out
+    common::json::escape_rfc(s)
+}
+
+pub(crate) fn listener_local_addr(listener: &std::net::TcpListener) -> Result<String> {
+    Ok(listener
+        .local_addr()
+        .map_err(|e| Error::io("<addr>", e))?
+        .to_string())
 }
 
 fn rows_json(columns: &[String], rows: &[Vec<String>]) -> String {

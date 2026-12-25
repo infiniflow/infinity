@@ -2868,25 +2868,33 @@ impl Engine {
         }
     }
 
+    fn cached_text_indexes(&self, table: &str) -> Vec<(u64, String, SharedTextIndex)> {
+        let tkey = self.table_key(table);
+        let by_id = self.index_column_map(table);
+        self.tables
+            .lock()
+            .unwrap()
+            .get(&tkey)
+            .map(|e| {
+                e.text
+                    .iter()
+                    .filter_map(|(id, v)| Some((*id, by_id.get(id)?.clone(), v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn update_multivector_indexes_batch(
         &self,
         table: &str,
         rows: &[(usize, &[String])],
         schema: &[String],
     ) {
-        if rows.is_empty() {
-            return;
-        }
-        let indexes = self.cached_indexes(table, |e| {
+        let types = self.column_types(table).ok();
+        let select = |e: &crate::engine::state::TableEntry| {
             e.mv.iter().map(|(id, v)| (*id, Arc::clone(v))).collect()
-        });
-        if indexes.is_empty() {
-            return;
-        }
-        let Ok(types) = self.column_types(table) else {
-            return;
         };
-        self.update_cached_rows(table, indexes, rows, schema, Some(&types));
+        self.update_indexes_batch(table, rows, schema, select, types.as_deref());
     }
 
     pub(crate) fn update_sparse_indexes_batch(
@@ -2895,19 +2903,31 @@ impl Engine {
         rows: &[(usize, &[String])],
         schema: &[String],
     ) {
-        if rows.is_empty() {
-            return;
-        }
-        let indexes = self.cached_indexes(table, |e| {
+        let select = |e: &crate::engine::state::TableEntry| {
             e.sparse
                 .iter()
                 .map(|(id, v)| (*id, Arc::clone(v)))
                 .collect()
-        });
+        };
+        self.update_indexes_batch(table, rows, schema, select, None);
+    }
+
+    fn update_indexes_batch<I: BatchIndexUpdate + Send + Sync>(
+        &self,
+        table: &str,
+        rows: &[(usize, &[String])],
+        schema: &[String],
+        select: impl FnOnce(&crate::engine::state::TableEntry) -> Vec<(u64, Arc<std::sync::RwLock<I>>)>,
+        types: Option<&[String]>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let indexes = self.cached_indexes(table, select);
         if indexes.is_empty() {
             return;
         }
-        self.update_cached_rows(table, indexes, rows, schema, None);
+        self.update_cached_rows(table, indexes, rows, schema, types);
     }
 
     /// Documents tokenised per chunk while a batch is indexed. Bounded so a
@@ -2934,22 +2954,9 @@ impl Engine {
         if cells.is_empty() {
             return None;
         }
-        let tkey = self.table_key(table);
         // Clone the handles, then drop `tables`: an index lock is only ever taken
         // after it (see `batch_gate`'s lock-order note).
-        let by_id = self.index_column_map(table);
-        let indexes: Vec<(u64, String, SharedTextIndex)> = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&tkey)
-            .map(|e| {
-                e.text
-                    .iter()
-                    .filter_map(|(id, v)| Some((*id, by_id.get(id)?.clone(), v.clone())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let indexes = self.cached_text_indexes(table);
         if indexes.is_empty() {
             return None;
         }
@@ -3207,20 +3214,8 @@ impl Engine {
         self.ensure_multivector_and_sparse_caches(table).await;
         self.update_multivector_indexes_batch(table, rows, schema);
         self.update_sparse_indexes_batch(table, rows, schema);
-        let tkey = self.table_key(table);
         let by_id = self.index_column_map(table);
-        let mut indexes: Vec<(u64, String, SharedTextIndex)> = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&tkey)
-            .map(|e| {
-                e.text
-                    .iter()
-                    .filter_map(|(id, v)| Some((*id, by_id.get(id)?.clone(), v.clone())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut indexes = self.cached_text_indexes(table);
         // A writer must not depend on a reader having built the index. The
         // reference's write path only needs the column's mem indexer, which it
         // creates itself; here the documents go into the **cached** index, so a

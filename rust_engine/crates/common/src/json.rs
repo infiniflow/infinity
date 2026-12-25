@@ -112,8 +112,8 @@ fn fmt_json_float(f: f64) -> String {
     }
 }
 
-fn escape(s: &str) -> String {
-    let mut out = String::new();
+fn escape_impl(s: &str, controls: bool) -> String {
+    let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -121,10 +121,22 @@ fn escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            c if controls && (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             other => out.push(other),
         }
     }
     out
+}
+
+pub fn escape(s: &str) -> String {
+    escape_impl(s, false)
+}
+
+/// RFC 8259 escaping, for a body a client must parse.
+pub fn escape_rfc(s: &str) -> String {
+    escape_impl(s, true)
 }
 
 /// Parses a JSON document, returning `None` on malformed input.

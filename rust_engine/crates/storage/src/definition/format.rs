@@ -1164,6 +1164,22 @@ fn publish_file<T>(
     result
 }
 
+/// Writes a format file after creating its parent directory, through the store
+/// (`write_synced`) or directly (`write_synced_direct`), reporting errors as
+/// [`FormatError::Io`] with the path.
+pub fn write_format_file(path: &Path, bytes: &[u8], direct: bool) -> Result<(), FormatError> {
+    if let Some(parent) = path.parent() {
+        create_dir_all_synced(parent)
+            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
+    }
+    let result = if direct {
+        write_synced_direct(path, bytes)
+    } else {
+        write_synced(path, bytes)
+    };
+    result.map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+}
+
 /// Creates the directory and confirms its ancestor entries are durable.
 pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
     if dir.as_os_str().is_empty() {

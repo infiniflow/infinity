@@ -1772,12 +1772,7 @@ write_pgm_segment!(write_integral_segment, X, IntegralKey, Pgm);
 write_pgm_segment!(write_float_segment, K, FloatKey, PgmFloat);
 
 fn write_chunk(path: &Path, out: &[u8]) -> Result<(), FormatError> {
-    if let Some(parent) = path.parent() {
-        crate::format::create_dir_all_synced(parent)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    crate::format::write_synced_direct(path, out)
-        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_format_file(path, out, true)
 }
 
 /// Structurally validates a `PGMWithExtraFunction<K>::Save` tail at `at`

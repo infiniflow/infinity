@@ -3075,19 +3075,7 @@ pub(crate) fn search_has_subquery(search: &SearchClause) -> bool {
 }
 
 pub(crate) fn parse_value(cell: &str) -> Value {
-    if let Ok(i) = cell.parse::<i64>() {
-        Value::Int(i)
-    } else if let Ok(f) = cell.parse::<f64>() {
-        Value::Float(f)
-    } else if cell.eq_ignore_ascii_case("null") {
-        Value::Null
-    } else if cell.eq_ignore_ascii_case("true") {
-        Value::Bool(true)
-    } else if cell.eq_ignore_ascii_case("false") {
-        Value::Bool(false)
-    } else {
-        Value::Str(cell.to_string())
-    }
+    crate::blocks::parse_owned_value(cell.to_string())
 }
 
 impl std::hash::Hasher for IdHasher {
@@ -3744,13 +3732,7 @@ impl<'a> MergeCursor<'a> {
             self.cached = None;
             // A source whose last row is behind the target cannot contribute:
             // step over it whole.
-            while self.next + 1 < self.sources.len()
-                && self.sources[self.next]
-                    .range()
-                    .is_some_and(|(_, hi)| hi < target)
-            {
-                self.next += 1;
-            }
+            self.skip_behind(target);
             self.sources[self.next].advance(target);
             return;
         }
@@ -3763,6 +3745,16 @@ impl<'a> MergeCursor<'a> {
         self.settle();
     }
 
+    fn skip_behind(&mut self, target: u64) {
+        while self.next + 1 < self.sources.len()
+            && self.sources[self.next]
+                .range()
+                .is_some_and(|(_, hi)| hi < target)
+        {
+            self.next += 1;
+        }
+    }
+
     /// `NextShallow`: move to the block holding `target` through the skip list
     /// alone. Only the shapes where "positioned but undecoded" is meaningful
     /// take it - one sealed segment, or the concatenation of disjoint segments.
@@ -3773,13 +3765,7 @@ impl<'a> MergeCursor<'a> {
         let moved = if self.single {
             self.sources[0].skip_block_shallow(target)
         } else if self.concat {
-            while self.next + 1 < self.sources.len()
-                && self.sources[self.next]
-                    .range()
-                    .is_some_and(|(_, hi)| hi < target)
-            {
-                self.next += 1;
-            }
+            self.skip_behind(target);
             loop {
                 match self.sources[self.next].skip_block_shallow(target) {
                     Some(true) => break Some(true),
@@ -3934,6 +3920,14 @@ impl<'a> WandStream<'a> {
 /// MergeCursor plus the current 128-posting block. Blocks are aligned from the
 /// start of the list, exactly like the reference's MAX_DOC_PER_RECORD runs, so
 /// a block bound stays valid while the cursor walks inside it.
+#[cfg(test)]
+fn doc_len(lens: &[(u64, u32)], doc: &u64) -> u32 {
+    lens.iter()
+        .find(|(d, _)| d == doc)
+        .map(|(_, l)| *l)
+        .unwrap_or(1)
+}
+
 pub(crate) struct TermStream<'a> {
     pub(crate) merge: MergeCursor<'a>,
     /// The block, column-major: only the three fields a posting needs.
@@ -4042,14 +4036,7 @@ impl<'a> TermStream<'a> {
     pub(crate) fn from_slice(list: &'a [(u64, u32)], lens: &'a [(u64, u32)]) -> Self {
         let owned: Vec<(u64, u32, u32)> = list
             .iter()
-            .map(|(doc, tf)| {
-                let len = lens
-                    .iter()
-                    .find(|(d, _)| d == doc)
-                    .map(|(_, l)| *l)
-                    .unwrap_or(1);
-                (*doc, *tf, len)
-            })
+            .map(|(doc, tf)| (*doc, *tf, doc_len(lens, doc)))
             .collect();
         Self::from_owned(owned)
     }
@@ -4062,12 +4049,7 @@ impl<'a> TermStream<'a> {
             .iter()
             .map(|(doc, tf, positions)| {
                 pos.push(positions);
-                let len = lens
-                    .iter()
-                    .find(|(d, _)| d == doc)
-                    .map(|(_, l)| *l)
-                    .unwrap_or(1);
-                (*doc, *tf, len)
+                (*doc, *tf, doc_len(lens, doc))
             })
             .collect();
         Self::with_positions(
@@ -8227,12 +8209,7 @@ impl PendingRows {
                 rows.retain(|seq, _| kept.contains(seq));
             }
             self.vectors.retain(|_, rows| !rows.is_empty());
-            self.vector_bytes = self
-                .vectors
-                .values()
-                .flat_map(|rows| rows.values())
-                .map(|v| v.len() * std::mem::size_of::<f32>() + 24)
-                .sum();
+            self.refresh_vector_bytes();
         }
         debug_assert!(
             self.columns.values().all(|c| c.len() == self.len()),
@@ -8248,6 +8225,15 @@ impl PendingRows {
         }
         self.retired.entry(retired_at).or_default().push(id);
         // The cells stay: a pre-DROP checkpoint still writes this column.
+    }
+
+    fn refresh_vector_bytes(&mut self) {
+        self.vector_bytes = self
+            .vectors
+            .values()
+            .flat_map(|rows| rows.values())
+            .map(|v| v.len() * std::mem::size_of::<f32>() + 24)
+            .sum();
     }
 
     /// Drops the retired columns a checkpoint bounded at or after their
@@ -8273,12 +8259,7 @@ impl PendingRows {
             .flat_map(|cells| cells.iter())
             .map(value_bytes)
             .sum();
-        self.vector_bytes = self
-            .vectors
-            .values()
-            .flat_map(|rows| rows.values())
-            .map(|v| v.len() * std::mem::size_of::<f32>() + 24)
-            .sum();
+        self.refresh_vector_bytes();
     }
 
     /// Adds a column (an `ADD COLUMN` against the rows already buffered): it

@@ -42,6 +42,53 @@ use super::*;
 /// id the catalog handed out, so publishing must not derive the chunk list from
 /// the `secondary/` spill set again: that would name chunk 0 for every dump and
 /// overwrite the record the previous one wrote.
+fn chunk_file_id(name: &str) -> Option<u32> {
+    name.strip_prefix("chunk_")
+        .and_then(|rest| rest.strip_suffix(".idx"))
+        .and_then(|id| id.parse::<u32>().ok())
+}
+
+fn segment_row_id(segment: u32, offset: u64) -> u64 {
+    (u64::from(segment) << 32) | offset
+}
+
+fn allocate_chunk_id(
+    existing: &std::collections::HashMap<u64, u32>,
+    next_id: &mut u32,
+    base_row_id: u64,
+) -> u32 {
+    match existing.get(&base_row_id) {
+        Some(id) => *id,
+        None => {
+            let id = *next_id;
+            *next_id += 1;
+            id
+        }
+    }
+}
+
+fn chunk_file_path(seg_dir: &Path, chunk_id: u32) -> PathBuf {
+    seg_dir.join(format!("chunk_{chunk_id}.idx"))
+}
+
+fn secondary_chunk(
+    chunk_id: u32,
+    segment: u32,
+    base_offset: u32,
+    row_count: u64,
+    span: u64,
+) -> IndexChunk {
+    IndexChunk {
+        chunk_id,
+        base_name: String::new(),
+        base_row_id: segment_row_id(segment, u64::from(base_offset)),
+        row_count,
+        term_count: catalog::layout::secondary_span_hint(row_count, span),
+        index_size: 0,
+        commit_ts: 0,
+    }
+}
+
 pub(crate) fn publish_secondary_chunks_from_dir(
     seg_dir: &Path,
     kind: storage::secondary_segment::KeyKind,
@@ -55,11 +102,7 @@ pub(crate) fn publish_secondary_chunks_from_dir(
     let mut chunks = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(id) = name
-            .strip_prefix("chunk_")
-            .and_then(|rest| rest.strip_suffix(".idx"))
-            .and_then(|id| id.parse::<u32>().ok())
-        else {
+        let Some(id) = chunk_file_id(&name) else {
             continue;
         };
         let path = entry.path();
@@ -91,16 +134,7 @@ pub(crate) fn publish_secondary_chunks_from_dir(
             } else {
                 0
             };
-            let row_count = n as u64;
-            chunks.push(IndexChunk {
-                chunk_id: id,
-                base_name: String::new(),
-                base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
-                row_count,
-                term_count: catalog::layout::secondary_span_hint(row_count, span),
-                index_size: 0,
-                commit_ts: 0,
-            });
+            chunks.push(secondary_chunk(id, segment, base_offset, n as u64, span));
             continue;
         }
         // A chunk of the other layout (a bitmap chunk under an index whose own
@@ -115,16 +149,13 @@ pub(crate) fn publish_secondary_chunks_from_dir(
             (Some(&first), Some(&last)) => (first, u64::from(last) + 1 - u64::from(first)),
             _ => (0, 0),
         };
-        let row_count = offsets.len() as u64;
-        chunks.push(IndexChunk {
-            chunk_id: id,
-            base_name: String::new(),
-            base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
-            row_count,
-            term_count: catalog::layout::secondary_span_hint(row_count, span),
-            index_size: 0,
-            commit_ts: 0,
-        });
+        chunks.push(secondary_chunk(
+            id,
+            segment,
+            base_offset,
+            offsets.len() as u64,
+            span,
+        ));
     }
     chunks.sort_by_key(|c| c.chunk_id);
     chunks
@@ -161,16 +192,9 @@ pub(crate) fn publish_bmp_chunks(
             failed.push((*chunk_segment, bytes.clone(), *first_doc, *doc_count));
             continue;
         }
-        let base_row_id = (u64::from(segment) << 32) | u64::from(*first_doc);
-        let chunk_id = match existing.get(&base_row_id) {
-            Some(id) => *id,
-            None => {
-                let id = *next_id;
-                *next_id += 1;
-                id
-            }
-        };
-        let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+        let base_row_id = segment_row_id(segment, u64::from(*first_doc));
+        let chunk_id = allocate_chunk_id(existing, next_id, base_row_id);
+        let path = chunk_file_path(seg_dir, chunk_id);
         if storage::definition::format::write_synced(&path, bytes).is_err() {
             failed.push((*chunk_segment, bytes.clone(), *first_doc, *doc_count));
             continue;
@@ -227,7 +251,7 @@ pub(crate) fn publish_chunk_files(
         chunks.push(IndexChunk {
             chunk_id: id,
             base_name: String::new(),
-            base_row_id: (u64::from(segment) << 32) | base_row_id,
+            base_row_id: segment_row_id(segment, base_row_id),
             row_count,
             term_count: 0,
             index_size: 0,
@@ -247,11 +271,7 @@ pub(crate) fn hnsw_chunks(dir: &std::path::Path) -> Vec<(u64, PathBuf)> {
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    let id = name
-                        .strip_prefix("chunk_")?
-                        .strip_suffix(".idx")?
-                        .parse::<u64>()
-                        .ok()?;
+                    let id = u64::from(chunk_file_id(&name)?);
                     Some((id, e.path()))
                 })
                 .collect()
@@ -391,16 +411,9 @@ pub(crate) fn publish_bmp_chunks_from_rows(
             .max(1)
             .max(term_bound as i32) as usize;
         let bytes = storage::bmp::encode_bmp(block_size, width, &docs, term_num);
-        let base_row_id = (u64::from(segment) << 32) | (block * block_size.max(1) as u64);
-        let chunk_id = match existing.get(&base_row_id) {
-            Some(id) => *id,
-            None => {
-                let id = *next_id;
-                *next_id += 1;
-                id
-            }
-        };
-        let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+        let base_row_id = segment_row_id(segment, block * block_size.max(1) as u64);
+        let chunk_id = allocate_chunk_id(existing, next_id, base_row_id);
+        let path = chunk_file_path(seg_dir, chunk_id);
         storage::format::write_synced(&path, &bytes).map_err(|e| Error::io(&path, e))?;
         chunks.push(IndexChunk {
             chunk_id,

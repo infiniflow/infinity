@@ -181,12 +181,7 @@ pub fn write_lowcard_segment_typed(
         out.extend_from_slice(&(bitmap.len() as i32).to_le_bytes());
         out.extend_from_slice(&bitmap);
     }
-    if let Some(parent) = path.parent() {
-        crate::format::create_dir_all_synced(parent)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    crate::format::write_synced_direct(path, &out)
-        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_format_file(path, &out, true)
 }
 
 /// Writes one low-cardinality chunk whose keys are `u64` (the hashed VARCHAR

@@ -273,11 +273,7 @@ impl PgServer {
     }
 
     pub fn local_addr(&self) -> Result<String> {
-        Ok(self
-            .listener
-            .local_addr()
-            .map_err(|e| Error::io("<addr>", e))?
-            .to_string())
+        crate::http::listener_local_addr(&self.listener)
     }
 
     /// Serves PG on the **caller's** runtime.

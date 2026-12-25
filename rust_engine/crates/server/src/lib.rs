@@ -1304,11 +1304,14 @@ fn get_database_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonRespon
     }
 }
 
+fn named_table_guard(a: &DbTableArgs) -> Option<String> {
+    (!a.name2.is_empty()).then(|| a.qualify(&a.name2))
+}
+
 fn get_table_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
-    if a.name2.is_empty() {
+    let Some(full) = named_table_guard(a) else {
         return ok_response(a.sid);
-    }
-    let full = a.qualify(&a.name2);
+    };
     let exists = engine
         .as_ref()
         .and_then(|e| e.catalog().get_table_by_name(&full).ok().flatten())
@@ -1325,10 +1328,9 @@ fn get_table_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse 
 }
 
 async fn drop_table_op(engine: Option<Arc<Engine>>, a: &DbTableArgs) -> CommonResponse {
-    if a.name2.is_empty() {
+    let Some(full) = named_table_guard(a) else {
         return ok_response(a.sid);
-    }
-    let full = a.qualify(&a.name2);
+    };
     run_drop_table(engine.as_ref(), &full, a.conflict == Some(0), a.sid).await
 }
 
@@ -1461,7 +1463,7 @@ dispatch_reader_arm!(dispatch_show_columns, reader, engine, {
             }
             Err(e) => select_error_wire(e.status_code(), e.to_string()),
         },
-        None => select_error_wire(1, "no engine bound".into()),
+        None => select_no_engine(),
     };
     Ok(ArmResponse::Select(resp))
 });
@@ -2314,15 +2316,14 @@ dispatch_reader_arm!(dispatch_explain, reader, engine, {
         kind,
         inner: Box::new(req.clone().into_statement()),
     };
+    let columns = ["explain".to_string()];
     let resp = match engine.as_ref() {
-        Some(eng) => match eng.execute_parsed(vec![stmt], &req.to_sql()).await {
-            Ok(rs) => {
-                let rows = result_rows(rs);
-                select_response_from_typed(&["explain".to_string()], &[], &rows)
-            }
-            Err(e) => select_error_wire(e.status_code(), e.to_string()),
-        },
-        None => select_error_wire(1, "no engine bound".into()),
+        Some(eng) => select_rows_wire(
+            eng.execute_parsed(vec![stmt], &req.to_sql()).await,
+            &columns,
+            &[],
+        ),
+        None => select_no_engine(),
     };
     Ok(ArmResponse::Select(resp))
 });
@@ -5351,22 +5352,17 @@ fn knn_metric(code: i32) -> &'static str {
     }
 }
 
+const KNN_ELEMENT_NAMES: [&str; 10] = [
+    "bit", "uint8", "int8", "int16", "int32", "int64", "float", "double", "float16", "bfloat16",
+];
+
 fn knn_element(code: i32) -> &'static str {
     // Thrift `ElementType`: 0 bit, 1 uint8, 2 int8, 3 int16, 4 int32,
     // 5 int64, 6 float32, 7 float64, 8 float16, 9 bfloat16.
-    match code {
-        0 => "bit",
-        1 => "uint8",
-        2 => "int8",
-        3 => "int16",
-        4 => "int32",
-        5 => "int64",
-        6 => "float",
-        7 => "double",
-        8 => "float16",
-        9 => "bfloat16",
-        _ => "float",
-    }
+    KNN_ELEMENT_NAMES
+        .get(code as usize)
+        .copied()
+        .unwrap_or("float")
 }
 
 #[derive(Default)]
@@ -5429,17 +5425,27 @@ fn read_knn_struct_field(
     }
 }
 
+fn read_named_vector_field<S: Read>(
+    ip: &mut TwIn<&mut S>,
+    f: &TFieldIdentifier,
+    col: &mut String,
+    vec: &mut Vec<f64>,
+    read_vec: impl FnOnce(&mut TwIn<&mut S>) -> Result<Vec<f64>>,
+) -> Result<()> {
+    match f.id {
+        Some(1) if f.field_type == TType::Struct => *col = read_first_column_name(ip)?,
+        Some(2) if f.field_type == TType::Struct => *vec = read_vec(ip)?,
+        _ => ip.skip(f.field_type)?,
+    }
+    Ok(())
+}
+
 fn read_knn_vector_field(
     ip: &mut TwIn<&mut impl Read>,
     f: &TFieldIdentifier,
     st: &mut KnnMatchFields,
 ) -> Result<()> {
-    match f.id {
-        Some(1) if f.field_type == TType::Struct => st.col = read_first_column_name(ip)?,
-        Some(2) if f.field_type == TType::Struct => st.vec = read_embedding_values(ip)?,
-        _ => ip.skip(f.field_type)?,
-    }
-    Ok(())
+    read_named_vector_field(ip, f, &mut st.col, &mut st.vec, read_embedding_values)
 }
 
 fn read_knn_extra_field(
@@ -5582,9 +5588,10 @@ fn read_sparse_numeric_field(
     f: &TFieldIdentifier,
     st: &mut SparseMatchFields,
 ) -> Result<()> {
-    match f.id {
-        Some(3) => st.metric = ip.read_string()?,
-        _ => st.topn = ip.read_i64()?,
+    if f.id == Some(3) {
+        st.metric = ip.read_string()?;
+    } else {
+        st.topn = ip.read_i64()?;
     }
     Ok(())
 }
@@ -5637,6 +5644,25 @@ fn option_bag(params: &[(String, String)]) -> String {
         .join(";")
 }
 
+fn sparse_pair_labels<I: ToString, V: ToString, F: ToString>(
+    indices: &[I],
+    ints: &[V],
+    floats: &[F],
+    is_float: bool,
+) -> Vec<String> {
+    indices
+        .iter()
+        .enumerate()
+        .map(|(k, i)| {
+            if is_float {
+                format!("{}:{}", i.to_string(), floats[k].to_string())
+            } else {
+                format!("{}:{}", i.to_string(), ints[k].to_string())
+            }
+        })
+        .collect()
+}
+
 /// The `i:v` items of a sparse constant, which is how the sparse reader wants
 /// the query.
 fn sparse_pairs(constant: &ValueLit) -> Vec<String> {
@@ -5649,17 +5675,7 @@ fn sparse_pairs(constant: &ValueLit) -> Vec<String> {
             ints,
             floats,
             is_float,
-        } => indices
-            .iter()
-            .enumerate()
-            .map(|(k, i)| {
-                if *is_float {
-                    format!("{i}:{}", floats[k])
-                } else {
-                    format!("{i}:{}", ints[k])
-                }
-            })
-            .collect(),
+        } => sparse_pair_labels(indices, ints, floats, *is_float),
         _ => Vec::new(),
     }
 }
@@ -7391,19 +7407,7 @@ impl ValueLit {
                 ints,
                 floats,
                 is_float,
-            } => parser::Literal::Array(
-                indices
-                    .iter()
-                    .enumerate()
-                    .map(|(k, i)| {
-                        if *is_float {
-                            format!("{i}:{}", floats[k])
-                        } else {
-                            format!("{i}:{}", ints[k])
-                        }
-                    })
-                    .collect(),
-            ),
+            } => parser::Literal::Array(sparse_pair_labels(indices, ints, floats, *is_float)),
             // `{a, b, …}`: an ARRAY column's value. Each element keeps the
             // spelling the array reader understands, and a nested bracket set
             // stays nested.
@@ -8194,6 +8198,21 @@ pub struct DeleteReq {
     pub session_id: i64,
 }
 
+fn select_rows_wire(
+    result: Result<Vec<QueryResult>>,
+    columns: &[String],
+    types: &[String],
+) -> SelectResponseWire {
+    match result {
+        Ok(rs) => select_response_from_typed(columns, types, &result_rows(rs)),
+        Err(e) => select_error_wire(e.status_code(), e.to_string()),
+    }
+}
+
+fn select_no_engine() -> SelectResponseWire {
+    select_error_wire(1, "no engine bound".into())
+}
+
 impl DeleteReq {
     /// The statement this request describes, with the filter parsed as one
     /// predicate and the table name taken as a **name**.
@@ -8212,15 +8231,30 @@ impl DeleteReq {
 /// Reads the args of a `Delete` CALL (after the message head).
 pub fn read_delete_args(ip: &mut TwIn<&mut impl Read>) -> Result<DeleteReq> {
     read_request_args(ip, |ip, fd, r: &mut DeleteReq| {
+        read_table_request_common(ip, fd, &mut r.db_name, &mut r.table_name, &mut r.where_pred)?;
         match fd.id {
-            Some(1) => r.db_name = ip.read_string()?,
-            Some(2) => r.table_name = ip.read_string()?,
-            Some(3) if fd.field_type == TType::Struct => r.where_pred = read_where(ip)?,
             Some(4) => r.session_id = ip.read_i64()?,
+            Some(1..=3) => {}
             _ => ip.skip(fd.field_type)?,
         }
         Ok(())
     })
+}
+
+fn read_table_request_common(
+    ip: &mut TwIn<&mut impl Read>,
+    fd: &TFieldIdentifier,
+    db_name: &mut String,
+    table_name: &mut String,
+    where_pred: &mut Option<Predicate>,
+) -> Result<()> {
+    match fd.id {
+        Some(1) => *db_name = ip.read_string()?,
+        Some(2) => *table_name = ip.read_string()?,
+        Some(3) if fd.field_type == TType::Struct => *where_pred = read_where(ip)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Reads a full `Delete` CALL, returning `(seqid, request)`.
@@ -8298,12 +8332,11 @@ fn read_update_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, ValueLit)>
 
 pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
     read_request_args(ip, |ip, fd, r: &mut UpdateReq| {
+        read_table_request_common(ip, fd, &mut r.db_name, &mut r.table_name, &mut r.where_pred)?;
         match fd.id {
-            Some(1) => r.db_name = ip.read_string()?,
-            Some(2) => r.table_name = ip.read_string()?,
-            Some(3) if fd.field_type == TType::Struct => r.where_pred = read_where(ip)?,
             Some(4) => r.assignments = read_update_assignments(ip)?,
             Some(5) => r.session_id = ip.read_i64()?,
+            Some(1..=3) => {}
             _ => ip.skip(fd.field_type)?,
         }
         Ok(())

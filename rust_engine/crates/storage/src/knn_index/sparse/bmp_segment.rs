@@ -108,12 +108,7 @@ pub fn write_bmp_segment(
     out[doc_offset_at..doc_offset_at + 8].copy_from_slice(&doc_region_offset.to_le_bytes());
     out[index_offset_at..index_offset_at + 8].copy_from_slice(&term_index_offset.to_le_bytes());
 
-    if let Some(parent) = path.parent() {
-        crate::format::create_dir_all_synced(parent)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    crate::format::write_synced(path, &out)
-        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_format_file(path, &out, false)
 }
 
 /// A segment file mapped read-only.

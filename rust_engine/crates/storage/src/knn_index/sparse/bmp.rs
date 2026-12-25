@@ -71,6 +71,28 @@ pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: 
 /// Magic + sole format version of the quantized/compressed BMP image.
 /// Only version 1 has ever been released; intermediate PR revisions were
 /// collapsed before any user-visible BMP chunks existed.
+fn threshold_for(th: Option<&[f32; 4]>, topk: usize) -> f32 {
+    let Some(th) = th else {
+        return 0.0;
+    };
+    match topk {
+        0 => 0.0,
+        1 => th[0],
+        2..=10 => th[1],
+        11..=100 => th[2],
+        101..=1000 => th[3],
+        _ => 0.0,
+    }
+}
+
+fn bmp_id_bits(count: usize) -> u8 {
+    if count <= usize::from(u16::MAX) + 1 {
+        16
+    } else {
+        32
+    }
+}
+
 pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x01";
 
 /// Number of fixed header bytes before the section table (8 magic + 5 u32 +
@@ -289,16 +311,8 @@ impl BmpStreamEncoder {
             8
         };
         let post_bits: u8 = if self.any_post_u32 { 32 } else { 16 };
-        let term_bits: u8 = if self.term_num <= usize::from(u16::MAX) + 1 {
-            16
-        } else {
-            32
-        };
-        let block_bits: u8 = if block_num <= usize::from(u16::MAX) + 1 {
-            16
-        } else {
-            32
-        };
+        let term_bits = bmp_id_bits(self.term_num);
+        let block_bits = bmp_id_bits(block_num);
         let mut ivt_term_starts = Vec::with_capacity(self.term_num + 1);
         ivt_term_starts.push(0u32);
         let mut ivt_block_ids: Vec<u32> = Vec::new();
@@ -647,16 +661,8 @@ fn encode_bmp_bit_widths(
 ) -> (u8, u8, u8, u8) {
     let score_bits: u8 = if any_u16 { 16 } else { 8 };
     let post_bits: u8 = if any_post_u32 { 32 } else { 16 };
-    let term_bits: u8 = if term_num <= usize::from(u16::MAX) + 1 {
-        16
-    } else {
-        32
-    };
-    let block_bits: u8 = if block_num <= usize::from(u16::MAX) + 1 {
-        16
-    } else {
-        32
-    };
+    let term_bits = bmp_id_bits(term_num);
+    let block_bits = bmp_id_bits(block_num);
     (score_bits, term_bits, block_bits, post_bits)
 }
 
@@ -848,12 +854,7 @@ pub fn write_bmp_file(
     term_num: usize,
 ) -> Result<(), FormatError> {
     let bytes = encode_bmp(block_size, width, docs, term_num);
-    if let Some(parent) = path.parent() {
-        crate::format::create_dir_all_synced(parent)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    crate::format::write_synced(path, &bytes)
-        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_format_file(path, &bytes, false)
 }
 
 /// BMP chunk reader.
@@ -1218,17 +1219,7 @@ impl MappedReader {
     }
 
     fn kth(&self, topk: usize, term: usize) -> f32 {
-        let Some(th) = self.metadata().term_thresholds.get(term) else {
-            return 0.0;
-        };
-        match topk {
-            0 => 0.0,
-            1 => th[0],
-            2..=10 => th[1],
-            11..=100 => th[2],
-            101..=1000 => th[3],
-            _ => 0.0,
-        }
+        threshold_for(self.metadata().term_thresholds.get(term).as_ref(), topk)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -2283,17 +2274,7 @@ impl BmpReader {
     /// Safe k-th lower bound for a term at this `topk`. Zero when no bound is
     /// available (e.g. `topk > 100`).
     fn kth(&self, topk: usize, term: usize) -> f32 {
-        let Some(th) = self.term_thresholds.get(term) else {
-            return 0.0;
-        };
-        match topk {
-            0 => 0.0,
-            1 => th[0],
-            2..=10 => th[1],
-            11..=100 => th[2],
-            101..=1000 => th[3],
-            _ => 0.0,
-        }
+        threshold_for(self.term_thresholds.get(term).as_ref(), topk)
     }
 
     fn dictionary_bytes(&self) -> Option<&[u8]> {

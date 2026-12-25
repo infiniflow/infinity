@@ -404,18 +404,21 @@ impl MetaCache {
     /// C++ `MetaCache::GetDb`: the newest version committed strictly before
     /// `begin_ts`.
     pub fn get_db(&mut self, db_name: &str, begin_ts: u64) -> Option<Arc<MetaDbCache>> {
-        self.db_requests += 1;
         let name = db_name_key(db_name);
-        let found = self
-            .dbs
-            .get(&name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone());
+        self.db_requests += 1;
+        let found = self.db_version(&name, begin_ts);
         if let Some(c) = &found {
             self.db_hits += 1;
             self.touch(MetaCacheType::Db, &name, c.commit_ts());
         }
         found
+    }
+
+    fn db_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaDbCache>> {
+        self.dbs
+            .get(name)
+            .and_then(|versions| versions.range(..begin_ts).next_back())
+            .map(|(_, c)| c.clone())
     }
 
     /// C++ `MetaCache::GetTable`.
@@ -427,16 +430,19 @@ impl MetaCache {
     ) -> Option<Arc<MetaTableCache>> {
         self.table_requests += 1;
         let name = table_name_key(db_id, table_name);
-        let found = self
-            .tables
-            .get(&name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone());
+        let found = self.table_version(&name, begin_ts);
         if let Some(c) = &found {
             self.table_hits += 1;
             self.touch(MetaCacheType::Table, &name, c.commit_ts());
         }
         found
+    }
+
+    fn table_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaTableCache>> {
+        self.tables
+            .get(name)
+            .and_then(|versions| versions.range(..begin_ts).next_back())
+            .map(|(_, c)| c.clone())
     }
 
     /// C++ `MetaCache::GetIndex`.
@@ -449,16 +455,19 @@ impl MetaCache {
     ) -> Option<Arc<MetaIndexCache>> {
         self.index_requests += 1;
         let name = index_name_key(db_id, table_id, index_name);
-        let found = self
-            .indexes
-            .get(&name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone());
+        let found = self.index_version(&name, begin_ts);
         if let Some(c) = &found {
             self.index_hits += 1;
             self.touch(MetaCacheType::Index, &name, c.commit_ts());
         }
         found
+    }
+
+    fn index_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaIndexCache>> {
+        self.indexes
+            .get(name)
+            .and_then(|versions| versions.range(..begin_ts).next_back())
+            .map(|(_, c)| c.clone())
     }
 
     /// C++ `MetaCache::EraseAndCommitKV`: drop the map entries but leave the
