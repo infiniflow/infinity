@@ -7853,9 +7853,22 @@ impl Engine {
         }
 
         let projected = if wanted.is_empty() {
-            Some((Vec::new(), crate::columnar::Batch::default()))
+            // A constant inside a mixed full-text tree (e.g. OR TRUE) still
+            // needs one mask bit per live row. Pure postings and standalone
+            // constants can skip the visibility walk.
+            let needs_rows = conjuncts.iter().any(|expr| {
+                crate::engine::state::fulltext_column(expr).is_some() && !pure_fulltext(expr)
+            });
+            let seqs = if needs_rows {
+                self.cached_live_row_ids(table)?
+            } else {
+                Arc::default()
+            };
+            let batch = crate::columnar::Batch::new(Vec::new(), Vec::new(), seqs.len());
+            Some((seqs, batch))
         } else {
             self.read_columns_batch_with_ids(table, &wanted)?
+                .map(|(seqs, batch)| (Arc::new(seqs), batch))
         };
         let Some((seqs, batch)) = projected else {
             if has_fulltext {

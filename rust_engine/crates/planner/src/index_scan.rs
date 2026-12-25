@@ -1470,6 +1470,7 @@ impl IndexFilterEvaluatorFulltext {
                             );
                         }
                     } else {
+                        reserve((row_count as usize).saturating_mul(size_of::<u32>()))?;
                         let mut counts = vec![0u32; row_count as usize];
                         for term in terms {
                             if term.is_empty() {
@@ -1500,6 +1501,7 @@ impl IndexFilterEvaluatorFulltext {
             FulltextQuery::And(children) if !children.is_empty() => {
                 if let Some(terms) = all_terms(children) {
                     let required = terms.len();
+                    reserve((row_count as usize).saturating_mul(size_of::<u32>()))?;
                     let mut counts = vec![0u32; row_count as usize];
                     let mut postings = 0usize;
                     for term in terms {
@@ -3955,6 +3957,32 @@ mod tests {
         let mask = or_evaluator.evaluate(&ctx).unwrap();
         assert_eq!(mask.count_true(), 1);
         assert!(mask.is_true(1));
+    }
+
+    #[test]
+    fn fulltext_counts_require_budget_even_without_postings() {
+        let index = TestFulltext { docs: Vec::new() };
+        let ctx = IndexEvalContext::new(128).with_fulltext(&index);
+        let terms = vec![
+            FulltextQuery::Term("a".into()),
+            FulltextQuery::Term("b".into()),
+        ];
+        for query in [FulltextQuery::And(terms.clone()), FulltextQuery::Or(terms)] {
+            let mut evaluator = IndexFilterEvaluatorFulltext::new(
+                Expr::FullText(0, "a b".into(), String::new()),
+                query,
+            );
+            evaluator.minimum_should_match = 2;
+            let array_bytes = ctx.row_count as usize * size_of::<u32>();
+            let result = evaluator.evaluate_with_budget(&ctx, |bytes| {
+                if bytes >= array_bytes {
+                    assert_eq!(bytes, array_bytes);
+                    return Err(Error::ResourceLimit("count array".into()));
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(Error::ResourceLimit(_))));
+        }
     }
 
     /// Full-text evaluators on different columns must not merge into one tree.

@@ -17,6 +17,22 @@ const SMVE_MAX_DELTA_CHUNKS: usize = 16;
 use super::*;
 use crate::engine::pg_compat::materialization::{self, Materialization};
 
+/// Bounded projections own their budget. Fusion children share the PG request
+/// budget and must lock it only for a charge, never across a block read.
+enum ColumnBudget<'a> {
+    Explicit(&'a mut Materialization),
+    Request(materialization::RequestMemory),
+}
+
+impl ColumnBudget<'_> {
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        match self {
+            Self::Explicit(limit) => limit.charge(bytes),
+            Self::Request(memory) => memory.lock().unwrap().charge(bytes),
+        }
+    }
+}
+
 /// A block's rows as the mirror stores them: the column texts, then
 /// `(row id, cells)` per row.
 pub(crate) type BlockRows = (Vec<String>, Vec<(usize, Vec<String>)>);
@@ -7854,15 +7870,23 @@ impl Engine {
         limit: Option<&mut Materialization>,
         page: Option<&BoundedPage<'_>>,
     ) -> Result<Option<(Vec<usize>, Batch)>> {
+        let mut budget = limit
+            .map(ColumnBudget::Explicit)
+            .or_else(|| materialization::current().map(ColumnBudget::Request));
         let mut codebook_error = None;
         let result = self.read_columns_with_limit_opt(
             table,
             wanted,
             bounds,
-            limit,
+            budget.as_mut(),
             page,
             &mut codebook_error,
         );
+        // A failed charge stops the optional decoder. Propagate it before
+        // callers can interpret None as permission to try a row scan.
+        if let Some(ColumnBudget::Request(memory)) = budget {
+            memory.lock().unwrap().check()?;
+        }
         match codebook_error {
             Some(error) => Err(error),
             None => Ok(result),
@@ -7874,7 +7898,7 @@ impl Engine {
         table: &str,
         wanted: &[usize],
         bounds: Option<&ColumnBounds>,
-        mut limit: Option<&mut Materialization>,
+        mut limit: Option<&mut ColumnBudget<'_>>,
         page: Option<&BoundedPage<'_>>,
         codebook_error: &mut Option<Error>,
     ) -> Option<(Vec<usize>, Batch)> {
@@ -8074,7 +8098,7 @@ impl Engine {
                         continue;
                     }
                 }
-                let cell = |pos: usize, limit: Option<&mut Materialization>| {
+                let cell = |pos: usize, limit: Option<&mut ColumnBudget<'_>>| {
                     let col_id = order.get(pos).copied();
                     if let Some(limit) = limit {
                         if let Some(vector) = col_id.and_then(|id| pending.vector_at(index, id)) {
@@ -8447,7 +8471,7 @@ impl Engine {
         pos: usize,
         slots: &[usize],
         out: &mut ColumnData,
-        limit: Option<&mut Materialization>,
+        limit: Option<&mut ColumnBudget<'_>>,
         charge_outline: bool,
         seq_base: u64,
         patch: Option<PatchRead<'_>>,
@@ -8484,7 +8508,7 @@ impl Engine {
         pos: usize,
         slots: &[usize],
         out: &mut ColumnData,
-        mut limit: Option<&mut Materialization>,
+        mut limit: Option<&mut ColumnBudget<'_>>,
         charge_outline: bool,
         seq_base: u64,
         patch: Option<PatchRead<'_>>,

@@ -57,6 +57,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_budget_bounds_filter_and_projection_columns() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE budgeted (body VARCHAR)")
+            .await
+            .unwrap();
+        engine
+            .execute(&format!(
+                "INSERT INTO budgeted VALUES ('{}')",
+                "x".repeat(4096)
+            ))
+            .await
+            .unwrap();
+        let filter = Expr::Cmp(
+            Box::new(Expr::Column(0)),
+            parser::CmpOp::Eq,
+            Box::new(Expr::Literal(Value::Str("x".into()))),
+        );
+        let budget = || Arc::new(std::sync::Mutex::new(Materialization::new(512)));
+        for flushed in [false, true] {
+            if flushed {
+                engine.flush().await.unwrap();
+            }
+            let mask =
+                materialization::scope(budget(), engine.columnar_mask_rows("budgeted", &[&filter]))
+                    .await;
+            assert!(
+                matches!(mask, Err(Error::ResourceLimit(_))),
+                "mask, flushed={flushed}"
+            );
+            let batch = materialization::scope(budget(), async {
+                engine.read_columns_batch("budgeted", &[0], None)
+            })
+            .await;
+            assert!(
+                matches!(batch, Err(Error::ResourceLimit(_))),
+                "projection, flushed={flushed}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn postgres_budget_bounds_reopening_a_bmp_chunk() {
         use crate::engine::pg_compat::materialization::{self, Materialization};
         use storage::bmp::{encode_bmp, IdxWidth};
@@ -7028,6 +7078,14 @@ mod tests {
         .await;
         disjunction.sort_unstable();
         assert_eq!(disjunction, vec![2]);
+        let mut all_live = int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_std'', ''rare'', ''threshold=999'') OR TRUE');",
+        )
+        .await;
+        all_live.sort_unstable();
+        assert_eq!(all_live, vec![1, 2, 3]);
         let mut search_ids = int_ids(
             &e,
             "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
@@ -7657,6 +7715,22 @@ mod tests {
             false,
         );
         let shapes: Vec<(Expr, &str, Vec<i64>)> = vec![
+            (
+                Expr::Or(
+                    Box::new(ft_a.clone()),
+                    Box::new(Expr::Literal(Value::Bool(true))),
+                ),
+                "filter_fulltext('a','alpha') OR TRUE",
+                vec![1, 2, 3, 4, 5, 6],
+            ),
+            (
+                Expr::Or(
+                    Box::new(Expr::Literal(Value::Bool(false))),
+                    Box::new(ft_a.clone()),
+                ),
+                "FALSE OR filter_fulltext('a','alpha')",
+                vec![1, 2, 5],
+            ),
             (
                 Expr::Or(
                     Box::new(Expr::And(
