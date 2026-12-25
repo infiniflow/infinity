@@ -2100,7 +2100,7 @@ func parseEmbeddingVector(data []byte, embeddingType *thriftapi.EmbeddingType) [
 	dimension := embeddingType.Dimension
 	elementType := embeddingType.ElementType
 	if elementType == thriftapi.ElementType_ElementBit {
-		return chunkValues(decodeBitEmbedding(data, int(dimension)), int(dimension))
+		return decodeBitEmbedding(data, int(dimension))
 	}
 	parser, elementSize, ok := elementParserFor(elementType)
 	if !ok {
@@ -2228,7 +2228,27 @@ func parseTypedSlice(data []byte, offset, count int, elementType thriftapi.Eleme
 }
 
 // parseSparseVector parses sparse vector from bytes
+var sparseIndexTypes = map[thriftapi.ElementType]bool{
+	thriftapi.ElementType_ElementInt8:  true,
+	thriftapi.ElementType_ElementInt16: true,
+	thriftapi.ElementType_ElementInt32: true,
+	thriftapi.ElementType_ElementInt64: true,
+}
+
+var sparseValueTypes = map[thriftapi.ElementType]bool{
+	thriftapi.ElementType_ElementUInt8:   true,
+	thriftapi.ElementType_ElementInt8:    true,
+	thriftapi.ElementType_ElementInt16:   true,
+	thriftapi.ElementType_ElementInt32:   true,
+	thriftapi.ElementType_ElementInt64:   true,
+	thriftapi.ElementType_ElementFloat32: true,
+	thriftapi.ElementType_ElementFloat64: true,
+}
+
 func parseSparseVector(data []byte, sparseType *thriftapi.SparseType) []interface{} {
+	if !sparseIndexTypes[sparseType.IndexType] || !sparseValueTypes[sparseType.ElementType] {
+		return []interface{}{}
+	}
 	result := make([]interface{}, 0)
 	offset := 0
 
@@ -2241,12 +2261,12 @@ func parseSparseVector(data []byte, sparseType *thriftapi.SparseType) []interfac
 
 		indices, next, ok := parseTypedSlice(data, offset, nnz, sparseType.IndexType, true)
 		if !ok {
-			return []interface{}{}
+			break
 		}
 		offset = next
 		values, next, ok := parseTypedSlice(data, offset, nnz, sparseType.ElementType, false)
 		if !ok {
-			return []interface{}{}
+			break
 		}
 		offset = next
 

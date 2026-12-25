@@ -69,13 +69,11 @@ func buildColumnDefs(columnsDefinition TableSchema) ([]*thriftapi.ColumnDef, err
 		}
 		colDef.Constraints = constraints
 
-		if columnInfo.Default != nil {
-			constExpr, err := ParseConstantValue(columnInfo.Default)
-			if err != nil {
-				return nil, NewInfinityException(int(ErrorCodeInvalidParameterValue), fmt.Sprintf("Invalid default value for column %s: %v", columnInfo.Name, err))
-			}
-			colDef.ConstantExpr = constExpr
+		constExpr, err := ParseConstantValue(columnInfo.Default)
+		if err != nil {
+			return nil, NewInfinityException(int(ErrorCodeInvalidParameterValue), fmt.Sprintf("Invalid default value for column %s: %v", columnInfo.Name, err))
 		}
+		colDef.ConstantExpr = constExpr
 
 		columnDefs = append(columnDefs, colDef)
 	}

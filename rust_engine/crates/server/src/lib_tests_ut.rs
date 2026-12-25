@@ -735,10 +735,10 @@ fn args_readers_consume_the_enclosing_struct() {
         o.flush().unwrap();
         buf
     }
-    fn check(buf: &[u8], read: impl FnOnce(&mut TBinaryInputProtocol<&mut &[u8]>)) {
+    fn check(buf: &[u8], read: impl FnOnce(&mut TwIn<&mut &[u8]>)) {
         let mut rd = buf;
         {
-            let mut ip = TBinaryInputProtocol::new(&mut rd, true);
+            let mut ip = TwIn::new(&mut rd, true);
             read(&mut ip);
         }
         assert!(rd.is_empty(), "reader left {} trailing byte(s)", rd.len());
