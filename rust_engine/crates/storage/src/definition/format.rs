@@ -177,7 +177,7 @@ impl PartialEq for CreatedRecords {
 
 impl Eq for CreatedRecords {}
 
-type MappedOwner = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+type MappedOwner = common::ByteBacking;
 
 fn mapped_window_fits(owner: &MappedOwner, at: usize, len: usize, item_size: usize) -> Option<()> {
     let end = at.checked_add(len.checked_mul(item_size)?)?;
@@ -206,7 +206,7 @@ fn mapped_record_at<T: bytemuck::Pod>(
 /// A window onto the create section of a mapped `version` file.
 #[derive(Clone)]
 pub struct MappedCreates {
-    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    owner: common::ByteBacking,
     /// Offset of record 0.
     at: usize,
     len: usize,
@@ -346,7 +346,7 @@ pub struct MappedSlots {
     /// Keeps the mapping alive. `Arc<dyn AsRef<[u8]>>` for the same reason the
     /// index chunk readers use it: the owner is a `MappedFile` or a caller's
     /// `Mmap`, and neither is nameable here.
-    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    owner: common::ByteBacking,
     /// Offset of slot 0 within the mapping.
     at: usize,
     /// Number of slots.
@@ -575,10 +575,7 @@ impl BlockVersionFile {
     ///
     /// `backing` must cover `buf` - the caller maps the file and passes its own
     /// bytes, so the window holds the same owner the reader does.
-    pub fn decode_mapped(
-        buf: &[u8],
-        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ) -> Result<Self, FormatError> {
+    pub fn decode_mapped(buf: &[u8], backing: common::ByteBacking) -> Result<Self, FormatError> {
         // Both sections are re-derived as windows: the parse only locates them,
         // so a mapped version allocates nothing at all - which is the point of
         // this form (measured: 6.5 us per owned decode, 37-450 ns here).

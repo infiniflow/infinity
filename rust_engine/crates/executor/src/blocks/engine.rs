@@ -6907,7 +6907,7 @@ impl Engine {
         let map =
             storage::mapped::MappedFile::open(dir.join(storage::definition::format::VERSION_FILE))
                 .ok()?;
-        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(map);
+        let backing: common::ByteBacking = std::sync::Arc::new(map);
         BlockVersionFile::decode_mapped(backing.as_ref().as_ref(), std::sync::Arc::clone(&backing))
             .ok()
     }
@@ -12317,7 +12317,7 @@ impl Engine {
             .map_err(|_| Error::NotFound(format!("no HNSW mirror at {}", path.display())))?;
         // The mapping itself, handed to the index so a `Plain` store can read
         // the vectors in place instead of decoding them into a second copy.
-        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(mapped);
+        let backing: common::ByteBacking = std::sync::Arc::new(mapped);
         let parts = self
             .read_hnsw_chunk_parts(&table, index_name, backing.as_ref().as_ref())
             .ok_or_else(|| Error::Invalid("bad HNSW chunk".to_string()))?;
@@ -12397,7 +12397,7 @@ impl Engine {
 
     fn hnsw_index_from_parts(
         parts: &HnswChunkParts<'_>,
-        backing: &std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        backing: &common::ByteBacking,
         graph: index::vector::MappedGraph,
         entry: Option<usize>,
         max_level: usize,
@@ -12426,7 +12426,7 @@ impl Engine {
         stamp: (u64, u64),
         // The mapping `parts.records` points into, so a `Plain` store can read
         // the vectors in place instead of decoding a second copy of them.
-        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        backing: common::ByteBacking,
     ) -> Option<LoadedVectorIndex> {
         if parts.n == 0 {
             return None;
@@ -12488,7 +12488,7 @@ impl Engine {
         // Mapped, not read: the decode borrows the mapping, so the load's
         // transient peak is the decoded graph alone rather than the file plus
         // the graph. `chunk_store().open` keeps the object-store mode working.
-        let mapped: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(
+        let mapped: common::ByteBacking = std::sync::Arc::new(
             storage::chunk_store::chunk_store()
                 .open(std::path::Path::new(&path))
                 .map_err(|_| Error::NotFound(format!("no HNSW mirror at {}", path.display())))?,
@@ -12530,7 +12530,7 @@ impl Engine {
             // Mapped for the same reason as `load_vector_index`.
             let Ok(mapped) = storage::chunk_store::chunk_store()
                 .open(std::path::Path::new(&path))
-                .map(|m| std::sync::Arc::new(m) as std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>)
+                .map(|m| std::sync::Arc::new(m) as common::ByteBacking)
             else {
                 continue;
             };
@@ -12582,7 +12582,7 @@ impl Engine {
             .map(|(_, path)| path)?;
         // A cold probe can reload a chunk by id. Keep the store's mapping so
         // that probe need not copy the graph and its vectors into the heap.
-        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
+        let backing: common::ByteBacking =
             std::sync::Arc::new(storage::chunk_store::chunk_store().open(&path).ok()?);
         let parts = self.read_hnsw_chunk_parts(&table, index_name, backing.as_ref().as_ref())?;
         materialization::reserve_elements::<LoadedVectorIndex>(1).ok()?;
@@ -14401,8 +14401,7 @@ impl Engine {
             };
             let index = match storage::buffer::mapped::MappedFile::open(&path) {
                 Ok(mapped) if !mapped.is_empty() => {
-                    let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
-                        std::sync::Arc::new(mapped);
+                    let backing: common::ByteBacking = std::sync::Arc::new(mapped);
                     PlaidIndex::from_shared(backing, mirror.dims, nbits).map_err(|e| bad(&e))?
                 }
                 _ => {

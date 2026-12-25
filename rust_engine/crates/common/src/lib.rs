@@ -19,6 +19,9 @@
 
 #![forbid(unsafe_code)]
 
+/// Shared backing mapping type for mapped index and block windows.
+pub type ByteBacking = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// The Infinity product version shared by the server and configuration parser.
 pub const INFINITY_VERSION: &str = "0.7.5";
 

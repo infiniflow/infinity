@@ -2425,7 +2425,7 @@ impl PlaidIndex {
     /// which is what lets a large index be searched without a matching anonymous
     /// allocation.
     pub fn from_shared(
-        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        backing: common::ByteBacking,
         embedding_dimension: u32,
         nbits: u32,
     ) -> Result<Self> {
@@ -2444,7 +2444,7 @@ impl PlaidIndex {
         embedding_dimension: u32,
         nbits: u32,
         bytes: &[u8],
-        mapped: Option<&std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        mapped: Option<&common::ByteBacking>,
     ) -> Result<(Self, usize)> {
         let mut at = 0usize;
         let read_u32 = |at: &mut usize| -> Result<u32> {

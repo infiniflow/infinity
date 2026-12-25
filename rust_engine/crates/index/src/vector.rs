@@ -429,11 +429,7 @@ impl PlainVecs {
     /// the store holds a pointer and a refcount instead of a copy. Without it
     /// (the unit-test entry points, which pass a `&[u8]` with no owner) the
     /// floats are copied - correctness first, and those callers are small.
-    fn from_borrowed(
-        dims: usize,
-        flat: &[f32],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
-    ) -> Self {
+    fn from_borrowed(dims: usize, flat: &[f32], backing: Option<common::ByteBacking>) -> Self {
         let data = match backing {
             Some(owner) => {
                 PlainData::Mapped(MappedFloats::from_raw(owner, flat.as_ptr(), flat.len()))
@@ -769,7 +765,7 @@ impl Store {
 /// (`HnswIndex::links`); the two are kept apart because only the loaded one can
 /// be read-only.
 pub struct MappedGraph {
-    backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    backing: common::ByteBacking,
     /// Offset of the graph region inside the mapping.
     region_at: usize,
     /// `sizeof(VertexL0) + 4 * mmax0`.
@@ -801,7 +797,7 @@ impl MappedGraph {
     /// `backing`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        backing: common::ByteBacking,
         region_at: usize,
         l0_stride: usize,
         lx_stride: usize,
@@ -1020,7 +1016,7 @@ pub struct ChunkParts<'a> {
     /// The mapping `records` points into, when there is one. Passing it lets a
     /// `Plain` store take the floats from it; `None` is the unit-test entry
     /// points, which hand over owned buffers.
-    pub backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+    pub backing: Option<common::ByteBacking>,
     pub n: usize,
     pub levels: Vec<usize>,
     /// The chunk's CSR adjacency, taken as decoded.

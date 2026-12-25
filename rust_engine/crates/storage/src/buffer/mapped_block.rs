@@ -57,8 +57,7 @@ impl MappedBlock {
         // profile may hold it only as an object part. `MappedFile::open` is the
         // store-aware facade, so both backends work.
         let version_map = MappedFile::open(dir.join(VERSION_FILE))?;
-        let version_backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
-            std::sync::Arc::new(version_map);
+        let version_backing: common::ByteBacking = std::sync::Arc::new(version_map);
         let version = BlockVersionFile::decode_mapped(
             version_backing.as_ref().as_ref(),
             std::sync::Arc::clone(&version_backing),

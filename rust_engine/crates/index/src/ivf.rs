@@ -136,7 +136,7 @@ impl<T: bytemuck::Pod> std::ops::Deref for PassThrough<T> {
 /// A `T` window inside a mapped chunk: the owner, the byte range, and the
 /// element type's alignment.
 pub struct MappedWindow<T> {
-    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    owner: common::ByteBacking,
     range: std::ops::Range<usize>,
     _marker: std::marker::PhantomData<T>,
 }
@@ -144,10 +144,7 @@ pub struct MappedWindow<T> {
 impl<T: bytemuck::Pod> MappedWindow<T> {
     /// A window over `range` of `owner`, or `None` when the range is not a whole
     /// number of `T`s or is misaligned for one.
-    pub fn new(
-        owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-        range: std::ops::Range<usize>,
-    ) -> Option<Self> {
+    pub fn new(owner: common::ByteBacking, range: std::ops::Range<usize>) -> Option<Self> {
         let len = range.end.checked_sub(range.start)?;
         if len % std::mem::size_of::<T>() != 0 {
             return None;

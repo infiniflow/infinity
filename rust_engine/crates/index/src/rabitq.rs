@@ -179,7 +179,7 @@ pub type Records = crate::mapped::RecordSet<RabitqData, MappedRecords>;
 
 #[derive(Clone)]
 pub struct MappedRecords {
-    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    owner: common::ByteBacking,
     at: usize,
     record_size: usize,
     code_len: usize,
@@ -514,7 +514,7 @@ impl RabitqStore {
     pub fn from_meta_with(
         metric: Metric,
         bytes: &[u8],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
     ) -> Option<(Self, usize)> {
         if bytes.len() < 8 {
             return None;
@@ -573,7 +573,7 @@ impl RabitqStore {
     pub fn load_records(
         &mut self,
         records: &[u8],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
         let record = self.record_size();
@@ -626,7 +626,7 @@ impl RabitqStore {
         metric: Metric,
         meta: &[u8],
         records: &[u8],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<Self> {
         let (mut store, _) = Self::from_meta_with(metric, meta, backing.clone())?;

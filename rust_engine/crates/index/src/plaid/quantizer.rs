@@ -33,10 +33,7 @@ pub const MAX_RESIDUAL_VALUES: u64 = 50_000 * 1024;
 #[derive(Clone)]
 pub enum MappedF32 {
     Owned(Vec<f32>),
-    Mapped(
-        std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-        std::ops::Range<usize>,
-    ),
+    Mapped(common::ByteBacking, std::ops::Range<usize>),
 }
 
 impl std::fmt::Debug for MappedF32 {
@@ -566,7 +563,7 @@ impl PlaidQuantizer {
         bytes: &[u8],
         at: usize,
         count: usize,
-        backing: Option<&std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<&common::ByteBacking>,
     ) -> Result<(MappedF32, usize)> {
         let end = at + count * 4;
         let slice = bytes
@@ -615,7 +612,7 @@ impl PlaidQuantizer {
         nbits: u32,
         embedding_dim: u32,
         bytes: &[u8],
-        backing: Option<&std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<&common::ByteBacking>,
     ) -> Result<(Self, usize)> {
         let mut quantizer = Self::new(nbits, embedding_dim)?;
         let mut at = 0usize;

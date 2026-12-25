@@ -128,7 +128,7 @@ impl CodeBytes {
         Self::Owned(bytes)
     }
 
-    pub fn mapped(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Self {
+    pub fn mapped(owner: common::ByteBacking, bytes: &[u8]) -> Self {
         Self::Mapped(CodeByteWindow::from_raw(owner, bytes.as_ptr(), bytes.len()))
     }
 
@@ -202,7 +202,7 @@ pub enum Header {
 /// checked by `bytemuck` in [`Self::new`].
 #[derive(Clone)]
 pub struct HeaderMapper {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    _owner: common::ByteBacking,
     ptr: *const LvqHeader,
 }
 
@@ -213,7 +213,7 @@ impl std::fmt::Debug for HeaderMapper {
 }
 
 impl HeaderMapper {
-    fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Option<Self> {
+    fn new(owner: common::ByteBacking, bytes: &[u8]) -> Option<Self> {
         // `LvqHeader` is `repr(C)` over four `f32`, so this is the same 16 bytes
         // the file holds, and `bytemuck` requires the 4-byte alignment an
         // `f32` needs.
@@ -294,7 +294,7 @@ type Records = crate::mapped::RecordSet<LvqData, MappedRecords>;
 /// A loaded store's records: the mapping, plus what is needed to address one.
 #[derive(Clone)]
 struct MappedRecords {
-    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    owner: common::ByteBacking,
     /// Byte offset of record 0 within the mapping.
     at: usize,
     record_size: usize,
@@ -303,7 +303,7 @@ struct MappedRecords {
 }
 
 impl MappedRecords {
-    fn owner(&self) -> std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> {
+    fn owner(&self) -> common::ByteBacking {
         std::sync::Arc::clone(&self.owner)
     }
 
@@ -653,7 +653,7 @@ impl LvqStore {
         metric: Metric,
         normalize: bool,
         bytes: &[u8],
-        mean_backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        mean_backing: Option<common::ByteBacking>,
     ) -> Option<(Self, usize)> {
         if bytes.len() < 8 {
             return None;
@@ -724,7 +724,7 @@ impl LvqStore {
     pub fn load_records(
         &mut self,
         records: &[u8],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
         let record = self.record_size();
@@ -776,7 +776,7 @@ impl LvqStore {
         records: &[u8],
         // The mapping `records` points into, when there is one; see
         // `load_records` for what passing it avoids.
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<Self> {
         let (mut store, _) = Self::from_meta_with(metric, normalize, meta, backing.clone())?;
