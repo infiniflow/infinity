@@ -141,6 +141,26 @@ impl<W: Write> TwOut<W> {
     fn flush(&mut self) -> Result<()> {
         self.inner.flush().map_err(tw)
     }
+    fn field(
+        &mut self,
+        name: &str,
+        ty: TType,
+        id: i16,
+        body: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.write_field_begin(&TFieldIdentifier::new(name, ty, id))?;
+        body(self)?;
+        self.write_field_end()
+    }
+    fn i32_field(&mut self, name: &str, id: i16, v: i32) -> Result<()> {
+        self.field(name, TType::I32, id, |o| o.write_i32(v))
+    }
+    fn i64_field(&mut self, name: &str, id: i16, v: i64) -> Result<()> {
+        self.field(name, TType::I64, id, |o| o.write_i64(v))
+    }
+    fn string_field(&mut self, name: &str, id: i16, v: &str) -> Result<()> {
+        self.field(name, TType::String, id, |o| o.write_string(v))
+    }
 }
 
 /// A Thrift input protocol whose calls return the server's `Result` directly.
@@ -199,6 +219,48 @@ impl<R: Read> TwIn<R> {
     fn skip(&mut self, t: TType) -> Result<()> {
         self.inner.skip(t).map_err(tw)
     }
+    fn read_struct_fields(
+        &mut self,
+        mut read: impl FnMut(&mut Self, &TFieldIdentifier) -> Result<()>,
+    ) -> Result<()> {
+        self.read_struct_begin()?;
+        loop {
+            let f = self.read_field_begin()?;
+            if f.field_type == TType::Stop {
+                break;
+            }
+            read(self, &f)?;
+            self.read_field_end()?;
+        }
+        self.read_struct_end()
+    }
+    fn read_request_fields(
+        &mut self,
+        read: impl FnMut(&mut Self, &TFieldIdentifier) -> Result<()>,
+    ) -> Result<()> {
+        self.read_struct_begin()?;
+        let _ = self.read_field_begin()?;
+        self.read_struct_fields(read)?;
+        let _ = self.read_field_end();
+        let _ = self.read_field_begin();
+        self.read_struct_end()
+    }
+}
+
+fn ok_response(session_id: i64) -> CommonResponse {
+    CommonResponse {
+        error_code: OK,
+        error_msg: "OK".into(),
+        session_id,
+    }
+}
+
+fn error_response(e: &Error, session_id: i64) -> CommonResponse {
+    CommonResponse {
+        error_code: e.status_code(),
+        error_msg: e.to_string(),
+        session_id,
+    }
 }
 
 /// `ConnectRequest`.
@@ -233,9 +295,7 @@ pub fn write_connect_call(w: &mut impl Write, seq: i32, client_version: i64) -> 
     o.write_struct_begin(&TStructIdentifier::new("Connect_args"))?;
     o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))?;
     o.write_struct_begin(&TStructIdentifier::new("ConnectRequest"))?;
-    o.write_field_begin(&TFieldIdentifier::new("client_version", TType::I64, 1i16))?;
-    o.write_i64(client_version)?;
-    o.write_field_end()?;
+    o.i64_field("client_version", 1, client_version)?;
     o.write_field_stop()?;
     o.write_struct_end()?;
     o.write_field_end()?;
@@ -257,9 +317,7 @@ pub fn write_common_call(
     o.write_struct_begin(&TStructIdentifier::new(format!("{method}_args")))?;
     o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))?;
     o.write_struct_begin(&TStructIdentifier::new("CommonRequest"))?;
-    o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))?;
-    o.write_i64(session_id)?;
-    o.write_field_end()?;
+    o.i64_field("session_id", 1, session_id)?;
     o.write_field_stop()?;
     o.write_struct_end()?;
     o.write_field_end()?;
@@ -271,33 +329,14 @@ pub fn write_common_call(
 
 /// Writes a full `Connect` REPLY message carrying a `CommonResponse`.
 pub fn write_connect_reply(w: &mut impl Write, seq: i32, resp: &CommonResponse) -> Result<()> {
-    let mut o = TwOut::new(w, true);
-    o.write_message_begin(&TMessageIdentifier::new(
-        "Connect",
-        TMessageType::Reply,
-        seq,
-    ))?;
-    o.write_struct_begin(&TStructIdentifier::new("Connect_result"))?;
-    o.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0i16))?;
-    write_common_response(&mut o, resp)?;
-    o.write_field_end()?;
-    o.write_field_stop()?;
-    o.write_struct_end()?;
-    o.flush()?;
-    Ok(())
+    write_reply_common(w, "Connect", seq, resp)
 }
 
 fn write_common_response(o: &mut TwOut<&mut impl Write>, r: &CommonResponse) -> Result<()> {
     o.write_struct_begin(&TStructIdentifier::new("CommonResponse"))?;
-    o.write_field_begin(&TFieldIdentifier::new("error_code", TType::I64, 1i16))?;
-    o.write_i64(r.error_code)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("error_msg", TType::String, 2i16))?;
-    o.write_string(&r.error_msg)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 3i16))?;
-    o.write_i64(r.session_id)?;
-    o.write_field_end()?;
+    o.i64_field("error_code", 1, r.error_code)?;
+    o.string_field("error_msg", 2, &r.error_msg)?;
+    o.i64_field("session_id", 3, r.session_id)?;
     o.write_field_stop()?;
     o.write_struct_end()?;
     Ok(())
@@ -368,11 +407,7 @@ pub fn read_connect_reply(r: &mut impl Read) -> Result<CommonResponse> {
 /// Applies the handshake policy: accept `client_version == 37`, else version-mismatch.
 pub fn handshake(client_version: i64, assigned_session: i64) -> CommonResponse {
     if client_version == CURRENT_VERSION_INDEX {
-        CommonResponse {
-            error_code: OK,
-            error_msg: "OK".into(),
-            session_id: assigned_session,
-        }
+        ok_response(assigned_session)
     } else {
         CommonResponse {
             error_code: VERSION_MISMATCH,
@@ -711,7 +746,6 @@ impl Server {
 
 /// Reads the args of a `Connect` CALL (after the message head): `{1: ConnectRequest{1: i64}}`.
 fn read_connect_args(ip: &mut TwIn<&mut impl Read>) -> Result<i64> {
-    ip.read_struct_begin()?;
     let f = ip.read_field_begin()?;
     let cv = if f.field_type == TType::Struct {
         ip.read_struct_begin()?;
@@ -762,15 +796,10 @@ fn read_common_args(ip: &mut TwIn<&mut impl Read>) -> Result<i64> {
 /// Skips an args struct (for unknown methods).
 fn skip_struct(ip: &mut TwIn<&mut impl Read>) -> Result<()> {
     ip.read_struct_begin()?;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         ip.skip(f.field_type)?;
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -979,11 +1008,7 @@ async fn dispatch_session(
             // A session that is already gone still answers OK: the
             // reference's Disconnect is idempotent.
             release_session(sessions, engine.as_ref(), sid);
-            let resp = CommonResponse {
-                error_code: OK,
-                error_msg: "OK".into(),
-                session_id: sid,
-            };
+            let resp = ok_response(sid);
             Ok(ArmResponse::Common(resp))
         }
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
@@ -1137,11 +1162,7 @@ async fn dispatch_catalog(
                         .map(|dbs| dbs.iter().any(|d| d.eq_ignore_ascii_case(&db)))
                         .unwrap_or(false);
                     if exists {
-                        CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        }
+                        ok_response(sid)
                     } else {
                         CommonResponse {
                             error_code: 3021, // DB_NOT_EXIST
@@ -1168,11 +1189,7 @@ async fn dispatch_catalog(
                         .and_then(|e| e.catalog().get_table_by_name(&full).ok().flatten())
                         .is_some();
                     if exists {
-                        CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        }
+                        ok_response(sid)
                     } else {
                         CommonResponse {
                             error_code: 3022, // TABLE_NOT_EXIST
@@ -1202,11 +1219,7 @@ async fn dispatch_catalog(
                 // `GetDatabase`, `GetTable`, `CreateIndex` have no engine
                 // side effect for the operations the SDK performs on the
                 // default database.
-                _ => CommonResponse {
-                    error_code: OK,
-                    error_msg: "OK".into(),
-                    session_id: sid,
-                },
+                _ => ok_response(sid),
             };
             Ok(ArmResponse::Common(resp))
         }
@@ -1234,11 +1247,7 @@ async fn dispatch_catalog(
                 read_alter_drop_args(&mut ip)?
             };
             let full = full_table_name(&db, &table);
-            let mut resp = CommonResponse {
-                error_code: OK,
-                error_msg: "OK".into(),
-                session_id: sid,
-            };
+            let mut resp = ok_response(sid);
             for name in names {
                 resp = run_statement(
                     engine.as_ref(),
@@ -1556,11 +1565,7 @@ async fn dispatch_index(
             let full = full_table_name(&req.db_name, &req.table_name);
             let target = req.function.clone().unwrap_or_else(|| req.column.clone());
             let resp = if target.is_empty() {
-                CommonResponse {
-                    error_code: OK,
-                    error_msg: "OK".into(),
-                    session_id: req.session_id,
-                }
+                ok_response(req.session_id)
             } else {
                 // Identifiers are case-insensitive; the catalog keeps the
                 // canonical lower-case spelling.
@@ -1650,16 +1655,8 @@ async fn dispatch_write(
                 let sid = req.session_id;
                 match &engine {
                     Some(eng) => match eng.execute_parsed(vec![req.into_statement()], "").await {
-                        Ok(_) => CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        },
-                        Err(e) => CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: sid,
-                        },
+                        Ok(_) => ok_response(sid),
+                        Err(e) => error_response(&e, sid),
                     },
                     None => CommonResponse {
                         error_code: 1,
@@ -1682,11 +1679,7 @@ async fn dispatch_write(
                 format!("{}.{}", req.db_name, req.table_name)
             };
             // Rows that share a column list are batched into one statement.
-            let mut resp = CommonResponse {
-                error_code: OK,
-                error_msg: "OK".into(),
-                session_id: sid,
-            };
+            let mut resp = ok_response(sid);
             // The reference rejects a single INSERT batch above one
             // block's worth of rows (8192).
             if req.rows.is_empty() {
@@ -1748,11 +1741,7 @@ async fn dispatch_write(
                                 if let QueryResult::Inserted { count } = result {
                                     completed += count;
                                 }
-                                CommonResponse {
-                                    error_code: OK,
-                                    error_msg: "OK".into(),
-                                    session_id: sid,
-                                }
+                                ok_response(sid)
                             }
                             Err(e) => {
                                 let error = e.with_write_progress(completed, req.rows.len());
@@ -1792,11 +1781,7 @@ async fn dispatch_write(
             let part = (req.row_limit > 0).then_some(req.row_limit);
             let mut written = 0i64;
             let mut index = 0i64;
-            let mut resp = CommonResponse {
-                error_code: OK,
-                error_msg: "OK".into(),
-                session_id: req.session_id,
-            };
+            let mut resp = ok_response(req.session_id);
             loop {
                 let remaining = total.map(|t| t - written);
                 if remaining.is_some_and(|r| r <= 0) {
@@ -1850,11 +1835,7 @@ async fn dispatch_write(
                             })
                             .max()
                             .unwrap_or(0);
-                        resp = CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: req.session_id,
-                        };
+                        resp = ok_response(req.session_id);
                         written += n;
                         if n == 0 || part.is_none() {
                             break;
@@ -1862,11 +1843,7 @@ async fn dispatch_write(
                         index += 1;
                     }
                     Err(e) => {
-                        resp = CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: req.session_id,
-                        };
+                        resp = error_response(&e, req.session_id);
                         break;
                     }
                 }
@@ -1911,16 +1888,8 @@ async fn dispatch_write(
             };
             let resp = match engine.as_ref() {
                 Some(eng) => match eng.execute_parsed(vec![stmt], "").await {
-                    Ok(_) => CommonResponse {
-                        error_code: OK,
-                        error_msg: "OK".into(),
-                        session_id: req.session_id,
-                    },
-                    Err(e) => CommonResponse {
-                        error_code: e.status_code(),
-                        error_msg: e.to_string(),
-                        session_id: req.session_id,
-                    },
+                    Ok(_) => ok_response(req.session_id),
+                    Err(e) => error_response(&e, req.session_id),
                 },
                 None => CommonResponse {
                     error_code: 1,
@@ -2229,16 +2198,8 @@ async fn dispatch_maintenance(
                 } else {
                     eng.flush().await
                 } {
-                    Ok(()) => CommonResponse {
-                        error_code: OK,
-                        error_msg: "OK".into(),
-                        session_id: sid,
-                    },
-                    Err(e) => CommonResponse {
-                        error_code: e.status_code(),
-                        error_msg: e.to_string(),
-                        session_id: sid,
-                    },
+                    Ok(()) => ok_response(sid),
+                    Err(e) => error_response(&e, sid),
                 },
                 None => CommonResponse {
                     error_code: 1,
@@ -2264,16 +2225,8 @@ async fn dispatch_maintenance(
             // reason as `insert_literals_inner` above.
             let resp = match engine.as_ref() {
                 Some(eng) => match eng.compact_table(&full).await {
-                    Ok(()) => CommonResponse {
-                        error_code: OK,
-                        error_msg: "OK".into(),
-                        session_id: sid,
-                    },
-                    Err(e) => CommonResponse {
-                        error_code: e.status_code(),
-                        error_msg: e.to_string(),
-                        session_id: sid,
-                    },
+                    Ok(()) => ok_response(sid),
+                    Err(e) => error_response(&e, sid),
                 },
                 None => CommonResponse {
                     error_code: 1,
@@ -2351,16 +2304,8 @@ async fn dispatch_maintenance(
                 let full = full_table_name(&db, &table);
                 match engine.as_ref() {
                     Some(eng) => match eng.dump_index_transaction(&full, &index_name).await {
-                        Ok(()) => CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        },
-                        Err(e) => CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: sid,
-                        },
+                        Ok(()) => ok_response(sid),
+                        Err(e) => error_response(&e, sid),
                     },
                     None => CommonResponse {
                         error_code: 1,
@@ -2373,16 +2318,8 @@ async fn dispatch_maintenance(
                 // behind, as the reference's optimize does.
                 match engine.as_ref() {
                     Some(eng) => match eng.optimize_indexes_async().await {
-                        Ok(()) => CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        },
-                        Err(e) => CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: sid,
-                        },
+                        Ok(()) => ok_response(sid),
+                        Err(e) => error_response(&e, sid),
                     },
                     None => CommonResponse {
                         error_code: 1,
@@ -2391,11 +2328,7 @@ async fn dispatch_maintenance(
                     },
                 }
             } else {
-                CommonResponse {
-                    error_code: OK,
-                    error_msg: "OK".into(),
-                    session_id: sid,
-                }
+                ok_response(sid)
             };
             Ok(ArmResponse::Common(resp))
         }
@@ -2430,16 +2363,8 @@ async fn dispatch_maintenance(
                             )
                             .await
                         {
-                            Ok(_) => CommonResponse {
-                                error_code: OK,
-                                error_msg: "OK".into(),
-                                session_id: sid2,
-                            },
-                            Err(e) => CommonResponse {
-                                error_code: e.status_code(),
-                                error_msg: e.to_string(),
-                                session_id: sid2,
-                            },
+                            Ok(_) => ok_response(sid2),
+                            Err(e) => error_response(&e, sid2),
                         },
                         None => CommonResponse {
                             error_code: 1,
@@ -2511,16 +2436,8 @@ async fn dispatch_snapshot(
                             .map(|_| ())
                     };
                     match res {
-                        Ok(()) => CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        },
-                        Err(e) => CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: sid,
-                        },
+                        Ok(()) => ok_response(sid),
+                        Err(e) => error_response(&e, sid),
                     }
                 }
                 None => CommonResponse {
@@ -2819,16 +2736,8 @@ pub async fn run_create_table(engine: Option<&Engine>, req: &CreateTableReq) -> 
         )
         .await
     {
-        Ok(_) => CommonResponse {
-            error_code: OK,
-            error_msg: "OK".into(),
-            session_id: req.session_id,
-        },
-        Err(e) => CommonResponse {
-            error_code: e.status_code(),
-            error_msg: e.to_string(),
-            session_id: req.session_id,
-        },
+        Ok(_) => ok_response(req.session_id),
+        Err(e) => error_response(&e, req.session_id),
     }
 }
 
@@ -4067,38 +3976,17 @@ pub fn rows_to_column_fields_typed(
 /// Writes a `list<ColumnField>` value (no enclosing struct).
 pub fn write_column_fields(w: &mut impl Write, fields: &[ColumnField]) -> Result<()> {
     let mut o = TwOut::new(w, true);
-    o.write_list_begin(&TListIdentifier::new(TType::Struct, fields.len() as i32))?;
-    for f in fields {
-        o.write_struct_begin(&TStructIdentifier::new("ColumnField"))?;
-        o.write_field_begin(&TFieldIdentifier::new("column_type", TType::I32, 1i16))?;
-        o.write_i32(f.column_type)?;
-        o.write_field_end()?;
-        o.write_field_begin(&TFieldIdentifier::new("column_vectors", TType::List, 2i16))?;
-        o.write_list_begin(&TListIdentifier::new(
-            TType::String,
-            f.column_vectors.len() as i32,
-        ))?;
-        for v in &f.column_vectors {
-            o.write_bytes(v)?;
-        }
-        o.write_list_end()?;
-        o.write_field_end()?;
-        o.write_field_begin(&TFieldIdentifier::new("column_name", TType::String, 3i16))?;
-        o.write_string(&f.column_name)?;
-        o.write_field_end()?;
-        o.write_field_begin(&TFieldIdentifier::new("bitmasks", TType::List, 4i16))?;
-        o.write_list_begin(&TListIdentifier::new(TType::Bool, f.bitmasks.len() as i32))?;
-        for b in &f.bitmasks {
-            o.write_bool(*b)?;
-        }
-        o.write_list_end()?;
-        o.write_field_end()?;
-        o.write_field_stop()?;
-        o.write_struct_end()?;
-    }
-    o.write_list_end()?;
+    write_column_field_list(&mut o, fields)?;
     o.flush()?;
     Ok(())
+}
+
+fn write_column_field_list(o: &mut TwOut<&mut impl Write>, fields: &[ColumnField]) -> Result<()> {
+    o.write_list_begin(&TListIdentifier::new(TType::Struct, fields.len() as i32))?;
+    for f in fields {
+        write_one_column_field(o, f)?;
+    }
+    o.write_list_end()
 }
 
 /// Reads a `list<ColumnField>` value.
@@ -4219,174 +4107,157 @@ pub fn write_result_response(
     let mut o = TwOut::new(w, true);
     o.write_message_begin(&TMessageIdentifier::new(method, TMessageType::Reply, seq))?;
     o.write_struct_begin(&TStructIdentifier::new(format!("{method}_result")))?;
-    o.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0i16))?;
-    o.write_struct_begin(&TStructIdentifier::new("SelectResponse"))?;
-    o.write_field_begin(&TFieldIdentifier::new("error_code", TType::I64, 1i16))?;
-    o.write_i64(resp.error_code)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("error_msg", TType::String, 2i16))?;
-    o.write_string(&resp.error_msg)?;
-    o.write_field_end()?;
-    // column_defs (list<ColumnDef>)
-    o.write_field_begin(&TFieldIdentifier::new("column_defs", TType::List, 3i16))?;
-    o.write_list_begin(&TListIdentifier::new(
-        TType::Struct,
-        resp.column_defs.len() as i32,
-    ))?;
-    for cd in &resp.column_defs {
-        o.write_struct_begin(&TStructIdentifier::new("ColumnDef"))?;
-        o.write_field_begin(&TFieldIdentifier::new("id", TType::I32, 1i16))?;
-        o.write_i32(cd.id)?;
-        o.write_field_end()?;
-        o.write_field_begin(&TFieldIdentifier::new("name", TType::String, 2i16))?;
-        o.write_string(&cd.name)?;
-        o.write_field_end()?;
-        o.write_field_begin(&TFieldIdentifier::new("data_type", TType::Struct, 3i16))?;
-        write_data_type(&mut o, cd.logic_type, &cd.physical)?;
-        o.write_field_end()?;
+    o.field("success", TType::Struct, 0, |o| {
+        o.write_struct_begin(&TStructIdentifier::new("SelectResponse"))?;
+        o.i64_field("error_code", 1, resp.error_code)?;
+        o.string_field("error_msg", 2, &resp.error_msg)?;
+        o.field("column_defs", TType::List, 3, |o| {
+            o.write_list_begin(&TListIdentifier::new(
+                TType::Struct,
+                resp.column_defs.len() as i32,
+            ))?;
+            for cd in &resp.column_defs {
+                write_column_def_wire(o, cd)?;
+            }
+            o.write_list_end()
+        })?;
+        o.field("column_fields", TType::List, 4, |o| {
+            write_column_field_list(o, &resp.column_fields)
+        })?;
+        o.string_field("extra_result", 5, &resp.extra_result)?;
         o.write_field_stop()?;
-        o.write_struct_end()?; // ColumnDef
-    }
-    o.write_list_end()?;
-    o.write_field_end()?;
-    // column_fields (list<ColumnField>)
-    o.write_field_begin(&TFieldIdentifier::new("column_fields", TType::List, 4i16))?;
-    o.write_list_begin(&TListIdentifier::new(
-        TType::Struct,
-        resp.column_fields.len() as i32,
-    ))?;
-    for f in &resp.column_fields {
-        write_one_column_field(&mut o, f)?;
-    }
-    o.write_list_end()?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("extra_result", TType::String, 5i16))?;
-    o.write_string(&resp.extra_result)?;
-    o.write_field_end()?;
-    o.write_field_stop()?;
-    o.write_struct_end()?; // SelectResponse
-    o.write_field_end()?;
+        o.write_struct_end()
+    })?;
     o.write_field_stop()?;
     o.write_struct_end()?; // Select_result
     o.flush()?;
     Ok(())
 }
 
-/// Writes a `DataType` value (`{1: logic_type, 2: physical_type}`), recursing
-/// into the element for array types.
-fn write_data_type(
-    o: &mut TwOut<&mut impl Write>,
+fn write_column_def_wire(o: &mut TwOut<&mut impl Write>, cd: &ColumnDefWire) -> Result<()> {
+    o.write_struct_begin(&TStructIdentifier::new("ColumnDef"))?;
+    o.i32_field("id", 1, cd.id)?;
+    o.string_field("name", 2, &cd.name)?;
+    o.field("data_type", TType::Struct, 3, |o| {
+        write_data_type(o, cd.logic_type, &cd.physical)
+    })?;
+    o.write_field_stop()?;
+    o.write_struct_end() // ColumnDef
+}
+
+fn write_data_type<W: Write>(
+    o: &mut TwOut<W>,
     logic_type: i32,
     physical: &PhysicalWire,
 ) -> Result<()> {
     o.write_struct_begin(&TStructIdentifier::new("DataType"))?;
-    o.write_field_begin(&TFieldIdentifier::new("logic_type", TType::I32, 1i16))?;
-    o.write_i32(logic_type)?;
-    o.write_field_end()?;
-    match physical {
-        PhysicalWire::None => {}
-        PhysicalWire::Scalar(logic) => {
-            // `PhysicalType{1: NumberType{}}` / `{2: VarcharType{}}`: the
-            // payload is empty, but SDKs check that the field is present.
-            let (field, name) = if matches!(logic, 11 | 22 | 23) {
-                (2i16, "varchar_type")
-            } else {
-                (1i16, "number_type")
-            };
-            o.write_field_begin(&TFieldIdentifier::new("physical_type", TType::Struct, 2i16))?;
-            o.write_struct_begin(&TStructIdentifier::new("PhysicalType"))?;
-            o.write_field_begin(&TFieldIdentifier::new(name, TType::Struct, field))?;
-            o.write_struct_begin(&TStructIdentifier::new(name))?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-        }
-        PhysicalWire::Embedding {
-            dimension,
-            element_type,
-        } => {
-            o.write_field_begin(&TFieldIdentifier::new("physical_type", TType::Struct, 2i16))?;
-            o.write_struct_begin(&TStructIdentifier::new("PhysicalType"))?;
-            o.write_field_begin(&TFieldIdentifier::new(
-                "embedding_type",
-                TType::Struct,
-                3i16,
-            ))?;
-            o.write_struct_begin(&TStructIdentifier::new("EmbeddingType"))?;
-            o.write_field_begin(&TFieldIdentifier::new("dimension", TType::I32, 1i16))?;
-            o.write_i32(*dimension)?;
-            o.write_field_end()?;
-            o.write_field_begin(&TFieldIdentifier::new("element_type", TType::I32, 2i16))?;
-            o.write_i32(*element_type)?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-        }
-        PhysicalWire::Sparse {
-            dimension,
-            element_type,
-            index_type,
-        } => {
-            o.write_field_begin(&TFieldIdentifier::new("physical_type", TType::Struct, 2i16))?;
-            o.write_struct_begin(&TStructIdentifier::new("PhysicalType"))?;
-            o.write_field_begin(&TFieldIdentifier::new("sparse_type", TType::Struct, 4i16))?;
-            o.write_struct_begin(&TStructIdentifier::new("SparseType"))?;
-            o.write_field_begin(&TFieldIdentifier::new("dimension", TType::I64, 1i16))?;
-            o.write_i64(*dimension)?;
-            o.write_field_end()?;
-            o.write_field_begin(&TFieldIdentifier::new("element_type", TType::I32, 2i16))?;
-            o.write_i32(*element_type)?;
-            o.write_field_end()?;
-            o.write_field_begin(&TFieldIdentifier::new("index_type", TType::I32, 3i16))?;
-            o.write_i32(*index_type)?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-        }
-        PhysicalWire::Array {
-            element_logic_type,
-            element,
-        } => {
-            o.write_field_begin(&TFieldIdentifier::new("physical_type", TType::Struct, 2i16))?;
-            o.write_struct_begin(&TStructIdentifier::new("PhysicalType"))?;
-            o.write_field_begin(&TFieldIdentifier::new("array_type", TType::Struct, 5i16))?;
-            o.write_struct_begin(&TStructIdentifier::new("ArrayType"))?;
-            o.write_field_begin(&TFieldIdentifier::new(
-                "element_data_type",
-                TType::Struct,
-                1i16,
-            ))?;
-            write_data_type(o, *element_logic_type, element)?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-            o.write_field_stop()?;
-            o.write_struct_end()?;
-            o.write_field_end()?;
-        }
-    }
+    o.i32_field("logic_type", 1, logic_type)?;
+    write_physical_wire(o, physical)?;
     o.write_field_stop()?;
     o.write_struct_end()?; // DataType
     Ok(())
 }
 
+fn write_physical_wire<W: Write>(o: &mut TwOut<W>, physical: &PhysicalWire) -> Result<()> {
+    match physical {
+        PhysicalWire::None => Ok(()),
+        PhysicalWire::Scalar(logic) => write_scalar_physical(o, *logic),
+        PhysicalWire::Embedding {
+            dimension,
+            element_type,
+        } => write_embedding_physical(o, *dimension, *element_type),
+        PhysicalWire::Sparse {
+            dimension,
+            element_type,
+            index_type,
+        } => write_sparse_physical(o, *dimension, *element_type, *index_type),
+        PhysicalWire::Array {
+            element_logic_type,
+            element,
+        } => write_array_physical(o, *element_logic_type, element),
+    }
+}
+
+fn write_physical_wrapper<W: Write, F>(
+    o: &mut TwOut<W>,
+    field: &str,
+    id: i16,
+    body: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut TwOut<W>) -> Result<()>,
+{
+    o.field("physical_type", TType::Struct, 2, |o| {
+        o.write_struct_begin(&TStructIdentifier::new("PhysicalType"))?;
+        o.field(field, TType::Struct, id, body)?;
+        o.write_field_stop()?;
+        o.write_struct_end()
+    })
+}
+
+fn write_scalar_physical<W: Write>(o: &mut TwOut<W>, logic: i32) -> Result<()> {
+    // `PhysicalType{1: NumberType{}}` / `{2: VarcharType{}}`: the
+    // payload is empty, but SDKs check that the field is present.
+    let (id, name) = if matches!(logic, 11 | 22 | 23) {
+        (2i16, "varchar_type")
+    } else {
+        (1i16, "number_type")
+    };
+    write_physical_wrapper(o, name, id, |o| {
+        o.write_struct_begin(&TStructIdentifier::new(name))?;
+        o.write_field_stop()?;
+        o.write_struct_end()
+    })
+}
+
+fn write_embedding_physical<W: Write>(
+    o: &mut TwOut<W>,
+    dimension: i32,
+    element_type: i32,
+) -> Result<()> {
+    write_physical_wrapper(o, "embedding_type", 3, |o| {
+        o.write_struct_begin(&TStructIdentifier::new("EmbeddingType"))?;
+        o.i32_field("dimension", 1, dimension)?;
+        o.i32_field("element_type", 2, element_type)?;
+        o.write_field_stop()?;
+        o.write_struct_end()
+    })
+}
+
+fn write_sparse_physical<W: Write>(
+    o: &mut TwOut<W>,
+    dimension: i64,
+    element_type: i32,
+    index_type: i32,
+) -> Result<()> {
+    write_physical_wrapper(o, "sparse_type", 4, |o| {
+        o.write_struct_begin(&TStructIdentifier::new("SparseType"))?;
+        o.i64_field("dimension", 1, dimension)?;
+        o.i32_field("element_type", 2, element_type)?;
+        o.i32_field("index_type", 3, index_type)?;
+        o.write_field_stop()?;
+        o.write_struct_end()
+    })
+}
+
+fn write_array_physical<W: Write>(
+    o: &mut TwOut<W>,
+    element_logic_type: i32,
+    element: &PhysicalWire,
+) -> Result<()> {
+    write_physical_wrapper(o, "array_type", 5, |o| {
+        o.write_struct_begin(&TStructIdentifier::new("ArrayType"))?;
+        o.field("element_data_type", TType::Struct, 1, |o| {
+            write_data_type(o, element_logic_type, element)
+        })?;
+        o.write_field_stop()?;
+        o.write_struct_end()
+    })
+}
+
 fn write_one_column_field(o: &mut TwOut<&mut impl Write>, f: &ColumnField) -> Result<()> {
     o.write_struct_begin(&TStructIdentifier::new("ColumnField"))?;
-    o.write_field_begin(&TFieldIdentifier::new("column_type", TType::I32, 1i16))?;
-    o.write_i32(f.column_type)?;
-    o.write_field_end()?;
+    o.i32_field("column_type", 1, f.column_type)?;
     o.write_field_begin(&TFieldIdentifier::new("column_vectors", TType::List, 2i16))?;
     o.write_list_begin(&TListIdentifier::new(
         TType::String,
@@ -4397,9 +4268,7 @@ fn write_one_column_field(o: &mut TwOut<&mut impl Write>, f: &ColumnField) -> Re
     }
     o.write_list_end()?;
     o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("column_name", TType::String, 3i16))?;
-    o.write_string(&f.column_name)?;
-    o.write_field_end()?;
+    o.string_field("column_name", 3, &f.column_name)?;
     o.write_field_begin(&TFieldIdentifier::new("bitmasks", TType::List, 4i16))?;
     o.write_list_begin(&TListIdentifier::new(TType::Bool, f.bitmasks.len() as i32))?;
     for b in &f.bitmasks {
@@ -4589,22 +4458,16 @@ fn read_physical_type(ip: &mut TwIn<&mut impl Read>) -> Result<PhysicalWire> {
 /// Reads a `DataType` (`{1: logic_type, 2: physical_type}`), recursing for
 /// array element types.
 fn read_data_type(ip: &mut TwIn<&mut impl Read>) -> Result<(i32, PhysicalWire)> {
-    ip.read_struct_begin()?;
     let mut logic = 0i32;
     let mut physical = PhysicalWire::None;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             Some(1) => logic = ip.read_i32()?,
             Some(2) if f.field_type == TType::Struct => physical = read_physical_type(ip)?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok((logic, physical))
 }
 
@@ -4695,12 +4558,8 @@ pub fn write_create_table_call(w: &mut impl Write, seq: i32, req: &CreateTableRe
     o.write_struct_begin(&TStructIdentifier::new("CreateTable_args"))?;
     o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))?;
     o.write_struct_begin(&TStructIdentifier::new("CreateTableRequest"))?;
-    o.write_field_begin(&TFieldIdentifier::new("db_name", TType::String, 1i16))?;
-    o.write_string(&req.db_name)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("table_name", TType::String, 2i16))?;
-    o.write_string(&req.table_name)?;
-    o.write_field_end()?;
+    o.string_field("db_name", 1, &req.db_name)?;
+    o.string_field("table_name", 2, &req.table_name)?;
     o.write_field_begin(&TFieldIdentifier::new("column_defs", TType::List, 3i16))?;
     o.write_list_begin(&TListIdentifier::new(
         TType::Struct,
@@ -4708,17 +4567,11 @@ pub fn write_create_table_call(w: &mut impl Write, seq: i32, req: &CreateTableRe
     ))?;
     for c in &req.columns {
         o.write_struct_begin(&TStructIdentifier::new("ColumnDef"))?;
-        o.write_field_begin(&TFieldIdentifier::new("id", TType::I32, 1i16))?;
-        o.write_i32(c.id)?;
-        o.write_field_end()?;
-        o.write_field_begin(&TFieldIdentifier::new("name", TType::String, 2i16))?;
-        o.write_string(&c.name)?;
-        o.write_field_end()?;
+        o.i32_field("id", 1, c.id)?;
+        o.string_field("name", 2, &c.name)?;
         o.write_field_begin(&TFieldIdentifier::new("data_type", TType::Struct, 3i16))?;
         o.write_struct_begin(&TStructIdentifier::new("DataType"))?;
-        o.write_field_begin(&TFieldIdentifier::new("logic_type", TType::I32, 1i16))?;
-        o.write_i32(c.logic_type)?;
-        o.write_field_end()?;
+        o.i32_field("logic_type", 1, c.logic_type)?;
         o.write_field_stop()?;
         o.write_struct_end()?;
         o.write_field_end()?;
@@ -4727,9 +4580,7 @@ pub fn write_create_table_call(w: &mut impl Write, seq: i32, req: &CreateTableRe
     }
     o.write_list_end()?;
     o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 6i16))?;
-    o.write_i64(req.session_id)?;
-    o.write_field_end()?;
+    o.i64_field("session_id", 6, req.session_id)?;
     o.write_field_stop()?;
     o.write_struct_end()?;
     o.write_field_end()?;
@@ -5234,13 +5085,8 @@ fn is_binary_op(name: &str) -> bool {
 
 /// Reads a `FunctionExpr`: `{1: string function_name, 2: list<ParsedExpr> arguments}`.
 fn read_function_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, Vec<PExpr>)> {
-    ip.read_struct_begin()?;
     let (mut name, mut args) = (String::new(), Vec::new());
-    loop {
-        let g = ip.read_field_begin()?;
-        if g.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, g| {
         match g.id {
             Some(1) => name = ip.read_string()?,
             Some(2) => {
@@ -5252,9 +5098,8 @@ fn read_function_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, Vec<PExp
             }
             _ => ip.skip(g.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok((name, args))
 }
 
@@ -5335,14 +5180,9 @@ pub fn read_pexpr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
 
 /// Reads a `CastExpr` (`{1: expr, 2: data_type}`) into a [`PExpr::Cast`].
 fn read_cast_pexpr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
-    ip.read_struct_begin()?;
     let mut inner = PExpr::Other;
     let mut ty = String::new();
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             Some(1) if f.field_type == TType::Struct => inner = read_pexpr(ip)?,
             Some(2) if f.field_type == TType::Struct => {
@@ -5351,9 +5191,8 @@ fn read_cast_pexpr(ip: &mut TwIn<&mut impl Read>) -> Result<PExpr> {
             }
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok(PExpr::Cast(Box::new(inner), ty))
 }
 
@@ -5393,13 +5232,8 @@ fn logic_type_name(logic: i32) -> String {
 /// Reads a `SearchExpr` (`{1: list<GenericMatchExpr>, 2: list<FusionExpr>}`)
 /// as a [`SearchClause`].
 fn read_search_expr(ip: &mut TwIn<&mut impl Read>) -> Result<Option<SearchClause>> {
-    ip.read_struct_begin()?;
     let mut clause = SearchClause::default();
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match (f.id, f.field_type) {
             (Some(1), TType::List) => {
                 let l = ip.read_list_begin()?;
@@ -5421,9 +5255,8 @@ fn read_search_expr(ip: &mut TwIn<&mut impl Read>) -> Result<Option<SearchClause
             }
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     if clause.matches.is_empty() && clause.fusions.is_empty() {
         return Ok(None);
     }
@@ -5437,7 +5270,6 @@ fn read_search_expr(ip: &mut TwIn<&mut impl Read>) -> Result<Option<SearchClause
 
 /// Reads a `GenericMatchExpr` union into one `MATCH …` term.
 fn read_generic_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>> {
-    ip.read_struct_begin()?;
     let mut out = None;
     let f = ip.read_field_begin()?;
     match (f.id, f.field_type) {
@@ -5458,11 +5290,7 @@ fn read_match_text(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>>
     ip.read_struct_begin()?;
     let (mut fields, mut text, mut opts) = (String::new(), String::new(), String::new());
     let mut filter: Option<Predicate> = None;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             Some(1) => fields = ip.read_string()?,
             Some(2) => text = ip.read_string()?,
@@ -5470,9 +5298,8 @@ fn read_match_text(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>>
             Some(4) if f.field_type == TType::Struct => filter = read_where(ip)?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     let mut args = vec![ExprAst::Literal(parser::Literal::Str(text))];
     if !opts.is_empty() {
         args.push(ExprAst::Literal(parser::Literal::Str(opts)));
@@ -5487,14 +5314,9 @@ fn read_match_text(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>>
 
 /// `FUSION('method'[, 'options'])`.
 fn read_fusion_expr(ip: &mut TwIn<&mut impl Read>) -> Result<Option<(String, String)>> {
-    ip.read_struct_begin()?;
     let (mut method, mut opts) = (String::new(), String::new());
     let mut tensor: Option<TensorMatchParts> = None;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             Some(1) => method = ip.read_string()?,
             Some(2) => opts = ip.read_string()?,
@@ -5502,9 +5324,8 @@ fn read_fusion_expr(ip: &mut TwIn<&mut impl Read>) -> Result<Option<(String, Str
             Some(3) if f.field_type == TType::Struct => tensor = read_tensor_parts(ip)?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     // A fused tensor query carries its column, vector and element type as
     // option entries, which is how the engine's fusion reads them.
     if let Some((col, vec, elem, _)) = tensor {
@@ -5586,7 +5407,6 @@ fn knn_element(code: i32) -> &'static str {
 
 /// `MATCH VECTOR (col, [..], 'elem', 'metric', topn[, 'opts'])`.
 fn read_knn_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>> {
-    ip.read_struct_begin()?;
     let mut col = String::new();
     let mut vec: Vec<f64> = Vec::new();
     let mut elem = 6i32;
@@ -5595,11 +5415,7 @@ fn read_knn_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>> 
     let mut params: Vec<(String, String)> = Vec::new();
     let mut filter: Option<Predicate> = None;
     let mut query_expr: Option<ExprAst> = None;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             Some(1) if f.field_type == TType::Struct => {
                 let (names, _) = read_column_expr(ip)?;
@@ -5626,9 +5442,8 @@ fn read_knn_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>> 
             }
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     if col.is_empty() {
         return Ok(None);
     }
@@ -5693,18 +5508,13 @@ fn read_knn_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>> 
 
 /// `MATCH SPARSE (col, {i:v,…}, 'metric', topn[, 'opts'])`.
 fn read_sparse_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause>> {
-    ip.read_struct_begin()?;
     let mut col = String::new();
     let mut sparse: Vec<String> = Vec::new();
     let mut metric = String::new();
     let mut topn = 10i64;
     let mut params: Vec<(String, String)> = Vec::new();
     let mut filter: Option<Predicate> = None;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             Some(1) if f.field_type == TType::Struct => {
                 let (names, _) = read_column_expr(ip)?;
@@ -5719,9 +5529,8 @@ fn read_sparse_match(ip: &mut TwIn<&mut impl Read>) -> Result<Option<MatchClause
             Some(6) if f.field_type == TType::Struct => filter = read_where(ip)?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     if col.is_empty() {
         return Ok(None);
     }
@@ -5779,13 +5588,8 @@ fn sparse_pairs(constant: &ValueLit) -> Vec<String> {
 type TensorMatchParts = (String, Vec<f64>, i32, String);
 
 fn read_tensor_parts(ip: &mut TwIn<&mut impl Read>) -> Result<Option<TensorMatchParts>> {
-    ip.read_struct_begin()?;
     let (mut col, mut vec, mut elem, mut opts) = (String::new(), Vec::new(), 6i32, String::new());
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         match f.id {
             // 1 is `search_method`, a string the SQL form passed positionally;
             // the tree carries it in the clause's kind.
@@ -5801,9 +5605,8 @@ fn read_tensor_parts(ip: &mut TwIn<&mut impl Read>) -> Result<Option<TensorMatch
             Some(5) => opts = ip.read_string()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     if col.is_empty() {
         return Ok(None);
     }
@@ -5848,13 +5651,8 @@ fn read_embedding_element(ip: &mut TwIn<&mut impl Read>, kind: TType) -> Result<
 
 /// Reads an `EmbeddingData` as the query vector's items.
 fn read_embedding_values(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<f64>> {
-    ip.read_struct_begin()?;
     let mut vals: Vec<f64> = Vec::new();
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, f| {
         if let TType::List = f.field_type {
             let l = ip.read_list_begin()?;
             vals.clear();
@@ -5867,9 +5665,8 @@ fn read_embedding_values(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<f64>> {
         } else {
             ip.skip(f.field_type)?;
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok(vals)
 }
 
@@ -6106,13 +5903,8 @@ fn cmp_op_of(op: &str) -> parser::CmpOp {
 
 /// Reads a `ColumnExpr`: `{1: list<string> column_name, 2: bool star}`.
 fn read_column_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(Vec<String>, bool)> {
-    ip.read_struct_begin()?;
     let (mut names, mut star) = (Vec::new(), false);
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, fd| {
         match fd.id {
             Some(1) => {
                 let l = ip.read_list_begin()?;
@@ -6124,9 +5916,8 @@ fn read_column_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(Vec<String>, bool)
             Some(2) => star = ip.read_bool()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok((names, star))
 }
 
@@ -6455,11 +6246,8 @@ fn read_order_by(ip: &mut TwIn<&mut impl Read>) -> Result<Vec<OrderKey>> {
 /// Reads the args of a `Select` CALL (after the message head). An empty
 /// `select_list` is treated as `SELECT *`.
 pub fn read_select_args(ip: &mut TwIn<&mut impl Read>) -> Result<(SelectReq, Vec<String>)> {
-    ip.read_struct_begin()?; // Select_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // SelectRequest
-                             // Projections that are type errors, collected while the whole request is
-                             // still read (so the connection stays in sync).
+    // Projections that are type errors, collected while the whole request is
+    // still read (so the connection stays in sync).
     let mut bad: Vec<String> = Vec::new();
     let mut r = SelectReq {
         session_id: 0,
@@ -6481,11 +6269,7 @@ pub fn read_select_args(ip: &mut TwIn<&mut impl Read>) -> Result<(SelectReq, Vec
         highlight: Vec::new(),
         search: None,
     };
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match f.id {
             Some(1) => r.session_id = ip.read_i64()?,
             Some(2) => r.db_name = ip.read_string()?,
@@ -6546,10 +6330,8 @@ pub fn read_select_args(ip: &mut TwIn<&mut impl Read>) -> Result<(SelectReq, Vec
             Some(12) => r.order_by = read_order_by(ip)?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // SelectRequest
-    end_args(ip)?; // Select_args
+        Ok(())
+    })?;
     if !r.star && r.items.is_empty() {
         // 3050 EMPTY_SELECT_FIELDS: `output([])` must not degrade into `*`.
         return Err(Error::Invalid("empty select fields".into()));
@@ -6899,48 +6681,7 @@ pub fn select_response_from_typed(
                     rows.first().and_then(|r| r.get(i))
                 );
             }
-            let (logic_type, physical) = match classify_column(declared, rows, i) {
-                ColKind::Embedding(dim, elem) => (
-                    LOGIC_EMBEDDING,
-                    PhysicalWire::Embedding {
-                        dimension: dim,
-                        element_type: elem,
-                    },
-                ),
-                ColKind::Sparse {
-                    dimension,
-                    element_type,
-                    index_type,
-                } => (
-                    LOGIC_SPARSE,
-                    PhysicalWire::Sparse {
-                        dimension,
-                        element_type,
-                        index_type,
-                    },
-                ),
-                ColKind::Tensor {
-                    column_type,
-                    dimension,
-                    element_type,
-                } => (
-                    column_type_to_logic(column_type),
-                    PhysicalWire::Embedding {
-                        dimension,
-                        element_type,
-                    },
-                ),
-                ColKind::Array { .. } => (
-                    LOGIC_ARRAY,
-                    array_info(declared)
-                        .map(|(logic, _col, physical)| PhysicalWire::Array {
-                            element_logic_type: logic,
-                            element: Box::new(physical),
-                        })
-                        .unwrap_or(PhysicalWire::None),
-                ),
-                ColKind::Scalar(code) => (column_type_to_logic(code), PhysicalWire::None),
-            };
+            let (logic_type, physical) = kind_to_wire(classify_column(declared, rows, i), declared);
             ColumnDefWire {
                 id: i as i32,
                 name: name.clone(),
@@ -6961,11 +6702,8 @@ pub fn select_response_from_typed(
     }
 }
 
-/// The wire `ColumnDef` of result column `i`.
-fn column_def_of(columns: &[String], types: &[String], i: usize, kind: ColKind) -> ColumnDefWire {
-    let name = &columns[i];
-    let declared = types.get(i).map(String::as_str).unwrap_or("");
-    let (logic_type, physical) = match kind {
+fn kind_to_wire(kind: ColKind, declared: &str) -> (i32, PhysicalWire) {
+    match kind {
         ColKind::Embedding(dim, elem) => (
             LOGIC_EMBEDDING,
             PhysicalWire::Embedding {
@@ -7006,7 +6744,14 @@ fn column_def_of(columns: &[String], types: &[String], i: usize, kind: ColKind) 
                 .unwrap_or(PhysicalWire::None),
         ),
         ColKind::Scalar(code) => (column_type_to_logic(code), PhysicalWire::None),
-    };
+    }
+}
+
+/// The wire `ColumnDef` of result column `i`.
+fn column_def_of(columns: &[String], types: &[String], i: usize, kind: ColKind) -> ColumnDefWire {
+    let name = &columns[i];
+    let declared = types.get(i).map(String::as_str).unwrap_or("");
+    let (logic_type, physical) = kind_to_wire(kind, declared);
     ColumnDefWire {
         id: i as i32,
         name: name.clone(),
@@ -7626,7 +7371,6 @@ pub struct InsertReq {
 }
 
 fn read_constant_expr(ip: &mut TwIn<&mut impl Read>) -> Result<ValueLit> {
-    ip.read_struct_begin()?;
     let (mut lt, mut b, mut i, mut f, mut s) = (0i32, None, None, None, None);
     let mut i64_arr: Vec<i64> = Vec::new();
     let mut f64_arr: Vec<f64> = Vec::new();
@@ -7636,11 +7380,7 @@ fn read_constant_expr(ip: &mut TwIn<&mut impl Read>) -> Result<ValueLit> {
     let mut f64_tensor_array: Vec<Vec<Vec<f64>>> = Vec::new();
     let mut idx_arr: Vec<i64> = Vec::new();
     let mut brackets: Vec<ValueLit> = Vec::new();
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, fd| {
         match fd.id {
             Some(1) => lt = ip.read_i32()?,
             Some(2) => b = Some(ip.read_bool()?),
@@ -7657,9 +7397,8 @@ fn read_constant_expr(ip: &mut TwIn<&mut impl Read>) -> Result<ValueLit> {
             Some(13) => brackets = read_constant_expr_list(ip)?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok(match lt {
         0 => ValueLit::Bool(b.unwrap_or(false)),
         1 => ValueLit::Float(f.unwrap_or(0.0)),
@@ -7830,14 +7569,9 @@ fn read_parsed_expr(ip: &mut TwIn<&mut impl Read>) -> Result<ValueLit> {
 }
 
 fn read_insert_field(ip: &mut TwIn<&mut impl Read>) -> Result<(Vec<String>, Vec<ValueLit>)> {
-    ip.read_struct_begin()?; // Field
     let mut cols: Vec<String> = Vec::new();
     let mut vals = Vec::new();
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, fd| {
         match fd.id {
             Some(1) => {
                 let l = ip.read_list_begin()?;
@@ -7855,28 +7589,20 @@ fn read_insert_field(ip: &mut TwIn<&mut impl Read>) -> Result<(Vec<String>, Vec<
             }
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok((cols, vals))
 }
 
 /// Reads the args of an `Insert` CALL (after the message head).
 pub fn read_insert_args(ip: &mut TwIn<&mut impl Read>) -> Result<InsertReq> {
-    ip.read_struct_begin()?; // Insert_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // InsertRequest
     let mut r = InsertReq {
         db_name: String::new(),
         table_name: String::new(),
         rows: Vec::new(),
         session_id: 0,
     };
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
             Some(2) => r.table_name = ip.read_string()?,
@@ -7890,10 +7616,8 @@ pub fn read_insert_args(ip: &mut TwIn<&mut impl Read>) -> Result<InsertReq> {
             Some(4) => r.session_id = ip.read_i64()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // InsertRequest
-    end_args(ip)?; // Insert_args
+        Ok(())
+    })?;
     Ok(r)
 }
 
@@ -7909,23 +7633,14 @@ pub fn read_insert_call(r: &mut impl Read) -> Result<(i32, InsertReq)> {
 
 /// Reads the args of a `ListDatabase` CALL (after the message head) → session_id.
 pub fn read_list_database_args(ip: &mut TwIn<&mut impl Read>) -> Result<i64> {
-    ip.read_struct_begin()?; // ListDatabase_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // ListDatabaseRequest
     let mut sid = 0i64;
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => sid = ip.read_i64()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?; // ListDatabase_args
+        Ok(())
+    })?;
     Ok(sid)
 }
 
@@ -8264,12 +7979,8 @@ pub fn write_list_database_response(w: &mut impl Write, seq: i32, names: &[Strin
     o.write_struct_begin(&TStructIdentifier::new("ListDatabase_result"))?;
     o.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0i16))?;
     o.write_struct_begin(&TStructIdentifier::new("ListDatabaseResponse"))?;
-    o.write_field_begin(&TFieldIdentifier::new("error_code", TType::I64, 1i16))?;
-    o.write_i64(0)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("error_msg", TType::String, 2i16))?;
-    o.write_string("OK")?;
-    o.write_field_end()?;
+    o.i64_field("error_code", 1, 0)?;
+    o.string_field("error_msg", 2, "OK")?;
     o.write_field_begin(&TFieldIdentifier::new("db_names", TType::List, 3i16))?;
     o.write_list_begin(&TListIdentifier::new(TType::String, names.len() as i32))?;
     for n in names {
@@ -8292,24 +8003,15 @@ pub fn write_list_database_response(w: &mut impl Write, seq: i32, names: &[Strin
 /// (`ListSnapshotsResponse.snapshots` is a list of `Snapshot` structs).
 /// `ShowSnapshotRequest { 1: session_id, 2: snapshot_name }`.
 fn read_snapshot_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
-    ip.read_struct_begin()?;
-    let _ = ip.read_field_begin()?;
-    ip.read_struct_begin()?;
     let (mut sid, mut name) = (0i64, String::new());
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match (f.id, f.field_type) {
             (Some(1), TType::I64) => sid = ip.read_i64()?,
             (Some(2), TType::String) => name = ip.read_string()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?;
+        Ok(())
+    })?;
     Ok((sid, name))
 }
 
@@ -8339,20 +8041,13 @@ impl DeleteReq {
 
 /// Reads the args of a `Delete` CALL (after the message head).
 pub fn read_delete_args(ip: &mut TwIn<&mut impl Read>) -> Result<DeleteReq> {
-    ip.read_struct_begin()?; // Delete_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // DeleteRequest
     let mut r = DeleteReq {
         db_name: String::new(),
         table_name: String::new(),
         where_pred: None,
         session_id: 0,
     };
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
             Some(2) => r.table_name = ip.read_string()?,
@@ -8360,10 +8055,8 @@ pub fn read_delete_args(ip: &mut TwIn<&mut impl Read>) -> Result<DeleteReq> {
             Some(4) => r.session_id = ip.read_i64()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // DeleteRequest
-    end_args(ip)?; // Delete_args
+        Ok(())
+    })?;
     Ok(r)
 }
 
@@ -8388,15 +8081,9 @@ pub fn write_delete_response(
     o.write_struct_begin(&TStructIdentifier::new("Delete_result"))?;
     o.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0i16))?;
     o.write_struct_begin(&TStructIdentifier::new("DeleteResponse"))?;
-    o.write_field_begin(&TFieldIdentifier::new("error_code", TType::I64, 1i16))?;
-    o.write_i64(error_code)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("error_msg", TType::String, 2i16))?;
-    o.write_string(error_msg)?;
-    o.write_field_end()?;
-    o.write_field_begin(&TFieldIdentifier::new("deleted_rows", TType::I64, 3i16))?;
-    o.write_i64(deleted_rows)?;
-    o.write_field_end()?;
+    o.i64_field("error_code", 1, error_code)?;
+    o.string_field("error_msg", 2, error_msg)?;
+    o.i64_field("deleted_rows", 3, deleted_rows)?;
     o.write_field_stop()?;
     o.write_struct_end()?; // DeleteResponse
     o.write_field_end()?;
@@ -8438,14 +8125,9 @@ impl UpdateReq {
 }
 
 fn read_update_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, ValueLit)> {
-    ip.read_struct_begin()?; // UpdateExpr
     let mut col = String::new();
     let mut val = ValueLit::Null;
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_struct_fields(|ip, fd| {
         match fd.id {
             Some(1) => col = ip.read_string()?,
             Some(2) => {
@@ -8455,17 +8137,13 @@ fn read_update_expr(ip: &mut TwIn<&mut impl Read>) -> Result<(String, ValueLit)>
             }
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
+        Ok(())
+    })?;
     Ok((col, val))
 }
 
 /// Reads the args of an `Update` CALL (after the message head).
 pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
-    ip.read_struct_begin()?; // Update_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // UpdateRequest
     let mut r = UpdateReq {
         db_name: String::new(),
         table_name: String::new(),
@@ -8473,11 +8151,7 @@ pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
         assignments: Vec::new(),
         session_id: 0,
     };
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => r.db_name = ip.read_string()?,
             Some(2) => r.table_name = ip.read_string()?,
@@ -8492,10 +8166,8 @@ pub fn read_update_args(ip: &mut TwIn<&mut impl Read>) -> Result<UpdateReq> {
             Some(5) => r.session_id = ip.read_i64()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // UpdateRequest
-    end_args(ip)?; // Update_args
+        Ok(())
+    })?;
     Ok(r)
 }
 pub fn read_update_call(r: &mut impl Read) -> Result<(i32, UpdateReq)> {
@@ -8511,16 +8183,9 @@ pub fn read_update_call(r: &mut impl Read) -> Result<(i32, UpdateReq)> {
 pub fn read_show_index_args(
     ip: &mut TwIn<&mut impl Read>,
 ) -> Result<(String, String, String, i64)> {
-    ip.read_struct_begin()?; // ShowIndex_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // ShowIndexRequest
     let (mut db, mut table, mut index, mut sid) =
         (String::new(), String::new(), String::new(), 0i64);
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => db = ip.read_string()?,
             Some(2) => table = ip.read_string()?,
@@ -8528,10 +8193,8 @@ pub fn read_show_index_args(
             Some(4) => sid = ip.read_i64()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // ShowIndexRequest
-    end_args(ip)?; // ShowIndex_args
+        Ok(())
+    })?;
     Ok((db, table, index, sid))
 }
 
@@ -8539,25 +8202,16 @@ pub fn read_show_index_args(
 
 /// Reads the args of a `ShowTable` CALL (after the message head).
 pub fn read_show_table_args(ip: &mut TwIn<&mut impl Read>) -> Result<(String, String, i64)> {
-    ip.read_struct_begin()?; // ShowTable_args
-    let _ = ip.read_field_begin()?; // request (Struct)
-    ip.read_struct_begin()?; // ShowTableRequest
     let (mut db, mut table, mut sid) = (String::new(), String::new(), 0i64);
-    loop {
-        let fd = ip.read_field_begin()?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, fd| {
         match fd.id {
             Some(1) => db = ip.read_string()?,
             Some(2) => table = ip.read_string()?,
             Some(3) => sid = ip.read_i64()?,
             _ => ip.skip(fd.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // ShowTableRequest
-    end_args(ip)?; // ShowTable_args
+        Ok(())
+    })?;
     Ok((db, table, sid))
 }
 
@@ -8623,38 +8277,22 @@ pub fn write_show_table_response(
 /// `ShowSegmentsRequest { 1: session_id, 2: db_name, 3: table_name }`.
 fn read_table_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String, String)> {
     let (mut sid, mut db, mut table) = (0i64, String::new(), String::new());
-    ip.read_struct_begin()?;
-    let _ = ip.read_field_begin()?;
-    ip.read_struct_begin()?;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match (f.id, f.field_type) {
             (Some(1), TType::I64) => sid = ip.read_i64()?,
             (Some(2), TType::String) => db = ip.read_string()?,
             (Some(3), TType::String) => table = ip.read_string()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?;
+        Ok(())
+    })?;
     Ok((sid, db, table))
 }
 
 /// `ShowBlocksRequest { 1: session_id, 2: db_name, 3: table_name, 4: segment_id }`.
 fn read_block_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String, String, i64)> {
     let (mut sid, mut db, mut table, mut segment) = (0i64, String::new(), String::new(), 0i64);
-    ip.read_struct_begin()?;
-    let _ = ip.read_field_begin()?;
-    ip.read_struct_begin()?;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match (f.id, f.field_type) {
             (Some(1), TType::I64) => sid = ip.read_i64()?,
             (Some(2), TType::String) => db = ip.read_string()?,
@@ -8662,10 +8300,8 @@ fn read_block_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String, String
             (Some(4), TType::I64) => segment = ip.read_i64()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?;
+        Ok(())
+    })?;
     Ok((sid, db, table, segment))
 }
 
@@ -8803,23 +8439,14 @@ fn read_set_config_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String, S
 /// `ShowConfigRequest { 1: session_id, 2: config_name }`.
 fn read_show_config_args(ip: &mut TwIn<&mut impl Read>) -> Result<(i64, String)> {
     let (mut sid, mut name) = (0i64, String::new());
-    ip.read_struct_begin()?;
-    let _ = ip.read_field_begin()?;
-    ip.read_struct_begin()?;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match (f.id, f.field_type) {
             (Some(1), TType::I64) => sid = ip.read_i64()?,
             (Some(2), TType::String) => name = ip.read_string()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?;
+        Ok(())
+    })?;
     Ok((sid, name))
 }
 
@@ -8828,14 +8455,7 @@ fn read_alter_add_args(
     ip: &mut TwIn<&mut impl Read>,
 ) -> Result<(String, String, Vec<ColumnDefWire>, i64)> {
     let (mut db, mut table, mut cols, mut sid) = (String::new(), String::new(), Vec::new(), 0i64);
-    ip.read_struct_begin()?;
-    let _ = ip.read_field_begin()?;
-    ip.read_struct_begin()?;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match f.id {
             Some(1) => db = ip.read_string()?,
             Some(2) => table = ip.read_string()?,
@@ -8849,10 +8469,8 @@ fn read_alter_add_args(
             Some(4) => sid = ip.read_i64()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?;
+        Ok(())
+    })?;
     Ok((db, table, cols, sid))
 }
 
@@ -8861,14 +8479,7 @@ fn read_alter_drop_args(
     ip: &mut TwIn<&mut impl Read>,
 ) -> Result<(String, String, Vec<String>, i64)> {
     let (mut db, mut table, mut names, mut sid) = (String::new(), String::new(), Vec::new(), 0i64);
-    ip.read_struct_begin()?;
-    let _ = ip.read_field_begin()?;
-    ip.read_struct_begin()?;
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match f.id {
             Some(1) => db = ip.read_string()?,
             Some(2) => table = ip.read_string()?,
@@ -8882,10 +8493,8 @@ fn read_alter_drop_args(
             Some(4) => sid = ip.read_i64()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?;
-    end_args(ip)?;
+        Ok(())
+    })?;
     Ok((db, table, names, sid))
 }
 
@@ -8912,14 +8521,7 @@ fn read_explain_args(ip: &mut TwIn<&mut impl Read>) -> Result<(SelectReq, i32)> 
         search: None,
     };
     let mut explain_type = 4; // Physical
-    ip.read_struct_begin()?; // Explain_args
-    let _ = ip.read_field_begin()?; // request
-    ip.read_struct_begin()?; // ExplainRequest
-    loop {
-        let f = ip.read_field_begin()?;
-        if f.field_type == TType::Stop {
-            break;
-        }
+    ip.read_request_fields(|ip, f| {
         match f.id {
             Some(1) => req.session_id = ip.read_i64()?,
             Some(2) => req.db_name = ip.read_string()?,
@@ -8974,10 +8576,8 @@ fn read_explain_args(ip: &mut TwIn<&mut impl Read>) -> Result<(SelectReq, i32)> 
             Some(13) => explain_type = ip.read_i32()?,
             _ => ip.skip(f.field_type)?,
         }
-        ip.read_field_end()?;
-    }
-    ip.read_struct_end()?; // ExplainRequest
-    end_args(ip)?; // Explain_args
+        Ok(())
+    })?;
     Ok((req, explain_type))
 }
 
