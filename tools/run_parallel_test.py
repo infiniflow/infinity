@@ -1,51 +1,24 @@
-import argparse
 import os
 import sys
 import time
 
-from run_util import run_pytest
-
-python_executable = sys.executable
+from run_util import parse_pytest_args, run_pytest_case
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str, test_case: str = ""):
-    print(f"python test path is {python_test_dir}")
-    print(f"start pysdk test with {pytest_mark}")
-    args = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "-W",
-        "error",
-        "--tb=short",
-        "-x",
-        "-m",
+    run_pytest_case(
+        python_test_dir,
         pytest_mark,
         test_case,
-    ]
-    run_pytest(args)
+        flags_before=("-W", "error"),
+    )
 
 
 if __name__ == "__main__":
     print("Note: this script must be run under root directory of the project.")
     current_path = os.getcwd()
     python_test_dir = current_path + "/python/"
-    parser = argparse.ArgumentParser(description="Python SDK Test For Infinity")
-    parser.add_argument(
-        "-m",
-        "--pytest_mark",
-        type=str,
-        default="not complex and not slow",
-        dest="pytest_mark",
-    )
-    parser.add_argument(
-        "--test_case",
-        type=str,
-        required=False,
-    )
-    args = parser.parse_args()
-
-    test_case = ""
+    args = parse_pytest_args("Python SDK Test For Infinity", "not complex and not slow")
     if args.test_case:
         test_case = f"{python_test_dir}/parallel_test/{args.test_case}"
     else:

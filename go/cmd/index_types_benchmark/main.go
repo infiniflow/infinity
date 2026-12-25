@@ -1,10 +1,8 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"log"
-	"strconv"
 	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
@@ -64,31 +62,6 @@ func runQuery(tbl *infinity.Table, kind string, i int) error {
 
 func main() {
 	host, port, rows, queries := benchutil.ParseArgs(20000, 50)
-	args := flag.Args()
-	if len(args) > 0 {
-		host = args[0]
-	}
-	if len(args) > 1 {
-		v, err := strconv.Atoi(args[1])
-		if err != nil {
-			log.Fatalf("invalid port %q: %v", args[1], err)
-		}
-		port = v
-	}
-	if len(args) > 2 {
-		v, err := strconv.Atoi(args[2])
-		if err != nil {
-			log.Fatalf("invalid rows %q: %v", args[2], err)
-		}
-		rows = v
-	}
-	if len(args) > 3 {
-		v, err := strconv.Atoi(args[3])
-		if err != nil {
-			log.Fatalf("invalid queries %q: %v", args[3], err)
-		}
-		queries = v
-	}
 
 	conn, db, err := benchutil.ConnectDeadline(host, port, 180*time.Second)
 	if err != nil {

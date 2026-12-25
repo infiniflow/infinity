@@ -1,57 +1,26 @@
 #! /usr/bin/env python3
-import argparse
 import os
 import sys
 import time
 
-from run_util import run_pytest
-
-python_executable = sys.executable
+from run_util import parse_pytest_args, run_pytest_case
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str, test_case: str = ""):
-    print(f"python test path is {python_test_dir}")
-    print(f"start pysdk test with {pytest_mark}")
-    args = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "--tb=short",
-        "-x",
-        "-m",
+    run_pytest_case(
+        python_test_dir,
         pytest_mark,
         test_case,
-        "--http",
-    ]
-    run_pytest(
-        args,
+        args_after_test_case=("--http",),
         finish_message="http api test finished.",
         error_message="An error occurred, pytest exit code: {code}",
     )
 
 
 if __name__ == "__main__":
-    # Resolve the test tree from this file so the script works from any cwd.
-    # Passing a non-existent path makes pytest skip the conftest.py that
-    # registers --http, which then fails with "unrecognized arguments: --http".
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     python_test_dir = os.path.join(project_root, "python")
-    parser = argparse.ArgumentParser(description="Http API Test For Infinity")
-    parser.add_argument(
-        "-m",
-        "--pytest_mark",
-        type=str,
-        default="not complex and not slow",
-        dest="pytest_mark",
-    )
-    parser.add_argument(
-        "--test_case",
-        type=str,
-        required=False,
-    )
-    args = parser.parse_args()
-
-    test_case = ""
+    args = parse_pytest_args("Http API Test For Infinity", "not complex and not slow")
     if args.test_case:
         test_case = f"{python_test_dir}/test_pysdk/{args.test_case}"
     else:

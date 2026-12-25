@@ -1889,220 +1889,225 @@ func ParseConstantValue(value interface{}) (*thriftapi.ConstantExpr, error) {
 // parseSliceConstantValue handles slices and arrays for constant expressions
 func parseSliceConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*thriftapi.ConstantExpr, error) {
 	if rv.Len() == 0 {
-		// Empty slice - cannot determine type, treat as empty integer array
 		expr.LiteralType = thriftapi.LiteralType_IntegerArray
 		expr.I64ArrayValue = []int64{}
 		return expr, nil
 	}
-
-	// Determine dimension and element type
 	dim := 1
 	elemType := rv.Type().Elem()
 	for elemType.Kind() == reflect.Slice {
 		dim++
 		elemType = elemType.Elem()
 	}
-
-	// Check if element type is supported
 	switch elemType.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		// Integer type
-		switch dim {
-		case 1:
-			expr.LiteralType = thriftapi.LiteralType_IntegerArray
-			arr := make([]int64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				arr[i] = rv.Index(i).Int()
-			}
-			expr.I64ArrayValue = arr
-		case 2:
-			expr.LiteralType = thriftapi.LiteralType_IntegerTensor
-			tensor := make([][]int64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				inner := rv.Index(i)
-				if inner.Kind() != reflect.Slice {
-					return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), "2D slice must contain slices")
-				}
-				tensor[i] = make([]int64, inner.Len())
-				for j := 0; j < inner.Len(); j++ {
-					tensor[i][j] = inner.Index(j).Int()
-				}
-			}
-			expr.I64TensorValue = tensor
-		case 3:
-			expr.LiteralType = thriftapi.LiteralType_IntegerTensorArray
-			tensorArray := make([][][]int64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				mid := rv.Index(i)
-				if mid.Kind() != reflect.Slice {
-					return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), "3D slice must contain slices")
-				}
-				tensorArray[i] = make([][]int64, mid.Len())
-				for j := 0; j < mid.Len(); j++ {
-					inner := mid.Index(j)
-					if inner.Kind() != reflect.Slice {
-						return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), "3D slice must contain slices of slices")
-					}
-					tensorArray[i][j] = make([]int64, inner.Len())
-					for k := 0; k < inner.Len(); k++ {
-						tensorArray[i][j][k] = inner.Index(k).Int()
-					}
-				}
-			}
-			expr.I64TensorArrayValue = tensorArray
-		default:
-			return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), fmt.Sprintf("Unsupported slice dimension: %d", dim))
+		if err := fillIntSliceConstant(expr, rv, dim); err != nil {
+			return nil, err
 		}
 	case reflect.Float32, reflect.Float64:
-		// Float type
-		switch dim {
-		case 1:
-			expr.LiteralType = thriftapi.LiteralType_DoubleArray
-			arr := make([]float64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				arr[i] = rv.Index(i).Float()
-			}
-			expr.F64ArrayValue = arr
-		case 2:
-			expr.LiteralType = thriftapi.LiteralType_DoubleTensor
-			tensor := make([][]float64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				inner := rv.Index(i)
-				if inner.Kind() != reflect.Slice {
-					return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), "2D slice must contain slices")
-				}
-				tensor[i] = make([]float64, inner.Len())
-				for j := 0; j < inner.Len(); j++ {
-					tensor[i][j] = inner.Index(j).Float()
-				}
-			}
-			expr.F64TensorValue = tensor
-		case 3:
-			expr.LiteralType = thriftapi.LiteralType_DoubleTensorArray
-			tensorArray := make([][][]float64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				mid := rv.Index(i)
-				if mid.Kind() != reflect.Slice {
-					return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), "3D slice must contain slices")
-				}
-				tensorArray[i] = make([][]float64, mid.Len())
-				for j := 0; j < mid.Len(); j++ {
-					inner := mid.Index(j)
-					if inner.Kind() != reflect.Slice {
-						return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), "3D slice must contain slices of slices")
-					}
-					tensorArray[i][j] = make([]float64, inner.Len())
-					for k := 0; k < inner.Len(); k++ {
-						tensorArray[i][j][k] = inner.Index(k).Float()
-					}
-				}
-			}
-			expr.F64TensorArrayValue = tensorArray
-		default:
-			return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), fmt.Sprintf("Unsupported slice dimension: %d", dim))
+		if err := fillFloatSliceConstant(expr, rv, dim); err != nil {
+			return nil, err
 		}
 	case reflect.Interface:
-		allFloat := true
-		allInt := true
-		// Mixed numeric elements (`[]any{1, 2.5}`) promote: the integer branch
-		// reads only integer kinds, so letting such a slice reach it silently
-		// rewrote `2.5` as `0` (`IntegerArray [1, 0]`).
-		anyFloat := false
-		for i := 0; i < rv.Len(); i++ {
-			elem := rv.Index(i).Interface()
-			switch elem.(type) {
-			case float64:
-				anyFloat = true
-			case float32:
-				anyFloat = true
-			case int, int8, int16, int32, int64:
-				// An integer element: a valid element, but the array is not
-				// all-float. Leaving `allFloat` true here made
-				// `[]interface{}{1,2,3}` take the DoubleArray branch, which
-				// only reads float32/float64 and so produced `[0,0,0]`.
-				allFloat = false
-			case nil:
-				// ok, null
-			default:
-				allFloat = false
-				allInt = false
-				break
-			}
-			if !allFloat && !allInt {
-				break
-			}
-		}
-		// Every element is numeric, but not all of them are integers: the
-		// value is a double array, and the integer elements are widened.
-		if allInt && anyFloat {
-			allInt = false
-			allFloat = true
-		}
-
-		if allFloat && rv.Len() > 0 {
-			// All elements are floats (or numeric and promoted to float) -
-			// treat as DoubleArray (matching Python)
-			arr := make([]float64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				elem := rv.Index(i).Interface()
-				switch v := elem.(type) {
-				case float64:
-					arr[i] = v
-				case float32:
-					arr[i] = float64(v)
-				case int:
-					arr[i] = float64(v)
-				case int8:
-					arr[i] = float64(v)
-				case int16:
-					arr[i] = float64(v)
-				case int32:
-					arr[i] = float64(v)
-				case int64:
-					arr[i] = float64(v)
-				}
-			}
-			expr.LiteralType = thriftapi.LiteralType_DoubleArray
-			expr.F64ArrayValue = arr
-		} else if allInt && rv.Len() > 0 {
-			// All elements are integers - treat as IntegerArray (matching Python)
-			arr := make([]int64, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				elem := rv.Index(i).Interface()
-				switch v := elem.(type) {
-				case int:
-					arr[i] = int64(v)
-				case int8:
-					arr[i] = int64(v)
-				case int16:
-					arr[i] = int64(v)
-				case int32:
-					arr[i] = int64(v)
-				case int64:
-					arr[i] = v
-				}
-			}
-			expr.LiteralType = thriftapi.LiteralType_IntegerArray
-			expr.I64ArrayValue = arr
-		} else {
-			// Mixed types or empty - treat as CurlyBracketsArray
-			children := make([]*thriftapi.ConstantExpr, 0, rv.Len())
-			for i := 0; i < rv.Len(); i++ {
-				elem := rv.Index(i).Interface()
-				childExpr, err := ParseConstantValue(elem)
-				if err != nil {
-					return nil, err
-				}
-				children = append(children, childExpr)
-			}
-			expr.LiteralType = thriftapi.LiteralType_CurlyBracketsArray
-			expr.CurlyBracketsArray = children
+		if err := fillInterfaceSliceConstant(expr, rv); err != nil {
+			return nil, err
 		}
 	default:
 		return nil, NewInfinityException(int(ErrorCodeInvalidConstantType), fmt.Sprintf("Unsupported slice element type: %v", elemType.Kind()))
 	}
-
 	return expr, nil
+}
+
+func fillIntSliceConstant(expr *thriftapi.ConstantExpr, rv reflect.Value, dim int) error {
+	get := func(v reflect.Value) int64 { return v.Int() }
+	switch dim {
+	case 1:
+		expr.LiteralType = thriftapi.LiteralType_IntegerArray
+		expr.I64ArrayValue = values1D(rv, get)
+	case 2:
+		values, err := values2D(rv, get)
+		if err != nil {
+			return err
+		}
+		expr.LiteralType = thriftapi.LiteralType_IntegerTensor
+		expr.I64TensorValue = values
+	case 3:
+		values, err := values3D(rv, get)
+		if err != nil {
+			return err
+		}
+		expr.LiteralType = thriftapi.LiteralType_IntegerTensorArray
+		expr.I64TensorArrayValue = values
+	default:
+		return unsupportedSliceDimError(dim)
+	}
+	return nil
+}
+
+func fillFloatSliceConstant(expr *thriftapi.ConstantExpr, rv reflect.Value, dim int) error {
+	get := func(v reflect.Value) float64 { return v.Float() }
+	switch dim {
+	case 1:
+		expr.LiteralType = thriftapi.LiteralType_DoubleArray
+		expr.F64ArrayValue = values1D(rv, get)
+	case 2:
+		values, err := values2D(rv, get)
+		if err != nil {
+			return err
+		}
+		expr.LiteralType = thriftapi.LiteralType_DoubleTensor
+		expr.F64TensorValue = values
+	case 3:
+		values, err := values3D(rv, get)
+		if err != nil {
+			return err
+		}
+		expr.LiteralType = thriftapi.LiteralType_DoubleTensorArray
+		expr.F64TensorArrayValue = values
+	default:
+		return unsupportedSliceDimError(dim)
+	}
+	return nil
+}
+
+func values1D[T any](rv reflect.Value, get func(reflect.Value) T) []T {
+	arr := make([]T, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		arr[i] = get(rv.Index(i))
+	}
+	return arr
+}
+
+func values2D[T any](rv reflect.Value, get func(reflect.Value) T) ([][]T, error) {
+	tensor := make([][]T, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		inner := rv.Index(i)
+		if inner.Kind() != reflect.Slice {
+			return nil, invalidConstant("2D slice must contain slices")
+		}
+		tensor[i] = values1D(inner, get)
+	}
+	return tensor, nil
+}
+
+func values3D[T any](rv reflect.Value, get func(reflect.Value) T) ([][][]T, error) {
+	tensorArray := make([][][]T, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		mid := rv.Index(i)
+		if mid.Kind() != reflect.Slice {
+			return nil, invalidConstant("3D slice must contain slices")
+		}
+		tensorArray[i] = make([][]T, mid.Len())
+		for j := 0; j < mid.Len(); j++ {
+			inner := mid.Index(j)
+			if inner.Kind() != reflect.Slice {
+				return nil, invalidConstant("3D slice must contain slices of slices")
+			}
+			tensorArray[i][j] = values1D(inner, get)
+		}
+	}
+	return tensorArray, nil
+}
+
+func invalidConstant(msg string) error {
+	return NewInfinityException(int(ErrorCodeInvalidConstantType), msg)
+}
+
+func unsupportedSliceDimError(dim int) error {
+	return invalidConstant(fmt.Sprintf("Unsupported slice dimension: %d", dim))
+}
+
+func fillInterfaceSliceConstant(expr *thriftapi.ConstantExpr, rv reflect.Value) error {
+	allFloat, allInt, anyFloat := classifyInterfaceSlice(rv)
+	if allInt && anyFloat {
+		allInt = false
+		allFloat = true
+	}
+	if allFloat && rv.Len() > 0 {
+		expr.LiteralType = thriftapi.LiteralType_DoubleArray
+		expr.F64ArrayValue = interfaceFloatArray(rv)
+	} else if allInt && rv.Len() > 0 {
+		expr.LiteralType = thriftapi.LiteralType_IntegerArray
+		expr.I64ArrayValue = interfaceIntArray(rv)
+	} else {
+		children, err := arrayConstantValues(reflectSliceInterfaces(rv))
+		if err != nil {
+			return err
+		}
+		expr.LiteralType = thriftapi.LiteralType_CurlyBracketsArray
+		expr.CurlyBracketsArray = children
+	}
+	return nil
+}
+
+func classifyInterfaceSlice(rv reflect.Value) (allFloat, allInt, anyFloat bool) {
+	allFloat, allInt = true, true
+	for i := 0; i < rv.Len(); i++ {
+		switch rv.Index(i).Interface().(type) {
+		case float64, float32:
+			anyFloat = true
+		case int, int8, int16, int32, int64:
+			allFloat = false
+		case nil:
+		default:
+			allFloat = false
+			allInt = false
+		}
+		if !allFloat && !allInt {
+			break
+		}
+	}
+	return allFloat, allInt, anyFloat
+}
+
+func interfaceFloatArray(rv reflect.Value) []float64 {
+	arr := make([]float64, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		switch v := rv.Index(i).Interface().(type) {
+		case float64:
+			arr[i] = v
+		case float32:
+			arr[i] = float64(v)
+		case int:
+			arr[i] = float64(v)
+		case int8:
+			arr[i] = float64(v)
+		case int16:
+			arr[i] = float64(v)
+		case int32:
+			arr[i] = float64(v)
+		case int64:
+			arr[i] = float64(v)
+		}
+	}
+	return arr
+}
+
+func interfaceIntArray(rv reflect.Value) []int64 {
+	arr := make([]int64, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		switch v := rv.Index(i).Interface().(type) {
+		case int:
+			arr[i] = int64(v)
+		case int8:
+			arr[i] = int64(v)
+		case int16:
+			arr[i] = int64(v)
+		case int32:
+			arr[i] = int64(v)
+		case int64:
+			arr[i] = v
+		}
+	}
+	return arr
+}
+
+func reflectSliceInterfaces(rv reflect.Value) []interface{} {
+	values := make([]interface{}, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		values[i] = rv.Index(i).Interface()
+	}
+	return values
 }
 
 // parseMapConstantValue handles maps for sparse array constant expressions

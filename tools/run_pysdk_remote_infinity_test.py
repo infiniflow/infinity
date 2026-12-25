@@ -1,55 +1,29 @@
 #! /usr/bin/env python3
-import argparse
 import os
 import sys
 import time
 
-from run_util import run_pytest
-
-python_executable = sys.executable
+from run_util import parse_pytest_args, run_pytest_case
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str, test_case: str = ""):
-    print(f"python test path is {python_test_dir}")
-    print(f"start pysdk test with {pytest_mark}")
-    args = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "--tb=short",
-        test_case,
-        "-x",
-        "-m",
+    run_pytest_case(
+        python_test_dir,
         pytest_mark,
-    ]
-    run_pytest(args)
+        test_case,
+        test_case_first=True,
+    )
 
 
 if __name__ == "__main__":
     print("Note: this script must be run under root directory of the project.")
-
-    parser = argparse.ArgumentParser(description="Python SDK Test For Infinity")
-    parser.add_argument(
-        "-m",
-        "--pytest_mark",
-        type=str,
-        default="not complex and not slow",
-        dest="pytest_mark",
-    )
-    parser.add_argument(
-        "--test_case",
-        type=str,
-        required=False,
-    )
-    args = parser.parse_args()
+    args = parse_pytest_args("Python SDK Test For Infinity", "not complex and not slow")
     current_path = os.getcwd()
     python_test_dir = current_path + "/python"
-    test_case = ""
     if args.test_case:
         test_case = f"{python_test_dir}/test_pysdk/{args.test_case}"
     else:
         test_case = f"{python_test_dir}/test_pysdk"
-
     print("Start Python SDK testing...")
     start = time.time()
     try:

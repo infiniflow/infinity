@@ -2,7 +2,7 @@ import os
 import random
 
 import numpy as np
-from generate_util.cli import run_generate
+from generate_util.cli import run_generate, skip_if_exists
 from generate_util.format_data import format_float1
 
 
@@ -19,14 +19,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
     os.makedirs(bvecs_dir, exist_ok=True)
     os.makedirs(slt_dir, exist_ok=True)
-    if (
-        os.path.exists(bvecs_path)
-        and os.path.exists(slt_path)
-        and not generate_if_exists
-    ):
-        print(
-            f"File {slt_path} and {bvecs_path} already existed exists. Skip Generating."
-        )
+    if skip_if_exists(bvecs_path, slt_path, generate_if_exists):
         return
     with open(bvecs_path, "wb") as bvecs_file, open(slt_path, "w") as slt_file:
         slt_file.write("statement ok\n")
@@ -61,6 +54,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
         slt_file.write("statement ok\n")
         slt_file.write(f"DROP TABLE {table_name};\n")
     random.random()
+
 
 if __name__ == "__main__":
     run_generate(generate)

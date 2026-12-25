@@ -7,6 +7,14 @@
 use crate::volo_gen::infinity::*;
 use volo_thrift::ServerError;
 
+macro_rules! stub_method {
+    ($name:ident, $req:ty, $resp:ty) => {
+        async fn $name(&self, _r: $req) -> Result<$resp, ServerError> {
+            unimplemented!()
+        }
+    };
+}
+
 pub struct Svc;
 
 fn common_ok() -> CommonResponse {
@@ -271,184 +279,58 @@ impl InfinityService for Svc {
     async fn connect(&self, _r: ConnectRequest) -> Result<CommonResponse, ServerError> {
         Ok(common_ok())
     }
-    async fn disconnect(&self, _r: CommonRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn create_database(
-        &self,
-        _r: CreateDatabaseRequest,
-    ) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn drop_database(&self, _r: DropDatabaseRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
+    stub_method!(disconnect, CommonRequest, CommonResponse);
+    stub_method!(create_database, CreateDatabaseRequest, CommonResponse);
+    stub_method!(drop_database, DropDatabaseRequest, CommonResponse);
     async fn create_table(&self, _r: CreateTableRequest) -> Result<CommonResponse, ServerError> {
         Ok(common_ok())
     }
-    async fn drop_table(&self, _r: DropTableRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn rename_table(&self, _r: RenameTableRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
+    stub_method!(drop_table, DropTableRequest, CommonResponse);
+    stub_method!(rename_table, RenameTableRequest, CommonResponse);
     async fn insert(&self, _r: InsertRequest) -> Result<CommonResponse, ServerError> {
         Ok(common_ok())
     }
-    async fn import(&self, _r: ImportRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn export(&self, _r: ExportRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
+    stub_method!(import, ImportRequest, CommonResponse);
+    stub_method!(export, ExportRequest, CommonResponse);
     async fn select(&self, _r: SelectRequest) -> Result<SelectResponse, ServerError> {
         Ok(select_response())
     }
-    async fn explain(&self, _r: ExplainRequest) -> Result<SelectResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn delete(&self, _r: DeleteRequest) -> Result<DeleteResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn update(&self, _r: UpdateRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn list_database(
-        &self,
-        _r: ListDatabaseRequest,
-    ) -> Result<ListDatabaseResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn list_table(&self, _r: ListTableRequest) -> Result<ListTableResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn list_index(&self, _r: ListIndexRequest) -> Result<ListIndexResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_table(&self, _r: ShowTableRequest) -> Result<ShowTableResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_columns(&self, _r: ShowColumnsRequest) -> Result<SelectResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_database(
-        &self,
-        _r: ShowDatabaseRequest,
-    ) -> Result<ShowDatabaseResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_segments(&self, _r: ShowSegmentsRequest) -> Result<SelectResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_segment(
-        &self,
-        _r: ShowSegmentRequest,
-    ) -> Result<ShowSegmentResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_blocks(&self, _r: ShowBlocksRequest) -> Result<SelectResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_block(&self, _r: ShowBlockRequest) -> Result<ShowBlockResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn get_database(&self, _r: GetDatabaseRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn get_table(&self, _r: GetTableRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn create_index(&self, _r: CreateIndexRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn drop_index(&self, _r: DropIndexRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_index(&self, _r: ShowIndexRequest) -> Result<ShowIndexResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn optimize(&self, _r: OptimizeRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn alter_index(&self, _r: AlterIndexRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn add_columns(&self, _r: AddColumnsRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn drop_columns(&self, _r: DropColumnsRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn cleanup(&self, _r: CommonRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn dump_index(&self, _r: DumpIndexRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn command(&self, _r: CommandRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn flush(&self, _r: FlushRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn compact(&self, _r: CompactRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn create_table_snapshot(
-        &self,
-        _r: CreateTableSnapshotRequest,
-    ) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn create_database_snapshot(
-        &self,
-        _r: CreateDatabaseSnapshotRequest,
-    ) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn create_system_snapshot(
-        &self,
-        _r: CreateSystemSnapshotRequest,
-    ) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn restore_snapshot(
-        &self,
-        _r: RestoreSnapshotRequest,
-    ) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_snapshot(
-        &self,
-        _r: ShowSnapshotRequest,
-    ) -> Result<ShowSnapshotResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn list_snapshots(
-        &self,
-        _r: ListSnapshotsRequest,
-    ) -> Result<ListSnapshotsResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn drop_snapshot(&self, _r: DropSnapshotRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn set_config(&self, _r: SetConfigRequest) -> Result<CommonResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_config(&self, _r: ShowConfigRequest) -> Result<ShowConfigResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_block_column(
-        &self,
-        _r: ShowBlockColumnRequest,
-    ) -> Result<ShowBlockColumnResponse, ServerError> {
-        unimplemented!()
-    }
-    async fn show_current_node(
-        &self,
-        _r: ShowCurrentNodeRequest,
-    ) -> Result<ShowCurrentNodeResponse, ServerError> {
-        unimplemented!()
-    }
+    stub_method!(explain, ExplainRequest, SelectResponse);
+    stub_method!(delete, DeleteRequest, DeleteResponse);
+    stub_method!(update, UpdateRequest, CommonResponse);
+    stub_method!(list_database, ListDatabaseRequest, ListDatabaseResponse);
+    stub_method!(list_table, ListTableRequest, ListTableResponse);
+    stub_method!(list_index, ListIndexRequest, ListIndexResponse);
+    stub_method!(show_table, ShowTableRequest, ShowTableResponse);
+    stub_method!(show_columns, ShowColumnsRequest, SelectResponse);
+    stub_method!(show_database, ShowDatabaseRequest, ShowDatabaseResponse);
+    stub_method!(show_segments, ShowSegmentsRequest, SelectResponse);
+    stub_method!(show_segment, ShowSegmentRequest, ShowSegmentResponse);
+    stub_method!(show_blocks, ShowBlocksRequest, SelectResponse);
+    stub_method!(show_block, ShowBlockRequest, ShowBlockResponse);
+    stub_method!(get_database, GetDatabaseRequest, CommonResponse);
+    stub_method!(get_table, GetTableRequest, CommonResponse);
+    stub_method!(create_index, CreateIndexRequest, CommonResponse);
+    stub_method!(drop_index, DropIndexRequest, CommonResponse);
+    stub_method!(show_index, ShowIndexRequest, ShowIndexResponse);
+    stub_method!(optimize, OptimizeRequest, CommonResponse);
+    stub_method!(alter_index, AlterIndexRequest, CommonResponse);
+    stub_method!(add_columns, AddColumnsRequest, CommonResponse);
+    stub_method!(drop_columns, DropColumnsRequest, CommonResponse);
+    stub_method!(cleanup, CommonRequest, CommonResponse);
+    stub_method!(dump_index, DumpIndexRequest, CommonResponse);
+    stub_method!(command, CommandRequest, CommonResponse);
+    stub_method!(flush, FlushRequest, CommonResponse);
+    stub_method!(compact, CompactRequest, CommonResponse);
+    stub_method!(create_table_snapshot, CreateTableSnapshotRequest, CommonResponse);
+    stub_method!(create_database_snapshot, CreateDatabaseSnapshotRequest, CommonResponse);
+    stub_method!(create_system_snapshot, CreateSystemSnapshotRequest, CommonResponse);
+    stub_method!(restore_snapshot, RestoreSnapshotRequest, CommonResponse);
+    stub_method!(show_snapshot, ShowSnapshotRequest, ShowSnapshotResponse);
+    stub_method!(list_snapshots, ListSnapshotsRequest, ListSnapshotsResponse);
+    stub_method!(drop_snapshot, DropSnapshotRequest, CommonResponse);
+    stub_method!(set_config, SetConfigRequest, CommonResponse);
+    stub_method!(show_config, ShowConfigRequest, ShowConfigResponse);
+    stub_method!(show_block_column, ShowBlockColumnRequest, ShowBlockColumnResponse);
+    stub_method!(show_current_node, ShowCurrentNodeRequest, ShowCurrentNodeResponse);
 }

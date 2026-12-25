@@ -2,7 +2,8 @@ import csv
 import os
 import random
 from collections import defaultdict
-from generate_util.cli import run_generate
+
+from generate_util.cli import run_generate, skip_if_exists
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -18,14 +19,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(slt_dir, exist_ok=True)
-    if (
-        os.path.exists(data_path)
-        and os.path.exists(slt_path)
-        and not generate_if_exists
-    ):
-        print(
-            f"File {slt_path} and {data_path} already existed exists. Skip Generating."
-        )
+    if skip_if_exists(data_path, slt_path, generate_if_exists):
         return
 
     row_n = 100000

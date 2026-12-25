@@ -2,7 +2,7 @@ import os
 import random
 
 import numpy as np
-from generate_util.cli import run_generate
+from generate_util.cli import run_generate, skip_if_exists
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -17,14 +17,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
     os.makedirs(sort_dir, exist_ok=True)
     os.makedirs(slt_dir, exist_ok=True)
-    if (
-        os.path.exists(sort_path)
-        and os.path.exists(slt_path)
-        and not generate_if_exists
-    ):
-        print(
-            f"File {slt_path} and {sort_path} already existed exists. Skip Generating."
-        )
+    if skip_if_exists(sort_path, slt_path, generate_if_exists):
         return
     with open(sort_path, "w") as sort_file, open(slt_path, "w") as slt_file:
         slt_file.write("statement ok\n")

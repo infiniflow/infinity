@@ -1,37 +1,22 @@
-import os
-
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from generate_util.cli import run_generate
+from generate_util.parquet import prepare_parquet_case
 from generate_util.slt import write_parquet_import_slt
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
-    parquet_dir = "./test/data/parquet"
-    import_slt_dir = "./test/sql/dml/import"
-
-    table_name = "parquet_varchar_table"
-    table_name1 = "parquet_varchar_table1"
-    table_name_err = "parquet_varchar_table_err"
-    parquet_filename = "gen_varchar.parquet"
-    parquet_filename1 = "gen_varchar1.parquet"
-    parquet_path = parquet_dir + "/" + parquet_filename
-    import_slt_path = import_slt_dir + "/test_import_gen_parquet_varchar.slt"
-    copy_path = copy_dir + "/" + parquet_filename
-    copy_path1 = copy_dir + "/tmp/" + parquet_filename1
-
-    os.makedirs(parquet_dir, exist_ok=True)
-    os.makedirs(import_slt_dir, exist_ok=True)
-    if (
-        os.path.exists(parquet_path)
-        and os.path.exists(import_slt_path)
-        and not generate_if_exists
-    ):
-        print(
-            f"File {parquet_path} and {import_slt_path} already existed. Skip Generating."
-        )
+    case = prepare_parquet_case(generate_if_exists, copy_dir, "varchar")
+    if case is None:
         return
+    table_name = case.table_name
+    table_name1 = case.table_name1
+    table_name_err = case.table_name_err
+    parquet_path = case.parquet_path
+    import_slt_path = case.import_slt_path
+    copy_path = case.copy_path
+    copy_path1 = case.copy_path1
 
     row_n = 10
     max_len = 2000
