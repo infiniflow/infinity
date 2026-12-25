@@ -663,6 +663,16 @@ pub fn from_data_block(block: &DataBlock) -> Option<Vec<BlockColumn>> {
 
 /// [`from_data_block`] with the declared column types supplied, which is what
 /// `Decimal` and `Embedding` columns need.
+macro_rules! scalar_values {
+    ($cells:expr, $variant:ident, $pat:pat => $value:expr) => {
+        collect_scalar($cells, |v| match v {
+            $pat => Some($value),
+            _ => None,
+        })
+        .map(ColumnValues::$variant)
+    };
+}
+
 pub fn from_data_block_with(
     block: &DataBlock,
     declared: Option<&[DataType]>,
@@ -698,123 +708,11 @@ pub fn from_data_block_with(
                 Some(value) => cells.push(Some(value)),
             }
         }
-        let mut embedding_rows = 0;
-        let coverage = match data_type.logical_type {
-            LogicalType::Boolean => ColumnValues::Bools(collect_scalar(&cells, |v| match v {
-                BlockValue::Bool(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::TinyInt => ColumnValues::TinyInts(collect_scalar(&cells, |v| match v {
-                BlockValue::TinyInt(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::SmallInt => {
-                ColumnValues::SmallInts(collect_scalar(&cells, |v| match v {
-                    BlockValue::SmallInt(x) => Some(*x),
-                    _ => None,
-                })?)
-            }
-            LogicalType::Integer => ColumnValues::Ints(collect_scalar(&cells, |v| match v {
-                BlockValue::Int32(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::BigInt => ColumnValues::I64(collect_scalar(&cells, |v| match v {
-                BlockValue::Int(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::Float => ColumnValues::F32(collect_scalar(&cells, |v| match v {
-                BlockValue::Float(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::Double => ColumnValues::F64(collect_scalar(&cells, |v| match v {
-                BlockValue::Double(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::Float16 => ColumnValues::Half(collect_scalar(&cells, |v| match v {
-                BlockValue::Float(x) => Some(crate::format::f32_to_f16_bits(*x)),
-                _ => None,
-            })?),
-            LogicalType::BFloat16 => ColumnValues::Half(collect_scalar(&cells, |v| match v {
-                BlockValue::Float(x) => Some((x.to_bits() >> 16) as u16),
-                _ => None,
-            })?),
-            LogicalType::Decimal => ColumnValues::Decimals(
-                cells
-                    .iter()
-                    .map(|cell| match cell {
-                        None => Some([0u8; 16]),
-                        Some(BlockValue::Decimal(x)) => Some(decimal_slot(x.value)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            ),
-            LogicalType::Varchar => {
-                let texts: Vec<Option<&str>> = cells
-                    .iter()
-                    .map(|cell| match cell {
-                        None => Some(None),
-                        Some(BlockValue::Str(x)) => Some(Some(x.as_str())),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                ColumnValues::varchars(&texts)
-            }
-            LogicalType::Date => ColumnValues::Ints(collect_scalar(&cells, |v| match v {
-                BlockValue::Date(x) => Some(x.value),
-                _ => None,
-            })?),
-            LogicalType::Time => ColumnValues::Ints(collect_scalar(&cells, |v| match v {
-                BlockValue::Time(x) => Some(x.value),
-                _ => None,
-            })?),
-            LogicalType::DateTime => {
-                ColumnValues::DateTimes(collect_scalar(&cells, |v| match v {
-                    BlockValue::DateTime(x) => Some((x.date, x.time)),
-                    _ => None,
-                })?)
-            }
-            LogicalType::Timestamp => {
-                ColumnValues::DateTimes(collect_scalar(&cells, |v| match v {
-                    BlockValue::Timestamp(x) => Some((x.date, x.time)),
-                    _ => None,
-                })?)
-            }
-            LogicalType::Json => {
-                let docs: Vec<Option<Vec<u8>>> = cells
-                    .iter()
-                    .map(|cell| match cell {
-                        None => Some(None),
-                        Some(BlockValue::Json(x)) => Some(Some(x.to_bson()?)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                ColumnValues::jsons(
-                    &docs
-                        .iter()
-                        .map(|d| d.as_deref())
-                        .collect::<Vec<Option<&[u8]>>>(),
-                )
-            }
-            LogicalType::Embedding => {
-                embedding_rows = rows;
-                let width = match &data_type.type_info {
-                    TypeInfo::Embedding {
-                        element_type,
-                        dimension,
-                    } => embedding_width(*element_type, *dimension)?,
-                    _ => return None,
-                };
-                let mut data = Vec::with_capacity(rows * width);
-                for cell in &cells {
-                    match cell {
-                        None => data.extend(std::iter::repeat_n(0u8, width)),
-                        Some(value) => data
-                            .extend_from_slice(&encode_embedding_row(value, &data_type.type_info)?),
-                    }
-                }
-                ColumnValues::Embedding { data }
-            }
-            _ => return None,
+        let (coverage, embedding_rows) = match simple_column_values(data_type.logical_type, &cells)
+        {
+            Some(Some(values)) => (values, 0),
+            Some(None) => return None,
+            None => complex_column_values(&data_type, &cells, rows)?,
         };
         cols.push(BlockColumn {
             data_type,
@@ -828,6 +726,120 @@ pub fn from_data_block_with(
         });
     }
     Some(cols)
+}
+
+fn simple_column_values(
+    logical_type: LogicalType,
+    cells: &[Option<BlockValue>],
+) -> Option<Option<ColumnValues>> {
+    let values = match logical_type {
+        LogicalType::Boolean => scalar_values!(cells, Bools, BlockValue::Bool(x) => *x),
+        LogicalType::TinyInt => scalar_values!(cells, TinyInts, BlockValue::TinyInt(x) => *x),
+        LogicalType::SmallInt => {
+            scalar_values!(cells, SmallInts, BlockValue::SmallInt(x) => *x)
+        }
+        LogicalType::Integer => scalar_values!(cells, Ints, BlockValue::Int32(x) => *x),
+        LogicalType::BigInt => scalar_values!(cells, I64, BlockValue::Int(x) => *x),
+        LogicalType::Float => scalar_values!(cells, F32, BlockValue::Float(x) => *x),
+        LogicalType::Double => scalar_values!(cells, F64, BlockValue::Double(x) => *x),
+        LogicalType::Float16 => scalar_values!(
+            cells,
+            Half,
+            BlockValue::Float(x) => crate::format::f32_to_f16_bits(*x)
+        ),
+        LogicalType::BFloat16 => scalar_values!(
+            cells,
+            Half,
+            BlockValue::Float(x) => (x.to_bits() >> 16) as u16
+        ),
+        LogicalType::Date => scalar_values!(cells, Ints, BlockValue::Date(x) => x.value),
+        LogicalType::Time => scalar_values!(cells, Ints, BlockValue::Time(x) => x.value),
+        LogicalType::DateTime => scalar_values!(
+            cells,
+            DateTimes,
+            BlockValue::DateTime(x) => (x.date, x.time)
+        ),
+        LogicalType::Timestamp => scalar_values!(
+            cells,
+            DateTimes,
+            BlockValue::Timestamp(x) => (x.date, x.time)
+        ),
+        _ => return None,
+    };
+    Some(values)
+}
+
+fn complex_column_values(
+    data_type: &DataType,
+    cells: &[Option<BlockValue>],
+    rows: usize,
+) -> Option<(ColumnValues, usize)> {
+    let value = match data_type.logical_type {
+        LogicalType::Decimal => {
+            let decimals = cells
+                .iter()
+                .map(|cell| match cell {
+                    None => Some([0u8; 16]),
+                    Some(BlockValue::Decimal(x)) => Some(decimal_slot(x.value)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            ColumnValues::Decimals(decimals)
+        }
+        LogicalType::Varchar => {
+            let texts: Vec<Option<&str>> = cells
+                .iter()
+                .map(|cell| match cell {
+                    None => Some(None),
+                    Some(BlockValue::Str(x)) => Some(Some(x.as_str())),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            ColumnValues::varchars(&texts)
+        }
+        LogicalType::Json => {
+            let docs: Vec<Option<Vec<u8>>> = cells
+                .iter()
+                .map(|cell| match cell {
+                    None => Some(None),
+                    Some(BlockValue::Json(x)) => Some(Some(x.to_bson()?)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let docs: Vec<Option<&[u8]>> = docs.iter().map(|d| d.as_deref()).collect();
+            ColumnValues::jsons(&docs)
+        }
+        LogicalType::Embedding => {
+            return embedding_column_values(data_type, cells, rows).map(|v| (v, rows));
+        }
+        _ => return None,
+    };
+    Some((value, 0))
+}
+
+fn embedding_column_values(
+    data_type: &DataType,
+    cells: &[Option<BlockValue>],
+    rows: usize,
+) -> Option<ColumnValues> {
+    let TypeInfo::Embedding {
+        element_type,
+        dimension,
+    } = &data_type.type_info
+    else {
+        return None;
+    };
+    let width = embedding_width(*element_type, *dimension)?;
+    let mut data = Vec::with_capacity(rows * width);
+    for cell in cells {
+        match cell {
+            None => data.extend(std::iter::repeat_n(0u8, width)),
+            Some(value) => {
+                data.extend_from_slice(&encode_embedding_row(value, &data_type.type_info)?)
+            }
+        }
+    }
+    Some(ColumnValues::Embedding { data })
 }
 
 /// One column's values with NULL rows filled by the type's zero value.

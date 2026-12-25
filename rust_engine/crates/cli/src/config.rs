@@ -272,6 +272,22 @@ const UNUSED_SECTION: &str = "\u{0}unused";
 // so the config unit tests can assert the parsed value the way
 // `config_ut.cpp` does. The allow is scoped to this impl rather than the file,
 // so a genuinely unused item elsewhere is still reported.
+fn config_string(raw: &str) -> String {
+    raw.trim_matches('"').to_string()
+}
+
+fn config_integer(raw: &str) -> Result<i64, ConfigError> {
+    raw.parse::<i64>().map_err(|_| ConfigError::InvalidConfig)
+}
+
+fn config_boolean(raw: &str) -> Result<bool, ConfigError> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ConfigError::InvalidConfig),
+    }
+}
+
 #[allow(dead_code)]
 impl Config {
     /// C++: `Config::Init(path, nullptr)`.
@@ -391,107 +407,187 @@ impl Config {
     /// and ignored); `Err(UnknownKey)` means this build has no such knob, while
     /// any other error is a known knob with a value it cannot take.
     fn set(&mut self, section: &str, key: &str, raw: &str) -> Result<(), SetError> {
-        let string = || raw.trim_matches('"').to_string();
-        let integer = || raw.parse::<i64>().map_err(|_| ConfigError::InvalidConfig);
-        let boolean = || match raw {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => Err(ConfigError::InvalidConfig),
-        };
-        match (section, key) {
-            ("general", "version") => self.version = string(),
-            ("general", "time_zone") => {
-                let (name, bias) = parse_time_zone(&string())?;
+        match section {
+            "general" => self.set_general(key, raw),
+            "network" => self.set_network(key, raw),
+            "log" => self.set_log(key, raw),
+            "storage" => self.set_storage(key, raw),
+            "storage.object_storage" => self.set_object_storage(key, raw),
+            "buffer" => self.set_buffer(key, raw),
+            "wal" => self.set_wal(key, raw),
+            "resource" => self.set_resource(key, raw),
+            _ => Err(SetError::Unknown),
+        }
+    }
+
+    fn set_general(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        match key {
+            "version" => self.version = config_string(raw),
+            "time_zone" => {
+                let (name, bias) = parse_time_zone(&config_string(raw))?;
                 self.time_zone = name;
                 self.time_zone_bias = bias;
             }
-            ("general", "cpu_limit") => self.cpu_limit = integer()? as u32,
+            "cpu_limit" => self.cpu_limit = config_integer(raw)? as u32,
             // Raft cluster settings (`standalone` / `leader` / `follower` /
             // `learner` and the peer address it dials). Accepted and ignored:
-            // this port runs standalone only, but the shipped `leader.toml`,
-            // `follower.toml`, `learner*.toml` and the pytest configs all carry
-            // them, so refusing them made half of `conf/` unloadable.
-            ("general", "server_mode") => {} // discard; see above
-            ("network", "peer_ip") => {}     // discard; see above
-            ("network", "peer_port") => {}   // discard; see above
-            ("network", "server_address") => self.server_address = string(),
-            ("network", "postgres_port") => self.postgres_port = integer()? as u16,
-            ("network", "postgres_autocommit_writes") => {
-                self.postgres_autocommit_writes = boolean()?
-            }
-            ("network", "http_port") => self.http_port = integer()? as u16,
-            ("network", "client_port") => self.client_port = integer()? as u16,
-            ("network", "connection_pool_size") => self.connection_pool_size = integer()? as u32,
-            ("network", "peer_retry_delay") => self.peer_retry_delay = integer()? as u64,
-            ("network", "peer_retry_count") => self.peer_retry_count = integer()? as u64,
-            ("network", "peer_connect_timeout") => self.peer_connect_timeout = integer()? as u64,
-            ("network", "peer_recv_timeout") => self.peer_recv_timeout = integer()? as u64,
-            ("network", "peer_send_timeout") => self.peer_send_timeout = integer()? as u64,
-            ("log", "log_filename") => self.log_filename = string(),
-            ("log", "log_dir") => self.log_dir = string(),
-            ("log", "log_to_stdout") => self.log_to_stdout = boolean()?,
-            ("log", "log_file_max_size") => self.log_file_max_size = parse_byte_size(&string())?,
-            ("log", "log_file_rotate_count") => self.log_file_rotate_count = integer()? as u32,
-            ("log", "log_level") => self.log_level = parse_log_level(&string())?,
-            ("storage", "data_dir") => self.data_dir = string(),
-            ("storage", "persistence_dir") => self.persistence_dir = string(),
-            ("storage", "catalog_dir") => self.catalog_dir = string(),
-            ("storage", "optimize_interval") => {
-                self.optimize_interval = parse_time_info(&string())?
-            }
-            ("storage", "cleanup_interval") => self.cleanup_interval = parse_time_info(&string())?,
-            ("storage", "compact_interval") => self.compact_interval = parse_time_info(&string())?,
-            ("storage", "mem_index_capacity") => {
+            // this port runs standalone only.
+            "server_mode" => {}
+            _ => return Err(SetError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn set_network(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        if self.set_network_address(key, raw)? {
+            return Ok(());
+        }
+        if self.set_network_peer(key, raw)? {
+            return Ok(());
+        }
+        Err(SetError::Unknown)
+    }
+
+    fn set_network_address(&mut self, key: &str, raw: &str) -> Result<bool, SetError> {
+        match key {
+            "server_address" => self.server_address = config_string(raw),
+            "postgres_port" => self.postgres_port = config_integer(raw)? as u16,
+            "postgres_autocommit_writes" => self.postgres_autocommit_writes = config_boolean(raw)?,
+            "http_port" => self.http_port = config_integer(raw)? as u16,
+            "client_port" => self.client_port = config_integer(raw)? as u16,
+            "connection_pool_size" => self.connection_pool_size = config_integer(raw)? as u32,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn set_network_peer(&mut self, key: &str, raw: &str) -> Result<bool, SetError> {
+        match key {
+            "peer_ip" => {}
+            "peer_port" => {}
+            "peer_retry_delay" => self.peer_retry_delay = config_integer(raw)? as u64,
+            "peer_retry_count" => self.peer_retry_count = config_integer(raw)? as u64,
+            "peer_connect_timeout" => self.peer_connect_timeout = config_integer(raw)? as u64,
+            "peer_recv_timeout" => self.peer_recv_timeout = config_integer(raw)? as u64,
+            "peer_send_timeout" => self.peer_send_timeout = config_integer(raw)? as u64,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn set_log(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        match key {
+            "log_filename" => self.log_filename = config_string(raw),
+            "log_dir" => self.log_dir = config_string(raw),
+            "log_to_stdout" => self.log_to_stdout = config_boolean(raw)?,
+            "log_file_max_size" => self.log_file_max_size = parse_byte_size(&config_string(raw))?,
+            "log_file_rotate_count" => self.log_file_rotate_count = config_integer(raw)? as u32,
+            "log_level" => self.log_level = parse_log_level(&config_string(raw))?,
+            _ => return Err(SetError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn set_storage(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        if self.set_storage_paths(key, raw)? {
+            return Ok(());
+        }
+        if self.set_storage_policy(key, raw)? {
+            return Ok(());
+        }
+        Err(SetError::Unknown)
+    }
+
+    fn set_storage_paths(&mut self, key: &str, raw: &str) -> Result<bool, SetError> {
+        match key {
+            "data_dir" => self.data_dir = config_string(raw),
+            "persistence_dir" => self.persistence_dir = config_string(raw),
+            "catalog_dir" => self.catalog_dir = config_string(raw),
+            "snapshot_dir" => self.snapshot_dir = config_string(raw),
+            "flush_dumps_mem_index" => self.flush_dumps_mem_index = config_boolean(raw)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn set_storage_policy(&mut self, key: &str, raw: &str) -> Result<bool, SetError> {
+        match key {
+            "optimize_interval" => self.optimize_interval = parse_time_info(&config_string(raw))?,
+            "cleanup_interval" => self.cleanup_interval = parse_time_info(&config_string(raw))?,
+            "compact_interval" => self.compact_interval = parse_time_info(&config_string(raw))?,
+            "mem_index_capacity" => {
                 self.mem_index_capacity = raw.parse().map_err(|_| ConfigError::InvalidConfig)?;
             }
-            ("storage", "flush_dumps_mem_index") => self.flush_dumps_mem_index = boolean()?,
-            ("storage", "snapshot_dir") => self.snapshot_dir = string(),
-            ("storage", "storage_type") => {
-                self.storage_type = match string().to_ascii_lowercase().as_str() {
+            "storage_type" => {
+                self.storage_type = match config_string(raw).to_ascii_lowercase().as_str() {
                     "local" => StorageType::Local,
                     "minio" => StorageType::Minio,
                     _ => return Err(SetError::Invalid),
                 }
             }
-            ("storage.object_storage", "url") => self.object_storage_url = string(),
-            ("storage.object_storage", "bucket_name") => self.object_storage_bucket = string(),
-            ("storage.object_storage", "access_key") => self.object_storage_access_key = string(),
-            ("storage.object_storage", "secret_key") => self.object_storage_secret_key = string(),
-            ("storage.object_storage", "enable_https") => self.object_storage_https = boolean()?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn set_object_storage(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        match key {
+            "url" => self.object_storage_url = config_string(raw),
+            "bucket_name" => self.object_storage_bucket = config_string(raw),
+            "access_key" => self.object_storage_access_key = config_string(raw),
+            "secret_key" => self.object_storage_secret_key = config_string(raw),
+            "enable_https" => self.object_storage_https = config_boolean(raw)?,
+            _ => return Err(SetError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn set_buffer(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        match key {
             // The reference's BufferManager budget. The port maps sealed blocks
             // and keeps no BufferManager, but the same number is the ceiling on
-            // the decoded HNSW chunks and the block map, so it is carried here
-            // (`main.rs` hands it to `Engine::set_buffer_budget`).
-            ("buffer", "buffer_manager_size") => {
-                let bytes = parse_byte_size(&string())?;
+            // the decoded HNSW chunks and the block map.
+            "buffer_manager_size" => {
+                let bytes = parse_byte_size(&config_string(raw))?;
                 if bytes > 0 {
                     self.buffer_manager_size = Some(bytes);
                 }
             }
-            ("buffer", "lru_num") => self.lru_num = integer()? as usize,
-            ("buffer", "temp_dir") => self.temp_dir = string(),
-            ("buffer", "result_cache") => self.result_cache = string(),
-            ("buffer", "cache_result_capacity") => self.cache_result_capacity = integer()? as u64,
-            ("wal", "wal_dir") => self.wal_dir = string(),
-            ("wal", "checkpoint_interval") => {
-                self.checkpoint_interval = parse_time_info(&string())?
+            "lru_num" => self.lru_num = config_integer(raw)? as usize,
+            "temp_dir" => self.temp_dir = config_string(raw),
+            "result_cache" => self.result_cache = config_string(raw),
+            "cache_result_capacity" => self.cache_result_capacity = config_integer(raw)? as u64,
+            _ => return Err(SetError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn set_wal(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        match key {
+            "wal_dir" => self.wal_dir = config_string(raw),
+            "checkpoint_interval" => {
+                self.checkpoint_interval = parse_time_info(&config_string(raw))?
             }
-            ("wal", "wal_compact_threshold") => {
-                self.wal_compact_threshold = parse_byte_size(&string())?
+            "wal_compact_threshold" => {
+                self.wal_compact_threshold = parse_byte_size(&config_string(raw))?
             }
             // The reference's older spelling (`flush_method_at_commit`), which
             // `configure_server` also honoured. Both names carry the same value.
-            ("wal", "flush_method_at_commit") | ("wal", "wal_flush") => {
-                let value = string();
+            "flush_method_at_commit" | "wal_flush" => {
+                let value = config_string(raw);
                 // Delegate to the one parser the engine also uses, so the
-                // accepted spellings cannot drift apart again: this list used
-                // to say `only_write | flush | append`, which both rejected
-                // `flush_per_second` and accepted two words `WalFlush::parse`
-                // did not know (they then fell through to `flush_at_once`).
+                // accepted spellings cannot drift apart again.
                 txn::WalFlush::parse(&value).map_err(|_| ConfigError::InvalidConfig)?;
                 self.wal_flush = value;
             }
-            ("resource", "resource_dir") => self.resource_dir = string(),
+            _ => return Err(SetError::Unknown),
+        }
+        Ok(())
+    }
+
+    fn set_resource(&mut self, key: &str, raw: &str) -> Result<(), SetError> {
+        match key {
+            "resource_dir" => self.resource_dir = config_string(raw),
             _ => return Err(SetError::Unknown),
         }
         Ok(())

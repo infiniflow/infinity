@@ -381,106 +381,144 @@ impl IndexDef {
 
     pub(crate) fn read_adv(r: &mut Reader<'_>) -> Result<Self> {
         let base = IndexBase::read_adv(r)?;
-        Ok(match base.index_type {
-            IndexType::Secondary => IndexDef::Secondary {
-                base,
-                cardinality: r.u8()?,
-                is_json: r.u8()? != 0,
-            },
-            IndexType::SecondaryFunctional => IndexDef::Secondary {
-                base,
-                cardinality: r.u8()?,
-                is_json: r.u8()? != 0,
-            },
-            IndexType::FullText => IndexDef::FullText {
-                base,
-                analyzer: r.string()?,
-                flag: r.u8()?,
-            },
-            IndexType::Bmp => IndexDef::Bmp {
-                base,
-                block_size: r.i64()? as u64,
-                compress_type: r.u8()? as i8,
-            },
-            IndexType::Hnsw => {
-                let metric_type = MetricType::from_i8(r.u8()? as i8)?;
-                let encode_type = HnswEncodeType::from_i8(r.i32()? as i8)?;
-                let build_type = HnswBuildType::from_i8(r.i32()? as i8)?;
-                let m = r.i64()? as u64;
-                let ef_construction = r.i64()? as u64;
-                let block_size = r.i64()? as u64;
-                // `IndexHnsw::ReadAdv` mirrors `WriteAdv`: a presence byte and,
-                // when set, the `LSGConfig` body. A frame that carries one used
-                // to fail here, which dropped the whole `CreateIndex` command
-                // on replay and left the index missing after recovery.
-                let lsg = if r.u8()? != 0 {
-                    Some(LsgConfig {
-                        sample_ratio: r.f32()?,
-                        ls_k: r.u64()? as usize,
-                        alpha: r.f32()?,
-                    })
-                } else {
-                    None
-                };
-                IndexDef::Hnsw {
-                    base,
-                    metric_type,
-                    encode_type,
-                    build_type,
-                    m,
-                    ef_construction,
-                    block_size,
-                    lsg,
-                }
-            }
-            IndexType::Emvb => IndexDef::Emvb {
-                base,
-                residual_pq_subspace_num: r.u32()?,
-                residual_pq_subspace_bits: r.u32()?,
-            },
-            IndexType::Plaid => IndexDef::Plaid {
-                base,
-                nbits: r.u32()?,
-                n_centroids: r.u32()?,
-                colbertsar_mode: r.u8()? != 0,
-            },
-            IndexType::Smve => IndexDef::Smve {
-                base,
-                width: r.u32()?,
-                topk: r.u32()?,
-            },
-            IndexType::Ivf => {
-                let metric_type = MetricType::from_i8(r.u8()? as i8)?;
-                let _padding = r.take(3)?;
-                let centroids_num_ratio = r.f32()?;
-                let min_points_per_centroid = r.u32()?;
-                let max_points_per_centroid = r.u32()?;
-                let storage_type = IvfStorageType::from_i8(r.u8()? as i8)?;
-                let plain_storage_data_type = EmbeddingDataType::from_discriminant(r.u8()? as i8);
-                let _padding = r.take(2)?;
-                let scalar_quantization_bits = r.u32()?;
-                let product_quantization_subspace_num = r.u32()?;
-                let product_quantization_subspace_bits = r.u32()?;
-                IndexDef::Ivf {
-                    base,
-                    metric_type,
-                    centroids_num_ratio,
-                    min_points_per_centroid,
-                    max_points_per_centroid,
-                    storage_type,
-                    plain_storage_data_type,
-                    scalar_quantization_bits,
-                    product_quantization_subspace_num,
-                    product_quantization_subspace_bits,
-                }
-            }
-            other => {
-                return Err(Error::Storage(format!(
-                    "index type {other:?} is not ported yet"
-                )))
-            }
-        })
+        if let Some(def) = read_primary_index_def(&base, r)? {
+            return Ok(def);
+        }
+        if let Some(def) = read_vector_index_def(&base, r)? {
+            return Ok(def);
+        }
+        Err(Error::Storage(format!(
+            "index type {:?} is not ported yet",
+            base.index_type
+        )))
     }
+}
+
+fn read_primary_index_def(base: &IndexBase, r: &mut Reader<'_>) -> Result<Option<IndexDef>> {
+    Ok(Some(match base.index_type {
+        IndexType::Secondary | IndexType::SecondaryFunctional => {
+            read_secondary_def(base.clone(), r)?
+        }
+        IndexType::FullText => read_fulltext_def(base.clone(), r)?,
+        IndexType::Bmp => read_bmp_def(base.clone(), r)?,
+        IndexType::Plaid => read_plaid_def(base.clone(), r)?,
+        _ => return Ok(None),
+    }))
+}
+
+fn read_vector_index_def(base: &IndexBase, r: &mut Reader<'_>) -> Result<Option<IndexDef>> {
+    Ok(Some(match base.index_type {
+        IndexType::Hnsw => read_hnsw_def(base.clone(), r)?,
+        IndexType::Emvb => read_emvb_def(base.clone(), r)?,
+        IndexType::Smve => read_smve_def(base.clone(), r)?,
+        IndexType::Ivf => read_ivf_def(base.clone(), r)?,
+        _ => return Ok(None),
+    }))
+}
+
+fn read_secondary_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Secondary {
+        base,
+        cardinality: r.u8()?,
+        is_json: r.u8()? != 0,
+    })
+}
+
+fn read_fulltext_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::FullText {
+        base,
+        analyzer: r.string()?,
+        flag: r.u8()?,
+    })
+}
+
+fn read_bmp_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Bmp {
+        base,
+        block_size: r.i64()? as u64,
+        compress_type: r.u8()? as i8,
+    })
+}
+
+fn read_hnsw_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let metric_type = MetricType::from_i8(r.u8()? as i8)?;
+    let encode_type = HnswEncodeType::from_i8(r.i32()? as i8)?;
+    let build_type = HnswBuildType::from_i8(r.i32()? as i8)?;
+    let m = r.i64()? as u64;
+    let ef_construction = r.i64()? as u64;
+    let block_size = r.i64()? as u64;
+    // `IndexHnsw::ReadAdv` mirrors `WriteAdv`: a presence byte and, when set,
+    // the `LSGConfig` body.
+    let lsg = if r.u8()? != 0 {
+        Some(LsgConfig {
+            sample_ratio: r.f32()?,
+            ls_k: r.u64()? as usize,
+            alpha: r.f32()?,
+        })
+    } else {
+        None
+    };
+    Ok(IndexDef::Hnsw {
+        base,
+        metric_type,
+        encode_type,
+        build_type,
+        m,
+        ef_construction,
+        block_size,
+        lsg,
+    })
+}
+
+fn read_emvb_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Emvb {
+        base,
+        residual_pq_subspace_num: r.u32()?,
+        residual_pq_subspace_bits: r.u32()?,
+    })
+}
+
+fn read_plaid_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Plaid {
+        base,
+        nbits: r.u32()?,
+        n_centroids: r.u32()?,
+        colbertsar_mode: r.u8()? != 0,
+    })
+}
+
+fn read_smve_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Smve {
+        base,
+        width: r.u32()?,
+        topk: r.u32()?,
+    })
+}
+
+fn read_ivf_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let metric_type = MetricType::from_i8(r.u8()? as i8)?;
+    let _padding = r.take(3)?;
+    let centroids_num_ratio = r.f32()?;
+    let min_points_per_centroid = r.u32()?;
+    let max_points_per_centroid = r.u32()?;
+    let storage_type = IvfStorageType::from_i8(r.u8()? as i8)?;
+    let plain_storage_data_type = EmbeddingDataType::from_discriminant(r.u8()? as i8);
+    let _padding = r.take(2)?;
+    let scalar_quantization_bits = r.u32()?;
+    let product_quantization_subspace_num = r.u32()?;
+    let product_quantization_subspace_bits = r.u32()?;
+    Ok(IndexDef::Ivf {
+        base,
+        metric_type,
+        centroids_num_ratio,
+        min_points_per_centroid,
+        max_points_per_centroid,
+        storage_type,
+        plain_storage_data_type,
+        scalar_quantization_bits,
+        product_quantization_subspace_num,
+        product_quantization_subspace_bits,
+    })
 }
 
 #[cfg(test)]
