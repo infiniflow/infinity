@@ -1171,6 +1171,464 @@ fn run_stream_loop(
     Ok(scored)
 }
 
+struct FusionNormalizeStats {
+    min: Vec<f64>,
+    max: Vec<f64>,
+    l2: Vec<f64>,
+}
+
+fn fusion_chain(s: &SearchClause) -> Result<Vec<(String, String)>> {
+    let chain: Vec<(String, String)> = if !s.fusions.is_empty() {
+        s.fusions.clone()
+    } else if let Some(name) = &s.fusion {
+        vec![(name.clone(), s.fusion_params.clone().unwrap_or_default())]
+    } else {
+        vec![(String::new(), String::new())]
+    };
+    // Mirrors C++ PhysicalFusion::ExecuteNotFirstOp: after a fusion only
+    // `match_tensor` is accepted, and it consumes the previous fusion's output.
+    for (m, _) in chain.iter().skip(1) {
+        if !m.trim().eq_ignore_ascii_case("match_tensor") {
+            return Err(Error::Invalid(format!(
+                "FUSION('{m}') cannot follow another FUSION; only FUSION('match_tensor', ...) is supported after a fusion"
+            )));
+        }
+    }
+    Ok(chain)
+}
+
+fn fusion_tensor_candidates(
+    children: &[Vec<Vec<Value>>],
+    min_heap: &[bool],
+    columns: &[String],
+    out_positions: &[usize],
+    stage_idx: usize,
+    previous: Vec<(i64, f64, Vec<Value>)>,
+    opt: &impl Fn(&str) -> Option<String>,
+) -> Vec<(i64, f64, Vec<Value>)> {
+    if stage_idx > 0 {
+        // Previous stage's output is already unique and ordered by its score.
+        return previous;
+    }
+    let mut candidates: Vec<(i64, f64, Vec<Value>)> = Vec::new();
+    let mut seen: HashMap<i64, usize> = HashMap::new();
+    if children.len() == 1 {
+        for r in &children[0] {
+            let Some(Value::Int(id)) = r.last() else {
+                continue;
+            };
+            if seen.contains_key(id) {
+                continue;
+            }
+            // `match_is_min_heap` is true for similarities and false for
+            // distances (L2/Hamming). Budget selection sorts and applies alpha
+            // on maximize scores, so convert distance `d` to `-d`.
+            let raw = row_score(r);
+            let coarse = if min_heap[0] { raw } else { -raw };
+            let values = Engine::fusion_make_values(r, out_positions, columns, *id, raw, raw, -raw);
+            seen.insert(*id, candidates.len());
+            candidates.push((*id, coarse, values));
+        }
+        return candidates;
+    }
+    // Multi-branch first stage: scores have different scales (BM25 vs IP).
+    // Plain mode ignores coarse scores; budget mode ranks candidates by RRF.
+    let rank_constant: f64 = opt("rank_constant")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v >= 1.0)
+        .unwrap_or(60.0);
+    let mut coarse: HashMap<i64, f64> = HashMap::new();
+    for rows in children {
+        for (rank, r) in rows.iter().enumerate() {
+            let Some(Value::Int(id)) = r.last() else {
+                continue;
+            };
+            let contribution = 1.0 / (rank_constant + (rank as f64) + 1.0);
+            *coarse.entry(*id).or_insert(0.0) += contribution;
+            if !seen.contains_key(id) {
+                let values = Engine::fusion_make_values(
+                    r,
+                    out_positions,
+                    columns,
+                    *id,
+                    contribution,
+                    contribution,
+                    -contribution,
+                );
+                seen.insert(*id, candidates.len());
+                candidates.push((*id, 0.0, values));
+            }
+        }
+    }
+    for c in &mut candidates {
+        c.1 = coarse.get(&c.0).copied().unwrap_or(0.0);
+    }
+    candidates
+}
+
+fn collect_fusion_scores(
+    children: &[Vec<Vec<Value>>],
+    out_positions: &[usize],
+    columns: &[String],
+    num_children: usize,
+    method: &str,
+) -> (
+    HashMap<i64, Vec<f64>>,
+    HashMap<i64, Vec<bool>>,
+    HashMap<i64, Vec<Value>>,
+    Vec<i64>,
+) {
+    let mut scores: HashMap<i64, Vec<f64>> = HashMap::new();
+    let mut masks: HashMap<i64, Vec<bool>> = HashMap::new();
+    let mut values_map: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut order: Vec<i64> = Vec::new();
+    for (ci, rows) in children.iter().enumerate() {
+        for (rank, row) in rows.iter().enumerate() {
+            let Some(Value::Int(id)) = row.last() else {
+                continue;
+            };
+            if !scores.contains_key(id) {
+                scores.insert(*id, vec![0.0; num_children]);
+                masks.insert(*id, vec![false; num_children]);
+                let idx = *id;
+                let values = Engine::fusion_make_values(
+                    row,
+                    out_positions,
+                    columns,
+                    idx,
+                    row_score(row),
+                    row_score(row),
+                    -row_score(row),
+                );
+                values_map.insert(*id, values);
+                order.push(*id);
+            }
+            scores.get_mut(id).unwrap()[ci] = if method == "rrf" {
+                (rank + 1) as f64
+            } else {
+                row_score(row)
+            };
+            masks.get_mut(id).unwrap()[ci] = true;
+        }
+    }
+    (scores, masks, values_map, order)
+}
+
+fn fusion_rank_constant(opt: &impl Fn(&str) -> Option<String>) -> f64 {
+    opt("rank_constant")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|n| *n >= 1.0)
+        .unwrap_or(60.0)
+}
+
+fn fuse_rrf_scores(
+    order: &[i64],
+    scores: &HashMap<i64, Vec<f64>>,
+    masks: &HashMap<i64, Vec<bool>>,
+    values_map: &HashMap<i64, Vec<Value>>,
+    columns: &[String],
+    rank_constant: f64,
+) -> Vec<(i64, f64, Vec<Value>)> {
+    let mut fused: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(order.len());
+    for id in order {
+        let s = scores
+            .get(id)
+            .map(|sc| {
+                sc.iter()
+                    .enumerate()
+                    .filter(|(ci, r)| masks.get(id).is_some_and(|m| m[*ci]) && **r >= 1.0)
+                    .map(|(_, r)| 1.0 / (rank_constant + *r))
+                    .sum::<f64>()
+            })
+            .unwrap_or(0.0);
+        let mut values = values_map.get(id).cloned().unwrap_or_default();
+        set_fusion_score(&mut values, columns, s, s, -s);
+        fused.push((*id, s, values));
+    }
+    fused
+}
+
+fn fusion_normalize_stats(
+    children: &[Vec<Vec<Value>>],
+    num_children: usize,
+) -> FusionNormalizeStats {
+    let mut min = vec![f64::INFINITY; num_children];
+    let mut max = vec![f64::NEG_INFINITY; num_children];
+    let mut l2 = vec![0.0f64; num_children];
+    for (ci, rows) in children.iter().enumerate() {
+        for row in rows {
+            let s = row_score(row);
+            min[ci] = min[ci].min(s);
+            max[ci] = max[ci].max(s);
+            l2[ci] += s * s;
+        }
+    }
+    FusionNormalizeStats { min, max, l2 }
+}
+
+fn normalize_fusion_score(s: f64, normalize: &str, min: f64, max: f64, l2: f64) -> f64 {
+    match normalize {
+        "atan" => s.atan() / std::f64::consts::PI + 0.5,
+        "minmax" => {
+            if max != min {
+                (s - min) / (max - min)
+            } else {
+                0.0
+            }
+        }
+        "l2" | "l2_norm" => {
+            let norm = l2.sqrt();
+            if norm > 0.0 {
+                s / norm
+            } else {
+                s
+            }
+        }
+        _ => s,
+    }
+}
+
+fn orient_fusion_score(s: f64, min_heap: bool, normalize: &str) -> f64 {
+    if min_heap {
+        s
+    } else if normalize == "none" {
+        -s
+    } else {
+        1.0 - s
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weighted_fusion_for_id(
+    id: i64,
+    scores: &HashMap<i64, Vec<f64>>,
+    masks: &HashMap<i64, Vec<bool>>,
+    weights: &[f64],
+    normalize: &str,
+    stats: &FusionNormalizeStats,
+    min_heap: &[bool],
+    num_children: usize,
+    method: &str,
+) -> f64 {
+    let mut fusion = if method == "max" {
+        f64::NEG_INFINITY
+    } else {
+        0.0
+    };
+    let Some(sc) = scores.get(&id) else {
+        return fusion;
+    };
+    let Some(mk) = masks.get(&id) else {
+        return fusion;
+    };
+    for ci in 0..num_children {
+        if !mk[ci] {
+            continue;
+        }
+        let s = normalize_fusion_score(
+            sc[ci],
+            normalize,
+            stats.min[ci],
+            stats.max[ci],
+            stats.l2[ci],
+        );
+        let s = orient_fusion_score(s, min_heap[ci], normalize);
+        if method == "max" {
+            fusion = fusion.max(s);
+        } else {
+            fusion += weights[ci] * s;
+        }
+    }
+    fusion
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_weighted_scores(
+    order: &[i64],
+    children: &[Vec<Vec<Value>>],
+    scores: &HashMap<i64, Vec<f64>>,
+    masks: &HashMap<i64, Vec<bool>>,
+    values_map: &HashMap<i64, Vec<Value>>,
+    columns: &[String],
+    min_heap: &[bool],
+    num_children: usize,
+    method: &str,
+    opt: &impl Fn(&str) -> Option<String>,
+) -> Vec<(i64, f64, Vec<Value>)> {
+    let supplied = opt("weights");
+    let mut weights: Vec<f64> = supplied
+        .as_ref()
+        .map(|w| {
+            w.split(',')
+                .filter_map(|x| x.trim().parse::<f64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    weights.resize(num_children, 1.0);
+    let normalize = opt("normalize")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_else(|| "minmax".into());
+    let stats = fusion_normalize_stats(children, num_children);
+    let mut fused: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(order.len());
+    for id in order {
+        let fusion = weighted_fusion_for_id(
+            *id,
+            scores,
+            masks,
+            &weights,
+            &normalize,
+            &stats,
+            min_heap,
+            num_children,
+            method,
+        );
+        let mut values = values_map.get(id).cloned().unwrap_or_default();
+        set_fusion_score(&mut values, columns, fusion, fusion, -fusion);
+        fused.push((*id, fusion, values));
+    }
+    fused
+}
+
+struct TensorStageOptions {
+    column: String,
+    search_tensor: String,
+    data_type: String,
+    topn: usize,
+    budget_rerank: bool,
+    k_candidates: Option<usize>,
+    alpha: f64,
+    beta: usize,
+}
+
+struct TensorColumnSpec {
+    col_idx: usize,
+    dims: Option<usize>,
+    col_elem: ElemType,
+    qry_elem: ElemType,
+    tensor_array: bool,
+    q_f64: Vec<Vec<f64>>,
+}
+
+fn parse_tensor_stage_options(opt: &impl Fn(&str) -> Option<String>) -> Result<TensorStageOptions> {
+    if let Some(raw_method) = opt("match_method") {
+        let method = raw_method.trim().to_ascii_lowercase();
+        if !method.is_empty() && method != "maxsim" && method != "max_sim" {
+            return Err(Error::Invalid(
+                "Fusion MatchTensor match_method option is invalid.".into(),
+            ));
+        }
+    }
+    let column = opt("column_name").unwrap_or_default();
+    let search_tensor = opt("search_tensor").unwrap_or_default();
+    let data_type = opt("tensor_data_type").unwrap_or_else(|| "float".into());
+    let topn: usize = opt("topn")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(10);
+    let budget_rerank = match opt("budget_rerank") {
+        None => false,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "invalid budget_rerank value '{other}', expected true or false"
+                )));
+            }
+        },
+    };
+    let k_candidates = opt("k_candidates").and_then(|v| v.parse::<usize>().ok());
+    let alpha = opt("alpha")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.2);
+    let beta = opt("beta")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| topn.max(32));
+    Ok(TensorStageOptions {
+        column,
+        search_tensor,
+        data_type,
+        topn,
+        budget_rerank,
+        k_candidates,
+        alpha,
+        beta,
+    })
+}
+
+fn reserve_tensor_query_memory(text: &str, dims: Option<usize>) -> Result<()> {
+    if !materialization::active() {
+        return Ok(());
+    }
+    let text = text.trim();
+    let values = text
+        .split([',', '[', ']', ' ', '\t', '\n'])
+        .filter(|part| !part.is_empty())
+        .count();
+    materialization::reserve_elements::<(f64, Vec<f64>)>(values)?;
+    if dims.is_some_and(|dim| dim > 0) && text.starts_with('[') && !text.starts_with("[[") {
+        struct TextLength(usize);
+        impl std::fmt::Write for TextLength {
+            fn write_str(&mut self, part: &str) -> std::fmt::Result {
+                self.0 = self.0.saturating_add(part.len());
+                Ok(())
+            }
+        }
+        use std::fmt::Write;
+        let mut rendered = TextLength(2);
+        for value in text[1..]
+            .trim_end_matches(']')
+            .split(',')
+            .filter_map(|value| value.trim().parse::<f64>().ok())
+        {
+            write!(rendered, "[{value}],").expect("counting a string cannot fail");
+        }
+        materialization::reserve(rendered.0.saturating_mul(4))?;
+        materialization::reserve_elements::<(String, String, f64)>(values)?;
+    } else {
+        materialization::reserve_elements::<u8>(text.len())?;
+    }
+    Ok(())
+}
+
+fn dedup_tensor_candidates(
+    candidates: Vec<(i64, f64, Vec<Value>)>,
+) -> Result<Vec<(i64, f64, Vec<Value>)>> {
+    // Deduplicate by row id, keeping the first occurrence's values and coarse score.
+    let mut seen: std::collections::HashSet<i64> = Default::default();
+    let mut uniq: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(candidates.len());
+    materialization::reserve_elements::<(i64, f64, Vec<Value>)>(candidates.len())?;
+    for item in candidates {
+        if seen.insert(item.0) {
+            uniq.push(item);
+        }
+    }
+    Ok(uniq)
+}
+
+fn sort_tensor_scored(scored: &mut [(i64, f64)]) {
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+}
+
+fn build_tensor_stage_out(
+    scored: Vec<(i64, f64)>,
+    values_by_id: &HashMap<i64, Vec<Value>>,
+    columns: &[String],
+) -> Vec<(i64, f64, Vec<Value>)> {
+    let mut out = Vec::with_capacity(scored.len());
+    for (id, sc) in scored {
+        if let Some(mut values) = values_by_id.get(&id).cloned() {
+            set_fusion_score(&mut values, columns, sc, sc, -sc);
+            out.push((id, sc, values));
+        }
+    }
+    out
+}
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -11542,345 +12000,401 @@ impl Engine {
             })?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let Some(ty) = col_type else {
-            // A functional-index target must be a call to a known scalar.
-            // A plain arithmetic target (`c1 + 5`) is a valid functional index;
-            // only a call `fn(...)` has to name a known scalar.
-            let fname = column
-                .split('(')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if !column.contains('(') {
-                return Ok(());
-            }
-            const KNOWN: &[&str] = &[
-                "abs",
-                "ceil",
-                "char_length",
-                "character_length",
-                "datepart",
-                "day",
-                "exp",
-                "floor",
-                "length",
-                "ln",
-                "log",
-                "log10",
-                "log2",
-                "lower",
-                "ltrim",
-                "md5",
-                "month",
-                "pow",
-                "power",
-                "reverse",
-                "round",
-                "rtrim",
-                "sqrt",
-                "substr",
-                "substring",
-                "trim",
-                "trunc",
-                "upper",
-                "year",
-            ];
-            if !KNOWN.contains(&fname.as_str()) {
-                return Err(Error::Invalid(format!(
-                    "invalid function '{fname}' in an index expression"
-                )));
-            }
-            return Ok(());
+            return self.validate_functional_target(column);
         };
         let ty = ty.to_ascii_uppercase();
+        self.validate_index_for_type(column, index_type, &ty, opts)
+    }
+
+    fn validate_functional_target(&self, column: &str) -> Result<()> {
+        // A functional-index target must be a call to a known scalar.
+        // A plain arithmetic target (`c1 + 5`) is a valid functional index;
+        // only a call `fn(...)` has to name a known scalar.
+        const KNOWN: &[&str] = &[
+            "abs",
+            "ceil",
+            "char_length",
+            "character_length",
+            "datepart",
+            "day",
+            "exp",
+            "floor",
+            "length",
+            "ln",
+            "log",
+            "log10",
+            "log2",
+            "lower",
+            "ltrim",
+            "md5",
+            "month",
+            "pow",
+            "power",
+            "reverse",
+            "round",
+            "rtrim",
+            "sqrt",
+            "substr",
+            "substring",
+            "trim",
+            "trunc",
+            "upper",
+            "year",
+        ];
+        if !column.contains('(') {
+            return Ok(());
+        }
+        let fname = column
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !KNOWN.contains(&fname.as_str()) {
+            return Err(Error::Invalid(format!(
+                "invalid function '{fname}' in an index expression"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_index_for_type(
+        &self,
+        column: &str,
+        index_type: &str,
+        ty: &str,
+        opts: &[(String, String)],
+    ) -> Result<()> {
         match index_type.to_ascii_uppercase().as_str() {
-            "" => {}
-            "BMP" => {
-                if !is_sparse_type(&ty) {
-                    return Err(Error::Invalid(format!(
-                        "BMP index requires a sparse column, got '{ty}'"
-                    )));
-                }
-                for (k, v) in opts {
-                    match k.as_str() {
-                        "BLOCK_SIZE" => {
-                            let n: i64 = v.parse().unwrap_or(-1);
-                            if !(1..=256).contains(&n) {
-                                return Err(Error::Invalid(format!(
-                                    "block_size {v} is out of range 1..=256"
-                                )));
-                            }
-                        }
-                        "COMPRESS_TYPE" => {
-                            let v = v.to_ascii_uppercase();
-                            if v != "COMPRESS" && v != "RAWW" {
-                                return Err(Error::Invalid(format!(
-                                    "unsupported compress_type '{v}'"
-                                )));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "HNSW" => {
-                if !is_embedding_type(&ty) && !is_tensor_type(&ty) {
-                    return Err(Error::Invalid(format!(
-                        "{index_type} index requires a vector column, got '{ty}'"
-                    )));
-                }
-                // LVQ encoding is unsupported for integer element types
-                let int_elem = matches!(
-                    tensor_elem_type(&ty),
-                    ElemType::Int8
-                        | ElemType::UInt8
-                        | ElemType::Int16
-                        | ElemType::Int32
-                        | ElemType::Int64
-                );
-                let bit_elem = tensor_elem_type(&ty) == ElemType::Bit;
-                for (k, v) in opts {
-                    if !matches!(
-                        k.as_str(),
-                        "M" | "EF_CONSTRUCTION"
-                            | "METRIC"
-                            | "ENCODE"
-                            | "BUILD_TYPE"
-                            | "LSG_CONFIG"
-                            | "BLOCK_SIZE"
-                    ) {
-                        return Err(Error::Invalid(format!(
-                            "invalid index parameter: unsupported HNSW option '{k}'"
-                        )));
-                    }
-                    if k == "ENCODE" && v.eq_ignore_ascii_case("lvq") && int_elem {
-                        return Err(Error::Invalid(
-                            "LVQ encoding is not supported for integer embeddings".into(),
-                        ));
-                    }
-                    // `hamming` is only defined on bit vectors.
-                    if k == "METRIC" && v.eq_ignore_ascii_case("hamming") && !bit_elem {
-                        return Err(Error::Invalid(format!(
-                            "invalid index parameter: metric 'hamming' requires a bit embedding, got '{ty}'"
-                        )));
-                    }
-                }
-            }
-            "SPANN" => {
-                if !is_embedding_type(&ty) && !is_tensor_type(&ty) {
-                    return Err(Error::Invalid(format!(
-                        "{index_type} index requires a vector column, got '{ty}'"
-                    )));
-                }
-                for (k, _) in opts {
-                    if !crate::spann_mem::OPTION_KEYS
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(k))
-                    {
-                        return Err(Error::Invalid(format!(
-                            "invalid index parameter: unsupported SPANN option '{k}'"
-                        )));
-                    }
-                }
-                // The builder owns the value checks (ranges, metric spellings,
-                // encode names), so the DDL and the build agree by construction.
-                crate::spann_mem::options_from(opts)?;
-            }
-            "PLAID" => {
-                if !is_embedding_type(&ty) && !is_tensor_type(&ty) {
-                    return Err(Error::Invalid(format!(
-                        "{index_type} index requires a vector column, got '{ty}'"
-                    )));
-                }
-                // `IndexPLAID::Make` (`index_plaid_impl.cpp:68-105`): the mode
-                // flag takes `true`/`1`/`false`/`0` and nothing else, and a
-                // ColBERTSaR index stores no residual, so its `nbits` is not
-                // validated (it is unused).
-                let mut colbertsar = false;
-                for (k, v) in opts {
-                    // `IndexPLAID::Make` rejects any parameter it does not know.
-                    if !matches!(
-                        k.to_ascii_uppercase().as_str(),
-                        "NBITS" | "N_CENTROIDS" | "CENTROIDS" | "COLBERTSAR_MODE"
-                    ) {
-                        return Err(Error::Invalid(format!("Invalid index parameter type: {k}")));
-                    }
-                    if k.eq_ignore_ascii_case("COLBERTSAR_MODE") {
-                        match v.trim().to_ascii_lowercase().as_str() {
-                            "true" | "1" => colbertsar = true,
-                            "false" | "0" => colbertsar = false,
-                            _ => {
-                                return Err(Error::Invalid(
-                                    "colbertsar_mode must be 'true' or 'false'".into(),
-                                ))
-                            }
-                        }
-                    }
-                }
-                if !colbertsar {
-                    for (k, v) in opts {
-                        if k.eq_ignore_ascii_case("NBITS") {
-                            let n: i64 = v.parse().unwrap_or(0);
-                            if n != 2 && n != 4 {
-                                return Err(Error::Invalid(format!("nbits {n} must be 2 or 4")));
-                            }
-                        }
-                    }
-                }
-            }
+            "" => Ok(()),
+            "BMP" => self.validate_bmp_index(ty, opts),
+            "HNSW" => self.validate_hnsw_index(ty, opts),
+            "SPANN" => self.validate_spann_index(ty, opts),
+            "PLAID" => self.validate_plaid_index(ty, opts),
             "IVF" | "FLAT" | "EMVB" => {
-                if !is_embedding_type(&ty) && !is_tensor_type(&ty) {
-                    return Err(Error::Invalid(format!(
-                        "{index_type} index requires a vector column, got '{ty}'"
-                    )));
-                }
-                if index_type.eq_ignore_ascii_case("EMVB") {
-                    // `IndexEMVB::ValidateColumnDataType` + `GetEMVBOPQ`:
-                    // tensor-of-float only, both PQ options required, and the
-                    // subspace count has to divide the dimension
-                    // (`index_emvb_impl.cpp:36-53`, `product_quantizer_impl.cpp:447`).
-                    if !ty.starts_with("TENSOR") || tensor_elem_type(&ty) != ElemType::Float32 {
-                        return Err(Error::Invalid(format!(
-                            "Attempt to create index on column: {column}, data type: {ty}."
-                        )));
-                    }
-                    // `IndexEMVB::Make` checks the parameter *names* and their
-                    // value sets only; the "dimension must divide the subspace
-                    // count" test lives in `GetEMVBOPQ` (the PQ constructor,
-                    // i.e. index-build time), so a DDL like
-                    // `TENSOR(FLOAT,4) … pq_subspace_num = 8` is accepted by the
-                    // reference and only blows up when the index is built.
-                    let mut subspaces = None;
-                    let mut bits = None;
-                    for (k, v) in opts {
-                        if k.eq_ignore_ascii_case("pq_subspace_num") {
-                            let n: usize = v.trim().parse().unwrap_or(0);
-                            if !matches!(n, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128) {
-                                return Err(Error::Invalid(
-                                    "Invalid index parameter type: pq_subspace_num".into(),
-                                ));
-                            }
-                            subspaces = Some(n);
-                        } else if k.eq_ignore_ascii_case("pq_subspace_bits") {
-                            let n: u32 = v.trim().parse().unwrap_or(0);
-                            if n != 8 && n != 16 {
-                                return Err(Error::Invalid(
-                                    "Invalid index parameter type: pq_subspace_bits".into(),
-                                ));
-                            }
-                            bits = Some(n);
-                        } else {
-                            return Err(Error::Invalid(format!(
-                                "Invalid index parameter type: {k}"
-                            )));
-                        }
-                    }
-                    // The reference defaults both to 0 and then rejects them
-                    // (`0` is not in either acceptable set), so the two options
-                    // are effectively mandatory.
-                    if subspaces.is_none() {
-                        return Err(Error::Invalid(
-                            "Invalid index parameter type: pq_subspace_num".into(),
-                        ));
-                    }
-                    if bits.is_none() {
-                        return Err(Error::Invalid(
-                            "Invalid index parameter type: pq_subspace_bits".into(),
-                        ));
-                    }
-                }
-                if index_type.eq_ignore_ascii_case("IVF") {
-                    // C++ `IndexIVF::Make`: `metric` is mandatory and the
-                    // storage option decides which quantization parameters are
-                    // required. Reject what the reference rejects.
-                    let lowered: Vec<(String, String)> = opts
-                        .iter()
-                        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                        .collect();
-                    let params: Vec<(&str, &str)> = lowered
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str()))
-                        .collect();
-                    index::ivf_def::IndexIvf::make(
-                        column,
-                        "",
-                        "",
-                        vec![column.to_string()],
-                        &params,
-                    )
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                self.validate_vector_family_index(index_type, column, ty, opts)
+            }
+            "SECONDARY" | "SECONDARYFUNCTIONAL" => self.validate_secondary_index(ty, opts),
+            "FULLTEXT" => self.validate_fulltext_index(ty, opts),
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_bmp_index(&self, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        if !is_sparse_type(ty) {
+            return Err(Error::Invalid(format!(
+                "BMP index requires a sparse column, got '{ty}'"
+            )));
+        }
+        for (k, v) in opts {
+            match k.as_str() {
+                "BLOCK_SIZE" => self.validate_bmp_block_size(v)?,
+                "COMPRESS_TYPE" => self.validate_bmp_compress_type(v)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_bmp_block_size(&self, v: &str) -> Result<()> {
+        let n: i64 = v.parse().unwrap_or(-1);
+        if !(1..=256).contains(&n) {
+            return Err(Error::Invalid(format!(
+                "block_size {v} is out of range 1..=256"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_bmp_compress_type(&self, v: &str) -> Result<()> {
+        let v = v.to_ascii_uppercase();
+        if v != "COMPRESS" && v != "RAWW" {
+            return Err(Error::Invalid(format!("unsupported compress_type '{v}'")));
+        }
+        Ok(())
+    }
+
+    fn validate_hnsw_index(&self, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        if !is_embedding_type(ty) && !is_tensor_type(ty) {
+            return Err(Error::Invalid(format!(
+                "HNSW index requires a vector column, got '{ty}'"
+            )));
+        }
+        // LVQ encoding is unsupported for integer element types
+        let int_elem = matches!(
+            tensor_elem_type(ty),
+            ElemType::Int8 | ElemType::UInt8 | ElemType::Int16 | ElemType::Int32 | ElemType::Int64
+        );
+        let bit_elem = tensor_elem_type(ty) == ElemType::Bit;
+        for (k, v) in opts {
+            self.validate_hnsw_option(k, v, ty, int_elem, bit_elem)?;
+        }
+        Ok(())
+    }
+
+    fn validate_hnsw_option(
+        &self,
+        k: &str,
+        v: &str,
+        ty: &str,
+        int_elem: bool,
+        bit_elem: bool,
+    ) -> Result<()> {
+        if !matches!(
+            k,
+            "M" | "EF_CONSTRUCTION"
+                | "METRIC"
+                | "ENCODE"
+                | "BUILD_TYPE"
+                | "LSG_CONFIG"
+                | "BLOCK_SIZE"
+        ) {
+            return Err(Error::Invalid(format!(
+                "invalid index parameter: unsupported HNSW option '{k}'"
+            )));
+        }
+        if k == "ENCODE" && v.eq_ignore_ascii_case("lvq") && int_elem {
+            return Err(Error::Invalid(
+                "LVQ encoding is not supported for integer embeddings".into(),
+            ));
+        }
+        // `hamming` is only defined on bit vectors.
+        if k == "METRIC" && v.eq_ignore_ascii_case("hamming") && !bit_elem {
+            return Err(Error::Invalid(format!(
+                "invalid index parameter: metric 'hamming' requires a bit embedding, got '{ty}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_spann_index(&self, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        if !is_embedding_type(ty) && !is_tensor_type(ty) {
+            return Err(Error::Invalid(format!(
+                "SPANN index requires a vector column, got '{ty}'"
+            )));
+        }
+        for (k, _) in opts {
+            if !crate::spann_mem::OPTION_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(k))
+            {
+                return Err(Error::Invalid(format!(
+                    "invalid index parameter: unsupported SPANN option '{k}'"
+                )));
+            }
+        }
+        // The builder owns the value checks (ranges, metric spellings, encode
+        // names), so the DDL and the build agree by construction.
+        crate::spann_mem::options_from(opts)?;
+        Ok(())
+    }
+
+    fn validate_plaid_index(&self, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        if !is_embedding_type(ty) && !is_tensor_type(ty) {
+            return Err(Error::Invalid(format!(
+                "PLAID index requires a vector column, got '{ty}'"
+            )));
+        }
+        // `IndexPLAID::Make`: the mode flag takes `true`/`1`/`false`/`0` and
+        // nothing else, and a ColBERTSaR index stores no residual, so its `nbits`
+        // is not validated (it is unused).
+        let mut colbertsar = false;
+        for (k, v) in opts {
+            // `IndexPLAID::Make` rejects any parameter it does not know.
+            if !matches!(
+                k.to_ascii_uppercase().as_str(),
+                "NBITS" | "N_CENTROIDS" | "CENTROIDS" | "COLBERTSAR_MODE"
+            ) {
+                return Err(Error::Invalid(format!("Invalid index parameter type: {k}")));
+            }
+            if k.eq_ignore_ascii_case("COLBERTSAR_MODE") {
+                colbertsar = self.parse_colbertsar_mode(v)?;
+            }
+        }
+        if !colbertsar {
+            for (k, v) in opts {
+                if k.eq_ignore_ascii_case("NBITS") {
+                    self.validate_plaid_nbits(v)?;
                 }
             }
-            "SECONDARY" | "SECONDARYFUNCTIONAL" => {
-                // `DataType::CanBuildSecondaryIndex` (`data_type.h:99`) narrowed
-                // to what the factories actually instantiate
-                // (`secondary_index_data_impl.cpp:808-902`): every other type
-                // - ARRAY, BLOB, UUID, FLOAT16, DECIMAL - has no ordered key and
-                // the reference fails the index definition.
-                const SECONDARY_TYPES: [&str; 13] = [
-                    "BOOL",
-                    "TINYINT",
-                    "SMALLINT",
-                    "INT",
-                    "BIGINT",
-                    "FLOAT",
-                    "DOUBLE",
-                    "DATE",
-                    "TIME",
-                    "DATETIME",
-                    "TIMESTAMP",
-                    "VARCHAR",
-                    "JSON",
-                ];
-                if !SECONDARY_TYPES.iter().any(|t| ty.starts_with(t)) {
-                    return Err(Error::Invalid(format!(
-                        "Cannot build secondary index on data type: {ty}"
-                    )));
+        }
+        Ok(())
+    }
+
+    fn parse_colbertsar_mode(&self, v: &str) -> Result<bool> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(Error::Invalid(
+                "colbertsar_mode must be 'true' or 'false'".into(),
+            )),
+        }
+    }
+
+    fn validate_plaid_nbits(&self, v: &str) -> Result<()> {
+        let n: i64 = v.parse().unwrap_or(0);
+        if n != 2 && n != 4 {
+            return Err(Error::Invalid(format!("nbits {n} must be 2 or 4")));
+        }
+        Ok(())
+    }
+
+    fn validate_vector_family_index(
+        &self,
+        index_type: &str,
+        column: &str,
+        ty: &str,
+        opts: &[(String, String)],
+    ) -> Result<()> {
+        if !is_embedding_type(ty) && !is_tensor_type(ty) {
+            return Err(Error::Invalid(format!(
+                "{index_type} index requires a vector column, got '{ty}'"
+            )));
+        }
+        if index_type.eq_ignore_ascii_case("EMVB") {
+            self.validate_emvb_index(column, ty, opts)?;
+        }
+        if index_type.eq_ignore_ascii_case("IVF") {
+            self.validate_ivf_index(column, opts)?;
+        }
+        Ok(())
+    }
+
+    fn validate_emvb_index(&self, column: &str, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        // `IndexEMVB::ValidateColumnDataType` + `GetEMVBOPQ`: tensor-of-float
+        // only, both PQ options required, and the subspace count has to divide
+        // the dimension (`index_emvb_impl.cpp:36-53`,
+        // `product_quantizer_impl.cpp:447`).
+        if !ty.starts_with("TENSOR") || tensor_elem_type(ty) != ElemType::Float32 {
+            return Err(Error::Invalid(format!(
+                "Attempt to create index on column: {column}, data type: {ty}."
+            )));
+        }
+        // `IndexEMVB::Make` checks the parameter *names* and their value sets
+        // only; the "dimension must divide the subspace count" test lives in
+        // `GetEMVBOPQ` (the PQ constructor, i.e. index-build time).
+        let mut subspaces = None;
+        let mut bits = None;
+        for (k, v) in opts {
+            if k.eq_ignore_ascii_case("pq_subspace_num") {
+                let n: usize = v.trim().parse().unwrap_or(0);
+                if !matches!(n, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128) {
+                    return Err(Error::Invalid(
+                        "Invalid index parameter type: pq_subspace_num".into(),
+                    ));
                 }
-                // `IndexSecondary::ValidateColumnDataType`: a JSON index is
-                // always low cardinality, so `cardinality = high` is an invalid
-                // definition while `low` is accepted (and redundant).
-                if is_json_type(&ty) {
-                    if let Some((_, value)) = opts
-                        .iter()
-                        .find(|(key, _)| key.eq_ignore_ascii_case("CARDINALITY"))
-                    {
-                        let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
-                        if !value.eq_ignore_ascii_case("low") {
-                            return Err(Error::Invalid(
-                                "cardinality is always low for JSON column".into(),
-                            ));
-                        }
-                    }
+                subspaces = Some(n);
+            } else if k.eq_ignore_ascii_case("pq_subspace_bits") {
+                let n: u32 = v.trim().parse().unwrap_or(0);
+                if n != 8 && n != 16 {
+                    return Err(Error::Invalid(
+                        "Invalid index parameter type: pq_subspace_bits".into(),
+                    ));
+                }
+                bits = Some(n);
+            } else {
+                return Err(Error::Invalid(format!("Invalid index parameter type: {k}")));
+            }
+        }
+        // The reference defaults both to 0 and then rejects them (`0` is not in
+        // either acceptable set), so the two options are effectively mandatory.
+        if subspaces.is_none() {
+            return Err(Error::Invalid(
+                "Invalid index parameter type: pq_subspace_num".into(),
+            ));
+        }
+        if bits.is_none() {
+            return Err(Error::Invalid(
+                "Invalid index parameter type: pq_subspace_bits".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_ivf_index(&self, column: &str, opts: &[(String, String)]) -> Result<()> {
+        // C++ `IndexIVF::Make`: `metric` is mandatory and the storage option
+        // decides which quantization parameters are required.
+        let lowered: Vec<(String, String)> = opts
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        let params: Vec<(&str, &str)> = lowered
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        index::ivf_def::IndexIvf::make(column, "", "", vec![column.to_string()], &params)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        Ok(())
+    }
+
+    fn validate_secondary_index(&self, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        // `DataType::CanBuildSecondaryIndex` (`data_type.h:99`) narrowed to
+        // what the factories actually instantiate
+        // (`secondary_index_data_impl.cpp:808-902`): every other type - ARRAY,
+        // BLOB, UUID, FLOAT16, DECIMAL - has no ordered key and the reference
+        // fails the index definition.
+        const SECONDARY_TYPES: [&str; 13] = [
+            "BOOL",
+            "TINYINT",
+            "SMALLINT",
+            "INT",
+            "BIGINT",
+            "FLOAT",
+            "DOUBLE",
+            "DATE",
+            "TIME",
+            "DATETIME",
+            "TIMESTAMP",
+            "VARCHAR",
+            "JSON",
+        ];
+        if !SECONDARY_TYPES.iter().any(|t| ty.starts_with(t)) {
+            return Err(Error::Invalid(format!(
+                "Cannot build secondary index on data type: {ty}"
+            )));
+        }
+        // `IndexSecondary::ValidateColumnDataType`: a JSON index is always low
+        // cardinality, so `cardinality = high` is an invalid definition.
+        if is_json_type(ty) {
+            if let Some((_, value)) = opts
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("CARDINALITY"))
+            {
+                let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+                if !value.eq_ignore_ascii_case("low") {
+                    return Err(Error::Invalid(
+                        "cardinality is always low for JSON column".into(),
+                    ));
                 }
             }
-            "FULLTEXT" => {
-                // A full-text index can only invert a text column.
-                if !ty.starts_with("VARCHAR") {
-                    return Err(Error::Invalid(format!(
-                        "FULLTEXT index requires a varchar column, got '{ty}'"
-                    )));
-                }
-                for (k, v) in opts {
-                    if k.eq_ignore_ascii_case("ANALYZER") {
-                        // C++ `IndexFullText::Make` hands the raw parameter to
-                        // `AnalyzerPool::GetAnalyzer` and fails on its status,
-                        // so the name is validated case sensitively and with
-                        // the same per-family suffix rules (including the
-                        // `strtol` prefix of `ngram-<n>`).
-                        let a = v.trim().trim_matches(|c| c == '\'' || c == '"');
-                        if let Err(error) = analyzer::parse_analyzer_name(a) {
-                            return Err(match error {
-                                analyzer::AnalyzerNameError::NotFound(why) => Error::Invalid(why),
-                                analyzer::AnalyzerNameError::Invalid(why) => {
-                                    Error::InvalidAnalyzerName(why)
-                                }
-                            });
+        }
+        Ok(())
+    }
+
+    fn validate_fulltext_index(&self, ty: &str, opts: &[(String, String)]) -> Result<()> {
+        // A full-text index can only invert a text column.
+        if !ty.starts_with("VARCHAR") {
+            return Err(Error::Invalid(format!(
+                "FULLTEXT index requires a varchar column, got '{ty}'"
+            )));
+        }
+        for (k, v) in opts {
+            if k.eq_ignore_ascii_case("ANALYZER") {
+                // C++ `IndexFullText::Make` hands the raw parameter to
+                // `AnalyzerPool::GetAnalyzer` and fails on its status, so the
+                // name is validated case sensitively and with the same
+                // per-family suffix rules (including the `strtol` prefix of
+                // `ngram-<n>`).
+                let a = v.trim().trim_matches(|c| c == '\'' || c == '"');
+                if let Err(error) = analyzer::parse_analyzer_name(a) {
+                    return Err(match error {
+                        analyzer::AnalyzerNameError::NotFound(why) => Error::Invalid(why),
+                        analyzer::AnalyzerNameError::Invalid(why) => {
+                            Error::InvalidAnalyzerName(why)
                         }
-                    }
+                    });
                 }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -13471,44 +13985,85 @@ impl Engine {
         hidden: Vec<String>,
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        let chain: Vec<(String, String)> = if !s.fusions.is_empty() {
-            s.fusions.clone()
-        } else if let Some(name) = &s.fusion {
-            vec![(name.clone(), s.fusion_params.clone().unwrap_or_default())]
-        } else {
-            vec![(String::new(), String::new())]
-        };
+        let chain = fusion_chain(s)?;
         let first_method = chain[0].0.trim().to_ascii_lowercase();
-        // Mirrors C++ PhysicalFusion::ExecuteNotFirstOp: after a fusion only
-        // `match_tensor` is accepted, and it consumes the previous fusion's output.
-        for (m, _) in chain.iter().skip(1) {
-            if !m.trim().eq_ignore_ascii_case("match_tensor") {
-                return Err(Error::Invalid(format!(
-                    "FUSION('{m}') cannot follow another FUSION; only FUSION('match_tensor', ...) is supported after a fusion"
-                )));
-            }
-        }
-
         let first_params = chain[0].1.as_str();
         // A Float32 TENSOR/MULTIVECTOR column is scored straight from the block
         // outlines by `self.tensor_scores` (block-grouped + SIMD f32), so child
         // searches must not materialise its values as text. Only fallback types
         // (TENSORARRAY / non-Float32 elements) need the cell in child rows.
-        let need_tensor_cell = if first_method == "match_tensor" {
-            let column = fusion_param(first_params, "column_name").unwrap_or_default();
-            let schema = self.table_schema(table)?;
-            let types = self.column_types(table)?;
-            let idx = schema
-                .iter()
-                .position(|c| *c == column)
-                .ok_or_else(|| Error::Invalid(format!("no column '{column}' for match_tensor")))?;
-            let type_text = types.get(idx).map(String::as_str).unwrap_or("");
-            let tensor_array = type_text.to_ascii_uppercase().starts_with("TENSORARRAY");
-            tensor_array || tensor_elem_type(type_text) != ElemType::Float32
-        } else {
-            false
-        };
+        let need_tensor_cell = self.fusion_need_tensor_cell(table, &first_method, first_params)?;
+        let (child_columns, out_positions) =
+            Self::fusion_child_columns(columns, &first_method, first_params, need_tensor_cell)?;
 
+        let num_children = s.matches.len();
+        materialization::reserve_elements::<(Vec<Vec<Value>>, bool)>(num_children)?;
+        // Run each sub-search concurrently (the reference splits the fusion
+        // children into sibling fragments scheduled on the worker pool) and
+        // note whether its score is a similarity (higher is better) or a
+        // distance (lower is better).
+        let min_heap: Vec<bool> = s.matches.iter().map(match_is_min_heap).collect();
+        let children = self.fusion_children(table, s, pred, &child_columns).await?;
+
+        let mut previous: Vec<(i64, f64, Vec<Value>)> = Vec::new();
+        for (stage_idx, (method_raw, params)) in chain.iter().enumerate() {
+            let method = method_raw.trim().to_ascii_lowercase();
+            let opt = |key: &str| fusion_param(params, key);
+            if method == "match_tensor" {
+                let candidates = fusion_tensor_candidates(
+                    &children,
+                    &min_heap,
+                    columns,
+                    &out_positions,
+                    stage_idx,
+                    previous,
+                    &opt,
+                );
+                previous = self.run_match_tensor_stage(table, &opt, candidates, columns)?;
+            } else {
+                previous = Self::fusion_score_stage(
+                    &children,
+                    &min_heap,
+                    columns,
+                    &out_positions,
+                    num_children,
+                    &method,
+                    &opt,
+                )?;
+            }
+        }
+
+        let out: Vec<Vec<Value>> = previous.into_iter().map(|(_, _, v)| v).collect();
+        Ok((out, hidden))
+    }
+
+    fn fusion_need_tensor_cell(
+        &self,
+        table: &str,
+        first_method: &str,
+        first_params: &str,
+    ) -> Result<bool> {
+        if first_method != "match_tensor" {
+            return Ok(false);
+        }
+        let column = fusion_param(first_params, "column_name").unwrap_or_default();
+        let schema = self.table_schema(table)?;
+        let types = self.column_types(table)?;
+        let idx = schema
+            .iter()
+            .position(|c| *c == column)
+            .ok_or_else(|| Error::Invalid(format!("no column '{column}' for match_tensor")))?;
+        let type_text = types.get(idx).map(String::as_str).unwrap_or("");
+        let tensor_array = type_text.to_ascii_uppercase().starts_with("TENSORARRAY");
+        Ok(tensor_array || tensor_elem_type(type_text) != ElemType::Float32)
+    }
+
+    fn fusion_child_columns(
+        columns: &[String],
+        first_method: &str,
+        first_params: &str,
+        need_tensor_cell: bool,
+    ) -> Result<(Vec<String>, Vec<usize>)> {
         let mut child_columns = columns.to_vec();
         if first_method == "match_tensor" && need_tensor_cell {
             if let Some(col) = fusion_param(first_params, "column_name") {
@@ -13540,233 +14095,54 @@ impl Engine {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok((child_columns, out_positions))
+    }
 
-        let num_children = s.matches.len();
-        materialization::reserve_elements::<(Vec<Vec<Value>>, bool)>(num_children)?;
-        // Run each sub-search concurrently (the reference splits the fusion
-        // children into sibling fragments scheduled on the worker pool) and
-        // note whether its score is a similarity (higher is better) or a
-        // distance (lower is better).
-        let min_heap: Vec<bool> = s.matches.iter().map(match_is_min_heap).collect();
-        let children = self.fusion_children(table, s, pred, &child_columns).await?;
-
-        let mut previous: Vec<(i64, f64, Vec<Value>)> = Vec::new();
-        for (stage_idx, (method_raw, params)) in chain.iter().enumerate() {
-            let method = method_raw.trim().to_ascii_lowercase();
-            let opt = |key: &str| fusion_param(params, key);
-            if method == "match_tensor" {
-                let mut candidates: Vec<(i64, f64, Vec<Value>)> = Vec::new();
-                let mut seen: HashMap<i64, usize> = HashMap::new();
-                if stage_idx > 0 {
-                    // Previous stage's output is already unique and ordered by its score.
-                    candidates = previous;
-                } else if children.len() == 1 {
-                    for r in &children[0] {
-                        let Some(Value::Int(id)) = r.last() else {
-                            continue;
-                        };
-                        if seen.contains_key(id) {
-                            continue;
-                        }
-                        // `match_is_min_heap` is true for similarities and false for
-                        // distances (L2/Hamming). Budget selection sorts and applies
-                        // alpha on maximize scores, so convert distance `d` to `-d`:
-                        // descending `-d` is nearest-first and `s_k - |s_k|*alpha`
-                        // becomes `d <= d_k * (1 + alpha)` for non-negative distances.
-                        let raw = row_score(r);
-                        let coarse = if min_heap[0] { raw } else { -raw };
-                        let values = Self::fusion_make_values(
-                            r,
-                            &out_positions,
-                            columns,
-                            *id,
-                            raw,
-                            raw,
-                            -raw,
-                        );
-                        seen.insert(*id, candidates.len());
-                        candidates.push((*id, coarse, values));
-                    }
-                } else {
-                    // Multi-branch first stage: scores have different scales (BM25 vs IP).
-                    // Plain mode ignores coarse scores; budget mode ranks candidates by RRF.
-                    let rank_constant: f64 = opt("rank_constant")
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .filter(|v| *v >= 1.0)
-                        .unwrap_or(60.0);
-                    let mut coarse: HashMap<i64, f64> = HashMap::new();
-                    for rows in &children {
-                        for (rank, r) in rows.iter().enumerate() {
-                            let Some(Value::Int(id)) = r.last() else {
-                                continue;
-                            };
-                            let contribution = 1.0 / (rank_constant + (rank as f64) + 1.0);
-                            *coarse.entry(*id).or_insert(0.0) += contribution;
-                            if !seen.contains_key(id) {
-                                let values = Self::fusion_make_values(
-                                    r,
-                                    &out_positions,
-                                    columns,
-                                    *id,
-                                    contribution,
-                                    contribution,
-                                    -contribution,
-                                );
-                                seen.insert(*id, candidates.len());
-                                candidates.push((*id, 0.0, values));
-                            }
-                        }
-                    }
-                    for c in &mut candidates {
-                        c.1 = coarse.get(&c.0).copied().unwrap_or(0.0);
-                    }
-                }
-                previous = self.run_match_tensor_stage(table, &opt, candidates, columns)?;
-            } else {
-                // Score-based fusions (`rrf` / `weighted_sum` / `max`), stage 0 only.
-                let doc_count_hint: usize = children.iter().map(|rows| rows.len()).sum();
-                materialization::reserve_elements::<(i64, Vec<f64>)>(doc_count_hint)?;
-                let mut scores: HashMap<i64, Vec<f64>> = HashMap::new();
-                let mut masks: HashMap<i64, Vec<bool>> = HashMap::new();
-                let mut values_map: HashMap<i64, Vec<Value>> = HashMap::new();
-                let mut order: Vec<i64> = Vec::new();
-                for (ci, rows) in children.iter().enumerate() {
-                    for (rank, row) in rows.iter().enumerate() {
-                        let Some(Value::Int(id)) = row.last() else {
-                            continue;
-                        };
-                        if !scores.contains_key(id) {
-                            scores.insert(*id, vec![0.0; num_children]);
-                            masks.insert(*id, vec![false; num_children]);
-                            let values = Self::fusion_make_values(
-                                row,
-                                &out_positions,
-                                columns,
-                                *id,
-                                row_score(row),
-                                row_score(row),
-                                -row_score(row),
-                            );
-                            values_map.insert(*id, values);
-                            order.push(*id);
-                        }
-                        scores.get_mut(id).unwrap()[ci] = if method == "rrf" {
-                            (rank + 1) as f64
-                        } else {
-                            row_score(row)
-                        };
-                        masks.get_mut(id).unwrap()[ci] = true;
-                    }
-                }
-                let topn: usize = opt("topn")
-                    .or_else(|| opt("window_size"))
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|n| *n >= 1)
-                    .unwrap_or(100);
-                let mut fused: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(order.len());
-                if method == "rrf" {
-                    let rank_constant: f64 = opt("rank_constant")
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .filter(|n| *n >= 1.0)
-                        .unwrap_or(60.0);
-                    for id in &order {
-                        let s = scores
-                            .get(id)
-                            .map(|sc| {
-                                sc.iter()
-                                    .enumerate()
-                                    .filter(|(ci, r)| {
-                                        masks.get(id).is_some_and(|m| m[*ci]) && **r >= 1.0
-                                    })
-                                    .map(|(_, r)| 1.0 / (rank_constant + *r))
-                                    .sum::<f64>()
-                            })
-                            .unwrap_or(0.0);
-                        let mut values = values_map.get(id).cloned().unwrap_or_default();
-                        set_fusion_score(&mut values, columns, s, s, -s);
-                        fused.push((*id, s, values));
-                    }
-                } else {
-                    let supplied = opt("weights");
-                    let mut weights: Vec<f64> = supplied
-                        .as_ref()
-                        .map(|w| {
-                            w.split(',')
-                                .filter_map(|x| x.trim().parse::<f64>().ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    weights.resize(num_children, 1.0);
-                    let normalize = opt("normalize")
-                        .map(|v| v.to_ascii_lowercase())
-                        .unwrap_or_else(|| "minmax".into());
-                    let mut min_scores = vec![f64::INFINITY; num_children];
-                    let mut max_scores = vec![f64::NEG_INFINITY; num_children];
-                    let mut l2_sums = vec![0.0f64; num_children];
-                    for (ci, rows) in children.iter().enumerate() {
-                        for row in rows {
-                            let s = row_score(row);
-                            min_scores[ci] = min_scores[ci].min(s);
-                            max_scores[ci] = max_scores[ci].max(s);
-                            l2_sums[ci] += s * s;
-                        }
-                    }
-                    for id in &order {
-                        let mut fusion = if method == "max" {
-                            f64::NEG_INFINITY
-                        } else {
-                            0.0
-                        };
-                        if let (Some(sc), Some(mk)) = (scores.get(id), masks.get(id)) {
-                            for ci in 0..num_children {
-                                if !mk[ci] {
-                                    continue;
-                                }
-                                let mut s = sc[ci];
-                                match normalize.as_str() {
-                                    "atan" => s = s.atan() / std::f64::consts::PI + 0.5,
-                                    "minmax" => {
-                                        s = if max_scores[ci] != min_scores[ci] {
-                                            (s - min_scores[ci]) / (max_scores[ci] - min_scores[ci])
-                                        } else {
-                                            0.0
-                                        }
-                                    }
-                                    "l2" | "l2_norm" => {
-                                        let norm = l2_sums[ci].sqrt();
-                                        if norm > 0.0 {
-                                            s /= norm;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                if !min_heap[ci] {
-                                    if normalize == "none" {
-                                        s = -s;
-                                    } else {
-                                        s = 1.0 - s;
-                                    }
-                                }
-                                if method == "max" {
-                                    fusion = fusion.max(s);
-                                } else {
-                                    fusion += weights[ci] * s;
-                                }
-                            }
-                        }
-                        let mut values = values_map.get(id).cloned().unwrap_or_default();
-                        set_fusion_score(&mut values, columns, fusion, fusion, -fusion);
-                        fused.push((*id, fusion, values));
-                    }
-                }
-                fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                fused.truncate(topn);
-                previous = fused;
-            }
-        }
-
-        let out: Vec<Vec<Value>> = previous.into_iter().map(|(_, _, v)| v).collect();
-        Ok((out, hidden))
+    fn fusion_score_stage(
+        children: &[Vec<Vec<Value>>],
+        min_heap: &[bool],
+        columns: &[String],
+        out_positions: &[usize],
+        num_children: usize,
+        method: &str,
+        opt: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<(i64, f64, Vec<Value>)>> {
+        // Score-based fusions (`rrf` / `weighted_sum` / `max`), stage 0 only.
+        let doc_count_hint: usize = children.iter().map(|rows| rows.len()).sum();
+        materialization::reserve_elements::<(i64, Vec<f64>)>(doc_count_hint)?;
+        let (scores, masks, values_map, order) =
+            collect_fusion_scores(children, out_positions, columns, num_children, method);
+        let topn: usize = opt("topn")
+            .or_else(|| opt("window_size"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(100);
+        let mut fused = if method == "rrf" {
+            fuse_rrf_scores(
+                &order,
+                &scores,
+                &masks,
+                &values_map,
+                columns,
+                fusion_rank_constant(opt),
+            )
+        } else {
+            fuse_weighted_scores(
+                &order,
+                children,
+                &scores,
+                &masks,
+                &values_map,
+                columns,
+                min_heap,
+                num_children,
+                method,
+                opt,
+            )
+        };
+        fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        fused.truncate(topn);
+        Ok(fused)
     }
 
     fn fusion_make_values(
@@ -13815,35 +14191,80 @@ impl Engine {
         candidates: Vec<(i64, f64, Vec<Value>)>,
         columns: &[String],
     ) -> Result<Vec<(i64, f64, Vec<Value>)>> {
-        // Thrift/SQL spell `match_method=MaxSim`; HTTP/PG callers omit it and get MaxSim.
-        // Reject explicit unsupported values rather than silently running MaxSim.
-        if let Some(raw_method) = opt("match_method") {
-            let method = raw_method.trim().to_ascii_lowercase();
-            if !method.is_empty() && method != "maxsim" && method != "max_sim" {
-                return Err(Error::Invalid(
-                    "Fusion MatchTensor match_method option is invalid.".into(),
-                ));
+        // Thrift/SQL spell `match_method=MaxSim`; HTTP/PG callers omit it and
+        // get MaxSim. Reject explicit unsupported values rather than silently
+        // running MaxSim.
+        let options = parse_tensor_stage_options(opt)?;
+        let spec = self.prepare_tensor_column_spec(
+            table,
+            &options.column,
+            &options.search_tensor,
+            &options.data_type,
+        )?;
+        let uniq = dedup_tensor_candidates(candidates)?;
+        let use_fast = !spec.tensor_array
+            && spec.col_elem == ElemType::Float32
+            && spec.dims.is_some_and(|d| d > 0);
+        let q_f32: Vec<Vec<f32>> = spec
+            .q_f64
+            .iter()
+            .map(|v| v.iter().map(|x| quantize_elem(*x, spec.qry_elem)).collect())
+            .collect();
+        let mut fast_cursor = if use_fast {
+            crate::blocks::BlockCursor::new(self, table).ok()
+        } else {
+            None
+        };
+        let mut fast_scratch: Vec<(u64, f32)> = Vec::new();
+        let mut score_many = |ids: &[i64]| -> Result<HashMap<i64, f64>> {
+            self.tensor_score_many(
+                table,
+                ids,
+                use_fast,
+                &spec,
+                &q_f32,
+                &mut fast_cursor,
+                &mut fast_scratch,
+            )
+        };
+        let mut values_by_id: HashMap<i64, Vec<Value>> = HashMap::with_capacity(uniq.len());
+        for (id, _, values) in &uniq {
+            values_by_id.insert(*id, values.clone());
+        }
+        if !options.budget_rerank {
+            // Exact path: score every deduplicated candidate from the tensor column.
+            let ids: Vec<i64> = uniq.iter().map(|x| x.0).collect();
+            let mut scored: Vec<(i64, f64)> = score_many(&ids)?.into_iter().collect();
+            sort_tensor_scored(&mut scored);
+            scored.truncate(options.topn);
+            return Ok(build_tensor_stage_out(scored, &values_by_id, columns));
+        }
+        // Budgeted path: coarse-score order + optional hard cap + alpha relative
+        // pruning + beta consecutive non-improving early exit.
+        let mut coarse: Vec<(i64, f64)> = uniq.iter().map(|x| (x.0, x.1)).collect();
+        sort_tensor_scored(&mut coarse);
+        if let Some(n) = options.k_candidates {
+            if n > 0 {
+                coarse.truncate(n);
             }
         }
-        let column = opt("column_name").unwrap_or_default();
-        let search_tensor = opt("search_tensor").unwrap_or_default();
-        let data_type = opt("tensor_data_type").unwrap_or_else(|| "float".into());
-        let topn: usize = opt("topn")
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(10);
-        let budget_rerank = match opt("budget_rerank") {
-            None => false,
-            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                other => {
-                    return Err(Error::Invalid(format!(
-                        "invalid budget_rerank value '{other}', expected true or false"
-                    )));
-                }
-            },
-        };
+        let scored = budget_rerank_select(
+            coarse,
+            options.topn,
+            options.alpha,
+            options.beta,
+            score_many,
+        )?;
+        Ok(build_tensor_stage_out(scored, &values_by_id, columns))
+    }
+
+    fn prepare_tensor_column_spec(
+        &self,
+        table: &str,
+        column: &str,
+        search_tensor: &str,
+        data_type: &str,
+    ) -> Result<TensorColumnSpec> {
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
         let col_idx = schema
@@ -13858,43 +14279,14 @@ impl Engine {
             )));
         }
         let dims = type_dim(type_text);
-        if materialization::active() {
-            let text = search_tensor.trim();
-            let values = text
-                .split([',', '[', ']', ' ', '\t', '\n'])
-                .filter(|part| !part.is_empty())
-                .count();
-            materialization::reserve_elements::<(f64, Vec<f64>)>(values)?;
-            if dims.is_some_and(|dim| dim > 0) && text.starts_with('[') && !text.starts_with("[[") {
-                struct TextLength(usize);
-                impl std::fmt::Write for TextLength {
-                    fn write_str(&mut self, part: &str) -> std::fmt::Result {
-                        self.0 = self.0.saturating_add(part.len());
-                        Ok(())
-                    }
-                }
-                use std::fmt::Write;
-                let mut rendered = TextLength(2);
-                for value in text[1..]
-                    .trim_end_matches(']')
-                    .split(',')
-                    .filter_map(|value| value.trim().parse::<f64>().ok())
-                {
-                    write!(rendered, "[{value}],").expect("counting a string cannot fail");
-                }
-                materialization::reserve(rendered.0.saturating_mul(4))?;
-                materialization::reserve_elements::<(String, String, f64)>(values)?;
-            } else {
-                materialization::reserve_elements::<u8>(text.len())?;
-            }
-        }
+        reserve_tensor_query_memory(search_tensor, dims)?;
         let qtext = match dims {
-            Some(d) => reshape_tensor(&search_tensor, d),
-            None => search_tensor.clone(),
+            Some(d) => reshape_tensor(search_tensor, d),
+            None => search_tensor.to_string(),
         };
         let q_f64 = parse_tensor_leaves(&qtext);
         let col_elem = tensor_elem_type(type_text);
-        let qry_elem = elem_type_of(&data_type);
+        let qry_elem = elem_type_of(data_type);
         let tensor_array = type_up.starts_with("TENSORARRAY");
         if let Some(width) = dims {
             if width > 0 && q_f64.iter().any(|v| v.len() != width) {
@@ -13903,139 +14295,94 @@ impl Engine {
                 ));
             }
         }
+        Ok(TensorColumnSpec {
+            col_idx,
+            dims,
+            col_elem,
+            qry_elem,
+            tensor_array,
+            q_f64,
+        })
+    }
 
-        // Deduplicate by row id, keeping the first occurrence's values and coarse score.
-        let mut seen: std::collections::HashSet<i64> = Default::default();
-        let mut uniq: Vec<(i64, f64, Vec<Value>)> = Vec::with_capacity(candidates.len());
-        materialization::reserve_elements::<(i64, f64, Vec<Value>)>(candidates.len())?;
-        for item in candidates {
-            if seen.insert(item.0) {
-                uniq.push(item);
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn tensor_score_many<'a>(
+        &'a self,
+        table: &str,
+        ids: &[i64],
+        use_fast: bool,
+        spec: &TensorColumnSpec,
+        q_f32: &[Vec<f32>],
+        fast_cursor: &mut Option<crate::blocks::BlockCursor<'a>>,
+        fast_scratch: &mut Vec<(u64, f32)>,
+    ) -> Result<HashMap<i64, f64>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
         }
+        if !use_fast {
+            return self.tensor_score_slow_rows(table, ids, spec);
+        }
+        if fast_cursor.is_none() {
+            *fast_cursor = Some(crate::blocks::BlockCursor::new(self, table)?);
+        }
+        let seqs: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+        materialization::reserve_elements::<(u64, f32)>(seqs.len())?;
+        fast_scratch.clear();
+        fast_cursor.as_mut().unwrap().tensor_scores(
+            spec.col_idx,
+            spec.dims.unwrap_or(0),
+            q_f32,
+            &seqs,
+            fast_scratch,
+        )?;
+        let mut out = HashMap::with_capacity(fast_scratch.len());
+        for &(id, s) in fast_scratch.iter() {
+            out.insert(id as i64, f64::from(s));
+        }
+        Ok(out)
+    }
 
-        let use_fast =
-            !tensor_array && col_elem == ElemType::Float32 && dims.is_some_and(|d| d > 0);
-        let q_f32: Vec<Vec<f32>> = q_f64
-            .iter()
-            .map(|v| v.iter().map(|x| quantize_elem(*x, qry_elem)).collect())
-            .collect();
-        let mut fast_cursor = if use_fast {
-            crate::blocks::BlockCursor::new(self, table).ok()
-        } else {
-            None
-        };
-        let mut fast_scratch: Vec<(u64, f32)> = Vec::new();
-        let mut score_many = |ids: &[i64]| -> Result<HashMap<i64, f64>> {
-            if ids.is_empty() {
-                return Ok(HashMap::new());
-            }
-            if use_fast {
-                if fast_cursor.is_none() {
-                    fast_cursor = Some(crate::blocks::BlockCursor::new(self, table)?);
-                }
-                let seqs: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
-                materialization::reserve_elements::<(u64, f32)>(seqs.len())?;
-                fast_scratch.clear();
-                fast_cursor.as_mut().unwrap().tensor_scores(
-                    col_idx,
-                    dims.unwrap_or(0),
-                    &q_f32,
-                    &seqs,
-                    &mut fast_scratch,
-                )?;
-                let mut out = HashMap::with_capacity(fast_scratch.len());
-                for &(id, s) in &fast_scratch {
-                    out.insert(id as i64, f64::from(s));
-                }
-                Ok(out)
-            } else {
-                let seqs: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
-                let pairs = self.fetch_some_rows_with_ids_wanted(table, &seqs, Some(&[col_idx]))?;
-                let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
-                let mut out = HashMap::with_capacity(ids.len());
-                let query_values: usize = q_f64.iter().map(Vec::len).sum();
-                for &id in ids {
-                    if let Some(row) = by_id.remove(&(id as usize)) {
-                        if let Some(cell_val) = row.get(col_idx) {
-                            let cell = match cell_val {
-                                Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
-                                v => std::borrow::Cow::Owned(v.to_slt_string()),
-                            };
-                            if materialization::active() {
-                                let values = cell.split([',', '[', ']', ' ', '\t', '\n']).count();
-                                materialization::reserve_elements::<(f64, [f32; 2])>(values)?;
-                                let groups =
-                                    cell.bytes().filter(|byte| *byte == b']').count().max(1);
-                                materialization::reserve_elements::<(Vec<f64>, Vec<f32>, String)>(
-                                    groups,
-                                )?;
-                                materialization::reserve_elements::<[f32; 2]>(query_values)?;
-                                materialization::reserve_elements::<Vec<f32>>(q_f64.len())?;
-                                materialization::reserve_elements::<u8>(cell.len())?;
-                            }
-                            out.insert(
-                                id,
-                                tensor_score(&q_f64, &cell, col_elem, qry_elem, tensor_array),
-                            );
-                        }
+    fn tensor_score_slow_rows(
+        &self,
+        table: &str,
+        ids: &[i64],
+        spec: &TensorColumnSpec,
+    ) -> Result<HashMap<i64, f64>> {
+        let seqs: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+        let pairs = self.fetch_some_rows_with_ids_wanted(table, &seqs, Some(&[spec.col_idx]))?;
+        let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
+        let mut out = HashMap::with_capacity(ids.len());
+        let query_values: usize = spec.q_f64.iter().map(Vec::len).sum();
+        for &id in ids {
+            if let Some(row) = by_id.remove(&(id as usize)) {
+                if let Some(cell_val) = row.get(spec.col_idx) {
+                    let cell = match cell_val {
+                        Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                        v => std::borrow::Cow::Owned(v.to_slt_string()),
+                    };
+                    if materialization::active() {
+                        let values = cell.split([',', '[', ']', ' ', '\t', '\n']).count();
+                        materialization::reserve_elements::<(f64, [f32; 2])>(values)?;
+                        let groups = cell.bytes().filter(|byte| *byte == b']').count().max(1);
+                        materialization::reserve_elements::<(Vec<f64>, Vec<f32>, String)>(groups)?;
+                        materialization::reserve_elements::<[f32; 2]>(query_values)?;
+                        materialization::reserve_elements::<Vec<f32>>(spec.q_f64.len())?;
+                        materialization::reserve_elements::<u8>(cell.len())?;
                     }
-                }
-                Ok(out)
-            }
-        };
-
-        let mut values_by_id: HashMap<i64, Vec<Value>> = HashMap::with_capacity(uniq.len());
-        for (id, _, values) in &uniq {
-            values_by_id.insert(*id, values.clone());
-        }
-        let build_out = |scored: Vec<(i64, f64)>,
-                         values_by_id: &HashMap<i64, Vec<Value>>|
-         -> Vec<(i64, f64, Vec<Value>)> {
-            let mut out = Vec::with_capacity(scored.len());
-            for (id, sc) in scored {
-                if let Some(mut values) = values_by_id.get(&id).cloned() {
-                    set_fusion_score(&mut values, columns, sc, sc, -sc);
-                    out.push((id, sc, values));
+                    out.insert(
+                        id,
+                        tensor_score(
+                            &spec.q_f64,
+                            &cell,
+                            spec.col_elem,
+                            spec.qry_elem,
+                            spec.tensor_array,
+                        ),
+                    );
                 }
             }
-            out
-        };
-
-        if !budget_rerank {
-            // Exact path: score every deduplicated candidate from the tensor column.
-            let ids: Vec<i64> = uniq.iter().map(|x| x.0).collect();
-            let mut scored: Vec<(i64, f64)> = score_many(&ids)?.into_iter().collect();
-            scored.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
-            });
-            scored.truncate(topn);
-            return Ok(build_out(scored, &values_by_id));
         }
-
-        // Budgeted path: coarse-score order + optional hard cap + alpha relative
-        // pruning + beta consecutive non-improving early exit.
-        let mut coarse: Vec<(i64, f64)> = uniq.iter().map(|x| (x.0, x.1)).collect();
-        coarse.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        if let Some(n) = opt("k_candidates").and_then(|v| v.parse::<usize>().ok()) {
-            if n > 0 {
-                coarse.truncate(n);
-            }
-        }
-        let alpha: f64 = opt("alpha")
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.2);
-        let beta: usize = opt("beta")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| topn.max(32));
-        let scored = budget_rerank_select(coarse, topn, alpha, beta, score_many)?;
-        Ok(build_out(scored, &values_by_id))
+        Ok(out)
     }
 
     /// Runs a single `MATCH` clause by brute force, returning the matching rows
