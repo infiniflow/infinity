@@ -348,17 +348,32 @@ pub(crate) fn validate_tensor_dimension(type_text: &str, lit: &str) -> Result<()
         return Ok(());
     }
     if up.starts_with("TENSORARRAY") {
-        let depths = array_leaf_depths(lit);
-        if !depths.is_empty() && depths.iter().any(|d| *d != 3) {
-            return Err(Error::Invalid(
-                "TENSORARRAY value must be nested as [[[…]]]".into(),
-            ));
-        }
+        validate_tensorarray_depth(lit)?;
     }
-    let dim = match type_dim(type_text) {
-        Some(d) if d > 0 => d,
-        _ => return Ok(()),
+    let Some(dim) = validated_tensor_dim(type_text) else {
+        return Ok(());
     };
+    validate_tensor_groups(lit, dim, embedding)
+}
+
+fn validate_tensorarray_depth(lit: &str) -> Result<()> {
+    let depths = array_leaf_depths(lit);
+    if !depths.is_empty() && depths.iter().any(|d| *d != 3) {
+        return Err(Error::Invalid(
+            "TENSORARRAY value must be nested as [[[…]]]".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validated_tensor_dim(type_text: &str) -> Option<usize> {
+    match type_dim(type_text) {
+        Some(d) if d > 0 => Some(d),
+        _ => None,
+    }
+}
+
+fn validate_tensor_groups(lit: &str, dim: usize, embedding: bool) -> Result<()> {
     let groups = innermost_groups(lit);
     if groups.len() == 1 {
         let n = groups[0].len();
@@ -373,14 +388,14 @@ pub(crate) fn validate_tensor_dimension(type_text: &str, lit: &str) -> Result<()
                 "tensor dimension mismatch: expected a multiple of {dim}, got {n}"
             )));
         }
-    } else {
-        for g in &groups {
-            if g.len() != dim {
-                return Err(Error::Invalid(format!(
-                    "tensor dimension mismatch: expected {dim}, got {}",
-                    g.len()
-                )));
-            }
+        return Ok(());
+    }
+    for g in &groups {
+        if g.len() != dim {
+            return Err(Error::Invalid(format!(
+                "tensor dimension mismatch: expected {dim}, got {}",
+                g.len()
+            )));
         }
     }
     Ok(())
@@ -542,51 +557,106 @@ pub(crate) fn literal_to_block_value(
     lt: &::common::LogicalType,
     declared: &storage::wal::ddl_def::DataType,
 ) -> Option<storage::data_block::BlockValue> {
+    use storage::data_block::BlockValue;
+    if matches!(lit, Literal::Null) {
+        return Some(BlockValue::Null);
+    }
+    literal_bool_value(lit, lt)
+        .or_else(|| literal_integer_value(lit, lt))
+        .or_else(|| literal_float_value(lit, lt))
+        .or_else(|| literal_text_value(lit, lt))
+        .or_else(|| literal_embedding_block_value(lit, lt, declared))
+}
+
+fn literal_bool_value(
+    lit: &Literal,
+    lt: &::common::LogicalType,
+) -> Option<storage::data_block::BlockValue> {
     use ::common::LogicalType as LT;
     use storage::data_block::BlockValue;
-    Some(match (lt, lit) {
-        (_, Literal::Null) => BlockValue::Null,
-        (LT::Boolean, Literal::Int(i)) => BlockValue::Bool(*i != 0),
-        (LT::Boolean, Literal::Str(s)) => BlockValue::Bool(match s.trim() {
+    match (lt, lit) {
+        (LT::Boolean, Literal::Int(i)) => Some(BlockValue::Bool(*i != 0)),
+        (LT::Boolean, Literal::Str(s)) => Some(BlockValue::Bool(match s.trim() {
             "true" | "1" => true,
             "false" | "0" => false,
             _ => return None,
-        }),
+        })),
+        _ => None,
+    }
+}
+
+fn literal_integer_value(
+    lit: &Literal,
+    lt: &::common::LogicalType,
+) -> Option<storage::data_block::BlockValue> {
+    use ::common::LogicalType as LT;
+    use storage::data_block::BlockValue;
+    // An integer column truncates a fractional value, as the reference's
+    // implicit cast does (`-6.3` -> `-6`).
+    Some(match (lt, lit) {
         (LT::TinyInt, Literal::Int(i)) => BlockValue::TinyInt(*i as i8),
         (LT::SmallInt, Literal::Int(i)) => BlockValue::SmallInt(*i as i16),
         (LT::Integer, Literal::Int(i)) => BlockValue::Int32(*i as i32),
-        // An integer column truncates a fractional value, as the reference's
-        // implicit cast does (`-6.3` -> `-6`).
         (LT::TinyInt, Literal::Float(f)) => BlockValue::TinyInt(*f as i8),
         (LT::SmallInt, Literal::Float(f)) => BlockValue::SmallInt(*f as i16),
         (LT::Integer, Literal::Float(f)) => BlockValue::Int32(*f as i32),
         (LT::BigInt, Literal::Int(i)) => BlockValue::Int(*i),
         (LT::BigInt, Literal::Float(f)) => BlockValue::Int(*f as i64),
+        _ => return None,
+    })
+}
+
+fn literal_float_value(
+    lit: &Literal,
+    lt: &::common::LogicalType,
+) -> Option<storage::data_block::BlockValue> {
+    use ::common::LogicalType as LT;
+    use storage::data_block::BlockValue;
+    Some(match (lt, lit) {
         (LT::Float, Literal::Float(f)) => BlockValue::Float(*f as f32),
         (LT::Float, Literal::Int(i)) => BlockValue::Float(*i as f32),
         (LT::Double, Literal::Float(f)) => BlockValue::Double(*f),
         (LT::Double, Literal::Int(i)) => BlockValue::Double(*i as f64),
+        _ => return None,
+    })
+}
+
+fn literal_text_value(
+    lit: &Literal,
+    lt: &::common::LogicalType,
+) -> Option<storage::data_block::BlockValue> {
+    use ::common::LogicalType as LT;
+    use storage::data_block::BlockValue;
+    Some(match (lt, lit) {
         (LT::Varchar, Literal::Str(s)) => BlockValue::Str(s.clone()),
         (LT::Date, Literal::Str(s)) => BlockValue::parse_text(s, LT::Date)?,
         (LT::Time, Literal::Str(s)) => BlockValue::parse_text(s, LT::Time)?,
         (LT::DateTime, Literal::Str(s)) => BlockValue::parse_text(s, LT::DateTime)?,
         (LT::Timestamp, Literal::Str(s)) => BlockValue::parse_text(s, LT::Timestamp)?,
         (LT::Json, Literal::Str(s)) => BlockValue::parse_text(s, LT::Json)?,
+        _ => return None,
+    })
+}
+
+fn literal_embedding_block_value(
+    lit: &Literal,
+    lt: &::common::LogicalType,
+    declared: &storage::wal::ddl_def::DataType,
+) -> Option<storage::data_block::BlockValue> {
+    use ::common::LogicalType as LT;
+    use storage::data_block::BlockValue;
+    match (lt, lit) {
         (LT::Embedding(_), Literal::Vector(v)) => {
-            BlockValue::Embedding(v.iter().map(|x| *x as f32).collect())
+            Some(BlockValue::Embedding(v.iter().map(|x| *x as f32).collect()))
         }
-        (LT::Embedding(_), Literal::Array(items)) => BlockValue::Embedding(
+        (LT::Embedding(_), Literal::Array(items)) => Some(BlockValue::Embedding(
             items
                 .iter()
                 .map(|x| x.trim().parse::<f32>().ok())
                 .collect::<Option<Vec<_>>>()?,
-        ),
+        )),
         // An UPDATE rewrites a stored row: the stored text of an EMBEDDING
         // cell comes back as `Value::Str` and therefore `Literal::Str`.
-        // Only EMBEDDING(FLOAT) is represented losslessly by
-        // `BlockValue::Embedding(Vec<f32>)`; other declared element types
-        // (DOUBLE, Float16, integers, …) return `None` rather than silently
-        // rounding to f32.
         (LT::Embedding(_), Literal::Str(s)) => match declared.type_info {
             storage::wal::ddl_def::TypeInfo::Embedding {
                 element_type: storage::wal::ddl_def::EmbeddingDataType::Float,
@@ -600,12 +670,12 @@ pub(crate) fn literal_to_block_value(
                     }
                     values.push(token.parse::<f32>().ok()?);
                 }
-                BlockValue::Embedding(values)
+                Some(BlockValue::Embedding(values))
             }
-            _ => return None,
+            _ => None,
         },
-        _ => return None,
-    })
+        _ => None,
+    }
 }
 
 /// Builds the reference's `DataBlock` columns from the insert's literals.
@@ -618,73 +688,105 @@ pub(crate) fn typed_append_block(
     rows: &[Vec<Literal>],
     types: &[String],
 ) -> Option<Vec<storage::wal::block::BlockColumn>> {
-    use storage::data_block::{Column, DataBlock};
-    use storage::wal::block::{self, BlockColumn};
+    use storage::wal::block::BlockColumn;
     use storage::wal::ddl_def::LogicalType as RefType;
 
-    let declared: Vec<_> = types
-        .iter()
-        .map(|t| crate::wal_bridge::data_type_of_text(t))
-        .collect::<Option<Vec<_>>>()?;
+    let declared = declared_types_for_typed_block(types)?;
+    validate_typed_rows(rows, declared.len())?;
     let direct = |i: usize| {
         matches!(
             declared[i].logical_type,
             RefType::Tensor | RefType::TensorArray | RefType::MultiVector | RefType::Sparse
         )
     };
-    if declared.len() != types.len() {
-        return None;
-    }
-    for row in rows {
-        if row.len() != declared.len() {
-            return None;
-        }
-    }
-
     // The port's `DataBlock` has no tensor or sparse column, so those are built
     // straight into the reference form; everything else goes through it.
     let port_indexes: Vec<usize> = (0..types.len()).filter(|i| !direct(*i)).collect();
     let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
     if !port_indexes.is_empty() {
-        let mut columns = Vec::with_capacity(port_indexes.len());
-        let mut logical_types = Vec::with_capacity(port_indexes.len());
-        let mut port_types = Vec::with_capacity(port_indexes.len());
-        for &i in &port_indexes {
-            let lt = port_logical_type(&types[i])?;
-            columns.push(Column::new(lt)?);
-            logical_types.push(lt);
-            port_types.push(declared[i].clone());
-        }
-        let mut block = DataBlock::new(columns, rows.len());
-        for row in rows {
-            for (slot, &i) in port_indexes.iter().enumerate() {
-                block
-                    .append_value(
-                        slot,
-                        literal_to_block_value(&row[i], &logical_types[slot], &port_types[slot])?,
-                    )
-                    .ok()?;
-            }
-        }
-        block.finalize();
-        for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
-            .into_iter()
-            .enumerate()
-        {
-            adapted[port_indexes[slot]] = Some(column);
-        }
+        fill_literal_port_block(rows, types, &declared, &port_indexes, &mut adapted)?;
     }
     for i in 0..types.len() {
         if !direct(i) {
             continue;
         }
-        let cells: Vec<&Literal> = rows.iter().map(|row| &row[i]).collect();
-        adapted[i] = Some(match declared[i].logical_type {
-            RefType::Sparse => sparse_column(&cells, &declared[i])?,
-            _ => tensor_column(&cells, &declared[i])?,
-        });
+        adapted[i] = Some(direct_literal_column(rows, i, &declared[i])?);
     }
     adapted.into_iter().collect()
+}
+
+fn declared_types_for_typed_block(
+    types: &[String],
+) -> Option<Vec<storage::wal::ddl_def::DataType>> {
+    let declared: Vec<_> = types
+        .iter()
+        .map(|t| crate::wal_bridge::data_type_of_text(t))
+        .collect::<Option<Vec<_>>>()?;
+    if declared.len() != types.len() {
+        return None;
+    }
+    Some(declared)
+}
+
+fn validate_typed_rows<T>(rows: &[Vec<T>], width: usize) -> Option<()> {
+    for row in rows {
+        if row.len() != width {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn fill_literal_port_block(
+    rows: &[Vec<Literal>],
+    types: &[String],
+    declared: &[storage::wal::ddl_def::DataType],
+    port_indexes: &[usize],
+    adapted: &mut [Option<storage::wal::block::BlockColumn>],
+) -> Option<()> {
+    use storage::data_block::{Column, DataBlock};
+    use storage::wal::block;
+    let mut columns = Vec::with_capacity(port_indexes.len());
+    let mut logical_types = Vec::with_capacity(port_indexes.len());
+    let mut port_types = Vec::with_capacity(port_indexes.len());
+    for &i in port_indexes {
+        let lt = port_logical_type(&types[i])?;
+        columns.push(Column::new(lt)?);
+        logical_types.push(lt);
+        port_types.push(declared[i].clone());
+    }
+    let mut block = DataBlock::new(columns, rows.len());
+    for row in rows {
+        for (slot, &i) in port_indexes.iter().enumerate() {
+            block
+                .append_value(
+                    slot,
+                    literal_to_block_value(&row[i], &logical_types[slot], &port_types[slot])?,
+                )
+                .ok()?;
+        }
+    }
+    block.finalize();
+    for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
+        .into_iter()
+        .enumerate()
+    {
+        adapted[port_indexes[slot]] = Some(column);
+    }
+    Some(())
+}
+
+fn direct_literal_column(
+    rows: &[Vec<Literal>],
+    i: usize,
+    declared: &storage::wal::ddl_def::DataType,
+) -> Option<storage::wal::block::BlockColumn> {
+    use storage::wal::ddl_def::LogicalType as RefType;
+    let cells: Vec<&Literal> = rows.iter().map(|row| &row[i]).collect();
+    match declared.logical_type {
+        RefType::Sparse => sparse_column(&cells, declared),
+        _ => tensor_column(&cells, declared),
+    }
 }
 
 /// [`typed_append_block`] for already-canonical `Value` rows.
@@ -696,22 +798,11 @@ pub(crate) fn typed_append_block_values(
     rows: &[Vec<Value>],
     types: &[String],
 ) -> Option<Vec<storage::wal::block::BlockColumn>> {
-    use storage::data_block::{Column, DataBlock};
-    use storage::wal::block::{self, BlockColumn};
+    use storage::wal::block::BlockColumn;
     use storage::wal::ddl_def::LogicalType as RefType;
 
-    let declared: Vec<_> = types
-        .iter()
-        .map(|t| crate::wal_bridge::data_type_of_text(t))
-        .collect::<Option<Vec<_>>>()?;
-    if declared.len() != types.len() {
-        return None;
-    }
-    for row in rows {
-        if row.len() != declared.len() {
-            return None;
-        }
-    }
+    let declared = declared_types_for_typed_block(types)?;
+    validate_typed_rows(rows, declared.len())?;
     let direct = |i: usize| {
         matches!(
             declared[i].logical_type,
@@ -719,40 +810,12 @@ pub(crate) fn typed_append_block_values(
         )
     };
     let embedding = |i: usize| matches!(declared[i].logical_type, RefType::Embedding);
-
     let port_indexes: Vec<usize> = (0..types.len())
         .filter(|i| !direct(*i) && !embedding(*i))
         .collect();
     let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
     if !port_indexes.is_empty() {
-        let mut columns = Vec::with_capacity(port_indexes.len());
-        let mut logical_types = Vec::with_capacity(port_indexes.len());
-        let mut port_types = Vec::with_capacity(port_indexes.len());
-        for &i in &port_indexes {
-            let lt = port_logical_type(&types[i])?;
-            columns.push(Column::new(lt)?);
-            logical_types.push(lt);
-            port_types.push(declared[i].clone());
-        }
-        let mut block = DataBlock::new(columns, rows.len());
-        for row in rows {
-            for (slot, &i) in port_indexes.iter().enumerate() {
-                let lit = value_to_literal(row[i].clone());
-                block
-                    .append_value(
-                        slot,
-                        literal_to_block_value(&lit, &logical_types[slot], &port_types[slot])?,
-                    )
-                    .ok()?;
-            }
-        }
-        block.finalize();
-        for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
-            .into_iter()
-            .enumerate()
-        {
-            adapted[port_indexes[slot]] = Some(column);
-        }
+        fill_value_port_block(rows, types, &declared, &port_indexes, &mut adapted)?;
     }
     for i in 0..types.len() {
         if !direct(i) {
@@ -772,48 +835,108 @@ pub(crate) fn typed_append_block_values(
         if !embedding(i) {
             continue;
         }
-        let dt = &declared[i];
-        let (dim, elem) = crate::blocks::embedding_shape(&types[i])?;
-        let width = storage::definition::format::embedding_size(elem, dim);
-        let mut data = Vec::with_capacity(rows.len().checked_mul(width)?);
-        let mut nulls = Vec::new();
-        for (r, row) in rows.iter().enumerate() {
-            match &row[i] {
-                Value::Null => {
-                    nulls.push(r as u32);
-                    data.resize(data.len() + width, 0);
-                }
-                Value::Embedding {
-                    dimension: d,
-                    element_type: e,
-                    bytes,
-                } if *d == dim && *e == elem && bytes.len() == width => {
-                    data.extend_from_slice(bytes);
-                }
-                value => {
-                    let converted = normalize_value_for_column(value, types.get(i)).ok()?;
-                    match &converted {
-                        Value::Null => {
-                            nulls.push(r as u32);
-                            data.resize(data.len() + width, 0);
-                        }
-                        Value::Embedding {
-                            dimension: d,
-                            element_type: e,
-                            bytes,
-                        } if *d == dim && *e == elem && bytes.len() == width => {
-                            data.extend_from_slice(bytes);
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-        }
-        let mut column = BlockColumn::embedding(dt.clone(), rows.len(), data);
-        column.nulls = nulls;
-        adapted[i] = Some(column);
+        adapted[i] = Some(build_embedding_column(rows, types, i, &declared[i])?);
     }
     adapted.into_iter().collect()
+}
+
+fn fill_value_port_block(
+    rows: &[Vec<Value>],
+    types: &[String],
+    declared: &[storage::wal::ddl_def::DataType],
+    port_indexes: &[usize],
+    adapted: &mut [Option<storage::wal::block::BlockColumn>],
+) -> Option<()> {
+    use storage::data_block::{Column, DataBlock};
+    use storage::wal::block;
+    let mut columns = Vec::with_capacity(port_indexes.len());
+    let mut logical_types = Vec::with_capacity(port_indexes.len());
+    let mut port_types = Vec::with_capacity(port_indexes.len());
+    for &i in port_indexes {
+        let lt = port_logical_type(&types[i])?;
+        columns.push(Column::new(lt)?);
+        logical_types.push(lt);
+        port_types.push(declared[i].clone());
+    }
+    let mut block = DataBlock::new(columns, rows.len());
+    for row in rows {
+        for (slot, &i) in port_indexes.iter().enumerate() {
+            let lit = value_to_literal(row[i].clone());
+            block
+                .append_value(
+                    slot,
+                    literal_to_block_value(&lit, &logical_types[slot], &port_types[slot])?,
+                )
+                .ok()?;
+        }
+    }
+    block.finalize();
+    for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
+        .into_iter()
+        .enumerate()
+    {
+        adapted[port_indexes[slot]] = Some(column);
+    }
+    Some(())
+}
+
+fn build_embedding_column(
+    rows: &[Vec<Value>],
+    types: &[String],
+    i: usize,
+    dt: &storage::wal::ddl_def::DataType,
+) -> Option<storage::wal::block::BlockColumn> {
+    let (dim, elem) = crate::blocks::embedding_shape(&types[i])?;
+    let width = storage::definition::format::embedding_size(elem, dim);
+    let mut data = Vec::with_capacity(rows.len().checked_mul(width)?);
+    let mut nulls = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        embedding_row_into(
+            &row[i],
+            types.get(i),
+            r,
+            dim,
+            elem,
+            width,
+            &mut data,
+            &mut nulls,
+        )?;
+    }
+    let mut column = storage::wal::block::BlockColumn::embedding(dt.clone(), rows.len(), data);
+    column.nulls = nulls;
+    Some(column)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn embedding_row_into(
+    value: &Value,
+    type_text: Option<&String>,
+    row: usize,
+    dim: usize,
+    elem: i32,
+    width: usize,
+    data: &mut Vec<u8>,
+    nulls: &mut Vec<u32>,
+) -> Option<()> {
+    match value {
+        Value::Null => {
+            nulls.push(row as u32);
+            data.resize(data.len() + width, 0);
+            Some(())
+        }
+        Value::Embedding {
+            dimension,
+            element_type,
+            bytes,
+        } if *dimension == dim && *element_type == elem && bytes.len() == width => {
+            data.extend_from_slice(bytes);
+            Some(())
+        }
+        other => {
+            let converted = normalize_value_for_column(other, type_text).ok()?;
+            embedding_row_into(&converted, type_text, row, dim, elem, width, data, nulls)
+        }
+    }
 }
 
 /// `TENSOR` / `TENSORARRAY` / `MULTIVECTOR`: the value's numbers are laid out
@@ -960,12 +1083,28 @@ pub(crate) fn split_table_name(table: &str) -> (String, String) {
 /// rows: without this the predicate would read the wrong columns whenever the
 /// lowerer pruned some (the common case for a narrow projection).
 pub(crate) fn remap_columns(expr: &Expr, pos: &[usize]) -> Expr {
-    fn map(i: usize, pos: &[usize]) -> usize {
-        pos.get(i).copied().unwrap_or(usize::MAX)
+    if matches!(
+        expr,
+        Expr::Column(_) | Expr::Literal(_) | Expr::FullText(..) | Expr::Regex(..)
+    ) {
+        return remap_columns_leaf(expr, pos);
     }
+    remap_columns_tree(expr, pos)
+}
+
+fn remap_columns_leaf(expr: &Expr, pos: &[usize]) -> Expr {
+    let map = |i: usize| pos.get(i).copied().unwrap_or(usize::MAX);
     match expr {
-        Expr::Column(i) => Expr::Column(map(*i, pos)),
+        Expr::Column(i) => Expr::Column(map(*i)),
         Expr::Literal(v) => Expr::Literal(v.clone()),
+        Expr::FullText(i, query, opts) => Expr::FullText(map(*i), query.clone(), opts.clone()),
+        Expr::Regex(i, pattern) => Expr::Regex(map(*i), Box::new(remap_columns(pattern, pos))),
+        _ => unreachable!(),
+    }
+}
+
+fn remap_columns_tree(expr: &Expr, pos: &[usize]) -> Expr {
+    match expr {
         Expr::Cmp(a, op, b) => Expr::Cmp(
             Box::new(remap_columns(a, pos)),
             *op,
@@ -1001,8 +1140,7 @@ pub(crate) fn remap_columns(expr: &Expr, pos: &[usize]) -> Expr {
             name: name.clone(),
             args: args.iter().map(|e| remap_columns(e, pos)).collect(),
         },
-        Expr::FullText(i, query, opts) => Expr::FullText(map(*i, pos), query.clone(), opts.clone()),
-        Expr::Regex(i, pattern) => Expr::Regex(map(*i, pos), Box::new(remap_columns(pattern, pos))),
+        _ => unreachable!(),
     }
 }
 
@@ -1050,7 +1188,6 @@ pub(crate) fn prune_conditions(
     pred: &Expr,
     columns: &[String],
 ) -> Vec<crate::fast_rough_filter::PruneCond> {
-    use crate::fast_rough_filter::{PruneCond, PruneOp};
     let mut out = Vec::new();
     let mut stack = vec![pred];
     while let Some(expr) = stack.pop() {
@@ -1060,42 +1197,52 @@ pub(crate) fn prune_conditions(
                 stack.push(b);
             }
             Expr::Cmp(left, op, right) => {
-                let (column, value, op) = match (&**left, &**right) {
-                    (Expr::Column(i), Expr::Literal(v)) => (*i, v, *op),
-                    (Expr::Literal(v), Expr::Column(i)) => (
-                        *i,
-                        v,
-                        match op {
-                            parser::CmpOp::Lt => parser::CmpOp::Gt,
-                            parser::CmpOp::Le => parser::CmpOp::Ge,
-                            parser::CmpOp::Gt => parser::CmpOp::Lt,
-                            parser::CmpOp::Ge => parser::CmpOp::Le,
-                            other => *other,
-                        },
-                    ),
-                    _ => continue,
-                };
-                let op = match op {
-                    parser::CmpOp::Eq => PruneOp::Eq,
-                    parser::CmpOp::Lt => PruneOp::Lt,
-                    parser::CmpOp::Le => PruneOp::Le,
-                    parser::CmpOp::Gt => PruneOp::Gt,
-                    parser::CmpOp::Ge => PruneOp::Ge,
-                    parser::CmpOp::Ne => continue,
-                };
-                let Some(name) = columns.get(column) else {
-                    continue;
-                };
-                out.push(PruneCond {
-                    column: name.clone(),
-                    op,
-                    value: value.clone(),
-                });
+                if let Some(cond) = prune_condition_from_cmp(left, *op, right, columns) {
+                    out.push(cond);
+                }
             }
             _ => {}
         }
     }
     out
+}
+
+fn prune_condition_from_cmp(
+    left: &Expr,
+    op: parser::CmpOp,
+    right: &Expr,
+    columns: &[String],
+) -> Option<crate::fast_rough_filter::PruneCond> {
+    use crate::fast_rough_filter::PruneOp;
+    let (column, value, op) = match (left, right) {
+        (Expr::Column(i), Expr::Literal(v)) => (*i, v, op),
+        (Expr::Literal(v), Expr::Column(i)) => (*i, v, reverse_cmp_op(op)),
+        _ => return None,
+    };
+    let op = match op {
+        parser::CmpOp::Eq => PruneOp::Eq,
+        parser::CmpOp::Lt => PruneOp::Lt,
+        parser::CmpOp::Le => PruneOp::Le,
+        parser::CmpOp::Gt => PruneOp::Gt,
+        parser::CmpOp::Ge => PruneOp::Ge,
+        parser::CmpOp::Ne => return None,
+    };
+    let name = columns.get(column)?;
+    Some(crate::fast_rough_filter::PruneCond {
+        column: name.clone(),
+        op,
+        value: value.clone(),
+    })
+}
+
+fn reverse_cmp_op(op: parser::CmpOp) -> parser::CmpOp {
+    match op {
+        parser::CmpOp::Lt => parser::CmpOp::Gt,
+        parser::CmpOp::Le => parser::CmpOp::Ge,
+        parser::CmpOp::Gt => parser::CmpOp::Lt,
+        parser::CmpOp::Ge => parser::CmpOp::Le,
+        other => other,
+    }
 }
 
 pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
@@ -1167,77 +1314,88 @@ pub(crate) fn text_columns_wal_block(
 /// writer needs and the value the append buffer needs in one pass: it used to
 /// join the row into text and then parse that text back into `Value`s.
 pub(crate) fn encode_cell_stored(v: &Literal, ty: Option<&str>) -> String {
-    {
-        let s = v.to_slt_string();
-        // A `NULL` is a null bit in storage and no type may re-spell it: the
-        // datetime normaliser fills a missing time part, so `null` came back as
-        // the text `null 00:00:00` - a value, not a NULL
-        // (`test_null_temporal_columns`).
-        if matches!(v, Literal::Null) {
-            return s;
-        }
-        match ty {
-            // Rows are stored as text, but the reference stores the typed
-            // value, so the text has to round-trip exactly: `to_slt_string`
-            // renders six decimals for `.slt` *display* and would round a
-            // value such as `1.0 / 3.0` at insert time. Display still goes
-            // through `to_slt_string`; only storage takes this path.
-            Some(t) if is_float_type(t) => match v {
-                Literal::Float(f) => exact_float(*f),
-                // A value that arrived as text keeps its own digits, but is
-                // normalised through `f64` so `1` and `1.0` store alike.
-                _ => match s.trim().parse::<f64>() {
-                    Ok(f) => exact_float(f),
-                    Err(_) => s,
-                },
-            },
-            Some(t) if is_array_type(t) => {
-                let rendered = brace_render(&s);
-                if array_elem_is_int(t) {
-                    truncate_numbers(&rendered)
-                } else {
-                    rendered
-                }
-            }
-            // JSON columns are stored compactly (sorted keys, no spaces)
-            Some(t) if is_json_type(t) => match expression::json::parse(&s) {
-                Some(j) => j.compact(),
-                None => s,
-            },
-            Some(t) if is_datetime_type(t) => {
-                parser::normalize_datetime(&t.to_ascii_uppercase(), &s)
-            }
-            Some(t) if is_sparse_type(t) => {
-                let float = t.to_ascii_uppercase().contains("FLOAT")
-                    || t.to_ascii_uppercase().contains("DOUBLE");
-                match reshape_sparse(&s, float) {
-                    Some(v) => v,
-                    None => s,
-                }
-            }
-            Some(t) if is_embedding_type(t) => {
-                if is_bit_type(t) {
-                    pack_bit_vector(&s)
-                } else if declared_elem_is_int(t) {
-                    // an integer element type truncates the stored values
-                    truncate_numbers(&s)
-                } else {
-                    s
-                }
-            }
-            Some(t) if is_tensor_type(t) => {
-                let d = type_dim(t).unwrap_or(0);
-                if is_bit_type(t) {
-                    // `pack_bit_leaves` preserves the literal's nesting, so a
-                    // `TENSORARRAY` (whose literal is already triple-nested)
-                    // needs no extra wrapper.
-                    reshape_bit_tensor(&s, d)
-                } else {
-                    reshape_tensor(&s, d)
-                }
-            }
-            _ => s,
-        }
+    let s = v.to_slt_string();
+    // A `NULL` is a null bit in storage and no type may re-spell it.
+    if matches!(v, Literal::Null) {
+        return s;
+    }
+    let Some(t) = ty else {
+        return s;
+    };
+    if is_float_type(t) {
+        return encode_float_cell(v, s);
+    }
+    if is_array_type(t) {
+        return encode_array_cell(t, &s);
+    }
+    if is_json_type(t) {
+        return encode_json_cell(&s);
+    }
+    if is_datetime_type(t) {
+        return parser::normalize_datetime(&t.to_ascii_uppercase(), &s);
+    }
+    if is_sparse_type(t) {
+        return encode_sparse_cell(t, s);
+    }
+    if is_embedding_type(t) {
+        return encode_embedding_cell(t, s);
+    }
+    if is_tensor_type(t) {
+        return encode_tensor_cell(t, &s);
+    }
+    s
+}
+
+fn encode_float_cell(v: &Literal, s: String) -> String {
+    match v {
+        Literal::Float(f) => exact_float(*f),
+        // A value that arrived as text keeps its own digits, but is normalised
+        // through `f64` so `1` and `1.0` store alike.
+        _ => match s.trim().parse::<f64>() {
+            Ok(f) => exact_float(f),
+            Err(_) => s,
+        },
+    }
+}
+
+fn encode_array_cell(t: &str, s: &str) -> String {
+    let rendered = brace_render(s);
+    if array_elem_is_int(t) {
+        truncate_numbers(&rendered)
+    } else {
+        rendered
+    }
+}
+
+fn encode_json_cell(s: &str) -> String {
+    match expression::json::parse(s) {
+        Some(j) => j.compact(),
+        None => s.to_string(),
+    }
+}
+
+fn encode_sparse_cell(t: &str, s: String) -> String {
+    let float =
+        t.to_ascii_uppercase().contains("FLOAT") || t.to_ascii_uppercase().contains("DOUBLE");
+    reshape_sparse(&s, float).unwrap_or(s)
+}
+
+fn encode_embedding_cell(t: &str, s: String) -> String {
+    if is_bit_type(t) {
+        pack_bit_vector(&s)
+    } else if declared_elem_is_int(t) {
+        truncate_numbers(&s)
+    } else {
+        s
+    }
+}
+
+fn encode_tensor_cell(t: &str, s: &str) -> String {
+    let d = type_dim(t).unwrap_or(0);
+    if is_bit_type(t) {
+        reshape_bit_tensor(s, d)
+    } else {
+        reshape_tensor(s, d)
     }
 }
 
@@ -1426,50 +1584,56 @@ pub(crate) fn literal_cell_value(
     ty: Option<&String>,
 ) -> Result<Value> {
     if let Some(t) = ty {
-        // JSON cells are stored and rendered as compact JSON text. Running
-        // them through `parse_value` would turn `123` into an integer and
-        // `null` into SQL NULL; only a real NULL literal is SQL NULL.
-        if is_json_type(t) {
-            return Ok(match lit {
-                Literal::Null => Value::Null,
-                _ => Value::Str(encode_cell_stored(lit, Some(t.as_str()))),
-            });
-        }
-        if is_embedding_type(t) {
-            return literal_embedding_value(t, lit);
-        }
-        // Integer columns truncate to i64 first; narrow columns then wrap
-        // to their declared width. BIGINT keeps the i64 unchanged. Normalize
-        // before both storage and WAL so neither retains a fractional value.
-        let integer_cast: Option<fn(i64) -> i64> = match crate::blocks::engine::coercion_of(t) {
-            crate::blocks::engine::Coercion::Narrow(narrow) => Some(narrow),
-            _ if t.trim().eq_ignore_ascii_case("BIGINT")
-                || t.trim().eq_ignore_ascii_case("INT64") =>
-            {
-                Some(|v| v)
-            }
-            _ => None,
-        };
-        if let Some(integer_cast) = integer_cast {
-            let parsed = match lit {
-                Literal::Null => return Ok(Value::Null),
-                Literal::Int(v) => Some(*v),
-                Literal::Float(v) => Some(*v as i64),
-                Literal::Str(s) => {
-                    let s = s.trim();
-                    s.parse::<i64>()
-                        .ok()
-                        .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
-                }
-                Literal::Array(_) | Literal::Vector(_) => None,
-            };
-            if let Some(v) = parsed {
-                return Ok(Value::Int(integer_cast(v)));
-            }
+        if let Some(value) = literal_declared_cell_value(lit, t)? {
+            return Ok(value);
         }
     }
+    Ok(literal_plain_cell_value(lit, ren_str, ty))
+}
+
+fn literal_declared_cell_value(lit: &Literal, t: &str) -> Result<Option<Value>> {
+    // JSON cells are stored and rendered as compact JSON text. Running them
+    // through `parse_value` would turn `123` into an integer and `null` into SQL
+    // NULL; only a real NULL literal is SQL NULL.
+    if is_json_type(t) {
+        return Ok(Some(match lit {
+            Literal::Null => Value::Null,
+            _ => Value::Str(encode_cell_stored(lit, Some(t))),
+        }));
+    }
+    if is_embedding_type(t) {
+        return Ok(Some(literal_embedding_value(t, lit)?));
+    }
+    // Integer columns truncate to i64 first; narrow columns then wrap to their
+    // declared width. BIGINT keeps the i64 unchanged.
+    let integer_cast: Option<fn(i64) -> i64> = match crate::blocks::engine::coercion_of(t) {
+        crate::blocks::engine::Coercion::Narrow(narrow) => Some(narrow),
+        _ if t.trim().eq_ignore_ascii_case("BIGINT") || t.trim().eq_ignore_ascii_case("INT64") => {
+            Some(|v| v)
+        }
+        _ => None,
+    };
+    let Some(integer_cast) = integer_cast else {
+        return Ok(None);
+    };
+    let parsed = match lit {
+        Literal::Null => return Ok(Some(Value::Null)),
+        Literal::Int(v) => Some(*v),
+        Literal::Float(v) => Some(*v as i64),
+        Literal::Str(s) => {
+            let s = s.trim();
+            s.parse::<i64>()
+                .ok()
+                .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
+        }
+        Literal::Array(_) | Literal::Vector(_) => None,
+    };
+    Ok(parsed.map(|v| Value::Int(integer_cast(v))))
+}
+
+fn literal_plain_cell_value(lit: &Literal, ren_str: &str, ty: Option<&String>) -> Value {
     let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
-    Ok(match lit {
+    match lit {
         Literal::Null => Value::Null,
         Literal::Int(v) => {
             if keeps_text {
@@ -1487,21 +1651,7 @@ pub(crate) fn literal_cell_value(
                 Value::Float(*v)
             }
         }
-        Literal::Str(s) => {
-            if keeps_text {
-                Value::Str(s.clone())
-            } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                parse_value(&encode_cell_stored(lit, ty.map(String::as_str)))
-            } else if ty
-                .is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t))
-            {
-                // Scalar validation trims numeric/boolean text; storage must
-                // trim it too or `' 7 '` stays a string the typed WAL rejects.
-                parse_value(s.trim())
-            } else {
-                parse_value(s)
-            }
-        }
+        Literal::Str(s) => literal_string_cell_value(lit, s, ty, keeps_text),
         Literal::Array(_) | Literal::Vector(_) => {
             if ty.is_some_and(|t| !stored_text_is_display(t)) {
                 Value::Str(encode_cell_stored(lit, ty.map(String::as_str)))
@@ -1509,7 +1659,27 @@ pub(crate) fn literal_cell_value(
                 Value::Str(ren_str.to_string())
             }
         }
-    })
+    }
+}
+
+fn literal_string_cell_value(
+    lit: &Literal,
+    s: &str,
+    ty: Option<&String>,
+    keeps_text: bool,
+) -> Value {
+    if keeps_text {
+        return Value::Str(s.to_string());
+    }
+    if ty.is_some_and(|t| !stored_text_is_display(t)) {
+        return parse_value(&encode_cell_stored(lit, ty.map(String::as_str)));
+    }
+    if ty.is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t)) {
+        // Scalar validation trims numeric/boolean text; storage must trim it too
+        // or `' 7 '` stays a string the typed WAL rejects.
+        return parse_value(s.trim());
+    }
+    parse_value(s)
 }
 
 /// Converts aligned INSERT literals to the same canonical `Value` rows that
@@ -2004,48 +2174,53 @@ pub(crate) fn uses_row_id(items: &[SelectItem]) -> bool {
 /// They are hidden scan columns on every table, like `ROW_ID`, so the scan has
 /// to append them before the projection is built.
 pub(crate) fn uses_timestamps(items: &[SelectItem]) -> (bool, bool) {
-    fn in_expr(e: &ExprAst) -> (bool, bool) {
-        match e {
-            ExprAst::Func { name, args } => {
-                let create = name.eq_ignore_ascii_case("CREATE_TIMESTAMP");
-                let delete = name.eq_ignore_ascii_case("DELETE_TIMESTAMP");
-                let (c, d) = args
-                    .iter()
-                    .map(in_expr)
-                    .fold((false, false), |(c, d), (c2, d2)| (c || c2, d || d2));
-                (create || c, delete || d)
-            }
-            ExprAst::Column(c) => (
-                c.eq_ignore_ascii_case("_create_timestamp"),
-                c.eq_ignore_ascii_case("_delete_timestamp"),
-            ),
-            ExprAst::Binary(a, _, b)
-            | ExprAst::Cmp(a, _, b)
-            | ExprAst::And(a, b)
-            | ExprAst::Or(a, b) => {
-                let (c1, d1) = in_expr(a);
-                let (c2, d2) = in_expr(b);
-                (c1 || c2, d1 || d2)
-            }
-            ExprAst::Not(a) => in_expr(a),
-            _ => (false, false),
-        }
-    }
     items
         .iter()
-        .map(|it| match it {
-            SelectItem::Func { name, .. } => (
-                name.eq_ignore_ascii_case("CREATE_TIMESTAMP"),
-                name.eq_ignore_ascii_case("DELETE_TIMESTAMP"),
-            ),
-            SelectItem::Column(name) => (
-                name.eq_ignore_ascii_case("_create_timestamp"),
-                name.eq_ignore_ascii_case("_delete_timestamp"),
-            ),
-            SelectItem::Expr(e) => in_expr(e),
-            _ => (false, false),
-        })
-        .fold((false, false), |(c, d), (c2, d2)| (c || c2, d || d2))
+        .map(timestamps_in_item)
+        .fold((false, false), merge_timestamp_flags)
+}
+
+fn merge_timestamp_flags((c, d): (bool, bool), (c2, d2): (bool, bool)) -> (bool, bool) {
+    (c || c2, d || d2)
+}
+
+fn timestamps_in_item(item: &SelectItem) -> (bool, bool) {
+    match item {
+        SelectItem::Func { name, .. } => (
+            name.eq_ignore_ascii_case("CREATE_TIMESTAMP"),
+            name.eq_ignore_ascii_case("DELETE_TIMESTAMP"),
+        ),
+        SelectItem::Column(name) => (
+            name.eq_ignore_ascii_case("_create_timestamp"),
+            name.eq_ignore_ascii_case("_delete_timestamp"),
+        ),
+        SelectItem::Expr(e) => timestamps_in_expr(e),
+        _ => (false, false),
+    }
+}
+
+fn timestamps_in_expr(e: &ExprAst) -> (bool, bool) {
+    match e {
+        ExprAst::Func { name, args } => {
+            let create = name.eq_ignore_ascii_case("CREATE_TIMESTAMP");
+            let delete = name.eq_ignore_ascii_case("DELETE_TIMESTAMP");
+            let (c, d) = args
+                .iter()
+                .map(timestamps_in_expr)
+                .fold((false, false), merge_timestamp_flags);
+            (create || c, delete || d)
+        }
+        ExprAst::Column(c) => (
+            c.eq_ignore_ascii_case("_create_timestamp"),
+            c.eq_ignore_ascii_case("_delete_timestamp"),
+        ),
+        ExprAst::Binary(a, _, b)
+        | ExprAst::Cmp(a, _, b)
+        | ExprAst::And(a, b)
+        | ExprAst::Or(a, b) => merge_timestamp_flags(timestamps_in_expr(a), timestamps_in_expr(b)),
+        ExprAst::Not(a) => timestamps_in_expr(a),
+        _ => (false, false),
+    }
 }
 
 /// The name the reference prints for a column: the last identifier of a
@@ -2116,21 +2291,43 @@ pub(crate) fn insert_select_column(query: &Statement, expanded: &[String]) -> Op
 /// replaced by the output expression), but the filter runs *after* the
 /// expansion, where the values live in a synthetic column.
 pub(crate) fn rewrite_unnest_expr(e: &ExprAst, col: &str, alias: &str) -> ExprAst {
+    if matches!(e, ExprAst::Func { .. }) {
+        return rewrite_unnest_func(e, col, alias);
+    }
+    if matches!(
+        e,
+        ExprAst::Binary(..)
+            | ExprAst::Cmp(..)
+            | ExprAst::Not(_)
+            | ExprAst::And(..)
+            | ExprAst::Or(..)
+    ) {
+        return rewrite_unnest_tree(e, col, alias);
+    }
+    e.clone()
+}
+
+fn rewrite_unnest_func(e: &ExprAst, col: &str, alias: &str) -> ExprAst {
+    let ExprAst::Func { name, args } = e else {
+        unreachable!();
+    };
+    if name.eq_ignore_ascii_case("UNNEST")
+        && args.len() == 1
+        && matches!(&args[0], ExprAst::Column(c) if c.eq_ignore_ascii_case(col))
+    {
+        return ExprAst::Column(alias.to_string());
+    }
+    ExprAst::Func {
+        name: name.clone(),
+        args: args
+            .iter()
+            .map(|a| rewrite_unnest_expr(a, col, alias))
+            .collect(),
+    }
+}
+
+fn rewrite_unnest_tree(e: &ExprAst, col: &str, alias: &str) -> ExprAst {
     match e {
-        ExprAst::Func { name, args }
-            if name.eq_ignore_ascii_case("UNNEST")
-                && args.len() == 1
-                && matches!(&args[0], ExprAst::Column(c) if c.eq_ignore_ascii_case(col)) =>
-        {
-            ExprAst::Column(alias.to_string())
-        }
-        ExprAst::Func { name, args } => ExprAst::Func {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| rewrite_unnest_expr(a, col, alias))
-                .collect(),
-        },
         ExprAst::Binary(a, op, b) => ExprAst::Binary(
             Box::new(rewrite_unnest_expr(a, col, alias)),
             *op,
@@ -2150,7 +2347,7 @@ pub(crate) fn rewrite_unnest_expr(e: &ExprAst, col: &str, alias: &str) -> ExprAs
             Box::new(rewrite_unnest_expr(a, col, alias)),
             Box::new(rewrite_unnest_expr(b, col, alias)),
         ),
-        other => other.clone(),
+        _ => unreachable!(),
     }
 }
 
@@ -2297,56 +2494,75 @@ pub(crate) fn validate_insert_embedding_literal(type_text: &str, lit: &Literal) 
 /// Validates an INSERT value against its declared column type (dimension or
 /// sparse index range).
 pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
-    // A BOOLEAN cell must be `true`/`false`; the C++ CSV reader rejects anything
-    // else with a parser error (`Boolean type should be true or false`).
-    if type_text.trim().eq_ignore_ascii_case("BOOLEAN")
-        || type_text.trim().eq_ignore_ascii_case("BOOL")
-    {
-        let v = lit.trim();
-        // `NULL` arrives as literal text from the `INSERT` path, and the Thrift
-        // wire encodes booleans as 1/0.
-        if !v.is_empty()
-            && !v.eq_ignore_ascii_case("true")
-            && !v.eq_ignore_ascii_case("false")
-            && !v.eq_ignore_ascii_case("null")
-            && v != "1"
-            && v != "0"
-        {
-            return Err(Error::Invalid(
-                "parser: Boolean type should be true or false".into(),
-            ));
-        }
-    }
+    validate_boolean_insert_literal(type_text, lit)?;
     if is_sparse_type(type_text) {
         return validate_sparse_literal(type_text, lit);
     }
+    validate_scalar_insert_literal(type_text, lit)?;
+    validate_array_insert_shape(type_text, lit)?;
+    validate_tensor_dimension(type_text, lit)
+}
+
+fn validate_boolean_insert_literal(type_text: &str, lit: &str) -> Result<()> {
+    // A BOOLEAN cell must be `true`/`false`; the C++ CSV reader rejects anything
+    // else with a parser error (`Boolean type should be true or false`).
+    let tt = type_text.trim();
+    if !tt.eq_ignore_ascii_case("BOOLEAN") && !tt.eq_ignore_ascii_case("BOOL") {
+        return Ok(());
+    }
+    let v = lit.trim();
+    if !v.is_empty()
+        && !v.eq_ignore_ascii_case("true")
+        && !v.eq_ignore_ascii_case("false")
+        && !v.eq_ignore_ascii_case("null")
+        && v != "1"
+        && v != "0"
+    {
+        return Err(Error::Invalid(
+            "parser: Boolean type should be true or false".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scalar_insert_literal(type_text: &str, lit: &str) -> Result<()> {
     // A scalar column rejects text that does not parse as its type: the
     // reference's `StringToValue` fails, surfacing as a conversion error.
     let upper = type_text.trim().to_ascii_uppercase();
     let v = lit.trim();
-    if !v.is_empty() && !v.eq_ignore_ascii_case("null") {
-        let integer = upper == "INT"
-            || upper.starts_with("INTEGER")
-            || upper.starts_with("TINYINT")
-            || upper.starts_with("SMALLINT")
-            || upper.starts_with("BIGINT")
-            || upper.starts_with("HUGEINT");
-        if integer && v.parse::<i64>().is_err() && v.parse::<f64>().is_err() {
-            return Err(Error::Invalid(format!(
-                "not supported type conversion: '{v}' to {}",
-                upper
-            )));
-        }
-        let floating = upper.starts_with("DOUBLE") || upper.starts_with("FLOAT");
-        if floating && v.parse::<f64>().is_err() {
-            return Err(Error::Invalid(format!(
-                "not supported type conversion: '{v}' to {}",
-                upper
-            )));
-        }
+    if v.is_empty() || v.eq_ignore_ascii_case("null") {
+        return Ok(());
     }
-    // A column that stores a vector/tensor/array cannot take a bare scalar;
-    // the C++ engine rejects this as NOT_SUPPORTED.
+    if is_integer_type_name(&upper) && v.parse::<i64>().is_err() && v.parse::<f64>().is_err() {
+        return Err(Error::Invalid(format!(
+            "not supported type conversion: '{v}' to {}",
+            upper
+        )));
+    }
+    if is_float_type_name(&upper) && v.parse::<f64>().is_err() {
+        return Err(Error::Invalid(format!(
+            "not supported type conversion: '{v}' to {}",
+            upper
+        )));
+    }
+    Ok(())
+}
+
+fn is_integer_type_name(upper: &str) -> bool {
+    upper == "INT"
+        || upper.starts_with("INTEGER")
+        || upper.starts_with("TINYINT")
+        || upper.starts_with("SMALLINT")
+        || upper.starts_with("BIGINT")
+        || upper.starts_with("HUGEINT")
+}
+
+fn is_float_type_name(upper: &str) -> bool {
+    upper.starts_with("DOUBLE") || upper.starts_with("FLOAT")
+}
+
+fn validate_array_insert_shape(type_text: &str, lit: &str) -> Result<()> {
+    // A column that stores a vector/tensor/array cannot take a bare scalar.
     let v = lit.trim();
     if (is_embedding_type(type_text)
         || is_tensor_type(type_text)
@@ -2361,7 +2577,7 @@ pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
             type_text.trim()
         )));
     }
-    validate_tensor_dimension(type_text, lit)
+    Ok(())
 }
 
 /// C++ `DataType::SupportBloomFilter()` (`data_type.h:149`): the types
@@ -2556,41 +2772,57 @@ pub(crate) fn align_insert_rows(
 /// string keeps its text form.
 pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
     if is_int_type_text(type_text) {
-        return match value {
-            Value::Int(i) => Literal::Int(*i),
-            Value::Float(f) => Literal::Float(*f),
-            Value::Bool(b) => Literal::Int(i64::from(*b)),
-            Value::Str(s) => match s.trim().parse::<i64>() {
-                Ok(i) => Literal::Int(i),
-                Err(_) => Literal::Str(s.clone()),
-            },
-            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
-            Value::Null => Literal::Null,
-        };
+        return literal_int_from_value(value);
     }
     if is_float_type(type_text) {
-        return match value {
-            Value::Int(i) => Literal::Int(*i),
-            Value::Float(f) => Literal::Float(*f),
-            Value::Bool(b) => Literal::Float(if *b { 1.0 } else { 0.0 }),
-            Value::Str(s) => match s.trim().parse::<f64>() {
-                Ok(f) => Literal::Float(f),
-                Err(_) => Literal::Str(s.clone()),
-            },
-            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
-            Value::Null => Literal::Null,
-        };
+        return literal_float_from_value(value);
     }
     if is_bool_type_text(type_text) {
-        return match value {
-            Value::Bool(b) => Literal::Str(b.to_string()),
-            Value::Int(i) => Literal::Str((*i != 0).to_string()),
-            Value::Str(s) => Literal::Str(s.clone()),
-            Value::Float(f) => Literal::Str((*f != 0.0).to_string()),
-            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
-            Value::Null => Literal::Null,
-        };
+        return literal_bool_from_value(value);
     }
+    literal_text_from_value(value)
+}
+
+fn literal_int_from_value(value: &Value) -> Literal {
+    match value {
+        Value::Int(i) => Literal::Int(*i),
+        Value::Float(f) => Literal::Float(*f),
+        Value::Bool(b) => Literal::Int(i64::from(*b)),
+        Value::Str(s) => match s.trim().parse::<i64>() {
+            Ok(i) => Literal::Int(i),
+            Err(_) => Literal::Str(s.clone()),
+        },
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
+        Value::Null => Literal::Null,
+    }
+}
+
+fn literal_float_from_value(value: &Value) -> Literal {
+    match value {
+        Value::Int(i) => Literal::Int(*i),
+        Value::Float(f) => Literal::Float(*f),
+        Value::Bool(b) => Literal::Float(if *b { 1.0 } else { 0.0 }),
+        Value::Str(s) => match s.trim().parse::<f64>() {
+            Ok(f) => Literal::Float(f),
+            Err(_) => Literal::Str(s.clone()),
+        },
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
+        Value::Null => Literal::Null,
+    }
+}
+
+fn literal_bool_from_value(value: &Value) -> Literal {
+    match value {
+        Value::Bool(b) => Literal::Str(b.to_string()),
+        Value::Int(i) => Literal::Str((*i != 0).to_string()),
+        Value::Str(s) => Literal::Str(s.clone()),
+        Value::Float(f) => Literal::Str((*f != 0.0).to_string()),
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
+        Value::Null => Literal::Null,
+    }
+}
+
+fn literal_text_from_value(value: &Value) -> Literal {
     match value {
         Value::Int(i) => Literal::Str(i.to_string()),
         Value::Float(f) => Literal::Str(f.to_string()),
@@ -2637,11 +2869,6 @@ pub(crate) fn substitute_outer_row(
     outer_table: &str,
 ) -> String {
     let sql = collapse_dots(sql);
-    // A single-table subquery's column may be qualified with its own table,
-    // which the binder resolves through the fully-qualified one; drop *that*
-    // qualifier. A join keeps them, since they disambiguate. A qualifier that
-    // names neither the enclosing relation nor the inner table is left alone:
-    // dropping it would silently read the inner column instead.
     let inner_table = inner_table_of(&sql);
     let strip_inner = !sql.to_ascii_uppercase().contains(" JOIN ");
     let mut out = String::with_capacity(sql.len() + 16);
@@ -2650,45 +2877,76 @@ pub(crate) fn substitute_outer_row(
     while i < chars.len() {
         let c = chars[i];
         if c == '\'' {
-            // Copy the quoted run verbatim.
-            out.push(c);
-            i += 1;
-            while i < chars.len() {
-                out.push(chars[i]);
-                if chars[i] == '\'' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = copy_quoted_sql_run(&chars, i, &mut out);
             continue;
         }
-        if c.is_alphanumeric() || c == '_' || c == '.' {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.')
-            {
-                i += 1;
-            }
-            let token: String = chars[start..i].iter().collect();
-            match outer_column_value(&token, columns, row, outer_table) {
-                Some(text) => out.push_str(&text),
-                None if strip_inner
-                    && token.matches('.').count() == 1
-                    && inner_table
-                        .as_deref()
-                        .is_some_and(|table| qualifier_matches(&token, table)) =>
-                {
-                    out.push_str(token.rsplit_once('.').map(|(_, c)| c).unwrap_or(&token))
-                }
-                None => out.push_str(&token),
-            }
+        if is_sql_token_char(c) {
+            let end = scan_sql_token(&chars, i);
+            let token: String = chars[i..end].iter().collect();
+            out.push_str(&substitute_sql_token(
+                &token,
+                columns,
+                row,
+                outer_table,
+                strip_inner,
+                inner_table.as_deref(),
+            ));
+            i = end;
             continue;
         }
         out.push(c);
         i += 1;
     }
     out
+}
+
+fn is_sql_token_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.'
+}
+
+fn scan_sql_token(chars: &[char], from: usize) -> usize {
+    let mut i = from;
+    while i < chars.len() && is_sql_token_char(chars[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn copy_quoted_sql_run(chars: &[char], start: usize, out: &mut String) -> usize {
+    out.push(chars[start]);
+    let mut i = start + 1;
+    while i < chars.len() {
+        out.push(chars[i]);
+        if chars[i] == '\'' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn substitute_sql_token(
+    token: &str,
+    columns: &[(String, usize)],
+    row: &[Value],
+    outer_table: &str,
+    strip_inner: bool,
+    inner_table: Option<&str>,
+) -> String {
+    if let Some(text) = outer_column_value(token, columns, row, outer_table) {
+        return text;
+    }
+    if strip_inner
+        && token.matches('.').count() == 1
+        && inner_table.is_some_and(|table| qualifier_matches(token, table))
+    {
+        return token
+            .rsplit_once('.')
+            .map(|(_, c)| c)
+            .unwrap_or(token)
+            .to_string();
+    }
+    token.to_string()
 }
 
 pub(crate) fn outer_literal(value: &Value) -> String {
@@ -3876,128 +4134,13 @@ impl<'a> TermStream<'a> {
         self.stored = self.merge.block_stats();
         let until = self.stored.map(|s| s.0).unwrap_or(u64::MAX);
         if self.capture {
-            // A phrase child verifies only the documents where its terms align,
-            // yet the eager path paid one offset rebuild per posting of the
-            // block - 128 of them to keep a handful. When the block comes from
-            // one sealed segment's decoded mini-block, that cursor stays on it
-            // and answers `positions()` for exactly the documents a
-            // verification asks about; the rest are skipped by counting their
-            // term frequency (`TermDocCursor::positions`).
-            let mut loaded = false;
-            if let Some(src) = self.direct_positions_source() {
-                if self.merge.concat && self.merge.cached.is_none() {
-                    self.merge.cached = self.merge.pull_concat();
-                }
-                loaded = self.try_load_direct(src, until);
-            }
-            if !loaded {
-                // A memory tail, a spilled run, or a block the source does not
-                // cover alone: the per-posting path is the only one that can
-                // hand back offsets for every shape.
-                self.capture_eager(until);
-            }
+            self.load_captured_block(until);
         } else if self.merge.single {
-            if let Source::Segment(cur) = &mut self.merge.sources[0] {
-                if cur.doc().is_some() {
-                    let base = cur.pos();
-                    if let Some(rows) = cur.block_rows() {
-                        let n = rows
-                            .iter()
-                            .position(|row| *row > until)
-                            .unwrap_or(rows.len())
-                            .min(WAND_BLOCK);
-                        if n > 0 {
-                            self.docs.extend_from_slice(&rows[..n]);
-                            cur.skip(n);
-                            self.lazy_source = Some(0);
-                            self.seg_base = base;
-                        }
-                    }
-                }
-            } else {
-                let mut left = WAND_BLOCK - self.docs.len();
-                while left > 0
-                    && self.merge.extend_block(
-                        &mut self.docs,
-                        &mut self.tfs,
-                        &mut self.lens,
-                        left,
-                        until,
-                    )
-                {
-                    left = WAND_BLOCK.saturating_sub(self.docs.len());
-                }
-            }
+            self.load_single_source_block(until);
         } else if self.merge.concat {
-            let mut handled = false;
-            if self.merge.cached.is_none() {
-                self.merge.cached = self.merge.pull_concat();
-            }
-            if let Some(doc) = self.merge.cached {
-                if doc <= until {
-                    let src_idx = self.merge.next;
-                    if let Source::Segment(cur) = &mut self.merge.sources[src_idx] {
-                        if cur.doc().is_some() {
-                            let base = cur.pos();
-                            if let Some(rows) = cur.block_rows() {
-                                let n = rows
-                                    .iter()
-                                    .position(|row| *row > until)
-                                    .unwrap_or(rows.len())
-                                    .min(WAND_BLOCK);
-                                // Only take the lazy zero-copy path when this single
-                                // segment block satisfies the entire TermStream block
-                                // (i.e. `rows` runs up to `until` or `WAND_BLOCK`),
-                                // otherwise fall back to `extend_block` which can
-                                // pull from subsequent concatenated sources.
-                                if n > 0
-                                    && (n == WAND_BLOCK || rows.len() > n || cur.is_exhausted())
-                                {
-                                    self.docs.extend_from_slice(&rows[..n]);
-                                    cur.skip(n);
-                                    self.merge.cached = None;
-                                    self.lazy_source = Some(src_idx);
-                                    self.seg_base = base;
-                                    handled = true;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    handled = true;
-                }
-            } else {
-                handled = true;
-            }
-            if !handled {
-                let mut left = WAND_BLOCK - self.docs.len();
-                while left > 0
-                    && self.merge.extend_block(
-                        &mut self.docs,
-                        &mut self.tfs,
-                        &mut self.lens,
-                        left,
-                        until,
-                    )
-                {
-                    left = WAND_BLOCK.saturating_sub(self.docs.len());
-                }
-            }
+            self.load_concat_source_block(until);
         } else {
-            // Nothing is copied per posting here: a sealed chunk hands back its
-            // decoded mini-block in one call, and the merge copies the columns.
-            let mut left = WAND_BLOCK - self.docs.len();
-            while left > 0
-                && self.merge.extend_block(
-                    &mut self.docs,
-                    &mut self.tfs,
-                    &mut self.lens,
-                    left,
-                    until,
-                )
-            {
-                left = WAND_BLOCK.saturating_sub(self.docs.len());
-            }
+            self.extend_merge_block(until);
         }
         if self.docs.is_empty() {
             return false;
@@ -4013,6 +4156,111 @@ impl<'a> TermStream<'a> {
             self.loaded = true;
         }
         true
+    }
+
+    /// The `capture` mode's block load: a direct mini-block when one source can
+    /// answer positions, otherwise the eager per-posting path.
+    fn load_captured_block(&mut self, until: u64) {
+        // A phrase child verifies only the documents where its terms align,
+        // yet the eager path paid one offset rebuild per posting of the
+        // block - 128 of them to keep a handful. When the block comes from
+        // one sealed segment's decoded mini-block, that cursor stays on it
+        // and answers `positions()` for exactly the documents a
+        // verification asks about; the rest are skipped by counting their
+        // term frequency (`TermDocCursor::positions`).
+        let mut loaded = false;
+        if let Some(src) = self.direct_positions_source() {
+            if self.merge.concat && self.merge.cached.is_none() {
+                self.merge.cached = self.merge.pull_concat();
+            }
+            loaded = self.try_load_direct(src, until);
+        }
+        if !loaded {
+            // A memory tail, a spilled run, or a block the source does not
+            // cover alone: the per-posting path is the only one that can
+            // hand back offsets for every shape.
+            self.capture_eager(until);
+        }
+    }
+
+    fn block_rows_limit(rows: &[u64], until: u64) -> usize {
+        rows.iter()
+            .position(|row| *row > until)
+            .unwrap_or(rows.len())
+            .min(WAND_BLOCK)
+    }
+
+    fn load_single_source_block(&mut self, until: u64) {
+        if let Source::Segment(cur) = &mut self.merge.sources[0] {
+            if cur.doc().is_some() {
+                let base = cur.pos();
+                if let Some(rows) = cur.block_rows() {
+                    let n = Self::block_rows_limit(rows, until);
+                    if n > 0 {
+                        self.docs.extend_from_slice(&rows[..n]);
+                        cur.skip(n);
+                        self.lazy_source = Some(0);
+                        self.seg_base = base;
+                    }
+                }
+            }
+        } else {
+            self.extend_merge_block(until);
+        }
+    }
+
+    fn load_concat_source_block(&mut self, until: u64) {
+        if self.merge.cached.is_none() {
+            self.merge.cached = self.merge.pull_concat();
+        }
+        let handled = match self.merge.cached {
+            Some(doc) if doc <= until => self.try_take_concat_segment(until),
+            _ => true,
+        };
+        if !handled {
+            self.extend_merge_block(until);
+        }
+    }
+
+    /// Takes this concatenated source's whole block in one copy when it alone
+    /// covers the TermStream block; `false` leaves it to `extend_merge_block`.
+    fn try_take_concat_segment(&mut self, until: u64) -> bool {
+        let src_idx = self.merge.next;
+        let Source::Segment(cur) = &mut self.merge.sources[src_idx] else {
+            return false;
+        };
+        if cur.doc().is_none() {
+            return false;
+        }
+        let base = cur.pos();
+        let Some(rows) = cur.block_rows() else {
+            return false;
+        };
+        let n = Self::block_rows_limit(rows, until);
+        // Only take the lazy zero-copy path when this single segment block
+        // satisfies the entire TermStream block (i.e. `rows` runs up to `until`
+        // or `WAND_BLOCK`), otherwise fall back to `extend_block` which can
+        // pull from subsequent concatenated sources.
+        if n == 0 || !(n == WAND_BLOCK || rows.len() > n || cur.is_exhausted()) {
+            return false;
+        }
+        self.docs.extend_from_slice(&rows[..n]);
+        cur.skip(n);
+        self.merge.cached = None;
+        self.lazy_source = Some(src_idx);
+        self.seg_base = base;
+        true
+    }
+
+    fn extend_merge_block(&mut self, until: u64) {
+        let mut left = WAND_BLOCK - self.docs.len();
+        while left > 0
+            && self
+                .merge
+                .extend_block(&mut self.docs, &mut self.tfs, &mut self.lens, left, until)
+        {
+            left = WAND_BLOCK.saturating_sub(self.docs.len());
+        }
     }
 
     /// The current document (None once exhausted).
@@ -5000,85 +5248,76 @@ impl MultiVectorIndex {
         // The PLAID document list is `plaid_seqs`, which a cold start restores
         // without the sealed readers, so coverage is measured against it rather
         // than against `doc_count()`.
+        if self.try_plaid_insert(seq, &doc, replacing) {
+            return;
+        }
+        self.try_smve_insert(seq, &doc, replacing);
+        self.insert_tail_doc(seq, doc);
+    }
+
+    fn try_plaid_insert(&mut self, seq: u64, doc: &[Vec<f32>], replacing: bool) -> bool {
+        if self.plaid.is_none() {
+            return false;
+        }
         let covered = self
             .plaid
             .as_ref()
             .is_some_and(|p| p.doc_num() as usize == self.plaid_seqs.len());
-        // The reference's `PlaidIndexInMem::Insert`: once a trained index
-        // covers every document, a new row is added to it **directly**. The raw
-        // tokens were only the buffer the build consumed, and
-        // `BuildIndexWithGlobalCentroids` clears that buffer afterwards - so a
-        // row the index holds must not be kept here as well. It used to be, and
-        // every vector of a built index existed twice (once as f32 tokens, once
-        // as centroid ids + residual codes).
-        //
-        // `add_multiple_docs_embeddings` takes the flat tokens and encodes them;
-        // the buffer is a transient for that call only.
-        if self.plaid.is_some() {
-            let mut attempted = false;
-            let mut appended = false;
-            if !replacing && covered {
-                attempted = true;
-                let flat: Vec<f32> = doc.iter().flatten().copied().collect();
-                if let Some(index) = self.plaid.as_mut() {
-                    appended = index
-                        .add_multiple_docs_embeddings(&flat, &[doc.len() as u32])
-                        .is_ok();
-                }
-            }
-            if appended {
-                // A row that was buffered before (a re-add of a row the index
-                // had not taken yet) must not stay in both places.
-                if let Some(old) = self.tail.remove(&seq) {
-                    self.tail_bytes = self.tail_bytes.saturating_sub(multivector_doc_bytes(&old));
-                    self.tail_generation += 1;
-                }
-                self.plaid_seqs.push(seq);
-                self.plaid_seq_doc
-                    .insert(seq, (self.plaid_seqs.len() - 1) as u32);
-                return;
-            }
-            // Only two cases need a rebuild: the encode was refused (the index
-            // is in an unknown state), or this row id **already** has a
-            // document in the index (`plaid_seqs` would then name two documents
-            // for one row). Neither an `UPDATE` nor a `DELETE` is either of
-            // them: `UPDATE` writes a new row id and tombstones the old one,
-            // and the tombstone mask hides it.
-            let duplicated = self.plaid_seq_doc.contains_key(&seq);
-            if attempted || duplicated {
-                self.plaid = None;
-                self.plaid_seqs.clear();
-                self.plaid_seq_doc.clear();
-                self.plaid_dropped = true;
+        let mut attempted = false;
+        let mut appended = false;
+        if !replacing && covered {
+            attempted = true;
+            let flat: Vec<f32> = doc.iter().flatten().copied().collect();
+            if let Some(index) = self.plaid.as_mut() {
+                appended = index
+                    .add_multiple_docs_embeddings(&flat, &[doc.len() as u32])
+                    .is_ok();
             }
         }
-        // `SMVEIndexInMem::BuildFromColumn` runs per inserted block; the BMP
-        // accepts one document at a time, incrementally (no per-row rebuild).
-        // A row id already present in `smve_seqs` (a same-id re-add/update that
-        // bypassed `tail`) would name two documents for one row; drop the
-        // in-memory SMVE and let the exact scan answer rather than return a
-        // duplicate row id.
-        let smve_duplicate_or_out_of_order = self.smve_seqs.last().is_some_and(|last| seq <= *last);
-        if let Some(index) = self.smve.as_mut() {
-            let label = index.row_count() as u32;
-            if replacing
-                || smve_duplicate_or_out_of_order
-                || index.add_document(label, &doc).is_err()
-            {
-                self.smve = None;
-                self.smve_seqs.clear();
-            } else {
-                self.smve_seqs.push(seq);
-                // Check the memory budget at power-of-two growth points so
-                // `heap_bytes` is amortised over the writes, not paid per row.
-                if index.row_count().is_power_of_two()
-                    && index.heap_bytes() > effective_smve_budget()
-                {
-                    self.smve = None;
-                    self.smve_seqs.clear();
-                }
+        if appended {
+            // A row that was buffered before must not stay in both places.
+            if let Some(old) = self.tail.remove(&seq) {
+                self.tail_bytes = self.tail_bytes.saturating_sub(multivector_doc_bytes(&old));
+                self.tail_generation += 1;
             }
+            self.plaid_seqs.push(seq);
+            self.plaid_seq_doc
+                .insert(seq, (self.plaid_seqs.len() - 1) as u32);
+            return true;
         }
+        // Only two cases need a rebuild: the encode was refused, or this row id
+        // **already** has a document in the index.
+        let duplicated = self.plaid_seq_doc.contains_key(&seq);
+        if attempted || duplicated {
+            self.plaid = None;
+            self.plaid_seqs.clear();
+            self.plaid_seq_doc.clear();
+            self.plaid_dropped = true;
+        }
+        false
+    }
+
+    fn try_smve_insert(&mut self, seq: u64, doc: &[Vec<f32>], replacing: bool) {
+        let Some(index) = self.smve.as_mut() else {
+            return;
+        };
+        let duplicate_or_out_of_order = self.smve_seqs.last().is_some_and(|last| seq <= *last);
+        let label = index.row_count() as u32;
+        if replacing || duplicate_or_out_of_order || index.add_document(label, doc).is_err() {
+            self.smve = None;
+            self.smve_seqs.clear();
+            return;
+        }
+        self.smve_seqs.push(seq);
+        // Check the memory budget at power-of-two growth points so `heap_bytes`
+        // is amortised over the writes, not paid per row.
+        if index.row_count().is_power_of_two() && index.heap_bytes() > effective_smve_budget() {
+            self.smve = None;
+            self.smve_seqs.clear();
+        }
+    }
+
+    fn insert_tail_doc(&mut self, seq: u64, doc: Vec<Vec<f32>>) {
         if let Some(old) = self.tail.remove(&seq) {
             self.tail_bytes = self.tail_bytes.saturating_sub(multivector_doc_bytes(&old));
         }
@@ -5145,57 +5384,24 @@ impl MultiVectorIndex {
         };
         // `IsIncrementalMode`: a trained index takes the buffered rows directly
         // (`BuildIndexWithGlobalCentroids`), with no retraining and no minimum
-        // size - the centroids it already holds are the ones the new rows are
-        // encoded against. Falling through to the training branch instead
-        // retrained over the whole segment on every checkpoint.
+        // size.
         if self.plaid.is_some() && !self.tail.is_empty() && self.append_tail_to_plaid() {
             return;
         }
         let total_all: usize = self.tail.values().map(Vec::len).sum();
         let avg_tokens = (total_all / self.tail.len().max(1)).max(1);
-        // `PlaidIndexInMem` is capped by `mem_index_capacity`
-        // (`default_values.cppm:114`) and dumps what the cap allowed; the rest of
-        // the buffer waits for the next dump. The budget plays the cap's role
-        // here because this port has no buffer manager behind the index - a
-        // buffer past it is a reason to build **less**, not a reason to give the
-        // column up to the exact scan for the life of the process.
         let cap = self
             .plaid_memory_room(avg_tokens, cfg.nbits)
             .saturating_mul(avg_tokens);
-        // Do not reserve for the whole tail when the memory ceiling only lets
-        // `cap` tokens in: the estimate is an average, so a long-document tail
-        // could reserve gigabytes it then never fills.
-        let estimated_tokens = self.tail.len().saturating_mul(avg_tokens).min(cap);
-        let mut flat = Vec::with_capacity(estimated_tokens.saturating_mul(self.dims.max(1)));
-        let mut lens = Vec::new();
-        let mut seqs = Vec::new();
-        for (seq, doc) in &self.tail {
-            if flat.len() / self.dims.max(1) >= cap {
-                break;
-            }
-            seqs.push(*seq);
-            lens.push(doc.len() as u32);
-            for token in doc {
-                flat.extend_from_slice(token);
-            }
-        }
+        let (flat, lens, seqs) = self.flatten_plaid_tail(cap);
         let total = flat.len() / self.dims.max(1);
         let threshold = 256usize.max(cfg.n_centroids as usize * 32);
         if total < threshold {
             return;
         }
-        let mut k = if cfg.n_centroids == 0 {
-            index::plaid::PlaidIndex::compute_auto_n_centroids(total as u64)
-        } else {
-            cfg.n_centroids
-        };
-        while k > 8 && total < 32 * k as usize {
-            k >>= 1;
-        }
-        k = k.div_ceil(8) * 8;
-        if k as usize > total {
+        let Some(k) = plaid_centroid_count(cfg.n_centroids, total) else {
             return;
-        }
+        };
         let Ok(mut index) =
             index::plaid::PlaidIndex::new(0, self.dims as u32, cfg.nbits, k, cfg.colbertsar)
         else {
@@ -5205,8 +5411,7 @@ impl MultiVectorIndex {
             return;
         };
         if index.train(k, &flat, total, 4).is_err() {
-            // Not recorded as final: a failed training can be transient (heap
-            // pressure), and the next build may succeed.
+            // Not recorded as final: a failed training can be transient.
             return;
         }
         if index.add_multiple_docs_embeddings(&flat, &lens).is_err() {
@@ -5221,10 +5426,7 @@ impl MultiVectorIndex {
         self.plaid_seqs = seqs;
         self.plaid_dropped = false;
         self.plaid_unavailable = false;
-        // The documents the index took are no longer buffered - the buffer was
-        // the build's input, not a second copy of the data
-        // (`buffered_embeddings_.clear` in the reference). Rows the cap kept out
-        // stay, and the next dump takes them.
+        // The documents the index took are no longer buffered.
         for seq in &self.plaid_seqs {
             self.tail.remove(seq);
         }
@@ -5234,6 +5436,26 @@ impl MultiVectorIndex {
             .map(|doc| multivector_doc_bytes(doc))
             .sum();
         self.tail_generation += 1;
+    }
+
+    fn flatten_plaid_tail(&self, cap: usize) -> (Vec<f32>, Vec<u32>, Vec<u64>) {
+        let avg_tokens =
+            (self.tail.values().map(Vec::len).sum::<usize>() / self.tail.len().max(1)).max(1);
+        let estimated_tokens = self.tail.len().saturating_mul(avg_tokens).min(cap);
+        let mut flat = Vec::with_capacity(estimated_tokens.saturating_mul(self.dims.max(1)));
+        let mut lens = Vec::new();
+        let mut seqs = Vec::new();
+        for (seq, doc) in &self.tail {
+            if flat.len() / self.dims.max(1) >= cap {
+                break;
+            }
+            seqs.push(*seq);
+            lens.push(doc.len() as u32);
+            for token in doc {
+                flat.extend_from_slice(token);
+            }
+        }
+        (flat, lens, seqs)
     }
 
     /// How many documents the in-process index may hold under
@@ -5508,73 +5730,32 @@ impl MultiVectorIndex {
         if materialization::active() {
             materialization::reserve_elements::<f32>(query.iter().map(Vec::len).sum())?;
         }
+        if let Some(hits) = self.search_plaid_indexes(query, k, dead, &mut exact, plaid, allowed)? {
+            return self.finish_plaid_hits(hits, query, k, dead, allowed);
+        }
+        if let Some(hits) = self.search_smve(query, k, dead, &mut exact, allowed)? {
+            return Ok(hits);
+        }
+        self.search_exact_chunks(query, k, dead, exact, allowed)
+    }
+
+    /// The PLAID path: every published chunk plus, when it matches the row
+    /// map, the memory index. `None` when no PLAID index is published, which
+    /// lets the caller try SMVE and then the exact paths.
+    fn search_plaid_indexes(
+        &self,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        exact: &mut Option<ExactScorer<'_>>,
+        plaid: &PlaidSearchOptions,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Option<Vec<(u64, f32)>>> {
         let flat: Vec<f32> = query.iter().flatten().copied().collect();
         let topn = k.max(1);
         let n_doc = plaid.n_doc_to_score.max(topn);
         let n_full = plaid.n_full_scores.clamp(topn, n_doc);
         let has_exact = exact.is_some();
-        let search_plaid = |index: &index::plaid::PlaidIndex, mask: &index::plaid::Bitmask| {
-            if plaid.gather {
-                // Gather mode returns a coarse-ranked pool to the column's `ExactScorer`
-                // (which runs below on all collected hits) instead of narrowing to `topn`
-                // with PLAID's residual codes first. Without an `ExactScorer` (index-only
-                // callers), fall back to PLAID's residual rerank over the Gather scores.
-                let pool = if has_exact {
-                    if plaid.gather_pool > 0 {
-                        plaid.gather_pool.max(topn)
-                    } else {
-                        topn.saturating_mul(25)
-                            .clamp(500, 2000)
-                            .min(n_doc)
-                            .max(topn)
-                    }
-                } else {
-                    topn
-                };
-                let cfg = index::plaid::PlaidGatherConfig {
-                    n_ivf_probe: plaid.n_ivf_probe,
-                    top_n: pool,
-                    alpha: plaid.gather_alpha,
-                    alpha_k: topn,
-                    residual_rerank: !has_exact,
-                    n_full_scores: n_full,
-                };
-                if materialization::active() {
-                    return index.search_gather_bounded(
-                        &flat,
-                        query.len(),
-                        mask,
-                        cfg,
-                        materialization::reserve,
-                    );
-                }
-                return Ok(index.search_gather(&flat, query.len(), mask, cfg));
-            }
-            if materialization::active() {
-                index.search_with_bitmask_bounded(
-                    &flat,
-                    query.len(),
-                    topn,
-                    mask,
-                    plaid.n_ivf_probe,
-                    plaid.centroid_score_threshold,
-                    n_doc,
-                    n_full,
-                    materialization::reserve,
-                )
-            } else {
-                Ok(index.search_with_bitmask(
-                    &flat,
-                    query.len(),
-                    topn,
-                    mask,
-                    plaid.n_ivf_probe,
-                    plaid.centroid_score_threshold,
-                    n_doc,
-                    n_full,
-                ))
-            }
-        };
         let mut hits: Vec<(u64, f32)> = Vec::new();
         let mut indexed = false;
         if let Some(index) = &self.plaid {
@@ -5584,7 +5765,17 @@ impl MultiVectorIndex {
                 // statement admits take part in the search.
                 materialization::reserve_elements::<u64>((index.doc_num() as usize).div_ceil(64))?;
                 let mask = self.plaid_filter_mask(index.doc_num() as usize, dead, allowed);
-                let result = search_plaid(index, &mask)?;
+                let result = search_plaid_one(
+                    index,
+                    &flat,
+                    query.len(),
+                    topn,
+                    n_doc,
+                    n_full,
+                    has_exact,
+                    plaid,
+                    &mask,
+                )?;
                 materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
                 hits.extend(
                     result
@@ -5601,7 +5792,17 @@ impl MultiVectorIndex {
             indexed = true;
             materialization::reserve_elements::<u64>(chunk.row_ids.len().div_ceil(64))?;
             let mask = plaid_mask_rows(&chunk.row_ids, dead, allowed);
-            let result = search_plaid(&chunk.index, &mask)?;
+            let result = search_plaid_one(
+                &chunk.index,
+                &flat,
+                query.len(),
+                topn,
+                n_doc,
+                n_full,
+                has_exact,
+                plaid,
+                &mask,
+            )?;
             materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
             hits.extend(
                 result
@@ -5613,105 +5814,140 @@ impl MultiVectorIndex {
                     }),
             );
         }
-        if indexed {
-            // The residual codes rank the shortlist; the column holds the
-            // float32 tokens. `ExactScorer` re-scores the rows the probe
-            // returned the way the SMVE branch does, which removes the code's
-            // quantization error from the score the caller sees. It costs one
-            // batch over `topn` rows (200 by default), and without it the
-            // ranking carries `±0.1` per token at a coarse centroid budget:
-            // an unrelated unit whose codes under-reconstruct their magnitude
-            // wins the MaxSim outright.
-            if let Some(rank) = exact.as_mut() {
-                rerank_tensor_hits(&mut hits, *rank)?;
-            }
+        if !indexed {
+            return Ok(None);
+        }
+        // The residual codes rank the shortlist; the column holds the
+        // float32 tokens. `ExactScorer` re-scores the rows the probe
+        // returned the way the SMVE branch does, which removes the code's
+        // quantization error from the score the caller sees. It costs one
+        // batch over `topn` rows (200 by default), and without it the
+        // ranking carries `±0.1` per token at a coarse centroid budget:
+        // an unrelated unit whose codes under-reconstruct their magnitude
+        // wins the MaxSim outright.
+        if let Some(rank) = exact.as_mut() {
+            rerank_tensor_hits(&mut hits, *rank)?;
+        }
+        Ok(Some(hits))
+    }
 
-            // A short answer is the probe's answer, not a missing table: IVF
-            // visited `n_ivf_probe` centroids and `centroid_score_threshold` may
-            // have dropped more, which is what the reference returns as well -
-            // the caller merges the chunks and does not rescan them. Rescanning
-            // here (every document, decoded and scored exactly) was the query
-            // path's dominant cost and disagreed with the index: the exact rows
-            // it added ranked above the approximate ones, so one query answered
-            // two ways depending on what was published.
-            //
-            // The buffer neither index has taken is the one exception, exactly
-            // the `(start_offset, row_count)` range an unbuilt
-            // `PlaidIndexInMem` returns: those rows have no index entry, so they
-            // are scored from their tokens.
-            let admit =
-                |seq: u64| !dead.contains(seq) && allowed.is_none_or(|set| set.contains(&seq));
-            for (seq, doc) in &self.tail {
-                if doc.is_empty() || !admit(*seq) {
-                    continue;
-                }
-                materialization::reserve_elements::<(u64, f32)>(1)?;
-                hits.push((*seq, maxsim_tokens(query, doc)));
+    /// Scores the rows the probes still left in the memory tail and returns
+    /// the final top-k.
+    fn finish_plaid_hits(
+        &self,
+        mut hits: Vec<(u64, f32)>,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Vec<(u64, f32)>> {
+        // A short answer is the probe's answer, not a missing table: IVF
+        // visited `n_ivf_probe` centroids and `centroid_score_threshold` may
+        // have dropped more, which is what the reference returns as well -
+        // the caller merges the chunks and does not rescan them. Rescanning
+        // here (every document, decoded and scored exactly) was the query
+        // path's dominant cost and disagreed with the index: the exact rows
+        // it added ranked above the approximate ones, so one query answered
+        // two ways depending on what was published.
+        //
+        // The buffer neither index has taken is the one exception, exactly
+        // the `(start_offset, row_count)` range an unbuilt
+        // `PlaidIndexInMem` returns: those rows have no index entry, so they
+        // are scored from their tokens.
+        let admit = |seq: u64| !dead.contains(seq) && allowed.is_none_or(|set| set.contains(&seq));
+        for (seq, doc) in &self.tail {
+            if doc.is_empty() || !admit(*seq) {
+                continue;
             }
-            hits.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
-            });
-            hits.truncate(k);
-            return Ok(hits);
+            materialization::reserve_elements::<(u64, f32)>(1)?;
+            hits.push((*seq, maxsim_tokens(query, doc)));
         }
-        // `SMVEIndexInMem::Search`: BMP over the sparse codes yields candidates
-        // that the reference re-ranks with exact MaxSim from the column; the
-        // `exact` callback supplies that score here.
-        if let Some(index) = &self.smve {
-            if index.row_count() == self.smve_seqs.len() {
-                let filter_active = !dead.is_empty() || allowed.is_some();
-                let candidate_k = k.max(1).saturating_mul(5);
-                materialization::reserve(index.search_workspace_bytes(
-                    query.len(),
-                    candidate_k,
-                    1,
-                ))?;
-                let (scores, docs) = if filter_active {
-                    index.search_candidates_filtered(query, candidate_k, |label| {
-                        self.smve_seqs.get(label as usize).is_some_and(|seq| {
-                            !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq))
-                        })
-                    })
-                } else {
-                    index.search_candidates(query, candidate_k, None)
-                };
-                materialization::reserve_elements::<(u64, f32)>(docs.len())?;
-                let mut hits: Vec<(u64, f32)> = docs
-                    .iter()
-                    .zip(&scores)
-                    .filter_map(|(doc, score)| {
-                        self.smve_seqs.get(*doc as usize).map(|seq| (*seq, *score))
-                    })
-                    .filter(|(seq, _)| !dead.contains(*seq))
-                    .collect();
-                // All over-fetched candidates are exact re-ranked; truncating
-                // to `k` before this step made `overfetch` pure cost.
-                if let Some(rank) = exact.as_mut() {
-                    rerank_tensor_hits(&mut hits, *rank)?;
-                }
-                // Same rule as the PLAID branch: a short answer means the BMP
-                // candidates did not cover the query, and the exact scans below
-                // are what makes `topn` mean `topn`.
-                if hits.len() >= k {
-                    hits.sort_by(|a, b| {
-                        b.1.partial_cmp(&a.1)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then(a.0.cmp(&b.0))
-                    });
-                    hits.truncate(k);
-                    return Ok(hits);
-                }
-            }
+        Ok(sort_topk_hits(hits, k))
+    }
+
+    /// `SMVEIndexInMem::Search`: BMP over the sparse codes yields candidates
+    /// that the reference re-ranks with exact MaxSim from the column; the
+    /// `exact` callback supplies that score here. `None` when the SMVE index
+    /// is absent or the candidate set is short of `k`, so the caller falls
+    /// back to the exact scans.
+    fn search_smve(
+        &self,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        exact: &mut Option<ExactScorer<'_>>,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Option<Vec<(u64, f32)>>> {
+        let Some(index) = &self.smve else {
+            return Ok(None);
+        };
+        if index.row_count() != self.smve_seqs.len() {
+            return Ok(None);
         }
+        let filter_active = !dead.is_empty() || allowed.is_some();
+        let candidate_k = k.max(1).saturating_mul(5);
+        materialization::reserve(index.search_workspace_bytes(query.len(), candidate_k, 1))?;
+        let (scores, docs) = if filter_active {
+            index.search_candidates_filtered(query, candidate_k, |label| {
+                self.smve_seqs.get(label as usize).is_some_and(|seq| {
+                    !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq))
+                })
+            })
+        } else {
+            index.search_candidates(query, candidate_k, None)
+        };
+        materialization::reserve_elements::<(u64, f32)>(docs.len())?;
+        let mut hits: Vec<(u64, f32)> = docs
+            .iter()
+            .zip(&scores)
+            .filter_map(|(doc, score)| self.smve_seqs.get(*doc as usize).map(|seq| (*seq, *score)))
+            .filter(|(seq, _)| !dead.contains(*seq))
+            .collect();
+        // All over-fetched candidates are exact re-ranked; truncating to `k`
+        // before this step made `overfetch` pure cost.
+        if let Some(rank) = exact.as_mut() {
+            rerank_tensor_hits(&mut hits, *rank)?;
+        }
+        // Same rule as the PLAID branch: a short answer means the BMP
+        // candidates did not cover the query, and the exact scans below are
+        // what makes `topn` mean `topn`.
+        if hits.len() >= k {
+            return Ok(Some(sort_topk_hits(hits, k)));
+        }
+        Ok(None)
+    }
+
+    fn search_exact_chunks(
+        &self,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        mut exact: Option<ExactScorer<'_>>,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Vec<(u64, f32)>> {
+        let candidates = self.collect_sealed_candidates(query, k, dead, allowed)?;
         let mut hits: Vec<(u64, f32)> = Vec::new();
+        if let Some(rank) = exact.as_mut() {
+            materialization::reserve_elements::<(u64, f32)>(candidates.len())?;
+            hits.extend(rank(&candidates)?);
+        }
+        self.search_exact_tail(&mut hits, query, k, dead, allowed)?;
+        Ok(sort_topk_hits(hits, k))
+    }
+
+    /// A published chunk holds no vectors any more: its prefilter names the
+    /// candidates and the column scores them, one batch for every chunk.
+    fn collect_sealed_candidates(
+        &self,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Vec<u64>> {
         // The statement's filter, as the reference's bitmask: a document it
         // rejects is never a candidate, so the cuts below count rows the query
         // may actually return.
         let keep = |seq: u64| !dead.contains(seq) && allowed.is_none_or(|set| set.contains(&seq));
-        // A published chunk holds no vectors any more: its prefilter names the
-        // candidates and the column scores them, one batch for every chunk.
         let mut candidates: Vec<u64> = Vec::new();
         for (ids, pq) in &self.sealed {
             let admit = |doc: usize| ids.get(doc).copied().is_some_and(keep);
@@ -5747,85 +5983,119 @@ impl MultiVectorIndex {
             materialization::reserve_elements::<u64>(docs.len())?;
             candidates.extend(docs.into_iter().filter_map(|doc| ids.get(doc).copied()));
         }
-        if let Some(rank) = exact.as_mut() {
-            materialization::reserve_elements::<(u64, f32)>(candidates.len())?;
-            hits.extend(rank(&candidates)?);
-        }
-        // The memory segment: once the tail holds enough embeddings the
-        // reference builds an in-memory `EMVBIndex` and searches it; the
-        // survivors are re-scored exactly from the raw tokens.
+        Ok(candidates)
+    }
+
+    /// The memory segment: once the tail holds enough embeddings the
+    /// reference builds an in-memory `EMVBIndex` and searches it; the
+    /// survivors are re-scored exactly from the raw tokens.
+    fn search_exact_tail(
+        &self,
+        hits: &mut Vec<(u64, f32)>,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<()> {
         let tail_embeddings: usize = self.tail.values().map(Vec::len).sum();
-        if tail_embeddings >= emvb_build_threshold() {
-            let mut guard = self.tail_emvb.lock().unwrap();
-            if guard
-                .as_ref()
-                .map(|t| t.generation != self.tail_generation)
-                .unwrap_or(true)
-            {
-                if materialization::active() {
-                    materialization::reserve(storage::emvb_segment::build_emvb_workspace_bytes(
-                        self.dims,
-                        self.tail.len(),
-                        tail_embeddings,
-                    ))?;
-                }
-                let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
-                let mut seqs = Vec::with_capacity(self.tail.len());
-                for (i, (seq, doc)) in self.tail.iter().enumerate() {
-                    docs.push((i as u32, doc.as_slice()));
-                    seqs.push(*seq);
-                }
-                let data = storage::emvb_segment::build_emvb(self.dims, 0, &docs);
-                *guard = Some(MvTailEmvb {
-                    generation: self.tail_generation,
-                    data,
-                    seqs,
-                });
-            }
-            if let Some(tail) = guard.as_ref() {
-                // `keep` is the reference's bitmask, applied to the candidates:
-                // asking for `k` is enough because the cut only ever counts live
-                // rows (the old `k + dead.len()` over-fetch could still come
-                // back short whenever the statement's own predicate - not just a
-                // delete - excluded candidates).
-                let admit = |doc: usize| tail.seqs.get(doc).copied().is_some_and(keep);
-                let view = tail.data.view();
-                materialization::reserve(view.search_workspace_bytes(query.len()))?;
-                materialization::reserve_elements::<(u64, f32)>(topn.min(tail.seqs.len()))?;
-                for (doc, _) in view.search_filtered(
-                    query,
-                    k.max(1),
-                    index::emvb::EmvbSearchOptions::for_topk(k.max(1)),
-                    &admit,
-                ) {
-                    let Some(seq) = tail.seqs.get(doc as usize) else {
-                        continue;
-                    };
-                    if let Some(tokens) = self.tail.get(seq) {
-                        hits.push((*seq, maxsim_tokens(query, tokens)));
-                    }
-                }
-            }
-            drop(guard);
-        } else {
-            for (seq, doc) in &self.tail {
-                if dead.contains(*seq)
-                    || doc.is_empty()
-                    || allowed.is_some_and(|set| !set.contains(seq))
-                {
-                    continue;
-                }
-                materialization::reserve_elements::<(u64, f32)>(1)?;
-                hits.push((*seq, maxsim_tokens(query, doc)));
+        if tail_embeddings < emvb_build_threshold() {
+            return self.search_tail_tokens_into(hits, query, dead, allowed);
+        }
+        let mut guard = self.tail_emvb.lock().unwrap();
+        self.refresh_tail_emvb(&mut guard, tail_embeddings)?;
+        if let Some(tail) = guard.as_ref() {
+            // `keep` is the reference's bitmask, applied to the candidates:
+            // asking for `k` is enough because the cut only ever counts live
+            // rows (the old `k + dead.len()` over-fetch could still come
+            // back short whenever the statement's own predicate - not just a
+            // delete - excluded candidates).
+            self.search_tail_emvb_into(hits, tail, query, k, dead, allowed)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_tail_emvb(
+        &self,
+        guard: &mut Option<MvTailEmvb>,
+        tail_embeddings: usize,
+    ) -> Result<()> {
+        let current = guard
+            .as_ref()
+            .map(|t| t.generation == self.tail_generation)
+            .unwrap_or(false);
+        if current {
+            return Ok(());
+        }
+        if materialization::active() {
+            materialization::reserve(storage::emvb_segment::build_emvb_workspace_bytes(
+                self.dims,
+                self.tail.len(),
+                tail_embeddings,
+            ))?;
+        }
+        let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
+        let mut seqs = Vec::with_capacity(self.tail.len());
+        for (i, (seq, doc)) in self.tail.iter().enumerate() {
+            docs.push((i as u32, doc.as_slice()));
+            seqs.push(*seq);
+        }
+        let data = storage::emvb_segment::build_emvb(self.dims, 0, &docs);
+        *guard = Some(MvTailEmvb {
+            generation: self.tail_generation,
+            data,
+            seqs,
+        });
+        Ok(())
+    }
+
+    fn search_tail_emvb_into(
+        &self,
+        hits: &mut Vec<(u64, f32)>,
+        tail: &MvTailEmvb,
+        query: &[Vec<f32>],
+        k: usize,
+        dead: &common::RowBitmap,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<()> {
+        let keep = |seq: u64| !dead.contains(seq) && allowed.is_none_or(|set| set.contains(&seq));
+        let admit = |doc: usize| tail.seqs.get(doc).copied().is_some_and(keep);
+        let view = tail.data.view();
+        materialization::reserve(view.search_workspace_bytes(query.len()))?;
+        materialization::reserve_elements::<(u64, f32)>(k.max(1).min(tail.seqs.len()))?;
+        for (doc, _) in view.search_filtered(
+            query,
+            k.max(1),
+            index::emvb::EmvbSearchOptions::for_topk(k.max(1)),
+            &admit,
+        ) {
+            let Some(seq) = tail.seqs.get(doc as usize) else {
+                continue;
+            };
+            if let Some(tokens) = self.tail.get(seq) {
+                hits.push((*seq, maxsim_tokens(query, tokens)));
             }
         }
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        hits.truncate(k);
-        Ok(hits)
+        Ok(())
+    }
+
+    fn search_tail_tokens_into(
+        &self,
+        hits: &mut Vec<(u64, f32)>,
+        query: &[Vec<f32>],
+        dead: &common::RowBitmap,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<()> {
+        for (seq, doc) in &self.tail {
+            if dead.contains(*seq)
+                || doc.is_empty()
+                || allowed.is_some_and(|set| !set.contains(seq))
+            {
+                continue;
+            }
+            materialization::reserve_elements::<(u64, f32)>(1)?;
+            hits.push((*seq, maxsim_tokens(query, doc)));
+        }
+        Ok(())
     }
 
     /// The bitmask one query hands to `PlaidIndex::SearchWithBitmask`.
@@ -5853,32 +6123,61 @@ impl MultiVectorIndex {
         let inverse =
             (self.plaid_seq_doc.len() == self.plaid_seqs.len()).then_some(&self.plaid_seq_doc);
         let Some(inverse) = inverse else {
-            let mut mask = Bitmask::new(docs);
-            for (doc, seq) in self.plaid_seqs.iter().enumerate() {
-                if !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq)) {
-                    mask.set(doc as u32);
-                }
-            }
-            return mask;
+            return self.plaid_linear_mask(docs, dead, allowed);
         };
         if dead.is_empty() && allowed.is_none() {
             return Bitmask::new_all_true(docs);
         }
         if let Some(set) = allowed {
             if set.len() <= docs / 2 {
-                let mut mask = Bitmask::new(docs);
-                for seq in set {
-                    if dead.contains(*seq) {
-                        continue;
-                    }
-                    if let Some(doc) = inverse.get(seq) {
-                        mask.set(*doc);
-                    }
-                }
-                return mask;
+                return self.plaid_allowed_mask(docs, dead, inverse, set);
             }
         }
-        let mut mask = Bitmask::new_all_true(docs);
+        self.plaid_exclusion_mask(docs, dead, inverse, allowed)
+    }
+
+    fn plaid_linear_mask(
+        &self,
+        docs: usize,
+        dead: &common::RowBitmap,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> index::plaid::Bitmask {
+        let mut mask = index::plaid::Bitmask::new(docs);
+        for (doc, seq) in self.plaid_seqs.iter().enumerate() {
+            if !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq)) {
+                mask.set(doc as u32);
+            }
+        }
+        mask
+    }
+
+    fn plaid_allowed_mask(
+        &self,
+        docs: usize,
+        dead: &common::RowBitmap,
+        inverse: &std::collections::HashMap<u64, u32>,
+        allowed: &std::collections::HashSet<u64>,
+    ) -> index::plaid::Bitmask {
+        let mut mask = index::plaid::Bitmask::new(docs);
+        for seq in allowed {
+            if dead.contains(*seq) {
+                continue;
+            }
+            if let Some(doc) = inverse.get(seq) {
+                mask.set(*doc);
+            }
+        }
+        mask
+    }
+
+    fn plaid_exclusion_mask(
+        &self,
+        docs: usize,
+        dead: &common::RowBitmap,
+        inverse: &std::collections::HashMap<u64, u32>,
+        allowed: Option<&std::collections::HashSet<u64>>,
+    ) -> index::plaid::Bitmask {
+        let mut mask = index::plaid::Bitmask::new_all_true(docs);
         for seq in dead.iter() {
             if let Some(doc) = inverse.get(&seq) {
                 mask.set_false(*doc);
@@ -5893,6 +6192,98 @@ impl MultiVectorIndex {
         }
         mask
     }
+}
+
+fn plaid_gather_pool(
+    plaid: &PlaidSearchOptions,
+    topn: usize,
+    n_doc: usize,
+    has_exact: bool,
+) -> usize {
+    if !has_exact {
+        return topn;
+    }
+    if plaid.gather_pool > 0 {
+        plaid.gather_pool.max(topn)
+    } else {
+        topn.saturating_mul(25)
+            .clamp(500, 2000)
+            .min(n_doc)
+            .max(topn)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_plaid_one(
+    index: &index::plaid::PlaidIndex,
+    flat: &[f32],
+    query_len: usize,
+    topn: usize,
+    n_doc: usize,
+    n_full: usize,
+    has_exact: bool,
+    plaid: &PlaidSearchOptions,
+    mask: &index::plaid::Bitmask,
+) -> Result<index::plaid::PlaidQueryResult> {
+    if plaid.gather {
+        // Gather mode returns a coarse-ranked pool to the column's `ExactScorer`
+        // (which runs below on all collected hits) instead of narrowing to `topn`
+        // with PLAID's residual codes first. Without an `ExactScorer` (index-only
+        // callers), fall back to PLAID's residual rerank over the Gather scores.
+        let pool = plaid_gather_pool(plaid, topn, n_doc, has_exact);
+        let cfg = index::plaid::PlaidGatherConfig {
+            n_ivf_probe: plaid.n_ivf_probe,
+            top_n: pool,
+            alpha: plaid.gather_alpha,
+            alpha_k: topn,
+            residual_rerank: !has_exact,
+            n_full_scores: n_full,
+        };
+        if materialization::active() {
+            return index.search_gather_bounded(
+                flat,
+                query_len,
+                mask,
+                cfg,
+                materialization::reserve,
+            );
+        }
+        return Ok(index.search_gather(flat, query_len, mask, cfg));
+    }
+    if materialization::active() {
+        index.search_with_bitmask_bounded(
+            flat,
+            query_len,
+            topn,
+            mask,
+            plaid.n_ivf_probe,
+            plaid.centroid_score_threshold,
+            n_doc,
+            n_full,
+            materialization::reserve,
+        )
+    } else {
+        Ok(index.search_with_bitmask(
+            flat,
+            query_len,
+            topn,
+            mask,
+            plaid.n_ivf_probe,
+            plaid.centroid_score_threshold,
+            n_doc,
+            n_full,
+        ))
+    }
+}
+
+fn sort_topk_hits(mut hits: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
+    hits.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    hits.truncate(k);
+    hits
 }
 
 /// `CalculateFilterBitmask` over one chunk's document list: `true` where the
@@ -6288,6 +6679,27 @@ impl SparseIndex {
         options: index::sparse::BmpSearchOptions,
         allowed: Option<&common::RowMask>,
     ) -> Result<Vec<(u64, f32)>> {
+        let mut hits = self.search_sealed_chunks(query, k, dead, options, allowed)?;
+        // The memory segment is the reference's in-memory `BMPAlg`. It is
+        // extended in place for ordinary appends; only replacements/removals
+        // (which cannot be applied to block maxima incrementally) rebuild it.
+        materialization::reserve_elements::<(u32, f32)>(query.len())?;
+        let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
+        let tail_snapshot = self.tail_snapshot()?;
+        if let Some(tail) = tail_snapshot.as_ref() {
+            search_sparse_tail_into(&mut hits, tail, &qv, k, dead, options, allowed)?;
+        }
+        Ok(sort_topk_hits(hits, k))
+    }
+
+    fn search_sealed_chunks(
+        &self,
+        query: &[(i32, f32)],
+        k: usize,
+        dead: &common::RowBitmap,
+        options: index::sparse::BmpSearchOptions,
+        allowed: Option<&common::RowMask>,
+    ) -> Result<Vec<(u64, f32)>> {
         let mut hits: Vec<(u64, f32)> = Vec::new();
         let filtered = !dead.is_empty() || allowed.is_some();
         for (segment, reader) in &self.sealed {
@@ -6309,125 +6721,131 @@ impl SparseIndex {
                 hits.push((seq, score));
             }
         }
-        // The memory segment is the reference's in-memory `BMPAlg`. It is
-        // extended in place for ordinary appends; only replacements/removals
-        // (which cannot be applied to block maxima incrementally) rebuild it.
-        materialization::reserve_elements::<(u32, f32)>(query.len())?;
-        let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
-        let tail_snapshot = {
-            let mut guard = self.tail_index.lock().unwrap();
-            if guard
-                .as_ref()
-                .map(|t| t.generation != self.tail_generation)
-                .unwrap_or(true)
-            {
-                let mut incremental_ok = false;
-                if !self
-                    .tail_rebuild_needed
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    if let Some(tail_arc) = guard.as_mut() {
-                        // Only this query holds the lock; `make_mut` avoids a
-                        // clone while a previous query is still searching the
-                        // snapshot, and clones safely if one is.
-                        let tail = std::sync::Arc::make_mut(tail_arc);
-                        let added = self.tail.len().saturating_sub(tail.seqs.len());
-                        if added > 0 {
-                            materialization::reserve(added.saturating_mul(64))?;
-                            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(added)?;
-                        }
-                        let last = tail.seqs.last().copied();
-                        let add = |tail: &mut SparseTailBmp, seq: u64, doc: &Vec<(i32, f32)>| {
-                            let doc32: Vec<(u32, f32)> =
-                                doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
-                            tail.alg.add_doc(&doc32);
-                            tail.seqs.push(seq);
-                        };
-                        if let Some(last) = last {
-                            for (seq, doc) in self.tail.range((
-                                std::ops::Bound::Excluded(last),
-                                std::ops::Bound::Unbounded,
-                            )) {
-                                add(tail, *seq, doc);
-                            }
-                        } else {
-                            for (seq, doc) in &self.tail {
-                                add(tail, *seq, doc);
-                            }
-                        }
-                        incremental_ok = tail.seqs.len() == self.tail.len();
-                        if incremental_ok {
-                            tail.generation = self.tail_generation;
-                        }
-                    }
-                }
-                if !incremental_ok {
-                    // Each nonzero can have its own postings and forward group in
-                    // addition to copies of the document. Empty documents still
-                    // have sequence ids and vector headers.
-                    materialization::reserve(self.tail_bytes.saturating_mul(64))?;
-                    materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
-                    let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
-                    let mut seqs = Vec::with_capacity(self.tail.len());
-                    for (seq, doc) in &self.tail {
-                        let doc32: Vec<(u32, f32)> =
-                            doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
-                        alg.add_doc(&doc32);
-                        seqs.push(*seq);
-                    }
-                    alg.build();
-                    *guard = Some(std::sync::Arc::new(SparseTailBmp {
-                        generation: self.tail_generation,
-                        alg,
-                        seqs,
-                    }));
-                    self.tail_rebuild_needed
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            guard.clone()
-        };
-        if let Some(tail) = tail_snapshot.as_ref() {
-            materialization::reserve(index::sparse::search_workspace_bytes(
-                query.len(),
-                k,
-                tail.seqs.len(),
-                index::sparse::BMP_BLOCK_SIZE,
-            ))?;
-            materialization::reserve_elements::<(u64, f32)>(k.min(tail.seqs.len()))?;
-            // The memory index is a `BMPAlg` too, so `use_tail`/`beta` and
-            // `search_knn_filtered` apply to its own unsealed tail exactly as
-            // `bmp_search` does in the reference.
-            let tail_allowed: Option<Vec<bool>> = if allowed.is_some() || !dead.is_empty() {
-                materialization::reserve_elements::<bool>(tail.seqs.len())?;
-                Some(
-                    tail.seqs
-                        .iter()
-                        .map(|seq| {
-                            !dead.contains(*seq) && allowed.is_none_or(|mask| mask.contains(*seq))
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            for (doc, score) in
-                tail.alg
-                    .search_knn_filtered(&qv, k, options, tail_allowed.as_deref())
-            {
-                if let Some(seq) = tail.seqs.get(doc) {
-                    hits.push((*seq, score));
-                }
-            }
-        }
-        hits.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        hits.truncate(k);
         Ok(hits)
     }
+
+    fn tail_snapshot(&self) -> Result<Option<std::sync::Arc<SparseTailBmp>>> {
+        let mut guard = self.tail_index.lock().unwrap();
+        if guard
+            .as_ref()
+            .map(|t| t.generation != self.tail_generation)
+            .unwrap_or(true)
+        {
+            let mut incremental_ok = false;
+            if !self
+                .tail_rebuild_needed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                if let Some(tail_arc) = guard.as_mut() {
+                    incremental_ok = self.extend_tail_index(tail_arc)?;
+                }
+            }
+            if !incremental_ok {
+                self.rebuild_tail_index(&mut guard)?;
+            }
+        }
+        Ok(guard.clone())
+    }
+
+    fn extend_tail_index(&self, tail_arc: &mut std::sync::Arc<SparseTailBmp>) -> Result<bool> {
+        // Only this query holds the lock; `make_mut` avoids a clone while a
+        // previous query is still searching the snapshot, and clones safely if
+        // one is.
+        let tail = std::sync::Arc::make_mut(tail_arc);
+        let added = self.tail.len().saturating_sub(tail.seqs.len());
+        if added > 0 {
+            materialization::reserve(added.saturating_mul(64))?;
+            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(added)?;
+        }
+        let last = tail.seqs.last().copied();
+        let add = |tail: &mut SparseTailBmp, seq: u64, doc: &Vec<(i32, f32)>| {
+            let doc32: Vec<(u32, f32)> = doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+            tail.alg.add_doc(&doc32);
+            tail.seqs.push(seq);
+        };
+        if let Some(last) = last {
+            for (seq, doc) in self
+                .tail
+                .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
+            {
+                add(tail, *seq, doc);
+            }
+        } else {
+            for (seq, doc) in &self.tail {
+                add(tail, *seq, doc);
+            }
+        }
+        let ok = tail.seqs.len() == self.tail.len();
+        if ok {
+            tail.generation = self.tail_generation;
+        }
+        Ok(ok)
+    }
+
+    fn rebuild_tail_index(&self, guard: &mut Option<std::sync::Arc<SparseTailBmp>>) -> Result<()> {
+        // Each nonzero can have its own postings and forward group in
+        // addition to copies of the document. Empty documents still
+        // have sequence ids and vector headers.
+        materialization::reserve(self.tail_bytes.saturating_mul(64))?;
+        materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
+        let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
+        let mut seqs = Vec::with_capacity(self.tail.len());
+        for (seq, doc) in &self.tail {
+            let doc32: Vec<(u32, f32)> = doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+            alg.add_doc(&doc32);
+            seqs.push(*seq);
+        }
+        alg.build();
+        *guard = Some(std::sync::Arc::new(SparseTailBmp {
+            generation: self.tail_generation,
+            alg,
+            seqs,
+        }));
+        self.tail_rebuild_needed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn search_sparse_tail_into(
+    hits: &mut Vec<(u64, f32)>,
+    tail: &SparseTailBmp,
+    qv: &[(u32, f32)],
+    k: usize,
+    dead: &common::RowBitmap,
+    options: index::sparse::BmpSearchOptions,
+    allowed: Option<&common::RowMask>,
+) -> Result<()> {
+    materialization::reserve(index::sparse::search_workspace_bytes(
+        qv.len(),
+        k,
+        tail.seqs.len(),
+        index::sparse::BMP_BLOCK_SIZE,
+    ))?;
+    materialization::reserve_elements::<(u64, f32)>(k.min(tail.seqs.len()))?;
+    // The memory index is a `BMPAlg` too, so `use_tail`/`beta` and
+    // `search_knn_filtered` apply to its own unsealed tail exactly as
+    // `bmp_search` does in the reference.
+    let tail_allowed: Option<Vec<bool>> = if allowed.is_some() || !dead.is_empty() {
+        materialization::reserve_elements::<bool>(tail.seqs.len())?;
+        Some(
+            tail.seqs
+                .iter()
+                .map(|seq| !dead.contains(*seq) && allowed.is_none_or(|mask| mask.contains(*seq)))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    for (doc, score) in tail
+        .alg
+        .search_knn_filtered(qv, k, options, tail_allowed.as_deref())
+    {
+        if let Some(seq) = tail.seqs.get(doc) {
+            hits.push((*seq, score));
+        }
+    }
+    Ok(())
 }
 
 /// The gate one dump of one derived index holds, keyed `(table id, index id)`.
@@ -9173,29 +9591,7 @@ pub(crate) async fn run_bottom(
         let (ts, durability) = engine.txn.commit_deferred(txn).await?;
         durability_result = Some(durability);
         visible = Some(BottomGuard::new(&engine.txn, ts));
-        // The block's `version` carries each append's and each delete's
-        // commit ts (`BlockVersion::Append` / `Delete`). Each staged append
-        // names its own record: another transaction may have appended while
-        // this one was committing, and "the last record" would be its.
-        for append in appends {
-            engine.settle_append_at(&append.table, append.record, ts);
-        }
-        // The mirror's `version` hides a deleted slot (`BlockVersion::Delete`),
-        // so the ids join the table's delete log - the record the SQL path
-        // writes - now that the commit is durable. An uncommitted delete leaves
-        // it alone, which is what keeps it invisible to a scan and a snapshot.
-        let mut delete_ids: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
-        for (table, seq) in deletes {
-            delete_ids.entry(table.as_str()).or_default().push(*seq);
-        }
-        let mut delete_start: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
-        for (table, ids) in &delete_ids {
-            let first = engine.note_deleted_ids(table, ids);
-            delete_start.insert(table, (first, ids.len()));
-        }
-        for (table, (first, count)) in &delete_start {
-            engine.settle_delete_at(table, *first, *count, ts);
-        }
+        settle_bottom_writes(engine, appends, deletes, ts);
     } else if !dumps.is_empty() {
         // A dump is a write transaction of its own in the reference:
         // `DumpIndexProcessor::DoDump` opens one with
@@ -9210,34 +9606,7 @@ pub(crate) async fn run_bottom(
     for append in appends {
         let table = append.table.as_str();
         if engine.any_in_memory_index() || engine.has_index_declaration(table) {
-            let schema = engine.table_schema(table).unwrap_or_default();
-            let targets = engine.secondary_targets(table, &schema);
-            // Tokenising and inserting the full-text terms happens once for the
-            // whole append batch (one lock acquisition per column) instead of
-            // once per row.
-            let mut texts: Vec<(usize, Vec<String>)> = Vec::with_capacity(append.rows.len());
-            for (k, row) in append.rows.iter().enumerate() {
-                engine.insert_secondary_keys(&targets, append.seq_at(k), row)?;
-                texts.push((
-                    append.seq_at(k),
-                    row.iter().map(|v| v.to_slt_string()).collect(),
-                ));
-            }
-            let batch: Vec<(usize, &[String])> = texts
-                .iter()
-                .map(|(seq, cells)| (*seq, cells.as_slice()))
-                .collect();
-            engine
-                .update_text_indexes_batch_async(table, &batch, &schema, None)
-                .await;
-            for (seq, cells) in &texts {
-                engine.update_vector_caches(table, *seq, cells).await;
-            }
-            engine.dump_hnsw_over_capacity(table).await;
-            engine
-                .dump_sparse_and_multivector_over_capacity(table)
-                .await;
-            engine.dump_secondary_over_capacity(table).await;
+            reindex_bottom_append(engine, append).await?;
         }
         engine.bump_writes(table);
         engine.note_live_rows(table, append.rows.len() as isize);
@@ -9249,6 +9618,96 @@ pub(crate) async fn run_bottom(
     // (`AppendInBlock`), so a crash never leaves a block the catalog
     // mentions without its files - the reference refuses to open such a
     // directory.
+    publish_bottom_blocks(engine, appends, deletes)?;
+    // The catalog is still current: perform the sealed writes now.
+    for dump in dumps {
+        engine.dump_index(&dump.table, &dump.index).await?;
+    }
+    // `NewTxnManager::CommitBottom`: publishing happens when `visible` drops,
+    // on the error path too, so the clock never waits on a half-done bottom.
+    drop(visible);
+    if let Some(durability) = durability_result {
+        durability?;
+    }
+    Ok(())
+}
+
+/// Applies each staged append/delete to the block version now that the commit
+/// is durable.
+#[cfg(test)]
+fn settle_bottom_writes(
+    engine: &Engine,
+    appends: &[StagedAppend],
+    deletes: &[(String, usize)],
+    ts: TxnTimeStamp,
+) {
+    // The block's `version` carries each append's and each delete's
+    // commit ts (`BlockVersion::Append` / `Delete`). Each staged append
+    // names its own record: another transaction may have appended while
+    // this one was committing, and "the last record" would be its.
+    for append in appends {
+        engine.settle_append_at(&append.table, append.record, ts);
+    }
+    // The mirror's `version` hides a deleted slot (`BlockVersion::Delete`),
+    // so the ids join the table's delete log - the record the SQL path
+    // writes - now that the commit is durable. An uncommitted delete leaves
+    // it alone, which is what keeps it invisible to a scan and a snapshot.
+    let mut delete_ids: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+    for (table, seq) in deletes {
+        delete_ids.entry(table.as_str()).or_default().push(*seq);
+    }
+    let mut delete_start: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+    for (table, ids) in &delete_ids {
+        let first = engine.note_deleted_ids(table, ids);
+        delete_start.insert(table, (first, ids.len()));
+    }
+    for (table, (first, count)) in &delete_start {
+        engine.settle_delete_at(table, *first, *count, ts);
+    }
+}
+
+/// Updates every in-memory index for one staged append batch.
+#[cfg(test)]
+async fn reindex_bottom_append(engine: &Engine, append: &StagedAppend) -> Result<()> {
+    let table = append.table.as_str();
+    let schema = engine.table_schema(table).unwrap_or_default();
+    let targets = engine.secondary_targets(table, &schema);
+    // Tokenising and inserting the full-text terms happens once for the
+    // whole append batch (one lock acquisition per column) instead of
+    // once per row.
+    let mut texts: Vec<(usize, Vec<String>)> = Vec::with_capacity(append.rows.len());
+    for (k, row) in append.rows.iter().enumerate() {
+        engine.insert_secondary_keys(&targets, append.seq_at(k), row)?;
+        texts.push((
+            append.seq_at(k),
+            row.iter().map(|v| v.to_slt_string()).collect(),
+        ));
+    }
+    let batch: Vec<(usize, &[String])> = texts
+        .iter()
+        .map(|(seq, cells)| (*seq, cells.as_slice()))
+        .collect();
+    engine
+        .update_text_indexes_batch_async(table, &batch, &schema, None)
+        .await;
+    for (seq, cells) in &texts {
+        engine.update_vector_caches(table, *seq, cells).await;
+    }
+    engine.dump_hnsw_over_capacity(table).await;
+    engine
+        .dump_sparse_and_multivector_over_capacity(table)
+        .await;
+    engine.dump_secondary_over_capacity(table).await;
+    Ok(())
+}
+
+/// Rebuilds the block mirror for every table the commit touched.
+#[cfg(test)]
+fn publish_bottom_blocks(
+    engine: &Engine,
+    appends: &[StagedAppend],
+    deletes: &[(String, usize)],
+) -> Result<()> {
     let touched: std::collections::BTreeSet<&str> = appends
         .iter()
         .map(|append| append.table.as_str())
@@ -9266,29 +9725,77 @@ pub(crate) async fn run_bottom(
                 // Never drop a row because its text form would not parse: the
                 // commit has already published it, and the block is the only
                 // place its values can come from.
-                match engine.parse_stored_row(table, &defaults, &stored_types, text.as_bytes()) {
-                    Ok(row) => published.push((append.seq_at(k), row)),
-                    Err(_) => published.push((
-                        append.seq_at(k),
-                        common::row_text::split(text)
+                let row =
+                    match engine.parse_stored_row(table, &defaults, &stored_types, text.as_bytes())
+                    {
+                        Ok(row) => row,
+                        Err(_) => common::row_text::split(text)
                             .into_iter()
                             .map(|c| Value::Str(c.into_owned()))
                             .collect(),
-                    )),
-                }
+                    };
+                published.push((append.seq_at(k), row));
             }
         }
         engine.refresh_block_mirror_extra(table, &published)?;
     }
-    // The catalog is still current: perform the sealed writes now.
-    for dump in dumps {
-        engine.dump_index(&dump.table, &dump.index).await?;
+    Ok(())
+}
+
+fn plaid_centroid_count(configured: u32, total: usize) -> Option<u32> {
+    let mut k = if configured == 0 {
+        index::plaid::PlaidIndex::compute_auto_n_centroids(total as u64)
+    } else {
+        configured
+    };
+    while k > 8 && total < 32 * k as usize {
+        k >>= 1;
     }
-    // `NewTxnManager::CommitBottom`: publishing happens when `visible` drops,
-    // on the error path too, so the clock never waits on a half-done bottom.
-    drop(visible);
-    if let Some(durability) = durability_result {
-        durability?;
+    k = k.div_ceil(8) * 8;
+    if k as usize > total {
+        None
+    } else {
+        Some(k)
+    }
+}
+
+#[cfg(test)]
+fn is_append_integer_type(type_text: &str) -> bool {
+    let t = type_text.trim().to_ascii_uppercase();
+    t.starts_with("INT")
+        || t.starts_with("TINYINT")
+        || t.starts_with("SMALLINT")
+        || t.starts_with("BIGINT")
+}
+
+#[cfg(test)]
+fn normalize_append_integer_rows(rows: &mut [Vec<Literal>], types: &[String]) {
+    for row in rows {
+        for (i, cell) in row.iter_mut().enumerate() {
+            if types.get(i).is_some_and(|t| is_append_integer_type(t)) {
+                if let Literal::Float(f) = cell {
+                    *cell = Literal::Int(*f as i64);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn validate_append_not_nulls(
+    rows: &[Vec<Literal>],
+    schema: &[String],
+    not_nulls: &[bool],
+) -> Result<()> {
+    for row in rows {
+        for (i, nn) in not_nulls.iter().enumerate() {
+            if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
+                return Err(Error::Invalid(format!(
+                    "null value in NOT NULL column '{}'",
+                    schema.get(i).cloned().unwrap_or_default()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -9438,52 +9945,15 @@ impl<'a> EngineTxn<'a> {
         let mut rows = align_insert_rows(&schema, &meta.defaults, None, &rows);
         // Integer columns truncate a fractional literal, as the reference's
         // implicit cast does (mirrors `Engine::insert_literals`).
-        for row in rows.iter_mut() {
-            for (i, cell) in row.iter_mut().enumerate() {
-                let int_col = meta
-                    .types
-                    .get(i)
-                    .map(|t| {
-                        let t = t.trim().to_ascii_uppercase();
-                        t.starts_with("INT")
-                            || t.starts_with("TINYINT")
-                            || t.starts_with("SMALLINT")
-                            || t.starts_with("BIGINT")
-                    })
-                    .unwrap_or(false);
-                if int_col {
-                    if let Literal::Float(f) = cell {
-                        *cell = Literal::Int(*f as i64);
-                    }
-                }
-            }
-        }
-        for row in &rows {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        schema.get(i).cloned().unwrap_or_default()
-                    )));
-                }
-            }
-        }
+        normalize_append_integer_rows(&mut rows, &meta.types);
+        validate_append_not_nulls(&rows, &schema, &meta.not_nulls)?;
         let range = self.engine.reserve_rows(&table, rows.len(), false).await?;
         let types = self.engine.column_types(&table)?;
         let has_block_layout = self.engine.has_block_layout(&table);
         // Encoded inline, not on the blocking pool. This function has no
-        // production caller (it is the test-only `NewTxn::Append` equivalent),
-        // so a thread hop would buy nothing; `insert_literals_inner` is the
-        // path a real INSERT takes. A batch is bounded by `MAX_APPEND_ROWS`,
-        // and `encode_row` is the same work the block writer does anyway.
+        // production caller (it is the test-only `NewTxn::Append` equivalent).
         let encoded: Vec<String> = rows.iter().map(|row| encode_row(row, &types)).collect();
         let block = typed_append_block(&rows, &types).filter(|_| has_block_layout);
-        // `WalCmdAppendV2`: the rows ride in the log's `DataBlock` (the
-        // reference's command), and the commit writes them straight into the
-        // block - the engine keeps no `row:` key for either. A table no block
-        // can hold, or a row the WAL encoder cannot express, contributes no
-        // command: its rows reach the disk with the block buffer at the next
-        // checkpoint.
         let table_id = meta.id.to_string();
         if let Some(block) = block {
             if let Some(txn) = self.txn.as_mut() {
@@ -10771,8 +11241,8 @@ pub(crate) fn bound_key(
             Value::Int(i) => Some(Key::U64(ordered_i64_key(*i))),
             _ => None,
         },
-        // A float bound moves out toward its own end of the interval, which
-        // one bound alone does not know: [`float_key_range`] keys both ends.
+        // A float bound moves out toward its own end of the interval, which one
+        // bound alone does not know: [`float_key_range`] keys both ends.
         KeyKind::F32 | KeyKind::F64 => None,
         // An integer column's bound is the literal itself.
         KeyKind::I32 if key_domain(declared) == KeyDomain::Integer => match value {
@@ -10785,15 +11255,19 @@ pub(crate) fn bound_key(
             Value::Int(i) => Some(Key::I64(*i)),
             _ => None,
         },
-        // The planner's open ends are `i64::MIN`/`i64::MAX`, and those must
-        // clamp to the *i32* limits: `i64::MAX as i32` is -1 and
-        // `i64::MIN as i32` is 0, either of which would invert or empty the
-        // interval.
-        //
-        // A strict bound (`d < '1970-01-01'`) is declined by `temporal_key`:
-        // the planner rewrites it to `<=` its lexicographic predecessor, which
-        // is not a date. The residual filter still answers it, so the rows stay
-        // right and only the acceleration is lost.
+        _ => bound_key_other(kind, declared, value),
+    }
+}
+
+fn bound_key_other(
+    kind: storage::secondary_segment::KeyKind,
+    declared: &str,
+    value: &Value,
+) -> Option<storage::secondary_segment::Key> {
+    use storage::secondary_segment::{Key, KeyKind};
+    match kind {
+        // The planner's open ends are `i64::MIN`/`i64::MAX`, and those must clamp
+        // to the *i32* limits.
         KeyKind::I32 => temporal_bound(declared, value)
             .map(|v| Key::I32(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
         KeyKind::I64 => temporal_bound(declared, value).map(Key::I64),
@@ -10809,8 +11283,8 @@ pub(crate) fn bound_key(
             )),
             _ => None,
         },
-        // A BOOL column is a low-cardinality chunk; its predicate reaches the
-        // index as an equality, but an interval still has to convert.
+        // A BOOL column is a low-cardinality chunk; an interval still has to
+        // convert.
         KeyKind::Bool => match value {
             Value::Int(i) => Some(Key::Bool(*i != 0)),
             Value::Str(text) => Some(Key::Bool(matches!(
@@ -10822,6 +11296,7 @@ pub(crate) fn bound_key(
         // A JSON path range is answered by the low-cardinality term array, not
         // by an ordered-key chunk.
         KeyKind::Bytes => None,
+        _ => None,
     }
 }
 
@@ -12306,27 +12781,10 @@ pub(crate) fn tokenize_bounded_index_terms(
     if !materialization::active() {
         return Ok(tokenize_index_terms(s, tokenizer));
     }
-
-    let mut terms = Vec::new();
     let delims = tokenizer.delims();
     if let Some(delims) = delims.as_ref().filter(|_| tokenizer.analyzer().is_none()) {
-        // Delimiter-based analyzers only fold ASCII case. Copy each token
-        // straight into the result rather than first collecting the split.
-        let words = s.split(|ch: char| {
-            if delims.is_empty() {
-                ch.is_whitespace()
-            } else {
-                delims.contains(&ch)
-            }
-        });
-        for (at, word) in words.filter(|word| !word.is_empty()).enumerate() {
-            materialization::reserve_elements::<(String, u32, u16)>(1)?;
-            materialization::reserve_elements::<u8>(word.len())?;
-            terms.push((word.to_ascii_lowercase(), at as u32, 0));
-        }
-        return Ok(terms);
+        return tokenize_delimited_terms(s, delims);
     }
-
     let analyzer = tokenizer.analyzer().unwrap_or_default();
     if analyzer.starts_with("ngram") || analyzer.starts_with("sparsegram") {
         // The borrowed gram iterators index the input's Unicode positions
@@ -12334,7 +12792,42 @@ pub(crate) fn tokenize_bounded_index_terms(
         materialization::reserve_elements::<(usize, char)>(s.chars().count())?;
     }
     materialization::reserve_elements::<u8>(s.len().saturating_mul(4))?;
-    let mut result = Ok(());
+    if let Some(terms) = tokenize_bounded_terms_into(s, tokenizer)? {
+        return Ok(terms);
+    }
+    // A dictionary analyzer can have several owned segmentation and token
+    // buffers per input position before it can hand any positions back.
+    materialization::reserve_elements::<(analyzer::Term, (String, u32, u16), [usize; 4])>(
+        s.chars().count().saturating_mul(2),
+    )?;
+    Ok(tokenize_index_terms(s, tokenizer))
+}
+
+fn tokenize_delimited_terms(s: &str, delims: &[char]) -> Result<Vec<(String, u32, u16)>> {
+    // Delimiter-based analyzers only fold ASCII case. Copy each token straight
+    // into the result rather than first collecting the split.
+    let words = s.split(|ch: char| {
+        if delims.is_empty() {
+            ch.is_whitespace()
+        } else {
+            delims.contains(&ch)
+        }
+    });
+    let mut terms = Vec::new();
+    for (at, word) in words.filter(|word| !word.is_empty()).enumerate() {
+        materialization::reserve_elements::<(String, u32, u16)>(1)?;
+        materialization::reserve_elements::<u8>(word.len())?;
+        terms.push((word.to_ascii_lowercase(), at as u32, 0));
+    }
+    Ok(terms)
+}
+
+fn tokenize_bounded_terms_into(
+    s: &str,
+    tokenizer: &TextTokenizer,
+) -> Result<Option<Vec<(String, u32, u16)>>> {
+    let mut terms = Vec::new();
+    let mut result: Result<()> = Ok(());
     if tokenizer.for_each_term(s, &mut |term| {
         if result.is_err() || term.text.is_empty() {
             return;
@@ -12346,15 +12839,9 @@ pub(crate) fn tokenize_bounded_index_terms(
         }
     }) {
         result?;
-        return Ok(terms);
+        return Ok(Some(terms));
     }
-
-    // A dictionary analyzer can have several owned segmentation and token
-    // buffers per input position before it can hand any positions back.
-    materialization::reserve_elements::<(analyzer::Term, (String, u32, u16), [usize; 4])>(
-        s.chars().count().saturating_mul(2),
-    )?;
-    Ok(tokenize_index_terms(s, tokenizer))
+    Ok(None)
 }
 
 /// Byte spans of the standard tokenizer's tokens, with the forms the analyzer
@@ -13059,135 +13546,151 @@ pub(crate) fn eval_field_query_node(
     // (`bound_select_statement_impl.cpp:239-252`).
     bm25: (f64, f64),
 ) -> Option<(f64, usize)> {
-    let (k1, b) = bm25;
+    let eval = FieldQueryEval {
+        fields,
+        tokens,
+        n_docs,
+        delta_term,
+        delta_phrase,
+        bm25,
+    };
+    eval_field_query_node_ctx(node, &eval)
+}
+
+/// Parameter bundle shared by the recursive field-query evaluator.
+struct FieldQueryEval<'a> {
+    fields: &'a [FieldGroupField],
+    tokens: &'a [Vec<(String, u32)>],
+    n_docs: usize,
+    delta_term: f64,
+    delta_phrase: f64,
+    bm25: (f64, f64),
+}
+
+fn eval_field_query_node_ctx(node: &QueryNode, eval: &FieldQueryEval<'_>) -> Option<(f64, usize)> {
     match node {
         QueryNode::Keyword {
             column,
             terms,
             boost,
-        } => {
-            let fi = fields.iter().position(|field| &field.name == column)?;
-            tokens[fi]
-                .iter()
-                .any(|(token, _)| terms.contains(token))
-                .then_some((f64::from(*boost), 0))
-        }
-        QueryNode::Term(term) => {
-            let fi = fields.iter().position(|field| field.name == term.column)?;
-            let field = &fields[fi];
-            let tf = tokens[fi]
-                .iter()
-                .filter(|(token, _)| *token == term.term)
-                .count();
-            if tf == 0 {
-                return None;
-            }
-            let score = if field.keyword() {
-                f64::from(term.boost)
-            } else {
-                let df = field.df.get(&term.term).copied().unwrap_or(0).max(1) as f64;
-                let idf = (1.0 + (n_docs as f64 - df + 0.5) / (df + 0.5)).ln();
-                let len = tokens[fi].len() as f64;
-                let tf = tf as f64;
-                let norm = (k1 + 1.0) * tf / (tf + k1 * (1.0 - b + b * len / field.avg_len));
-                idf * (norm + delta_term) * f64::from(term.boost)
-            };
-            Some((score, 1))
-        }
-        QueryNode::Phrase(phrase) => {
-            let fi = fields
-                .iter()
-                .position(|field| field.name == phrase.column)?;
-            let field = &fields[fi];
-            let freq = field_phrase_freq(&tokens[fi], &phrase.terms);
-            if freq == 0 {
-                return None;
-            }
-            let score = if field.keyword() {
-                f64::from(phrase.boost)
-            } else {
-                let idf_sum: f64 = phrase
-                    .terms
-                    .iter()
-                    .map(|term| {
-                        let df = field.df.get(term).copied().unwrap_or(0).max(1) as f64;
-                        (1.0 + (n_docs as f64 - df + 0.5) / (df + 0.5)).ln()
-                    })
-                    .sum();
-                let len = tokens[fi].len() as f64;
-                let tf = freq as f64;
-                let norm = (k1 + 1.0) * tf / (tf + k1 * (1.0 - b + b * len / field.avg_len));
-                idf_sum * (norm + delta_phrase) * f64::from(phrase.boost)
-            };
-            Some((score, phrase.terms.len()))
-        }
-        QueryNode::And(children) => {
-            let (mut score, mut units) = (0.0, 0);
-            for child in children {
-                let (child_score, child_units) = eval_field_query_node(
-                    child,
-                    fields,
-                    tokens,
-                    n_docs,
-                    delta_term,
-                    delta_phrase,
-                    bm25,
-                )?;
-                score += child_score;
-                units += child_units;
-            }
-            Some((score, units))
-        }
-        QueryNode::Or(children) => {
-            let (mut score, mut units) = (0.0, 0);
-            let mut matched = false;
-            for child in children {
-                if let Some((child_score, child_units)) = eval_field_query_node(
-                    child,
-                    fields,
-                    tokens,
-                    n_docs,
-                    delta_term,
-                    delta_phrase,
-                    bm25,
-                ) {
-                    matched = true;
-                    score += child_score;
-                    units += child_units;
-                }
-            }
-            matched.then_some((score, units))
-        }
-        QueryNode::AndNot(children) => {
-            let mut iter = children.iter();
-            let (score, units) = eval_field_query_node(
-                iter.next()?,
-                fields,
-                tokens,
-                n_docs,
-                delta_term,
-                delta_phrase,
-                bm25,
-            )?;
-            for child in iter {
-                if eval_field_query_node(
-                    child,
-                    fields,
-                    tokens,
-                    n_docs,
-                    delta_term,
-                    delta_phrase,
-                    bm25,
-                )
-                .is_some()
-                {
-                    return None;
-                }
-            }
-            Some((score, units))
-        }
+        } => eval_query_keyword(eval, column, terms, *boost),
+        QueryNode::Term(term) => eval_query_term(eval, term),
+        QueryNode::Phrase(phrase) => eval_query_phrase(eval, phrase),
+        QueryNode::And(children) => eval_query_and(children, eval),
+        QueryNode::Or(children) => eval_query_or(children, eval),
+        QueryNode::AndNot(children) => eval_query_and_not(children, eval),
         QueryNode::Not(_) => None,
     }
+}
+
+fn eval_query_keyword(
+    eval: &FieldQueryEval<'_>,
+    column: &str,
+    terms: &[String],
+    boost: f32,
+) -> Option<(f64, usize)> {
+    let fi = eval.fields.iter().position(|field| field.name == column)?;
+    eval.tokens[fi]
+        .iter()
+        .any(|(token, _)| terms.contains(token))
+        .then_some((f64::from(boost), 0))
+}
+
+fn eval_query_term(
+    eval: &FieldQueryEval<'_>,
+    term: &crate::query_builder::TermQueryNode,
+) -> Option<(f64, usize)> {
+    let fi = eval
+        .fields
+        .iter()
+        .position(|field| field.name == term.column)?;
+    let field = &eval.fields[fi];
+    let tf = eval.tokens[fi]
+        .iter()
+        .filter(|(token, _)| *token == term.term)
+        .count();
+    if tf == 0 {
+        return None;
+    }
+    let score = if field.keyword() {
+        f64::from(term.boost)
+    } else {
+        let (k1, b) = eval.bm25;
+        let df = field.df.get(&term.term).copied().unwrap_or(0).max(1) as f64;
+        let idf = (1.0 + (eval.n_docs as f64 - df + 0.5) / (df + 0.5)).ln();
+        let len = eval.tokens[fi].len() as f64;
+        let tf = tf as f64;
+        let norm = (k1 + 1.0) * tf / (tf + k1 * (1.0 - b + b * len / field.avg_len));
+        idf * (norm + eval.delta_term) * f64::from(term.boost)
+    };
+    Some((score, 1))
+}
+
+fn eval_query_phrase(
+    eval: &FieldQueryEval<'_>,
+    phrase: &crate::query_builder::PhraseQueryNode,
+) -> Option<(f64, usize)> {
+    let fi = eval
+        .fields
+        .iter()
+        .position(|field| field.name == phrase.column)?;
+    let field = &eval.fields[fi];
+    let freq = field_phrase_freq(&eval.tokens[fi], &phrase.terms);
+    if freq == 0 {
+        return None;
+    }
+    let score = if field.keyword() {
+        f64::from(phrase.boost)
+    } else {
+        let (k1, b) = eval.bm25;
+        let idf_sum: f64 = phrase
+            .terms
+            .iter()
+            .map(|term| {
+                let df = field.df.get(term).copied().unwrap_or(0).max(1) as f64;
+                (1.0 + (eval.n_docs as f64 - df + 0.5) / (df + 0.5)).ln()
+            })
+            .sum();
+        let len = eval.tokens[fi].len() as f64;
+        let tf = freq as f64;
+        let norm = (k1 + 1.0) * tf / (tf + k1 * (1.0 - b + b * len / field.avg_len));
+        idf_sum * (norm + eval.delta_phrase) * f64::from(phrase.boost)
+    };
+    Some((score, phrase.terms.len()))
+}
+
+fn eval_query_and(children: &[QueryNode], eval: &FieldQueryEval<'_>) -> Option<(f64, usize)> {
+    let (mut score, mut units) = (0.0, 0);
+    for child in children {
+        let (child_score, child_units) = eval_field_query_node_ctx(child, eval)?;
+        score += child_score;
+        units += child_units;
+    }
+    Some((score, units))
+}
+
+fn eval_query_or(children: &[QueryNode], eval: &FieldQueryEval<'_>) -> Option<(f64, usize)> {
+    let (mut score, mut units) = (0.0, 0);
+    let mut matched = false;
+    for child in children {
+        if let Some((child_score, child_units)) = eval_field_query_node_ctx(child, eval) {
+            matched = true;
+            score += child_score;
+            units += child_units;
+        }
+    }
+    matched.then_some((score, units))
+}
+
+fn eval_query_and_not(children: &[QueryNode], eval: &FieldQueryEval<'_>) -> Option<(f64, usize)> {
+    let mut iter = children.iter();
+    let (score, units) = eval_field_query_node_ctx(iter.next()?, eval)?;
+    for child in iter {
+        if eval_field_query_node_ctx(child, eval).is_some() {
+            return None;
+        }
+    }
+    Some((score, units))
 }
 
 /// A `MATCH TEXT ('', '(doc:"a b")^4.5 (doc2:c doc2:d)^3', …)` clause names its
@@ -13207,66 +13710,83 @@ pub(crate) fn parse_field_query(q: &str) -> Option<Vec<(f64, Vec<(String, String
         if i >= chars.len() {
             break;
         }
-        let body: String = if chars[i] == '(' {
-            let start = i + 1;
-            let mut depth = 1;
-            i += 1;
-            while i < chars.len() {
-                match chars[i] {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            let inner: String = chars[start..i.min(chars.len())].iter().collect();
-            if i < chars.len() {
-                i += 1; // skip ')'
-            }
-            inner
-        } else {
-            let start = i;
-            while i < chars.len() && !chars[i].is_whitespace() {
-                i += 1;
-            }
-            chars[start..i].iter().collect()
-        };
-        // optional `^<boost>`
-        let mut boost = 1.0f64;
-        if i < chars.len() && chars[i] == '^' {
-            i += 1;
-            let start = i;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                i += 1;
-            }
-            boost = chars[start..i]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(1.0);
-        }
-        let mut terms: Vec<(String, String)> = Vec::new();
-        for raw in split_query_terms(&body) {
-            match raw.split_once(':') {
-                Some((f, t)) if !f.is_empty() => {
-                    any_field = true;
-                    terms.push((f.to_string(), t.trim().to_string()));
-                }
-                _ => terms.push((String::new(), raw)),
-            }
-        }
+        let (boost, terms, has_field) = parse_field_query_group(&chars, &mut i);
+        any_field |= has_field;
         groups.push((boost, terms));
     }
-    if any_field {
-        Some(groups)
+    any_field.then_some(groups)
+}
+
+fn parse_field_query_group(chars: &[char], i: &mut usize) -> (f64, Vec<(String, String)>, bool) {
+    let body = parse_field_query_body(chars, i);
+    let boost = parse_field_query_boost(chars, i);
+    let (terms, any_field) = parse_field_query_terms(&body);
+    (boost, terms, any_field)
+}
+
+fn parse_field_query_body(chars: &[char], i: &mut usize) -> String {
+    if *i < chars.len() && chars[*i] == '(' {
+        let start = *i + 1;
+        let mut depth = 1;
+        *i += 1;
+        while *i < chars.len() {
+            match chars[*i] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            *i += 1;
+        }
+        let inner: String = chars[start..(*i).min(chars.len())].iter().collect();
+        if *i < chars.len() {
+            *i += 1; // skip ')'
+        }
+        inner
     } else {
-        None
+        let start = *i;
+        while *i < chars.len() && !chars[*i].is_whitespace() {
+            *i += 1;
+        }
+        chars[start..*i].iter().collect()
     }
+}
+
+// optional `^<boost>`
+fn parse_field_query_boost(chars: &[char], i: &mut usize) -> f64 {
+    if *i >= chars.len() || chars[*i] != '^' {
+        return 1.0;
+    }
+    *i += 1;
+    let start = *i;
+    while *i < chars.len() && (chars[*i].is_ascii_digit() || chars[*i] == '.') {
+        *i += 1;
+    }
+    let boost = chars[start..*i]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .unwrap_or(1.0);
+    boost
+}
+
+fn parse_field_query_terms(body: &str) -> (Vec<(String, String)>, bool) {
+    let mut terms: Vec<(String, String)> = Vec::new();
+    let mut any_field = false;
+    for raw in split_query_terms(body) {
+        match raw.split_once(':') {
+            Some((f, t)) if !f.is_empty() => {
+                any_field = true;
+                terms.push((f.to_string(), t.trim().to_string()));
+            }
+            _ => terms.push((String::new(), raw)),
+        }
+    }
+    (terms, any_field)
 }
 
 /// Parses a `topn=<n>` value out of a trailing parameter string.
