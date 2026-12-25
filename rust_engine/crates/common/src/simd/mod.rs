@@ -54,66 +54,8 @@ pub fn supported_simd_types() -> Vec<&'static str> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         let mut out = Vec::new();
-        macro_rules! push_if {
-            ($name:literal) => {
-                if cfg!(target_feature = $name) {
-                    out.push($name);
-                }
-            };
-        }
-        // The C++ `is()` cases are additionally guarded by runtime CPU
-        // detection; `is_x86_feature_detected!` supplies that check.
-        if std::is_x86_feature_detected!("f16c") {
-            push_if!("f16c");
-        }
-        if std::is_x86_feature_detected!("sse2") {
-            push_if!("sse2");
-        }
-        if std::is_x86_feature_detected!("avx") {
-            push_if!("avx");
-        }
-        if std::is_x86_feature_detected!("avx2") {
-            push_if!("avx2");
-        }
-        if std::is_x86_feature_detected!("avx512f") {
-            push_if!("avx512f");
-        }
-        if std::is_x86_feature_detected!("avx512vl") {
-            push_if!("avx512vl");
-        }
-        if std::is_x86_feature_detected!("avx512bw") {
-            push_if!("avx512bw");
-        }
-        if std::is_x86_feature_detected!("avx512dq") {
-            push_if!("avx512dq");
-        }
-        if std::is_x86_feature_detected!("avx512cd") {
-            push_if!("avx512cd");
-        }
-        if std::is_x86_feature_detected!("avx512er") {
-            out.push("avx512er");
-        }
-        if std::is_x86_feature_detected!("avx512pf") {
-            out.push("avx512pf");
-        }
-        if std::is_x86_feature_detected!("avx512vbmi") {
-            push_if!("avx512vbmi");
-        }
-        if std::is_x86_feature_detected!("avx512ifma") {
-            push_if!("avx512ifma");
-        }
-        // `avx5124vnniw` / `avx5124fmaps` have no Rust `target_feature` or
-        // runtime-detection name, so they are never reported (the reference
-        // also only reports them when built with those extensions enabled).
-        if std::is_x86_feature_detected!("avx512vpopcntdq") {
-            push_if!("avx512vpopcntdq");
-        }
-        if std::is_x86_feature_detected!("avx512vbmi2") {
-            push_if!("avx512vbmi2");
-        }
-        if std::is_x86_feature_detected!("avx512vnni") {
-            push_if!("avx512vnni");
-        }
+        push_basic_simd_types(&mut out);
+        push_avx512_simd_types(&mut out);
         out
     }
     #[cfg(target_arch = "aarch64")]
@@ -124,6 +66,76 @@ pub fn supported_simd_types() -> Vec<&'static str> {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn push_basic_simd_types(out: &mut Vec<&'static str>) {
+    macro_rules! push_if {
+        ($name:literal) => {
+            if cfg!(target_feature = $name) {
+                out.push($name);
+            }
+        };
+    }
+    if std::is_x86_feature_detected!("f16c") {
+        push_if!("f16c");
+    }
+    if std::is_x86_feature_detected!("sse2") {
+        push_if!("sse2");
+    }
+    if std::is_x86_feature_detected!("avx") {
+        push_if!("avx");
+    }
+    if std::is_x86_feature_detected!("avx2") {
+        push_if!("avx2");
+    }
+    if std::is_x86_feature_detected!("avx512f") {
+        push_if!("avx512f");
+    }
+    if std::is_x86_feature_detected!("avx512vl") {
+        push_if!("avx512vl");
+    }
+    if std::is_x86_feature_detected!("avx512bw") {
+        push_if!("avx512bw");
+    }
+    if std::is_x86_feature_detected!("avx512dq") {
+        push_if!("avx512dq");
+    }
+    if std::is_x86_feature_detected!("avx512cd") {
+        push_if!("avx512cd");
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn push_avx512_simd_types(out: &mut Vec<&'static str>) {
+    macro_rules! push_if {
+        ($name:literal) => {
+            if cfg!(target_feature = $name) {
+                out.push($name);
+            }
+        };
+    }
+    if std::is_x86_feature_detected!("avx512er") {
+        out.push("avx512er");
+    }
+    if std::is_x86_feature_detected!("avx512pf") {
+        out.push("avx512pf");
+    }
+    if std::is_x86_feature_detected!("avx512vbmi") {
+        push_if!("avx512vbmi");
+    }
+    if std::is_x86_feature_detected!("avx512ifma") {
+        push_if!("avx512ifma");
+    }
+    if std::is_x86_feature_detected!("avx512vpopcntdq") {
+        push_if!("avx512vpopcntdq");
+    }
+    if std::is_x86_feature_detected!("avx512vbmi2") {
+        push_if!("avx512vbmi2");
+    }
+    if std::is_x86_feature_detected!("avx512vnni") {
+        push_if!("avx512vnni");
     }
 }
 

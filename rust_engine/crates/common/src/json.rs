@@ -653,6 +653,15 @@ fn decode_bson_value(bytes: &[u8], pos: usize, tag: u8) -> Option<(Json, usize)>
     match tag {
         BSON_NULL => Some((Json::Null, pos)),
         BSON_BOOL => Some((Json::Bool(*bytes.get(pos)? != 0), pos + 1)),
+        BSON_INT32 | BSON_INT64 | BSON_DOUBLE => decode_bson_number(bytes, pos, tag),
+        BSON_STRING => decode_bson_string(bytes, pos),
+        BSON_DOCUMENT | BSON_ARRAY => decode_bson_container(bytes, pos, tag),
+        _ => None,
+    }
+}
+
+fn decode_bson_number(bytes: &[u8], pos: usize, tag: u8) -> Option<(Json, usize)> {
+    match tag {
         BSON_INT32 => Some((
             Json::Int(i32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as i64),
             pos + 4,
@@ -663,37 +672,37 @@ fn decode_bson_value(bytes: &[u8], pos: usize, tag: u8) -> Option<(Json, usize)>
             )),
             pos + 8,
         )),
-        BSON_DOUBLE => Some((
+        _ => Some((
             Json::Float(f64::from_le_bytes(
                 bytes.get(pos..pos + 8)?.try_into().ok()?,
             )),
             pos + 8,
         )),
-        BSON_STRING => {
-            let len = i32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
-            if len == 0 {
-                return None;
-            }
-            let start = pos + 4;
-            let text = std::str::from_utf8(bytes.get(start..start + len - 1)?)
-                .ok()?
-                .to_string();
-            Some((Json::Str(text), start + len))
-        }
-        BSON_DOCUMENT => {
-            let (value, used) = decode_bson_document(bytes.get(pos..)?)?;
-            Some((value, pos + used))
-        }
-        BSON_ARRAY => {
-            let (value, used) = decode_bson_document(bytes.get(pos..)?)?;
-            let items = match value {
-                Json::Obj(entries) => entries.into_iter().map(|(_, v)| v).collect(),
-                other => vec![other],
-            };
-            Some((Json::Arr(items), pos + used))
-        }
-        _ => None,
     }
+}
+
+fn decode_bson_string(bytes: &[u8], pos: usize) -> Option<(Json, usize)> {
+    let len = i32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+    if len == 0 {
+        return None;
+    }
+    let start = pos + 4;
+    let text = std::str::from_utf8(bytes.get(start..start + len - 1)?)
+        .ok()?
+        .to_string();
+    Some((Json::Str(text), start + len))
+}
+
+fn decode_bson_container(bytes: &[u8], pos: usize, tag: u8) -> Option<(Json, usize)> {
+    let (value, used) = decode_bson_document(bytes.get(pos..)?)?;
+    if tag == BSON_DOCUMENT {
+        return Some((value, pos + used));
+    }
+    let items = match value {
+        Json::Obj(entries) => entries.into_iter().map(|(_, v)| v).collect(),
+        other => vec![other],
+    };
+    Some((Json::Arr(items), pos + used))
 }
 
 #[cfg(test)]

@@ -134,6 +134,65 @@ pub fn date_to_ymd(date: DateT) -> (i32, i32, i32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     ((y + i64::from(m <= 2)) as i32, m as i32, d as i32)
 }
+fn parse_date_year(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
+    let negative_year = bytes.get(*pos) == Some(&b'-');
+    if negative_year {
+        *pos += 1;
+    }
+    let mut year: i32 = 0;
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        year = year * 10 + i32::from(bytes[*pos] - b'0');
+        *pos += 1;
+        if year > 9999 {
+            return Err(invalid_date());
+        }
+    }
+    if *pos == start {
+        return Err(invalid_date());
+    }
+    if negative_year {
+        year = -year;
+    }
+    if !matches!(bytes.get(*pos), Some(b'-') | Some(b'/')) {
+        return Err(invalid_date());
+    }
+    *pos += 1;
+    Ok(year)
+}
+
+fn parse_date_month(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
+    let mut month: i32 = 0;
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        month = month * 10 + i32::from(bytes[*pos] - b'0');
+        *pos += 1;
+        if month > 12 {
+            return Err(invalid_date());
+        }
+    }
+    if *pos == start {
+        return Err(invalid_date());
+    }
+    if !matches!(bytes.get(*pos), Some(b'-') | Some(b'/')) {
+        return Err(invalid_date());
+    }
+    *pos += 1;
+    Ok(month)
+}
+
+fn parse_date_day(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
+    let mut day: i32 = 0;
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        day = day * 10 + i32::from(bytes[*pos] - b'0');
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err(invalid_date());
+    }
+    Ok(day)
+}
 
 impl DateT {
     /// C++ `DateType::ConvertFromString` + `FromString`: `YYYY-MM-DD` or
@@ -144,61 +203,9 @@ impl DateT {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
-
-        let negative_year = bytes.get(pos) == Some(&b'-');
-        if negative_year {
-            pos += 1;
-        }
-
-        let mut year: i32 = 0;
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            year = year * 10 + i32::from(bytes[pos] - b'0');
-            pos += 1;
-            if year > 9999 {
-                return Err(invalid_date());
-            }
-        }
-        if pos == start {
-            return Err(invalid_date());
-        }
-        if negative_year {
-            year = -year;
-        }
-        if !matches!(bytes.get(pos), Some(b'-') | Some(b'/')) {
-            return Err(invalid_date());
-        }
-        pos += 1;
-
-        let mut month: i32 = 0;
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            month = month * 10 + i32::from(bytes[pos] - b'0');
-            pos += 1;
-            if month > 12 {
-                return Err(invalid_date());
-            }
-        }
-        if pos == start {
-            return Err(invalid_date());
-        }
-        if !matches!(bytes.get(pos), Some(b'-') | Some(b'/')) {
-            return Err(invalid_date());
-        }
-        pos += 1;
-
-        let mut day: i32 = 0;
-        let start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            day = day * 10 + i32::from(bytes[pos] - b'0');
-            pos += 1;
-        }
-        if pos == start {
-            return Err(invalid_date());
-        }
-        // The C++ parser stops at the first non-digit and ignores the rest.
-        let _ = pos;
-
+        let year = parse_date_year(bytes, &mut pos)?;
+        let month = parse_date_month(bytes, &mut pos)?;
+        let day = parse_date_day(bytes, &mut pos)?;
         match ymd_to_date(year, month, day) {
             Some(date) => {
                 *self = date;

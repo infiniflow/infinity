@@ -611,74 +611,39 @@ pub enum LogicalType {
 impl LogicalType {
     /// C++ `LogicalType2Str` (`src/parser/type/logical_type.cpp`).
     pub fn type_name(&self) -> &'static str {
-        use LogicalType::*;
-        match self {
-            Invalid => "Invalid",
-            Boolean => "Boolean",
-            TinyInt => "TinyInt",
-            SmallInt => "SmallInt",
-            Integer => "Integer",
-            BigInt => "BigInt",
-            HugeInt => "HugeInt",
-            Float => "Float",
-            Double => "Double",
-            Decimal => "Decimal",
-            Varchar => "Varchar",
-            Json => "Json",
-            Date => "Date",
-            Time => "Time",
-            DateTime => "DateTime",
-            Timestamp => "Timestamp",
-            Interval => "Interval",
-            Uuid => "UUID",
-            Array => "Array",
-            Tuple => "Tuple",
-            Mixed => "Heterogeneous",
-            Embedding(_) => "Embedding",
-            RowID => "RowID",
-            Null => "Null",
-            Missing => "Missing",
+        if let Some(name) = logical_type_name_a(self) {
+            return name;
         }
+        logical_type_name_b(self)
     }
 
     /// C++ `DataType::TypeToString<T>()` for the scalar Rust types.
     pub fn scalar_type_name<T: 'static>() -> &'static str {
         use std::any::TypeId;
-        if TypeId::of::<T>() == TypeId::of::<bool>() {
-            "Boolean"
-        } else if TypeId::of::<T>() == TypeId::of::<i8>() {
-            "TinyInt"
-        } else if TypeId::of::<T>() == TypeId::of::<i16>() {
-            "SmallInt"
-        } else if TypeId::of::<T>() == TypeId::of::<i32>() {
-            "Integer"
-        } else if TypeId::of::<T>() == TypeId::of::<i64>() {
-            "BigInt"
-        } else if TypeId::of::<T>() == TypeId::of::<HugeIntT>() {
-            "HugeInt"
-        } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-            "Float"
-        } else if TypeId::of::<T>() == TypeId::of::<f64>() {
-            "Double"
-        } else if TypeId::of::<T>() == TypeId::of::<DecimalT>() {
-            "Decimal"
-        } else if TypeId::of::<T>() == TypeId::of::<String>() {
-            "Varchar"
-        } else if TypeId::of::<T>() == TypeId::of::<DateT>() {
-            "Date"
-        } else if TypeId::of::<T>() == TypeId::of::<TimeT>() {
-            "Time"
-        } else if TypeId::of::<T>() == TypeId::of::<DateTimeT>() {
-            "DateTime"
-        } else if TypeId::of::<T>() == TypeId::of::<TimestampT>() {
-            "Timestamp"
-        } else if TypeId::of::<T>() == TypeId::of::<IntervalT>() {
-            "Interval"
-        } else if TypeId::of::<T>() == TypeId::of::<UuidT>() {
-            "UUID"
-        } else {
-            "Invalid"
-        }
+        let table: [(TypeId, &'static str); 16] = [
+            (TypeId::of::<bool>(), "Boolean"),
+            (TypeId::of::<i8>(), "TinyInt"),
+            (TypeId::of::<i16>(), "SmallInt"),
+            (TypeId::of::<i32>(), "Integer"),
+            (TypeId::of::<i64>(), "BigInt"),
+            (TypeId::of::<HugeIntT>(), "HugeInt"),
+            (TypeId::of::<f32>(), "Float"),
+            (TypeId::of::<f64>(), "Double"),
+            (TypeId::of::<DecimalT>(), "Decimal"),
+            (TypeId::of::<String>(), "Varchar"),
+            (TypeId::of::<DateT>(), "Date"),
+            (TypeId::of::<TimeT>(), "Time"),
+            (TypeId::of::<DateTimeT>(), "DateTime"),
+            (TypeId::of::<TimestampT>(), "Timestamp"),
+            (TypeId::of::<IntervalT>(), "Interval"),
+            (TypeId::of::<UuidT>(), "UUID"),
+        ];
+        let id = TypeId::of::<T>();
+        table
+            .iter()
+            .find(|(kind, _)| *kind == id)
+            .map(|(_, name)| *name)
+            .unwrap_or("Invalid")
     }
 
     /// Fixed inline width in bytes, or `None` for variable-length types.
@@ -1027,6 +992,10 @@ impl fmt::Display for DataType {
 /// `catalog::value_format::logical`; `Tuple` has no catalog encoding
 /// and keeps its C++ enum ordinal.
 fn logical_type_code(ty: LogicalType) -> Option<i64> {
+    logical_type_code_a(ty).or_else(|| logical_type_code_b(ty))
+}
+
+fn logical_type_code_a(ty: LogicalType) -> Option<i64> {
     use LogicalType::*;
     Some(match ty {
         Boolean => 0,
@@ -1040,6 +1009,13 @@ fn logical_type_code(ty: LogicalType) -> Option<i64> {
         Double => 8,
         Varchar => 11,
         Embedding(_) => 12,
+        _ => return None,
+    })
+}
+
+fn logical_type_code_b(ty: LogicalType) -> Option<i64> {
+    use LogicalType::*;
+    Some(match ty {
         Tuple => 16,
         Date => 17,
         Time => 18,
@@ -1053,6 +1029,10 @@ fn logical_type_code(ty: LogicalType) -> Option<i64> {
 }
 
 fn logical_type_from_code(code: i64) -> Option<LogicalType> {
+    logical_type_from_code_a(code).or_else(|| logical_type_from_code_b(code))
+}
+
+fn logical_type_from_code_a(code: i64) -> Option<LogicalType> {
     use LogicalType::*;
     Some(match code {
         0 => Boolean,
@@ -1067,6 +1047,13 @@ fn logical_type_from_code(code: i64) -> Option<LogicalType> {
         11 => Varchar,
         // The embedding dimension is restored from the `EmbeddingInfo`.
         12 => Embedding(0),
+        _ => return None,
+    })
+}
+
+fn logical_type_from_code_b(code: i64) -> Option<LogicalType> {
+    use LogicalType::*;
+    Some(match code {
         16 => Tuple,
         17 => Date,
         18 => Time,
@@ -1200,6 +1187,45 @@ impl NullValue for MixedT {
 impl NullValue for UuidT {
     fn null_value() -> Self {
         UuidT::new()
+    }
+}
+
+fn logical_type_name_a(ty: &LogicalType) -> Option<&'static str> {
+    use LogicalType::*;
+    Some(match ty {
+        Invalid => "Invalid",
+        Boolean => "Boolean",
+        TinyInt => "TinyInt",
+        SmallInt => "SmallInt",
+        Integer => "Integer",
+        BigInt => "BigInt",
+        HugeInt => "HugeInt",
+        Float => "Float",
+        Double => "Double",
+        Decimal => "Decimal",
+        Varchar => "Varchar",
+        Json => "Json",
+        _ => return None,
+    })
+}
+
+fn logical_type_name_b(ty: &LogicalType) -> &'static str {
+    use LogicalType::*;
+    match ty {
+        Date => "Date",
+        Time => "Time",
+        DateTime => "DateTime",
+        Timestamp => "Timestamp",
+        Interval => "Interval",
+        Uuid => "UUID",
+        Array => "Array",
+        Tuple => "Tuple",
+        Mixed => "Heterogeneous",
+        Embedding(_) => "Embedding",
+        RowID => "RowID",
+        Null => "Null",
+        Missing => "Missing",
+        _ => "Invalid",
     }
 }
 
