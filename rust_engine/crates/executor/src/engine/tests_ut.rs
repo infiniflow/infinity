@@ -56,17 +56,22 @@ mod tests {
         assert_eq!(engine.row_count("counted").unwrap(), 41);
     }
 
+    async fn open_search_engine() -> (tempfile::TempDir, Arc<Engine>) {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/search");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        (dir, Arc::new(engine))
+    }
+
     #[tokio::test]
     async fn postgres_budget_bounds_filter_and_projection_columns() {
         use crate::engine::pg_compat::materialization::{self, Materialization};
 
-        let scratch =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
-        tokio::fs::create_dir_all(&scratch).await.unwrap();
-        let dir = tempfile::tempdir_in(scratch).unwrap();
-        let engine = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
+        let (_dir, engine) = open_search_engine().await;
         engine
             .execute("CREATE TABLE budgeted (body VARCHAR)")
             .await
@@ -5644,12 +5649,7 @@ mod tests {
     /// fusion path, including concurrent runs.
     #[tokio::test]
     async fn hybrid_filter_shared_mask_results_agree() {
-        let dir = tempdir().unwrap();
-        let e = std::sync::Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
+        let (_dir, e) = open_search_engine().await;
         e.execute(
             "CREATE TABLE hf (id INT, available_int INT, compile_kwd VARCHAR, \
              scope_kwd VARCHAR, body VARCHAR, v EMBEDDING(FLOAT, 4));",
@@ -5723,10 +5723,7 @@ mod tests {
     /// same rows, scores and ordering.
     #[tokio::test]
     async fn fusion_spawned_and_serial_paths_agree() {
-        let dir = tempdir().unwrap();
-        let e = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
+        let (_dir, e) = open_search_engine().await;
         e.execute("CREATE TABLE fj (id INT, body VARCHAR, v EMBEDDING(FLOAT, 4));")
             .await
             .unwrap();
