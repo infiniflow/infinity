@@ -1381,21 +1381,7 @@ impl Parser {
                 return Ok(Statement::ShowVariable { key: k });
             }
         }
-        let mut parts: Vec<String> = Vec::new();
-        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-            parts.push(match self.advance() {
-                Token::Ident(s) => s,
-                Token::Int(i) => i.to_string(),
-                Token::Float(f) => f.to_string(),
-                Token::Str(s) => s,
-                Token::Star => "*".to_string(),
-                Token::Comma => ",".to_string(),
-                Token::LParen => "(".to_string(),
-                Token::RParen => ")".to_string(),
-                Token::Op(o) => o,
-                _ => String::new(),
-            });
-        }
+        let parts = self.rest_words();
         Ok(Statement::Show {
             text: parts.join(" "),
         })
@@ -1672,7 +1658,11 @@ impl Parser {
 
     /// Parses a scalar expression with `+ - * / %` precedence.
     fn expr(&mut self) -> Result<ExprAst> {
-        let mut left = self.term()?;
+        let left = self.term()?;
+        self.add_tail(left, true)
+    }
+
+    fn add_tail(&mut self, mut left: ExprAst, time_unit: bool) -> Result<ExprAst> {
         loop {
             let op = match self.peek() {
                 Token::Op(s) if s == "+" => Some(BinOp::Add),
@@ -1685,17 +1675,39 @@ impl Parser {
                     let mut right = self.term()?;
                     // `a + 3 day`: attach a trailing time unit to the integer
                     // operand, mirroring the C++ `ConstantExpr` interval form.
-                    if let ExprAst::Literal(Literal::Int(n)) = right {
-                        if let Some(unit) = self.eat_time_unit() {
-                            right = ExprAst::Func {
-                                name: "INTERVAL".to_string(),
-                                args: vec![
-                                    ExprAst::Literal(Literal::Int(n)),
-                                    ExprAst::Literal(Literal::Str(unit)),
-                                ],
-                            };
+                    if time_unit {
+                        if let ExprAst::Literal(Literal::Int(n)) = right {
+                            if let Some(unit) = self.eat_time_unit() {
+                                right = ExprAst::Func {
+                                    name: "INTERVAL".to_string(),
+                                    args: vec![
+                                        ExprAst::Literal(Literal::Int(n)),
+                                        ExprAst::Literal(Literal::Str(unit)),
+                                    ],
+                                };
+                            }
                         }
                     }
+                    left = ExprAst::Binary(Box::new(left), op, Box::new(right));
+                }
+                None => break,
+            }
+        }
+        Ok(left)
+    }
+
+    fn mul_tail(&mut self, mut left: ExprAst) -> Result<ExprAst> {
+        loop {
+            let op = match self.peek() {
+                Token::Star => Some(BinOp::Mul),
+                Token::Op(s) if s == "/" => Some(BinOp::Div),
+                Token::Op(s) if s == "%" => Some(BinOp::Mod),
+                _ => None,
+            };
+            match op {
+                Some(op) => {
+                    self.advance();
+                    let right = self.atom()?;
                     left = ExprAst::Binary(Box::new(left), op, Box::new(right));
                 }
                 None => break,
@@ -1721,24 +1733,8 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<ExprAst> {
-        let mut left = self.atom()?;
-        loop {
-            let op = match self.peek() {
-                Token::Star => Some(BinOp::Mul),
-                Token::Op(s) if s == "/" => Some(BinOp::Div),
-                Token::Op(s) if s == "%" => Some(BinOp::Mod),
-                _ => None,
-            };
-            match op {
-                Some(op) => {
-                    self.advance();
-                    let right = self.atom()?;
-                    left = ExprAst::Binary(Box::new(left), op, Box::new(right));
-                }
-                None => break,
-            }
-        }
-        Ok(left)
+        let left = self.atom()?;
+        self.mul_tail(left)
     }
 
     /// Parses a scalar atom: column ref, literal (incl. array), or function call.
@@ -2846,39 +2842,9 @@ impl Parser {
     }
 
     /// Continues a binary expression from an already-parsed left operand.
-    fn continue_binary(&mut self, mut left: ExprAst) -> Result<ExprAst> {
-        loop {
-            let op = match self.peek() {
-                Token::Star => Some(BinOp::Mul),
-                Token::Op(s) if s == "/" => Some(BinOp::Div),
-                Token::Op(s) if s == "%" => Some(BinOp::Mod),
-                _ => None,
-            };
-            match op {
-                Some(op) => {
-                    self.advance();
-                    let right = self.atom()?;
-                    left = ExprAst::Binary(Box::new(left), op, Box::new(right));
-                }
-                None => break,
-            }
-        }
-        loop {
-            let op = match self.peek() {
-                Token::Op(s) if s == "+" => Some(BinOp::Add),
-                Token::Op(s) if s == "-" => Some(BinOp::Sub),
-                _ => None,
-            };
-            match op {
-                Some(op) => {
-                    self.advance();
-                    let right = self.term()?;
-                    left = ExprAst::Binary(Box::new(left), op, Box::new(right));
-                }
-                None => break,
-            }
-        }
-        Ok(left)
+    fn continue_binary(&mut self, left: ExprAst) -> Result<ExprAst> {
+        let left = self.mul_tail(left)?;
+        self.add_tail(left, false)
     }
 }
 

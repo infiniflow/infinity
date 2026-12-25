@@ -1438,6 +1438,10 @@ func float16ToFloat32(bits uint16) float32 {
 // parseStringVector parses string vector from bytes
 // It first tries length-prefixed format (4-byte little-endian length + string bytes),
 // then falls back to null terminator separated format for backward compatibility
+func readUint32LE(data []byte, offset int) uint32 {
+	return binary.LittleEndian.Uint32(data[offset : offset+4])
+}
+
 func parseStringVector(data []byte) []string {
 	result := make([]string, 0)
 	offset := 0
@@ -1449,8 +1453,7 @@ func parseStringVector(data []byte) []string {
 		}
 
 		// Read 4-byte length prefix (little-endian)
-		length := int(data[offset]) | int(data[offset+1])<<8 |
-			int(data[offset+2])<<16 | int(data[offset+3])<<24
+		length := int(readUint32LE(data, offset))
 		offset += 4
 
 		if offset+length > len(data) {
@@ -1620,7 +1623,7 @@ func parseTensorVector(data []byte, embeddingType *thriftapi.EmbeddingType) []in
 			break
 		}
 		// Read length prefix (4 bytes, little-endian)
-		length := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		length := int(readUint32LE(data, offset))
 		offset += 4
 
 		if offset+length > len(data) {
@@ -1663,7 +1666,7 @@ func parseTensorArrayVector(data []byte, embeddingType *thriftapi.EmbeddingType)
 			break
 		}
 		// Read tensor count (4 bytes, little-endian)
-		tensorCount := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		tensorCount := int(readUint32LE(data, offset))
 		offset += 4
 
 		tensorArray := make([]interface{}, 0, tensorCount)
@@ -1672,7 +1675,7 @@ func parseTensorArrayVector(data []byte, embeddingType *thriftapi.EmbeddingType)
 				break
 			}
 			// Read length prefix
-			length := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+			length := int(readUint32LE(data, offset))
 			offset += 4
 
 			if offset+length > len(data) {
@@ -1744,7 +1747,7 @@ func parseSparseVector(data []byte, sparseType *thriftapi.SparseType) []interfac
 		if offset+4 > len(data) {
 			break
 		}
-		nnz := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		nnz := int(readUint32LE(data, offset))
 		offset += 4
 
 		indices, next, ok := parseTypedSlice(data, offset, nnz, sparseType.IndexType, true)
@@ -1782,7 +1785,7 @@ func parseArrayVector(data []byte, arrayType *thriftapi.ArrayType) []interface{}
 			break
 		}
 		// Read element count (4 bytes, little-endian)
-		elementCount := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		elementCount := int(readUint32LE(data, offset))
 		offset += 4
 		if elementCount < 0 || elementCount > len(data)-offset {
 			// The count cannot be satisfied by the remaining bytes: the row
@@ -1832,7 +1835,7 @@ func parsePrimitiveArrayElement(data []byte, offset int, logicType thriftapi.Log
 		if offset+4 > len(data) {
 			return nil, offset, true
 		}
-		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
+		val := int32(readUint32LE(data, offset))
 		return val, offset + 4, true
 	case thriftapi.LogicType_BigInt:
 		if offset+8 > len(data) {
@@ -1845,7 +1848,7 @@ func parsePrimitiveArrayElement(data []byte, offset int, logicType thriftapi.Log
 		if offset+4 > len(data) {
 			return nil, offset, true
 		}
-		bits := uint32(data[offset]) | uint32(data[offset+1])<<8 | uint32(data[offset+2])<<16 | uint32(data[offset+3])<<24
+		bits := readUint32LE(data, offset)
 		return math.Float32frombits(bits), offset + 4, true
 	case thriftapi.LogicType_Double:
 		if offset+8 > len(data) {
@@ -1876,13 +1879,13 @@ func parsePrimitiveArrayElement(data []byte, offset int, logicType thriftapi.Log
 		if offset+4 > len(data) {
 			return nil, offset, true
 		}
-		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
+		val := int32(readUint32LE(data, offset))
 		return val, offset + 4, true
 	case thriftapi.LogicType_DateTime:
 		if offset+8 > len(data) {
 			return nil, offset, true
 		}
-		day := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
+		day := int32(readUint32LE(data, offset))
 		sec := int32(data[offset+4]) | int32(data[offset+5])<<8 | int32(data[offset+6])<<16 | int32(data[offset+7])<<24
 		return []interface{}{day, sec}, offset + 8, true
 	default:
