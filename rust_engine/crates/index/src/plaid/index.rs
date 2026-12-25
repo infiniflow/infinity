@@ -1096,27 +1096,8 @@ impl PlaidIndex {
         // A document's tokens may land in one centroid list non-contiguously;
         // a per-centroid marker keeps the doc id in each list once, rather
         // than relying on the previous token having picked a different list.
-        let mut seen = vec![u32::MAX; self.n_centroids as usize];
-        let mut offset = 0usize;
-        for (doc_idx, &len) in doc_lens.iter().enumerate() {
-            let doc_id = old_docs + doc_idx as u32;
-            for &cid in &assignments[offset..offset + len as usize] {
-                let slot = &mut seen[cid as usize];
-                if *slot != doc_id {
-                    *slot = doc_id;
-                    self.ivf_lists[cid as usize].push(doc_id);
-                }
-            }
-            offset += len as usize;
-        }
-        let mut current = old_embeddings;
-        for &len in doc_lens {
-            self.doc_lens.to_mut().push(len);
-            self.doc_offsets.to_mut().push(current);
-            current += len;
-        }
-        self.n_total_embeddings = current;
-        self.n_docs += doc_lens.len() as u32;
+        self.append_doc_centroids(doc_lens, &assignments, old_docs, false)?;
+        self.append_doc_lengths(doc_lens, old_embeddings);
         Ok(())
     }
 
@@ -1167,33 +1148,8 @@ impl PlaidIndex {
             self.packed_mut().extend_from_slice(&packed[..need]);
         }
 
-        let mut seen = vec![u32::MAX; self.n_centroids as usize];
-        let mut offset = 0usize;
-        for (doc_idx, &len) in doc_lens.iter().enumerate() {
-            let doc_id = old_docs + doc_idx as u32;
-            for &cid in &centroid_ids[offset..offset + len as usize] {
-                if cid >= self.n_centroids {
-                    return Err(Error::Invalid(format!(
-                        "PlaidIndex::AddMultipleDocsEmbeddingsWithCentroids: invalid centroid_id {cid} (n_centroids={})",
-                        self.n_centroids
-                    )));
-                }
-                let slot = &mut seen[cid as usize];
-                if *slot != doc_id {
-                    *slot = doc_id;
-                    self.ivf_lists[cid as usize].push(doc_id);
-                }
-            }
-            offset += len as usize;
-        }
-        let mut current = old_embeddings;
-        for &len in doc_lens {
-            self.doc_lens.to_mut().push(len);
-            self.doc_offsets.to_mut().push(current);
-            current += len;
-        }
-        self.n_total_embeddings = current;
-        self.n_docs += doc_lens.len() as u32;
+        self.append_doc_centroids(doc_lens, centroid_ids, old_docs, true)?;
+        self.append_doc_lengths(doc_lens, old_embeddings);
         Ok(())
     }
 
@@ -1894,6 +1850,45 @@ impl PlaidIndex {
                 )
             })
             .collect())
+    }
+
+    fn append_doc_centroids(
+        &mut self,
+        doc_lens: &[u32],
+        centroid_ids: &[u32],
+        old_docs: u32,
+        check_bounds: bool,
+    ) -> Result<()> {
+        let mut seen = vec![u32::MAX; self.n_centroids as usize];
+        let mut offset = 0usize;
+        for (doc_idx, &len) in doc_lens.iter().enumerate() {
+            let doc_id = old_docs + doc_idx as u32;
+            for &cid in &centroid_ids[offset..offset + len as usize] {
+                if check_bounds && cid >= self.n_centroids {
+                    return Err(Error::Invalid(format!(
+                        "PlaidIndex::AddMultipleDocsEmbeddingsWithCentroids: invalid centroid_id {cid} (n_centroids={})",
+                        self.n_centroids
+                    )));
+                }
+                let slot = &mut seen[cid as usize];
+                if *slot != doc_id {
+                    *slot = doc_id;
+                    self.ivf_lists[cid as usize].push(doc_id);
+                }
+            }
+            offset += len as usize;
+        }
+        Ok(())
+    }
+
+    fn append_doc_lengths(&mut self, doc_lens: &[u32], mut current: u32) {
+        for &len in doc_lens {
+            self.doc_lens.to_mut().push(len);
+            self.doc_offsets.to_mut().push(current);
+            current += len;
+        }
+        self.n_total_embeddings = current;
+        self.n_docs += doc_lens.len() as u32;
     }
 
     fn collect_candidates(

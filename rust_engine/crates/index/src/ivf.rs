@@ -196,6 +196,26 @@ fn search_ready(
     k != 0 && dims != 0 && query_len == dims && centroid_count != 0 && !parts_empty
 }
 
+fn score_vector(query: &[f32], vector: &[f32], metric: &str) -> f32 {
+    match metric {
+        "ip" => dot(query, vector),
+        "cosine" => cosine(query, vector),
+        _ => -l2_sq(query, vector),
+    }
+}
+
+fn probe_centroids(
+    centroid_count: usize,
+    nprobe: usize,
+    score: impl Fn(usize) -> f32,
+) -> Vec<usize> {
+    sorted_centroid_ids(
+        (0..centroid_count).map(|c| (c, score(c))).collect(),
+        nprobe,
+        centroid_count,
+    )
+}
+
 fn sorted_centroid_ids(
     mut centroids: Vec<(usize, f32)>,
     nprobe: usize,
@@ -265,17 +285,11 @@ impl IvfIndex {
 
     /// Higher-is-better score for one vector (negated L2, or the similarity).
     fn score(&self, query: &[f32], vector: &[f32], metric: &str) -> f32 {
-        match metric {
-            "ip" => dot(query, vector),
-            "cosine" => cosine(query, vector),
-            _ => -l2_sq(query, vector),
-        }
+        score_vector(query, vector, metric)
     }
 
-    /// Top-k candidate row offsets: scan the `nprobe` best centroids' parts.
-    pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
-        self.candidates_filtered(query, k, nprobe, metric, None)
-    }
+    // Top-k candidate row offsets: scan the `nprobe` best centroids' parts.
+    ivf_candidates!();
 
     /// [`Self::candidates`] with the statement's filter applied **inside** the
     /// part scan.
@@ -303,17 +317,10 @@ impl IvfIndex {
         ) {
             return Vec::new();
         }
-        let centroids = sorted_centroid_ids(
-            (0..self.centroid_count)
-                .map(|c| {
-                    let at = c * self.dims;
-                    let slice = &self.centroids[at..at + self.dims];
-                    (c, self.score(query, slice, metric))
-                })
-                .collect(),
-            nprobe,
-            self.centroid_count,
-        );
+        let centroids = probe_centroids(self.centroid_count, nprobe, |c| {
+            let at = c * self.dims;
+            self.score(query, &self.centroids[at..at + self.dims], metric)
+        });
         let mut hits: Vec<(u32, f32)> = Vec::new();
         for c in centroids {
             if let Some(part) = self.parts.get(c) {
@@ -460,18 +467,11 @@ pub fn encode_scalar_quantized(
 impl IvfSqIndex {
     fn score_centroid(&self, query: &[f32], centroid: usize, metric: &str) -> f32 {
         let at = centroid * self.dims;
-        let c = &self.centroids[at..at + self.dims];
-        match metric {
-            "ip" => dot(query, c),
-            "cosine" => cosine(query, c),
-            _ => -l2_sq(query, c),
-        }
+        score_vector(query, &self.centroids[at..at + self.dims], metric)
     }
 
-    /// Top-k candidate row offsets (`SearchIndexT` for `kScalarQuantization`).
-    pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
-        self.candidates_filtered(query, k, nprobe, metric, None)
-    }
+    // Top-k candidate row offsets (`SearchIndexT` for `kScalarQuantization`).
+    ivf_candidates!();
 
     /// [`Self::candidates`] with the statement's filter applied per offset,
     /// before the row can take a result slot (`IVF_Filter`).
@@ -492,13 +492,9 @@ impl IvfSqIndex {
         ) {
             return Vec::new();
         }
-        let centroids = sorted_centroid_ids(
-            (0..self.centroid_count)
-                .map(|c| (c, self.score_centroid(query, c, metric)))
-                .collect(),
-            nprobe,
-            self.centroid_count,
-        );
+        let centroids = probe_centroids(self.centroid_count, nprobe, |c| {
+            self.score_centroid(query, c, metric)
+        });
         let bytes = sq_bytes_for(self.dims, self.sq_bits);
         let query_l2: f32 = query.iter().map(|x| x * x).sum();
         let x_mult_a: Vec<f32> = query.iter().zip(&self.a).map(|(x, a)| x * a).collect();
@@ -654,10 +650,8 @@ impl IvfSegment {
         }
     }
 
-    /// Top-k candidate row offsets for `query`.
-    pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
-        self.candidates_filtered(query, k, nprobe, metric, None)
-    }
+    // Top-k candidate row offsets for `query`.
+    ivf_candidates!();
 
     /// [`Self::candidates`] with the statement's filter, which every storage
     /// layout applies per offset as the reference's `IVF_Filter` does.
@@ -919,12 +913,7 @@ pub fn encode_product_quantized(
 impl IvfPqIndex {
     fn score_centroid(&self, query: &[f32], centroid: usize, metric: &str) -> f32 {
         let at = centroid * self.dims;
-        let c = &self.centroids[at..at + self.dims];
-        match metric {
-            "ip" => dot(query, c),
-            "cosine" => cosine(query, c),
-            _ => -l2_sq(query, c),
-        }
+        score_vector(query, &self.centroids[at..at + self.dims], metric)
     }
 
     /// `IVF_Parts_Storage_Info::GetIPTable`: the inner product of `v` with every
@@ -944,10 +933,8 @@ impl IvfPqIndex {
         table
     }
 
-    /// Top-k candidate row offsets (`SearchIndexT` for `kProductQuantization`).
-    pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
-        self.candidates_filtered(query, k, nprobe, metric, None)
-    }
+    // Top-k candidate row offsets (`SearchIndexT` for `kProductQuantization`).
+    ivf_candidates!();
 
     /// [`Self::candidates`] with the statement's filter applied per offset,
     /// before the row can take a result slot (`IVF_Filter`).

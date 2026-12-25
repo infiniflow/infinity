@@ -31,6 +31,61 @@
 // `simd.rs` for why that is `std::simd` and not `std::arch`.
 #![feature(portable_simd)]
 
+macro_rules! quantized_store_methods {
+    () => {
+        /// C++ `Optimize`: recenter the store on `vectors` and recompress.
+        pub fn build(&mut self, vectors: &[Vec<f32>]) {
+            self.train(vectors);
+            self.data = Records::Owned(Vec::new());
+            for v in vectors {
+                self.compress(v);
+            }
+        }
+
+        /// C++ `Meta::Save` + `Inner::Save`.
+        pub fn to_bytes(&self) -> Vec<u8> {
+            let mut out = self.meta_bytes();
+            out.extend_from_slice(&self.records_bytes());
+            out
+        }
+    };
+}
+
+macro_rules! mapped_records_impl {
+    ($ty:ident, $data:ty) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                crate::mapped::fmt_mapped_records(f, self.window.len(), self.window.record_size())
+            }
+        }
+
+        impl PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                self.window == other.window
+            }
+        }
+
+        impl crate::mapped::MappedRecordsSource<$data> for $ty {
+            fn mapped_len(&self) -> usize {
+                self.window.len()
+            }
+
+            fn mapped_record(&self, index: usize) -> Option<$data> {
+                self.record(index)
+            }
+        }
+    };
+}
+
+macro_rules! ivf_candidates {
+    () => {
+        /// Top-k candidate row offsets.
+        pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
+            self.candidates_filtered(query, k, nprobe, metric, None)
+        }
+    };
+}
+
 pub mod bp;
 pub mod emvb;
 pub mod fulltext;

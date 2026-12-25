@@ -150,59 +150,28 @@ pub type Records = crate::mapped::RecordSet<RabitqData, MappedRecords>;
 
 #[derive(Clone)]
 pub struct MappedRecords {
-    owner: common::ByteBacking,
-    at: usize,
-    record_size: usize,
-    code_len: usize,
-    n: usize,
-}
-
-impl std::fmt::Debug for MappedRecords {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        crate::mapped::fmt_mapped_records(f, self.n, self.record_size)
-    }
-}
-
-impl PartialEq for MappedRecords {
-    fn eq(&self, other: &Self) -> bool {
-        self.n == other.n
-            && self.record_size == other.record_size
-            && self.code_len == other.code_len
-    }
+    window: crate::mapped::MappedRecordWindow,
 }
 
 impl MappedRecords {
     fn record(&self, index: usize) -> Option<RabitqData> {
-        if index >= self.n {
-            return None;
-        }
-        let bytes = self.owner.as_ref().as_ref();
-        let start = self.at + index * self.record_size;
-        let head = bytes.get(start..start + 16)?;
-        let code_at = start + 16;
-        let code_bytes = bytes.get(code_at..code_at + self.code_len)?;
+        let (head, code_bytes) = self.window.record_parts(index)?;
         let read = |o: usize| f32::from_le_bytes(head[o..o + 4].try_into().unwrap());
         Some(RabitqData {
             raw_norm: read(0),
             norm: read(4),
             sum: read(8),
             error: read(12),
-            code: crate::lvq::mapped_code_bytes(std::sync::Arc::clone(&self.owner), code_bytes),
+            code: crate::lvq::mapped_code_bytes(self.window.owner(), code_bytes),
         })
     }
 }
 
-impl crate::mapped::MappedRecordsSource<RabitqData> for MappedRecords {
-    fn mapped_len(&self) -> usize {
-        self.n
-    }
-
-    fn mapped_record(&self, index: usize) -> Option<RabitqData> {
-        self.record(index)
-    }
-}
+mapped_records_impl!(MappedRecords, RabitqData);
 
 impl RabitqStore {
+    quantized_store_methods!();
+
     /// C++ `RabitqVecStoreMeta::Make(origin_dim)`.
     pub fn new(origin_dim: usize, metric: Metric, seed: u64) -> Self {
         let dim = align_up(origin_dim, 8);
@@ -282,16 +251,6 @@ impl RabitqStore {
             *c /= n;
         }
         self.rot_centroid = LvqVec::Owned(rotate(&centroid, &self.rom, self.dim));
-    }
-
-    /// C++ `RabitqVecStoreMeta::Optimize`: the rotated centroid is the mean of
-    /// the raw vectors, rotated; then the store is (re)compressed.
-    pub fn build(&mut self, vectors: &[Vec<f32>]) {
-        self.train(vectors);
-        self.data = Records::Owned(Vec::new());
-        for v in vectors {
-            self.compress(v);
-        }
     }
 
     /// Pads, rotates and centers `v`, returning its squared raw norm, the
@@ -464,13 +423,6 @@ impl RabitqStore {
         out
     }
 
-    /// C++ `Meta::Save` + `Inner::Save`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.meta_bytes();
-        out.extend_from_slice(&self.records_bytes());
-        out
-    }
-
     /// Loads the meta blob (C++ `LoadFromPtr`).
     pub fn from_meta(metric: Metric, bytes: &[u8]) -> Option<(Self, usize)> {
         Self::from_meta_with(metric, bytes, None)
@@ -552,14 +504,14 @@ impl RabitqStore {
             return None;
         }
         if let Some(owner) = backing {
-            let base = owner.as_ref().as_ref().as_ptr() as usize;
-            let at = records.as_ptr() as usize - base;
             self.data = Records::Mapped(MappedRecords {
-                owner,
-                at,
-                record_size: record,
-                code_len: self.dim / 8,
-                n,
+                window: crate::mapped::MappedRecordWindow::new(
+                    records,
+                    owner,
+                    record,
+                    self.dim / 8,
+                    n,
+                ),
             });
             return Some(());
         }
@@ -607,10 +559,23 @@ impl RabitqStore {
 
     /// Loads a meta-and-records blob (the standalone unit-test layout).
     pub fn from_bytes(metric: Metric, bytes: &[u8], n: usize) -> Option<(Self, usize)> {
-        let (mut store, at) = Self::from_meta(metric, bytes)?;
-        let record = store.record_size();
-        store.load_records(&bytes[at..], None, n)?;
-        Some((store, at + n * record))
+        let (store, at) = Self::from_meta(metric, bytes)?;
+        crate::mapped::load_from_bytes(store, at, bytes, n)
+    }
+}
+
+impl crate::mapped::QuantizedStoreLoad for RabitqStore {
+    fn quantized_record_size(&self) -> usize {
+        self.record_size()
+    }
+
+    fn quantized_load_records(
+        &mut self,
+        records: &[u8],
+        backing: Option<common::ByteBacking>,
+        n: usize,
+    ) -> Option<()> {
+        self.load_records(records, backing, n)
     }
 }
 

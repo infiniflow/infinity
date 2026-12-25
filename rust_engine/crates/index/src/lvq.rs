@@ -204,31 +204,17 @@ type Records = crate::mapped::RecordSet<LvqData, MappedRecords>;
 
 /// A loaded store's records: the mapping, plus what is needed to address one.
 #[derive(Clone)]
-struct MappedRecords {
-    owner: common::ByteBacking,
-    /// Byte offset of record 0 within the mapping.
-    at: usize,
-    record_size: usize,
-    dim: usize,
-    n: usize,
+pub struct MappedRecords {
+    window: crate::mapped::MappedRecordWindow,
 }
 
 impl MappedRecords {
-    fn owner(&self) -> common::ByteBacking {
-        std::sync::Arc::clone(&self.owner)
-    }
-
     /// The record at `index`, with both halves pointing into the mapping.
     fn record(&self, index: usize) -> Option<LvqData> {
-        if index >= self.n {
-            return None;
-        }
-        let bytes = self.owner.as_ref().as_ref();
-        let start = self.at + index * self.record_size;
-        let prefix = bytes.get(start..start + 16)?;
-        let codes = bytes.get(start + 16..start + 16 + self.dim)?;
-        let header = HeaderMapper::new(self.owner(), prefix)?;
-        let code = CodeMapper::new(self.owner(), codes)?;
+        let (prefix, codes) = self.window.record_parts(index)?;
+        let owner = self.window.owner();
+        let header = HeaderMapper::new(owner.clone(), prefix)?;
+        let code = CodeMapper::new(owner, codes)?;
         Some(LvqData {
             header: Header::Mapped(header),
             code: Code::Mapped(code),
@@ -236,29 +222,11 @@ impl MappedRecords {
     }
 }
 
-impl std::fmt::Debug for MappedRecords {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        crate::mapped::fmt_mapped_records(f, self.n, self.record_size)
-    }
-}
-
-impl PartialEq for MappedRecords {
-    fn eq(&self, other: &Self) -> bool {
-        self.n == other.n && self.record_size == other.record_size && self.dim == other.dim
-    }
-}
-
-impl crate::mapped::MappedRecordsSource<LvqData> for MappedRecords {
-    fn mapped_len(&self) -> usize {
-        self.n
-    }
-
-    fn mapped_record(&self, index: usize) -> Option<LvqData> {
-        self.record(index)
-    }
-}
+mapped_records_impl!(MappedRecords, LvqData);
 
 impl LvqStore {
+    quantized_store_methods!();
+
     /// C++ `LVQVecStoreMeta::Make(dim, normalize)`: a zero mean and the
     /// matching global cache.
     pub fn new(dim: usize, metric: Metric, normalize: bool) -> Self {
@@ -425,16 +393,6 @@ impl LvqStore {
         };
     }
 
-    /// C++ `LVQVecStoreMeta::Optimize`: recenter the store on `vectors` and
-    /// recompress every vector.
-    pub fn build(&mut self, vectors: &[Vec<f32>]) {
-        self.train(vectors);
-        self.data = Records::Owned(Vec::new());
-        for v in vectors {
-            self.compress(v);
-        }
-    }
-
     /// A query built from a stored vector's own code (C++ `GetVecToQuery`).
     pub fn query_at(&self, index: usize) -> Option<LvqQuery> {
         self.data
@@ -547,13 +505,6 @@ impl LvqStore {
         out
     }
 
-    /// C++ `LVQVecStoreMeta::Save` + `Inner::Save`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.meta_bytes();
-        out.extend_from_slice(&self.records_bytes());
-        out
-    }
-
     /// Loads the meta blob alone (C++ `LoadFromPtr`).
     pub fn from_meta(metric: Metric, normalize: bool, bytes: &[u8]) -> Option<(Self, usize)> {
         Self::from_meta_with(metric, normalize, bytes, None)
@@ -647,14 +598,8 @@ impl LvqStore {
         // someone asks for record `i`. That is what a loaded store holds - a few
         // numbers per store instead of 64 bytes per record.
         if let Some(owner) = backing {
-            let base = owner.as_ref().as_ref().as_ptr() as usize;
-            let at = records.as_ptr() as usize - base;
             self.data = Records::Mapped(MappedRecords {
-                owner,
-                at,
-                record_size: record,
-                dim: self.dim,
-                n,
+                window: crate::mapped::MappedRecordWindow::new(records, owner, record, self.dim, n),
             });
             return Some(());
         }
@@ -702,10 +647,23 @@ impl LvqStore {
         bytes: &[u8],
         n: usize,
     ) -> Option<(Self, usize)> {
-        let (mut store, at) = Self::from_meta(metric, normalize, bytes)?;
-        let record = store.record_size();
-        store.load_records(&bytes[at..], None, n)?;
-        Some((store, at + n * record))
+        let (store, at) = Self::from_meta(metric, normalize, bytes)?;
+        crate::mapped::load_from_bytes(store, at, bytes, n)
+    }
+}
+
+impl crate::mapped::QuantizedStoreLoad for LvqStore {
+    fn quantized_record_size(&self) -> usize {
+        self.record_size()
+    }
+
+    fn quantized_load_records(
+        &mut self,
+        records: &[u8],
+        backing: Option<common::ByteBacking>,
+        n: usize,
+    ) -> Option<()> {
+        self.load_records(records, backing, n)
     }
 }
 

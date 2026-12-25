@@ -135,6 +135,77 @@ impl<T: 'static, M: std::ops::Deref<Target = [T]>> std::ops::Deref for OwnedMapp
     }
 }
 
+/// Common addressing for a record table mapped into a chunk file.
+#[derive(Clone)]
+pub struct MappedRecordWindow {
+    owner: common::ByteBacking,
+    at: usize,
+    record_size: usize,
+    extra: usize,
+    n: usize,
+}
+
+impl std::fmt::Debug for MappedRecordWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_mapped_records(f, self.n, self.record_size)
+    }
+}
+
+impl PartialEq for MappedRecordWindow {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n && self.record_size == other.record_size && self.extra == other.extra
+    }
+}
+
+impl MappedRecordWindow {
+    pub fn new(
+        records: &[u8],
+        owner: common::ByteBacking,
+        record_size: usize,
+        extra: usize,
+        n: usize,
+    ) -> Self {
+        let base = owner.as_ref().as_ref().as_ptr() as usize;
+        let at = records.as_ptr() as usize - base;
+        Self {
+            owner,
+            at,
+            record_size,
+            extra,
+            n,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn record_size(&self) -> usize {
+        self.record_size
+    }
+
+    pub fn owner(&self) -> common::ByteBacking {
+        std::sync::Arc::clone(&self.owner)
+    }
+
+    /// The 16-byte numeric head and variable `extra`-byte tail of record `i`.
+    pub fn record_parts(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        if index >= self.n {
+            return None;
+        }
+        let bytes = self.owner.as_ref().as_ref();
+        let start = self.at + index * self.record_size;
+        Some((
+            bytes.get(start..start + 16)?,
+            bytes.get(start + 16..start + 16 + self.extra)?,
+        ))
+    }
+}
+
 /// A mapping-backed record table whose record `i` is read on demand.
 pub trait MappedRecordsSource<T> {
     fn mapped_len(&self) -> usize;
@@ -187,4 +258,27 @@ pub fn fmt_mapped_records(
         .field("n", &n)
         .field("record_size", &record_size)
         .finish_non_exhaustive()
+}
+
+/// A store that can load `n` fixed-size records and report its stride.
+pub trait QuantizedStoreLoad: Sized {
+    fn quantized_record_size(&self) -> usize;
+    fn quantized_load_records(
+        &mut self,
+        records: &[u8],
+        backing: Option<common::ByteBacking>,
+        n: usize,
+    ) -> Option<()>;
+}
+
+/// Loads a store from `bytes` starting at `at`, advancing by its records.
+pub fn load_from_bytes<S: QuantizedStoreLoad>(
+    mut store: S,
+    at: usize,
+    bytes: &[u8],
+    n: usize,
+) -> Option<(S, usize)> {
+    let record = store.quantized_record_size();
+    store.quantized_load_records(&bytes[at..], None, n)?;
+    Some((store, at + n * record))
 }
