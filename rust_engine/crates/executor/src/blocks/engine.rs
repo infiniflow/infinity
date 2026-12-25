@@ -216,6 +216,17 @@ fn encode_text_slot(
     }
 }
 
+fn tensor_slot_nonzero(data: &[u8], slot: usize) -> bool {
+    // The count is the low half of the slot word.
+    let Some(word) = data.get(slot * 8..slot * 8 + 8) else {
+        return false;
+    };
+    let Ok(word) = <[u8; 8]>::try_from(word) else {
+        return false;
+    };
+    u64::from_le_bytes(word) & 0xffff != 0
+}
+
 fn wanted_pos(wanted: Option<&[usize]>, pos: usize) -> bool {
     wanted.is_none_or(|wanted| wanted.contains(&pos))
 }
@@ -303,6 +314,252 @@ struct IvfWriteCtx<'a> {
     tail: bool,
     set: &'a catalog::layout::SegmentSet,
     prefixes: &'a std::collections::HashMap<u32, Option<u64>>,
+}
+
+fn train_ivf_centroids(
+    vectors: &[(u32, Vec<f32>)],
+    options: &IvfOptions,
+    dim: usize,
+) -> (usize, Vec<Vec<f32>>, Vec<usize>) {
+    // C++ `IVF_Index_Data::Train`: `min(sqrt(n) * ratio, n / min_points)`,
+    // raised to 1 when that underflows (`ivf_index_data_impl.cpp:195-201`).
+    let k = ((vectors.len() as f64).sqrt() * options.ratio as f64)
+        .min((vectors.len() / options.min_points.max(1)) as f64) as usize;
+    let k = k.clamp(1, vectors.len());
+    // Deterministic seeding: pick k evenly spaced vectors.
+    let mut centroids: Vec<Vec<f32>> = (0..k)
+        .map(|c| vectors[c * vectors.len() / k].1.clone())
+        .collect();
+    let mut assign = vec![0usize; vectors.len()];
+    for _ in 0..10 {
+        let mut changed = false;
+        for (i, (_, v)) in vectors.iter().enumerate() {
+            let mut best = 0;
+            let mut best_d = f32::INFINITY;
+            for (c, cent) in centroids.iter().enumerate() {
+                let d = index::vector::l2_sq(v, cent);
+                if d < best_d {
+                    best_d = d;
+                    best = c;
+                }
+            }
+            if assign[i] != best {
+                assign[i] = best;
+                changed = true;
+            }
+        }
+        // Recompute each centroid as the mean of its members.
+        let mut sums = vec![vec![0.0f64; dim]; k];
+        let mut counts = vec![0usize; k];
+        for (i, (_, v)) in vectors.iter().enumerate() {
+            counts[assign[i]] += 1;
+            for (d, x) in v.iter().enumerate() {
+                sums[assign[i]][d] += *x as f64;
+            }
+        }
+        for c in 0..k {
+            if counts[c] > 0 {
+                centroids[c] = sums[c]
+                    .iter()
+                    .map(|s| (*s / counts[c] as f64) as f32)
+                    .collect();
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (k, centroids, assign)
+}
+
+fn encode_ivf_vectors(
+    header: &knn_format::IvfChunkHeader,
+    centroids: &[Vec<f32>],
+    vectors: &[(u32, Vec<f32>)],
+    assign: &[usize],
+    options: &IvfOptions,
+    k: usize,
+) -> Result<Vec<u8>> {
+    if options.storage.eq_ignore_ascii_case("scalar_quantization")
+        || options.storage.eq_ignore_ascii_case("product_quantization")
+    {
+        let flat: Vec<f32> = centroids.iter().flatten().copied().collect();
+        if options.storage.eq_ignore_ascii_case("scalar_quantization") {
+            Engine::encode_ivf_scalar_quantized(header, &flat, vectors, assign, options.sq_bits)
+        } else {
+            Engine::encode_ivf_product_quantized(header, &flat, vectors, assign, options)
+        }
+    } else {
+        let mut parts = vec![knn_format::IvfPlainPart::default(); k];
+        for (i, (label, v)) in vectors.iter().enumerate() {
+            let part = &mut parts[assign[i]];
+            part.segment_offsets.push(*label);
+            for x in v {
+                part.vectors.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let flat: Vec<f32> = centroids.iter().flatten().copied().collect();
+        knn_format::encode_ivf_plain_chunk(header, &flat, &parts)
+            .map_err(|e| Error::Invalid(format!("cannot encode IVF chunk: {e}")))
+    }
+}
+
+fn plaid_merge_base(
+    chunks: &[PlaidChunkFile],
+    records: &std::collections::HashMap<u64, (u64, u64)>,
+) -> u64 {
+    chunks
+        .iter()
+        .filter_map(|chunk| records.get(&chunk.id).map(|(base, _)| *base))
+        .min()
+        .or_else(|| chunks.first().map(|chunk| chunk.base_row_id))
+        .unwrap_or(0)
+}
+
+fn plaid_merge_row_count(
+    chunks: &[PlaidChunkFile],
+    records: &std::collections::HashMap<u64, (u64, u64)>,
+) -> u64 {
+    chunks
+        .iter()
+        .map(|chunk| {
+            records
+                .get(&chunk.id)
+                .map(|(_, rows)| *rows)
+                .unwrap_or_else(|| u64::from(chunk.index.doc_num()))
+        })
+        .sum()
+}
+
+fn plaid_merged_rows(dir: &std::path::Path, chunks: &[PlaidChunkFile]) -> Option<Vec<u64>> {
+    let mut merged_rows: Option<Vec<u64>> = Some(Vec::new());
+    for chunk in chunks {
+        match Engine::read_plaid_chunk_rows(dir, chunk.id) {
+            Some(rows) if rows.len() == chunk.index.doc_num() as usize => {
+                if let Some(acc) = merged_rows.as_mut() {
+                    acc.extend_from_slice(&rows);
+                }
+            }
+            _ => merged_rows = None,
+        }
+    }
+    merged_rows
+}
+
+fn plaid_listed_covers(listed: &[(u64, u64, u32, Vec<u64>)], unlisted: &[(u64, u64, u32)]) -> bool {
+    // A rewrite (or a fold whose deprecation did not land) leaves chunks
+    // without a list beside the ones that have it. Such a chunk is only
+    // skippable when it cannot hold a row the listed chunks do not: either the
+    // listed span covers it, or it starts past that span.
+    let Some(span_min) = listed.iter().map(|(_, base, _, _)| *base).min() else {
+        return false;
+    };
+    let Some(span_max) = listed
+        .iter()
+        .map(|(_, base, docs, _)| base + u64::from(*docs))
+        .max()
+    else {
+        return false;
+    };
+    let full_end = listed
+        .iter()
+        .filter(|(_, base, _, _)| *base == 0)
+        .max_by_key(|(id, ..)| *id)
+        .map(|(_, _, docs, _)| u64::from(*docs));
+    for (_, base, docs) in unlisted {
+        if full_end.is_some() {
+            continue;
+        }
+        let end = base + u64::from(*docs);
+        if *base >= span_max || (*base >= span_min && end <= span_max) {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn plaid_live_rows_map(
+    listed: Vec<(u64, u64, u32, Vec<u64>)>,
+) -> std::collections::HashMap<u64, Vec<u64>> {
+    let spans: Vec<(u64, u64)> = listed
+        .iter()
+        .map(|(_, base, docs, _)| (*base, u64::from(*docs)))
+        .collect();
+    let mut out = std::collections::HashMap::new();
+    for (at, (id, _, _, rows)) in listed.into_iter().enumerate() {
+        let covered = spans.iter().enumerate().any(|(other, (base_o, docs_o))| {
+            other > at && *base_o <= spans[at].0 && base_o + docs_o >= spans[at].0 + spans[at].1
+        });
+        if covered {
+            continue;
+        }
+        out.insert(id, rows);
+    }
+    out
+}
+
+fn batch_visible_run(
+    slots: &[usize],
+    decoded: &Option<(Vec<ColumnData>, Vec<usize>)>,
+) -> Vec<Option<usize>> {
+    match decoded {
+        Some((_, shown)) => {
+            let mut emitted = 0usize;
+            slots
+                .iter()
+                .map(|slot| {
+                    // `shown` is ascending, so a pointer walk answers "was this
+                    // slot emitted" in O(1) amortised.
+                    if shown.get(emitted) == Some(slot) {
+                        let at_emitted = emitted;
+                        emitted += 1;
+                        Some(at_emitted)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+        None => vec![None; slots.len()],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_batch_run_rows(
+    data: &mut [ColumnData],
+    rows: &[u64],
+    order: &[usize],
+    at: usize,
+    end: usize,
+    decoded: &Option<(Vec<ColumnData>, Vec<usize>)>,
+    visible_run: &[Option<usize>],
+    buffered: &std::collections::HashMap<usize, Vec<Value>>,
+    dead: &common::RowBitmap,
+    wanted: &[usize],
+    count: &mut usize,
+) {
+    for k in at..end {
+        let s = rows[order[k]] as usize;
+        let is_dead = dead.contains(s as u64);
+        let run_index = visible_run[k - at];
+        *count += 1;
+        for (o, pos) in wanted.iter().enumerate() {
+            let cell = if is_dead {
+                None
+            } else if let (Some((cols, _)), Some(ri)) = (decoded, run_index) {
+                Some(cols[o].value_at(ri))
+            } else {
+                // Either the block does not hold this slot at all, or the
+                // version hides it: the append buffer decides.
+                buffered.get(&s).and_then(|v| v.get(*pos).cloned())
+            };
+            match cell {
+                Some(v) => data[o].push_value(&v),
+                None => data[o].push_null(),
+            }
+        }
+    }
 }
 
 struct BlockReadCtx<'a> {
@@ -9671,42 +9928,7 @@ impl Engine {
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
-        // Only the buffered rows this read asks for are copied out of the
-        // append buffer: an index lookup names a handful of ids, and cloning
-        // the whole buffer for them made every lookup pay for the buffer's
-        // size (20k rows = 20 ms per query).
-        // Nothing is buffered for a table that was checkpointed, and building
-        // the membership set anyway hashed every id of every lookup (11% of a
-        // 1000-row indexed range query).
-        let buffered: std::collections::HashMap<usize, Vec<Value>> = {
-            let tables = self.tables.lock().unwrap();
-            match tables.get(&self.table_key(&table)) {
-                Some(entry) if !entry.pending_rows.is_empty() => {
-                    let requested: std::collections::HashSet<usize> =
-                        rows.iter().map(|seq| *seq as usize).collect();
-                    (0..entry.pending_rows.len())
-                        .filter_map(|k| {
-                            let seq = entry.pending_rows.row_id(k);
-                            if !requested.contains(&seq) {
-                                return None;
-                            }
-                            let values = Self::pending_row_for_query(
-                                &entry.pending_rows,
-                                k,
-                                &meta.ids,
-                                &[],
-                                &meta.types,
-                                None,
-                                false,
-                            )
-                            .ok()??;
-                            Some((seq, values))
-                        })
-                        .collect()
-                }
-                _ => Default::default(),
-            }
-        };
+        let buffered = self.read_batch_buffered(&table, &meta, rows);
         let blocks = self.visible_block_ids(&table);
         let patch_handle = self.patch_handle(&table);
         let codebooks = self.resolve_read_codebooks(&table, &meta, codebook_error)?;
@@ -9744,110 +9966,39 @@ impl Engine {
                 .iter()
                 .find(|b| b.segment_id == segment_id && b.block_id == block_index)
                 .and_then(|id| {
-                    let patch_guard = patch_handle.read().unwrap();
-                    let read_patch =
-                        (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-                    let block = self.block_map(&table, &root, *id).ok()?;
-                    let version = block.version();
-                    let row_count: usize = version
-                        .created
-                        .last()
-                        .map(|c| c.cumulative_row_count as usize)
-                        .unwrap_or(0);
-                    let created_at = Self::created_at(version, read_ts);
-                    // Only the candidate slots this block holds, and only the
-                    // ones its `version` still shows: the decoder walks that
-                    // list, never the block's whole window.
-                    let shown: Vec<usize> = slots
-                        .iter()
-                        .copied()
-                        .filter(|slot| {
-                            *slot < row_count
-                                && Self::slot_visible(version, *slot, created_at, read_ts)
-                        })
-                        .collect();
-                    let mut cols: Vec<ColumnData> = wanted
-                        .iter()
-                        .map(|pos| column_buffer(&meta.types[*pos]))
-                        .collect();
-                    let seq_base = ((segment_id as u64) << 32)
-                        | (u64::from(block_index) * DEFAULT_BLOCK_CAPACITY as u64);
-                    for (o, pos) in wanted.iter().enumerate() {
-                        match Self::decode_block_column(
-                            &meta.ids,
-                            &meta.types,
-                            &types,
-                            &codebooks,
-                            block.as_ref(),
-                            *pos,
-                            &shown,
-                            &mut cols[o],
-                            seq_base,
-                            read_patch,
-                        ) {
-                            Ok(Some(())) => {}
-                            Ok(None) => return None,
-                            Err(error) => {
-                                *codebook_error = Some(error);
-                                return None;
-                            }
-                        }
-                    }
-                    Some((cols, shown))
+                    self.decode_batch_block(
+                        &table,
+                        &root,
+                        &meta,
+                        &types,
+                        &codebooks,
+                        wanted,
+                        *id,
+                        &slots,
+                        segment_id,
+                        block_index,
+                        read_ts,
+                        &patch_handle,
+                        codebook_error,
+                    )
                 });
             // The decoder emits only the *shown* slots of this run, in
             // ascending slot order, so the k-th shown slot is the k-th row of
-            // its output. A hidden slot shortens the output and would shift
-            // every later row, so each slot is mapped through the same
-            // visibility the decoder used - not through its own position.
-            let visible_run: Vec<Option<usize>> = match &decoded {
-                Some((_, shown)) => {
-                    let mut emitted = 0usize;
-                    slots
-                        .iter()
-                        .map(|slot| {
-                            // `shown` is ascending, so a pointer walk answers
-                            // "was this slot emitted" in O(1) amortised.
-                            if shown.get(emitted) == Some(slot) {
-                                let at_emitted = emitted;
-                                emitted += 1;
-                                Some(at_emitted)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                }
-                None => vec![None; slots.len()],
-            };
-            for k in at..end {
-                let s = rows[order[k]] as usize;
-                let is_dead = dead.contains(s as u64);
-                let run_index = visible_run[k - at];
-                count += 1;
-                for (o, pos) in wanted.iter().enumerate() {
-                    let cell = if is_dead {
-                        None
-                    } else if let (Some((cols, _)), Some(ri)) = (&decoded, run_index) {
-                        Some(cols[o].value_at(ri))
-                    } else {
-                        // Either the block does not hold this slot at all (the
-                        // row was written after the last checkpoint, so its
-                        // slot is past the block's `row_count`), or the version
-                        // hides it. The append buffer decides: a buffered row
-                        // is the row, and only a genuinely absent one is NULL.
-                        // Checking the buffer only when `decoded` was `None`
-                        // made a row inserted after a checkpoint read as NULL
-                        // through an indexed lookup, because the block for its
-                        // slot existed but did not cover it yet.
-                        buffered.get(&s).and_then(|v| v.get(*pos).cloned())
-                    };
-                    match cell {
-                        Some(v) => data[o].push_value(&v),
-                        None => data[o].push_null(),
-                    }
-                }
-            }
+            // its output.
+            let visible_run = batch_visible_run(&slots, &decoded);
+            append_batch_run_rows(
+                &mut data,
+                rows,
+                &order,
+                at,
+                end,
+                &decoded,
+                &visible_run,
+                &buffered,
+                &dead,
+                wanted,
+                &mut count,
+            );
             at = end;
         }
 
@@ -9860,6 +10011,110 @@ impl Engine {
             count,
         ))
     }
+
+    fn read_batch_buffered(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        rows: &[u64],
+    ) -> std::collections::HashMap<usize, Vec<Value>> {
+        // Only the buffered rows this read asks for are copied out of the
+        // append buffer: an index lookup names a handful of ids.
+        let tables = self.tables.lock().unwrap();
+        match tables.get(&self.table_key(table)) {
+            Some(entry) if !entry.pending_rows.is_empty() => {
+                let requested: std::collections::HashSet<usize> =
+                    rows.iter().map(|seq| *seq as usize).collect();
+                (0..entry.pending_rows.len())
+                    .filter_map(|k| {
+                        let seq = entry.pending_rows.row_id(k);
+                        if !requested.contains(&seq) {
+                            return None;
+                        }
+                        let values = Self::pending_row_for_query(
+                            &entry.pending_rows,
+                            k,
+                            &meta.ids,
+                            &[],
+                            &meta.types,
+                            None,
+                            false,
+                        )
+                        .ok()??;
+                        Some((seq, values))
+                    })
+                    .collect()
+            }
+            _ => Default::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_batch_block(
+        &self,
+        table: &str,
+        root: &std::path::Path,
+        meta: &catalog::TableMeta,
+        types: &[i32],
+        codebooks: &ColumnCodebooks,
+        wanted: &[usize],
+        id: BlockId,
+        slots: &[usize],
+        segment_id: u32,
+        block_index: u16,
+        read_ts: u64,
+        patch_handle: &crate::blocks::patch::PatchHandle,
+        codebook_error: &mut Option<Error>,
+    ) -> Option<(Vec<ColumnData>, Vec<usize>)> {
+        let patch_guard = patch_handle.read().unwrap();
+        let read_patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+        let block = self.block_map(table, root, id).ok()?;
+        let version = block.version();
+        let row_count: usize = version
+            .created
+            .last()
+            .map(|c| c.cumulative_row_count as usize)
+            .unwrap_or(0);
+        let created_at = Self::created_at(version, read_ts);
+        // Only the candidate slots this block holds, and only the ones its
+        // `version` still shows.
+        let shown: Vec<usize> = slots
+            .iter()
+            .copied()
+            .filter(|slot| {
+                *slot < row_count && Self::slot_visible(version, *slot, created_at, read_ts)
+            })
+            .collect();
+        let mut cols: Vec<ColumnData> = wanted
+            .iter()
+            .map(|pos| column_buffer(&meta.types[*pos]))
+            .collect();
+        let seq_base =
+            ((segment_id as u64) << 32) | (u64::from(block_index) * DEFAULT_BLOCK_CAPACITY as u64);
+        for (o, pos) in wanted.iter().enumerate() {
+            match Self::decode_block_column(
+                &meta.ids,
+                &meta.types,
+                types,
+                codebooks,
+                block.as_ref(),
+                *pos,
+                &shown,
+                &mut cols[o],
+                seq_base,
+                read_patch,
+            ) {
+                Ok(Some(())) => {}
+                Ok(None) => return None,
+                Err(error) => {
+                    *codebook_error = Some(error);
+                    return None;
+                }
+            }
+        }
+        Some((cols, shown))
+    }
+
     /// Appends one column of a decoded block to `out`, skipping the rows the
     /// version hides.
     #[allow(clippy::too_many_arguments)]
@@ -12441,89 +12696,14 @@ impl Engine {
             )));
         }
         let dim = vectors[0].1.len();
-        // C++ `IVF_Index_Data::Train`: `min(sqrt(n) * ratio, n / min_points)`,
-        // raised to 1 when that underflows (`ivf_index_data_impl.cpp:195-201`).
-        let k = ((vectors.len() as f64).sqrt() * options.ratio as f64)
-            .min((vectors.len() / options.min_points.max(1)) as f64) as usize;
-        let k = k.clamp(1, vectors.len());
-        // Deterministic seeding: pick k evenly spaced vectors.
-        let mut centroids: Vec<Vec<f32>> = (0..k)
-            .map(|c| vectors[c * vectors.len() / k].1.clone())
-            .collect();
-        let mut assign = vec![0usize; vectors.len()];
-        for _ in 0..10 {
-            let mut changed = false;
-            for (i, (_, v)) in vectors.iter().enumerate() {
-                let mut best = 0;
-                let mut best_d = f32::INFINITY;
-                for (c, cent) in centroids.iter().enumerate() {
-                    let d = index::vector::l2_sq(v, cent);
-                    if d < best_d {
-                        best_d = d;
-                        best = c;
-                    }
-                }
-                if assign[i] != best {
-                    assign[i] = best;
-                    changed = true;
-                }
-            }
-            // Recompute each centroid as the mean of its members.
-            let mut sums = vec![vec![0.0f64; dim]; k];
-            let mut counts = vec![0usize; k];
-            for (i, (_, v)) in vectors.iter().enumerate() {
-                counts[assign[i]] += 1;
-                for (d, x) in v.iter().enumerate() {
-                    sums[assign[i]][d] += *x as f64;
-                }
-            }
-            for c in 0..k {
-                if counts[c] > 0 {
-                    centroids[c] = sums[c]
-                        .iter()
-                        .map(|s| (*s / counts[c] as f64) as f32)
-                        .collect();
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
+        let (k, centroids, assign) = train_ivf_centroids(&vectors, options, dim);
         let header = knn_format::IvfChunkHeader {
             row_count: vectors.len() as u32,
             embedding_count: vectors.len() as u32,
             dimension: dim as u32,
             centroid_count: k as u32,
         };
-        if options.storage.eq_ignore_ascii_case("scalar_quantization")
-            || options.storage.eq_ignore_ascii_case("product_quantization")
-        {
-            let flat: Vec<f32> = centroids.iter().flatten().copied().collect();
-            let chunk = if options.storage.eq_ignore_ascii_case("scalar_quantization") {
-                Self::encode_ivf_scalar_quantized(
-                    &header,
-                    &flat,
-                    &vectors,
-                    &assign,
-                    options.sq_bits,
-                )?
-            } else {
-                Self::encode_ivf_product_quantized(&header, &flat, &vectors, &assign, options)?
-            };
-            return Ok((vectors.len(), chunk));
-        }
-        let mut parts = vec![knn_format::IvfPlainPart::default(); k];
-        for (i, (label, v)) in vectors.iter().enumerate() {
-            let part = &mut parts[assign[i]];
-            part.segment_offsets.push(*label);
-            for x in v {
-                part.vectors.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        let flat: Vec<f32> = centroids.into_iter().flatten().collect();
-        let chunk = knn_format::encode_ivf_plain_chunk(&header, &flat, &parts)
-            .map_err(|e| Error::Invalid(format!("cannot encode IVF chunk: {e}")))?;
+        let chunk = encode_ivf_vectors(&header, &centroids, &vectors, &assign, options, k)?;
         Ok((vectors.len(), chunk))
     }
 
@@ -13248,9 +13428,35 @@ impl Engine {
         // One `Arc` lookup for the whole walk: `deleted_set` takes the table lock
         // and loads the journal on a miss, which the row loop must not do.
         let dead = self.deleted_set(&table);
+        let mut out = self.collect_tensor_block_seqs(
+            &table,
+            &root,
+            column_id,
+            layout,
+            read_ts,
+            dead.as_ref(),
+            non_empty_only,
+        );
+        self.collect_tensor_pending_seqs(&table, col, non_empty_only, dead.as_ref(), &mut out);
+        // Blocks come in scan order and the buffer's rows are above them, but the
+        // caller treats the list as the document order of the table.
+        out.sort_unstable();
+        Some(out)
+    }
+
+    fn collect_tensor_block_seqs(
+        &self,
+        table: &str,
+        root: &std::path::Path,
+        column_id: u64,
+        layout: ColumnLayout,
+        read_ts: u64,
+        dead: &common::RowBitmap,
+        non_empty_only: bool,
+    ) -> Vec<u64> {
         let mut out = Vec::new();
-        for id in self.visible_block_ids(&table) {
-            let Ok(block) = self.block_map(&table, &root, id) else {
+        for id in self.visible_block_ids(table) {
+            let Ok(block) = self.block_map(table, root, id) else {
                 continue;
             };
             let Some((body, _outline)) = block.column(column_id) else {
@@ -13262,8 +13468,6 @@ impl Engine {
             let version = block.version();
             let created_at = Self::created_at(version, read_ts);
             for slot in 0..created_at {
-                // Same verdict a scan takes: a slot created after the read ts
-                // does not exist yet, one deleted after it is still there.
                 if !Self::slot_visible(version, slot, created_at, read_ts) {
                     continue;
                 }
@@ -13273,24 +13477,12 @@ impl Engine {
                 {
                     continue;
                 }
-                if non_empty_only {
-                    // The count is the low half of the slot word.
-                    let Some(word) = data.get(slot * 8..slot * 8 + 8) else {
-                        continue;
-                    };
-                    let Ok(word) = <[u8; 8]>::try_from(word) else {
-                        continue;
-                    };
-                    if u64::from_le_bytes(word) & 0xffff == 0 {
-                        continue;
-                    }
+                if non_empty_only && !tensor_slot_nonzero(data, slot) {
+                    continue;
                 }
                 // A slot that is present counts, even when its tensor is empty:
                 // the list is the document *sequence* a chunk's `base_row_id`
-                // indexes into, so it has to keep the same positions the writer
-                // saw. Empty documents are dropped when the chunk is built, not
-                // here - a shorter list would make `docs < seqs.len()` fail and
-                // turn every open into a rebuild.
+                // indexes into.
                 let seq = ((id.segment_id as usize) << 32)
                     | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + slot);
                 if !dead.contains(seq as u64) {
@@ -13298,10 +13490,19 @@ impl Engine {
                 }
             }
         }
-        // The rows above the last checkpoint are the append buffer's, exactly as
-        // they are for a scan. They are already `Value`s, so the shape test they
-        // get is the text one.
-        for (seq, values) in self.pending_rows_of(&table) {
+        out
+    }
+
+    fn collect_tensor_pending_seqs(
+        &self,
+        table: &str,
+        col: usize,
+        non_empty_only: bool,
+        dead: &common::RowBitmap,
+        out: &mut Vec<u64>,
+    ) {
+        // The rows above the last checkpoint are the append buffer's.
+        for (seq, values) in self.pending_rows_of(table) {
             if dead.contains(seq as u64) {
                 continue;
             }
@@ -13316,10 +13517,6 @@ impl Engine {
                 out.push(seq as u64);
             }
         }
-        // Blocks come in scan order and the buffer's rows are above them, but the
-        // caller treats the list as the document order of the table.
-        out.sort_unstable();
-        Some(out)
     }
 
     /// Hands every tensor document of `table.column` to `each`, in row order,
@@ -14032,6 +14229,35 @@ impl Engine {
         index_name: &str,
     ) -> Option<std::collections::HashMap<u64, Vec<u64>>> {
         let mirror = self.plaid_mirror(table, index_name).ok()?;
+        let live = self.plaid_live_chunks(&mirror.dir, table, index_name)?;
+        let mut listed: Vec<(u64, u64, u32, Vec<u64>)> = Vec::new();
+        let mut unlisted: Vec<(u64, u64, u32)> = Vec::new();
+        for (id, base, docs) in live {
+            match Self::read_plaid_chunk_rows(&mirror.dir, id) {
+                Some(rows) if rows.len() == docs as usize => listed.push((id, base, docs, rows)),
+                _ => unlisted.push((id, base, docs)),
+            }
+        }
+        if listed.is_empty() {
+            return None;
+        }
+        if !plaid_listed_covers(&listed, &unlisted) {
+            return None;
+        }
+        let out = plaid_live_rows_map(listed);
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    fn plaid_live_chunks(
+        &self,
+        dir: &std::path::Path,
+        table: &str,
+        index_name: &str,
+    ) -> Option<Vec<(u64, u64, u32)>> {
         let bases: std::collections::HashMap<u64, u64> = self
             .plaid_chunk_records(table, index_name)
             .unwrap_or_default()
@@ -14040,7 +14266,7 @@ impl Engine {
             .collect();
         // Document order, the same order `read_plaid_chunks` returns.
         let mut live: Vec<(u64, u64, u32)> = Vec::new();
-        for (id, path) in self.live_chunk_files(table, index_name, 0, &mirror.dir) {
+        for (id, path) in self.live_chunk_files(table, index_name, 0, dir) {
             if !path.exists() {
                 continue;
             }
@@ -14054,68 +14280,7 @@ impl Engine {
             return None;
         }
         live.sort_by_key(|(id, base, _)| (*base, *id));
-        let mut listed: Vec<(u64, u64, u32, Vec<u64>)> = Vec::new();
-        let mut unlisted: Vec<(u64, u64, u32)> = Vec::new();
-        for (id, base, docs) in live {
-            match Self::read_plaid_chunk_rows(&mirror.dir, id) {
-                Some(rows) if rows.len() == docs as usize => listed.push((id, base, docs, rows)),
-                _ => unlisted.push((id, base, docs)),
-            }
-        }
-        if listed.is_empty() {
-            return None;
-        }
-        // A rewrite (or a fold whose deprecation did not land) leaves chunks
-        // without a list beside the ones that have it. Such a chunk is only
-        // skippable when it cannot hold a row the listed chunks do not: either
-        // the listed span covers it, or it starts past that span - its documents
-        // are all deletions by then, which is exactly what a whole rewrite of a
-        // table with tombstones produces.
-        let span_min = listed.iter().map(|(_, base, _, _)| *base).min()?;
-        let span_max = listed
-            .iter()
-            .map(|(_, base, docs, _)| base + u64::from(*docs))
-            .max()?;
-        // A list that starts at document 0 is a whole rewrite: it holds every
-        // live row of the column, so a chunk without a list beside it can only
-        // name rows that are gone (the rewrite dropped them) - the loader's
-        // tail pass covers anything this misses.
-        let full_end = listed
-            .iter()
-            .filter(|(_, base, _, _)| *base == 0)
-            .max_by_key(|(id, ..)| *id)
-            .map(|(_, _, docs, _)| u64::from(*docs));
-        for (_, base, docs) in &unlisted {
-            if full_end.is_some() {
-                continue;
-            }
-            let end = base + u64::from(*docs);
-            if *base >= span_max || (*base >= span_min && end <= span_max) {
-                continue;
-            }
-            return None;
-        }
-        // Of the listed chunks, one whose span another chunk covers is not live
-        // (the newer copy of the same documents).
-        let spans: Vec<(u64, u64)> = listed
-            .iter()
-            .map(|(_, base, docs, _)| (*base, u64::from(*docs)))
-            .collect();
-        let mut out = std::collections::HashMap::new();
-        for (at, (id, _, _, rows)) in listed.into_iter().enumerate() {
-            let covered = spans.iter().enumerate().any(|(other, (base_o, docs_o))| {
-                other > at && *base_o <= spans[at].0 && base_o + docs_o >= spans[at].0 + spans[at].1
-            });
-            if covered {
-                continue;
-            }
-            out.insert(id, rows);
-        }
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        Some(live)
     }
 
     /// [`Self::read_plaid_chunks`] decoded for `only` (every chunk when `None`):
@@ -14845,21 +15010,8 @@ impl Engine {
             .into_iter()
             .map(|(id, base, rows)| (id, (base, rows)))
             .collect();
-        let base_row_id = chunks
-            .iter()
-            .filter_map(|chunk| records.get(&chunk.id).map(|(base, _)| *base))
-            .min()
-            .or_else(|| chunks.first().map(|chunk| chunk.base_row_id))
-            .unwrap_or(0);
-        let row_count: u64 = chunks
-            .iter()
-            .map(|chunk| {
-                records
-                    .get(&chunk.id)
-                    .map(|(_, rows)| *rows)
-                    .unwrap_or_else(|| u64::from(chunk.index.doc_num()))
-            })
-            .sum();
+        let base_row_id = plaid_merge_base(&chunks, &records);
+        let row_count = plaid_merge_row_count(&chunks, &records);
         // `GetAndSetNextChunkID`: merged chunks take the catalog's next id, so
         // they never land on a source's file or a retired id.
         let set = self.index_segment_set(table);
@@ -14873,48 +15025,56 @@ impl Engine {
         let merged = Self::merge_plaid_chunk_indexes(&indexes)?;
         let path = mirror.dir.join(format!("chunk_{next}.idx"));
         // Streamed, not `to_bytes`: the merged index is the largest single
-        // allocation of an optimize pass, and serializing it into a `Vec` put a
-        // second copy of the whole mirror beside it.
+        // allocation of an optimize pass.
         let written = Self::write_plaid_chunk_file(&path, &merged)?;
+        Ok(Some(self.finish_plaid_merge(
+            &mirror.dir,
+            &chunks,
+            &set,
+            index_id,
+            next,
+            base_row_id,
+            row_count,
+            written,
+            deprecate_ids,
+            merged.doc_num(),
+        )?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_plaid_merge(
+        &self,
+        dir: &std::path::Path,
+        chunks: &[PlaidChunkFile],
+        set: &catalog::layout::SegmentSet,
+        index_id: u64,
+        next: u32,
+        base_row_id: u64,
+        row_count: u64,
+        written: u64,
+        deprecate_ids: Vec<u32>,
+        merged_docs: u32,
+    ) -> Result<ChunkRewrite> {
         // The merged chunk's document order is the concatenation of its
         // sources', so its row list is theirs, joined. A source without a list
-        // (written before the sidecar existed) leaves the merged chunk without
-        // one, and a loader falls back to the record's document offsets.
-        let mut merged_rows: Option<Vec<u64>> = Some(Vec::new());
-        for chunk in &chunks {
-            match Self::read_plaid_chunk_rows(&mirror.dir, chunk.id) {
-                Some(rows) if rows.len() == chunk.index.doc_num() as usize => {
-                    if let Some(acc) = merged_rows.as_mut() {
-                        acc.extend_from_slice(&rows);
-                    }
-                }
-                _ => merged_rows = None,
-            }
+        // leaves the merged chunk without one.
+        if let Some(rows) = plaid_merged_rows(dir, chunks) {
+            Self::write_plaid_chunk_rows(dir, u64::from(next), &rows)?;
         }
-        if let Some(rows) = merged_rows {
-            Self::write_plaid_chunk_rows(&mirror.dir, u64::from(next), &rows)?;
-        }
-        // What this merge folded, recorded **before** the transaction commits:
-        // if the deprecation of the sources does not land, the next pass reads
-        // this and treats them as already folded instead of counting their rows
-        // twice.
+        // What this merge folded, recorded **before** the transaction commits.
         let manifest = PlaidMergeManifest {
             sources: chunks.iter().map(|chunk| chunk.id).collect(),
             stamps: chunks
                 .iter()
-                .map(|chunk| file_stamp(&mirror.dir.join(format!("chunk_{}.idx", chunk.id))))
+                .map(|chunk| file_stamp(&dir.join(format!("chunk_{}.idx", chunk.id))))
                 .collect(),
             merged: u64::from(next),
         };
-        let _ = manifest.write(&mirror.dir);
+        let _ = manifest.write(dir);
         // The merged chunk is recorded here **and** rides in the transaction's
-        // `WalCmdDumpIndexV2` (`optimize_index_commands`): the command is what
-        // gives it its commit ts, and this write is what makes it visible to a
-        // reader that lands before the commit. A rolled-back pass leaves it in
-        // the list beside its sources, which the superseded ids below retire on
-        // the next successful optimize.
+        // `WalCmdDumpIndexV2`: the command is what gives it its commit ts.
         self.record_chunk(
-            &set,
+            set,
             crate::engine::RecordedChunk {
                 index_id,
                 chunk_id: next,
@@ -14924,13 +15084,13 @@ impl Engine {
                 index_size: written,
             },
         )?;
-        Ok(Some(ChunkRewrite {
+        Ok(ChunkRewrite {
             segment: 0,
             chunk_id: next,
             base_row_id,
-            row_count: merged.doc_num(),
+            row_count: merged_docs,
             deprecate_ids,
-        }))
+        })
     }
 
     /// The tail's documents when they are exactly the rows a dump is about to
