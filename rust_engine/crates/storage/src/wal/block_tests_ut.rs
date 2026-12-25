@@ -329,7 +329,7 @@ fn port_block_roundtrips_through_the_reference_codec() {
 
 #[cfg(test)]
 mod f16_decode_tests {
-    use super::f16_to_f32;
+    use common::fp16::f16_bits_to_f32 as f16_to_f32;
 
     /// The WAL decoder must agree with the column decoder on subnormals.
     ///

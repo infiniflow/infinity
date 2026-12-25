@@ -1,0 +1,191 @@
+// Copyright(C) 2026 InfiniFlow, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! CRC-32/ISO-HDLC (the `crc32fast` API without SIMD).
+//!
+//! This lives in `common` so the workspace's `crc32fast` patch crate and the
+//! storage crate share one slicing-by-8 implementation instead of maintaining
+//! two copies of the tables and loop.
+
+/// Builds `N` slicing-by-N tables for a reflected CRC polynomial.
+pub const fn build_tables<const N: usize>(poly: u32) -> [[u32; 256]; N] {
+    let mut tables = [[0u32; 256]; N];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ poly
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < N {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+const TABLES: [[u32; 256]; 8] = build_tables(0xEDB8_8320);
+
+#[inline]
+fn update(mut state: u32, bytes: &[u8]) -> u32 {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = state ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        state = TABLES[7][(lo & 0xFF) as usize]
+            ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ TABLES[3][(hi & 0xFF) as usize]
+            ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &byte in remainder {
+        state = TABLES[0][((state ^ u32::from(byte)) & 0xFF) as usize] ^ (state >> 8);
+    }
+    state
+}
+
+/// CRC-32/ISO-HDLC over `bytes`.
+#[inline]
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut hasher = Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+/// Incremental CRC-32/ISO-HDLC, the same interface `crc32fast::Hasher` has.
+#[derive(Clone, Debug)]
+pub struct Hasher {
+    state: u32,
+    /// Bytes fed so far. `combine` needs it: the CRC of a longer message is the
+    /// CRC of its prefix advanced by the suffix's length.
+    amount: u64,
+}
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hasher {
+    pub fn new() -> Self {
+        Self {
+            state: 0xFFFF_FFFF,
+            amount: 0,
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.state = update(self.state, bytes);
+        self.amount += bytes.len() as u64;
+    }
+
+    pub fn finalize(self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
+
+    /// Starts a new checksum without dropping the allocation.
+    pub fn reset(&mut self) {
+        self.state = 0xFFFF_FFFF;
+        self.amount = 0;
+    }
+
+    /// Appends `other`'s message to this one, the same contract as
+    /// `crc32fast::Hasher::combine`.
+    pub fn combine(&mut self, other: &Self) {
+        // `combine` takes finished CRCs, while `state` is the pre-final-xor
+        // register. Convert both ways so the public contract holds.
+        let mine = self.state ^ 0xFFFF_FFFF;
+        let theirs = other.clone().finalize();
+        self.state = combine(mine, theirs, other.amount) ^ 0xFFFF_FFFF;
+        self.amount += other.amount;
+    }
+}
+
+/// `crc32_combine` from zlib: the CRC of `crc1`'s message followed by `len2`
+/// bytes whose own CRC is `crc2`.
+fn combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd = [0u32; 32];
+    odd[0] = 0xEDB8_8320;
+    let mut row = 1u32;
+    for slot in odd.iter_mut().skip(1) {
+        *slot = row;
+        row <<= 1;
+    }
+    let mut even = square(&odd);
+    odd = square(&even);
+
+    let mut crc1 = crc1;
+    let mut len = len2;
+    loop {
+        even = square(&odd);
+        if len & 1 != 0 {
+            crc1 = times(&even, crc1);
+        }
+        len >>= 1;
+        if len == 0 {
+            break;
+        }
+        odd = square(&even);
+        if len & 1 != 0 {
+            crc1 = times(&odd, crc1);
+        }
+        len >>= 1;
+        if len == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
+fn square(matrix: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    for (n, slot) in out.iter_mut().enumerate() {
+        *slot = times(matrix, matrix[n]);
+    }
+    out
+}
+
+fn times(matrix: &[u32; 32], mut vector: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut n = 0;
+    while vector != 0 {
+        if vector & 1 != 0 {
+            sum ^= matrix[n];
+        }
+        vector >>= 1;
+        n += 1;
+    }
+    sum
+}

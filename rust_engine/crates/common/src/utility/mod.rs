@@ -40,6 +40,23 @@ pub fn extract_u64_from_string_suffix(src: &str, offset: usize) -> (u64, bool) {
     (res, true)
 }
 
+/// Inner product of two sparse vectors sorted by dimension.
+pub fn sparse_ip(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
+    let (mut i, mut j, mut dot) = (0usize, 0usize, 0.0f32);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                dot += a[i].1 * b[j].1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    dot
+}
+
 #[cfg(test)]
 #[path = "mod_tests_ut.rs"]
 mod tests;

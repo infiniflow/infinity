@@ -1010,8 +1010,10 @@ fn value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
         ColumnValues::F32(v) => BlockValue::Float(*v.get(row)?),
         ColumnValues::F64(v) => BlockValue::Double(*v.get(row)?),
         ColumnValues::Half(v) => match column.data_type.logical_type {
-            LogicalType::Float16 => BlockValue::Float(f16_to_f32(*v.get(row)?)),
-            LogicalType::BFloat16 => BlockValue::Float(bf16_to_f32(*v.get(row)?)),
+            LogicalType::Float16 => BlockValue::Float(common::fp16::f16_bits_to_f32(*v.get(row)?)),
+            LogicalType::BFloat16 => {
+                BlockValue::Float(common::fp16::bf16_bits_to_f32(*v.get(row)?))
+            }
             _ => return None,
         },
         ColumnValues::DateTimes(v) => {
@@ -1166,10 +1168,11 @@ fn read_float(raw: &[u8], kind: EmbeddingDataType) -> Option<f64> {
         EmbeddingDataType::Float => f32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as f64,
         EmbeddingDataType::Double => f64::from_le_bytes(raw.get(..8)?.try_into().ok()?),
         EmbeddingDataType::Float16 => {
-            f16_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)) as f64
+            common::fp16::f16_bits_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)) as f64
         }
         EmbeddingDataType::BFloat16 => {
-            bf16_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)) as f64
+            common::fp16::bf16_bits_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?))
+                as f64
         }
         other => read_integer(raw, other)? as f64,
     })
@@ -1206,9 +1209,9 @@ fn decode_embedding(raw: &[u8], type_info: &TypeInfo) -> Option<Vec<f32>> {
             for chunk in raw.as_chunks::<2>().0 {
                 let bits = u16::from_le_bytes(*chunk);
                 out.push(if *element_type == EmbeddingDataType::Float16 {
-                    f16_to_f32(bits)
+                    common::fp16::f16_bits_to_f32(bits)
                 } else {
-                    bf16_to_f32(bits)
+                    common::fp16::bf16_bits_to_f32(bits)
                 });
             }
         }
@@ -1233,38 +1236,6 @@ fn decode_embedding(raw: &[u8], type_info: &TypeInfo) -> Option<Vec<f32>> {
         }
     }
     Some(out)
-}
-
-fn f16_to_f32(half: u16) -> f32 {
-    // Standard binary16 -> binary32 widening. Subnormals are renormalised by
-    // shifting the implicit one into bit 10, which lowers the target exponent
-    // by one per shift; treating them as `mant << 13` (the old form) left the
-    // value off by a factor of two.
-    let sign = u32::from(half & 0x8000) << 16;
-    let exp = u32::from((half >> 10) & 0x1f);
-    let mant = u32::from(half & 0x03ff);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut e = 127 - 15 + 1;
-            let mut m = mant;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
 }
 
 #[cfg(test)]

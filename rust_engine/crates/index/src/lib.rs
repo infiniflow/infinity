@@ -58,7 +58,7 @@ pub mod sparse;
 pub mod vector;
 
 #[cfg(test)]
-mod quantizer_perf;
+mod quantizer_perf_ut;
 
 use std::collections::BTreeMap;
 use std::fs;

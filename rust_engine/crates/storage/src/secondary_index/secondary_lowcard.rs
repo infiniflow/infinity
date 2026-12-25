@@ -46,7 +46,7 @@ use roaring::RoaringBitmap;
 use std::path::Path;
 
 use crate::format::FormatError;
-use crate::secondary_segment::{Key, KeyKind};
+use crate::secondary_segment::{decode_key, Key, KeyKind};
 
 /// `Bitmap::WriteAdv` (`roaring_bitmap.cppm:298`): `u32 count_`, `i32 size`,
 /// then the CRoaring portable image (`roaring::Roaring::write`).
@@ -360,21 +360,8 @@ impl LowCardReader {
 
     fn fixed_key(&self, i: usize) -> Key {
         let at = 4 + i * self.kind.key_width();
-        match self.kind {
-            KeyKind::U64 => Key::U64(u64::from_le_bytes(self.map[at..at + 8].try_into().unwrap())),
-            KeyKind::I64 => Key::I64(i64::from_le_bytes(self.map[at..at + 8].try_into().unwrap())),
-            KeyKind::F64 => Key::F64(f64::from_bits(u64::from_le_bytes(
-                self.map[at..at + 8].try_into().unwrap(),
-            ))),
-            KeyKind::I32 => Key::I32(i32::from_le_bytes(self.map[at..at + 4].try_into().unwrap())),
-            KeyKind::F32 => Key::F32(f32::from_bits(u32::from_le_bytes(
-                self.map[at..at + 4].try_into().unwrap(),
-            ))),
-            KeyKind::I16 => Key::I16(i16::from_le_bytes(self.map[at..at + 2].try_into().unwrap())),
-            KeyKind::I8 => Key::I8(self.map[at] as i8),
-            KeyKind::Bool => Key::Bool(self.map[at] != 0),
-            KeyKind::Bytes => Key::U64(0),
-        }
+        let width = self.kind.key_width();
+        decode_key(self.kind, &self.map[at..at + width])
     }
 
     fn bytes_key(&self, i: usize) -> &[u8] {

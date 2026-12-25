@@ -24,12 +24,14 @@ pub const INFINITY_VERSION: &str = "0.7.5";
 
 pub mod bitmask;
 pub mod cast;
+pub mod crc32;
 pub mod datetime;
 pub mod error;
 pub mod float_fmt;
 pub mod fp16;
 pub mod json;
 pub mod log;
+pub mod md5;
 pub mod mt19937;
 pub mod row_text;
 pub mod simd;

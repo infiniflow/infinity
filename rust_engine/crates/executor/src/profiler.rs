@@ -191,7 +191,7 @@ fn format_time(ts: SystemTime, with_date: bool) -> String {
     let dur = ts.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let secs = dur.as_secs() as i64;
     let nanos = dur.subsec_nanos();
-    let (year, month, day, hour, minute, second) = civil(secs);
+    let (year, month, day, hour, minute, second) = common::datetime::utc_civil(secs);
     let millis = nanos / 1_000_000;
     let micros = (nanos / 1_000) % 1_000;
     let sub_nanos = nanos % 1_000;
@@ -200,23 +200,6 @@ fn format_time(ts: SystemTime, with_date: bool) -> String {
     } else {
         format!("{hour:02}:{minute:02}:{second:02}:{millis:03}:{micros:03}:{sub_nanos:03}")
     }
-}
-
-/// Days-since-epoch to a civil UTC date (Howard Hinnant's algorithm).
-fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400) as u32;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d, rem / 3_600, (rem % 3_600) / 60, rem % 60)
 }
 
 /// C++: `OptimizerProfiler` (`profiler.cppm:126`).

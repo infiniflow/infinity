@@ -202,6 +202,24 @@ pub enum Key {
     Bool(bool),
 }
 
+pub(crate) fn decode_key(kind: KeyKind, bytes: &[u8]) -> Key {
+    match kind {
+        KeyKind::U64 => Key::U64(u64::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::I64 => Key::I64(i64::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::F64 => Key::F64(f64::from_bits(u64::from_le_bytes(
+            bytes.try_into().unwrap(),
+        ))),
+        KeyKind::I32 => Key::I32(i32::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::F32 => Key::F32(f32::from_bits(u32::from_le_bytes(
+            bytes.try_into().unwrap(),
+        ))),
+        KeyKind::I16 => Key::I16(i16::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::I8 => Key::I8(bytes[0] as i8),
+        KeyKind::Bool => Key::Bool(bytes[0] != 0),
+        KeyKind::Bytes => Key::U64(0),
+    }
+}
+
 impl Key {
     pub fn kind(self) -> KeyKind {
         match self {
@@ -1910,22 +1928,8 @@ impl SecondarySegmentReader {
 
     fn key(&self, i: usize) -> Key {
         let at = i * self.kind.key_width();
-        match self.kind {
-            KeyKind::U64 => Key::U64(u64::from_le_bytes(self.map[at..at + 8].try_into().unwrap())),
-            KeyKind::F32 => Key::F32(f32::from_bits(u32::from_le_bytes(
-                self.map[at..at + 4].try_into().unwrap(),
-            ))),
-            KeyKind::F64 => Key::F64(f64::from_bits(u64::from_le_bytes(
-                self.map[at..at + 8].try_into().unwrap(),
-            ))),
-            KeyKind::I32 => Key::I32(i32::from_le_bytes(self.map[at..at + 4].try_into().unwrap())),
-            KeyKind::I64 => Key::I64(i64::from_le_bytes(self.map[at..at + 8].try_into().unwrap())),
-            KeyKind::I8 => Key::I8(self.map[at] as i8),
-            KeyKind::I16 => Key::I16(i16::from_le_bytes(self.map[at..at + 2].try_into().unwrap())),
-            KeyKind::Bool => Key::Bool(self.map[at] != 0),
-            // Rejected by `open_with_kind`: a JSON chunk is low-cardinality.
-            KeyKind::Bytes => Key::U64(0),
-        }
+        let width = self.kind.key_width();
+        decode_key(self.kind, &self.map[at..at + width])
     }
 
     fn offset(&self, i: usize) -> u32 {

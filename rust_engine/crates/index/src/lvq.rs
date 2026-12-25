@@ -418,9 +418,7 @@ impl LvqStore {
         v.iter().map(|x| (*x as f64 / norm) as f32).collect()
     }
 
-    /// C++ `CompressTo`: mean-center, scalar-quantize to i8 and build the
-    /// local cache. `v` must have `dim` elements.
-    pub fn compress(&mut self, v: &[f32]) -> &LvqData {
+    fn encode(&self, v: &[f32]) -> LvqData {
         let src = self.normalize_vec(v);
         let mut lower = f32::MAX;
         let mut upper = -f32::MAX;
@@ -440,7 +438,7 @@ impl LvqStore {
             }
         }
         let local = self.local_cache(&code, scale);
-        let data = LvqData {
+        LvqData {
             header: Header::Owned(LvqHeader {
                 scale,
                 bias,
@@ -448,7 +446,13 @@ impl LvqStore {
                 local_1: local.1,
             }),
             code: Code::Owned(code),
-        };
+        }
+    }
+
+    /// C++ `CompressTo`: mean-center, scalar-quantize to i8 and build the
+    /// local cache. `v` must have `dim` elements.
+    pub fn compress(&mut self, v: &[f32]) -> &LvqData {
+        let data = self.encode(v);
         match &mut self.data {
             Records::Owned(v) => {
                 v.push(data);
@@ -529,35 +533,8 @@ impl LvqStore {
 
     /// C++ `LVQVecStoreMeta::MakeQuery`.
     pub fn make_query(&self, v: &[f32]) -> LvqQuery {
-        let src = self.normalize_vec(v);
-        let mut lower = f32::MAX;
-        let mut upper = -f32::MAX;
-        for (j, x) in src.iter().enumerate() {
-            let x = *x - self.mean[j] as f32;
-            lower = lower.min(x);
-            upper = upper.max(x);
-        }
-        let scale = (upper - lower) / 255.0;
-        let bias = lower + 128.0 * scale;
-        let mut code = vec![0i8; self.dim];
-        if scale != 0.0 {
-            let inv = 1.0 / scale;
-            for (j, x) in src.iter().enumerate() {
-                let c = ((*x - self.mean[j] as f32 - bias) * inv + 0.5).floor();
-                code[j] = c.clamp(-128.0, 127.0) as i8;
-            }
-        }
-        let local = self.local_cache(&code, scale);
         LvqQuery {
-            data: LvqData {
-                header: Header::Owned(LvqHeader {
-                    scale,
-                    bias,
-                    local_0: local.0,
-                    local_1: local.1,
-                }),
-                code: Code::Owned(code),
-            },
+            data: self.encode(v),
         }
     }
 

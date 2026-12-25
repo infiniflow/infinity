@@ -9,5 +9,8 @@ description = "CRC-32/IEEE without SIMD: a drop-in for the crates.io crate, so t
 name = "crc32fast"
 path = "src/lib.rs"
 
+[dependencies]
+common.workspace = true
+
 [lints]
 workspace = true

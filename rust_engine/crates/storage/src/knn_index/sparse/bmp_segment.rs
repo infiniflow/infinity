@@ -246,7 +246,7 @@ impl BmpSegmentReader {
             let start = block as usize * self.block_size;
             for doc in start..(start + self.block_size).min(self.doc_count) {
                 let d = self.doc(doc);
-                let score = dot(query, &d);
+                let score = common::utility::sparse_ip(query, &d);
                 best.push((doc, score));
             }
             best.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -265,22 +265,6 @@ impl BmpSegmentReader {
         });
         best
     }
-}
-
-fn dot(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
-    let (mut i, mut j, mut s) = (0, 0, 0.0f32);
-    while i < a.len() && j < b.len() {
-        match a[i].0.cmp(&b[j].0) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                s += a[i].1 * b[j].1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    s
 }
 
 #[cfg(test)]

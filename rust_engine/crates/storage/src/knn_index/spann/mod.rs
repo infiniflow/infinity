@@ -665,37 +665,7 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 /// One table per byte position, reflected form of `0x82F6_3B78`.
-const CRC32C_TABLES: [[u32; 256]; 4] = build_crc32c_tables();
-
-const fn build_crc32c_tables() -> [[u32; 256]; 4] {
-    let mut tables = [[0u32; 256]; 4];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x82F6_3B78
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        tables[0][i] = crc;
-        i += 1;
-    }
-    let mut t = 1;
-    while t < 4 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = tables[t - 1][i];
-            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
-            i += 1;
-        }
-        t += 1;
-    }
-    tables
-}
+const CRC32C_TABLES: [[u32; 256]; 4] = common::crc32::build_tables::<4>(0x82F6_3B78);
 
 /// Incremental CRC-32C, so a section can be hashed while it is being written
 /// instead of being buffered first (`writer::write_to`).

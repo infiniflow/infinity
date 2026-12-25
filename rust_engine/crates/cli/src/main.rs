@@ -530,8 +530,23 @@ fn knn_sql(table: &str, query: &[f32], topk: usize, ef: u64) -> String {
     )
 }
 
-/// Reads an `fvecs` file: per record a `i32` dimension then that many `f32`.
-fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
+trait LeVec: Sized {
+    fn from_le_bytes(bytes: [u8; 4]) -> Self;
+}
+
+impl LeVec for f32 {
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        f32::from_le_bytes(bytes)
+    }
+}
+
+impl LeVec for i32 {
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        i32::from_le_bytes(bytes)
+    }
+}
+
+fn read_vecs<T: LeVec>(path: &str) -> common::Result<Vec<Vec<T>>> {
     let bytes = std::fs::read(path).map_err(|e| common::Error::Io {
         path: PathBuf::from(path),
         source: e,
@@ -546,7 +561,7 @@ fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
         }
         let mut row = Vec::with_capacity(dim);
         for i in 0..dim {
-            row.push(f32::from_le_bytes(
+            row.push(T::from_le_bytes(
                 bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap(),
             ));
         }
@@ -556,30 +571,14 @@ fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
     Ok(out)
 }
 
+/// Reads an `fvecs` file: per record a `i32` dimension then that many `f32`.
+fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
+    read_vecs(path)
+}
+
 /// Reads an `ivecs` file (the SIFT ground truth): `i32` dimension then `i32`s.
 fn read_ivecs(path: &str) -> common::Result<Vec<Vec<i32>>> {
-    let bytes = std::fs::read(path).map_err(|e| common::Error::Io {
-        path: PathBuf::from(path),
-        source: e,
-    })?;
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at + 4 <= bytes.len() {
-        let dim = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        at += 4;
-        if at + 4 * dim > bytes.len() {
-            break;
-        }
-        let mut row = Vec::with_capacity(dim);
-        for i in 0..dim {
-            row.push(i32::from_le_bytes(
-                bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap(),
-            ));
-        }
-        at += 4 * dim;
-        out.push(row);
-    }
-    Ok(out)
+    read_vecs(path)
 }
 
 /// `[general] cpu_limit` from the `-f/--config` file, resolved before the

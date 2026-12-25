@@ -131,6 +131,21 @@ pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Seconds since epoch to `(year, month, day, hour, minute, second)` in UTC.
+pub fn utc_civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let (year, m, d) = civil_from_days(days);
+    (
+        year,
+        m as u32,
+        d as u32,
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60,
+    )
+}
+
 /// Proleptic-Gregorian `(y, m, d)` -> days since 1970-01-01.
 pub fn ymd_to_date(year: i32, month: i32, day: i32) -> Option<DateT> {
     if !is_date_valid(year, month, day) {

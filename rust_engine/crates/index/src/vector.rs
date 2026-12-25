@@ -230,21 +230,7 @@ pub(crate) enum HnswQuery<'a> {
 ///
 /// C++: `SparseVecUtil::DistanceIP` (`sparse_util.cppm:162`). Both inputs are
 /// sorted by dimension; higher is closer, so the index stores `-IP`.
-pub(crate) fn sparse_ip(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
-    let (mut i, mut j, mut dot) = (0usize, 0usize, 0.0f32);
-    while i < a.len() && j < b.len() {
-        match a[i].0.cmp(&b[j].0) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                dot += a[i].1 * b[j].1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    dot
-}
+pub(crate) use common::utility::sparse_ip;
 
 /// The per-search working set of one `SearchLayer` call.
 ///

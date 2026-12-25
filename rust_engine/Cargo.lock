@@ -670,6 +670,9 @@ dependencies = [
 [[package]]
 name = "crc32fast"
 version = "1.5.2"
+dependencies = [
+ "common",
+]
 
 [[package]]
 name = "crossbeam-deque"
