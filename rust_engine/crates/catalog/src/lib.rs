@@ -436,6 +436,51 @@ fn parse_name_only_indexes(bytes: &[u8], table: &str) -> Vec<IndexMeta> {
     out
 }
 
+macro_rules! columns_basic_fn {
+    ($(#[$meta:meta])* $vis:vis fn $fn_name:ident ($self:ident, $name:ident, $columns:ident, $defaults:ident, $not_nulls:ident) $body:block) => {
+        $(#[$meta])*
+        $vis fn $fn_name(
+            &$self,
+            $name: &str,
+            $columns: &[String],
+            $defaults: &[Option<String>],
+            $not_nulls: &[bool],
+        ) -> Result<TableMeta> $body
+    };
+}
+
+macro_rules! columns_metadata_fn {
+    ($(#[$meta:meta])* $vis:vis fn $fn_name:ident ($self:ident, $name:ident, $columns:ident, $defaults:ident, $not_nulls:ident, $types:ident, $comments:ident) $body:block) => {
+        $(#[$meta])*
+        $vis fn $fn_name(
+            &$self,
+            $name: &str,
+            $columns: &[String],
+            $defaults: &[Option<String>],
+            $not_nulls: &[bool],
+            $types: &[String],
+            $comments: &[Option<String>],
+        ) -> Result<TableMeta> $body
+    };
+}
+
+macro_rules! columns_sparse_fn {
+    ($(#[$meta:meta])* $vis:vis fn $fn_name:ident ($self:ident, $name:ident, $columns:ident, $defaults:ident, $not_nulls:ident, $types:ident, $comments:ident, $sparse:ident) $body:block) => {
+        $(#[$meta])*
+        #[allow(clippy::too_many_arguments)]
+        $vis fn $fn_name(
+            &$self,
+            $name: &str,
+            $columns: &[String],
+            $defaults: &[Option<String>],
+            $not_nulls: &[bool],
+            $types: &[String],
+            $comments: &[Option<String>],
+            $sparse: &[Option<SparseStore>],
+        ) -> Result<TableMeta> $body
+    };
+}
+
 impl Catalog {
     /// Native metadata uses the C++ key space (plan §2.6.1 item ④).
     /// Optional PostgreSQL object IDs are stored under their own prefix.
@@ -1249,89 +1294,66 @@ impl Catalog {
         self.create_table_full(name, columns, defaults, &vec![false; columns.len()])
     }
 
-    /// Creates a table with full column metadata.
-    pub fn create_table_full(
-        &self,
-        name: &str,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-    ) -> Result<TableMeta> {
-        let _ddl = self.begin_ddl();
-        // The C++ catalog encoding requires a type per column; a caller that
-        // did not name one gets `VARCHAR`, the type the reference's DDL parser
-        // defaults an untyped column to.
-        self.create_table_typed(
-            name,
-            columns,
-            defaults,
-            not_nulls,
-            &vec!["VARCHAR".to_string(); columns.len()],
-            &vec![None; columns.len()],
-        )
-    }
+    columns_basic_fn!(
+        /// Creates a table with full column metadata.
+        pub fn create_table_full(self, name, columns, defaults, not_nulls) {
+            let _ddl = self.begin_ddl();
+            // The C++ catalog encoding requires a type per column; a caller
+            // that did not name one gets `VARCHAR`, the type the reference's
+            // DDL parser defaults an untyped column to.
+            self.create_table_typed(
+                name,
+                columns,
+                defaults,
+                not_nulls,
+                &vec!["VARCHAR".to_string(); columns.len()],
+                &vec![None; columns.len()],
+            )
+        }
+    );
 
-    /// Creates a table with full column metadata including type text.
-    pub fn create_table_typed(
-        &self,
-        name: &str,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-        types: &[String],
-        comments: &[Option<String>],
-    ) -> Result<TableMeta> {
-        let _ddl = self.begin_ddl();
-        self.create_table_typed_with_sparse_stores(
-            name,
-            columns,
-            defaults,
-            not_nulls,
-            types,
-            comments,
-            &[],
-        )
-    }
+    columns_metadata_fn!(
+        /// Creates a table with full column metadata including type text.
+        pub fn create_table_typed(self, name, columns, defaults, not_nulls, types, comments) {
+            let _ddl = self.begin_ddl();
+            self.create_table_typed_with_sparse_stores(
+                name,
+                columns,
+                defaults,
+                not_nulls,
+                types,
+                comments,
+                &[],
+            )
+        }
+    );
 
-    /// Creates a table with full column metadata, including the `SPARSE`
-    /// storage hint per column.
-    ///
-    /// A hint may also arrive as a trailing `WITH (SORT|SORTED)` on the type
-    /// text; it is split off here so [`TableMeta::types`] always holds the
-    /// bare declaration (which is what `DESCRIBE` prints, matching the C++
-    /// `DataType::ToString()`).
-    // Mirrors `create_table_typed`, plus the per-column sparse hint.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_table_typed_with_sparse_stores(
-        &self,
-        name: &str,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-        types: &[String],
-        comments: &[Option<String>],
-        sparse_stores: &[Option<SparseStore>],
-    ) -> Result<TableMeta> {
-        // A bare name means `default_db.<name>`: `t` is the table, never the
-        // database that happens to share its spelling. Qualifying before the
-        // lookup keeps this probe and the write below asking about the same
-        // identity - a bare `get_table_by_name` searches every database after
-        // `default_db`, so with a database `t` holding a table `t` it would
-        // answer about `t.t` and reject a perfectly free `default_db.t`.
-        let qualified = qualify_new_table_name(name);
-        let existing = self.get_table_by_name(&qualified)?;
-        self.create_table_typed_resolved(
-            &qualified,
-            existing.as_ref(),
-            true,
-            columns,
-            defaults,
-            not_nulls,
-            types,
-            comments,
-            sparse_stores,
-        )
-    }
+    columns_sparse_fn!(
+        /// Creates a table with full column metadata, including the `SPARSE`
+        /// storage hint per column.
+        ///
+        /// A hint may also arrive as a trailing `WITH (SORT|SORTED)` on the type
+        /// text; it is split off here so [`TableMeta::types`] always holds the
+        /// bare declaration (which is what `DESCRIBE` prints, matching the C++
+        /// `DataType::ToString()`).
+        pub fn create_table_typed_with_sparse_stores(self, name, columns, defaults, not_nulls, types, comments, sparse_stores) {
+            // A bare name means `default_db.<name>`: `t` is the table, never
+            // the database that happens to share its spelling.
+            let qualified = qualify_new_table_name(name);
+            let existing = self.get_table_by_name(&qualified)?;
+            self.create_table_typed_resolved(
+                &qualified,
+                existing.as_ref(),
+                true,
+                columns,
+                defaults,
+                not_nulls,
+                types,
+                comments,
+                sparse_stores,
+            )
+        }
+    );
 
     /// [`Self::create_table_typed_with_sparse_stores`] with the name already
     /// resolved.
@@ -1436,107 +1458,88 @@ impl Catalog {
         Ok(meta)
     }
 
-    /// Appends columns (with optional defaults / NOT NULL) to an existing table.
-    pub fn add_columns(
-        &self,
-        name: &str,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-    ) -> Result<TableMeta> {
-        let _ddl = self.begin_ddl();
-        // Same default as `create_table`: the C++ encoding requires a type, so
-        // an untyped column becomes `VARCHAR` rather than failing the write.
-        self.add_columns_typed(
-            name,
-            columns,
-            defaults,
-            not_nulls,
-            &vec!["VARCHAR".to_string(); columns.len()],
-            &vec![None; columns.len()],
-        )
-    }
-
-    /// Appends columns with type text.
-    pub fn add_columns_typed(
-        &self,
-        name: &str,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-        types: &[String],
-        comments: &[Option<String>],
-    ) -> Result<TableMeta> {
-        let _ddl = self.begin_ddl();
-        self.add_columns_typed_with_sparse_stores(
-            name,
-            columns,
-            defaults,
-            not_nulls,
-            types,
-            comments,
-            &[],
-        )
-    }
-
-    /// Appends columns with type text and their `SPARSE` storage hints.
-    // Mirrors `add_columns_typed`, plus the per-column sparse hint.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_columns_typed_with_sparse_stores(
-        &self,
-        name: &str,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-        types: &[String],
-        comments: &[Option<String>],
-        sparse_stores: &[Option<SparseStore>],
-    ) -> Result<TableMeta> {
-        let _ddl = self.begin_ddl();
-        let mut meta = self
-            .get_table_by_name(name)?
-            .ok_or_else(|| Error::Catalog(format!("table '{name}' does not exist")))?;
-        let (types, sparse_stores) = normalize_types(types, sparse_stores, columns.len());
-        let first = meta.columns.len();
-        // `TableMeta::GetNextColumnID` is a **counter**: it hands out the stored
-        // value and `AddColumns` advances it. Deriving the id from the live
-        // columns instead handed a dropped column's id to the next `ADD COLUMN`,
-        // so the new column inherited the old one's `{id}.col` files. The tag
-        // only moves forward, so the larger of it and the live ids wins (`+1`
-        // covers a directory written before the tag existed).
-        let db_id = self
-            .database_id_of_name(meta.name.split('.').next().unwrap_or(&meta.name))?
-            .unwrap_or(1);
-        let first_id = self.next_column_id_of(db_id, meta.id, &meta.ids)?;
-        for (next_id, (i, c)) in (first_id..).zip(columns.iter().enumerate()) {
-            if meta.columns.iter().any(|x| x == c) {
-                return Err(Error::Catalog(format!("column '{c}' already exists")));
-            }
-            meta.columns.push(c.clone());
-            meta.defaults.push(defaults.get(i).cloned().flatten());
-            meta.not_nulls
-                .push(not_nulls.get(i).copied().unwrap_or(false));
-            meta.types.push(types.get(i).cloned().unwrap_or_default());
-            meta.comments.push(comments.get(i).cloned().flatten());
-            meta.sparse_stores
-                .push(sparse_stores.get(i).copied().flatten());
-            meta.ids.push(next_id);
+    columns_basic_fn!(
+        /// Appends columns (with optional defaults / NOT NULL) to an existing table.
+        pub fn add_columns(self, name, columns, defaults, not_nulls) {
+            let _ddl = self.begin_ddl();
+            // Same default as `create_table`: the C++ encoding requires a type,
+            // so an untyped column becomes `VARCHAR` rather than failing.
+            self.add_columns_typed(
+                name,
+                columns,
+                defaults,
+                not_nulls,
+                &vec!["VARCHAR".to_string(); columns.len()],
+                &vec![None; columns.len()],
+            )
         }
-        // `NewTxn::AddColumns` writes the added columns' records and the
-        // table's `next_column_id` tag, nothing else: each record carries
-        // **this DDL's** commit ts (`AddColumnsV2` -> the record is created
-        // in that transaction), which a whole-layout rewrite would replace
-        // with the table's create ts.
-        //
-        // The database is the one the **resolved record** names (`meta.name`),
-        // not one recomputed from the argument: a bare `t` may have resolved to
-        // a table in another database, and reading `name.split('.')` off it
-        // wrote the records into database 1 - where they were invisible to the
-        // table, and the `next_column_id` tag could overwrite another table's.
-        let batch = crate::layout::stage_added_columns(db_id, &meta, first)?;
-        self.stage(&batch)?;
-        Ok(meta)
-    }
+    );
+
+    columns_metadata_fn!(
+        /// Appends columns with type text.
+        pub fn add_columns_typed(self, name, columns, defaults, not_nulls, types, comments) {
+            let _ddl = self.begin_ddl();
+            self.add_columns_typed_with_sparse_stores(
+                name,
+                columns,
+                defaults,
+                not_nulls,
+                types,
+                comments,
+                &[],
+            )
+        }
+    );
+
+    columns_sparse_fn!(
+        /// Appends columns with type text and their `SPARSE` storage hints.
+        pub fn add_columns_typed_with_sparse_stores(self, name, columns, defaults, not_nulls, types, comments, sparse_stores) {
+            let _ddl = self.begin_ddl();
+            let mut meta = self
+                .get_table_by_name(name)?
+                .ok_or_else(|| Error::Catalog(format!("table '{name}' does not exist")))?;
+            let (types, sparse_stores) = normalize_types(types, sparse_stores, columns.len());
+            let first = meta.columns.len();
+            // `TableMeta::GetNextColumnID` is a **counter**: it hands out the stored
+            // value and `AddColumns` advances it. Deriving the id from the live
+            // columns instead handed a dropped column's id to the next `ADD COLUMN`,
+            // so the new column inherited the old one's `{id}.col` files. The tag
+            // only moves forward, so the larger of it and the live ids wins (`+1`
+            // covers a directory written before the tag existed).
+            let db_id = self
+                .database_id_of_name(meta.name.split('.').next().unwrap_or(&meta.name))?
+                .unwrap_or(1);
+            let first_id = self.next_column_id_of(db_id, meta.id, &meta.ids)?;
+            for (next_id, (i, c)) in (first_id..).zip(columns.iter().enumerate()) {
+                if meta.columns.iter().any(|x| x == c) {
+                    return Err(Error::Catalog(format!("column '{c}' already exists")));
+                }
+                meta.columns.push(c.clone());
+                meta.defaults.push(defaults.get(i).cloned().flatten());
+                meta.not_nulls
+                    .push(not_nulls.get(i).copied().unwrap_or(false));
+                meta.types.push(types.get(i).cloned().unwrap_or_default());
+                meta.comments.push(comments.get(i).cloned().flatten());
+                meta.sparse_stores
+                    .push(sparse_stores.get(i).copied().flatten());
+                meta.ids.push(next_id);
+            }
+            // `NewTxn::AddColumns` writes the added columns' records and the
+            // table's `next_column_id` tag, nothing else: each record carries
+            // **this DDL's** commit ts (`AddColumnsV2` -> the record is created
+            // in that transaction), which a whole-layout rewrite would replace
+            // with the table's create ts.
+            //
+            // The database is the one the **resolved record** names (`meta.name`),
+            // not one recomputed from the argument: a bare `t` may have resolved to
+            // a table in another database, and reading `name.split('.')` off it
+            // wrote the records into database 1 - where they were invisible to the
+            // table, and the `next_column_id` tag could overwrite another table's.
+            let batch = crate::layout::stage_added_columns(db_id, &meta, first)?;
+            self.stage(&batch)?;
+            Ok(meta)
+        }
+    );
 
     /// Removes a column from an existing table.
     /// C++ `NewTxn::DropColumns` (`new_txn_impl.cpp:762`).

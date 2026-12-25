@@ -81,7 +81,7 @@ pub mod bg_task;
 #[cfg(test)]
 mod bg_task_ut;
 pub mod blocks;
-pub use blocks::column::{column_type_of, element_code};
+pub use blocks::column::{column_type_of, element_code, scalar_column_type};
 
 /// Rows that are already display text, as `Value::Str` cells.
 pub fn text_rows(rows: Vec<Vec<String>>) -> Vec<Vec<Value>> {

@@ -3217,42 +3217,13 @@ fn logic_to_column_type(logic_type: i32) -> i32 {
 /// Maps a *type name* to its `(LogicType, ColumnType)`. Accepts both the SQL
 /// spelling (`INT`) and the `SHOW TABLE … COLUMNS` rendering (`Integer`).
 fn named_type(text: &str) -> (i32, i32) {
-    const NAMES: &[(&str, i32)] = &[
-        ("BOOL", 0),
-        ("BOOLEAN", 0),
-        ("TINYINT", 1),
-        ("INT8", 1),
-        ("SMALLINT", 2),
-        ("INT16", 2),
-        ("INT", 3),
-        ("INTEGER", 3),
-        ("INT32", 3),
-        ("BIGINT", 4),
-        ("INT64", 4),
-        ("FLOAT", 5),
-        ("REAL", 5),
-        ("FLOAT32", 5),
-        ("DOUBLE", 6),
-        ("FLOAT64", 6),
-        ("FLOAT16", 7),
-        ("BFLOAT16", 8),
-        ("VARCHAR", 9),
-        ("TEXT", 9),
-        ("STRING", 9),
-        ("DATE", 16),
-        ("TIME", 17),
-        ("DATETIME", 18),
-        ("TIMESTAMP", 18),
-        ("ARRAY", 21),
-        ("JSON", 22),
-    ];
     let up = text.trim().to_ascii_uppercase();
     let base = up.split('(').next().unwrap_or("").trim();
-    let col = NAMES
-        .iter()
-        .find(|(name, _)| *name == base)
-        .map(|(_, code)| *code)
-        .unwrap_or(9);
+    let col = if base == "ARRAY" {
+        21
+    } else {
+        executor::scalar_column_type(base).unwrap_or(9)
+    };
     (column_type_to_logic(col), col)
 }
 

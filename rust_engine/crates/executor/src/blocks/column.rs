@@ -253,6 +253,14 @@ const SCALAR_COLUMN_TYPES: &[(&str, i32)] = &[
     ("JSON", 22),
 ];
 
+/// The `ColumnType` code of a base scalar type name, if it is one.
+pub fn scalar_column_type(base: &str) -> Option<i32> {
+    SCALAR_COLUMN_TYPES
+        .iter()
+        .find(|(name, _)| *name == base)
+        .map(|(_, code)| *code)
+}
+
 pub fn column_type_of(type_text: &str) -> Option<i32> {
     let t = type_text.trim().to_ascii_uppercase();
     let base = t.split('(').next().unwrap_or("").trim();

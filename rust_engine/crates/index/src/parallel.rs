@@ -118,22 +118,15 @@ where
     F: Fn(T) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = common::Result<U>> + Send + 'static,
 {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workers = workers.clamp(1, items.len());
     let f = Arc::new(f);
-    let gate = Arc::new(Semaphore::new(workers));
-    let mut tasks: Vec<JoinHandle<common::Result<U>>> = Vec::with_capacity(items.len());
-    for item in items {
+    spawn_bounded(items, workers, move |item, permit| {
         let f = Arc::clone(&f);
-        let gate = Arc::clone(&gate);
-        tasks.push(tokio::spawn(async move {
-            let _permit = gate.acquire_owned().await.expect("the gate stays open");
+        async move {
+            let _permit = permit;
             f(item).await
-        }));
-    }
-    join_in_order(tasks).await
+        }
+    })
+    .await
 }
 
 /// Runs the **pure-CPU** body `f` over `items`, one `spawn_blocking` per item.
@@ -161,18 +154,10 @@ where
     U: Send + 'static,
     F: Fn(T) -> common::Result<U> + Send + Sync + 'static,
 {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workers = workers.clamp(1, items.len());
     let f = Arc::new(f);
-    let gate = Arc::new(Semaphore::new(workers));
-    let mut tasks: Vec<JoinHandle<common::Result<U>>> = Vec::with_capacity(items.len());
-    for item in items {
+    spawn_bounded(items, workers, move |item, permit| {
         let f = Arc::clone(&f);
-        let gate = Arc::clone(&gate);
-        tasks.push(tokio::spawn(async move {
-            let permit = gate.acquire_owned().await.expect("the gate stays open");
+        async move {
             tokio::task::spawn_blocking(move || {
                 // Held for exactly as long as the body runs, so the gate bounds
                 // bodies, not queued entries.
@@ -181,6 +166,35 @@ where
             })
             .await
             .map_err(|e| common::Error::Invalid(format!("a fan-out body was lost: {e}")))?
+        }
+    })
+    .await
+}
+
+async fn spawn_bounded<T, U, F, Fut>(
+    items: Vec<T>,
+    workers: usize,
+    run: F,
+) -> common::Result<Vec<U>>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    F: Fn(T, tokio::sync::OwnedSemaphorePermit) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = common::Result<U>> + Send + 'static,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = workers.clamp(1, items.len());
+    let run = Arc::new(run);
+    let gate = Arc::new(Semaphore::new(workers));
+    let mut tasks: Vec<JoinHandle<common::Result<U>>> = Vec::with_capacity(items.len());
+    for item in items {
+        let run = Arc::clone(&run);
+        let gate = Arc::clone(&gate);
+        tasks.push(tokio::spawn(async move {
+            let permit = gate.acquire_owned().await.expect("the gate stays open");
+            run(item, permit).await
         }));
     }
     join_in_order(tasks).await
