@@ -47,7 +47,10 @@ pub fn tensor_shape(type_text: &str) -> Option<(i32, usize, i32)> {
         let r = up.strip_prefix("TENSOR(")?;
         (11, r)
     };
-    let inner = rest.trim_end_matches(')');
+    parse_tensor_parts(column_type, rest.trim_end_matches(')'))
+}
+
+fn parse_tensor_parts(column_type: i32, inner: &str) -> Option<(i32, usize, i32)> {
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     let dim: usize = parts.get(1)?.parse().ok()?;
     let code = element_code(parts.first()?)?;
@@ -67,11 +70,7 @@ pub fn tensor_shape(type_text: &str) -> Option<(i32, usize, i32)> {
 pub fn tensorarray_shape(type_text: &str) -> Option<(i32, usize, i32)> {
     let up = type_text.trim().to_ascii_uppercase();
     let rest = up.strip_prefix("TENSORARRAY(")?;
-    let inner = rest.trim_end_matches(')');
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    let dim: usize = parts.get(1)?.parse().ok()?;
-    let code = element_code(parts.first()?)?;
-    Some((12, dim, code))
+    parse_tensor_parts(12, rest.trim_end_matches(')'))
 }
 
 /// `SPARSE(<elem>,<bound>)` / `SPARSE(<elem>,<index>,<bound>)` →
@@ -650,10 +649,16 @@ pub(crate) fn tensor_row_width(dim: usize, elem: i32) -> usize {
 /// elements, the bit string `[10110001]` for `kElemBit`
 /// (`embedding_type.h:253-262`, the same form an `EMBEDDING(BIT, dim)` prints).
 pub(crate) fn tensor_row_text(outline: &[u8], at: usize, dim: usize, elem: i32) -> Option<String> {
+    element_list_text(outline, at, dim, elem)
+}
+
+/// Renders `dim` consecutive elements starting at byte `at`: the bit string
+/// for `kElemBit`, `[a,b,c]` for numeric element types.
+pub(crate) fn element_list_text(bytes: &[u8], at: usize, dim: usize, elem: i32) -> Option<String> {
     if elem == 0 {
         let mut bits = String::with_capacity(dim);
         for k in 0..dim {
-            let byte = outline.get(at + k / 8)?;
+            let byte = bytes.get(at + k / 8)?;
             bits.push(if byte & (1 << (k % 8)) != 0 { '1' } else { '0' });
         }
         return Some(format!("[{bits}]"));
@@ -661,7 +666,7 @@ pub(crate) fn tensor_row_text(outline: &[u8], at: usize, dim: usize, elem: i32) 
     let width = element_width(elem);
     let mut elems = Vec::with_capacity(dim);
     for k in 0..dim {
-        let s = outline.get(at + k * width..at + (k + 1) * width)?;
+        let s = bytes.get(at + k * width..at + (k + 1) * width)?;
         elems.push(embedding_element_text(s, elem)?);
     }
     Some(format!("[{}]", elems.join(",")))

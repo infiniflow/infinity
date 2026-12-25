@@ -2173,7 +2173,7 @@ impl Engine {
 
     fn qualified_meta_types(&self, table: &str) -> Option<(String, catalog::TableMeta, Vec<i32>)> {
         let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let meta = self.table_meta_lookup(&table).ok()??;
         let types: Vec<i32> = meta
             .types
             .iter()
@@ -4369,13 +4369,13 @@ impl Engine {
             // The chunk records this index already has, by first row id: a
             // re-dump of a block rewrites its own chunk under its own id
             // instead of appending a second one.
-            let recorded_chunks = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &db_id.to_string(),
-                &table_id.to_string(),
-                &index_id.to_string(),
-            )
-            .unwrap_or_default();
+            let recorded_chunks = self
+                .read_index_chunks_of(
+                    &db_id.to_string(),
+                    &table_id.to_string(),
+                    &index_id.to_string(),
+                )
+                .unwrap_or_default();
             let existing_chunks: std::collections::HashMap<u64, u32> = recorded_chunks
                 .iter()
                 .flat_map(|(_, chunks)| chunks)
@@ -4639,8 +4639,7 @@ impl Engine {
         ctx: &IndexChunkContext<'_>,
         segment: u32,
     ) -> Vec<(u64, catalog::layout::ChunkInfo)> {
-        catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
+        self.read_index_chunks_of(
             &ctx.db_id.to_string(),
             &ctx.table_id.to_string(),
             &ctx.index_id.to_string(),
@@ -5424,22 +5423,17 @@ impl Engine {
         set: &SegmentSet,
         index: &IndexSegment,
     ) -> std::collections::HashMap<u64, u64> {
-        catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &set.db_id,
-            &set.table_id,
-            &index.index_id.to_string(),
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(segment, _)| *segment == index.segment_id)
-        .map(|(_, chunks)| {
-            chunks
-                .into_iter()
-                .map(|(id, info)| (id, info.row_count))
-                .collect()
-        })
-        .unwrap_or_default()
+        self.read_index_chunks_of(&set.db_id, &set.table_id, &index.index_id.to_string())
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(segment, _)| *segment == index.segment_id)
+            .map(|(_, chunks)| {
+                chunks
+                    .into_iter()
+                    .map(|(id, info)| (id, info.row_count))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Installs mapped BMP readers only after every chunk record has landed in
@@ -5755,7 +5749,7 @@ impl Engine {
         mirrored: &impl Fn(BlockId, u64) -> bool,
     ) -> Result<u64> {
         let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
             return Ok(0);
         };
         let root = self.blocks_root();
@@ -5797,11 +5791,7 @@ impl Engine {
             // recorded there. Decoding the block's cells to find out how many
             // rows it holds read and rendered **every column of every row** -
             // on a 1M-row table that was most of the 30 s a reopen took.
-            let row_count: usize = version
-                .created
-                .last()
-                .map(|c| c.cumulative_row_count.max(0) as usize)
-                .unwrap_or(0);
+            let row_count: usize = version.row_count_clamped();
             let mut seen = 0u64;
             for create in version.created.iter() {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
@@ -5991,7 +5981,7 @@ impl Engine {
     }
 
     fn replay_table_meta(&self, table: &str, table_id: u64) -> Option<catalog::TableMeta> {
-        let meta = self.storage.catalog.get_table_by_name(table).ok()??;
+        let meta = self.table_meta_lookup(table).ok()??;
         if table_id != u64::MAX && table_id != meta.id {
             return None;
         }
@@ -6432,11 +6422,7 @@ impl Engine {
         let Some(version) = self.read_block_version(id) else {
             return Ok(());
         };
-        let rows = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
+        let rows = version.row_count();
         self.fill_missing_columns(table, meta, id, rows)
     }
 
@@ -6542,7 +6528,7 @@ impl Engine {
         blocks: &[(u32, u16, usize, Option<usize>)],
     ) -> Result<()> {
         let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
             return Ok(());
         };
         if first >= meta.types.len() {
@@ -6637,11 +6623,7 @@ impl Engine {
                 let Some(version) = self.read_block_version(id) else {
                     continue;
                 };
-                let rows = version
-                    .created
-                    .last()
-                    .map(|c| c.cumulative_row_count as usize)
-                    .unwrap_or(0);
+                let rows = version.row_count();
                 if rows == 0 {
                     continue;
                 }
@@ -6811,7 +6793,7 @@ impl Engine {
         if self.pending_contains(&table, seq) {
             return true;
         }
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
             return false;
         };
         let id = BlockId {
@@ -6874,7 +6856,7 @@ impl Engine {
 
     pub(crate) fn visible_block_ids_inner(&self, table: &str) -> Vec<BlockId> {
         let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
             return Vec::new();
         };
         let db_id = self.database_id_of(&table);
@@ -6963,11 +6945,7 @@ impl Engine {
     }
 
     pub(crate) fn visible_rows_of(version: &BlockVersionFile) -> usize {
-        let created = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count.max(0) as usize)
-            .unwrap_or(0);
+        let created = version.row_count_clamped();
         let deleted = (0..created.min(version.deleted.len()))
             .filter(|slot| version.deleted.stamp(*slot) != 0)
             .count();
@@ -6996,11 +6974,7 @@ impl Engine {
             let Some(version) = self.read_block_version(id) else {
                 continue;
             };
-            let created = version
-                .created
-                .last()
-                .map(|c| c.cumulative_row_count.max(0) as usize)
-                .unwrap_or(0);
+            let created = version.row_count_clamped();
             let base = id.block_id as usize * DEFAULT_BLOCK_CAPACITY;
             // Walk the create records once: they are sorted by
             // `cumulative_row_count`, so a running index assigns each slot the
@@ -7045,11 +7019,7 @@ impl Engine {
             let Some(version) = self.read_block_version(id) else {
                 continue;
             };
-            let created = version
-                .created
-                .last()
-                .map(|c| c.cumulative_row_count.max(0) as u64)
-                .unwrap_or(0);
+            let created = version.row_count_clamped() as u64;
             let end = u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64 + created;
             out.entry(id.segment_id)
                 .and_modify(|e| *e = (*e).max(end))
@@ -7066,9 +7036,9 @@ impl Engine {
     /// falls back to `fetch_rows_including_deleted`, an O(rows) walk that must
     /// not sit on every query probe; here the fallback reads block `version`
     /// metadata (created slots) and the append buffer's row-id extents instead.
-    pub(crate) fn spann_probe_segment_extents(&self, table: &str) -> Vec<(u32, u64)> {
+    pub(crate) fn tracked_segment_rows(&self, table: &str) -> Vec<(u32, u64)> {
         let key = self.table_key(table);
-        let tracked: Vec<(u32, u64)> = self
+        let mut tracked: Vec<(u32, u64)> = self
             .tables
             .lock()
             .unwrap()
@@ -7081,9 +7051,14 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        tracked.sort_unstable();
+        tracked
+    }
+
+    pub(crate) fn spann_probe_segment_extents(&self, table: &str) -> Vec<(u32, u64)> {
+        let key = self.table_key(table);
+        let tracked = self.tracked_segment_rows(table);
         if !tracked.is_empty() {
-            let mut tracked = tracked;
-            tracked.sort_unstable();
             return tracked;
         }
         let mut counts: std::collections::BTreeMap<u32, u64> =
@@ -7510,7 +7485,7 @@ impl Engine {
     ) {
         let table = self.qualified_table(table);
         let db_id = self.database_id_of(&table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
             return Default::default();
         };
         let root = self.blocks_root();
@@ -7534,11 +7509,7 @@ impl Engine {
             // 1536-d embedding of every row - was 125 s of a fresh process's
             // first query on a 500k-row table, for a journal that never read a
             // cell.
-            let rows = version
-                .created
-                .last()
-                .map(|c| c.cumulative_row_count.max(0) as u64)
-                .unwrap_or(0);
+            let rows = version.row_count_clamped() as u64;
             let mut seen = 0u64;
             for create in version.created.iter() {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
@@ -8020,11 +7991,7 @@ impl Engine {
                 })
                 .collect()
         });
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
+        let row_count: usize = version.row_count();
         // Everything a cell needs from its **column** - the body split, the
         // outline kind, the layout and the outline bytes - is the same for
         // every row. Splitting the body per cell copied the whole block's
@@ -8498,11 +8465,7 @@ impl Engine {
         version: &storage::definition::format::BlockVersionFile,
         columns: &'a dyn BlockColumns,
     ) -> Option<BlockColumnView<'a>> {
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
+        let row_count: usize = version.row_count();
         let column_id = ids.get(col).copied().unwrap_or(col as u64);
         let (body, outline) = columns.column(column_id)?;
         let layout = layout_of(declared.get(col)?, *storage.get(col)?)?;
@@ -9176,11 +9139,7 @@ impl Engine {
                 break;
             };
             let version = block.version();
-            let row_count: usize = version
-                .created
-                .last()
-                .map(|c| c.cumulative_row_count as usize)
-                .unwrap_or(0);
+            let row_count: usize = version.row_count();
             let created_at = Self::created_at(version, read_ts);
             let scan = Self::column_scan(&block, &meta, &types, bounds)?;
             for slot in 0..row_count {
@@ -9498,11 +9457,7 @@ impl Engine {
             return None;
         };
         let version = block.version();
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
+        let row_count: usize = version.row_count();
         let created_at = Self::created_at(version, ctx.read_ts);
         let seq_base = ((block_id.segment_id as u64) << 32)
             | (u64::from(block_id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
@@ -10132,11 +10087,7 @@ impl Engine {
         let read_patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
         let block = self.block_map(table, root, id).ok()?;
         let version = block.version();
-        let row_count: usize = version
-            .created
-            .last()
-            .map(|c| c.cumulative_row_count as usize)
-            .unwrap_or(0);
+        let row_count: usize = version.row_count();
         let created_at = Self::created_at(version, read_ts);
         // Only the candidate slots this block holds, and only the ones its
         // `version` still shows.
@@ -11566,7 +11517,7 @@ impl Engine {
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
             let table = entry.table.as_str();
-            let Some(meta) = self.storage.catalog.get_table_by_name(table)? else {
+            let Some(meta) = self.table_meta_lookup(table)? else {
                 continue;
             };
             let (db_name, table_name) = crate::split_table_name(table);
@@ -11629,7 +11580,7 @@ impl Engine {
     where
         F: FnOnce(&Engine, &str, &str) -> Result<Vec<ChunkRewrite>> + Send + 'static,
     {
-        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+        let Some(meta) = self.table_meta_lookup(&im.table)? else {
             return Ok(());
         };
         let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
@@ -11901,7 +11852,7 @@ impl Engine {
     }
 
     fn cleanup_plaid_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
-        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+        let Some(meta) = self.table_meta_lookup(&im.table)? else {
             return Ok(());
         };
         let gate = self.derived_dump_gate(meta.id, im.id);
@@ -11972,7 +11923,7 @@ impl Engine {
     }
 
     fn cleanup_bmp_chunks(&self, im: &catalog::IndexMeta) -> Result<()> {
-        let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+        let Some(meta) = self.table_meta_lookup(&im.table)? else {
             return Ok(());
         };
         let db_id = self.database_id_of(&im.table);
@@ -12033,7 +11984,7 @@ impl Engine {
         segment: u32,
     ) -> Option<PathBuf> {
         let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let meta = self.table_meta_lookup(&table).ok()??;
         let index_id = self.index_position(&table, index_name).ok()?;
         let db_id = self.database_id_of(&table);
         Some(self.blocks_root().join(format!(
@@ -12058,7 +12009,7 @@ impl Engine {
         segment: u32,
     ) -> std::collections::HashSet<u64> {
         let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
             return Default::default();
         };
         let Ok(index_id) = self.index_position(&table, index_name) else {
@@ -12120,7 +12071,7 @@ impl Engine {
             return Ok(());
         }
         let table = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let Some(meta) = self.table_meta_lookup(&table)? else {
             // A `DROP` took the table while the optimize transaction was
             // running: its chunk records went with it.
             return Ok(());
@@ -12171,7 +12122,7 @@ impl Engine {
             return Ok(());
         }
         let table = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let Some(meta) = self.table_meta_lookup(&table)? else {
             return Ok(());
         };
         let Ok(index_id) = self.index_position(&table, index_name) else {
@@ -12370,24 +12321,14 @@ impl Engine {
         let parts = self
             .read_hnsw_chunk_parts(&table, index_name, backing.as_ref().as_ref())
             .ok_or_else(|| Error::Invalid("bad HNSW chunk".to_string()))?;
-        let index = HnswIndex::from_chunk_parts(index::vector::ChunkParts {
-            dims: parts.dims,
-            m: parts.m.max(1) as usize,
-            ef_search: (parts.ef as usize).max(64),
-            metric: parts.options.metric,
-            encoding: parts.options.encoding,
-            meta: parts.store_meta,
-            records: parts.records,
-            backing: Some(backing.clone()),
-            n: parts.n,
-            levels: Vec::new(),
-            // Reading the vectors only; the graph is not consulted. A zeroed
-            // geometry names no records, so `MappedGraph::get` returns `None`
-            // for every node.
-            graph: index::vector::MappedGraph::empty(),
-            entry: None,
-            max_level: 0,
-        })
+        let index = Self::hnsw_index_from_parts(
+            &parts,
+            &backing,
+            index::vector::MappedGraph::empty(),
+            None,
+            0,
+            Vec::new(),
+        )
         .ok_or_else(|| Error::Invalid("bad HNSW store".to_string()))?;
         Ok((0..parts.n)
             .zip(parts.labels.iter().copied())
@@ -12454,6 +12395,31 @@ impl Engine {
         })
     }
 
+    fn hnsw_index_from_parts(
+        parts: &HnswChunkParts<'_>,
+        backing: &std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        graph: index::vector::MappedGraph,
+        entry: Option<usize>,
+        max_level: usize,
+        levels: Vec<usize>,
+    ) -> Option<HnswIndex> {
+        HnswIndex::from_chunk_parts(index::vector::ChunkParts {
+            dims: parts.dims,
+            m: parts.m.max(1) as usize,
+            ef_search: (parts.ef as usize).max(64),
+            metric: parts.options.metric,
+            encoding: parts.options.encoding,
+            meta: parts.store_meta,
+            records: parts.records,
+            backing: Some(backing.clone()),
+            n: parts.n,
+            levels,
+            graph,
+            entry,
+            max_level,
+        })
+    }
+
     pub(crate) fn assemble_loaded_index<'a>(
         parts: HnswChunkParts<'a>,
         chunk_id: u64,
@@ -12486,29 +12452,17 @@ impl Engine {
         // region. `levels` is gone, and every other byte here is page cache
         // behind the mapping rather than heap.
         let bytes = parts.records.len() + parts.labels.len() * 4 + graph_bytes;
-        let index = HnswIndex::from_chunk_parts(index::vector::ChunkParts {
-            dims: parts.dims,
-            m: parts.m.max(1) as usize,
-            ef_search: (parts.ef as usize).max(64),
-            metric: parts.options.metric,
-            encoding: parts.options.encoding,
-            meta: parts.store_meta,
-            records: parts.records,
-            backing: Some(backing.clone()),
-            n: parts.n,
-            levels,
-            graph: index::vector::MappedGraph::new(
-                backing.clone(),
-                parts.graph_at,
-                parts.graph.l0_stride,
-                parts.graph.lx_stride,
-                parts.graph.upper_at,
-                parts.graph.vertex_count,
-                parts.graph.max_layer,
-            ),
-            entry,
-            max_level: parts.max_layer,
-        })?;
+        let graph = index::vector::MappedGraph::new(
+            backing.clone(),
+            parts.graph_at,
+            parts.graph.l0_stride,
+            parts.graph.lx_stride,
+            parts.graph.upper_at,
+            parts.graph.vertex_count,
+            parts.graph.max_layer,
+        );
+        let index =
+            Self::hnsw_index_from_parts(&parts, &backing, graph, entry, parts.max_layer, levels)?;
         Some(LoadedVectorIndex {
             index: HnswHandler::from_index(index),
             labels: {
@@ -13491,7 +13445,7 @@ impl Engine {
 
     fn tensor_row_scan(&self, table: &str, col: usize, non_empty_only: bool) -> Option<Vec<u64>> {
         let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let meta = self.table_meta_lookup(&table).ok()??;
         let type_text = meta.types.get(col)?;
         if tensor_shape(type_text).is_none() && tensorarray_shape(type_text).is_none() {
             return None;
@@ -13686,7 +13640,7 @@ impl Engine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<WalkEnd>> + Send + 'a>> {
         Box::pin(async move {
             let table = self.qualified_table(table);
-            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+            let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
                 return Ok(WalkEnd::Finished);
             };
             let Some(types) = meta
@@ -14497,19 +14451,19 @@ impl Engine {
         index_name: &str,
     ) -> Result<Vec<(u64, u64, u64)>> {
         let table = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let Some(meta) = self.table_meta_lookup(&table)? else {
             return Ok(Vec::new());
         };
         let Ok(index_id) = self.index_position(&table, index_name) else {
             return Ok(Vec::new());
         };
-        let levels = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &self.database_id_of(&table).to_string(),
-            &meta.id.to_string(),
-            &index_id.to_string(),
-        )
-        .unwrap_or_default();
+        let levels = self
+            .read_index_chunks_of(
+                &self.database_id_of(&table).to_string(),
+                &meta.id.to_string(),
+                &index_id.to_string(),
+            )
+            .unwrap_or_default();
         let mut out = Vec::new();
         for (_, entries) in levels {
             for (id, info) in entries {
@@ -14705,17 +14659,17 @@ impl Engine {
         else {
             return;
         };
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table_name) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&table_name) else {
             return;
         };
         let db_id = self.database_id_of(&table_name);
-        let records = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id.to_string(),
-            &meta.id.to_string(),
-            &index_id.to_string(),
-        )
-        .unwrap_or_default();
+        let records = self
+            .read_index_chunks_of(
+                &db_id.to_string(),
+                &meta.id.to_string(),
+                &index_id.to_string(),
+            )
+            .unwrap_or_default();
         let Some((_, chunks)) = records.into_iter().find(|(seg, _)| *seg == segment) else {
             return;
         };
@@ -14779,7 +14733,7 @@ impl Engine {
         index_name: &str,
     ) -> Result<Vec<ChunkRewrite>> {
         let table_name = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table_name)? else {
+        let Some(meta) = self.table_meta_lookup(&table_name)? else {
             return Ok(Vec::new());
         };
         let Some(index_meta) = self
@@ -14791,13 +14745,13 @@ impl Engine {
         };
         let index_id = self.index_position(&table_name, index_name)?;
         let db_id = self.database_id_of(&table_name);
-        let records = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id.to_string(),
-            &meta.id.to_string(),
-            &index_id.to_string(),
-        )
-        .unwrap_or_default();
+        let records = self
+            .read_index_chunks_of(
+                &db_id.to_string(),
+                &meta.id.to_string(),
+                &index_id.to_string(),
+            )
+            .unwrap_or_default();
         let declared = self
             .table_schema(&table_name)
             .ok()
@@ -15504,10 +15458,9 @@ impl Engine {
 
     fn plaid_watermark(&self, table: &str, index_name: &str, counted: u32) -> Result<u64> {
         let mut watermark = 0u64;
-        if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
+        if let Ok(Some(meta)) = self.table_meta_lookup(table) {
             let index_id = self.index_position(table, index_name)? as u64;
-            if let Ok(levels) = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
+            if let Ok(levels) = self.read_index_chunks_of(
                 &self.database_id_of(table).to_string(),
                 &meta.id.to_string(),
                 &index_id.to_string(),

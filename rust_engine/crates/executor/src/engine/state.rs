@@ -2651,6 +2651,14 @@ pub(crate) fn default_value_at(defaults: &[Option<String>], i: usize) -> Value {
     }
 }
 
+/// Index of the first NOT NULL column whose literal cell is missing or NULL.
+pub(crate) fn null_in_not_null(row: &[Literal], not_nulls: &[bool]) -> Option<usize> {
+    not_nulls
+        .iter()
+        .enumerate()
+        .find_map(|(i, nn)| (*nn && matches!(row.get(i), Some(Literal::Null) | None)).then_some(i))
+}
+
 /// Appends the missing trailing defaults to an already converted row.
 pub(crate) fn fill_row_defaults(cells: &mut Vec<Value>, defaults: &[Option<String>]) {
     while cells.len() < defaults.len() {
@@ -9721,13 +9729,11 @@ fn validate_append_not_nulls(
     not_nulls: &[bool],
 ) -> Result<()> {
     for row in rows {
-        for (i, nn) in not_nulls.iter().enumerate() {
-            if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                return Err(Error::Invalid(format!(
-                    "null value in NOT NULL column '{}'",
-                    schema.get(i).cloned().unwrap_or_default()
-                )));
-            }
+        if let Some(i) = null_in_not_null(row, not_nulls) {
+            return Err(Error::Invalid(format!(
+                "null value in NOT NULL column '{}'",
+                schema.get(i).cloned().unwrap_or_default()
+            )));
         }
     }
     Ok(())

@@ -1852,19 +1852,14 @@ impl PlaidIndex {
         let nq_pad = n_query_tokens.next_multiple_of(8);
         reserve_elements::<f32>(&reserve, k.saturating_mul(nq_pad))?;
         let scores_cm = transpose_centroid_major(&scores, k, n_query_tokens, nq_pad);
-        reserve_elements::<(f32, u32)>(&reserve, candidates.len())?;
-        let doc_scores: Vec<(f32, u32)> = candidates
-            .iter()
-            .map(|&doc_id| {
-                let start = self.doc_offsets[doc_id as usize] as usize;
-                let len = self.doc_lens[doc_id as usize] as usize;
-                let ids = &self.centroid_ids[start..start + len];
-                (
-                    Self::approximate_score(ids, &scores_cm, n_query_tokens, nq_pad, None),
-                    doc_id,
-                )
-            })
-            .collect();
+        let doc_scores = self.doc_scores(
+            &candidates,
+            &scores_cm,
+            n_query_tokens,
+            nq_pad,
+            None,
+            &reserve,
+        )?;
 
         self.rerank(
             query,
@@ -1875,6 +1870,30 @@ impl PlaidIndex {
             doc_scores,
             &reserve,
         )
+    }
+
+    fn doc_scores(
+        &self,
+        candidates: &[u32],
+        scores: &[f32],
+        n_query_tokens: usize,
+        stride: usize,
+        map: Option<&[u32]>,
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<Vec<(f32, u32)>> {
+        reserve_elements::<(f32, u32)>(reserve, candidates.len())?;
+        Ok(candidates
+            .iter()
+            .map(|&doc_id| {
+                let start = self.doc_offsets[doc_id as usize] as usize;
+                let len = self.doc_lens[doc_id as usize] as usize;
+                let ids = &self.centroid_ids[start..start + len];
+                (
+                    Self::approximate_score(ids, scores, n_query_tokens, stride, map),
+                    doc_id,
+                )
+            })
+            .collect())
     }
 
     fn collect_candidates(
@@ -1978,25 +1997,14 @@ impl PlaidIndex {
                 }
             }
         }
-        reserve_elements::<(f32, u32)>(reserve, candidates.len())?;
-        let doc_scores: Vec<(f32, u32)> = candidates
-            .iter()
-            .map(|&doc_id| {
-                let start = self.doc_offsets[doc_id as usize] as usize;
-                let len = self.doc_lens[doc_id as usize] as usize;
-                let ids = &self.centroid_ids[start..start + len];
-                (
-                    Self::approximate_score(
-                        ids,
-                        &sparse,
-                        n_query_tokens,
-                        nq_pad,
-                        id_map.as_deref(),
-                    ),
-                    doc_id,
-                )
-            })
-            .collect();
+        let doc_scores = self.doc_scores(
+            &candidates,
+            &sparse,
+            n_query_tokens,
+            nq_pad,
+            id_map.as_deref(),
+            reserve,
+        )?;
         self.rerank(
             query,
             n_query_tokens,

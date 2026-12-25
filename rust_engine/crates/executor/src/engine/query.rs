@@ -920,7 +920,7 @@ impl Engine {
         // The reference rolls the transaction back on a failing DDL, and a
         // rollback spends no timestamp: reject before the DDL transaction is
         // opened.
-        if !if_exists && self.storage.catalog.get_table_by_name(name)?.is_none() {
+        if !if_exists && self.table_meta_lookup(name)?.is_none() {
             return Err(Error::Invalid(format!("table '{name}' does not exist")));
         }
         let drop_cmd = self.drop_table_command(name)?;
@@ -932,7 +932,7 @@ impl Engine {
                     table: name.to_string(),
                 },
                 || {
-                    let Some(meta) = self.storage.catalog.get_table_by_name(name)? else {
+                    let Some(meta) = self.table_meta_lookup(name)? else {
                         return Ok(None);
                     };
                     self.storage.catalog.drop_table_meta(name, Some(&meta))?;
@@ -1362,7 +1362,7 @@ impl Engine {
         else {
             return Ok(None);
         };
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let Some(meta) = self.table_meta_lookup(&table)? else {
             return Ok(None);
         };
         if !Self::select_types_supported(&meta, &needed, bounded) {
@@ -2354,7 +2354,7 @@ impl Engine {
         // `ON <table>`: the target must be a live table, whether or not the
         // index exists. This matches the reference, which reports
         // TABLE_NOT_EXIST before it honours `IF EXISTS`.
-        if self.storage.catalog.get_table_by_name(target)?.is_none() {
+        if self.table_meta_lookup(target)?.is_none() {
             return Err(Error::Invalid(format!("table '{target}' does not exist")));
         }
         let exists = self
@@ -2640,7 +2640,7 @@ impl Engine {
             .catalog
             .get_table_by_name(table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
+        if self.table_meta_lookup(new_name)?.is_some() {
             return Err(Error::Invalid(format!("table '{new_name}' already exists")));
         }
         let _ = meta;
@@ -2695,7 +2695,7 @@ impl Engine {
             move |_| rename_cmd,
         )
         .await?;
-        if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
+        if let Some(meta) = self.table_meta_lookup(new_name)? {
             self.register_table_ids(&meta);
         }
         Ok(QueryResult::values(vec![], Vec::new()))
@@ -3926,7 +3926,7 @@ impl Engine {
         {
             return Ok(());
         }
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(table) else {
             return Ok(());
         };
         let record = catalog::layout::index_record(

@@ -314,7 +314,7 @@ impl Engine {
     /// Where `table`'s persisted patch replay floor lives (next to its blocks).
     fn patch_floor_path(&self, table: &str) -> Result<Option<PathBuf>> {
         let qualified = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+        let Some(meta) = self.table_meta_lookup(&qualified)? else {
             return Ok(None);
         };
         let db_id = self.database_id_of(&qualified);
@@ -415,7 +415,7 @@ impl Engine {
     /// per-block revision files beside the blocks they rewrite.
     fn legacy_row_revisions_path(&self, table: &str) -> Result<Option<PathBuf>> {
         let qualified = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+        let Some(meta) = self.table_meta_lookup(&qualified)? else {
             return Ok(None);
         };
         let db_id = self.database_id_of(&qualified);

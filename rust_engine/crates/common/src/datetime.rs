@@ -160,64 +160,51 @@ pub fn date_to_ymd(date: DateT) -> (i32, i32, i32) {
     let (y, m, d) = civil_from_days(i64::from(date.value));
     (y as i32, m as i32, d as i32)
 }
-fn parse_date_year(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
-    let negative_year = bytes.get(*pos) == Some(&b'-');
-    if negative_year {
+fn parse_date_part(
+    bytes: &[u8],
+    pos: &mut usize,
+    max: i32,
+    allow_negative: bool,
+    require_separator: bool,
+) -> crate::Result<i32> {
+    let negative = allow_negative && bytes.get(*pos) == Some(&b'-');
+    if negative {
         *pos += 1;
     }
-    let mut year: i32 = 0;
+    let mut value = 0i32;
     let start = *pos;
     while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-        year = year * 10 + i32::from(bytes[*pos] - b'0');
+        value = value * 10 + i32::from(bytes[*pos] - b'0');
         *pos += 1;
-        if year > 9999 {
+        if value > max {
             return Err(invalid_date());
         }
     }
     if *pos == start {
         return Err(invalid_date());
     }
-    if negative_year {
-        year = -year;
+    if negative {
+        value = -value;
     }
-    if !matches!(bytes.get(*pos), Some(b'-') | Some(b'/')) {
-        return Err(invalid_date());
+    if require_separator {
+        if !matches!(bytes.get(*pos), Some(b'-') | Some(b'/')) {
+            return Err(invalid_date());
+        }
+        *pos += 1;
     }
-    *pos += 1;
-    Ok(year)
+    Ok(value)
+}
+
+fn parse_date_year(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
+    parse_date_part(bytes, pos, 9999, true, true)
 }
 
 fn parse_date_month(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
-    let mut month: i32 = 0;
-    let start = *pos;
-    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-        month = month * 10 + i32::from(bytes[*pos] - b'0');
-        *pos += 1;
-        if month > 12 {
-            return Err(invalid_date());
-        }
-    }
-    if *pos == start {
-        return Err(invalid_date());
-    }
-    if !matches!(bytes.get(*pos), Some(b'-') | Some(b'/')) {
-        return Err(invalid_date());
-    }
-    *pos += 1;
-    Ok(month)
+    parse_date_part(bytes, pos, 12, false, true)
 }
 
 fn parse_date_day(bytes: &[u8], pos: &mut usize) -> crate::Result<i32> {
-    let mut day: i32 = 0;
-    let start = *pos;
-    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-        day = day * 10 + i32::from(bytes[*pos] - b'0');
-        *pos += 1;
-    }
-    if *pos == start {
-        return Err(invalid_date());
-    }
-    Ok(day)
+    parse_date_part(bytes, pos, 31, false, false)
 }
 
 impl DateT {

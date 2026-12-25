@@ -4032,6 +4032,24 @@ macro_rules! store_table_index {
     }};
 }
 
+macro_rules! store_index_fn {
+    ($name:ident, $field:ident, $ty:ty) => {
+        impl crate::Engine {
+            fn $name(
+                &self,
+                tkey: &str,
+                index_id: u64,
+                shared: Arc<std::sync::RwLock<$ty>>,
+            ) -> Arc<std::sync::RwLock<$ty>> {
+                store_table_index!(self, tkey, $field, index_id, shared)
+            }
+        }
+    };
+}
+
+store_index_fn!(store_multivector_index, mv, MultiVectorIndex);
+store_index_fn!(store_sparse_index, sparse, SparseIndex);
+
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
     /// and survive a reopen only if a checkpoint ran after they committed.
@@ -5442,7 +5460,7 @@ impl Engine {
     /// The default of each column of `ids`, as a value the buffer can fill a
     /// row with: a column the row predates takes this.
     pub(crate) fn fill_values(&self, table: &str, ids: &[u64]) -> Vec<Value> {
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(table) else {
             return vec![Value::Null; ids.len()];
         };
         ids.iter()
@@ -6071,10 +6089,35 @@ impl Engine {
             >= 2
     }
 
-    pub(crate) fn table_meta(&self, table: &str) -> Result<catalog::TableMeta> {
+    /// Lookup through the catalog cache, preserving its error.
+    pub(crate) fn table_meta_lookup(&self, table: &str) -> Result<Option<catalog::TableMeta>> {
+        self.storage.catalog.get_table_by_name(table)
+    }
+
+    /// The catalog's chunk records for one index, by numeric key strings.
+    pub(crate) fn read_index_chunks_of(
+        &self,
+        db_id: &str,
+        table_id: &str,
+        index_id: &str,
+    ) -> Result<Vec<catalog::layout::SegmentIndex>> {
+        catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            db_id,
+            table_id,
+            index_id,
+        )
+    }
+
+    /// The qualified name's catalog index records.
+    pub(crate) fn table_indexes(&self, table: &str) -> Result<Vec<catalog::IndexMeta>> {
         self.storage
             .catalog
-            .get_table_by_name(table)?
+            .indexes_of_table(&self.qualified_table(table))
+    }
+
+    pub(crate) fn table_meta(&self, table: &str) -> Result<catalog::TableMeta> {
+        self.table_meta_lookup(table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))
     }
 
@@ -8444,7 +8487,7 @@ impl Engine {
     /// the buffered `Value` fast path must not answer for it and the read goes
     /// through the block decoder instead.
     pub(crate) fn wide_text_columns(&self, table: &str) -> bool {
-        match self.storage.catalog.get_table_by_name(table) {
+        match self.table_meta_lookup(table) {
             Ok(Some(meta)) => meta.types.iter().any(|t| {
                 let t = t.trim().to_ascii_uppercase();
                 t.starts_with("MULTIVECTOR") || t.starts_with("TENSOR") || t.starts_with("SPARSE")
@@ -9049,9 +9092,7 @@ impl Engine {
     }
 
     fn index_id_by_kind(&self, table: &str, column: &str, kind: &str) -> Option<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .ok()?
             .into_iter()
             .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case(kind))
@@ -10093,7 +10134,7 @@ impl Engine {
         index_id: u64,
     ) -> Option<std::path::PathBuf> {
         let qualified = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&qualified).ok()??;
+        let meta = self.table_meta_lookup(&qualified).ok()??;
         Some(self.blocks_root().join(format!(
             "db_{}/tbl_{}/idx_{index_id}",
             self.database_id_of(&qualified),
@@ -10112,16 +10153,15 @@ impl Engine {
         // (`im.table` is the bare name for an index created without a database,
         // the qualified one for the mirror), so both are tried.
         let qualified = self.qualified_table(table);
-        let mut meta = self.storage.catalog.get_table_by_name(&qualified)?;
+        let mut meta = self.table_meta_lookup(&qualified)?;
         if meta.is_none() && qualified != table {
-            meta = self.storage.catalog.get_table_by_name(table)?;
+            meta = self.table_meta_lookup(table)?;
         }
         let Some(meta) = meta else {
             return Ok(Vec::new());
         };
         let db_id = self.database_id_of(&qualified);
-        let layers = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
+        let layers = self.read_index_chunks_of(
             &db_id.to_string(),
             &meta.id.to_string(),
             &index_id.to_string(),
@@ -10360,15 +10400,6 @@ impl Engine {
         }
         self.load_smve_chunk_index(table, index_id, index_name, dir, dims, ci, reserved)
             .await
-    }
-
-    fn store_multivector_index(
-        &self,
-        tkey: &str,
-        index_id: u64,
-        shared: Arc<std::sync::RwLock<MultiVectorIndex>>,
-    ) -> Arc<std::sync::RwLock<MultiVectorIndex>> {
-        store_table_index!(self, tkey, mv, index_id, shared)
     }
 
     fn new_multivector_index(
@@ -10694,7 +10725,7 @@ impl Engine {
 
     fn sweep_legacy_multivector_files(&self, table: &str, index_id: u64, dir: &std::path::Path) {
         let mut roots = vec![dir.to_path_buf()];
-        if let Some(meta) = self.storage.catalog.get_table_by_name(table).ok().flatten() {
+        if let Some(meta) = self.table_meta_lookup(table).ok().flatten() {
             roots.push(self.blocks_root().join(format!(
                 "db_{}/tbl_{}/idx_{index_id}",
                 self.database_id_of(table),
@@ -11068,26 +11099,25 @@ impl Engine {
         // `a OR b`: both sides must have an exact answer, and the disjunct is
         // their union. One side without one means no answer at all - a union
         // that dropped a side would lose rows.
-        if let Expr::Or(a, b) = expr {
+        let sides = match expr {
+            Expr::Or(a, b) => Some((&**a, &**b, true)),
+            // `a AND b` inside a disjunct (`ft(x) AND y` as one side of an
+            // `OR`): both sides must be exact and the result is their
+            // intersection, the `AND` shape the top level uses.
+            Expr::And(a, b) => Some((&**a, &**b, false)),
+            _ => None,
+        };
+        if let Some((a, b, union)) = sides {
             let (left, right) = (
                 self.disjunct_rows(table, a).await?,
                 self.disjunct_rows(table, b).await?,
             );
             return Ok(match (left, right) {
-                (Some(left), Some(right)) => Some(left.union(&right).copied().collect()),
-                _ => None,
-            });
-        }
-        // `a AND b` inside a disjunct (`ft(x) AND y` as one side of an `OR`):
-        // the full-text part is exact and the other part is a column predicate,
-        // so it is their intersection - the `AND` shape the top level uses.
-        if let Expr::And(a, b) = expr {
-            let (left, right) = (
-                self.disjunct_rows(table, a).await?,
-                self.disjunct_rows(table, b).await?,
-            );
-            return Ok(match (left, right) {
-                (Some(left), Some(right)) => Some(left.intersection(&right).copied().collect()),
+                (Some(left), Some(right)) => Some(if union {
+                    left.union(&right).copied().collect()
+                } else {
+                    left.intersection(&right).copied().collect()
+                }),
                 _ => None,
             });
         }
@@ -11735,9 +11765,7 @@ impl Engine {
     /// disambiguates.
     #[cfg(test)]
     pub(crate) fn test_index_id(&self, table: &str, column: &str, kind: &str) -> u64 {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case(kind))
@@ -11747,9 +11775,7 @@ impl Engine {
 
     /// Every multi-vector index id on `column`.
     fn multivector_index_ids(&self, table: &str, column: &str) -> Vec<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .filter(|im| {
@@ -11800,8 +11826,7 @@ impl Engine {
                 .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id)),
         );
         let mut next = 0u32;
-        let Ok(layers) = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
+        let Ok(layers) = self.read_index_chunks_of(
             &db_id.to_string(),
             &meta.id.to_string(),
             &index_id.to_string(),
@@ -11964,12 +11989,7 @@ impl Engine {
         if let (Ok(db), Ok(id)) = (db_id.parse(), table_id.parse()) {
             dropped.extend(self.deferred_import_segments(db, id));
         }
-        if let Ok(layers) = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id,
-            &table_id,
-            &index_id.to_string(),
-        ) {
+        if let Ok(layers) = self.read_index_chunks_of(&db_id, &table_id, &index_id.to_string()) {
             for (segment, chunk_id, path) in self.catalog_index_files(table, index_id) {
                 let Some(info) =
                     layers
@@ -12051,15 +12071,6 @@ impl Engine {
             index.insert(seq as u64, entries);
         }
         Ok(scanned)
-    }
-
-    fn store_sparse_index(
-        &self,
-        tkey: &str,
-        index_id: u64,
-        shared: Arc<std::sync::RwLock<SparseIndex>>,
-    ) -> Arc<std::sync::RwLock<SparseIndex>> {
-        store_table_index!(self, tkey, sparse, index_id, shared)
     }
 
     /// Tombstoned sequence ids of a table; index hits are validated against it.
@@ -12437,21 +12448,8 @@ impl Engine {
 
     pub fn segment_row_counts(&self, table: &str) -> Vec<(u32, u64)> {
         let key = self.table_key(table);
-        let tracked: Vec<(u32, u64)> = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .map(|e| {
-                e.segments
-                    .values()
-                    .map(|s| (s.id, u64::from(s.rows)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let tracked = self.tracked_segment_rows(table);
         if !tracked.is_empty() {
-            let mut tracked = tracked;
-            tracked.sort_unstable();
             return tracked;
         }
         // No allocator history (a directory loaded from disk): derive the
@@ -12516,16 +12514,9 @@ impl Engine {
     /// Every file under the table's C++ data directory
     /// (C++ `NewTxn::GetTableFilePaths`).
     pub fn table_files(&self, table: &str) -> Vec<PathBuf> {
-        let table = self.table_key(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return Vec::new();
-        };
-        let dir = self.blocks_root().join(format!(
-            "db_{}/tbl_{}",
-            self.database_id_of(&table),
-            meta.id
-        ));
-        files_under(&dir)
+        self.table_mirror(table)
+            .map(|(_, _, dir)| files_under(&dir))
+            .unwrap_or_default()
     }
 
     /// C++ `NewTxn::GetColumnFilePaths`: the block-mirror files that belong to
@@ -12533,8 +12524,7 @@ impl Engine {
     /// these per-column files inside the table's mirror directory; a column
     /// dropped after a checkpoint leaves them behind for cleanup to reclaim.
     pub fn column_files(&self, table: &str, column: &str) -> Vec<PathBuf> {
-        let table = self.table_key(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Some((_table, meta, dir)) = self.table_mirror(table) else {
             return Vec::new();
         };
         let Some(idx) = meta.columns.iter().position(|c| c == column) else {
@@ -12545,11 +12535,6 @@ impl Engine {
         };
         let file_name = format!("{column_id}.col");
         let outline_name = format!("col_{column_id}_out");
-        let dir = self.blocks_root().join(format!(
-            "db_{}/tbl_{}",
-            self.database_id_of(&table),
-            meta.id
-        ));
         files_under(&dir)
             .into_iter()
             .filter(|p| {
@@ -12652,9 +12637,7 @@ impl Engine {
             // lookup returns this very table.
             let qualified = databases.iter().find_map(|db| {
                 let candidate = format!("{db}.{}", meta.name);
-                self.storage
-                    .catalog
-                    .get_table_by_name(&candidate)
+                self.table_meta_lookup(&candidate)
                     .ok()
                     .flatten()
                     .filter(|found| found.id == meta.id)
@@ -16868,7 +16851,7 @@ impl Engine {
         } else {
             format!("{db}.{}", table.to_ascii_lowercase())
         };
-        matches!(self.storage.catalog.get_table_by_name(&name), Ok(Some(_)))
+        matches!(self.table_meta_lookup(&name), Ok(Some(_)))
     }
 
     /// Number of live (non-deleted) rows in `table`.
@@ -16931,7 +16914,7 @@ impl Engine {
     /// all, so its rows keep the journal as their home - the only tables that
     /// still write `row:` keys.
     pub(crate) fn has_block_layout(&self, table: &str) -> bool {
-        match self.storage.catalog.get_table_by_name(table) {
+        match self.table_meta_lookup(table) {
             Ok(Some(meta)) => meta
                 .types
                 .iter()

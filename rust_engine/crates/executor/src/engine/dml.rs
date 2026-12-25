@@ -225,6 +225,42 @@ struct PreparedInsert {
     uses_text_wal: bool,
 }
 
+trait BatchIndexUpdate {
+    fn remove_and_note(&mut self, seq: u64);
+    fn insert_text(&mut self, seq: u64, text: &str, dims: usize);
+}
+
+impl BatchIndexUpdate for MultiVectorIndex {
+    fn remove_and_note(&mut self, seq: u64) {
+        self.remove(seq);
+        self.note_row();
+    }
+
+    fn insert_text(&mut self, seq: u64, text: &str, dims: usize) {
+        if let Some(doc) = parse_multivector_doc(text, dims) {
+            self.insert(seq, doc);
+        }
+    }
+}
+
+impl BatchIndexUpdate for SparseIndex {
+    fn remove_and_note(&mut self, seq: u64) {
+        self.remove(seq);
+        self.note_row();
+    }
+
+    fn insert_text(&mut self, seq: u64, text: &str, _dims: usize) {
+        if text.trim().eq_ignore_ascii_case("null") {
+            return;
+        }
+        let entries: Vec<(i32, f32)> = parse_sparse_str(text)
+            .into_iter()
+            .map(|(i, x)| (i as i32, x as f32))
+            .collect();
+        self.insert(seq, entries);
+    }
+}
+
 impl Engine {
     /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
@@ -790,13 +826,11 @@ impl Engine {
         }
         let aligned = align_insert_rows(&meta.columns, &meta.defaults, columns, rows);
         for (at, row) in aligned.iter().enumerate() {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        meta.columns.get(i).cloned().unwrap_or_default()
-                    )));
-                }
+            if let Some(i) = crate::engine::state::null_in_not_null(row, &meta.not_nulls) {
+                return Err(Error::Invalid(format!(
+                    "null value in NOT NULL column '{}'",
+                    meta.columns.get(i).cloned().unwrap_or_default()
+                )));
             }
             for (i, cell) in row.iter().enumerate() {
                 if let Some(t) = meta.types.get(i) {
@@ -1281,13 +1315,11 @@ impl Engine {
         }
         // enforce NOT NULL
         for row in &rows {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        schema.get(i).cloned().unwrap_or_default()
-                    )));
-                }
+            if let Some(i) = crate::engine::state::null_in_not_null(row, &meta.not_nulls) {
+                return Err(Error::Invalid(format!(
+                    "null value in NOT NULL column '{}'",
+                    schema.get(i).cloned().unwrap_or_default()
+                )));
             }
         }
         if rows.is_empty() {
@@ -1928,7 +1960,7 @@ impl Engine {
         if changed.is_empty() {
             return None;
         }
-        let meta = self.storage.catalog.get_table_by_name(table).ok()??;
+        let meta = self.table_meta_lookup(table).ok()??;
         // A functional / expression index names no real column and can read
         // any column, so the table opts out.
         let indexes = self.storage.catalog.indexes_of_table(table).ok()?;
@@ -2682,9 +2714,7 @@ impl Engine {
     /// The in-memory registries are keyed by index id, so a hook that walks one
     /// needs the column each id was built on to find its cell.
     pub(crate) fn index_column_map(&self, table: &str) -> std::collections::HashMap<u64, String> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .map(|im| (im.id, im.column))
@@ -2780,6 +2810,64 @@ impl Engine {
         }
     }
 
+    fn cached_indexes<I: Send + Sync>(
+        &self,
+        table: &str,
+        pick: impl FnOnce(&crate::engine::state::TableEntry) -> Vec<(u64, Arc<std::sync::RwLock<I>>)>,
+    ) -> Vec<(u64, String, Arc<std::sync::RwLock<I>>)> {
+        let tkey = self.table_key(table);
+        let chosen = {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return Vec::new();
+            };
+            pick(entry)
+        };
+        if chosen.is_empty() {
+            return Vec::new();
+        }
+        let by_id = self.index_column_map(table);
+        chosen
+            .into_iter()
+            .filter_map(|(id, shared)| Some((id, by_id.get(&id)?.clone(), shared)))
+            .collect()
+    }
+
+    fn update_cached_rows<I: BatchIndexUpdate>(
+        &self,
+        table: &str,
+        indexes: Vec<(u64, String, Arc<std::sync::RwLock<I>>)>,
+        rows: &[(usize, &[String])],
+        schema: &[String],
+        types: Option<&[String]>,
+    ) {
+        for (index_id, column, shared) in indexes {
+            let Some(ci) = schema.iter().position(|c| c == &column) else {
+                continue;
+            };
+            let dims = match types {
+                Some(types) => {
+                    let Some(dims) = types.get(ci).and_then(|t| type_dim(t)) else {
+                        continue;
+                    };
+                    if dims == 0 {
+                        continue;
+                    }
+                    dims
+                }
+                None => 0,
+            };
+            let mut index = shared.write().unwrap();
+            for (seq, cells) in rows {
+                index.remove_and_note(*seq as u64);
+                let Some(text) = cells.get(ci) else { continue };
+                index.insert_text(*seq as u64, text, dims);
+            }
+            drop(index);
+            self.note_unsealed(table, index_id, rows.len() as u64);
+        }
+    }
+
     pub(crate) fn update_multivector_indexes_batch(
         &self,
         table: &str,
@@ -2789,56 +2877,16 @@ impl Engine {
         if rows.is_empty() {
             return;
         }
-        let tkey = self.table_key(table);
-        let indexes: Vec<(u64, String, Arc<std::sync::RwLock<MultiVectorIndex>>)> = {
-            let tables = self.tables.lock().unwrap();
-            let Some(e) = tables.get(&tkey) else {
-                return;
-            };
-            if e.mv.is_empty() {
-                return;
-            }
-            drop(tables);
-            let by_id = self.index_column_map(table);
-            self.tables
-                .lock()
-                .unwrap()
-                .get(&tkey)
-                .map(|e| {
-                    e.mv.iter()
-                        .filter_map(|(id, v)| Some((*id, by_id.get(id)?.clone(), v.clone())))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let indexes = self.cached_indexes(table, |e| {
+            e.mv.iter().map(|(id, v)| (*id, Arc::clone(v))).collect()
+        });
         if indexes.is_empty() {
             return;
         }
         let Ok(types) = self.column_types(table) else {
             return;
         };
-        for (index_id, column, shared) in indexes {
-            let Some(ci) = schema.iter().position(|c| c == &column) else {
-                continue;
-            };
-            let Some(dims) = types.get(ci).and_then(|t| type_dim(t)) else {
-                continue;
-            };
-            if dims == 0 {
-                continue;
-            }
-            let mut index = shared.write().unwrap();
-            for (seq, cells) in rows {
-                index.remove(*seq as u64);
-                index.note_row();
-                let Some(text) = cells.get(ci) else { continue };
-                if let Some(doc) = parse_multivector_doc(text, dims) {
-                    index.insert(*seq as u64, doc);
-                }
-            }
-            drop(index);
-            self.note_unsealed(table, index_id, rows.len() as u64);
-        }
+        self.update_cached_rows(table, indexes, rows, schema, Some(&types));
     }
 
     pub(crate) fn update_sparse_indexes_batch(
@@ -2850,53 +2898,16 @@ impl Engine {
         if rows.is_empty() {
             return;
         }
-        let tkey = self.table_key(table);
-        let indexes: Vec<(u64, String, Arc<std::sync::RwLock<SparseIndex>>)> = {
-            let tables = self.tables.lock().unwrap();
-            let Some(e) = tables.get(&tkey) else {
-                return;
-            };
-            if e.sparse.is_empty() {
-                return;
-            }
-            drop(tables);
-            let by_id = self.index_column_map(table);
-            self.tables
-                .lock()
-                .unwrap()
-                .get(&tkey)
-                .map(|e| {
-                    e.sparse
-                        .iter()
-                        .filter_map(|(id, v)| Some((*id, by_id.get(id)?.clone(), v.clone())))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let indexes = self.cached_indexes(table, |e| {
+            e.sparse
+                .iter()
+                .map(|(id, v)| (*id, Arc::clone(v)))
+                .collect()
+        });
         if indexes.is_empty() {
             return;
         }
-        for (index_id, column, shared) in indexes {
-            let Some(ci) = schema.iter().position(|c| c == &column) else {
-                continue;
-            };
-            let mut index = shared.write().unwrap();
-            for (seq, cells) in rows {
-                index.remove(*seq as u64);
-                index.note_row();
-                let Some(text) = cells.get(ci) else { continue };
-                if text.trim().eq_ignore_ascii_case("null") {
-                    continue;
-                }
-                let entries: Vec<(i32, f32)> = parse_sparse_str(text)
-                    .into_iter()
-                    .map(|(i, x)| (i as i32, x as f32))
-                    .collect();
-                index.insert(*seq as u64, entries);
-            }
-            drop(index);
-            self.note_unsealed(table, index_id, rows.len() as u64);
-        }
+        self.update_cached_rows(table, indexes, rows, schema, None);
     }
 
     /// Documents tokenised per chunk while a batch is indexed. Bounded so a

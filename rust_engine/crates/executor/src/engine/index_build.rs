@@ -480,7 +480,7 @@ impl Engine {
         facts: Option<&mut SecondaryFactsCache>,
     ) -> Result<()> {
         let table = self.qualified_table(&im.table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let Some(meta) = self.table_meta_lookup(&table)? else {
             return Ok(());
         };
         let column = function.map_or(&im.column, |f| &f.base);
@@ -503,12 +503,7 @@ impl Engine {
         let dir = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{table_id}/idx_{}", im.id));
-        let chunks = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id,
-            &table_id,
-            &im.id.to_string(),
-        )?;
+        let chunks = self.read_index_chunks_of(&db_id, &table_id, &im.id.to_string())?;
         let mut disk = Vec::new();
         let mut low = Vec::new();
         let mut chunk_meta = Vec::new();
@@ -888,9 +883,7 @@ impl Engine {
 
     /// The catalog id of the index called `index_name` on `table`.
     fn index_id_named(&self, table: &str, index_name: &str) -> Option<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .ok()?
             .into_iter()
             .find(|im| im.name == index_name)
@@ -979,7 +972,7 @@ impl Engine {
             let index_started = std::time::Instant::now();
             let kind = meta.index_type.trim();
             let table = self.qualified_table(&meta.table);
-            let Some(table_meta) = self.storage.catalog.get_table_by_name(&table)? else {
+            let Some(table_meta) = self.table_meta_lookup(&table)? else {
                 continue;
             };
             let Some(ci) = table_meta.columns.iter().position(|c| c == &meta.column) else {
@@ -1580,7 +1573,7 @@ impl Engine {
     // These readers build a table-wide index. Publishing a partially populated
     // reader would make an indexed predicate silently omit the skipped segment.
     fn can_recover_whole_index(&self, index: &IndexMeta) -> Result<bool> {
-        let Some(table) = self.storage.catalog.get_table_by_name(&index.table)? else {
+        let Some(table) = self.table_meta_lookup(&index.table)? else {
             return Ok(false);
         };
         Ok(self
@@ -1697,7 +1690,7 @@ impl Engine {
         chunks: Vec<catalog::layout::SegmentIndex>,
     ) -> Vec<catalog::layout::SegmentIndex> {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return chunks;
         };
         let root = self.blocks_root().join(format!(
@@ -2330,15 +2323,15 @@ impl Engine {
         if self.spann_dims_of(&table, &meta.column) == 0 {
             return None;
         }
-        let table_meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let table_meta = self.table_meta_lookup(&table).ok()??;
         let db_id = self.database_id_of(&table);
-        let layers = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id.to_string(),
-            &table_meta.id.to_string(),
-            &meta.id.to_string(),
-        )
-        .ok()?;
+        let layers = self
+            .read_index_chunks_of(
+                &db_id.to_string(),
+                &table_meta.id.to_string(),
+                &meta.id.to_string(),
+            )
+            .ok()?;
         let extents: std::collections::HashMap<u32, u64> = self
             .spann_probe_segment_extents(&table)
             .into_iter()
@@ -2840,18 +2833,13 @@ impl Engine {
                     .is_ok_and(|index| !index.unrecorded.is_empty())
             });
         }
-        let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(table) else {
+        let Ok(Some(table_meta)) = self.table_meta_lookup(table) else {
             return false;
         };
         let db_id = self.database_id_of(table).to_string();
         let table_id = table_meta.id.to_string();
         let index_id = meta.id.to_string();
-        let Ok(records) = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id,
-            &table_id,
-            &index_id,
-        ) else {
+        let Ok(records) = self.read_index_chunks_of(&db_id, &table_id, &index_id) else {
             return false;
         };
         let recorded: usize = records.iter().map(|(_, chunks)| chunks.len()).sum();
@@ -2931,18 +2919,13 @@ impl Engine {
         {
             return false;
         }
-        let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(table) else {
+        let Ok(Some(table_meta)) = self.table_meta_lookup(table) else {
             return false;
         };
         let db_id = self.database_id_of(table).to_string();
         let table_id = table_meta.id.to_string();
         let index_id = meta.id.to_string();
-        let Ok(records) = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id,
-            &table_id,
-            &index_id,
-        ) else {
+        let Ok(records) = self.read_index_chunks_of(&db_id, &table_id, &index_id) else {
             return false;
         };
         let mut covered: std::collections::BTreeMap<u32, u64> = Default::default();
@@ -3161,7 +3144,7 @@ impl Engine {
                 self.seal_index_tail(&seal_table, &seal_index, None, None, true),
             )
             .await?;
-            if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
+            if let Some(meta) = self.table_meta_lookup(&table)? {
                 self.publish_index_chunks(&table, meta.id, (index, ts))
                     .await?;
             }
@@ -3272,7 +3255,7 @@ impl Engine {
     /// would leave a `drop|idx_chunk` marker the reference never has.
     fn dump_index_commands_for(&self, table: &str, index: &str) -> Result<Vec<storage::WalCmd>> {
         let table = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let Some(meta) = self.table_meta_lookup(&table)? else {
             return Ok(Vec::new());
         };
         let index_id = self.index_position(&table, index)?;
@@ -3281,12 +3264,9 @@ impl Engine {
         let (db_name, table_name) = split_table_name(&table);
         let table_key = self.table_key(&table);
         let mut out = Vec::new();
-        for (segment, chunks) in catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &db_id,
-            &table_id,
-            &index_id.to_string(),
-        )? {
+        for (segment, chunks) in
+            self.read_index_chunks_of(&db_id, &table_id, &index_id.to_string())?
+        {
             if chunks.is_empty() {
                 continue;
             }
@@ -3392,7 +3372,7 @@ impl Engine {
     /// index (it falls back to the exact scan).
     pub(crate) async fn populate_import_indexes(&self, table: &str, segments: &[u32], ts: u64) {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return;
         };
         let Ok(indexes) = self.storage.catalog.indexes_of_table(&qualified) else {
@@ -3420,9 +3400,8 @@ impl Engine {
                 // the records of the earlier ones keep the ts of the transaction
                 // that wrote them; stamping the whole family made every chunk of
                 // the table claim the newest import's ts.
-                let before: std::collections::HashSet<(u32, u64)> =
-                    catalog::layout::read_index_chunks(
-                        self.storage.catalog.store().as_ref(),
+                let before: std::collections::HashSet<(u32, u64)> = self
+                    .read_index_chunks_of(
                         &self.database_id_of(&qualified).to_string(),
                         &meta.id.to_string(),
                         &im.id.to_string(),
@@ -3914,15 +3893,7 @@ impl Engine {
 
     /// Every full-text index id on `column`.
     fn fulltext_index_ids(&self, table: &str, column: &str) -> Vec<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|im| im.column == column && im.index_type.eq_ignore_ascii_case("FULLTEXT"))
-            .map(|im| im.id)
-            .filter(|id| *id > 0)
-            .collect()
+        self.index_ids_on_column_of_kind(table, column, &["FULLTEXT"])
     }
 
     /// [`Self::record_sealed_text_chunks`] for one specific index.
@@ -3952,7 +3923,7 @@ impl Engine {
             return;
         }
         let qualified = self.qualified_table(table);
-        let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(table_meta)) = self.table_meta_lookup(&qualified) else {
             return;
         };
         let set = catalog::layout::SegmentSet {
@@ -3971,18 +3942,14 @@ impl Engine {
         // short one document passes the guard and `MATCH` answers short for good,
         // with nothing on disk looking wrong. `republish_text_chunks` already
         // resolves a name to its existing id for the same reason.
-        let recorded: std::collections::HashSet<String> = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &set.db_id,
-            &set.table_id,
-            &index_id.to_string(),
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|(_, chunks)| chunks)
-        .filter(|(_, info)| !info.base_name.is_empty())
-        .map(|(_, info)| info.base_name)
-        .collect();
+        let recorded: std::collections::HashSet<String> = self
+            .read_index_chunks_of(&set.db_id, &set.table_id, &index_id.to_string())
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(_, chunks)| chunks)
+            .filter(|(_, info)| !info.base_name.is_empty())
+            .map(|(_, info)| info.base_name)
+            .collect();
         // The `TextIndex` *is* this index's `MemIndex` (the registry is keyed
         // by index id), so its queue holds exactly the chunks it sealed - no
         // second index's records are written, and no files are copied into
@@ -4076,7 +4043,7 @@ impl Engine {
         index_id: u64,
     ) -> Vec<(u32, u64, std::path::PathBuf)> {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return Vec::new();
         };
         self.catalog_index_files_at(self.database_id_of(&qualified), meta.id, index_id)
@@ -4117,8 +4084,7 @@ impl Engine {
         table_id: u64,
         index_id: u64,
     ) -> Result<Vec<(u32, u64, std::path::PathBuf)>> {
-        let layers = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
+        let layers = self.read_index_chunks_of(
             &db_id.to_string(),
             &table_id.to_string(),
             &index_id.to_string(),
@@ -5198,7 +5164,7 @@ impl Engine {
         else {
             return Ok(false);
         };
-        let Some(meta) = self.storage.catalog.get_table_by_name(table)? else {
+        let Some(meta) = self.table_meta_lookup(table)? else {
             return Ok(false);
         };
         let spans = self.recovery_prefixes(&index, &meta, false)?;
@@ -5677,7 +5643,7 @@ impl Engine {
         index_id: u64,
     ) -> Result<Option<std::path::PathBuf>> {
         let qualified = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+        let Some(meta) = self.table_meta_lookup(&qualified)? else {
             return Ok(None);
         };
         let db_id = self.database_id_of(&qualified);
@@ -6578,7 +6544,7 @@ impl Engine {
             ColumnKind, FunctionalIndexInfo, IndexCatalog, SecondaryIndexInfo,
         };
         let key = self.table_key(table);
-        let meta = self.storage.catalog.get_table_by_name(&key).ok().flatten();
+        let meta = self.table_meta_lookup(&key).ok().flatten();
         let kinds: Vec<ColumnKind> = columns
             .iter()
             .map(|column| {
@@ -7050,9 +7016,7 @@ impl Engine {
         kind: storage::wal::index_def::IndexType,
     ) -> Option<u64> {
         let wanted = crate::wal_bridge::index_type_text(kind);
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case(wanted))
@@ -7183,17 +7147,29 @@ impl Engine {
         })
     }
 
+    /// The qualified key, catalog metadata and mirror directory of a table.
+    pub(crate) fn table_mirror(
+        &self,
+        table: &str,
+    ) -> Option<(String, catalog::TableMeta, PathBuf)> {
+        let table = self.table_key(table);
+        let meta = self.table_meta_lookup(&table).ok().flatten()?;
+        let dir = self.blocks_root().join(format!(
+            "db_{}/tbl_{}",
+            self.database_id_of(&table),
+            meta.id
+        ));
+        Some((table, meta, dir))
+    }
+
     /// Every file under an index's C++ mirror directory
     /// (C++ `NewTxn::GetTableIndexFilePaths`).
     pub fn index_files(&self, table: &str, index: &str) -> Vec<PathBuf> {
-        let table = self.table_key(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+        let Some((table, _meta, dir)) = self.table_mirror(table) else {
             return Vec::new();
         };
         let index_id = self
-            .storage
-            .catalog
-            .indexes_of_table(&table)
+            .table_indexes(&table)
             .unwrap_or_default()
             .into_iter()
             .find(|im| im.name == index)
@@ -7201,12 +7177,7 @@ impl Engine {
         let Some(index_id) = index_id else {
             return Vec::new();
         };
-        let dir = self.blocks_root().join(format!(
-            "db_{}/tbl_{}/idx_{index_id}",
-            self.database_id_of(&table),
-            meta.id
-        ));
-        files_under(&dir)
+        files_under(&dir.join(format!("idx_{index_id}")))
     }
 
     /// The tokeniser delimiters implied by a column's full-text analyzer:

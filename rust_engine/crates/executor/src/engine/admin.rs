@@ -248,7 +248,7 @@ impl Engine {
     /// merged chunk after the first source's id and hand that id out twice.
     pub(crate) async fn republish_text_chunks(&self, table: &str, index_id: u64, column: &str) {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return;
         };
         if crate::engine::text_index::ft_trace_enabled(&qualified) {
@@ -304,7 +304,7 @@ impl Engine {
         held: &[(u32, String, u64, u64, u64)],
     ) {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return;
         };
         let set = catalog::layout::SegmentSet {
@@ -312,13 +312,9 @@ impl Engine {
             table_id: meta.id.to_string(),
             segments: Vec::new(),
         };
-        let existing = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &set.db_id,
-            &set.table_id,
-            &index_id.to_string(),
-        )
-        .unwrap_or_default();
+        let existing = self
+            .read_index_chunks_of(&set.db_id, &set.table_id, &index_id.to_string())
+            .unwrap_or_default();
         // The ids each surviving `base_name` already owns; only a chunk no
         // record names (the merged one) takes a fresh id from the counter.
         //
@@ -563,7 +559,7 @@ impl Engine {
             // transaction. A BMP chunk is written by the mirror (its `.bmp`
             // spill is merged into one `chunk_N.idx` per segment), so this is
             // where its file and record appear together.
-            if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
+            if let Ok(Some(meta)) = self.table_meta_lookup(table) {
                 for im in indexes {
                     if crate::is_secondary_kind(&im.index_type)
                         || im.index_type.eq_ignore_ascii_case("FULLTEXT")
@@ -599,7 +595,7 @@ impl Engine {
     /// to the exact scan.
     async fn rebuild_compacted_spann(&self, table: &str, ts: u64) {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return;
         };
         let Ok(indexes) = self.storage.catalog.indexes_of_table(&qualified) else {
@@ -635,7 +631,7 @@ impl Engine {
         sources: &[u32],
     ) {
         let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
             return;
         };
         let set = catalog::layout::SegmentSet {
@@ -643,12 +639,9 @@ impl Engine {
             table_id: meta.id.to_string(),
             segments: Vec::new(),
         };
-        let Ok(existing) = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &set.db_id,
-            &set.table_id,
-            &index_id.to_string(),
-        ) else {
+        let Ok(existing) =
+            self.read_index_chunks_of(&set.db_id, &set.table_id, &index_id.to_string())
+        else {
             return;
         };
         for (segment, chunks) in existing {
@@ -1234,7 +1227,7 @@ impl Engine {
             if !im.index_type.eq_ignore_ascii_case("SPANN") {
                 continue;
             }
-            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&im.table) else {
+            let Ok(Some(meta)) = self.table_meta_lookup(&im.table) else {
                 continue;
             };
             let _ = self
@@ -1343,7 +1336,7 @@ impl Engine {
             if !im.index_type.eq_ignore_ascii_case("SPANN") {
                 continue;
             }
-            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&im.table) else {
+            let Ok(Some(meta)) = self.table_meta_lookup(&im.table) else {
                 continue;
             };
             let prefixes = self.recovery_prefixes(&im, &meta, false)?;
@@ -1802,7 +1795,7 @@ impl Engine {
             .await?
         {
             Some(layout) => layout.as_ref().map(catalog::layout::table_meta_of),
-            None => self.storage.catalog.get_table_by_name(table)?,
+            None => self.table_meta_lookup(table)?,
         };
         meta.ok_or_else(|| Error::NotFound(format!("table '{table}'")))
     }

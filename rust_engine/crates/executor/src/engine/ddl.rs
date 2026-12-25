@@ -44,7 +44,7 @@ impl Engine {
         // and whether the name is already taken. Inside a capture each
         // `get_table_by_name` re-reads the store (the cache is bypassed by
         // design there), so the second one was a repeated catalog read.
-        let existing = self.storage.catalog.get_table_by_name(name)?;
+        let existing = self.table_meta_lookup(name)?;
         if existing.is_none() {
             self.clear_orphan_rows(name)?;
         }
@@ -411,9 +411,7 @@ impl Engine {
     /// ids here. A caller that owns one kind's registry must use
     /// [`Self::index_ids_on_column_of_kind`] instead.
     pub(crate) fn index_ids_on_column(&self, table: &str, column: &str) -> Vec<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .filter(|im| im.column == column)
@@ -434,9 +432,7 @@ impl Engine {
         column: &str,
         kinds: &[&str],
     ) -> Vec<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .filter(|im| {

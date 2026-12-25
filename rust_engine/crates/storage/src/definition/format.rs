@@ -447,6 +447,22 @@ pub struct BlockVersionFile {
 }
 
 impl BlockVersionFile {
+    /// Row count stored in the final `created` entry.
+    pub fn row_count(&self) -> usize {
+        self.created
+            .last()
+            .map(|c| c.cumulative_row_count as usize)
+            .unwrap_or(0)
+    }
+
+    /// [`Self::row_count`] with a negative counter clamped to zero.
+    pub fn row_count_clamped(&self) -> usize {
+        self.created
+            .last()
+            .map(|c| c.cumulative_row_count.max(0) as usize)
+            .unwrap_or(0)
+    }
+
     /// Builds the file from `(create_ts, batch_rows)` pairs and the capacity the
     /// block was created with (the C++ `deleted_` array is always that long).
     pub fn new(batches: &[(TxnTimeStamp, u32)], capacity: usize) -> Self {

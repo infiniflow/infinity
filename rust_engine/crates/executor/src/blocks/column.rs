@@ -674,27 +674,12 @@ pub(crate) fn decode_value_shaped(
 }
 
 fn decode_embedding_value(dim: usize, elem: i32, body: &[u8], row: usize) -> Option<String> {
-    if elem == 0 {
-        // BIT: emit the comma-separated form the engine's SQL accepts
-        // (its *display* form is the bit string `[10110001]`, which
-        // `encode_value` also accepts). Bit `j` at byte `j/8`, bit `j%8`.
-        let at = row * embedding_size(elem, dim);
-        let mut parts = String::with_capacity(dim);
-        for k in 0..dim {
-            let byte = body.get(at + k / 8)?;
-            parts.push(if byte & (1 << (k % 8)) != 0 { '1' } else { '0' });
-        }
-        return Some(format!("[{parts}]"));
-    }
-    // Inline `dim` elements per row.
-    let width = element_width(elem);
-    let at = row * dim * width;
-    let mut parts = Vec::with_capacity(dim);
-    for k in 0..dim {
-        let s = body.get(at + k * width..at + (k + 1) * width)?;
-        parts.push(embedding_element_text(s, elem)?);
-    }
-    Some(format!("[{}]", parts.join(",")))
+    let at = if elem == 0 {
+        row * embedding_size(elem, dim)
+    } else {
+        row * dim * element_width(elem)
+    };
+    super::value_shape::element_list_text(body, at, dim, elem)
 }
 
 fn decode_bit_cell(body: &[u8], row: usize) -> Option<String> {

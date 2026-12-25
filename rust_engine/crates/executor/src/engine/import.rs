@@ -773,7 +773,7 @@ impl Engine {
         // compaction must not run between the commit and the write.
         let gate = self.batch_gate(table);
         let _batch = gate.lock().await;
-        if self.storage.catalog.get_table_by_name(table)?.is_none() {
+        if self.table_meta_lookup(table)?.is_none() {
             return Err(Error::NotFound(format!("table '{table}'")));
         }
         let resolved = resolve_data_path(path);

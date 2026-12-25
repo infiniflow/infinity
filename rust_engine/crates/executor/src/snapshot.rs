@@ -758,7 +758,7 @@ impl Engine {
             let _ddl = self.ddl_lock.lock().await;
             for (name, id) in restored.iter().rev() {
                 let _bottom = self.bottom_gate(name).lock_owned().await;
-                match self.storage.catalog.get_table_by_name(name) {
+                match self.table_meta_lookup(name) {
                     Ok(Some(meta)) if meta.id == *id => {
                         if let Err(error) = self.storage.catalog.drop_table_meta(name, Some(&meta))
                         {
@@ -863,8 +863,7 @@ impl Engine {
                 // carries the row range and the index size, and the segment
                 // and chunk ids are the catalog's own. The mirror writes those
                 // records, so both engines serialize the same values.
-                let chunk_layers = catalog::layout::read_index_chunks(
-                    self.storage.catalog.store().as_ref(),
+                let chunk_layers = self.read_index_chunks_of(
                     &db_id.to_string(),
                     &meta.id.to_string(),
                     &index_id.to_string(),
@@ -1066,7 +1065,7 @@ impl Engine {
             self.storage.catalog.create_database(&db_name, false)?;
         }
         let name = format!("{db_name}.{}", json_str(table, "table_name"));
-        if self.storage.catalog.get_table_by_name(&name)?.is_some() {
+        if self.table_meta_lookup(&name)?.is_some() {
             // A replay re-runs the restore it already applied (the catalog
             // writes may have reached an SST before the crash): treat it as
             // done instead of refusing to open the directory.
