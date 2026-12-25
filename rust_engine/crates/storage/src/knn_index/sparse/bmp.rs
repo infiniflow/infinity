@@ -315,50 +315,108 @@ impl BmpStreamEncoder {
         let mut threshold_entries: Vec<(u32, [f32; 4])> =
             threshold_builder.finish().into_iter().collect();
         threshold_entries.sort_unstable_by_key(|(term, _)| *term);
-        let mut sections: Vec<Vec<u8>> = Vec::with_capacity(13);
-        let mut sec = Vec::with_capacity(self.block_term_starts.len() * 4);
-        for v in &self.block_term_starts {
-            push_u32(&mut sec, *v);
-        }
-        sections.push(sec);
-        let mut sec = Vec::new();
-        for id in &self.term_ids {
-            if term_bits == 16 {
-                sec.extend_from_slice(&(*id as u16).to_le_bytes());
+        build_bmp_image(
+            self.block_size,
+            self.term_num,
+            block_num,
+            &self.doc_ids,
+            score_bits,
+            term_bits,
+            block_bits,
+            post_bits,
+            self.has_negative,
+            &self.block_term_starts,
+            &self.term_ids,
+            &self.term_post_starts,
+            &self.block_quants,
+            std::mem::take(&mut self.offsets),
+            if self.lossless {
+                BmpScoreSection::F32(&self.values_f32)
             } else {
-                push_u32(&mut sec, *id);
-            }
+                BmpScoreSection::Quant(&self.q_values)
+            },
+            &ivt_term_starts,
+            &ivt_block_ids,
+            &ivt_max_q,
+            &threshold_entries,
+            &self.block_post_starts,
+        )
+    }
+}
+
+enum BmpScoreSection<'a> {
+    F32(&'a [f32]),
+    Quant(&'a [u16]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bmp_image(
+    block_size: usize,
+    term_num: usize,
+    block_num: usize,
+    doc_ids: &[u32],
+    score_bits: u8,
+    term_bits: u8,
+    block_bits: u8,
+    post_bits: u8,
+    has_negative: bool,
+    block_term_starts: &[u32],
+    term_ids: &[u32],
+    term_post_starts: &[u32],
+    block_quants: &[[f32; 4]],
+    offsets: Vec<u8>,
+    scores: BmpScoreSection<'_>,
+    ivt_term_starts: &[u32],
+    ivt_block_ids: &[u32],
+    ivt_max_q: &[u16],
+    threshold_entries: &[(u32, [f32; 4])],
+    block_post_starts: &[u32],
+) -> Vec<u8> {
+    let post_count = match &scores {
+        BmpScoreSection::F32(values) => values.len(),
+        BmpScoreSection::Quant(values) => values.len(),
+    };
+    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(13);
+    let mut sec = Vec::with_capacity(block_term_starts.len() * 4);
+    for v in block_term_starts {
+        push_u32(&mut sec, *v);
+    }
+    sections.push(sec);
+    let mut sec = Vec::new();
+    for id in term_ids {
+        if term_bits == 16 {
+            sec.extend_from_slice(&(*id as u16).to_le_bytes());
+        } else {
+            push_u32(&mut sec, *id);
         }
-        sections.push(sec);
-        let mut sec = Vec::with_capacity(self.term_post_starts.len() * usize::from(post_bits / 8));
-        for &v in &self.term_post_starts {
-            if post_bits == 16 {
-                sec.extend_from_slice(&(v as u16).to_le_bytes());
-            } else {
-                push_u32(&mut sec, v);
-            }
+    }
+    sections.push(sec);
+    let mut sec = Vec::with_capacity(term_post_starts.len() * usize::from(post_bits / 8));
+    for &v in term_post_starts {
+        if post_bits == 16 {
+            sec.extend_from_slice(&(v as u16).to_le_bytes());
+        } else {
+            push_u32(&mut sec, v);
         }
-        sections.push(sec);
-        let mut sec = Vec::with_capacity(self.block_quants.len() * 16);
-        for q in &self.block_quants {
-            for v in q {
+    }
+    sections.push(sec);
+    let mut sec = Vec::with_capacity(block_quants.len() * 16);
+    for q in block_quants {
+        for v in q {
+            sec.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    sections.push(sec);
+    sections.push(offsets);
+    let mut sec = Vec::with_capacity(post_count * usize::from(score_bits / 8));
+    match scores {
+        BmpScoreSection::F32(values) => {
+            for v in values {
                 sec.extend_from_slice(&v.to_le_bytes());
             }
         }
-        sections.push(sec);
-        sections.push(std::mem::take(&mut self.offsets));
-        let post_count = if self.lossless {
-            self.values_f32.len()
-        } else {
-            self.q_values.len()
-        };
-        let mut sec = Vec::with_capacity(post_count * usize::from(score_bits / 8));
-        if self.lossless {
-            for &v in &self.values_f32 {
-                sec.extend_from_slice(&v.to_le_bytes());
-            }
-        } else {
-            for &q in &self.q_values {
+        BmpScoreSection::Quant(values) => {
+            for &q in values {
                 if score_bits == 8 {
                     sec.push(q as u8);
                 } else {
@@ -366,64 +424,61 @@ impl BmpStreamEncoder {
                 }
             }
         }
-        sections.push(sec);
-        let mut sec = Vec::with_capacity(ivt_term_starts.len() * 4);
-        for v in &ivt_term_starts {
-            push_u32(&mut sec, *v);
-        }
-        sections.push(sec);
-        let mut sec = Vec::new();
-        for &id in &ivt_block_ids {
-            if block_bits == 16 {
-                sec.extend_from_slice(&(id as u16).to_le_bytes());
-            } else {
-                push_u32(&mut sec, id);
-            }
-        }
-        sections.push(sec);
-        let mut sec = Vec::with_capacity(ivt_max_q.len());
-        for &q in &ivt_max_q {
-            sec.push(pack_ivt_max_q(q));
-        }
-        sections.push(sec);
-        let mut sec = Vec::with_capacity(self.doc_ids.len() * 4);
-        for &id in &self.doc_ids {
+    }
+    sections.push(sec);
+    let mut sec = Vec::with_capacity(ivt_term_starts.len() * 4);
+    for v in ivt_term_starts {
+        push_u32(&mut sec, *v);
+    }
+    sections.push(sec);
+    let mut sec = Vec::new();
+    for &id in ivt_block_ids {
+        if block_bits == 16 {
+            sec.extend_from_slice(&(id as u16).to_le_bytes());
+        } else {
             push_u32(&mut sec, id);
         }
-        sections.push(sec);
-        let sec = encode_threshold_section(&threshold_entries);
-        sections.push(sec);
-        let mut sec = Vec::with_capacity(self.block_post_starts.len() * 4);
-        for v in &self.block_post_starts {
-            push_u32(&mut sec, *v);
-        }
-        sections.push(sec);
-        // 12: optional fst::Map term dictionary ([u32 len][fst bytes]);
-        // populated by `attach_term_dictionary`.
-        sections.push(vec![0u8; 4]);
-
-        let mut out = vec![0u8; BMP_HEADER_BYTES];
-        let mut section_offsets: [u64; 13] = [0; 13];
-        for (i, sec) in sections.iter().enumerate() {
-            push_aligned(&mut out);
-            section_offsets[i] = out.len() as u64;
-            out.extend_from_slice(sec);
-        }
-        out[0..8].copy_from_slice(BMP_MAGIC);
-        out[8..12].copy_from_slice(&(self.block_size as u32).to_le_bytes());
-        out[12..16].copy_from_slice(&(self.term_num as u32).to_le_bytes());
-        out[16..20].copy_from_slice(&(block_num as u32).to_le_bytes());
-        out[20..24].copy_from_slice(&(self.doc_ids.len() as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(post_count as u32).to_le_bytes());
-        out[28] = score_bits;
-        out[29] = term_bits;
-        out[30] = block_bits;
-        out[31] = u8::from(self.has_negative) | (u8::from(post_bits == 32) << 1);
-        for (i, off) in section_offsets.iter().enumerate() {
-            out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
-        }
-        out
     }
+    sections.push(sec);
+    let mut sec = Vec::with_capacity(ivt_max_q.len());
+    for &q in ivt_max_q {
+        sec.push(pack_ivt_max_q(q));
+    }
+    sections.push(sec);
+    let mut sec = Vec::with_capacity(doc_ids.len() * 4);
+    for &id in doc_ids {
+        push_u32(&mut sec, id);
+    }
+    sections.push(sec);
+    sections.push(encode_threshold_section(threshold_entries));
+    let mut sec = Vec::with_capacity(block_post_starts.len() * 4);
+    for v in block_post_starts {
+        push_u32(&mut sec, *v);
+    }
+    sections.push(sec);
+    sections.push(vec![0u8; 4]);
+
+    let mut out = vec![0u8; BMP_HEADER_BYTES];
+    let mut section_offsets: [u64; 13] = [0; 13];
+    for (i, sec) in sections.iter().enumerate() {
+        push_aligned(&mut out);
+        section_offsets[i] = out.len() as u64;
+        out.extend_from_slice(sec);
+    }
+    out[0..8].copy_from_slice(BMP_MAGIC);
+    out[8..12].copy_from_slice(&(block_size as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(term_num as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(block_num as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&(doc_ids.len() as u32).to_le_bytes());
+    out[24..28].copy_from_slice(&(post_count as u32).to_le_bytes());
+    out[28] = score_bits;
+    out[29] = term_bits;
+    out[30] = block_bits;
+    out[31] = u8::from(has_negative) | (u8::from(post_bits == 32) << 1);
+    for (i, off) in section_offsets.iter().enumerate() {
+        out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
+    }
+    out
 }
 
 pub fn encode_bmp_lossless(
@@ -654,116 +709,29 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
         threshold_builder.finish().into_iter().collect();
     threshold_entries.sort_unstable_by_key(|(term, _)| *term);
 
-    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(13);
-    // 0: block term starts
-    let mut sec = Vec::with_capacity(block_term_starts.len() * 4);
-    for v in &block_term_starts {
-        push_u32(&mut sec, *v);
-    }
-    sections.push(sec);
-    // 1: term ids
-    let mut sec = Vec::new();
-    for id in &term_ids {
-        if term_bits == 16 {
-            sec.extend_from_slice(&(*id as u16).to_le_bytes());
-        } else {
-            push_u32(&mut sec, *id);
-        }
-    }
-    sections.push(sec);
-    // 2: block-local term posting starts
-    let mut sec = Vec::with_capacity(term_post_starts.len() * usize::from(post_bits / 8));
-    for &v in &term_post_starts {
-        if post_bits == 16 {
-            sec.extend_from_slice(&(v as u16).to_le_bytes());
-        } else {
-            push_u32(&mut sec, v);
-        }
-    }
-    sections.push(sec);
-    // 3: block quantization table (base, step, scale, abs_max)
-    let mut sec = Vec::with_capacity(block_quants.len() * 16);
-    for q in &block_quants {
-        for v in q {
-            sec.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    sections.push(sec);
-    // 4: posting offsets in block
-    sections.push(offsets.clone());
-    // 5: posting scores
-    let mut sec = Vec::with_capacity(q_values.len() * usize::from(score_bits / 8));
-    for &q in &q_values {
-        if score_bits == 8 {
-            sec.push(q as u8);
-        } else {
-            sec.extend_from_slice(&q.to_le_bytes());
-        }
-    }
-    sections.push(sec);
-    // 6: ivt term starts
-    let mut sec = Vec::with_capacity(ivt_term_starts.len() * 4);
-    for v in &ivt_term_starts {
-        push_u32(&mut sec, *v);
-    }
-    sections.push(sec);
-    // 7: ivt block ids
-    let mut sec = Vec::new();
-    for &id in &ivt_block_ids {
-        if block_bits == 16 {
-            sec.extend_from_slice(&(id as u16).to_le_bytes());
-        } else {
-            push_u32(&mut sec, id);
-        }
-    }
-    sections.push(sec);
-    // 8: ivt normalized block maxima
-    let mut sec = Vec::with_capacity(ivt_max_q.len());
-    for &q in &ivt_max_q {
-        sec.push(pack_ivt_max_q(q));
-    }
-    sections.push(sec);
-    // 9: doc ids
-    let mut sec = Vec::with_capacity(docs.len() * 4);
-    for doc in docs {
-        push_u32(&mut sec, doc.row_id() as u32);
-    }
-    sections.push(sec);
-    // 10: precomputed sparse k-th threshold entries
-    let sec = encode_threshold_section(&threshold_entries);
-    sections.push(sec);
-    // 11: global posting start per block
-    let mut sec = Vec::with_capacity(block_post_starts.len() * 4);
-    for v in &block_post_starts {
-        push_u32(&mut sec, *v);
-    }
-    sections.push(sec);
-
-    // 12: optional fst::Map term dictionary ([u32 len][fst bytes]);
-    // populated by `attach_term_dictionary`.
-    sections.push(vec![0u8; 4]);
-
-    let mut out = vec![0u8; BMP_HEADER_BYTES];
-    let mut section_offsets: [u64; 13] = [0; 13];
-    for (i, sec) in sections.iter().enumerate() {
-        push_aligned(&mut out);
-        section_offsets[i] = out.len() as u64;
-        out.extend_from_slice(sec);
-    }
-    out[0..8].copy_from_slice(BMP_MAGIC);
-    out[8..12].copy_from_slice(&(block_size as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(term_num as u32).to_le_bytes());
-    out[16..20].copy_from_slice(&(block_num as u32).to_le_bytes());
-    out[20..24].copy_from_slice(&(docs.len() as u32).to_le_bytes());
-    out[24..28].copy_from_slice(&(q_values.len() as u32).to_le_bytes());
-    out[28] = score_bits;
-    out[29] = term_bits;
-    out[30] = block_bits;
-    out[31] = u8::from(has_negative) | (u8::from(post_bits == 32) << 1);
-    for (i, off) in section_offsets.iter().enumerate() {
-        out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
-    }
-    out
+    let doc_ids: Vec<u32> = docs.iter().map(|doc| doc.row_id() as u32).collect();
+    build_bmp_image(
+        block_size,
+        term_num,
+        block_num,
+        &doc_ids,
+        score_bits,
+        term_bits,
+        block_bits,
+        post_bits,
+        has_negative,
+        &block_term_starts,
+        &term_ids,
+        &term_post_starts,
+        &block_quants,
+        offsets,
+        BmpScoreSection::Quant(&q_values),
+        &ivt_term_starts,
+        &ivt_block_ids,
+        &ivt_max_q,
+        &threshold_entries,
+        &block_post_starts,
+    )
 }
 
 /// Attaches an optional string-term dictionary (`fst::Map`: term string ->
