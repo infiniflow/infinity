@@ -74,15 +74,32 @@ pub fn literal(l: &Literal) -> String {
         Literal::Float(f) => f.to_string(),
         Literal::Str(s) => format!("'{}'", s.replace('\'', "''")),
         Literal::Null => "NULL".into(),
-        Literal::Array(items) => format!("[{}]", items.join(", ")),
-        Literal::Vector(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Literal::Array(items) => {
+            let mut out =
+                String::with_capacity(2 + items.iter().map(|s| s.len() + 2).sum::<usize>());
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(item);
+            }
+            out.push(']');
+            out
+        }
+        Literal::Vector(items) => {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(2 + items.len() * 10);
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{item}");
+            }
+            out.push(']');
+            out
+        }
     }
 }
 

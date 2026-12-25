@@ -56,6 +56,61 @@ mod tests {
         assert_eq!(engine.row_count("counted").unwrap(), 41);
     }
 
+    async fn open_search_engine() -> (tempfile::TempDir, Arc<Engine>) {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/search");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        (dir, Arc::new(engine))
+    }
+
+    #[tokio::test]
+    async fn postgres_budget_bounds_filter_and_projection_columns() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+
+        let (_dir, engine) = open_search_engine().await;
+        engine
+            .execute("CREATE TABLE budgeted (body VARCHAR)")
+            .await
+            .unwrap();
+        engine
+            .execute(&format!(
+                "INSERT INTO budgeted VALUES ('{}')",
+                "x".repeat(4096)
+            ))
+            .await
+            .unwrap();
+        let filter = Expr::Cmp(
+            Box::new(Expr::Column(0)),
+            parser::CmpOp::Eq,
+            Box::new(Expr::Literal(Value::Str("x".into()))),
+        );
+        let budget = || Arc::new(std::sync::Mutex::new(Materialization::new(512)));
+        for flushed in [false, true] {
+            if flushed {
+                engine.flush().await.unwrap();
+            }
+            let mask =
+                materialization::scope(budget(), engine.columnar_mask_rows("budgeted", &[&filter]))
+                    .await;
+            assert!(
+                matches!(mask, Err(Error::ResourceLimit(_))),
+                "mask, flushed={flushed}"
+            );
+            let batch = materialization::scope(budget(), async {
+                engine.read_columns_batch("budgeted", &[0], None)
+            })
+            .await;
+            assert!(
+                matches!(batch, Err(Error::ResourceLimit(_))),
+                "projection, flushed={flushed}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn postgres_budget_bounds_reopening_a_bmp_chunk() {
         use crate::engine::pg_compat::materialization::{self, Materialization};
@@ -4742,7 +4797,7 @@ mod tests {
             exprs: vec![expression::Expr::Column(0)],
             names: vec!["a".to_string()],
         };
-        let (_columns, rows) = e
+        let (_columns, rows, _total_hits_count) = e
             .run_plan(
                 plan,
                 &Default::default(),
@@ -4790,7 +4845,7 @@ mod tests {
             )],
             names: vec!["sum".to_string()],
         };
-        let (columns, rows) = e
+        let (columns, rows, _total_hits_count) = e
             .run_plan(
                 plan,
                 &Default::default(),
@@ -4837,7 +4892,7 @@ mod tests {
         );
         // No match: the projection still defines the schema.
         let mut result = e.execute("SELECT b FROM of WHERE a > 9;").await.unwrap();
-        let QueryResult::Rows { columns, rows } = result.remove(0) else {
+        let QueryResult::Rows { columns, rows, .. } = result.remove(0) else {
             panic!("expected rows");
         };
         assert_eq!(columns, vec!["b".to_string()]);
@@ -5586,6 +5641,123 @@ mod tests {
                 vec!["b".to_string(), "0.000000".to_string()],
             ]
         );
+    }
+
+    /// The RAGFlow hybrid filter shape: `NOT (compile_kwd != '') OR
+    /// filter_fulltext('scope_kwd', 'dataset')` admits the same rows through
+    /// the SQL filter path and the hybrid `MATCH TEXT` + `MATCH VECTOR`
+    /// fusion path, including concurrent runs.
+    #[tokio::test]
+    async fn hybrid_filter_shared_mask_results_agree() {
+        let (_dir, e) = open_search_engine().await;
+        e.execute(
+            "CREATE TABLE hf (id INT, available_int INT, compile_kwd VARCHAR, \
+             scope_kwd VARCHAR, body VARCHAR, v EMBEDDING(FLOAT, 4));",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO hf VALUES \
+             (1, 1, '', '', 'alpha gateway concurrency', [1, 0, 0, 0]), \
+             (2, 1, 'tree', 'dataset', 'alpha gateway concurrency', [1, 0, 0, 0]), \
+             (3, 1, 'tree', 'other', 'alpha gateway concurrency', [1, 0, 0, 0]), \
+             (4, 1, '', '', 'unrelated text', [1, 0, 0, 0]);",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX hf_body_ft ON hf (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hf_scope_ft ON hf (scope_kwd) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Scalar `NOT` and the mixed `NOT/OR filter_fulltext` predicate.
+        assert_eq!(
+            ids_of(&e, "hf", "NOT (compile_kwd != '')").await,
+            vec![1, 4]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "hf",
+                "(NOT (compile_kwd != '') OR filter_fulltext('scope_kwd', 'dataset'))"
+            )
+            .await,
+            vec![1, 2, 4]
+        );
+        let base = "available_int = 1 AND (NOT (compile_kwd != '') OR \
+                    filter_fulltext('scope_kwd', 'dataset'))";
+        let sql = format!(
+            "SELECT id FROM hf SEARCH \
+             MATCH TEXT ('body', 'alpha', 'topn=10;minimum_should_match=0%', WHERE ({base})), \
+             MATCH VECTOR (v, [1, 0, 0, 0], 'float', 'cosine', 10, 'threshold=0.0', \
+             WHERE (({base}) AND filter_fulltext('body', 'alpha'))), \
+             FUSION('weighted_sum', 'topn=10;normalize=atan;weights=0.7,0.3') LIMIT 10;"
+        );
+        // The filter admits 1, 2 (scope matches 'dataset') and 4 (empty
+        // compile_kwd); the text/dense match drops 4, so only 1 and 2 remain.
+        let one = |e: std::sync::Arc<Engine>, sql: String| async move {
+            let mut got: Vec<i64> = query_column(&e, &sql)
+                .await
+                .into_iter()
+                .map(|id| id.parse().expect("id is an integer"))
+                .collect();
+            got.sort_unstable();
+            got
+        };
+        assert_eq!(one(e.clone(), sql.clone()).await, vec![1, 2]);
+        // Concurrent runs of the same statement agree on the result.
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let e = e.clone();
+                let sql = sql.clone();
+                tokio::spawn(async move { one(e, sql).await })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), vec![1, 2]);
+        }
+    }
+
+    /// The spawned fusion path and the inline (serial) path must return the
+    /// same rows, scores and ordering.
+    #[tokio::test]
+    async fn fusion_spawned_and_serial_paths_agree() {
+        let (_dir, e) = open_search_engine().await;
+        e.execute("CREATE TABLE fj (id INT, body VARCHAR, v EMBEDDING(FLOAT, 4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fj VALUES \
+             (1,'alpha gateway concurrency',[0.9,0.1,0.0,0.0]), \
+             (2,'gateway operations worker',[0.7,0.3,0.0,0.0]), \
+             (3,'worker concurrency default',[0.2,0.8,0.0,0.0]), \
+             (4,'alpha alpha worker',[0.5,0.5,0.0,0.0]), \
+             (5,'unrelated text',[0.0,0.0,1.0,0.0]);",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fj_body ON fj (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let sqls = [
+            "SELECT id, ROUND(SCORE(), 6) FROM fj SEARCH \
+             MATCH TEXT ('body', 'alpha worker concurrency', 'topn=10;minimum_should_match=0%'), \
+             MATCH VECTOR (v, [0.8, 0.2, 0.0, 0.0], 'float', 'l2', 10, 'threshold=0.0'), \
+             FUSION('weighted_sum', 'topn=10;normalize=atan;weights=0.7,0.3') LIMIT 10;",
+            "SELECT id, ROUND(SCORE(), 6) FROM fj SEARCH \
+             MATCH TEXT ('body', 'gateway worker', 'topn=10;minimum_should_match=0%'), \
+             MATCH VECTOR (v, [0.4, 0.6, 0.0, 0.0], 'float', 'l2', 10, 'threshold=0.0'), \
+             FUSION('rrf', 'topn=10;window_size=60') LIMIT 10;",
+        ];
+        for sql in sqls {
+            let spawned = rows(&e, sql).await;
+            assert!(!spawned.is_empty(), "{sql}");
+            crate::engine::statements::set_force_serial_fusion(true);
+            let serial = rows(&e, sql).await;
+            crate::engine::statements::set_force_serial_fusion(false);
+            assert_eq!(spawned, serial, "spawned and serial fusion disagree: {sql}");
+        }
     }
 
     #[test]
@@ -6903,6 +7075,14 @@ mod tests {
         .await;
         disjunction.sort_unstable();
         assert_eq!(disjunction, vec![2]);
+        let mut all_live = int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_std'', ''rare'', ''threshold=999'') OR TRUE');",
+        )
+        .await;
+        all_live.sort_unstable();
+        assert_eq!(all_live, vec![1, 2, 3]);
         let mut search_ids = int_ids(
             &e,
             "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
@@ -7017,6 +7197,24 @@ mod tests {
         e.execute("CREATE INDEX fi_b ON fi (b) USING FULLTEXT;")
             .await
             .unwrap();
+
+        let negated = "SELECT id FROM fi WHERE NOT filter_fulltext('a@nope','alpha');";
+        let stmts = parser::parse(negated).unwrap();
+        assert!(e.select_columns_of(&stmts[0], negated).unwrap().is_none());
+        assert!(e
+            .select_columns_of_with_total_hits(&stmts[0], negated)
+            .unwrap()
+            .is_none());
+        let error = e
+            .execute_parsed_with_total_hits(stmts, negated, true)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FULLTEXT index 'nope' doesn't exist on column 'a'"),
+            "{error}"
+        );
 
         let missing = e
             .execute("SELECT id FROM fi WHERE filter_fulltext('a@nope','alpha');")
@@ -7401,6 +7599,30 @@ mod tests {
         // And the statement path agrees.
         let got = ids_of(&e, "cf", "1 = 0 AND filter_fulltext('body','alpha')").await;
         assert!(got.is_empty(), "1 = 0 must admit nothing, got {got:?}");
+
+        // `1 = 1` is a no-op, not a residual row predicate that would re-read
+        // every full-text hit: the mask is exactly the full-text row set.
+        let always = Expr::Cmp(
+            Box::new(Expr::Literal(Value::Int(1))),
+            parser::CmpOp::Eq,
+            Box::new(Expr::Literal(Value::Int(1))),
+        );
+        let both_true = Expr::And(
+            Box::new(always),
+            Box::new(Expr::FullText(pos("body"), "alpha".into(), String::new())),
+        );
+        let mask = e
+            .columnar_mask_rows("cf", &[&both_true])
+            .await
+            .unwrap()
+            .expect("a constant-true conjunct still yields the full-text mask");
+        let mut admitted: Vec<u64> = mask.iter().collect();
+        admitted.sort_unstable();
+        assert_eq!(admitted, vec![0, 1]);
+        assert_eq!(
+            ids_of(&e, "cf", "1 = 1 AND filter_fulltext('body','alpha')").await,
+            vec![1, 2]
+        );
     }
 
     /// The full-text conjunct's row set must agree with what the row path
@@ -7462,6 +7684,131 @@ mod tests {
                 .collect();
             got.sort_unstable();
             assert_eq!(got, row_path, "query {query:?} opts {opts:?}");
+        }
+    }
+
+    /// The columnar filter mask must agree with the row-by-row path on mixed
+    /// shapes: an OR of a full-text branch and a column condition, a negated
+    /// full-text branch (which takes the exact row provider), and a
+    /// non-columnar residual (`LIKE`) beside a full-text conjunct, which may
+    /// only filter the rows the full-text mask already admitted.
+    #[tokio::test]
+    async fn columnar_mask_mixed_fulltext_shapes_agree_with_the_row_path() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mix (id INT, a VARCHAR, b VARCHAR, y VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mix VALUES \
+             (1,'alpha','beta','kite'), (2,'alpha','gamma','kite'), \
+             (3,'delta','beta','kite'), (4,'delta','gamma','kite'), \
+             (5,'alpha','beta','other'), (6,'gamma','gamma','other');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX mix_a ON mix (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX mix_b ON mix (b) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("mix").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let col = |name: &str| Box::new(Expr::Column(pos(name)));
+        let int = |v: i64| Box::new(Expr::Literal(Value::Int(v)));
+        let ft_a = Expr::FullText(pos("a"), "alpha".into(), String::new());
+        let ft_b = Expr::FullText(pos("b"), "gamma".into(), String::new());
+        let like_y = Expr::Like(
+            col("y"),
+            Box::new(Expr::Literal(Value::Str("%i%".into()))),
+            None,
+            false,
+        );
+        let shapes: Vec<(Expr, &str, Vec<i64>)> = vec![
+            (
+                Expr::Or(
+                    Box::new(ft_a.clone()),
+                    Box::new(Expr::Literal(Value::Bool(true))),
+                ),
+                "filter_fulltext('a','alpha') OR TRUE",
+                vec![1, 2, 3, 4, 5, 6],
+            ),
+            (
+                Expr::Or(
+                    Box::new(Expr::Literal(Value::Bool(false))),
+                    Box::new(ft_a.clone()),
+                ),
+                "FALSE OR filter_fulltext('a','alpha')",
+                vec![1, 2, 5],
+            ),
+            (
+                Expr::Or(
+                    Box::new(Expr::And(
+                        Box::new(ft_a.clone()),
+                        Box::new(Expr::Cmp(col("id"), parser::CmpOp::Gt, int(1))),
+                    )),
+                    Box::new(Expr::And(
+                        Box::new(ft_b.clone()),
+                        Box::new(Expr::Cmp(col("id"), parser::CmpOp::Lt, int(6))),
+                    )),
+                ),
+                "(filter_fulltext('a','alpha') AND id > 1) OR \
+                 (filter_fulltext('b','gamma') AND id < 6)",
+                vec![2, 4, 5],
+            ),
+            (
+                Expr::Or(
+                    Box::new(Expr::Not(Box::new(ft_a.clone()))),
+                    Box::new(like_y.clone()),
+                ),
+                "NOT filter_fulltext('a','alpha') OR y LIKE '%i%'",
+                vec![1, 2, 3, 4, 6],
+            ),
+            (
+                Expr::And(Box::new(ft_a.clone()), Box::new(like_y.clone())),
+                "filter_fulltext('a','alpha') AND y LIKE '%i%'",
+                vec![1, 2],
+            ),
+        ];
+
+        let rows = e.fetch_rows_with_ids("mix").await.unwrap();
+        let id_of = |seq: u64| -> i64 {
+            rows.iter()
+                .find(|(s, _)| *s as u64 == seq)
+                .map(|(_, row)| match row[0] {
+                    Value::Int(v) => v,
+                    ref other => panic!("id cell is {other:?}"),
+                })
+                .expect("the mask names a live row")
+        };
+        for (expr, sql_pred, want) in shapes {
+            let mask = e
+                .columnar_mask_rows("mix", &[&expr])
+                .await
+                .expect("the mask call")
+                .expect("a mask for this shape");
+            let mut got: Vec<i64> = mask.iter().map(id_of).collect();
+            got.sort_unstable();
+            let mut row_path: Vec<i64> = rows
+                .iter()
+                .filter(|(_, row)| expr.eval_predicate(row))
+                .map(|(_, row)| match row[0] {
+                    Value::Int(v) => v,
+                    ref other => panic!("id cell is {other:?}"),
+                })
+                .collect();
+            row_path.sort_unstable();
+            assert_eq!(
+                got, row_path,
+                "mask disagrees with the row path: {sql_pred}"
+            );
+            assert_eq!(got, want, "unexpected mask rows: {sql_pred}");
+            assert_eq!(ids_of(&e, "mix", sql_pred).await, want, "SQL: {sql_pred}");
         }
     }
 
@@ -7715,7 +8062,7 @@ mod tests {
             .await
             .unwrap()[0]
         {
-            QueryResult::Rows { rows, columns } => {
+            QueryResult::Rows { rows, columns, .. } => {
                 assert_eq!(columns, &vec!["id".to_string(), "name".to_string()]);
                 assert_eq!(rows.len(), 2);
                 assert_eq!(row_text(rows, 0), vec!["2".to_string(), "a".to_string()]);
@@ -7737,7 +8084,7 @@ mod tests {
             .await
             .unwrap()[0]
         {
-            QueryResult::Rows { columns, rows } => {
+            QueryResult::Rows { columns, rows, .. } => {
                 assert_eq!(
                     columns,
                     &[
@@ -7775,7 +8122,7 @@ mod tests {
             .await
             .unwrap()[0]
         {
-            QueryResult::Rows { columns, rows } => {
+            QueryResult::Rows { columns, rows, .. } => {
                 assert_eq!(
                     columns,
                     &vec!["name".to_string(), "count(star)".to_string()]
@@ -7821,7 +8168,7 @@ mod tests {
             .await
             .unwrap()[0]
         {
-            QueryResult::Rows { columns, rows } => {
+            QueryResult::Rows { columns, rows, .. } => {
                 assert_eq!(columns, &vec!["aid".to_string(), "bn".to_string()]);
                 assert_eq!(texts(rows), vec![vec!["2".to_string(), "yy".to_string()]]);
             }
@@ -18391,7 +18738,7 @@ mod tests {
             .await
             .unwrap();
         match &e.execute("SELECT * FROM t;").await.unwrap()[0] {
-            QueryResult::Rows { rows, columns } => {
+            QueryResult::Rows { rows, columns, .. } => {
                 assert_eq!(columns.len(), 4);
                 assert_eq!(row_text(rows, 0), vec!["1", "2", "default", "null"]);
                 assert_eq!(row_text(rows, 1), vec!["2", "2", "default", "null"]);
@@ -18690,7 +19037,7 @@ mod tests {
         let q = tokenize_index_text("anarchism", &none);
         let text = "Anarchism is a philosophy. Cats sleep. Anarchism spread.";
         assert_eq!(
-            highlight_text(text, &q, &none.delims),
+            highlight_text(text, &q, none.delims()),
             "<em>Anarchism</em> is a philosophy.  ... <em>Anarchism</em> spread."
         );
     }
@@ -18965,7 +19312,7 @@ mod tests {
             .await
             .unwrap();
         let tokenizer = e.index_tokenizer("ik_t", "doc");
-        assert_eq!(tokenizer.analyzer.as_deref(), Some("ik"));
+        assert_eq!(tokenizer.analyzer(), Some("ik"));
         let index = e.text_index_for("ik_t", "doc", tokenizer).await.unwrap();
         let guard = index.read().await;
         // The analyzer's own words (`我们就热爱` -> 我们/热爱/中华人民共和国);
@@ -19001,7 +19348,7 @@ mod tests {
         let tokenizer = e.index_tokenizer("kw_t", "doc");
         // `keyword-<chars>` is carried by the delimiters, not by a family
         // analyzer, exactly as the reference's `WhitespaceAnalyzer` is.
-        assert!(tokenizer.analyzer.is_none());
+        assert!(tokenizer.analyzer().is_none());
         let index = e.text_index_for("kw_t", "doc", tokenizer).await.unwrap();
         {
             let guard = index.read().await;
@@ -19058,7 +19405,7 @@ mod tests {
         // comma index resolves to the comma one - so a record that declares
         // nothing must not end up with it.
         let mut fallback = e.index_tokenizer("ftd", "doc");
-        fallback.delims = None;
+        fallback.set_delims(None);
         let record = |name: &str| {
             e.storage
                 .catalog
@@ -19068,9 +19415,10 @@ mod tests {
         };
         let plain = TextTokenizer::of_record(&record("ftd_a"), fallback.clone());
         let comma = TextTokenizer::of_record(&record("ftd_b"), fallback);
-        assert_eq!(comma.delims, Some(vec![',']), "ftd_b declared comma");
+        assert_eq!(comma.delims(), &Some(vec![',']), "ftd_b declared comma");
         assert_eq!(
-            plain.delims, None,
+            plain.delims(),
+            &None,
             "ftd_a declared no analyzer, so it keeps the default tokeniser"
         );
     }
@@ -21592,7 +21940,7 @@ mod tests {
             "profile",
         ] {
             let r = e.show_variable(name, variables::SetScope::Global).unwrap();
-            let QueryResult::Rows { columns, rows } = r else {
+            let QueryResult::Rows { columns, rows, .. } = r else {
                 panic!("{name} must return a row")
             };
             assert_eq!(columns, vec!["value".to_string()]);
@@ -29798,5 +30146,259 @@ mod tests {
             vec![(0, 6)],
             "block metadata (4) plus buffered extent (6) must describe the segment"
         );
+    }
+
+    /// `total_hits_count` is reported by the counting `Limit`/`Top` in the same
+    /// execution (the reference's `total_hits_count_flag_`), not by re-running
+    /// the statement without its limit.
+    #[tokio::test]
+    async fn total_hits_count_comes_from_the_counting_limit_and_top() {
+        async fn run(
+            e: &Engine,
+            sql: &str,
+            total_hits: bool,
+        ) -> (Vec<String>, Batch, Option<usize>) {
+            let stmts = parser::parse(sql).unwrap();
+            let rs = e
+                .execute_parsed_with_total_hits(stmts, sql, total_hits)
+                .await
+                .unwrap();
+            match rs.into_iter().next().unwrap() {
+                QueryResult::Rows {
+                    columns,
+                    rows,
+                    total_hits_count,
+                } => (columns, rows, total_hits_count),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE th (a INT);").await.unwrap();
+        e.execute("INSERT INTO th VALUES (1), (2), (3), (4), (5);")
+            .await
+            .unwrap();
+
+        // LIMIT without ORDER BY -> counting Limit.
+        let (_, rows, total) = run(&e, "SELECT a FROM th LIMIT 2;", true).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total, Some(5));
+
+        // ORDER BY + LIMIT -> counting Top.
+        let (_, rows, total) = run(&e, "SELECT a FROM th ORDER BY a DESC LIMIT 2;", true).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total, Some(5));
+
+        // OFFSET still counts the skipped rows.
+        let (_, rows, total) = run(&e, "SELECT a FROM th LIMIT 2 OFFSET 3;", true).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total, Some(5));
+
+        // No LIMIT: the result itself is the whole matched set.
+        let (_, rows, total) = run(&e, "SELECT a FROM th;", true).await;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(total, Some(5));
+
+        // Without the option, nothing is reported.
+        let (_, rows, total) = run(&e, "SELECT a FROM th LIMIT 2;", false).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total, None);
+
+        // Multi-batch OFFSET and Top still count every row before the window.
+        e.execute("CREATE TABLE big (a INT);").await.unwrap();
+        let values: Vec<String> = (0..3000).map(|i| format!("({i})")).collect();
+        e.execute(&format!("INSERT INTO big VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        for (sql, want_rows, want_total) in [
+            ("SELECT a FROM big LIMIT 2 OFFSET 1500;", 2, 3000),
+            ("SELECT a FROM big LIMIT 2 OFFSET 3001;", 0, 3000),
+            (
+                "SELECT a FROM big ORDER BY a DESC LIMIT 2 OFFSET 1500;",
+                2,
+                3000,
+            ),
+            ("SELECT a FROM big LIMIT 0;", 0, 3000),
+            (
+                "SELECT a FROM big WHERE a >= 10 LIMIT 5 OFFSET 20;",
+                5,
+                2990,
+            ),
+        ] {
+            let (_, rows, total) = run(&e, sql, true).await;
+            assert_eq!(rows.len(), want_rows, "{sql}");
+            assert_eq!(total, Some(want_total), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn result_cache_separates_total_hits_requests() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("SET CONFIG result_cache on;").await.unwrap();
+        e.execute("CREATE TABLE rc_hits (a INT);").await.unwrap();
+        e.execute("INSERT INTO rc_hits VALUES (1), (2), (3), (4), (5);")
+            .await
+            .unwrap();
+        let sql = "SELECT a FROM rc_hits LIMIT 2;";
+        let stmts = parser::parse(sql).unwrap();
+        let rows = |res: Vec<QueryResult>| match res.into_iter().next().unwrap() {
+            QueryResult::Rows {
+                rows,
+                total_hits_count,
+                ..
+            } => (rows.len(), total_hits_count),
+            other => panic!("expected rows, got {other:?}"),
+        };
+
+        // Populate the cache without the option, then ask with it.
+        assert_eq!(
+            rows(e.execute_parsed(stmts.clone(), sql).await.unwrap()),
+            (2, None)
+        );
+        assert_eq!(
+            rows(
+                e.execute_parsed_with_total_hits(stmts.clone(), sql, true)
+                    .await
+                    .unwrap()
+            ),
+            (2, Some(5))
+        );
+        // Both entries are cached independently.
+        assert_eq!(
+            rows(
+                e.execute_parsed_with_total_hits(stmts.clone(), sql, true)
+                    .await
+                    .unwrap()
+            ),
+            (2, Some(5))
+        );
+        assert_eq!(rows(e.execute_parsed(stmts, sql).await.unwrap()), (2, None));
+        // A write still invalidates both cached entries.
+        e.execute("INSERT INTO rc_hits VALUES (6);").await.unwrap();
+        let stmts = parser::parse(sql).unwrap();
+        assert_eq!(
+            rows(
+                e.execute_parsed_with_total_hits(stmts, sql, true)
+                    .await
+                    .unwrap()
+            ),
+            (2, Some(6))
+        );
+    }
+
+    #[tokio::test]
+    async fn columnar_fast_path_total_hits_matches_general_path() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE th_fast (a INT, b VARCHAR);")
+            .await
+            .unwrap();
+        let values: Vec<String> = (0..3000)
+            .map(|i| {
+                if i % 7 == 0 {
+                    format!("({i}, NULL)")
+                } else {
+                    format!("({i}, 'v{i}')")
+                }
+            })
+            .collect();
+        e.execute(&format!("INSERT INTO th_fast VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT a, b FROM th_fast WHERE a >= 10 ORDER BY a DESC LIMIT 7 OFFSET 5;",
+            "SELECT a, b FROM th_fast WHERE a >= 10 LIMIT 7 OFFSET 1500;",
+            "SELECT a, b FROM th_fast LIMIT 0;",
+            "SELECT a, b FROM th_fast WHERE a >= 10;",
+            "SELECT a, b FROM th_fast WHERE b IS NULL LIMIT 4;",
+        ] {
+            let stmts = parser::parse(sql).unwrap();
+            let fast = e
+                .select_columns_of_with_total_hits(&stmts[0], sql)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected fast path for {sql}"));
+            let general = e
+                .execute_parsed_with_total_hits(stmts, sql, true)
+                .await
+                .unwrap();
+            let [QueryResult::Rows {
+                rows: want_rows,
+                total_hits_count: Some(want_total),
+                ..
+            }] = <[QueryResult; 1]>::try_from(general).unwrap()
+            else {
+                panic!("expected one row result for {sql}");
+            };
+            assert_eq!(fast.0.rows(), want_rows.rows(), "{sql}");
+            assert_eq!(fast.1, want_total, "{sql}");
+        }
+    }
+
+    /// `total_hits_count` belongs to the outermost SELECT: an inner query's
+    /// LIMIT (CTE, derived table, subquery) keeps its own early stop and does
+    /// not change the outer rows or count.
+    #[tokio::test]
+    async fn total_hits_applies_only_to_the_outermost_limit() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE thl (id INT);").await.unwrap();
+        e.execute("INSERT INTO thl VALUES (1),(2),(3),(4),(5);")
+            .await
+            .unwrap();
+        let cases = [
+            (
+                "WITH c AS (SELECT id FROM thl ORDER BY id LIMIT 2) \
+                 SELECT id FROM c ORDER BY id LIMIT 1;",
+                vec!["1".to_string()],
+                2usize,
+            ),
+            (
+                "SELECT id FROM (SELECT id FROM thl ORDER BY id LIMIT 2) AS d \
+                 ORDER BY id LIMIT 1;",
+                vec!["1".to_string()],
+                2,
+            ),
+            (
+                "SELECT id FROM thl WHERE id > \
+                 (SELECT id FROM thl ORDER BY id LIMIT 1) ORDER BY id LIMIT 1;",
+                vec!["2".to_string()],
+                4,
+            ),
+            (
+                "WITH c AS (SELECT id FROM thl ORDER BY id LIMIT 3) \
+                 SELECT id FROM c ORDER BY id;",
+                vec!["1".to_string(), "2".to_string(), "3".to_string()],
+                3,
+            ),
+        ];
+        for (sql, want_ids, want_total) in cases {
+            let stmts = parser::parse(sql).unwrap();
+            let res = e
+                .execute_parsed_with_total_hits(stmts, sql, true)
+                .await
+                .unwrap();
+            let QueryResult::Rows {
+                rows,
+                total_hits_count,
+                ..
+            } = &res[0]
+            else {
+                panic!("expected rows for {sql}");
+            };
+            let got: Vec<String> = rows.iter().map(|row| row[0].to_slt_string()).collect();
+            assert_eq!(got, want_ids, "{sql}");
+            assert_eq!(*total_hits_count, Some(want_total), "{sql}");
+        }
     }
 }

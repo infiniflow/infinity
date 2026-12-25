@@ -48,7 +48,10 @@ impl Engine {
             return Err(Error::Invalid("a derived table must be a SELECT".into()));
         }
         let qualified = self.qualify_tables(&stmt);
-        let (columns, rows) = self.run_select(&qualified).await?;
+        // A derived table is an inner query: `total_hits_count` belongs to the
+        // outermost SELECT, so its LIMIT keeps its early stop.
+        let (columns, rows, _total_hits_count) =
+            crate::engine::state::with_total_hits(false, self.run_select(&qualified)).await?;
         Ok((columns, rows.rows()))
     }
 
@@ -81,7 +84,11 @@ impl Engine {
         }
         let visible: Vec<String> = ctes.keys().cloned().collect();
         let stmt = self.qualify_tables_in(&stmt, &visible);
-        let (columns, rows) = self.run_select_with_ctes(&stmt, ctes).await?;
+        // Inner query: its LIMIT is not the statement's total-hits limit, so
+        // it keeps its early stop.
+        let (columns, rows, _total_hits_count) =
+            crate::engine::state::with_total_hits(false, self.run_select_with_ctes(&stmt, ctes))
+                .await?;
         Ok((columns, rows.rows()))
     }
 
@@ -527,6 +534,21 @@ impl Engine {
             .unwrap_or_else(|payload| Err(crate::panic_guard::to_error(payload)))
     }
 
+    /// [`Self::execute_parsed`] with the request's `total_hits_count` option.
+    ///
+    /// When `total_hits` is true the lowering builds counting `Limit`/`Top`
+    /// operators (the reference's `total_hits_count_flag_`), and a `SELECT`
+    /// reports the rows matched before `LIMIT`/`OFFSET` in
+    /// [`QueryResult::Rows::total_hits_count`] from the same execution.
+    pub async fn execute_parsed_with_total_hits(
+        &self,
+        stmts: Vec<Statement>,
+        text: &str,
+        total_hits: bool,
+    ) -> Result<Vec<QueryResult>> {
+        crate::engine::state::with_total_hits(total_hits, self.execute_parsed(stmts, text)).await
+    }
+
     /// [`Self::execute_parsed`] without the panic boundary.
     async fn execute_statements(
         &self,
@@ -616,7 +638,11 @@ impl Engine {
             {
                 // Key on the statement, not the whole input: a multi-statement
                 // string must not serve the first SELECT's rows for the second.
-                let key = format!("{qualified:?}");
+                // Include total_hits flag so cached results don't cross requests with/without counts.
+                let key = format!(
+                    "{qualified:?}\u{0}total_hits={}",
+                    crate::engine::state::total_hits_enabled()
+                );
                 if let Some(hit) = self.result_cache.lock().unwrap().get(&key).cloned() {
                     out.extend(hit);
                     self.txn.end_statement();
@@ -686,10 +712,30 @@ impl Engine {
         &self,
         statement: &Statement,
         text: &str,
+        materialization: Option<&mut crate::engine::pg_compat::materialization::Materialization>,
+    ) -> Result<Option<Batch>> {
+        self.select_columns_inner(statement, text, materialization)
+            .map(|out| out.map(|(batch, _)| batch))
+    }
+
+    /// Unbounded [`Self::select_columns_of`] that also reports the rows matched
+    /// before OFFSET/LIMIT, from the same columnar pass.
+    pub fn select_columns_of_with_total_hits(
+        &self,
+        statement: &Statement,
+        text: &str,
+    ) -> Result<Option<(Batch, usize)>> {
+        self.select_columns_inner(statement, text, None)
+    }
+
+    fn select_columns_inner(
+        &self,
+        statement: &Statement,
+        text: &str,
         mut materialization: Option<
             &mut crate::engine::pg_compat::materialization::Materialization,
         >,
-    ) -> Result<Option<Batch>> {
+    ) -> Result<Option<(Batch, usize)>> {
         let bounded = materialization.is_some();
         let Statement::Select {
             items,
@@ -1077,6 +1123,9 @@ impl Engine {
             batch.permute(&order);
         }
 
+        // For unbounded runs (`materialization` is `None`), `page` above was
+        // `None`, so `batch` holds every matching row before OFFSET/LIMIT.
+        let total_hits_count = batch.row_count;
         let skip = offset.unwrap_or(0) as usize;
         let skip = skip.min(batch.row_count);
         let take = match limit {
@@ -1163,7 +1212,10 @@ impl Engine {
             }
         }
         let row_count = batch.row_count;
-        Ok(Some(Batch::new(labels, data, row_count)))
+        Ok(Some((
+            Batch::new(labels, data, row_count),
+            total_hits_count,
+        )))
     }
 
     /// Resolves unqualified table names to `<current_db>.<name>`; a name that
@@ -1362,7 +1414,9 @@ impl Engine {
         // of a 2 MiB test thread's stack (AGENTS.md §7.7).
         let inner: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<QueryResult>> + Send + '_>,
-        > = Box::pin(self.execute_stmt_inner(stmt));
+        > = Box::pin(crate::engine::state::with_query_cache(
+            self.execute_stmt_inner(stmt),
+        ));
         let mut res = crate::engine::state::with_read_ts(read_ts, inner).await?;
         if let Statement::Select {
             highlight,
@@ -3605,8 +3659,12 @@ impl Engine {
         // match that already earns the 8 MiB worker stack - and the
         // combination overflowed it. A box keeps the dispatch frame at
         // one pointer.
-        let (columns, rows) = Box::pin(self.run_select(stmt)).await?;
-        Ok(QueryResult::Rows { columns, rows })
+        let (columns, rows, total_hits_count) = Box::pin(self.run_select(stmt)).await?;
+        Ok(QueryResult::Rows {
+            columns,
+            rows,
+            total_hits_count,
+        })
     }
 
     /// Runs an optimized plan.
@@ -3629,7 +3687,7 @@ impl Engine {
         catalog: Option<planner::index_scan::IndexCatalog>,
         rough_filter_done: bool,
         search: Option<(parser::SearchClause, Option<expression::Expr>)>,
-    ) -> Result<(Vec<String>, Batch)> {
+    ) -> Result<(Vec<String>, Batch, Option<usize>)> {
         // The index filter was built over the scan layout that still contains
         // the pushed-down columns; remember how those map onto the row before
         // `LazyLoad` drops them (C++ keeps the column bound in the index scan).
@@ -3732,11 +3790,13 @@ impl Engine {
         if !bounded && !cacheable && candidate.is_none() && !unmatchable && !fulltext_substring {
             let mut rows = override_rows.take();
             let mut block = override_block;
-            if let Some(out) = self
+            if let Some((columns, batch)) = self
                 .direct_projection(&plan, &mut rows, &mut block, source_columns.as_ref())
                 .await?
             {
-                return Ok(out);
+                let total_hits_count =
+                    crate::engine::state::total_hits_enabled().then_some(batch.row_count);
+                return Ok((columns, batch, total_hits_count));
             }
             override_rows = rows;
         }
@@ -3835,7 +3895,13 @@ impl Engine {
         // The operators exchange chunks and merge them into rows; the block the
         // result carries is built from those rows once, at the fragment's
         // boundary (an expression, a sort or an aggregate works on rows).
-        let (names, rows) = crate::operator::run_operators(operators, names, &mut source).await?;
+        let (names, rows, total_hits_count) =
+            crate::operator::run_operators(operators, names, &mut source).await?;
+        // No LIMIT/OFFSET in the chain means the result itself is the whole
+        // matched set; a counting Limit/Top already reported the count before
+        // its limit.
+        let total_hits_count =
+            total_hits_count.or(crate::engine::state::total_hits_enabled().then_some(rows.len()));
         if bounded {
             for row in &rows {
                 crate::engine::pg_compat::materialization::reserve_row(row)?;
@@ -3843,7 +3909,7 @@ impl Engine {
         }
         let mut block = Batch::from_rows(rows);
         block.columns = names.clone();
-        Ok((names, block))
+        Ok((names, block, total_hits_count))
     }
 }
 
@@ -3853,6 +3919,7 @@ impl Engine {
 /// which drops the hint (and with it the chosen analyzer).
 fn has_fulltext_call(p: &Predicate) -> bool {
     match p {
+        Predicate::Not(inner) => has_fulltext_call(inner),
         Predicate::IsTrue(e) => expr_has_fulltext_call(e),
         Predicate::Cmp(l, _, r) => expr_has_fulltext_call(l) || expr_has_fulltext_call(r),
         Predicate::IsNull(e, _) => expr_has_fulltext_call(e),
@@ -3861,7 +3928,6 @@ fn has_fulltext_call(p: &Predicate) -> bool {
             expr_has_fulltext_call(e) || list.iter().any(expr_has_fulltext_call)
         }
         Predicate::Bool(l, _, r) => has_fulltext_call(l) || has_fulltext_call(r),
-        _ => false,
     }
 }
 

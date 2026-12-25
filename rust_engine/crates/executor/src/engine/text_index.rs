@@ -25,14 +25,15 @@ use storage::invertedindex::chunk_manifest::ChunkManifest;
 pub(crate) fn dedupe_postings(list: &mut Vec<(u64, u32)>) {
     // A stable sort: within one row the incoming order (newest first) survives.
     list.sort_by_key(|(row, _)| *row);
-    let mut out: Vec<(u64, u32)> = Vec::with_capacity(list.len());
-    for (row, tf) in list.drain(..) {
-        match out.last() {
-            Some((last, _)) if *last == row => {}
-            _ => out.push((row, tf)),
+    let mut write = 0usize;
+    for read in 0..list.len() {
+        let (row, tf) = list[read];
+        if write == 0 || list[write - 1].0 != row {
+            list[write] = (row, tf);
+            write += 1;
         }
     }
-    *list = out;
+    list.truncate(write);
 }
 
 /// Merges duplicate rows in a `(row, tf, positions)` posting list, keeping the
@@ -945,16 +946,10 @@ impl MemoryIndexer {
     /// first: the tail, then the runs from the newest to the oldest. A stale
     /// copy in an older run is dropped, so a term that only lived in the old
     /// text of a re-inserted row disappears.
-    pub(crate) fn postings_newest_first(&self, term: &str) -> Vec<(u64, u32)> {
-        let mut hits: Vec<(u64, u32)> = self
-            .postings_of(term)
-            .map(|list| {
-                list.list
-                    .iter()
-                    .map(|(row, tf, _, _)| (*row, *tf))
-                    .collect()
-            })
-            .unwrap_or_default();
+    pub(crate) fn append_postings_newest_first(&self, term: &str, hits: &mut Vec<(u64, u32)>) {
+        if let Some(list) = self.postings_of(term) {
+            hits.extend(list.list.iter().map(|(row, tf, _, _)| (*row, *tf)));
+        }
         for run in self.runs.iter().rev() {
             let Ok(list) = run.reader.postings(term) else {
                 continue;
@@ -964,6 +959,11 @@ impl MemoryIndexer {
                     .filter(|(row, _)| self.run_entry_is_current(run.id, *row)),
             );
         }
+    }
+
+    pub(crate) fn postings_newest_first(&self, term: &str) -> Vec<(u64, u32)> {
+        let mut hits = Vec::new();
+        self.append_postings_newest_first(term, &mut hits);
         hits
     }
 
@@ -1112,27 +1112,72 @@ pub(crate) fn dedupe_sourced_entries(
 /// `delims` alone could not express it: `None` doubles for both "standard" and
 /// every CJK/n-gram family, which tokenised an `ik` index with the standard
 /// analyzer on both the write and the query side.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextTokenizer {
     /// `Some([])` splits on whitespace, `Some(chars)` only on `chars`,
     /// `None` uses the standard tokenizer.
-    pub(crate) delims: Option<Vec<char>>,
+    delims: Option<Vec<char>>,
     /// The analyzer the index was created with, when it is not one of the
     /// families `delims` already reproduces.
-    pub(crate) analyzer: Option<String>,
+    analyzer: Option<String>,
     /// `standard-<language>`: the stemmer that replaces the English default.
     /// `None` for plain `standard` and for a suffix the reference does not
     /// know, both of which keep `STEM_LANG_ENGLISH`.
-    pub(crate) stemmer: Option<analyzer::Stemmer>,
+    stemmer: Option<analyzer::Stemmer>,
+    /// Precomputed rendering of the three settings, used as the statement
+    /// cache key so a lookup never formats the tokenizer again. Private
+    /// fields + setters keep it in step with the settings.
+    cache_key: String,
+}
+
+impl Default for TextTokenizer {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
 }
 
 impl TextTokenizer {
     pub(crate) fn new(delims: Option<Vec<char>>, analyzer: Option<String>) -> Self {
-        Self {
+        let mut tokenizer = Self {
             delims,
             analyzer,
             stemmer: None,
-        }
+            cache_key: String::new(),
+        };
+        tokenizer.refresh_cache_key();
+        tokenizer
+    }
+
+    /// The precomputed cache key of this tokenizer's settings.
+    pub(crate) fn cache_key(&self) -> &str {
+        &self.cache_key
+    }
+
+    pub(crate) fn delims(&self) -> &Option<Vec<char>> {
+        &self.delims
+    }
+
+    pub(crate) fn analyzer(&self) -> Option<&str> {
+        self.analyzer.as_deref()
+    }
+
+    pub(crate) fn has_settings(&self) -> bool {
+        self.delims.is_some() || self.analyzer.is_some() || self.stemmer.is_some()
+    }
+
+    pub(crate) fn set_delims(&mut self, delims: Option<Vec<char>>) {
+        self.delims = delims;
+        self.refresh_cache_key();
+    }
+
+    /// Replace the stemmer and keep the cache key in step with the settings.
+    pub(crate) fn set_stemmer(&mut self, stemmer: Option<analyzer::Stemmer>) {
+        self.stemmer = stemmer;
+        self.refresh_cache_key();
+    }
+
+    fn refresh_cache_key(&mut self) {
+        self.cache_key = format!("{:?}|{:?}|{:?}", self.delims, self.analyzer, self.stemmer);
     }
 
     /// The `standard` analyzer this column tokenises with: the English default,
@@ -2776,6 +2821,21 @@ impl TextIndex {
             self.inflight = None;
         }
         self.overridden.retain(|row| !failed(*row));
+    }
+
+    /// One term's merged postings, without the `merge` HashMap/key clone.
+    /// Same source order and dedupe rule as [`Self::merge`].
+    pub(crate) fn merged_postings(&self, term: &str) -> Vec<(u64, u32)> {
+        let mut list: Vec<(u64, u32)> = Vec::new();
+        for mem in self.tails() {
+            mem.append_postings_newest_first(term, &mut list);
+        }
+        list.extend(self.reader.postings(term));
+        if !self.overridden.is_empty() {
+            list.retain(|(row, _)| !self.overridden.contains(row));
+        }
+        dedupe_postings(&mut list);
+        list
     }
 
     /// Postings for `terms`, merging every sealed segment

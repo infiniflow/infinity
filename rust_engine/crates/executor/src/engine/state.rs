@@ -103,6 +103,9 @@ pub enum QueryResult {
     Rows {
         columns: Vec<String>,
         rows: Batch,
+        /// Total rows matched before `LIMIT`/`OFFSET`, when the caller asked
+        /// for the `total_hits_count` option. `None` when the option was off.
+        total_hits_count: Option<usize>,
     },
 }
 
@@ -8083,6 +8086,202 @@ where
     READ_TS.scope(ts, f).await
 }
 
+tokio::task_local! {
+    /// Whether the statement running in this task must report its total hit
+    /// count (the request's `total_hits_count` option). Read by
+    /// `operator::lower`, which builds counting `Limit`/`Top` operators.
+    static TOTAL_HITS: bool;
+}
+
+/// Whether the statement running in this task asked for `total_hits_count`.
+pub(crate) fn total_hits_enabled() -> bool {
+    TOTAL_HITS.try_with(|want| *want).unwrap_or(false)
+}
+
+/// Runs `f` with the `total_hits_count` request flag as a **task local**.
+///
+/// Like [`with_read_ts`], the flag has to follow the statement across the
+/// awaits it is resumed on; a thread-local would be lost on a worker hop.
+pub(crate) fn with_total_hits<F: std::future::Future>(
+    want: bool,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    TOTAL_HITS.scope(want, f)
+}
+
+/// Per-statement caches shared by every branch of a query: the statement's read
+/// timestamp is fixed, so analyzed terms, the live row population, the index
+/// catalog and resolved filter masks are shared across its branches.
+type TokenizedTextCache =
+    std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>>;
+type AnalyzerTermsCache =
+    std::collections::HashMap<String, std::collections::HashMap<String, Vec<(String, u32)>>>;
+type FulltextMaskCell = Arc<tokio::sync::Mutex<Option<Arc<common::RowBitmap>>>>;
+type FulltextMaskCache = std::collections::HashMap<String, FulltextMaskCell>;
+
+/// Cache hits clone the value while holding the lock. Misses are resolved
+/// outside it, since loading an index may await I/O.
+pub(super) struct LookupCache<T>(std::sync::Mutex<std::collections::HashMap<String, T>>);
+
+impl<T> Default for LookupCache<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::default())
+    }
+}
+
+impl<T: Clone> LookupCache<T> {
+    pub(super) fn get(&self, key: &str) -> Option<T> {
+        self.0.lock().ok()?.get(key).cloned()
+    }
+
+    pub(super) fn insert(&self, key: String, value: T) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.insert(key, value);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct QueryCache {
+    /// `tokenize_text` results keyed by `(tokenizer key, text)`, nested so a
+    /// hit borrows both keys without allocating.
+    tokenized_text: std::sync::Mutex<TokenizedTextCache>,
+    /// `SearchDriver::analyzer_terms` results keyed by `(analyzer, text)`.
+    analyzer_terms: std::sync::Mutex<AnalyzerTermsCache>,
+    /// `fulltext_filter_mask` results keyed by table + canonical expression.
+    ///
+    /// The cell lock is only held to read or store the mask; computing happens
+    /// outside it so concurrent branches never wait on each other's scan. The
+    /// mask is shared behind an `Arc` so a hit is a refcount bump, not a copy.
+    fulltext_masks: std::sync::Mutex<FulltextMaskCache>,
+    /// `columnar_mask_rows` results keyed by table + canonical filter list,
+    /// shared behind an `Arc` so a whole-filter hit is a refcount bump.
+    filter_masks: std::sync::Mutex<std::collections::HashMap<String, Arc<common::RowMask>>>,
+    /// Sorted live row ids per table (ascending, fixed for this statement).
+    live_rows: std::sync::Mutex<std::collections::HashMap<String, Arc<Vec<usize>>>>,
+    /// Base index catalog per table (without per-query full-text terms).
+    catalogs:
+        std::sync::Mutex<std::collections::HashMap<String, planner::index_scan::IndexCatalog>>,
+    /// Resolved column tokenizer per `(table, column)`.
+    pub(super) column_tokenizers: LookupCache<TextTokenizer>,
+    /// Resolved index id and tokenizer per named FULLTEXT selection.
+    pub(super) fulltext_records: LookupCache<(u64, TextTokenizer)>,
+    /// Loaded index handle and tokenizer per selection.
+    pub(super) text_indexes: LookupCache<(SharedTextIndex, TextTokenizer)>,
+}
+
+impl QueryCache {
+    pub(crate) fn cached_text(&self, tokenizer: &TextTokenizer, text: &str) -> Option<Vec<String>> {
+        self.tokenized_text
+            .lock()
+            .ok()?
+            .get(tokenizer.cache_key())?
+            .get(text)
+            .cloned()
+    }
+
+    pub(crate) fn store_text(&self, tokenizer: &TextTokenizer, text: &str, terms: &[String]) {
+        if let Ok(mut map) = self.tokenized_text.lock() {
+            map.entry(tokenizer.cache_key().to_owned())
+                .or_default()
+                .insert(text.to_owned(), terms.to_vec());
+        }
+    }
+
+    pub(crate) fn cached_analyzer_terms(
+        &self,
+        analyzer: &str,
+        text: &str,
+    ) -> Option<Vec<(String, u32)>> {
+        self.analyzer_terms
+            .lock()
+            .ok()?
+            .get(analyzer)?
+            .get(text)
+            .cloned()
+    }
+
+    pub(crate) fn store_analyzer_terms(&self, analyzer: &str, text: &str, terms: &[(String, u32)]) {
+        if let Ok(mut map) = self.analyzer_terms.lock() {
+            map.entry(analyzer.to_owned())
+                .or_default()
+                .insert(text.to_owned(), terms.to_vec());
+        }
+    }
+
+    pub(crate) fn fulltext_mask_cell(
+        &self,
+        key: &str,
+    ) -> Arc<tokio::sync::Mutex<Option<Arc<common::RowBitmap>>>> {
+        let mut map = self
+            .fulltext_masks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    pub(crate) fn cached_filter_mask(&self, key: &str) -> Option<Arc<common::RowMask>> {
+        self.filter_masks.lock().ok()?.get(key).cloned()
+    }
+
+    pub(crate) fn store_filter_mask(&self, key: String, mask: Arc<common::RowMask>) {
+        if let Ok(mut map) = self.filter_masks.lock() {
+            map.insert(key, mask);
+        }
+    }
+
+    pub(crate) fn cached_live_rows(&self, table: &str) -> Option<Arc<Vec<usize>>> {
+        self.live_rows.lock().ok()?.get(table).cloned()
+    }
+
+    pub(crate) fn store_live_rows(&self, table: &str, rows: Arc<Vec<usize>>) {
+        if let Ok(mut map) = self.live_rows.lock() {
+            map.insert(table.to_owned(), rows);
+        }
+    }
+
+    pub(crate) fn cached_catalog(&self, key: &str) -> Option<planner::index_scan::IndexCatalog> {
+        self.catalogs.lock().ok()?.get(key).cloned()
+    }
+
+    pub(crate) fn store_catalog(&self, key: &str, catalog: planner::index_scan::IndexCatalog) {
+        if let Ok(mut map) = self.catalogs.lock() {
+            map.insert(key.to_owned(), catalog);
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The per-statement [`QueryCache`]. Scoped by `execute_stmt`, so a search
+    /// statement's branches share one cache and the next statement starts
+    /// empty.
+    static QUERY_CACHE: Arc<QueryCache>;
+}
+
+/// The current statement's cache, if one is active.
+pub(crate) fn query_cache_handle() -> Option<Arc<QueryCache>> {
+    QUERY_CACHE.try_with(Arc::clone).ok()
+}
+
+/// Runs `f` with a fresh per-statement [`QueryCache`].
+pub(crate) async fn with_query_cache<T, F>(f: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    QUERY_CACHE.scope(Arc::new(QueryCache::default()), f).await
+}
+
+/// Runs `f` under an already-created [`QueryCache`] (used when a branch runs
+/// on its own task and has to inherit the parent statement's cache).
+pub(crate) async fn with_query_cache_handle<T, F>(cache: Arc<QueryCache>, f: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    QUERY_CACHE.scope(cache, f).await
+}
+
 /// How many times a statement re-runs after a retryable conflict
 /// (`QueryContext::QueryStatement` loops without a bound; this only stops a
 /// statement that conflicts with itself).
@@ -10830,8 +11029,7 @@ impl RowFulltextProvider<'_> {
     fn is_substring(&self, column: usize, index: Option<&str>) -> bool {
         match self.index_for(column, index) {
             Some((_, tokenizer)) => tokenizer
-                .analyzer
-                .as_deref()
+                .analyzer()
                 .is_some_and(|analyzer| analyzer.to_ascii_lowercase().starts_with("sparsegram")),
             None => self.substring,
         }
@@ -11590,6 +11788,18 @@ pub(crate) fn parse_tensor_leaves(text: &str) -> Vec<Vec<f64>> {
     out
 }
 
+/// A float literal always carrying a fractional part, so the SQL lexer reads it
+/// as a float rather than an integer.
+pub fn fmt_float_literal(f: f64) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(16);
+    let _ = write!(&mut s, "{f}");
+    if !(s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN")) {
+        s.push_str(".0");
+    }
+    s
+}
+
 /// The query vectors of a `SEARCH MATCH …` statement, flattened row-major.
 ///
 /// The parser hands a nested literal over as **one string per outer group** -
@@ -11938,17 +12148,36 @@ pub(crate) fn standard_tokenize(s: &str) -> Vec<String> {
 /// searches `family` while the port searched `famili` — different document
 /// sets and scores for every word whose stem is not strictly shorter.
 pub(crate) fn tokenize_text(s: &str, tokenizer: &TextTokenizer) -> Vec<String> {
-    // A column indexed with a real analyzer (`ik`, `rag-chinese`, `ngram`, …)
-    // tokenises the query with that same analyzer (`Analyzer::Analyze`); the
-    // delimiter families below are the ones the analyzer reproduces.
-    if let Some(terms) = tokenizer.analyze(s) {
-        return terms
+    if let Some(cache) = query_cache_handle() {
+        if let Some(terms) = cache.cached_text(tokenizer, s) {
+            return terms;
+        }
+        let terms = tokenize_text_uncached(s, tokenizer);
+        cache.store_text(tokenizer, s, &terms);
+        return terms;
+    }
+    tokenize_text_uncached(s, tokenizer)
+}
+
+fn analyzed_words(s: &str, tokenizer: &TextTokenizer) -> Option<Vec<String>> {
+    Some(
+        tokenizer
+            .analyze(s)?
             .into_iter()
             .map(|term| term.text)
             .filter(|term| !term.is_empty())
-            .collect();
+            .collect(),
+    )
+}
+
+fn tokenize_text_uncached(s: &str, tokenizer: &TextTokenizer) -> Vec<String> {
+    // A column indexed with a real analyzer (`ik`, `rag-chinese`, `ngram`, …)
+    // tokenises the query with that same analyzer (`Analyzer::Analyze`); the
+    // delimiter families below are the ones the analyzer reproduces.
+    if let Some(words) = analyzed_words(s, tokenizer) {
+        return words;
     }
-    let delims = &tokenizer.delims;
+    let delims = tokenizer.delims();
     // The C++ default analyzer is `standard` (`index_full_text_impl.cpp:68`) — a
     // `StandardAnalyzer` with `STEM_LANG_ENGLISH` (`analyzer_pool_impl.cpp:266-289`)
     // — so the `None` (standard) case emits the word and its stem at one
@@ -12004,14 +12233,10 @@ where
 /// [`fold_to_shorter_per_offset`]), so a boolean query for `second text
 /// multiple` scores 3, not 4.
 pub(crate) fn tokenize_index_text(s: &str, tokenizer: &TextTokenizer) -> Vec<String> {
-    if let Some(terms) = tokenizer.analyze(s) {
-        return terms
-            .into_iter()
-            .map(|term| term.text)
-            .filter(|term| !term.is_empty())
-            .collect();
+    if let Some(words) = analyzed_words(s, tokenizer) {
+        return words;
     }
-    let delims = &tokenizer.delims;
+    let delims = tokenizer.delims();
     if delims.is_some() {
         return split_words(s, delims);
     }
@@ -12036,7 +12261,7 @@ pub(crate) fn tokenize_index_terms(s: &str, tokenizer: &TextTokenizer) -> Vec<(S
             .map(|term| (term.text, term.word_offset, term.payload))
             .collect();
     }
-    let delims = &tokenizer.delims;
+    let delims = tokenizer.delims();
     if delims.is_some() {
         return split_words(s, delims)
             .into_iter()
@@ -12083,11 +12308,8 @@ pub(crate) fn tokenize_bounded_index_terms(
     }
 
     let mut terms = Vec::new();
-    if let Some(delims) = tokenizer
-        .delims
-        .as_ref()
-        .filter(|_| tokenizer.analyzer.is_none())
-    {
+    let delims = tokenizer.delims();
+    if let Some(delims) = delims.as_ref().filter(|_| tokenizer.analyzer().is_none()) {
         // Delimiter-based analyzers only fold ASCII case. Copy each token
         // straight into the result rather than first collecting the split.
         let words = s.split(|ch: char| {
@@ -12105,7 +12327,7 @@ pub(crate) fn tokenize_bounded_index_terms(
         return Ok(terms);
     }
 
-    let analyzer = tokenizer.analyzer.as_deref().unwrap_or_default();
+    let analyzer = tokenizer.analyzer().unwrap_or_default();
     if analyzer.starts_with("ngram") || analyzer.starts_with("sparsegram") {
         // The borrowed gram iterators index the input's Unicode positions
         // before emitting the first term.

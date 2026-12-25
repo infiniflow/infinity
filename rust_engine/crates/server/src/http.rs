@@ -1709,7 +1709,10 @@ fn rows_of(results: Vec<QueryResult>) -> (Vec<String>, Vec<Vec<String>>) {
     let mut cols = Vec::new();
     let mut rows = Vec::new();
     for r in results {
-        if let QueryResult::Rows { columns, rows: rs } = r {
+        if let QueryResult::Rows {
+            columns, rows: rs, ..
+        } = r
+        {
             cols = columns;
             rows = rs
                 .iter()

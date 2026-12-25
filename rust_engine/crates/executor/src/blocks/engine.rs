@@ -17,6 +17,22 @@ const SMVE_MAX_DELTA_CHUNKS: usize = 16;
 use super::*;
 use crate::engine::pg_compat::materialization::{self, Materialization};
 
+/// Bounded projections own their budget. Fusion children share the PG request
+/// budget and must lock it only for a charge, never across a block read.
+enum ColumnBudget<'a> {
+    Explicit(&'a mut Materialization),
+    Request(materialization::RequestMemory),
+}
+
+impl ColumnBudget<'_> {
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        match self {
+            Self::Explicit(limit) => limit.charge(bytes),
+            Self::Request(memory) => memory.lock().unwrap().charge(bytes),
+        }
+    }
+}
+
 /// A block's rows as the mirror stores them: the column texts, then
 /// `(row id, cells)` per row.
 pub(crate) type BlockRows = (Vec<String>, Vec<(usize, Vec<String>)>);
@@ -5724,6 +5740,26 @@ impl Engine {
         scanned.map_or_else(|_| Default::default(), |()| out)
     }
 
+    /// Sorted live row ids, cached for the current statement (whose read
+    /// timestamp is fixed, so every mask in it sees the same population).
+    pub(crate) fn cached_live_row_ids(&self, table: &str) -> Result<std::sync::Arc<Vec<usize>>> {
+        let cache = crate::engine::state::query_cache_handle();
+        if let Some(cache) = &cache {
+            if let Some(rows) = cache.cached_live_rows(table) {
+                return Ok(rows);
+            }
+        }
+        let ids = self.live_row_ids(table);
+        materialization::reserve_elements::<usize>(ids.len())?;
+        let mut live: Vec<usize> = ids.into_iter().collect();
+        live.sort_unstable();
+        let live = std::sync::Arc::new(live);
+        if let Some(cache) = &cache {
+            cache.store_live_rows(table, std::sync::Arc::clone(&live));
+        }
+        Ok(live)
+    }
+
     /// The live row ids inside the half-open `ranges` (sorted, non-overlapping):
     /// what a SPANN uncovered-range probe scores exactly.
     ///
@@ -7797,7 +7833,20 @@ impl Engine {
         wanted: &[usize],
         bounds: Option<&ColumnBounds>,
     ) -> Result<Option<Batch>> {
-        self.read_columns_with_limit(table, wanted, bounds, None, None)
+        Ok(self
+            .read_columns_with_limit(table, wanted, bounds, None, None)?
+            .map(|(_, batch)| batch))
+    }
+
+    /// Like [`Self::read_columns_batch`], also returning the row ids in the
+    /// same order. Returns `None` if a block cannot be mapped, never a partial
+    /// batch.
+    pub(crate) fn read_columns_batch_with_ids(
+        &self,
+        table: &str,
+        wanted: &[usize],
+    ) -> Result<Option<(Vec<usize>, Batch)>> {
+        self.read_columns_with_limit(table, wanted, None, None, None)
     }
 
     pub(crate) fn read_columns_batch_bounded(
@@ -7810,7 +7859,7 @@ impl Engine {
     ) -> Result<Option<Batch>> {
         let result = self.read_columns_with_limit(table, wanted, bounds, Some(limit), page)?;
         limit.check()?;
-        Ok(result)
+        Ok(result.map(|(_, batch)| batch))
     }
 
     fn read_columns_with_limit(
@@ -7820,32 +7869,39 @@ impl Engine {
         bounds: Option<&ColumnBounds>,
         limit: Option<&mut Materialization>,
         page: Option<&BoundedPage<'_>>,
-    ) -> Result<Option<Batch>> {
+    ) -> Result<Option<(Vec<usize>, Batch)>> {
+        let mut budget = limit
+            .map(ColumnBudget::Explicit)
+            .or_else(|| materialization::current().map(ColumnBudget::Request));
         let mut codebook_error = None;
         let result = self.read_columns_with_limit_opt(
             table,
             wanted,
             bounds,
-            limit,
+            budget.as_mut(),
             page,
             &mut codebook_error,
         );
+        // A failed charge stops the optional decoder. Propagate it before
+        // callers can interpret None as permission to try a row scan.
+        if let Some(ColumnBudget::Request(memory)) = budget {
+            memory.lock().unwrap().check()?;
+        }
         match codebook_error {
             Some(error) => Err(error),
             None => Ok(result),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn read_columns_with_limit_opt(
         &self,
         table: &str,
         wanted: &[usize],
         bounds: Option<&ColumnBounds>,
-        mut limit: Option<&mut Materialization>,
+        mut limit: Option<&mut ColumnBudget<'_>>,
         page: Option<&BoundedPage<'_>>,
         codebook_error: &mut Option<Error>,
-    ) -> Option<Batch> {
+    ) -> Option<(Vec<usize>, Batch)> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
         let types: Vec<i32> = meta
@@ -7892,10 +7948,9 @@ impl Engine {
             let read_patch =
                 (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
             let Ok(block) = self.block_map(&table, &root, *id) else {
-                if limit.is_some() {
-                    return None;
-                }
-                break;
+                // Never answer a partial batch: a bounded scan would under-fill
+                // the page and a mask could silently drop a whole block's rows.
+                return None;
             };
             let version = block.version();
             let row_count: usize = version
@@ -8043,7 +8098,7 @@ impl Engine {
                         continue;
                     }
                 }
-                let cell = |pos: usize, limit: Option<&mut Materialization>| {
+                let cell = |pos: usize, limit: Option<&mut ColumnBudget<'_>>| {
                     let col_id = order.get(pos).copied();
                     if let Some(limit) = limit {
                         if let Some(vector) = col_id.and_then(|id| pending.vector_at(index, id)) {
@@ -8125,6 +8180,8 @@ impl Engine {
         if out_of_order && row_count > 0 {
             let mut order: Vec<usize> = (0..row_count).collect();
             order.sort_by_key(|i| seqs[*i]);
+            let sorted_seqs: Vec<usize> = order.iter().map(|&i| seqs[i]).collect();
+            seqs = sorted_seqs;
             for column in &mut data {
                 if let Some(limit) = limit.as_deref_mut() {
                     limit.charge(column.allocated_bytes())?;
@@ -8132,13 +8189,16 @@ impl Engine {
                 *column = permute_column(column, &order);
             }
         }
-        Some(Batch::new(
-            wanted
-                .iter()
-                .map(|pos| meta.columns.get(*pos).cloned().unwrap_or_default())
-                .collect(),
-            data,
-            row_count,
+        Some((
+            seqs,
+            Batch::new(
+                wanted
+                    .iter()
+                    .map(|pos| meta.columns.get(*pos).cloned().unwrap_or_default())
+                    .collect(),
+                data,
+                row_count,
+            ),
         ))
     }
     /// The rows at `rows` only, decoded in rowid order, as typed column
@@ -8411,7 +8471,7 @@ impl Engine {
         pos: usize,
         slots: &[usize],
         out: &mut ColumnData,
-        limit: Option<&mut Materialization>,
+        limit: Option<&mut ColumnBudget<'_>>,
         charge_outline: bool,
         seq_base: u64,
         patch: Option<PatchRead<'_>>,
@@ -8448,7 +8508,7 @@ impl Engine {
         pos: usize,
         slots: &[usize],
         out: &mut ColumnData,
-        mut limit: Option<&mut Materialization>,
+        mut limit: Option<&mut ColumnBudget<'_>>,
         charge_outline: bool,
         seq_base: u64,
         patch: Option<PatchRead<'_>>,

@@ -108,7 +108,9 @@ async fn write_simple_query(
                     }
                 };
                 let tag = match result {
-                    QueryResult::Rows { mut columns, rows } => {
+                    QueryResult::Rows {
+                        mut columns, rows, ..
+                    } => {
                         // Several legacy SHOW results carry anonymous columns.
                         // The batch retains the column buffers even when names
                         // were omitted from the native response.

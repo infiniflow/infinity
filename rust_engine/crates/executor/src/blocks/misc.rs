@@ -1515,6 +1515,55 @@ mod tests {
         assert_round_trip(e, dir.path(), "t").await;
     }
 
+    async fn import_documents(e: &Engine, table: &str, base: i64, count: i64) {
+        let rows = (base..base + count)
+            .map(|id| {
+                vec![
+                    parser::Literal::Int(id),
+                    parser::Literal::Str(format!("doc-{id}")),
+                ]
+            })
+            .collect();
+        e.import_literals(table, None, rows).await.unwrap();
+    }
+
+    /// A block that cannot be mapped makes the strict mask reader answer
+    /// `None` instead of a partial batch the filter mask would trust as the
+    /// whole live row set; a short mask would silently drop every row of the
+    /// missing block from a vector/full-text search.
+    #[tokio::test]
+    async fn mask_column_reader_is_strict_when_a_block_cannot_be_mapped() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE strict_mask (id INT, name VARCHAR);")
+            .await
+            .unwrap();
+        for base in [0i64, 8192] {
+            import_documents(&e, "default_db.strict_mask", base, 8192).await;
+        }
+        e.flush().await.unwrap();
+        let blocks = e.visible_block_ids("default_db.strict_mask");
+        assert_eq!(blocks.len(), 2, "one block per source segment: {blocks:?}");
+        // Remove the second block's files before any reader maps it.
+        e.drop_block_maps(blocks[0].table_id);
+        let second = blocks[1];
+        let block_dir = e.blocks_root().join(storage::definition::format::block_dir(
+            second.db_id,
+            second.table_id,
+            second.segment_id,
+            second.block_id,
+        ));
+        tokio::fs::remove_dir_all(&block_dir).await.unwrap();
+        assert!(
+            e.read_columns_batch_with_ids("default_db.strict_mask", &[0])
+                .unwrap()
+                .is_none(),
+            "a failed block map must not answer a partial batch to the mask reader"
+        );
+    }
+
     /// A compressed segment is renumbered (`seg_4`, rows `0..230`), so its block
     /// ids no longer line up with the source segments - exactly the case that
     /// made a rewrite disagree with the files.
@@ -1569,21 +1618,7 @@ mod tests {
             .unwrap();
         let mut base = 0i64;
         for _ in 0..4 {
-            e.import_literals(
-                "default_db.t",
-                None,
-                (0..8192)
-                    .map(|i| {
-                        let k = base + i;
-                        vec![
-                            parser::Literal::Int(k),
-                            parser::Literal::Str(format!("doc-{k}")),
-                        ]
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap();
+            import_documents(&e, "default_db.t", base, 8192).await;
             base += 8192;
         }
         e.flush().await.unwrap();
@@ -1729,21 +1764,7 @@ mod tests {
             .await
             .unwrap();
         for base in [0i64, 100, 200, 300] {
-            e.import_literals(
-                "default_db.t",
-                None,
-                (0..100)
-                    .map(|i| {
-                        let k = base + i;
-                        vec![
-                            parser::Literal::Int(k),
-                            parser::Literal::Str(format!("doc-{k}")),
-                        ]
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap();
+            import_documents(&e, "default_db.t", base, 100).await;
         }
         e.flush().await.unwrap();
         let sources = e.visible_block_ids("t");

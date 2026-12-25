@@ -6516,6 +6516,25 @@ impl Engine {
         catalog
     }
 
+    /// [`Self::index_catalog`] cached for the current statement, keyed by the
+    /// table and the column scope the catalog was built against.
+    pub(crate) fn cached_index_catalog(
+        &self,
+        table: &str,
+        columns: &[String],
+    ) -> planner::index_scan::IndexCatalog {
+        let key = format!("{table}\u{0}{columns:?}");
+        if let Some(cache) = crate::engine::state::query_cache_handle() {
+            if let Some(catalog) = cache.cached_catalog(&key) {
+                return catalog;
+            }
+            let catalog = self.index_catalog(table, columns);
+            cache.store_catalog(&key, catalog.clone());
+            return catalog;
+        }
+        self.index_catalog(table, columns)
+    }
+
     /// The analyzed form of every `filter_fulltext` query in `predicate`.
     ///
     /// C++ hands the query text to a `SearchDriver` built from the column's
@@ -6570,28 +6589,8 @@ impl Engine {
                     let index_opt = planner::fulltext_index_option(options).map(str::to_owned);
                     let named_record = match index_opt.as_deref() {
                         Some(index_name) => {
-                            let record = indexes
-                                .iter()
-                                .find(|im| {
-                                    im.name == index_name
-                                        && im.column == name
-                                        && im.index_type.eq_ignore_ascii_case("FULLTEXT")
-                                })
-                                .ok_or_else(|| {
-                                    Error::Invalid(format!(
-                                        "FULLTEXT index '{index_name}' doesn't exist on column '{name}'"
-                                    ))
-                                })?;
-                            let has_analyzer = record
-                                .options
-                                .iter()
-                                .any(|(key, _)| key.eq_ignore_ascii_case("analyzer"));
-                            let tokenizer = if has_analyzer {
-                                TextTokenizer::of_record(record, TextTokenizer::default())
-                            } else {
-                                TextTokenizer::of_record(record, self.index_tokenizer(table, &name))
-                            };
-                            Some((record.id, tokenizer))
+                            let options = format!("index={index_name}");
+                            self.cached_fulltext_filter_record(table, &name, &options)?
                         }
                         None => None,
                     };
@@ -6608,7 +6607,7 @@ impl Engine {
                         None => {
                             let tokenizer = match named_record {
                                 Some((_, tokenizer)) => tokenizer,
-                                None => self.index_tokenizer(table, &name),
+                                None => self.cached_index_tokenizer(table, &name),
                             };
                             tokenizers.insert(key.clone(), tokenizer.clone());
                             tokenizer
@@ -7235,7 +7234,7 @@ impl Engine {
             self.index_delims(table, column),
             self.index_analyzer(table, column),
         );
-        tokenizer.stemmer = self.index_stemmer(table, column);
+        tokenizer.set_stemmer(self.index_stemmer(table, column));
         tokenizer
     }
 
@@ -7305,7 +7304,7 @@ impl Engine {
         let tokenizer = if has_analyzer {
             TextTokenizer::of_record(&record, TextTokenizer::default())
         } else {
-            TextTokenizer::of_record(&record, self.index_tokenizer(table, column))
+            TextTokenizer::of_record(&record, self.cached_index_tokenizer(table, column))
         };
         Ok(Some((record.id, tokenizer)))
     }
@@ -7326,7 +7325,7 @@ impl Engine {
                     "filter_fulltext names no column of the table".into(),
                 ));
             };
-            self.fulltext_filter_record(table, name, &format!("index={index_name}"))?;
+            self.cached_fulltext_filter_record(table, name, &format!("index={index_name}"))?;
         }
         Ok(())
     }
@@ -7354,24 +7353,26 @@ impl TextTokenizer {
     }
 
     pub(crate) fn from_analyzer_name(name: &str) -> Self {
-        let mut tokenizer = Self::default();
         match analyzer::parse_analyzer_name(name) {
             Ok(analyzer::AnalyzerName::Whitespace { delimiters }) => {
-                tokenizer.delims = Some(delimiters.chars().collect());
+                let mut tokenizer = Self::default();
+                tokenizer.set_delims(Some(delimiters.chars().collect()));
+                tokenizer
             }
             Ok(analyzer::AnalyzerName::Standard { language }) => {
+                let mut tokenizer = Self::default();
                 let stemmer = analyzer::standard_stemmer(language);
                 if !matches!(
                     stemmer,
                     analyzer::Stemmer::Snowball(rust_stemmers::Algorithm::English)
                 ) {
-                    tokenizer.stemmer = Some(stemmer);
+                    tokenizer.set_stemmer(Some(stemmer));
                 }
+                tokenizer
             }
-            Ok(_) => tokenizer.analyzer = Some(name.to_owned()),
-            Err(_) => {}
+            Ok(_) => Self::new(None, Some(name.to_owned())),
+            Err(_) => Self::default(),
         }
-        tokenizer
     }
 }
 

@@ -231,6 +231,52 @@ impl TaskScheduler {
         self.handle.spawn(job)
     }
 
+    /// Spawn a child of the current statement. The caller owns the join set,
+    /// so dropping a cancelled statement also aborts its outstanding children.
+    pub(crate) fn spawn_statement_child<F, T>(
+        &self,
+        tasks: &mut tokio::task::JoinSet<T>,
+        job: F,
+    ) -> tokio::task::AbortHandle
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        use crate::engine::{
+            pg_compat::{cancellation, materialization},
+            state, statements,
+        };
+        let session = statements::active_session();
+        let read_ts = state::read_ts();
+        let total_hits = state::total_hits_enabled();
+        let cache = state::query_cache_handle();
+        let memory = materialization::current();
+        let cancel = cancellation::current();
+        let cached = async move {
+            match cache {
+                Some(cache) => state::with_query_cache_handle(cache, job).await,
+                None => job.await,
+            }
+        };
+        let budgeted = async move {
+            match memory {
+                Some(memory) => materialization::scope(memory, cached).await,
+                None => cached.await,
+            }
+        };
+        let cancellable = async move {
+            match cancel {
+                Some(cancel) => crate::engine::pg_compat::with_cancellation(cancel, budgeted).await,
+                None => budgeted.await,
+            }
+        };
+        let scoped = state::with_read_ts(read_ts, state::with_total_hits(total_hits, cancellable));
+        tasks.spawn_on(
+            statements::with_pool_session_async(session, scoped),
+            &self.handle,
+        )
+    }
+
     /// A long-lived **blocking** consumer that owns a queue for the life of
     /// the process - the row allocator.
     ///
@@ -331,6 +377,24 @@ impl TaskScheduler {
         if let Ok(runtime) = std::sync::Arc::try_unwrap(runtime) {
             runtime.shutdown_timeout(wait);
         }
+    }
+
+    /// Run a synchronous read for an RPC that already owns a statement ID.
+    /// Scope a copy so ending the read cannot clear the caller's ID on fallback
+    /// or leak it into another job. Write jobs must transfer ownership separately.
+    pub async fn spawn_statement_read<F, T>(&self, read: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let pending = txn::PENDING_TXN_ID
+            .try_with(|slot| *slot.borrow())
+            .ok()
+            .flatten();
+        self.spawn_blocking(move || {
+            txn::PENDING_TXN_ID.sync_scope(std::cell::RefCell::new(pending), read)
+        })
+        .await
     }
 
     /// Runs `f` on the **blocking pool** and awaits it.
@@ -492,6 +556,24 @@ pub fn scheduler() -> &'static TaskScheduler {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn statement_read_reuses_the_rpc_id_and_keeps_it_for_fallback() {
+        txn::with_pending_txn_value(Some(42), async {
+            let id = scheduler()
+                .spawn_statement_read(txn::take_current_pending_txn)
+                .await;
+            assert_eq!(id, Some(42));
+            assert_eq!(txn::take_current_pending_txn(), Some(42));
+        })
+        .await;
+        assert_eq!(
+            scheduler()
+                .spawn_statement_read(txn::take_current_pending_txn)
+                .await,
+            None
+        );
+    }
 
     /// The pool is process-wide, so fragments from different statements share
     /// it instead of paying for threads of their own.

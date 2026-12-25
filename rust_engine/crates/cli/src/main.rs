@@ -1116,7 +1116,7 @@ fn print_result(r: &QueryResult) {
         QueryResult::Inserted { count } => println!("INSERT {count} row(s)"),
         QueryResult::Deleted { count } => println!("DELETE {count} row(s)"),
         QueryResult::Updated { count } => println!("UPDATE {count} row(s)"),
-        QueryResult::Rows { columns, rows } => {
+        QueryResult::Rows { columns, rows, .. } => {
             if !columns.is_empty() {
                 println!("{}", columns.join(" | "));
             }
@@ -1242,7 +1242,7 @@ impl sqllogictest::DB for SltDb {
             return Ok(sqllogictest::DBOutput::StatementComplete(0));
         };
         Ok(match last {
-            QueryResult::Rows { columns, rows } => sqllogictest::DBOutput::Rows {
+            QueryResult::Rows { columns, rows, .. } => sqllogictest::DBOutput::Rows {
                 // The crate's default column validator does not compare kinds;
                 // text is what the wire renders anyway.
                 types: vec![sqllogictest::DefaultColumnType::Text; columns.len().max(1)],

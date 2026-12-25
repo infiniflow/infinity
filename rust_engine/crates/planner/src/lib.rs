@@ -481,7 +481,9 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                     .iter()
                     .any(|k| ty_up.starts_with(k));
                     match args.first() {
-                        Some(ExprAst::Literal(Literal::Array(_))) if !vector_target => {
+                        Some(ExprAst::Literal(Literal::Array(_) | Literal::Vector(_)))
+                            if !vector_target =>
+                        {
                             return Err(Error::Invalid(format!("cannot cast an array to '{ty}'")))
                         }
                         Some(ExprAst::Literal(_)) if vector_target => {

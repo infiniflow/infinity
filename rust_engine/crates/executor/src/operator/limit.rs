@@ -149,6 +149,11 @@ impl PhysicalOperator for Limit {
         let input_row_count: usize = input.iter().map(DataChunk::row_count).sum();
 
         let mut counter = self.counter.get();
+        // A counting limit reports every input row, including a whole batch
+        // skipped by OFFSET (`LimitCounter::AddHitsCount`).
+        if self.total_hits_count_flag {
+            counter.add_hits_count(input_row_count);
+        }
         let mut offset = counter.offset(input_row_count);
         let mut output = Vec::new();
         if offset < input_row_count {
@@ -178,9 +183,6 @@ impl PhysicalOperator for Limit {
                 if limit == 0 {
                     break;
                 }
-            }
-            if self.total_hits_count_flag {
-                counter.add_hits_count(input_row_count);
             }
         }
         self.counter.set(counter);
@@ -260,23 +262,25 @@ mod tests {
 
     #[tokio::test]
     async fn counting_hits_does_not_stop_early() {
-        let mut operators: Vec<Box<dyn PhysicalOperator>> =
-            vec![Box::new(Limit::counting_hits(0, 10))];
-        let mut ctx = OperatorContext { block_capacity: 8 };
-        let mut states = OperatorStates::new(&operators);
-        let mut source = super::super::RowsSource::new(rows(0..100), 1, 8);
-        { super::super::run_fragment(&mut operators, &mut ctx, &mut states, &mut source) }
-            .await
-            .unwrap();
-        let out: Vec<Vec<Value>> = std::mem::take(&mut states.state_mut(0).data_blocks)
-            .into_iter()
-            .flat_map(DataChunk::into_rows)
-            .collect();
-        assert_eq!(out, rows(0..10));
-        // Every input row was counted, not just the first batch.
-        assert_eq!(source.remaining(), 0);
-        assert!(states.state(0).total_hits_count_flag);
-        assert_eq!(states.state(0).total_hits_count, 100);
+        // OFFSET 10 skips the entire first batch, which must still count.
+        for (offset, limit, expected) in [(0, 10, 0..10), (10, 5, 10..15)] {
+            let mut operators: Vec<Box<dyn PhysicalOperator>> =
+                vec![Box::new(Limit::counting_hits(offset, limit))];
+            let mut ctx = OperatorContext { block_capacity: 8 };
+            let mut states = OperatorStates::new(&operators);
+            let mut source = super::super::RowsSource::new(rows(0..100), 1, 8);
+            { super::super::run_fragment(&mut operators, &mut ctx, &mut states, &mut source) }
+                .await
+                .unwrap();
+            let out: Vec<Vec<Value>> = std::mem::take(&mut states.state_mut(0).data_blocks)
+                .into_iter()
+                .flat_map(DataChunk::into_rows)
+                .collect();
+            assert_eq!(out, rows(expected));
+            assert_eq!(source.remaining(), 0);
+            assert!(states.state(0).total_hits_count_flag);
+            assert_eq!(states.state(0).total_hits_count, 100);
+        }
     }
 
     #[test]

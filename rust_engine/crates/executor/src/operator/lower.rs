@@ -125,24 +125,10 @@ pub fn lower(plan: &LogicalPlan) -> Result<Lowered> {
                 cursor = input;
             }
             LogicalPlan::Limit { .. } | LogicalPlan::Offset { .. } => {
-                if let Some((keys, limit, offset, rest)) = fuse_top(cursor) {
-                    operators.push(Box::new(Top::new(keys, limit, offset)));
-                    cursor = rest;
-                } else {
-                    // A `Limit`/`Offset` on its own: the offset budget skips
-                    // rows, the limit budget keeps them.
-                    match cursor {
-                        LogicalPlan::Limit { input, n } => {
-                            operators.push(Box::new(Limit::new(0, *n)));
-                            cursor = input;
-                        }
-                        LogicalPlan::Offset { input, n } => {
-                            operators.push(Box::new(Limit::new(*n, u64::MAX)));
-                            cursor = input;
-                        }
-                        _ => unreachable!("matched Limit/Offset above"),
-                    }
-                }
+                let (operator, input) =
+                    lower_page(cursor, crate::engine::state::total_hits_enabled());
+                operators.push(operator);
+                cursor = input;
             }
             LogicalPlan::Sort { input, keys } => {
                 // A sort that is not fused into a `Top`.
@@ -218,26 +204,35 @@ pub fn lower(plan: &LogicalPlan) -> Result<Lowered> {
     }
 }
 
-/// A `Top` recognised in the plan: the sort keys, the limit, the offset and
-/// the input below the sort.
-type FusedTop<'a> = (Vec<(expression::Expr, bool)>, u64, u64, &'a LogicalPlan);
-
-/// Recognises `[Limit] [Offset] Sort` and folds it into one `Top`.
-fn fuse_top(plan: &LogicalPlan) -> Option<FusedTop<'_>> {
-    let (limit, offset, rest) = match plan {
-        LogicalPlan::Limit { input, n } => match input.as_ref() {
-            LogicalPlan::Offset { input, n: offset } => (*n, *offset, input.as_ref()),
-            _ => (*n, 0, input.as_ref()),
-        },
-        LogicalPlan::Offset { input, n } => match input.as_ref() {
-            LogicalPlan::Limit { input, n: limit } => (*limit, *n, input.as_ref()),
-            _ => (u64::MAX, *n, input.as_ref()),
-        },
-        _ => return None,
+/// A counting operator must see every row before both OFFSET and LIMIT.
+/// For ordinary unsorted scans preserve separate operators and early stop.
+fn lower_page(plan: &LogicalPlan, counting: bool) -> (Box<dyn PhysicalOperator>, &LogicalPlan) {
+    let (limit, offset, input) = match plan {
+        LogicalPlan::Limit { input, n } => (*n, 0, input.as_ref()),
+        LogicalPlan::Offset { input, n } => (u64::MAX, *n, input.as_ref()),
+        _ => unreachable!("expected LIMIT or OFFSET"),
     };
-    match rest {
-        LogicalPlan::Sort { input, keys } => Some((keys.clone(), limit, offset, input.as_ref())),
-        _ => None,
+    let (take, skip, rest) = match (plan, input) {
+        (LogicalPlan::Limit { .. }, LogicalPlan::Offset { input, n }) => {
+            (limit, *n, input.as_ref())
+        }
+        (LogicalPlan::Offset { .. }, LogicalPlan::Limit { input, n }) => {
+            (*n, offset, input.as_ref())
+        }
+        _ => (limit, offset, input),
+    };
+    if let LogicalPlan::Sort { input, keys } = rest {
+        let top = if counting {
+            Top::counting_hits(keys.clone(), take, skip)
+        } else {
+            Top::new(keys.clone(), take, skip)
+        };
+        return (Box::new(top), input);
+    }
+    if counting {
+        (Box::new(Limit::counting_hits(skip, take)), rest)
+    } else {
+        (Box::new(Limit::new(offset, limit)), input)
     }
 }
 

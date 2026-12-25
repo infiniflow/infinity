@@ -1844,6 +1844,43 @@ async fn dispatch_write(
     }
 }
 
+fn apply_request_names(columns: &mut [String], names: &[String], star: bool) {
+    if columns.len() == names.len() {
+        columns.clone_from_slice(names);
+    } else if star && columns.len() > names.len() {
+        // SELECT *, distance() renames only the trailing expressions.
+        let start = columns.len() - names.len();
+        columns[start..].clone_from_slice(names);
+    }
+}
+
+fn try_columnar_response(
+    engine: &Engine,
+    statement: &Statement,
+    display: &str,
+    table: &str,
+    names: &[String],
+    star: bool,
+    total_hits: bool,
+) -> Option<SelectResponseWire> {
+    // Both modes share the same scan. Its pre-pagination length is available
+    // even when the client does not request a count.
+    let (mut batch, count) = engine
+        .select_columns_of_with_total_hits(statement, display)
+        .ok()??;
+    apply_request_names(&mut batch.columns, names, star);
+    let types = declared_types(engine, table, &batch.columns);
+    // An alias can shadow a column of a different type.
+    if !batch_is_directly_packable(&batch.columns, &types, &batch) {
+        return None;
+    }
+    let mut response = select_response_from_batch(&batch.columns, &types, &batch);
+    if total_hits {
+        response.extra_result = format!("{{\"total_hits_count\":{count}}}");
+    }
+    Some(response)
+}
+
 /// Select and Explain.
 async fn dispatch_query(
     name: &str,
@@ -1902,44 +1939,50 @@ async fn dispatch_query(
             }
             let exec_started = std::time::Instant::now();
             let srv_started = exec_started;
-            // Plain projection over one table with no other clause: the
-            // engine hands back typed column buffers and the writer packs
-            // them without a `Value` per cell.
-            // `select_columns_of` takes the tree; `star` and the projection
-            // names stay as the request carried them.
-            let batching_stmt = req.clone().into_statement();
-            let batch_resp = match &engine {
-                Some(eng) if !req.total_hits => eng
-                    .select_columns_of(&batching_stmt, &display)
-                    .ok()
-                    .flatten()
-                    .and_then(|batch| {
-                        let mut columns = batch.columns.clone();
-                        if !req.star && req.names.len() == columns.len() {
-                            columns = req.names.clone();
-                        } else if req.star
-                            && !req.names.is_empty()
-                            && columns.len() >= req.names.len()
-                        {
-                            let start = columns.len() - req.names.len();
-                            for (i, n) in req.names.iter().enumerate() {
-                                columns[start + i] = n.clone();
-                            }
+            // Keep only the small response fields from the request; the
+            // statement tree is converted once and moved into the fallback.
+            let req_star = req.star;
+            let req_names = req.names.clone();
+            let req_total_hits = req.total_hits;
+            let req_table = qualify(&req.db_name, &req.table_name);
+            let debug_items = std::env::var_os("INF_DEBUG_SQL").map(|_| req.items.clone());
+            let statement = req.into_statement();
+            let (statement, display, req_table, req_names, batch_resp) = match &engine {
+                Some(eng) if matches!(&statement, Statement::Select { search: None, .. }) => {
+                    let eng = Arc::clone(eng);
+                    // The direct reader synchronously maps blocks and decodes
+                    // columns. Contain panics on the pool thread where they occur.
+                    let direct = executor::scheduler()
+                        .spawn_statement_read(move || {
+                            executor::panic_guard::guard(|| {
+                                let response = try_columnar_response(
+                                    &eng,
+                                    &statement,
+                                    &display,
+                                    &req_table,
+                                    &req_names,
+                                    req_star,
+                                    req_total_hits,
+                                );
+                                (statement, display, req_table, req_names, response)
+                            })
+                        })
+                        .await;
+                    match direct {
+                        Ok(output) => output,
+                        Err(payload) => {
+                            let error = executor::panic_guard::to_error(payload);
+                            return Ok(ArmResponse::Select(err(error.to_string())));
                         }
-                        let types =
-                            declared_types(eng, &qualify(&req.db_name, &req.table_name), &columns);
-                        // An output alias can shadow a table column of another
-                        // type; only pack the buffer when its family matches.
-                        batch_is_directly_packable(&columns, &types, &batch)
-                            .then(|| select_response_from_batch(&columns, &types, &batch))
-                    }),
-                _ => None,
+                    }
+                }
+                _ => (statement, display, req_table, req_names, None),
             };
             let resp = match batch_resp {
                 Some(resp) => resp,
                 None => match &engine {
                     Some(eng) => match eng
-                        .execute_parsed(vec![req.clone().into_statement()], &display)
+                        .execute_parsed_with_total_hits(vec![statement], &display, req_total_hits)
                         .await
                     {
                         Ok(rs) => {
@@ -1948,50 +1991,29 @@ async fn dispatch_query(
                             // packs these buffers directly instead of walking a
                             // `Value` per cell.
                             let mut block = Batch::default();
+                            let mut total_hits_count: Option<usize> = None;
                             for r in rs {
                                 if let QueryResult::Rows {
                                     columns: c,
                                     rows: rw,
+                                    total_hits_count: total,
                                 } = r
                                 {
                                     columns = c;
                                     block = rw;
+                                    total_hits_count = total;
                                 }
                             }
-                            if std::env::var_os("INF_DEBUG_SQL").is_some() {
+                            if let Some(items) = &debug_items {
                                 eprintln!(
                                     "[COLS] star={} req={:?} got={:?}",
-                                    req.star, req.items, columns
+                                    req_star, items, columns
                                 );
                             }
-                            if std::env::var_os("INF_DEBUG_SQL").is_some() {
-                                eprintln!(
-                                    "[COLS] star={} req={:?} got={:?}",
-                                    req.star, req.items, columns
-                                );
-                            }
-                            // A projected expression is named by the SQL
-                            // text the client sent (`(c1 + c2)`).
-                            if !req.star && req.names.len() == columns.len() {
-                                columns = req.names.clone();
-                            } else if req.star
-                                && !req.names.is_empty()
-                                && columns.len() >= req.names.len()
-                            {
-                                // `SELECT *, distance()`: only the trailing
-                                // expression columns are renamed.
-                                let start = columns.len() - req.names.len();
-                                for (i, n) in req.names.iter().enumerate() {
-                                    columns[start + i] = n.clone();
-                                }
-                            }
+                            apply_request_names(&mut columns, &req_names, req_star);
                             let exec_elapsed = exec_started.elapsed();
                             let encode_started = std::time::Instant::now();
-                            let types = declared_types(
-                                eng,
-                                &qualify(&req.db_name, &req.table_name),
-                                &columns,
-                            );
+                            let types = declared_types(eng, &req_table, &columns);
                             // Scalar, text and embedding columns are packed
                             // straight from their own column buffers; tensor /
                             // sparse columns still take the `Value` writer.
@@ -2008,27 +2030,12 @@ async fn dispatch_query(
                                     encode_started.elapsed()
                                 );
                             }
-                            if req.total_hits {
-                                // The count is the result set *before*
-                                // LIMIT/OFFSET.
-                                let mut all = req.clone();
-                                all.limit = None;
-                                all.offset = None;
-                                let total = eng
-                                    .execute_parsed(vec![all.into_statement()], &display)
-                                    .await
-                                    .map(|rs| {
-                                        rs.into_iter()
-                                            .map(|r| {
-                                                if let QueryResult::Rows { rows, .. } = r {
-                                                    rows.len()
-                                                } else {
-                                                    0
-                                                }
-                                            })
-                                            .sum::<usize>()
-                                    })
-                                    .unwrap_or(0);
+                            if req_total_hits {
+                                // The counting Limit/Top already reported the
+                                // rows matched before LIMIT/OFFSET in the same
+                                // execution (the reference's
+                                // `total_hits_count_flag_`).
+                                let total = total_hits_count.unwrap_or(block.row_count);
                                 resp.extra_result = format!("{{\"total_hits_count\":{total}}}");
                             }
                             resp
@@ -5472,7 +5479,7 @@ fn read_fusion_expr(
 ) -> Result<Option<(String, String)>> {
     ip.read_struct_begin().map_err(tw)?;
     let (mut method, mut opts) = (String::new(), String::new());
-    let mut tensor: Option<(String, Vec<String>, i32, String)> = None;
+    let mut tensor: Option<TensorMatchParts> = None;
     loop {
         let f = ip.read_field_begin().map_err(tw)?;
         if f.field_type == TType::Stop {
@@ -5493,7 +5500,10 @@ fn read_fusion_expr(
     if let Some((col, vec, elem, _)) = tensor {
         let extra = format!(
             "column_name={col};search_tensor=[{}];tensor_data_type={}",
-            vec.join(","),
+            vec.iter()
+                .map(|x| executor::fmt_float_literal(*x))
+                .collect::<Vec<_>>()
+                .join(","),
             knn_element(elem)
         );
         opts = if opts.is_empty() {
@@ -5570,7 +5580,7 @@ fn knn_element(code: i32) -> &'static str {
 fn read_knn_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Option<MatchClause>> {
     ip.read_struct_begin().map_err(tw)?;
     let mut col = String::new();
-    let mut vec: Vec<String> = Vec::new();
+    let mut vec: Vec<f64> = Vec::new();
     let mut elem = 6i32;
     let mut metric = 0i32;
     let mut topn = 10i64;
@@ -5634,7 +5644,7 @@ fn read_knn_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Optio
             kind: "VECTOR".into(),
             column: col,
             args: vec![
-                ExprAst::Literal(parser::Literal::Array(vec)),
+                ExprAst::Literal(parser::Literal::Vector(vec)),
                 ExprAst::Literal(parser::Literal::Str(knn_element(elem).into())),
                 ExprAst::Literal(parser::Literal::Str(knn_metric(metric).into())),
                 ExprAst::Literal(parser::Literal::Int(topn)),
@@ -5645,7 +5655,7 @@ fn read_knn_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Optio
             filter,
         }));
     }
-    let query = query_expr.unwrap_or(ExprAst::Literal(parser::Literal::Array(vec)));
+    let query = query_expr.unwrap_or(ExprAst::Literal(parser::Literal::Vector(vec)));
     // The option bag keeps every entry: the executor validates `index_name`
     // (an unknown one is an error) and reads `ignore_index` from it. Splitting
     // the hints out is only how the *SQL* form spelled them.
@@ -5758,7 +5768,7 @@ fn sparse_pairs(constant: &ValueLit) -> Vec<String> {
 }
 
 /// `(column, [..], element_type, opts)` of a tensor match.
-type TensorMatchParts = (String, Vec<String>, i32, String);
+type TensorMatchParts = (String, Vec<f64>, i32, String);
 
 fn read_tensor_parts(
     ip: &mut TBinaryInputProtocol<&mut impl Read>,
@@ -5800,7 +5810,7 @@ fn read_tensor_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Op
         return Ok(None);
     };
     let mut args = vec![
-        ExprAst::Literal(parser::Literal::Array(vec)),
+        ExprAst::Literal(parser::Literal::Vector(vec)),
         ExprAst::Literal(parser::Literal::Str(knn_element(elem).into())),
         ExprAst::Literal(parser::Literal::Str("maxsim".into())),
     ];
@@ -5815,10 +5825,28 @@ fn read_tensor_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Op
     }))
 }
 
+fn read_embedding_element(
+    ip: &mut TBinaryInputProtocol<&mut impl Read>,
+    kind: TType,
+) -> Result<Option<f64>> {
+    let value = match kind {
+        TType::Bool => f64::from(u8::from(ip.read_bool().map_err(tw)?)),
+        TType::I16 => f64::from(ip.read_i16().map_err(tw)?),
+        TType::I32 => f64::from(ip.read_i32().map_err(tw)?),
+        TType::I64 => ip.read_i64().map_err(tw)? as f64,
+        TType::Double => ip.read_double().map_err(tw)?,
+        _ => {
+            ip.skip(kind).map_err(tw)?;
+            return Ok(None);
+        }
+    };
+    Ok(Some(value))
+}
+
 /// Reads an `EmbeddingData` as the query vector's items.
-fn read_embedding_values(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Vec<String>> {
+fn read_embedding_values(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Vec<f64>> {
     ip.read_struct_begin().map_err(tw)?;
-    let mut vals: Vec<String> = Vec::new();
+    let mut vals: Vec<f64> = Vec::new();
     loop {
         let f = ip.read_field_begin().map_err(tw)?;
         if f.field_type == TType::Stop {
@@ -5826,19 +5854,10 @@ fn read_embedding_values(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Resul
         }
         if let TType::List = f.field_type {
             let l = ip.read_list_begin().map_err(tw)?;
-            // The *element* type is in the list header, not the field header.
-            let elem_type = l.element_type;
             vals.clear();
             for _ in 0..l.size {
-                match elem_type {
-                    TType::Bool => vals.push(ip.read_bool().map_err(tw)?.to_string()),
-                    TType::I16 => vals.push(ip.read_i16().map_err(tw)?.to_string()),
-                    TType::I32 => vals.push(ip.read_i32().map_err(tw)?.to_string()),
-                    TType::I64 => vals.push(ip.read_i64().map_err(tw)?.to_string()),
-                    TType::Double => vals.push(fmt_number(ip.read_double().map_err(tw)?)),
-                    _ => {
-                        ip.skip(elem_type).map_err(tw)?;
-                    }
+                if let Some(value) = read_embedding_element(ip, l.element_type)? {
+                    vals.push(value);
                 }
             }
             ip.read_list_end().map_err(tw)?;
@@ -5849,17 +5868,6 @@ fn read_embedding_values(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Resul
     }
     ip.read_struct_end().map_err(tw)?;
     Ok(vals)
-}
-
-/// A compact decimal for a float literal (always with a fractional part, so
-/// the SQL lexer reads it as a float rather than an integer).
-fn fmt_number(f: f64) -> String {
-    let s = format!("{f}");
-    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
-        s
-    } else {
-        format!("{s}.0")
-    }
 }
 
 fn sql_op(name: &str) -> Option<&'static str> {
@@ -7480,9 +7488,9 @@ impl ValueLit {
             // has no '.', so it becomes `Token::Int(0)`) - the sign of a
             // negative zero is then lost, and the reference stores the f32
             // `-0.0` (0x800000) where the port stored `+0.0` (0x000000).
-            // `fmt_number` keeps the fractional part, so the lexer sees a
-            // float; it is the same helper the array path uses.
-            ValueLit::Float(f) => fmt_number(*f),
+            // `fmt_float_literal` keeps the fractional part, so the lexer sees
+            // a float; it is the same helper the array path uses.
+            ValueLit::Float(f) => executor::fmt_float_literal(*f),
             ValueLit::Str(s) => format!("'{}'", s.replace('\'', "''")),
             ValueLit::Bool(b) => {
                 if *b {

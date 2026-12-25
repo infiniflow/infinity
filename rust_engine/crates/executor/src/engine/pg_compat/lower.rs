@@ -279,6 +279,7 @@ impl Engine {
                 return Ok(QueryResult::Rows {
                     columns: batch.columns.clone(),
                     rows: batch,
+                    total_hits_count: None,
                 });
             }
             materialization = remaining;
@@ -289,7 +290,11 @@ impl Engine {
         let results = self
             .execute_bounded_native_reads(session_id, vec![lowered], &prepared.sql, materialization)
             .await?;
-        let [QueryResult::Rows { columns, rows }] = <[QueryResult; 1]>::try_from(results)
+        let [QueryResult::Rows {
+            columns,
+            rows,
+            total_hits_count,
+        }] = <[QueryResult; 1]>::try_from(results)
             .map_err(|_| QueryError::new("XX000", "unexpected PostgreSQL result count"))?
         else {
             return Err(QueryError::new("XX000", "expected PostgreSQL query rows"));
@@ -301,6 +306,7 @@ impl Engine {
                 rows
             },
             columns,
+            total_hits_count,
         })
     }
 
@@ -498,6 +504,7 @@ async fn execute_sleep(
     Ok(Some(QueryResult::Rows {
         columns,
         rows: Batch::from_rows(vec![vec![value]]),
+        total_hits_count: None,
     }))
 }
 
