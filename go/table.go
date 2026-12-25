@@ -1364,131 +1364,40 @@ func buildResult(resp *thriftapi.SelectResponse) (*QueryResult, error) {
 	return result, nil
 }
 
-// parseIntVector parses integer vector from bytes based on column type
-func parseIntVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
-	switch columnType {
-	case thriftapi.ColumnType_ColumnInt8:
-		result := make([]interface{}, len(data))
-		for i, b := range data {
-			result[i] = int8(b)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnInt16:
-		if len(data)%2 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 2
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			val := int16(data[i*2]) |
-				int16(data[i*2+1])<<8
-			result[i] = val
-		}
-		return result
-	case thriftapi.ColumnType_ColumnInt32:
-		if len(data)%4 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 4
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			val := int32(data[i*4]) |
-				int32(data[i*4+1])<<8 |
-				int32(data[i*4+2])<<16 |
-				int32(data[i*4+3])<<24
-			result[i] = val
-		}
-		return result
-	case thriftapi.ColumnType_ColumnInt64:
-		if len(data)%8 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 8
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			val := int64(data[i*8]) |
-				int64(data[i*8+1])<<8 |
-				int64(data[i*8+2])<<16 |
-				int64(data[i*8+3])<<24 |
-				int64(data[i*8+4])<<32 |
-				int64(data[i*8+5])<<40 |
-				int64(data[i*8+6])<<48 |
-				int64(data[i*8+7])<<56
-			result[i] = val
-		}
-		return result
-	default:
+var columnIntElement = map[thriftapi.ColumnType]thriftapi.ElementType{
+	thriftapi.ColumnType_ColumnInt8:  thriftapi.ElementType_ElementInt8,
+	thriftapi.ColumnType_ColumnInt16: thriftapi.ElementType_ElementInt16,
+	thriftapi.ColumnType_ColumnInt32: thriftapi.ElementType_ElementInt32,
+	thriftapi.ColumnType_ColumnInt64: thriftapi.ElementType_ElementInt64,
+}
+
+var columnFloatElement = map[thriftapi.ColumnType]thriftapi.ElementType{
+	thriftapi.ColumnType_ColumnFloat32:  thriftapi.ElementType_ElementFloat32,
+	thriftapi.ColumnType_ColumnFloat64:  thriftapi.ElementType_ElementFloat64,
+	thriftapi.ColumnType_ColumnFloat16:  thriftapi.ElementType_ElementFloat16,
+	thriftapi.ColumnType_ColumnBFloat16: thriftapi.ElementType_ElementBFloat16,
+}
+
+func parseColumnVector(data []byte, columnType thriftapi.ColumnType, table map[thriftapi.ColumnType]thriftapi.ElementType) []interface{} {
+	element, ok := table[columnType]
+	if !ok {
 		return []interface{}{}
 	}
+	parser, elementSize, ok := elementParserFor(element)
+	if !ok {
+		return []interface{}{}
+	}
+	return parseBytesToSlice(data, elementSize, parser)
+}
+
+// parseIntVector parses integer vector from bytes based on column type
+func parseIntVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
+	return parseColumnVector(data, columnType, columnIntElement)
 }
 
 // parseFloatVector parses float vector from bytes based on column type
 func parseFloatVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
-	switch columnType {
-	case thriftapi.ColumnType_ColumnFloat32:
-		if len(data)%4 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 4
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint32(data[i*4]) |
-				uint32(data[i*4+1])<<8 |
-				uint32(data[i*4+2])<<16 |
-				uint32(data[i*4+3])<<24
-			result[i] = math.Float32frombits(bits)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnFloat64:
-		if len(data)%8 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 8
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint64(data[i*8]) |
-				uint64(data[i*8+1])<<8 |
-				uint64(data[i*8+2])<<16 |
-				uint64(data[i*8+3])<<24 |
-				uint64(data[i*8+4])<<32 |
-				uint64(data[i*8+5])<<40 |
-				uint64(data[i*8+6])<<48 |
-				uint64(data[i*8+7])<<56
-			result[i] = math.Float64frombits(bits)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnFloat16:
-		// IEEE half precision, two bytes per value.
-		if len(data)%2 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 2
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint16(data[i*2]) |
-				uint16(data[i*2+1])<<8
-			result[i] = float16ToFloat32(bits)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnBFloat16:
-		// BFloat16 is the **top half of an IEEE float32**, not an IEEE half:
-		// the server writes `(f32_bits >> 16) as u16`, so widening is a shift
-		// back, not a half-precision decode. Running it through
-		// `float16ToFloat32` read 1.0 back as 1.875.
-		if len(data)%2 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 2
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint16(data[i*2]) |
-				uint16(data[i*2+1])<<8
-			result[i] = math.Float32frombits(uint32(bits) << 16)
-		}
-		return result
-	default:
-		return []interface{}{}
-	}
+	return parseColumnVector(data, columnType, columnFloatElement)
 }
 
 // float16ToFloat32 converts a float16 (IEEE 754 half-precision) value to float32
