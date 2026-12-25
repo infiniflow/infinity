@@ -392,15 +392,20 @@ def parse_single_str_bytes(_, bytes_data, offset):
     return chunk.decode("utf-8"), offset
 
 
-def parse_tensor_bytes(column_data_type: ttypes.DataType, bytes_data):
+def _parse_repeated(bytes_data, parse_one):
     results = []
     offset = 0
     while offset < len(bytes_data):
-        tensor_data, offset = parse_single_tensor_bytes(
-            column_data_type, bytes_data, offset
-        )
-        results.append(tensor_data)
+        value, offset = parse_one(bytes_data, offset)
+        results.append(value)
     return results
+
+
+def parse_tensor_bytes(column_data_type: ttypes.DataType, bytes_data):
+    return _parse_repeated(
+        bytes_data,
+        lambda data, offset: parse_single_tensor_bytes(column_data_type, data, offset),
+    )
 
 
 def parse_single_tensor_bytes(column_data_type: ttypes.DataType, bytes_data, offset):
@@ -409,14 +414,12 @@ def parse_single_tensor_bytes(column_data_type: ttypes.DataType, bytes_data, off
 
 
 def parse_tensorarray_bytes(column_data_type: ttypes.DataType, bytes_data):
-    results = []
-    offset = 0
-    while offset < len(bytes_data):
-        tensorarray_data, offset = parse_single_tensorarray_bytes(
-            column_data_type, bytes_data, offset
-        )
-        results.append(tensorarray_data)
-    return results
+    return _parse_repeated(
+        bytes_data,
+        lambda data, offset: parse_single_tensorarray_bytes(
+            column_data_type, data, offset
+        ),
+    )
 
 
 def parse_single_tensorarray_bytes(

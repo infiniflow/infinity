@@ -5,6 +5,7 @@ import pyarrow.parquet as pq
 from generate_util.cli import run_generate
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import generate_sparse_data
+from generate_util.slt import write_parquet_import_slt
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -40,92 +41,28 @@ def generate(generate_if_exists: bool, copy_dir: str):
     col1 = pa.array(range(row_n), type=pa.int32())
     col2_vec = []
 
-    with open(import_slt_path, "w") as slt_file:
-
-        def write_query():
-            for row_id in range(row_n):
-                start, end = indptr[row_id], indptr[row_id + 1]
-                slt_file.write(f"{row_id} [")
-                for j in range(start, end):
-                    slt_file.write(f"{indices[j]}:{sparse_format_float(data[j])}")
-                    if j != end - 1:
-                        slt_file.write(",")
-                slt_file.write("]\n")
-            slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
+    def write_rows(slt_file):
+        for row_id in range(row_n):
+            start, end = indptr[row_id], indptr[row_id + 1]
+            slt_file.write(f"{row_id} [")
+            for j in range(start, end):
+                slt_file.write(f"{indices[j]}:{sparse_format_float(data[j])}")
+                if j != end - 1:
+                    slt_file.write(",")
+            slt_file.write("]\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} (c1 INT, c2 SPARSE(FLOAT, {max_dim}) WITH (SORTED));\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COPY {table_name} FROM '{copy_path}' WITH (FORMAT PARQUET);\n")
-        slt_file.write("\n")
-
-        slt_file.write("query I\n")
-        slt_file.write(f"SELECT * FROM {table_name};\n")
-        slt_file.write("----\n")
-        write_query()
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COPY {table_name} TO '{copy_path1}' WITH (FORMAT PARQUET);\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name1};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name1} (c1 INT, c2 SPARSE(FLOAT, {max_dim}) WITH (SORTED));\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"COPY {table_name1} FROM '{copy_path1}' WITH (FORMAT PARQUET);\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("query II\n")
-        slt_file.write(f"SELECT * FROM {table_name1};\n")
-        slt_file.write("----\n")
-        write_query()
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name1};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
-
-        # import with incompactible schema
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name_err};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name_err} (c1 INT, c2 SPARSE(DOUBlE, {max_dim}) WITH (SORTED));\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement error\n")
-        slt_file.write(
-            f"COPY {table_name_err} FROM '{copy_path}' WITH (FORMAT PARQUET);\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name_err};\n")
-        slt_file.write("\n")
-
+    write_parquet_import_slt(
+        import_slt_path,
+        table_name=table_name,
+        table_name1=table_name1,
+        table_name_err=table_name_err,
+        copy_path=copy_path,
+        copy_path1=copy_path1,
+        column_def=f"c2 SPARSE(FLOAT, {max_dim}) WITH (SORTED)",
+        column_def_err=f"c2 SPARSE(DOUBlE, {max_dim}) WITH (SORTED)",
+        write_rows=write_rows,
+    )
     for row_id in range(row_n):
         start, end = indptr[row_id], indptr[row_id + 1]
         col2_vec.append(
@@ -155,6 +92,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
         table.schema,
     ) as writer:
         writer.write_table(table)
+
 
 if __name__ == "__main__":
     run_generate(generate)

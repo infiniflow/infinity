@@ -750,6 +750,35 @@ def _all_nonempty_tensors(value):
     )
 
 
+def _tensor_constant(value):
+    if all(_all_ints(row) for row in value):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.IntegerTensor, i64_tensor_value=value
+        )
+    if all(_all_numbers(row) for row in value):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.DoubleTensor,
+            f64_tensor_value=[[float(x) for x in row] for row in value],
+        )
+    return None
+
+
+def _tensor_array_constant(value):
+    if all(_all_ints(tensor) for row in value for tensor in row):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.IntegerTensorArray,
+            i64_tensor_array_value=value,
+        )
+    if all(_all_numbers(tensor) for row in value for tensor in row):
+        return ttypes.ConstantExpr(
+            literal_type=ttypes.LiteralType.DoubleTensorArray,
+            f64_tensor_array_value=[
+                [[float(x) for x in tensor] for tensor in row] for row in value
+            ],
+        )
+    return None
+
+
 def _list_constant_expr(value):
     if not value:
         return None
@@ -766,28 +795,9 @@ def _list_constant_expr(value):
             f64_array_value=[float(x) for x in value],
         )
     if _all_nonempty_rows(value):
-        if all(_all_ints(row) for row in value):
-            return ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.IntegerTensor, i64_tensor_value=value
-            )
-        if all(_all_numbers(row) for row in value):
-            return ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.DoubleTensor,
-                f64_tensor_value=[[float(x) for x in row] for row in value],
-            )
+        return _tensor_constant(value)
     if _all_nonempty_tensors(value):
-        if all(_all_ints(tensor) for row in value for tensor in row):
-            return ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.IntegerTensorArray,
-                i64_tensor_array_value=value,
-            )
-        if all(_all_numbers(tensor) for row in value for tensor in row):
-            return ttypes.ConstantExpr(
-                literal_type=ttypes.LiteralType.DoubleTensorArray,
-                f64_tensor_array_value=[
-                    [[float(x) for x in tensor] for tensor in row] for row in value
-                ],
-            )
+        return _tensor_array_constant(value)
     return None
 
 

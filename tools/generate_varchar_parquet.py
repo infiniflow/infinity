@@ -4,6 +4,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from generate_util.cli import run_generate
+from generate_util.slt import write_parquet_import_slt
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -47,71 +48,22 @@ def generate(generate_if_exists: bool, copy_dir: str):
     with pq.ParquetWriter(parquet_path, table.schema) as writer:
         writer.write_table(table)
 
-    with open(import_slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 INT, c2 VARCHAR);\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COPY {table_name} FROM '{copy_path}' WITH (FORMAT PARQUET);\n")
-        slt_file.write("\n")
-
-        slt_file.write("query I\n")
-        slt_file.write(f"SELECT * FROM {table_name};\n")
-        slt_file.write("----\n")
+    def write_rows(slt_file):
         slt_file.writelines(f"{row_id} {data[row_id]}\n" for row_id in range(row_n))
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COPY {table_name} TO '{copy_path1}' WITH (FORMAT PARQUET);\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name1} (c1 INT, c2 VARCHAR);\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"COPY {table_name1} FROM '{copy_path1}' WITH (FORMAT PARQUET);\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("query II\n")
-        slt_file.write(f"SELECT * FROM {table_name1};\n")
-        slt_file.write("----\n")
-        slt_file.writelines(f"{row_id} {data[row_id]}\n" for row_id in range(row_n))
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name1};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
-
-        # import with incompactible schema
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name_err};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name_err} (c1 INT, c2 INT);\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement error\n")
-        slt_file.write(
-            f"COPY {table_name_err} FROM '{copy_path}' WITH (FORMAT PARQUET);\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name_err};\n")
-        slt_file.write("\n")
+    write_parquet_import_slt(
+        import_slt_path,
+        table_name=table_name,
+        table_name1=table_name1,
+        table_name_err=table_name_err,
+        copy_path=copy_path,
+        copy_path1=copy_path1,
+        column_def="c2 VARCHAR",
+        column_def_err="c2 INT",
+        write_rows=write_rows,
+        drop_table1=False,
+    )
 
 
 if __name__ == "__main__":

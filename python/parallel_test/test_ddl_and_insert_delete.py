@@ -2,9 +2,9 @@ import random
 import time
 from threading import Thread
 
+from connection_pool import ConnectionPool
 from infinity import index
 from infinity.common import ConflictType
-from infinity.connection_pool import ConnectionPool
 from infinity.db import Database
 from infinity.errors import ErrorCode
 

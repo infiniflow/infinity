@@ -1,22 +1,21 @@
 #! /usr/bin/env python3
 import argparse
 import os
-import subprocess
 import sys
 import time
+
+from run_util import run_pytest
 
 python_executable = sys.executable
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str, test_case: str = ""):
     print(f"python test path is {python_test_dir}")
-    # run test
     print(f"start pysdk test with {pytest_mark}")
     args = [
-        python_executable,
+        sys.executable,
         "-m",
         "pytest",
-        # "--capture=tee-sys",
         "--tb=short",
         "-x",
         "-m",
@@ -24,20 +23,11 @@ def python_sdk_test(python_test_dir: str, pytest_mark: str, test_case: str = "")
         test_case,
         "--http",
     ]
-    quoted_args = ['"' + arg + '"' if " " in arg else arg for arg in args]
-    print(" ".join(quoted_args))
-
-    process = subprocess.Popen(
+    run_pytest(
         args,
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-        universal_newlines=True,
+        finish_message="http api test finished.",
+        error_message="An error occurred, pytest exit code: {code}",
     )
-    process.wait()
-    if process.returncode != 0:
-        raise Exception(f"An error occurred, pytest exit code: {process.returncode}")
-
-    print("http api test finished.")
 
 
 if __name__ == "__main__":

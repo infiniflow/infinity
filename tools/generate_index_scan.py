@@ -1,6 +1,7 @@
 import os
 import random
-from generate_util.cli import run_generate
+
+from generate_util.cli import run_generate, skip_if_exists
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -17,10 +18,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
     os.makedirs(csv_dir, exist_ok=True)
     os.makedirs(slt_dir, exist_ok=True)
-    if os.path.exists(csv_path) and os.path.exists(slt_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
-        )
+    if skip_if_exists(csv_path, slt_path, generate_if_exists):
         return
     with (
         open(csv_path, "w") as index_scan_csv_file,

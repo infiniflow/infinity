@@ -10,12 +10,11 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 import requests
-from numpy import dtype
-
 from infinity.common import FDE, ConflictType, InfinityException, SortType, SparseVector
 from infinity.errors import ErrorCode
 from infinity.table import ExplainType
 from infinity.utils import deprecated_api
+from numpy import dtype
 
 from .http_utils import (
     ExplainType_transfrom,

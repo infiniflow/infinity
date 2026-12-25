@@ -338,7 +338,7 @@ pub(crate) static NFC_COMPOSITIONS: [(char, char, char); {len(comp)}] = [
 
 
 def python_block(protected):
-    """The _NFC_PROTECTED regex and _compose() of rag_tokenizer.py."""
+    """Rewrite _NFC_PROTECTED in rag_tokenizer.py; the helpers stay single-source."""
     ranges = []
     for cp in sorted(protected):
         if ranges and ranges[-1][1] == cp - 1:
@@ -358,7 +358,7 @@ def python_block(protected):
         line += item
     lines.append(f'    "{line}"')
     class_lines = "\n".join(lines)
-    return f'''\
+    prefix = f"""\
 {BLOCK_BEGIN} from Python's unicodedata
 # (Unicode {UNICODE_VERSION} and {STABLE_UNICODE_VERSION}). Do not edit; regenerate with
 #   uv run tools/generate_unicode_nfc.py
@@ -371,53 +371,9 @@ _NFC_PROTECTED = re.compile(
 {class_lines}
     "]+)"
 )
-
-
-def _compose(line: str) -> str:
-    """unicodedata.normalize("NFC", line), except that the code points of
-    _NFC_PROTECTED stay as they are and nothing composes across them.
-
-    Combining marks are not word characters, so the NFD of 'tiếng' would be
-    cut into 'tie ng'. Precomposed text (U+212A KELVIN SIGN, the CJK
-    compatibility ideographs, U+FB2A) keeps its code points, as it did before
-    NFC. The rest holds only code points assigned in Unicode {STABLE_UNICODE_VERSION}, whose
-    NFC form Unicode keeps stable, so every Python version composes it alike.
-    The C++ analyzer and its Rust port compose the same way, with the tables
-    of tools/generate_unicode_nfc.py.
-    """
-    if unicodedata.is_normalized("NFC", line):
-        return line
-    # split() puts the protected runs, the regex group, at the odd indexes.
-    return "".join(
-        part if i % 2 else _undo_dotted_i(unicodedata.normalize("NFC", part))
-        for i, part in enumerate(_NFC_PROTECTED.split(line))
-    )
-
-
-def _undo_dotted_i(text: str) -> str:
-    """Turn each U+0130 that NFC composed from I + U+0307 back into I, with
-    U+0307 among the marks after it in canonical order. Python lowercases
-    U+0130 to i + U+0307 and the C++ analyzer keeps it, so _compose() does not
-    form it; U+0130 typed as such is protected and never reaches this."""
-    start = text.find("\\u0130")
-    if start == -1:
-        return text
-    out = []
-    done = 0
-    while start != -1:
-        end = start + 1
-        while end < len(text) and unicodedata.combining(text[end]):
-            end += 1
-        marks = sorted("\\u0307" + text[start + 1 : end], key=unicodedata.combining)
-        out.append(text[done:start] + "I" + "".join(marks))
-        done = end
-        start = text.find("\\u0130", end)
-    out.append(text[done:])
-    return "".join(out)
-
-
-{BLOCK_END}
-'''
+"""
+    current = split_python_source()[1]
+    return prefix + current[current.index("\n\ndef _compose(") :]
 
 
 def split_python_source():

@@ -39,12 +39,8 @@ type Table struct {
 
 // Rename renames the table
 func (t *Table) Rename(newTableName string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -80,12 +76,8 @@ func (t *Table) Rename(newTableName string) (interface{}, error) {
 
 // CreateIndex creates an index
 func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType ConflictType, indexComment string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to CreateConflict
@@ -194,12 +186,8 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 
 // DropIndex drops an index
 func (t *Table) DropIndex(indexName string, conflictType ConflictType) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to DropConflict
@@ -240,12 +228,8 @@ func (t *Table) DropIndex(indexName string, conflictType ConflictType) (interfac
 
 // ShowIndex shows index details
 func (t *Table) ShowIndex(indexName string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -278,12 +262,8 @@ func (t *Table) ShowIndex(indexName string) (interface{}, error) {
 
 // ListIndexes lists all indexes
 func (t *Table) ListIndexes() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -315,12 +295,8 @@ func (t *Table) ListIndexes() (interface{}, error) {
 
 // DumpIndex dumps index information
 func (t *Table) DumpIndex(indexName string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -353,12 +329,8 @@ func (t *Table) DumpIndex(indexName string) (interface{}, error) {
 
 // ShowColumns shows all columns
 func (t *Table) ShowColumns() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -391,12 +363,8 @@ func (t *Table) ShowColumns() (interface{}, error) {
 
 // ShowSegments shows all segments
 func (t *Table) ShowSegments() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -429,12 +397,8 @@ func (t *Table) ShowSegments() (interface{}, error) {
 
 // ShowSegment shows segment details
 func (t *Table) ShowSegment(segmentID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -467,12 +431,8 @@ func (t *Table) ShowSegment(segmentID int) (interface{}, error) {
 
 // ShowBlocks shows all blocks in a segment
 func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -506,12 +466,8 @@ func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
 
 // ShowBlock shows block details
 func (t *Table) ShowBlock(segmentID int, blockID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -545,12 +501,8 @@ func (t *Table) ShowBlock(segmentID int, blockID int) (interface{}, error) {
 
 // ShowBlockColumn shows column information for a block
 func (t *Table) ShowBlockColumn(segmentID int, blockID int, columnID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -587,12 +539,8 @@ func (t *Table) ShowBlockColumn(segmentID int, blockID int, columnID int) (inter
 // data can be a single map (one row) or a slice of maps (multiple rows)
 // Each map represents a row with column names as keys and values as column values
 func (t *Table) Insert(data interface{}) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Convert data to slice of maps
@@ -692,12 +640,8 @@ func (t *Table) Insert(data interface{}) (interface{}, error) {
 
 // ImportData imports data from a file
 func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Use default import options if nil
@@ -761,12 +705,8 @@ func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interf
 
 // ExportData exports data to a file
 func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns []string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Use default export options if nil
@@ -834,8 +774,8 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 
 // Delete deletes rows
 func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Parse the condition if provided
@@ -881,8 +821,8 @@ func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
 
 // Update updates rows matching the condition with the provided data
 func (t *Table) Update(cond string, data map[string]interface{}) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Parse the condition if provided
@@ -1172,8 +1112,7 @@ func (t *Table) ToString() string {
 	return string(jsonBytes)
 }
 
-// connectionError returns the error for an unusable table connection.
-func (t *Table) connectionError() error {
+func (t *Table) ensureOpen() error {
 	if t.db == nil || t.db.conn == nil {
 		return NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
 	}
@@ -1181,6 +1120,18 @@ func (t *Table) connectionError() error {
 		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
 	}
 	return nil
+}
+
+func (t *Table) ensureConnected() error {
+	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
+// connectionError returns the error for an unusable table connection.
+func (t *Table) connectionError() error {
+	return t.ensureOpen()
 }
 
 // newSelectRequest builds a SelectRequest from the current query builder.
@@ -1585,8 +1536,8 @@ func (t *Table) Explain(explainType ExplainType) (interface{}, error) {
 
 // AlterIndex alters an index with the provided parameters
 func (t *Table) AlterIndex(indexName string, optParams map[string]string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Build InitParameter list from optParams
@@ -1633,8 +1584,8 @@ func (t *Table) AlterIndex(indexName string, optParams map[string]string) (inter
 
 // AddColumns adds columns to the table
 func (t *Table) AddColumns(columnDefs TableSchema) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert column definitions to thrift ColumnDefs
@@ -1673,8 +1624,8 @@ func (t *Table) AddColumns(columnDefs TableSchema) (interface{}, error) {
 
 // DropColumns drops columns from the table
 func (t *Table) DropColumns(columnNames interface{}) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert columnNames to []string
@@ -1718,8 +1669,8 @@ func (t *Table) DropColumns(columnNames interface{}) (interface{}, error) {
 
 // Compact compacts the table
 func (t *Table) Compact() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request

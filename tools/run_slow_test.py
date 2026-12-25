@@ -1,19 +1,19 @@
 #! /usr/bin/env python3
 import argparse
 import os
-import subprocess
 import sys
 import time
+
+from run_util import run_pytest
 
 python_executable = sys.executable
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str):
     print(f"python test path is {python_test_dir}")
-    # run test
     print(f"start pysdk test with {pytest_mark}")
     args = [
-        python_executable,
+        sys.executable,
         "-m",
         "pytest",
         "--tb=short",
@@ -22,20 +22,7 @@ def python_sdk_test(python_test_dir: str, pytest_mark: str):
         pytest_mark,
         f"{python_test_dir}",
     ]
-    quoted_args = ['"' + arg + '"' if " " in arg else arg for arg in args]
-    print(" ".join(quoted_args))
-
-    process = subprocess.Popen(
-        args,
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-        universal_newlines=True,
-    )
-    process.wait()
-    if process.returncode != 0:
-        raise Exception(f"An error occurred: {process.stderr}")
-
-    print("pysdk test finished.")
+    run_pytest(args)
 
 
 if __name__ == "__main__":

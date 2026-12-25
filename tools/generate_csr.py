@@ -2,7 +2,7 @@
 
 import os
 
-from generate_util.cli import run_generate
+from generate_util.cli import run_generate, skip_if_exists
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import generate_sparse_data
 
@@ -21,10 +21,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
     os.makedirs(fvecs_dir, exist_ok=True)
     os.makedirs(slt_dir, exist_ok=True)
-    if os.path.exists(csr_path) and os.path.exists(slt_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csr_path} already existed exists. Skip Generating."
-        )
+    if skip_if_exists(csr_path, slt_path, generate_if_exists):
         return
 
     nnz = int(row_n * max_dim * sparsity)
@@ -72,6 +69,6 @@ def generate(generate_if_exists: bool, copy_dir: str):
         indices.tofile(csr_file)
         data.tofile(csr_file)
 
+
 if __name__ == "__main__":
     run_generate(generate)
-
