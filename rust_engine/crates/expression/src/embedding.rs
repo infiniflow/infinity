@@ -16,14 +16,7 @@
 //! need text (`.slt`, CLI, export) call this; query results keep the raw bytes.
 
 fn element_width(element_type: i32) -> usize {
-    match element_type {
-        0 => 1,
-        1 | 2 => 1,
-        3 | 8 | 9 => 2,
-        4 | 6 => 4,
-        5 | 7 => 8,
-        _ => 4,
-    }
+    common::types::embedding_element_width(element_type)
 }
 
 /// Renders one stored embedding element the way the C++ `ToString` does:

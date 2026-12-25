@@ -71,6 +71,27 @@ impl TimeT {
     }
 }
 
+/// Byte width of one embedding element for the codec's element code.
+pub fn embedding_element_width(element_type: i32) -> usize {
+    match element_type {
+        0 => 1,
+        1 | 2 => 1,
+        3 | 8 | 9 => 2,
+        4 | 6 => 4,
+        5 | 7 => 8,
+        _ => 4,
+    }
+}
+
+/// Byte width of one embedding/tensor row; bit elements pack `dimension / 8`.
+pub fn embedding_row_size(element_code: i32, dimension: usize) -> usize {
+    if element_code == 0 {
+        dimension.div_ceil(8)
+    } else {
+        dimension * embedding_element_width(element_code)
+    }
+}
+
 /// Parses the `HH:MM` prefix and seconds of a `HH:MM:SS` time, optionally
 /// allowing a fractional suffix after the seconds field.
 pub fn parse_hms_components(text: &str, allow_fraction: bool) -> Option<(i32, i32, i32)> {

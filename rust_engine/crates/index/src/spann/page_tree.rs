@@ -175,18 +175,63 @@ impl Page {
 }
 
 /// A tree whose pages live in a chunk and are loaded on demand.
-fn slack_map(ids: &[u64], slacks: &[f32]) -> std::collections::HashMap<u64, f32> {
+pub(super) fn slack_map(ids: &[u64], slacks: &[f32]) -> std::collections::HashMap<u64, f32> {
     ids.iter().copied().zip(slacks.iter().copied()).collect()
 }
 
-fn max_slack_of(group: &[(u64, &[f32])], slack_of: &std::collections::HashMap<u64, f32>) -> f32 {
+pub(super) fn max_slack_of(
+    group: &[(u64, &[f32])],
+    slack_of: &std::collections::HashMap<u64, f32>,
+) -> f32 {
     group
         .iter()
         .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
         .fold(0.0f32, f32::max)
 }
 
-fn split_plan(opts: &crate::spann::Options, len: usize, key: u64) -> (usize, u64) {
+pub(super) fn slack_and_refs<'a>(
+    ids: &[u64],
+    slacks: &[f32],
+    vectors: &'a [Vec<f32>],
+) -> (std::collections::HashMap<u64, f32>, Vec<&'a [f32]>) {
+    (
+        slack_map(ids, slacks),
+        vectors.iter().map(|v| v.as_slice()).collect(),
+    )
+}
+
+pub(super) fn plan_candidate_assignment<K: Copy, T>(
+    vectors: &[Vec<f32>],
+    candidates: &[(K, T, usize)],
+    mut distance: impl FnMut(&[f32], K) -> Option<f32>,
+) -> Option<Vec<usize>> {
+    let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
+    let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
+    for vector in vectors {
+        let mut choice = usize::MAX;
+        let mut best = f32::INFINITY;
+        for (slot, (at, _, _)) in candidates.iter().enumerate() {
+            if room[slot] == 0 {
+                continue;
+            }
+            let Some(d) = distance(vector, *at) else {
+                continue;
+            };
+            if d < best {
+                best = d;
+                choice = slot;
+            }
+        }
+        if choice == usize::MAX {
+            return None;
+        }
+        room[choice] -= 1;
+        plan.push(choice);
+    }
+    Some(plan)
+}
+
+pub(super) fn split_plan(opts: &crate::spann::Options, len: usize, key: u64) -> (usize, u64) {
     let target = opts.max_partition_size;
     let groups_wanted = if len <= 2 * target {
         2
@@ -635,9 +680,10 @@ impl<'a> PageTree<'a> {
     }
 
     fn queue_fixup(&mut self, key: u64) {
-        if self.queued.insert(key) {
-            self.fixups.push(key);
+        if !self.queued.insert(key) {
+            return;
         }
+        self.fixups.push(key);
     }
 
     // --------------------------------------------------------------- fixups
@@ -833,8 +879,7 @@ impl<'a> PageTree<'a> {
         if vectors.len() < 2 {
             return Ok(());
         }
-        let slack_of = slack_map(&ids, &slacks);
-        let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
+        let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         let (groups_wanted, seed) = split_plan(&self.opts, vectors.len(), key);
         // The page keeps its centroid and becomes an interior node (I1), so one
         // child keeps that region: pin it (`pinLeftCentroid`) instead of letting
@@ -948,8 +993,7 @@ impl<'a> PageTree<'a> {
         if vectors.len() < 2 {
             return Ok(());
         }
-        let slack_of = slack_map(&ids, &slacks);
-        let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
+        let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         // The page keeps its key and moves to one half, so that half stays in its
         // region: pin the current centroid and find only the sibling's.
         let pin = self
@@ -1079,30 +1123,13 @@ impl<'a> PageTree<'a> {
         // the row's second copy ranked outside the cut). Refusing here instead
         // leaves the tree untouched.
         self.mark_dirty(parent)?;
-        let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
-        let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
-        for vector in &vectors {
-            let mut choice = usize::MAX;
-            let mut best = f32::INFINITY;
-            for (slot, (at, _, _)) in candidates.iter().enumerate() {
-                if room[slot] == 0 {
-                    continue;
-                }
-                let d = match self.pages.get(at) {
-                    Some(page) => l2_sq(vector, &page.centroid),
-                    None => continue,
-                };
-                if d < best {
-                    best = d;
-                    choice = slot;
-                }
-            }
-            if choice == usize::MAX {
-                return Ok(());
-            }
-            room[choice] -= 1;
-            plan.push(choice);
-        }
+        let Some(plan) = plan_candidate_assignment(&vectors, &candidates, |vector, at| {
+            self.pages
+                .get(&at)
+                .map(|page| l2_sq(vector, &page.centroid))
+        }) else {
+            return Ok(());
+        };
 
         let mut targets: Vec<u64> = Vec::new();
         for (i, slot) in plan.iter().enumerate() {

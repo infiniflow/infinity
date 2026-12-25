@@ -928,6 +928,14 @@ func (t *Table) resetQuery() {
 	t.err = nil
 }
 
+// checkQueryError returns the deferred query error or a lost connection.
+func (t *Table) checkQueryError() error {
+	if t.err != nil {
+		return t.err
+	}
+	return t.connectionError()
+}
+
 // ToResult executes query and returns result
 func (t *Table) ToResult() (interface{}, error) {
 	// Register the reset before the early returns: the `t.err != nil` path
@@ -936,10 +944,7 @@ func (t *Table) ToResult() (interface{}, error) {
 	// reported that old error (3069) too.
 	defer t.resetQuery()
 
-	if t.err != nil {
-		return nil, t.err
-	}
-	if err := t.connectionError(); err != nil {
+	if err := t.checkQueryError(); err != nil {
 		return nil, err
 	}
 
@@ -967,10 +972,7 @@ func (t *Table) ToDataFrame() (*DataFrame, error) {
 	// back a previous failure.
 	defer t.resetQuery()
 
-	if t.err != nil {
-		return nil, t.err
-	}
-	if err := t.connectionError(); err != nil {
+	if err := t.checkQueryError(); err != nil {
 		return nil, err
 	}
 
@@ -1599,26 +1601,31 @@ func parseBytesToSlice(data []byte, elementSize int, parser func([]byte) interfa
 	return result
 }
 
+func readLengthPrefixedChunk(data []byte, offset *int) ([]byte, bool) {
+	if *offset+4 > len(data) {
+		return nil, false
+	}
+	length := int(readUint32LE(data, *offset))
+	*offset += 4
+	if *offset+length > len(data) {
+		return nil, false
+	}
+	chunk := data[*offset : *offset+length]
+	*offset += length
+	return chunk, true
+}
+
 // parseTensorVector parses tensor vector (multivector/tensor) from bytes
 func parseTensorVector(data []byte, embeddingType *thriftapi.EmbeddingType) []interface{} {
 	result := make([]interface{}, 0)
 	offset := 0
 
-	for offset < len(data) {
-		if offset+4 > len(data) {
-			break
-		}
-		// Read length prefix (4 bytes, little-endian)
-		length := int(readUint32LE(data, offset))
-		offset += 4
-
-		if offset+length > len(data) {
-			break
-		}
-
+	for offset+4 <= len(data) {
 		// Parse tensor data using embedding parser
-		tensorData := data[offset : offset+length]
-		offset += length
+		tensorData, ok := readLengthPrefixedChunk(data, &offset)
+		if !ok {
+			break
+		}
 
 		// One slot per row, always: an empty body is how a NULL tensor is
 		// written, and skipping it would shorten the result and shift every
@@ -1647,29 +1654,17 @@ func parseTensorArrayVector(data []byte, embeddingType *thriftapi.EmbeddingType)
 	result := make([]interface{}, 0)
 	offset := 0
 
-	for offset < len(data) {
-		if offset+4 > len(data) {
-			break
-		}
+	for offset+4 <= len(data) {
 		// Read tensor count (4 bytes, little-endian)
 		tensorCount := int(readUint32LE(data, offset))
 		offset += 4
 
 		tensorArray := make([]interface{}, 0, tensorCount)
 		for i := 0; i < tensorCount; i++ {
-			if offset+4 > len(data) {
+			tensorData, ok := readLengthPrefixedChunk(data, &offset)
+			if !ok {
 				break
 			}
-			// Read length prefix
-			length := int(readUint32LE(data, offset))
-			offset += 4
-
-			if offset+length > len(data) {
-				break
-			}
-
-			tensorData := data[offset : offset+length]
-			offset += length
 
 			// Keep the whole tensor, as `parseTensorVector` does: one body is a
 			// 2-D cell, and `embeddings[0]` dropped every row after the first.

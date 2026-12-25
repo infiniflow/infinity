@@ -1275,9 +1275,7 @@ impl<'a> ReadFrame<'a> {
     }
 
     fn valid(&self, row: usize) -> bool {
-        self.bitmap
-            .get(row / 8)
-            .is_some_and(|byte| byte & (1 << (row % 8)) != 0)
+        common::utility::bitmap_bit(&self.bitmap, row)
     }
 }
 

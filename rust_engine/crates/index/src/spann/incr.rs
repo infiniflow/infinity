@@ -57,6 +57,7 @@
 use crate::vector::{dot, l2_sq, Metric};
 use common::RowMask;
 
+use super::page_tree::{max_slack_of, plan_candidate_assignment, slack_and_refs, split_plan};
 use super::partition::{metric_score, Partition};
 use super::quantize::{self, Code, QueryCode, Rotation};
 use super::search::SearchSet;
@@ -916,27 +917,11 @@ impl IncIndex {
 
         // Plan before moving: `room` shrinks as rows are placed, so the second
         // half of a leaf cannot all pile into one sibling.
-        let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
-        let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
-        for vector in &vectors {
-            let mut choice = usize::MAX;
-            let mut best = f32::INFINITY;
-            for (slot, (at, _, _)) in candidates.iter().enumerate() {
-                if room[slot] == 0 {
-                    continue;
-                }
-                let d = l2_sq(vector, &self.parts[*at].centroid);
-                if d < best {
-                    best = d;
-                    choice = slot;
-                }
-            }
-            if choice == usize::MAX {
-                return Ok(());
-            }
-            room[choice] -= 1;
-            plan.push(choice);
-        }
+        let Some(plan) = plan_candidate_assignment(&vectors, &candidates, |vector, at| {
+            Some(l2_sq(vector, &self.parts[at].centroid))
+        }) else {
+            return Ok(());
+        };
 
         let leaf_rows = |parts: &[IncPartition]| -> usize {
             parts.iter().filter(|p| p.is_leaf()).map(|p| p.len()).sum()
@@ -1019,17 +1004,6 @@ impl IncIndex {
     /// DRAM is the alternative and costs 6 KB per row at 1536d, which is the
     /// constraint the codes exist to avoid, so the row source is the cheap side
     /// of the trade.
-    fn split_plan(&self, vectors: &[Vec<f32>], key: u64) -> (usize, u64) {
-        let target = self.opts.max_partition_size;
-        let groups_wanted = if vectors.len() <= 2 * target {
-            2
-        } else {
-            vectors.len().div_ceil((target / 2).max(1)).clamp(2, FANOUT)
-        };
-        let seed = self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        (groups_wanted, seed)
-    }
-
     fn split(&mut self, idx: usize, source: Option<RowSource<'_>>) -> Result<(), SpannError> {
         let part = &self.parts[idx];
         let depth = part.depth;
@@ -1041,11 +1015,10 @@ impl IncIndex {
         if self.require_raw_source && missed_source {
             return Ok(());
         }
-        let slack_of = slack_map(&ids, &slacks);
-        let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
+        let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         // Bisect an ordinary overflow. After a bulk import, use enough groups
         // to bring the children back toward the target fill in one pass.
-        let (groups_wanted, seed) = self.split_plan(&vectors, key);
+        let (groups_wanted, seed) = split_plan(&self.opts, vectors.len(), key);
         let mut groups = vec![Vec::new(); groups_wanted];
         let assignment = if groups_wanted == 2 {
             self.bisect(&refs, seed)
@@ -1280,8 +1253,7 @@ impl IncIndex {
         if vectors.len() < 2 || (self.require_raw_source && missed_source) {
             return Ok(());
         }
-        let slack_of = slack_map(&ids, &slacks);
-        let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
+        let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         let seed = self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let assign = self.bisect(&refs, seed);
         let mut halves: [Vec<(u64, &[f32])>; 2] = [Vec::new(), Vec::new()];
@@ -1878,17 +1850,6 @@ pub fn query_code(rot: &Rotation, rot_centroid: &[f32], query: &[f32]) -> QueryC
 /// incremental tree reports for a member in that mode.
 pub fn member_bytes(encode: Encode, dim: usize) -> usize {
     encode.record_bytes(dim) + std::mem::size_of::<u64>()
-}
-
-fn slack_map(ids: &[u64], slacks: &[f32]) -> std::collections::HashMap<u64, f32> {
-    ids.iter().copied().zip(slacks.iter().copied()).collect()
-}
-
-fn max_slack_of(group: &[(u64, &[f32])], slack_of: &std::collections::HashMap<u64, f32>) -> f32 {
-    group
-        .iter()
-        .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
-        .fold(0.0f32, f32::max)
 }
 
 #[cfg(test)]

@@ -16,11 +16,7 @@ const (
 )
 
 func timed(label string, fn func() error) {
-	start := time.Now()
-	if err := fn(); err != nil {
-		log.Fatalf("%s: %v", label, err)
-	}
-	elapsed := time.Since(start).Seconds()
+	elapsed := benchutil.Timed(label, fn)
 	fmt.Printf("MAINT %s %.6f  # %.1f us/row\n", label, elapsed, elapsed/float64(rowsPerStep)*1e6)
 }
 

@@ -404,10 +404,13 @@ impl DeletedSlots {
     }
 
     pub fn len(&self) -> usize {
-        match self {
-            Self::Owned(slots) => slots.len(),
-            Self::Mapped(slots) => slots.len,
+        if let Self::Mapped(slots) = self {
+            return slots.len;
         }
+        let Self::Owned(slots) = self else {
+            unreachable!()
+        };
+        slots.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -459,8 +462,7 @@ impl BlockVersionFile {
     pub fn row_count_clamped(&self) -> usize {
         self.created
             .last()
-            .map(|c| c.cumulative_row_count.max(0) as usize)
-            .unwrap_or(0)
+            .map_or(0, |c| c.cumulative_row_count.max(0) as usize)
     }
 
     /// Builds the file from `(create_ts, batch_rows)` pairs and the capacity the
@@ -781,9 +783,7 @@ impl ColumnBody {
 
     /// Is row `row` non-NULL?
     pub fn is_valid(&self, row: usize) -> bool {
-        self.null_bitmap
-            .get(row / 8)
-            .is_some_and(|b| b & (1 << (row % 8)) != 0)
+        common::utility::bitmap_bit(&self.null_bitmap, row)
     }
 }
 
@@ -941,9 +941,7 @@ pub trait BlockColumns {
 
 impl BlockColumns for Vec<RawBlockColumn> {
     fn column(&self, column_id: u64) -> Option<(&[u8], &[u8])> {
-        self.iter()
-            .find(|c| c.column_id == column_id)
-            .map(|c| (c.body.as_slice(), c.outline.as_slice()))
+        <[RawBlockColumn] as BlockColumns>::column(self.as_slice(), column_id)
     }
 }
 
@@ -970,6 +968,12 @@ pub fn write_block(
     write_block_synced(root, id, columns, version, true)
 }
 
+fn prepare_block_dir(root: &Path, id: BlockId) -> std::io::Result<PathBuf> {
+    let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
+    create_dir_all_synced(&dir)?;
+    Ok(dir)
+}
+
 /// Writes a block, optionally publishing its version and outlines through
 /// the chunk store. Import staging writes those files directly.
 pub fn write_block_synced(
@@ -979,8 +983,7 @@ pub fn write_block_synced(
     version: &BlockVersionFile,
     use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
-    let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
-    create_dir_all_synced(&dir)?;
+    let dir = prepare_block_dir(root, id)?;
     for col in columns {
         write_block_column_in(&dir, col, use_chunk_store)?;
     }
@@ -1012,8 +1015,7 @@ pub fn write_block_column_synced(
     col: &BlockColumn,
     use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
-    let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
-    create_dir_all_synced(&dir)?;
+    let dir = prepare_block_dir(root, id)?;
     write_block_column_in(&dir, col, use_chunk_store)?;
     Ok(dir)
 }
@@ -1325,6 +1327,24 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     handle.sync_all()
 }
 
+/// `{id}.col` files directly under `dir`, paired with their parsed column id.
+pub(crate) fn column_files_in(dir: &Path) -> std::io::Result<Vec<(u64, std::fs::DirEntry)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".col") else {
+            continue;
+        };
+        let Ok(column_id) = stem.parse::<u64>() else {
+            continue;
+        };
+        out.push((column_id, entry));
+    }
+    Ok(out)
+}
+
 /// Reads a block directory written by [`write_block`] (or by the C++ engine).
 ///
 /// Returns the `version` file plus every `{id}.col` body, sorted by column id.
@@ -1337,16 +1357,7 @@ pub fn read_block(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let mut columns = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(stem) = name.strip_suffix(".col") else {
-            continue;
-        };
-        let Ok(column_id) = stem.parse::<u64>() else {
-            continue;
-        };
+    for (column_id, entry) in column_files_in(&dir)? {
         let body = decode_data_file(&std::fs::read(entry.path())?)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let outline_path = dir.join(column_outline_file(column_id));
@@ -1665,11 +1676,7 @@ pub fn embedding_column_layout(dimension: usize, element_width: usize) -> Column
 /// `j / 8`, bit `j % 8` (LSB-first; `:253-262`). The C++ additionally requires
 /// a BIT dimension to be a multiple of 8.
 pub fn embedding_size(element_code: i32, dimension: usize) -> usize {
-    if element_code == 0 {
-        dimension.div_ceil(8)
-    } else {
-        dimension * element_width(element_code)
-    }
+    common::types::embedding_row_size(element_code, dimension)
 }
 
 /// IEEE-754 binary16 of an `f32` (round to nearest even).
@@ -1734,14 +1741,7 @@ pub fn read_embedding_element(bytes: &[u8], element_type: i32) -> Option<f64> {
 /// Byte width of one embedding element (bit elements are handled by the caller,
 /// which packs `dimension / 8` bytes per row).
 pub fn element_width(element_type: i32) -> usize {
-    match element_type {
-        0 => 1, // Bit (packed bit-by-bit; see the caller)
-        1 | 2 => 1,
-        3 | 8 | 9 => 2, // Int16 / Float16 / BFloat16
-        4 | 6 => 4,     // Int32 / Float32
-        5 | 7 => 8,     // Int64 / Float64
-        _ => 4,
-    }
+    common::types::embedding_element_width(element_type)
 }
 
 /// Packs a **scalar** column into its `.col` body plus outline contents.

@@ -118,3 +118,10 @@ pub fn push_topk<T: Ord>(
         }
     }
 }
+
+/// Whether bit `row` is set in a dense little-endian row bitmap.
+pub fn bitmap_bit(bytes: &[u8], row: usize) -> bool {
+    bytes
+        .get(row / 8)
+        .is_some_and(|byte| byte & (1 << (row % 8)) != 0)
+}

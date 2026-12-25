@@ -90,13 +90,17 @@ pub(crate) fn permute_column(column: &ColumnData, order: &[usize]) -> ColumnData
     column.permute(order)
 }
 
+impl PlaidOptions {
+    pub(crate) const DEFAULT: Self = Self {
+        nbits: 4,
+        n_centroids: 0,
+        colbertsar: false,
+    };
+}
+
 impl Default for PlaidOptions {
     fn default() -> Self {
-        Self {
-            nbits: 4,
-            n_centroids: 0,
-            colbertsar: false,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -297,6 +301,46 @@ impl<'a> BlockCursor<'a> {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_rows(
+        &self,
+        id: BlockId,
+        version: &storage::definition::format::BlockVersionFile,
+        columns: &dyn storage::definition::format::BlockColumns,
+        journal: &crate::blocks::patch::PatchJournal,
+        read_ts: u64,
+        wanted_cols: Option<&[usize]>,
+        wanted: Option<&std::collections::HashSet<usize>>,
+    ) -> Result<
+        std::result::Result<
+            crate::blocks::engine::DecodedRows,
+            crate::blocks::engine::DecodeFailure,
+        >,
+    > {
+        let patch = (!journal.is_empty()).then(|| PatchRead::new(journal, read_ts));
+        let codebooks = self.engine.resolve_column_codebooks(
+            id.db_id,
+            id.table_id,
+            &self.meta.ids,
+            &self.meta.types,
+        )?;
+        Ok(Engine::decode_rows_of_values(
+            &crate::blocks::engine::RowDecodeSpec {
+                ids: &self.meta.ids,
+                type_text: &self.meta.types,
+                types: &self.types,
+                codebooks: &codebooks,
+                id,
+                version,
+                columns,
+                wanted: wanted_cols,
+            },
+            None,
+            wanted,
+            patch,
+        ))
+    }
+
     /// [`Self::rows`] against the snapshot the cursor holds. `complete` says every
     /// id was accounted for (decoded, buffered, or deleted).
     fn rows_of(
@@ -360,28 +404,15 @@ impl<'a> BlockCursor<'a> {
             if wanted.is_empty() {
                 continue;
             }
-            let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-            let codebooks = self.engine.resolve_column_codebooks(
-                id.db_id,
-                id.table_id,
-                &self.meta.ids,
-                &self.meta.types,
-            )?;
-            let rows = match Engine::decode_rows_of_values(
-                &crate::blocks::engine::RowDecodeSpec {
-                    ids: &self.meta.ids,
-                    type_text: &self.meta.types,
-                    types: &self.types,
-                    codebooks: &codebooks,
-                    id,
-                    version,
-                    columns: block.as_ref(),
-                    wanted: wanted_cols,
-                },
-                None,
+            let rows = match self.decode_block_rows(
+                id,
+                version,
+                block.as_ref(),
+                &patch_guard,
+                read_ts,
+                wanted_cols,
                 Some(&wanted),
-                patch,
-            ) {
+            )? {
                 Ok(rows) => rows,
                 Err(crate::blocks::engine::DecodeFailure::Undecodable) => {
                     crate::engine::pg_compat::materialization::check_active()?;
@@ -993,12 +1024,12 @@ impl<'a> BlockCursor<'a> {
             segment_id: segment,
             block_id: block,
         };
-        let read_ts = crate::read_ts();
         let patch_handle = self.engine.patch_handle(&self.table);
         let patch_guard = patch_handle.read().unwrap();
         let Some(block) = self.ensure_block(id) else {
             return Ok(None);
         };
+        let read_ts = crate::read_ts();
         let version = block.version();
         if version.deleted.stamp(slot) != 0 {
             return Ok(None);
@@ -1007,28 +1038,15 @@ impl<'a> BlockCursor<'a> {
         // used to do materialised 8192 rows (text column included) to return a
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
-        let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
-        let codebooks = self.engine.resolve_column_codebooks(
-            id.db_id,
-            id.table_id,
-            &self.meta.ids,
-            &self.meta.types,
-        )?;
-        let rows = match Engine::decode_rows_of_values(
-            &crate::blocks::engine::RowDecodeSpec {
-                ids: &self.meta.ids,
-                type_text: &self.meta.types,
-                types: &self.types,
-                codebooks: &codebooks,
-                id,
-                version,
-                columns: block.as_ref(),
-                wanted: None,
-            },
+        let rows = match self.decode_block_rows(
+            id,
+            version,
+            block.as_ref(),
+            &patch_guard,
+            read_ts,
             None,
             Some(&wanted),
-            patch,
-        ) {
+        )? {
             Ok(rows) => rows,
             Err(crate::blocks::engine::DecodeFailure::Undecodable) => return Ok(None),
             Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),

@@ -738,16 +738,25 @@ fn direct_column_from_literals(
     }
 }
 
-fn fill_direct_columns<T, F>(
+fn adapt_typed_columns<T>(
     rows: &[T],
+    types: &[String],
     declared: &[storage::wal::ddl_def::DataType],
     direct: &[bool],
+    port_indexes: &[usize],
     adapted: &mut [Option<storage::wal::block::BlockColumn>],
-    mut literal_of: F,
-) -> Option<()>
-where
-    F: FnMut(&T, usize) -> Option<Literal>,
-{
+    mut literal_of: impl FnMut(&T, usize) -> Option<Literal>,
+) -> Option<()> {
+    if !port_indexes.is_empty() {
+        fill_port_block(
+            rows,
+            types,
+            declared,
+            port_indexes,
+            adapted,
+            &mut literal_of,
+        )?;
+    }
     for i in 0..declared.len() {
         if !direct[i] {
             continue;
@@ -773,19 +782,15 @@ pub(crate) fn typed_append_block(
     // straight into the reference form; everything else goes through it.
     let port_indexes: Vec<usize> = (0..types.len()).filter(|&i| !direct[i]).collect();
     let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
-    if !port_indexes.is_empty() {
-        fill_port_block(
-            rows,
-            types,
-            &declared,
-            &port_indexes,
-            &mut adapted,
-            |row, i| Some(row[i].clone()),
-        )?;
-    }
-    fill_direct_columns(rows, &declared, &direct, &mut adapted, |row, i| {
-        Some(row[i].clone())
-    })?;
+    adapt_typed_columns(
+        rows,
+        types,
+        &declared,
+        &direct,
+        &port_indexes,
+        &mut adapted,
+        |row, i| Some(row[i].clone()),
+    )?;
     adapted.into_iter().collect()
 }
 
@@ -873,19 +878,15 @@ pub(crate) fn typed_append_block_values(
         .filter(|&i| !direct[i] && !embedding(i))
         .collect();
     let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
-    if !port_indexes.is_empty() {
-        fill_port_block(
-            rows,
-            types,
-            &declared,
-            &port_indexes,
-            &mut adapted,
-            |row, i| Some(value_to_literal(row[i].clone())),
-        )?;
-    }
-    fill_direct_columns(rows, &declared, &direct, &mut adapted, |row, i| {
-        Some(value_to_literal(row[i].clone()))
-    })?;
+    adapt_typed_columns(
+        rows,
+        types,
+        &declared,
+        &direct,
+        &port_indexes,
+        &mut adapted,
+        |row, i| Some(value_to_literal(row[i].clone())),
+    )?;
     for i in 0..types.len() {
         if !embedding(i) {
             continue;
@@ -5717,7 +5718,7 @@ impl MultiVectorIndex {
             materialization::reserve_elements::<f32>(query.iter().map(Vec::len).sum())?;
         }
         if let Some(hits) = self.search_plaid_indexes(query, k, dead, &mut exact, plaid, allowed)? {
-            return self.finish_plaid_hits(hits, query, k, dead, allowed);
+            return self.finish_plaid_hits(hits, query, k, SearchFilter { dead, allowed });
         }
         if let Some(hits) = self.search_smve(query, k, dead, &mut exact, allowed)? {
             return Ok(hits);
@@ -5750,7 +5751,8 @@ impl MultiVectorIndex {
                 // `CalculateFilterBitmask` + the tombstone mask: only rows the
                 // statement admits take part in the search.
                 materialization::reserve_elements::<u64>((index.doc_num() as usize).div_ceil(64))?;
-                let mask = self.plaid_filter_mask(index.doc_num() as usize, dead, allowed);
+                let mask = self
+                    .plaid_filter_mask(index.doc_num() as usize, SearchFilter { dead, allowed });
                 hits.extend(plaid_search_hits(
                     index,
                     &flat,
@@ -5768,7 +5770,7 @@ impl MultiVectorIndex {
         for chunk in &self.plaid_chunks {
             indexed = true;
             materialization::reserve_elements::<u64>(chunk.row_ids.len().div_ceil(64))?;
-            let mask = plaid_mask_rows(&chunk.row_ids, dead, allowed);
+            let mask = plaid_mask_rows(&chunk.row_ids, SearchFilter { dead, allowed });
             hits.extend(plaid_search_hits(
                 &chunk.index,
                 &flat,
@@ -5806,9 +5808,9 @@ impl MultiVectorIndex {
         mut hits: Vec<(u64, f32)>,
         query: &[Vec<f32>],
         k: usize,
-        dead: &common::RowBitmap,
-        allowed: Option<&std::collections::HashSet<u64>>,
+        filter: SearchFilter<'_>,
     ) -> Result<Vec<(u64, f32)>> {
+        let SearchFilter { dead, allowed } = filter;
         // A short answer is the probe's answer, not a missing table: IVF
         // visited `n_ivf_probe` centroids and `centroid_score_threshold` may
         // have dropped more, which is what the reference returns as well -
@@ -5899,7 +5901,7 @@ impl MultiVectorIndex {
             materialization::reserve_elements::<(u64, f32)>(candidates.len())?;
             hits.extend(rank(&candidates)?);
         }
-        self.search_exact_tail(&mut hits, query, k, dead, allowed)?;
+        self.search_exact_tail(&mut hits, query, k, SearchFilter { dead, allowed })?;
         Ok(sort_topk_hits(hits, k))
     }
 
@@ -5962,12 +5964,11 @@ impl MultiVectorIndex {
         hits: &mut Vec<(u64, f32)>,
         query: &[Vec<f32>],
         k: usize,
-        dead: &common::RowBitmap,
-        allowed: Option<&std::collections::HashSet<u64>>,
+        filter: SearchFilter<'_>,
     ) -> Result<()> {
         let tail_embeddings: usize = self.tail.values().map(Vec::len).sum();
         if tail_embeddings < emvb_build_threshold() {
-            return self.search_tail_tokens_into(hits, query, dead, allowed);
+            return self.search_tail_tokens_into(hits, query, filter);
         }
         let mut guard = self.tail_emvb.lock().unwrap();
         self.refresh_tail_emvb(&mut guard, tail_embeddings)?;
@@ -5977,7 +5978,7 @@ impl MultiVectorIndex {
             // rows (the old `k + dead.len()` over-fetch could still come
             // back short whenever the statement's own predicate - not just a
             // delete - excluded candidates).
-            self.search_tail_emvb_into(hits, tail, query, k, dead, allowed)?;
+            self.search_tail_emvb_into(hits, tail, query, k, filter)?;
         }
         Ok(())
     }
@@ -6017,9 +6018,9 @@ impl MultiVectorIndex {
         tail: &MvTailEmvb,
         query: &[Vec<f32>],
         k: usize,
-        dead: &common::RowBitmap,
-        allowed: Option<&std::collections::HashSet<u64>>,
+        filter: SearchFilter<'_>,
     ) -> Result<()> {
+        let SearchFilter { dead, allowed } = filter;
         let keep = |seq: u64| !dead.contains(seq) && allowed.is_none_or(|set| set.contains(&seq));
         let admit = |doc: usize| tail.seqs.get(doc).copied().is_some_and(keep);
         let view = tail.data.view();
@@ -6045,9 +6046,9 @@ impl MultiVectorIndex {
         &self,
         hits: &mut Vec<(u64, f32)>,
         query: &[Vec<f32>],
-        dead: &common::RowBitmap,
-        allowed: Option<&std::collections::HashSet<u64>>,
+        filter: SearchFilter<'_>,
     ) -> Result<()> {
+        let SearchFilter { dead, allowed } = filter;
         for (seq, doc) in &self.tail {
             if dead.contains(*seq)
                 || doc.is_empty()
@@ -6076,9 +6077,9 @@ impl MultiVectorIndex {
     pub(crate) fn plaid_filter_mask(
         &self,
         docs: usize,
-        dead: &common::RowBitmap,
-        allowed: Option<&std::collections::HashSet<u64>>,
+        filter: SearchFilter<'_>,
     ) -> index::plaid::Bitmask {
+        let SearchFilter { dead, allowed } = filter;
         use index::plaid::Bitmask;
         // The inverse map has to be the exact inverse of `plaid_seqs`. A missed
         // update would silently mask the wrong document, so a length mismatch
@@ -6086,7 +6087,7 @@ impl MultiVectorIndex {
         let inverse =
             (self.plaid_seq_doc.len() == self.plaid_seqs.len()).then_some(&self.plaid_seq_doc);
         let Some(inverse) = inverse else {
-            return self.plaid_linear_mask(docs, dead, allowed);
+            return self.plaid_linear_mask(docs, filter);
         };
         if dead.is_empty() && allowed.is_none() {
             return Bitmask::new_all_true(docs);
@@ -6099,12 +6100,8 @@ impl MultiVectorIndex {
         self.plaid_exclusion_mask(docs, dead, inverse, allowed)
     }
 
-    fn plaid_linear_mask(
-        &self,
-        docs: usize,
-        dead: &common::RowBitmap,
-        allowed: Option<&std::collections::HashSet<u64>>,
-    ) -> index::plaid::Bitmask {
+    fn plaid_linear_mask(&self, docs: usize, filter: SearchFilter<'_>) -> index::plaid::Bitmask {
+        let SearchFilter { dead, allowed } = filter;
         let mut mask = index::plaid::Bitmask::new(docs);
         for (doc, seq) in self.plaid_seqs.iter().enumerate() {
             if !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq)) {
@@ -6155,6 +6152,12 @@ impl MultiVectorIndex {
         }
         mask
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SearchFilter<'a> {
+    pub(crate) dead: &'a common::RowBitmap,
+    pub(crate) allowed: Option<&'a std::collections::HashSet<u64>>,
 }
 
 fn plaid_gather_pool(
@@ -6277,11 +6280,8 @@ fn sort_topk_hits(mut hits: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
 /// in constant time; a chunk only has its own `row_ids`, so the walk is over
 /// them. A chunk that holds no deleted and no filtered row returns an all-true
 /// mask and touches nothing, which is the common case.
-fn plaid_mask_rows(
-    row_ids: &[u64],
-    dead: &common::RowBitmap,
-    allowed: Option<&std::collections::HashSet<u64>>,
-) -> index::plaid::Bitmask {
+fn plaid_mask_rows(row_ids: &[u64], filter: SearchFilter<'_>) -> index::plaid::Bitmask {
+    let SearchFilter { dead, allowed } = filter;
     let mut mask = index::plaid::Bitmask::new_all_true(row_ids.len());
     if dead.is_empty() && allowed.is_none() {
         return mask;

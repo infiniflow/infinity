@@ -68,16 +68,7 @@ impl MappedBlock {
         // page cache exactly like a column's, and leaving them out would make a
         // block look smaller than the mapping it holds.
         let mut bytes = version_backing.as_ref().as_ref().len();
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(stem) = name.strip_suffix(".col") else {
-                continue;
-            };
-            let Ok(column_id) = stem.parse::<u64>() else {
-                continue;
-            };
+        for (column_id, _) in crate::definition::format::column_files_in(&dir)? {
             let data = MappedFile::open(dir.join(column_file(column_id)))?;
             bytes += data.len();
             let outline_path = dir.join(column_outline_file(column_id));

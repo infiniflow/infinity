@@ -15,11 +15,7 @@ func insertBatches(tbl *infinity.Table, start, count int) error {
 }
 
 func timeit(label string, fn func() error) float64 {
-	start := time.Now()
-	if err := fn(); err != nil {
-		log.Fatalf("%s: %v", label, err)
-	}
-	elapsed := time.Since(start).Seconds()
+	elapsed := benchutil.Timed(label, fn)
 	fmt.Printf("SEC %s %.6f\n", label, elapsed)
 	return elapsed
 }

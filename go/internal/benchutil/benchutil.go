@@ -147,6 +147,15 @@ func ConnectOrFatal(host string, port int, verified bool) (*infinity.InfinityCon
 	return conn, db
 }
 
+// Timed runs fn once, exiting on failure, and returns the elapsed seconds.
+func Timed(label string, fn func() error) float64 {
+	start := time.Now()
+	if err := fn(); err != nil {
+		log.Fatalf("%s: %v", label, err)
+	}
+	return time.Since(start).Seconds()
+}
+
 // ReportQueries times a fixed number of indexed queries and prints the report.
 func ReportQueries(label string, queries int, run func(i int) error) {
 	start := time.Now()

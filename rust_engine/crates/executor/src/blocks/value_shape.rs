@@ -638,11 +638,7 @@ pub(crate) fn decode_tensorarray_value(
 /// `dim` bits into `ceil(dim/8)` bytes; every other element type is fixed
 /// width.
 pub(crate) fn tensor_row_width(dim: usize, elem: i32) -> usize {
-    if elem == 0 {
-        dim.div_ceil(8)
-    } else {
-        dim * element_width(elem)
-    }
+    common::types::embedding_row_size(elem, dim)
 }
 
 /// One tensor row as the reference renders it: `[a,b,c]` for numeric
