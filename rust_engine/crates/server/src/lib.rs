@@ -1844,6 +1844,43 @@ async fn dispatch_write(
     }
 }
 
+fn apply_request_names(columns: &mut [String], names: &[String], star: bool) {
+    if columns.len() == names.len() {
+        columns.clone_from_slice(names);
+    } else if star && columns.len() > names.len() {
+        // SELECT *, distance() renames only the trailing expressions.
+        let start = columns.len() - names.len();
+        columns[start..].clone_from_slice(names);
+    }
+}
+
+fn try_columnar_response(
+    engine: &Engine,
+    statement: &Statement,
+    display: &str,
+    table: &str,
+    names: &[String],
+    star: bool,
+    total_hits: bool,
+) -> Option<SelectResponseWire> {
+    // Both modes share the same scan. Its pre-pagination length is available
+    // even when the client does not request a count.
+    let (mut batch, count) = engine
+        .select_columns_of_with_total_hits(statement, display)
+        .ok()??;
+    apply_request_names(&mut batch.columns, names, star);
+    let types = declared_types(engine, table, &batch.columns);
+    // An alias can shadow a column of a different type.
+    if !batch_is_directly_packable(&batch.columns, &types, &batch) {
+        return None;
+    }
+    let mut response = select_response_from_batch(&batch.columns, &types, &batch);
+    if total_hits {
+        response.extra_result = format!("{{\"total_hits_count\":{count}}}");
+    }
+    Some(response)
+}
+
 /// Select and Explain.
 async fn dispatch_query(
     name: &str,
@@ -1910,50 +1947,36 @@ async fn dispatch_query(
             let req_table = qualify(&req.db_name, &req.table_name);
             let debug_items = std::env::var_os("INF_DEBUG_SQL").map(|_| req.items.clone());
             let statement = req.into_statement();
-            // Plain projection over one table with no other clause: the
-            // engine hands back typed column buffers and the writer packs
-            // them without a `Value` per cell.
-            // `select_columns_of` takes the tree; `star` and the projection
-            // names stay as the request carried them.
-            let batch_resp = match &engine {
-                Some(eng) => {
-                    let pack_batch = |batch: Batch| {
-                        let mut columns = batch.columns.clone();
-                        if !req_star && req_names.len() == columns.len() {
-                            columns = req_names.clone();
-                        } else if req_star
-                            && !req_names.is_empty()
-                            && columns.len() >= req_names.len()
-                        {
-                            let start = columns.len() - req_names.len();
-                            for (i, n) in req_names.iter().enumerate() {
-                                columns[start + i] = n.clone();
-                            }
-                        }
-                        let types = declared_types(eng, &req_table, &columns);
-                        // An output alias can shadow a table column of another
-                        // type; only pack the buffer when its family matches.
-                        batch_is_directly_packable(&columns, &types, &batch)
-                            .then(|| select_response_from_batch(&columns, &types, &batch))
-                    };
-                    if req_total_hits {
-                        eng.select_columns_of_with_total_hits(&statement, &display)
-                            .ok()
-                            .flatten()
-                            .and_then(|(batch, total_hits_count)| {
-                                let mut resp = pack_batch(batch)?;
-                                resp.extra_result =
-                                    format!("{{\"total_hits_count\":{total_hits_count}}}");
-                                Some(resp)
+            let (statement, display, req_table, req_names, batch_resp) = match &engine {
+                Some(eng) if matches!(&statement, Statement::Select { search: None, .. }) => {
+                    let eng = Arc::clone(eng);
+                    // The direct reader synchronously maps blocks and decodes
+                    // columns. Contain panics on the pool thread where they occur.
+                    let direct = executor::scheduler()
+                        .spawn_blocking(move || {
+                            executor::panic_guard::guard(|| {
+                                let response = try_columnar_response(
+                                    &eng,
+                                    &statement,
+                                    &display,
+                                    &req_table,
+                                    &req_names,
+                                    req_star,
+                                    req_total_hits,
+                                );
+                                (statement, display, req_table, req_names, response)
                             })
-                    } else {
-                        eng.select_columns_of(&statement, &display)
-                            .ok()
-                            .flatten()
-                            .and_then(pack_batch)
+                        })
+                        .await;
+                    match direct {
+                        Ok(output) => output,
+                        Err(payload) => {
+                            let error = executor::panic_guard::to_error(payload);
+                            return Ok(ArmResponse::Select(err(error.to_string())));
+                        }
                     }
                 }
-                None => None,
+                _ => (statement, display, req_table, req_names, None),
             };
             let resp = match batch_resp {
                 Some(resp) => resp,
@@ -1987,21 +2010,7 @@ async fn dispatch_query(
                                     req_star, items, columns
                                 );
                             }
-                            // A projected expression is named by the SQL
-                            // text the client sent (`(c1 + c2)`).
-                            if !req_star && req_names.len() == columns.len() {
-                                columns = req_names.clone();
-                            } else if req_star
-                                && !req_names.is_empty()
-                                && columns.len() >= req_names.len()
-                            {
-                                // `SELECT *, distance()`: only the trailing
-                                // expression columns are renamed.
-                                let start = columns.len() - req_names.len();
-                                for (i, n) in req_names.iter().enumerate() {
-                                    columns[start + i] = n.clone();
-                                }
-                            }
+                            apply_request_names(&mut columns, &req_names, req_star);
                             let exec_elapsed = exec_started.elapsed();
                             let encode_started = std::time::Instant::now();
                             let types = declared_types(eng, &req_table, &columns);
@@ -5816,6 +5825,24 @@ fn read_tensor_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Op
     }))
 }
 
+fn read_embedding_element(
+    ip: &mut TBinaryInputProtocol<&mut impl Read>,
+    kind: TType,
+) -> Result<Option<f64>> {
+    let value = match kind {
+        TType::Bool => f64::from(u8::from(ip.read_bool().map_err(tw)?)),
+        TType::I16 => f64::from(ip.read_i16().map_err(tw)?),
+        TType::I32 => f64::from(ip.read_i32().map_err(tw)?),
+        TType::I64 => ip.read_i64().map_err(tw)? as f64,
+        TType::Double => ip.read_double().map_err(tw)?,
+        _ => {
+            ip.skip(kind).map_err(tw)?;
+            return Ok(None);
+        }
+    };
+    Ok(Some(value))
+}
+
 /// Reads an `EmbeddingData` as the query vector's items.
 fn read_embedding_values(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Vec<f64>> {
     ip.read_struct_begin().map_err(tw)?;
@@ -5827,23 +5854,10 @@ fn read_embedding_values(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Resul
         }
         if let TType::List = f.field_type {
             let l = ip.read_list_begin().map_err(tw)?;
-            // The *element* type is in the list header, not the field header.
-            let elem_type = l.element_type;
             vals.clear();
             for _ in 0..l.size {
-                match elem_type {
-                    TType::Bool => vals.push(if ip.read_bool().map_err(tw)? {
-                        1.0
-                    } else {
-                        0.0
-                    }),
-                    TType::I16 => vals.push(f64::from(ip.read_i16().map_err(tw)?)),
-                    TType::I32 => vals.push(f64::from(ip.read_i32().map_err(tw)?)),
-                    TType::I64 => vals.push(ip.read_i64().map_err(tw)? as f64),
-                    TType::Double => vals.push(ip.read_double().map_err(tw)?),
-                    _ => {
-                        ip.skip(elem_type).map_err(tw)?;
-                    }
+                if let Some(value) = read_embedding_element(ip, l.element_type)? {
+                    vals.push(value);
                 }
             }
             ip.read_list_end().map_err(tw)?;

@@ -3900,8 +3900,8 @@ impl Engine {
         // No LIMIT/OFFSET in the chain means the result itself is the whole
         // matched set; a counting Limit/Top already reported the count before
         // its limit.
-        let total_hits_count = total_hits_count
-            .or_else(|| crate::engine::state::total_hits_enabled().then_some(rows.len()));
+        let total_hits_count =
+            total_hits_count.or(crate::engine::state::total_hits_enabled().then_some(rows.len()));
         if bounded {
             for row in &rows {
                 crate::engine::pg_compat::materialization::reserve_row(row)?;
@@ -3919,6 +3919,7 @@ impl Engine {
 /// which drops the hint (and with it the chosen analyzer).
 fn has_fulltext_call(p: &Predicate) -> bool {
     match p {
+        Predicate::Not(inner) => has_fulltext_call(inner),
         Predicate::IsTrue(e) => expr_has_fulltext_call(e),
         Predicate::Cmp(l, _, r) => expr_has_fulltext_call(l) || expr_has_fulltext_call(r),
         Predicate::IsNull(e, _) => expr_has_fulltext_call(e),
@@ -3927,7 +3928,6 @@ fn has_fulltext_call(p: &Predicate) -> bool {
             expr_has_fulltext_call(e) || list.iter().any(expr_has_fulltext_call)
         }
         Predicate::Bool(l, _, r) => has_fulltext_call(l) || has_fulltext_call(r),
-        _ => false,
     }
 }
 

@@ -469,12 +469,15 @@ pub async fn run_fragment(
     Ok(())
 }
 
+/// Output names, materialized rows and optional count before pagination.
+type FragmentResult = (Vec<String>, Vec<Vec<Value>>, Option<usize>);
+
 /// Runs the chain once over `source` and returns the head's output.
 async fn run_serial(
     mut operators: Vec<Box<dyn PhysicalOperator>>,
     names: Vec<String>,
     source: &mut dyn ChunkSource,
-) -> Result<(Vec<String>, Vec<Vec<Value>>, Option<usize>)> {
+) -> Result<FragmentResult> {
     for operator in &mut operators {
         operator.init()?;
     }
@@ -629,7 +632,7 @@ async fn run_tasklets(
     source_width: usize,
     prefix_width: usize,
     tasks: usize,
-) -> Result<(Vec<String>, Vec<Vec<Value>>, Option<usize>)> {
+) -> Result<FragmentResult> {
     let per_task = rows.len().div_ceil(tasks);
     let mut ranges: Vec<Vec<Vec<Value>>> = Vec::with_capacity(tasks);
     let mut rest = rows;
@@ -704,7 +707,7 @@ pub async fn run_operators(
     mut operators: Vec<Box<dyn PhysicalOperator>>,
     names: Vec<String>,
     source: &mut dyn ChunkSource,
-) -> Result<(Vec<String>, Vec<Vec<Value>>, Option<usize>)> {
+) -> Result<FragmentResult> {
     #[cfg(test)]
     {
         OPERATOR_RUNS.with(|runs| runs.set(runs.get() + 1));

@@ -1515,6 +1515,18 @@ mod tests {
         assert_round_trip(e, dir.path(), "t").await;
     }
 
+    async fn import_documents(e: &Engine, table: &str, base: i64, count: i64) {
+        let rows = (base..base + count)
+            .map(|id| {
+                vec![
+                    parser::Literal::Int(id),
+                    parser::Literal::Str(format!("doc-{id}")),
+                ]
+            })
+            .collect();
+        e.import_literals(table, None, rows).await.unwrap();
+    }
+
     /// A block that cannot be mapped makes the strict mask reader answer
     /// `None` instead of a partial batch the filter mask would trust as the
     /// whole live row set; a short mask would silently drop every row of the
@@ -1529,21 +1541,7 @@ mod tests {
             .await
             .unwrap();
         for base in [0i64, 8192] {
-            e.import_literals(
-                "default_db.strict_mask",
-                None,
-                (0..8192)
-                    .map(|i| {
-                        let k = base + i;
-                        vec![
-                            parser::Literal::Int(k),
-                            parser::Literal::Str(format!("doc-{k}")),
-                        ]
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap();
+            import_documents(&e, "default_db.strict_mask", base, 8192).await;
         }
         e.flush().await.unwrap();
         let blocks = e.visible_block_ids("default_db.strict_mask");
@@ -1557,7 +1555,7 @@ mod tests {
             second.segment_id,
             second.block_id,
         ));
-        std::fs::remove_dir_all(&block_dir).unwrap();
+        tokio::fs::remove_dir_all(&block_dir).await.unwrap();
         assert!(
             e.read_columns_batch_with_ids("default_db.strict_mask", &[0])
                 .unwrap()
@@ -1620,21 +1618,7 @@ mod tests {
             .unwrap();
         let mut base = 0i64;
         for _ in 0..4 {
-            e.import_literals(
-                "default_db.t",
-                None,
-                (0..8192)
-                    .map(|i| {
-                        let k = base + i;
-                        vec![
-                            parser::Literal::Int(k),
-                            parser::Literal::Str(format!("doc-{k}")),
-                        ]
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap();
+            import_documents(&e, "default_db.t", base, 8192).await;
             base += 8192;
         }
         e.flush().await.unwrap();
@@ -1780,21 +1764,7 @@ mod tests {
             .await
             .unwrap();
         for base in [0i64, 100, 200, 300] {
-            e.import_literals(
-                "default_db.t",
-                None,
-                (0..100)
-                    .map(|i| {
-                        let k = base + i;
-                        vec![
-                            parser::Literal::Int(k),
-                            parser::Literal::Str(format!("doc-{k}")),
-                        ]
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap();
+            import_documents(&e, "default_db.t", base, 100).await;
         }
         e.flush().await.unwrap();
         let sources = e.visible_block_ids("t");

@@ -231,6 +231,52 @@ impl TaskScheduler {
         self.handle.spawn(job)
     }
 
+    /// Spawn a child of the current statement. The caller owns the join set,
+    /// so dropping a cancelled statement also aborts its outstanding children.
+    pub(crate) fn spawn_statement_child<F, T>(
+        &self,
+        tasks: &mut tokio::task::JoinSet<T>,
+        job: F,
+    ) -> tokio::task::AbortHandle
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        use crate::engine::{
+            pg_compat::{cancellation, materialization},
+            state, statements,
+        };
+        let session = statements::active_session();
+        let read_ts = state::read_ts();
+        let total_hits = state::total_hits_enabled();
+        let cache = state::query_cache_handle();
+        let memory = materialization::current();
+        let cancel = cancellation::current();
+        let cached = async move {
+            match cache {
+                Some(cache) => state::with_query_cache_handle(cache, job).await,
+                None => job.await,
+            }
+        };
+        let budgeted = async move {
+            match memory {
+                Some(memory) => materialization::scope(memory, cached).await,
+                None => cached.await,
+            }
+        };
+        let cancellable = async move {
+            match cancel {
+                Some(cancel) => crate::engine::pg_compat::with_cancellation(cancel, budgeted).await,
+                None => budgeted.await,
+            }
+        };
+        let scoped = state::with_read_ts(read_ts, state::with_total_hits(total_hits, cancellable));
+        tasks.spawn_on(
+            statements::with_pool_session_async(session, scoped),
+            &self.handle,
+        )
+    }
+
     /// A long-lived **blocking** consumer that owns a queue for the life of
     /// the process - the row allocator.
     ///

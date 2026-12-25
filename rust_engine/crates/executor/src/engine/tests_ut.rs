@@ -7201,6 +7201,24 @@ mod tests {
             .await
             .unwrap();
 
+        let negated = "SELECT id FROM fi WHERE NOT filter_fulltext('a@nope','alpha');";
+        let stmts = parser::parse(negated).unwrap();
+        assert!(e.select_columns_of(&stmts[0], negated).unwrap().is_none());
+        assert!(e
+            .select_columns_of_with_total_hits(&stmts[0], negated)
+            .unwrap()
+            .is_none());
+        let error = e
+            .execute_parsed_with_total_hits(stmts, negated, true)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FULLTEXT index 'nope' doesn't exist on column 'a'"),
+            "{error}"
+        );
+
         let missing = e
             .execute("SELECT id FROM fi WHERE filter_fulltext('a@nope','alpha');")
             .await

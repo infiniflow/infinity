@@ -122,6 +122,20 @@ impl fmt::Display for TensorText<'_> {
     }
 }
 
+fn tensor_leaf<'a>(m: &'a MatchClause, schema: &[String], types: &[String]) -> (String, &'a str) {
+    let col = &m.column;
+    let vals = m.args.first().map(arr_arg).unwrap_or_default();
+    let opts = m.args.get(3).and_then(str_arg).unwrap_or_default();
+    let dim = schema
+        .iter()
+        .position(|c| c == col)
+        .and_then(|i| types.get(i))
+        .and_then(|t| crate::type_dim_deep(t))
+        .unwrap_or(vals.len());
+    let expr = tensor_expression(col, &vals, dim, opts, m.filter.as_ref());
+    (expr, opts)
+}
+
 fn tensor_expression(
     col: &str,
     values: &[String],
@@ -458,17 +472,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
 
     // A multi-segment table wraps the MatchTensorScan in a `MERGE MatchTensor`.
     if p.multi && kind == "TENSOR" {
-        let col = m.column.clone();
-        let vals = m.args.first().map(arr_arg).unwrap_or_default();
-        let opts = m.args.get(3).and_then(str_arg).unwrap_or_default();
-        let dim = p
-            .schema
-            .iter()
-            .position(|c| c == &col)
-            .and_then(|i| p.types.get(i))
-            .and_then(|t| crate::type_dim_deep(t))
-            .unwrap_or(vals.len());
-        let expr = tensor_expression(&col, &vals, dim, opts, m.filter.as_ref());
+        let (expr, opts) = tensor_leaf(m, p.schema, p.types);
         lines.push(header(leaf_d, "MERGE MatchTensor", 5));
         lines.push(attr(
             leaf_d,
@@ -623,16 +627,7 @@ fn render_leaf(
             ));
         }
         "TENSOR" => {
-            let col = m.column.clone();
-            let vals = m.args.first().map(arr_arg).unwrap_or_default();
-            let opts = m.args.get(3).and_then(str_arg).unwrap_or_default();
-            let dim = schema
-                .iter()
-                .position(|c| c == &col)
-                .and_then(|i| types.get(i))
-                .and_then(|t| crate::type_dim_deep(t))
-                .unwrap_or(vals.len());
-            let expr = tensor_expression(&col, &vals, dim, opts, m.filter.as_ref());
+            let (expr, opts) = tensor_leaf(m, schema, types);
             lines.push(header(d, "MatchTensorScan", id));
             lines.push(attr(
                 d,

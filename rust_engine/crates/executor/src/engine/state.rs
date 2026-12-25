@@ -8102,11 +8102,11 @@ pub(crate) fn total_hits_enabled() -> bool {
 ///
 /// Like [`with_read_ts`], the flag has to follow the statement across the
 /// awaits it is resumed on; a thread-local would be lost on a worker hop.
-pub(crate) async fn with_total_hits<T, F>(want: bool, f: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    TOTAL_HITS.scope(want, f).await
+pub(crate) fn with_total_hits<F: std::future::Future>(
+    want: bool,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    TOTAL_HITS.scope(want, f)
 }
 
 /// Per-statement caches shared by every branch of a query: the statement's read
@@ -8118,6 +8118,28 @@ type AnalyzerTermsCache =
     std::collections::HashMap<String, std::collections::HashMap<String, Vec<(String, u32)>>>;
 type FulltextMaskCell = Arc<tokio::sync::Mutex<Option<Arc<common::RowBitmap>>>>;
 type FulltextMaskCache = std::collections::HashMap<String, FulltextMaskCell>;
+
+/// Cache hits clone the value while holding the lock. Misses are resolved
+/// outside it, since loading an index may await I/O.
+pub(super) struct LookupCache<T>(std::sync::Mutex<std::collections::HashMap<String, T>>);
+
+impl<T> Default for LookupCache<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::default())
+    }
+}
+
+impl<T: Clone> LookupCache<T> {
+    pub(super) fn get(&self, key: &str) -> Option<T> {
+        self.0.lock().ok()?.get(key).cloned()
+    }
+
+    pub(super) fn insert(&self, key: String, value: T) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.insert(key, value);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct QueryCache {
@@ -8141,12 +8163,11 @@ pub(crate) struct QueryCache {
     catalogs:
         std::sync::Mutex<std::collections::HashMap<String, planner::index_scan::IndexCatalog>>,
     /// Resolved column tokenizer per `(table, column)`.
-    column_tokenizers: std::sync::Mutex<std::collections::HashMap<String, TextTokenizer>>,
-    /// Resolved `(index id, tokenizer)` for one named FULLTEXT selection.
-    fulltext_records: std::sync::Mutex<std::collections::HashMap<String, (u64, TextTokenizer)>>,
-    /// Loaded text index handles and tokenizer per selection.
-    text_indexes:
-        std::sync::Mutex<std::collections::HashMap<String, (SharedTextIndex, TextTokenizer)>>,
+    pub(super) column_tokenizers: LookupCache<TextTokenizer>,
+    /// Resolved index id and tokenizer per named FULLTEXT selection.
+    pub(super) fulltext_records: LookupCache<(u64, TextTokenizer)>,
+    /// Loaded index handle and tokenizer per selection.
+    pub(super) text_indexes: LookupCache<(SharedTextIndex, TextTokenizer)>,
 }
 
 impl QueryCache {
@@ -8164,36 +8185,6 @@ impl QueryCache {
             map.entry(tokenizer.cache_key().to_owned())
                 .or_default()
                 .insert(text.to_owned(), terms.to_vec());
-        }
-    }
-
-    pub(crate) fn cached_column_tokenizer(&self, key: &str) -> Option<TextTokenizer> {
-        self.column_tokenizers.lock().ok()?.get(key).cloned()
-    }
-
-    pub(crate) fn store_column_tokenizer(&self, key: String, tokenizer: TextTokenizer) {
-        if let Ok(mut map) = self.column_tokenizers.lock() {
-            map.insert(key, tokenizer);
-        }
-    }
-
-    pub(crate) fn cached_fulltext_record(&self, key: &str) -> Option<(u64, TextTokenizer)> {
-        self.fulltext_records.lock().ok()?.get(key).cloned()
-    }
-
-    pub(crate) fn store_fulltext_record(&self, key: String, record: (u64, TextTokenizer)) {
-        if let Ok(mut map) = self.fulltext_records.lock() {
-            map.insert(key, record);
-        }
-    }
-
-    pub(crate) fn cached_text_index(&self, key: &str) -> Option<(SharedTextIndex, TextTokenizer)> {
-        self.text_indexes.lock().ok()?.get(key).cloned()
-    }
-
-    pub(crate) fn store_text_index(&self, key: String, entry: (SharedTextIndex, TextTokenizer)) {
-        if let Ok(mut map) = self.text_indexes.lock() {
-            map.insert(key, entry);
         }
     }
 
@@ -12168,16 +12159,23 @@ pub(crate) fn tokenize_text(s: &str, tokenizer: &TextTokenizer) -> Vec<String> {
     tokenize_text_uncached(s, tokenizer)
 }
 
+fn analyzed_words(s: &str, tokenizer: &TextTokenizer) -> Option<Vec<String>> {
+    Some(
+        tokenizer
+            .analyze(s)?
+            .into_iter()
+            .map(|term| term.text)
+            .filter(|term| !term.is_empty())
+            .collect(),
+    )
+}
+
 fn tokenize_text_uncached(s: &str, tokenizer: &TextTokenizer) -> Vec<String> {
     // A column indexed with a real analyzer (`ik`, `rag-chinese`, `ngram`, …)
     // tokenises the query with that same analyzer (`Analyzer::Analyze`); the
     // delimiter families below are the ones the analyzer reproduces.
-    if let Some(terms) = tokenizer.analyze(s) {
-        return terms
-            .into_iter()
-            .map(|term| term.text)
-            .filter(|term| !term.is_empty())
-            .collect();
+    if let Some(words) = analyzed_words(s, tokenizer) {
+        return words;
     }
     let delims = tokenizer.delims();
     // The C++ default analyzer is `standard` (`index_full_text_impl.cpp:68`) — a
@@ -12235,12 +12233,8 @@ where
 /// [`fold_to_shorter_per_offset`]), so a boolean query for `second text
 /// multiple` scores 3, not 4.
 pub(crate) fn tokenize_index_text(s: &str, tokenizer: &TextTokenizer) -> Vec<String> {
-    if let Some(terms) = tokenizer.analyze(s) {
-        return terms
-            .into_iter()
-            .map(|term| term.text)
-            .filter(|term| !term.is_empty())
-            .collect();
+    if let Some(words) = analyzed_words(s, tokenizer) {
+        return words;
     }
     let delims = tokenizer.delims();
     if delims.is_some() {

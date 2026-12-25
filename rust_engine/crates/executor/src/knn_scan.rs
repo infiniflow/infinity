@@ -971,22 +971,11 @@ impl PhysicalKnnScan<'_> {
         self.is_sparse || self.is_tensor || self.is_knn_min_heap()
     }
 
-    /// C++ `Execute()`: score every scanned row (or cache entry) and return
-    /// the operator state, before sorting/thresholding.
-    pub(crate) async fn execute(
-        &self,
-        // `+ Sync`: the execute future is awaited on a runtime worker and
-        // boxed as `Send`, so every borrow it captures has to be `Sync`.
-        keep: &(dyn Fn(&[Value]) -> bool + Sync),
-        bmp_scores: &HashMap<usize, f64>,
-        mv_scores: &HashMap<usize, f64>,
-    ) -> crate::Result<KnnScanOperatorState> {
-        let mut scored: Vec<(usize, f64, f64)> = Vec::new();
-        materialization::reserve_elements::<(usize, f64, f64)>(self.rows.len())?;
+    fn dense_query(&self) -> Option<Vec<f64>> {
         // The dense query is independent of the scanned row. Decode it once
         // (numeric input directly, legacy string input by parsing) and expand
         // a packed bit query once, before walking the rows.
-        let dense_query: Option<Vec<f64>> = if self.is_sparse || self.is_tensor {
+        if self.is_sparse || self.is_tensor {
             None
         } else {
             let bit_col = crate::is_bit_type(self.column_type);
@@ -1021,7 +1010,22 @@ impl PhysicalKnnScan<'_> {
                 }
             }
             Some(qv)
-        };
+        }
+    }
+
+    /// C++ `Execute()`: score every scanned row (or cache entry) and return
+    /// the operator state, before sorting/thresholding.
+    pub(crate) async fn execute(
+        &self,
+        // `+ Sync`: the execute future is awaited on a runtime worker and
+        // boxed as `Send`, so every borrow it captures has to be `Sync`.
+        keep: &(dyn Fn(&[Value]) -> bool + Sync),
+        bmp_scores: &HashMap<usize, f64>,
+        mv_scores: &HashMap<usize, f64>,
+    ) -> crate::Result<KnnScanOperatorState> {
+        let mut scored: Vec<(usize, f64, f64)> = Vec::new();
+        materialization::reserve_elements::<(usize, f64, f64)>(self.rows.len())?;
+        let dense_query = self.dense_query();
         for (seq, row) in self.rows {
             // The WHERE/filter predicates prune candidates before ranking.
             if !keep(row) {
