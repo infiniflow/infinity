@@ -107,6 +107,32 @@ pub(super) fn evaluate(
     args: &[Value],
     scope: &Scalars<'_>,
 ) -> Result<Value, QueryError> {
+    match builtin {
+        Builtin::BackendPid
+        | Builtin::ServerAddr
+        | Builtin::ServerPort
+        | Builtin::CurrentDatabase
+        | Builtin::CurrentSchema
+        | Builtin::CurrentSchemas
+        | Builtin::Version
+        | Builtin::Host
+        | Builtin::CurrentSetting => evaluate_info(builtin, args, scope),
+        Builtin::Length
+        | Builtin::Left
+        | Builtin::QuoteIdent
+        | Builtin::Concat
+        | Builtin::Format
+        | Builtin::FormatType
+        | Builtin::Sleep => evaluate_text(builtin, args, scope),
+        _ => evaluate_catalog(builtin, args, scope),
+    }
+}
+
+fn evaluate_info(
+    builtin: Builtin,
+    args: &[Value],
+    scope: &Scalars<'_>,
+) -> Result<Value, QueryError> {
     let connection = scope.connection;
     Ok(match builtin {
         Builtin::BackendPid => Value::Int(i64::from(
@@ -137,67 +163,100 @@ pub(super) fn evaluate(
         )),
         Builtin::Host => host_value(&args[0])?,
         Builtin::CurrentSetting => return current_setting(args, connection),
+        _ => unreachable!("not an info builtin"),
+    })
+}
+
+fn evaluate_text(
+    builtin: Builtin,
+    args: &[Value],
+    scope: &Scalars<'_>,
+) -> Result<Value, QueryError> {
+    Ok(match builtin {
         Builtin::Length => length_value(&args[0])?,
         Builtin::Left => left_value(args, scope)?,
-        Builtin::TableIsVisible => match args[0] {
-            Value::Null => Value::Null,
-            Value::Int(oid) => {
-                let catalog = scope.catalog.ok_or_else(|| {
-                    QueryError::new(
-                        "0A000",
-                        "relation visibility requires PostgreSQL catalog context",
-                    )
-                })?;
-                return catalog.relation_visible(
-                    oid,
-                    connection,
-                    &mut scope.materialization.borrow_mut(),
-                );
-            }
-            _ => {
-                return Err(QueryError::new(
-                    "42883",
-                    "pg_table_is_visible requires an OID",
-                ))
-            }
-        },
-        Builtin::HasSchemaPrivilege => match args {
-            [Value::Null, _] | [_, Value::Null] => Value::Null,
-            [schema, Value::Str(privilege)] if privilege.trim().eq_ignore_ascii_case("USAGE") => {
-                return schema_usage(schema)
-            }
-            _ => {
-                return Err(QueryError::new(
-                    "0A000",
-                    "has_schema_privilege supports the schema USAGE check",
-                ))
-            }
-        },
         Builtin::QuoteIdent => quote_ident_value(&args[0], scope)?,
-        Builtin::Concat => {
-            let mut output = String::new();
-            for value in args.iter().filter(|value| !matches!(value, Value::Null)) {
-                append_text(&mut output, &pg_text(value), scope)?;
-            }
-            Value::Str(output)
-        }
+        Builtin::Concat => concat_value(args, scope)?,
         Builtin::Format => return format_text(args, scope),
         Builtin::FormatType => return format_type(args),
-        Builtin::GetExpr => match args {
-            [Value::Null, ..] | [_, Value::Null, ..] | [_, _, Value::Null] => Value::Null,
-            [Value::Str(text), Value::Int(_)]
-            | [Value::Str(text), Value::Int(_), Value::Bool(_)] => Value::Str(text.clone()),
-            _ => return Err(QueryError::new("42883", "invalid pg_get_expr arguments")),
-        },
-        Builtin::ObjDescription | Builtin::ColDescription => return comment(builtin, args, scope),
         Builtin::Sleep => {
             return Err(QueryError::new(
                 "0A000",
                 "pg_sleep requires a standalone SELECT projection",
             ))
         }
-        Builtin::Coalesce => unreachable!("COALESCE must evaluate only the selected arm"),
+        _ => unreachable!("not a text builtin"),
     })
+}
+
+fn concat_value(args: &[Value], scope: &Scalars<'_>) -> Result<Value, QueryError> {
+    let mut output = String::new();
+    for value in args.iter().filter(|value| !matches!(value, Value::Null)) {
+        append_text(&mut output, &pg_text(value), scope)?;
+    }
+    Ok(Value::Str(output))
+}
+
+fn evaluate_catalog(
+    builtin: Builtin,
+    args: &[Value],
+    scope: &Scalars<'_>,
+) -> Result<Value, QueryError> {
+    let connection = scope.connection;
+    match builtin {
+        Builtin::TableIsVisible => table_is_visible(args, scope, connection),
+        Builtin::HasSchemaPrivilege => has_schema_privilege(args),
+        Builtin::GetExpr => get_expr(args),
+        Builtin::ObjDescription | Builtin::ColDescription => comment(builtin, args, scope),
+        Builtin::Coalesce => unreachable!("COALESCE must evaluate only the selected arm"),
+        _ => unreachable!("not a catalog builtin"),
+    }
+}
+
+fn table_is_visible(
+    args: &[Value],
+    scope: &Scalars<'_>,
+    connection: Option<&ConnectionInfo>,
+) -> Result<Value, QueryError> {
+    match args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::Int(oid) => {
+            let catalog = scope.catalog.ok_or_else(|| {
+                QueryError::new(
+                    "0A000",
+                    "relation visibility requires PostgreSQL catalog context",
+                )
+            })?;
+            catalog.relation_visible(oid, connection, &mut scope.materialization.borrow_mut())
+        }
+        _ => Err(QueryError::new(
+            "42883",
+            "pg_table_is_visible requires an OID",
+        )),
+    }
+}
+
+fn has_schema_privilege(args: &[Value]) -> Result<Value, QueryError> {
+    match args {
+        [Value::Null, _] | [_, Value::Null] => Ok(Value::Null),
+        [schema, Value::Str(privilege)] if privilege.trim().eq_ignore_ascii_case("USAGE") => {
+            schema_usage(schema)
+        }
+        _ => Err(QueryError::new(
+            "0A000",
+            "has_schema_privilege supports the schema USAGE check",
+        )),
+    }
+}
+
+fn get_expr(args: &[Value]) -> Result<Value, QueryError> {
+    match args {
+        [Value::Null, ..] | [_, Value::Null, ..] | [_, _, Value::Null] => Ok(Value::Null),
+        [Value::Str(text), Value::Int(_)] | [Value::Str(text), Value::Int(_), Value::Bool(_)] => {
+            Ok(Value::Str(text.clone()))
+        }
+        _ => Err(QueryError::new("42883", "invalid pg_get_expr arguments")),
+    }
 }
 
 fn current_schemas_value(
@@ -319,65 +378,92 @@ fn format_text(args: &[Value], scope: &Scalars<'_>) -> Result<Value, QueryError>
     let mut output = String::new();
     while let Some((literal, specifier)) = remaining.split_once('%') {
         append_text(&mut output, literal, scope)?;
-        let mut specifier = specifier.chars();
-        let kind = specifier
-            .next()
-            .ok_or_else(|| QueryError::new("22023", "unterminated PostgreSQL format specifier"))?;
-        remaining = specifier.as_str();
+        let (kind, rest) = format_specifier(specifier)?;
+        remaining = rest;
         if kind == '%' {
             append_text(&mut output, "%", scope)?;
             continue;
         }
-        if !matches!(kind, 's' | 'I' | 'L') {
-            return Err(QueryError::new(
-                "0A000",
-                "unsupported PostgreSQL format specifier",
-            ));
-        }
-        let value = arguments
-            .next()
-            .ok_or_else(|| QueryError::new("22023", "too few arguments for format"))?;
-        let text = pg_text(value);
-        match (kind, value) {
-            ('s', _) => append_text(&mut output, &text, scope)?,
-            ('I', Value::Null) => {
-                return Err(QueryError::new(
-                    "22004",
-                    "NULL cannot be formatted as an identifier",
-                ))
-            }
-            ('L', Value::Null) => append_text(&mut output, "NULL", scope)?,
-            ('I', _) => {
-                reserve_row(
-                    &mut scope.materialization.borrow_mut(),
-                    0,
-                    text.len().saturating_mul(2).saturating_add(2),
-                )?;
-                output.push_str(&quote_identifier(&text));
-            }
-            ('L', _) => {
-                reserve_row(
-                    &mut scope.materialization.borrow_mut(),
-                    0,
-                    text.len().saturating_mul(2).saturating_add(3),
-                )?;
-                if text.contains('\\') {
-                    output.push('E');
-                }
-                output.push('\'');
-                for ch in text.chars() {
-                    if matches!(ch, '\'' | '\\') {
-                        output.push(ch);
-                    }
-                    output.push(ch);
-                }
-                output.push('\'');
-            }
-            _ => unreachable!("format modifier was validated"),
-        }
+        let value = next_format_argument(&mut arguments)?;
+        append_formatted(&mut output, kind, value, scope)?;
     }
     append_text(&mut output, remaining, scope)?;
     Ok(Value::Str(output))
+}
+
+fn format_specifier(specifier: &str) -> Result<(char, &str), QueryError> {
+    let mut chars = specifier.chars();
+    let kind = chars
+        .next()
+        .ok_or_else(|| QueryError::new("22023", "unterminated PostgreSQL format specifier"))?;
+    if !matches!(kind, '%' | 's' | 'I' | 'L') {
+        return Err(QueryError::new(
+            "0A000",
+            "unsupported PostgreSQL format specifier",
+        ));
+    }
+    Ok((kind, chars.as_str()))
+}
+
+fn next_format_argument<'a>(
+    arguments: &mut std::slice::Iter<'a, Value>,
+) -> Result<&'a Value, QueryError> {
+    arguments
+        .next()
+        .ok_or_else(|| QueryError::new("22023", "too few arguments for format"))
+}
+
+fn append_formatted(
+    output: &mut String,
+    kind: char,
+    value: &Value,
+    scope: &Scalars<'_>,
+) -> Result<(), QueryError> {
+    match (kind, value) {
+        ('s', _) => append_text(output, &pg_text(value), scope),
+        ('I', Value::Null) => Err(QueryError::new(
+            "22004",
+            "NULL cannot be formatted as an identifier",
+        )),
+        ('I', _) => append_identifier(output, &pg_text(value), scope),
+        ('L', Value::Null) => append_text(output, "NULL", scope),
+        ('L', _) => append_literal(output, &pg_text(value), scope),
+        _ => unreachable!("format modifier was validated"),
+    }
+}
+
+fn append_identifier(
+    output: &mut String,
+    text: &str,
+    scope: &Scalars<'_>,
+) -> Result<(), QueryError> {
+    reserve_row(
+        &mut scope.materialization.borrow_mut(),
+        0,
+        text.len().saturating_mul(2).saturating_add(2),
+    )?;
+    output.push_str(&quote_identifier(text));
+    Ok(())
+}
+
+fn append_literal(output: &mut String, text: &str, scope: &Scalars<'_>) -> Result<(), QueryError> {
+    reserve_row(
+        &mut scope.materialization.borrow_mut(),
+        0,
+        text.len().saturating_mul(2).saturating_add(3),
+    )?;
+    if text.contains('\\') {
+        output.push('E');
+    }
+    output.push('\'');
+    for ch in text.chars() {
+        if matches!(ch, '\'' | '\\') {
+            output.push(ch);
+        }
+        output.push(ch);
+    }
+    output.push('\'');
+    Ok(())
 }
 
 fn format_type(args: &[Value]) -> Result<Value, QueryError> {
@@ -441,20 +527,34 @@ fn current_setting(
     args: &[Value],
     connection: Option<&ConnectionInfo>,
 ) -> Result<Value, QueryError> {
+    let (name, missing_ok) = match current_setting_args(args)? {
+        Some(parsed) => parsed,
+        None => return Ok(Value::Null),
+    };
+    match setting_value(&name, connection) {
+        Some(value) => Ok(Value::Str(value)),
+        None if missing_ok => Ok(Value::Null),
+        None => Err(QueryError::new(
+            "42704",
+            format!("unrecognized configuration parameter {name:?}"),
+        )),
+    }
+}
+
+fn current_setting_args(args: &[Value]) -> Result<Option<(String, bool)>, QueryError> {
     let [Value::Str(name), rest @ ..] = args else {
-        return if matches!(args, [Value::Null, ..]) {
-            Ok(Value::Null)
-        } else {
-            Err(QueryError::new(
-                "42883",
-                "current_setting requires a text argument",
-            ))
-        };
+        if matches!(args, [Value::Null, ..]) {
+            return Ok(None);
+        }
+        return Err(QueryError::new(
+            "42883",
+            "current_setting requires a text argument",
+        ));
     };
     let missing_ok = match rest {
         [] => false,
         [Value::Bool(value)] => *value,
-        [Value::Null] => return Ok(Value::Null),
+        [Value::Null] => return Ok(None),
         _ => {
             return Err(QueryError::new(
                 "42883",
@@ -462,7 +562,18 @@ fn current_setting(
             ))
         }
     };
-    let value = match name.to_ascii_lowercase().as_str() {
+    Ok(Some((name.to_ascii_lowercase(), missing_ok)))
+}
+
+fn setting_value(name: &str, connection: Option<&ConnectionInfo>) -> Option<String> {
+    if let Some(value) = connection_setting(name, connection) {
+        return value;
+    }
+    constant_setting(name)
+}
+
+fn connection_setting(name: &str, connection: Option<&ConnectionInfo>) -> Option<Option<String>> {
+    Some(match name {
         "port" => connection.map(|info| info.local_addr.port().to_string()),
         "application_name" => {
             Some(connection.map_or_else(String::new, |info| info.application_name.clone()))
@@ -471,11 +582,6 @@ fn current_setting(
             || settings::display_path(&settings::default_path()),
             ConnectionInfo::show_search_path,
         )),
-        "server_version" => Some(SERVER_VERSION.to_owned()),
-        "server_version_num" => Some("140000".into()),
-        "client_encoding" | "server_encoding" => Some("UTF8".into()),
-        "datestyle" => Some("ISO, MDY".into()),
-        "timezone" => Some("UTC".into()),
         "transaction_read_only" => Some(
             if connection.is_some_and(ConnectionInfo::allows_writes) {
                 "off"
@@ -484,15 +590,22 @@ fn current_setting(
             }
             .into(),
         ),
-        "standard_conforming_strings" | "integer_datetimes" => Some("on".into()),
-        _ => None,
-    };
-    match value {
-        Some(value) => Ok(Value::Str(value)),
-        None if missing_ok => Ok(Value::Null),
-        None => Err(QueryError::new(
-            "42704",
-            format!("unrecognized configuration parameter {name:?}"),
-        )),
-    }
+        _ => return None,
+    })
+}
+
+fn constant_setting(name: &str) -> Option<String> {
+    const SETTINGS: &[(&str, &str)] = &[
+        ("server_version", SERVER_VERSION),
+        ("server_version_num", "140000"),
+        ("client_encoding", "UTF8"),
+        ("server_encoding", "UTF8"),
+        ("datestyle", "ISO, MDY"),
+        ("timezone", "UTC"),
+        ("standard_conforming_strings", "on"),
+        ("integer_datetimes", "on"),
+    ];
+    SETTINGS
+        .iter()
+        .find_map(|(candidate, value)| (*candidate == name).then(|| (*value).to_owned()))
 }
