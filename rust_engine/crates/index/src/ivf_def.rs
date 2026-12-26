@@ -249,105 +249,12 @@ impl IndexIvf {
         column_names: Vec<String>,
         params: &[(&str, &str)],
     ) -> Result<Self> {
-        use std::collections::BTreeMap;
-
-        let mut map: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in params {
-            let lowered = name.to_ascii_lowercase();
-            if map.insert(lowered, (*value).to_string()).is_some() {
-                return Err(invalid("Duplicate parameter names"));
-            }
-        }
-
+        let mut map = parse_param_map(params)?;
         let mut option = IvfOption::default();
-        {
-            let value = map
-                .remove("metric")
-                .ok_or_else(|| invalid("Missing parameter 'metric'."))?;
-            option.metric = Metric::parse(&value.to_ascii_lowercase());
-        }
-        if let Some(value) = map.remove("centroids_num_ratio") {
-            option.centroid_option.centroids_num_ratio = value
-                .trim()
-                .parse()
-                .map_err(|_| invalid(format!("invalid centroids_num_ratio: {value}")))?;
-        }
-        if let Some(value) = map.remove("min_points_per_centroid") {
-            option.centroid_option.min_points_per_centroid =
-                parse_u32("min_points_per_centroid", &value)?;
-        }
-        if let Some(value) = map.remove("max_points_per_centroid") {
-            option.centroid_option.max_points_per_centroid =
-                parse_u32("max_points_per_centroid", &value)?;
-        }
-        if let Some(value) = map.remove("storage_type") {
-            option.storage_option.storage_type = match value.to_ascii_lowercase().as_str() {
-                "plain" => StorageType::Plain,
-                "scalar_quantization" => StorageType::ScalarQuantization,
-                "product_quantization" => StorageType::ProductQuantization,
-                other => {
-                    return Err(invalid(format!(
-                        "Unrecognized storage_type '{other}', valid choices: 'plain', \
-                         'scalar_quantization', 'product_quantization'"
-                    )))
-                }
-            };
-        }
-        match option.storage_option.storage_type {
-            StorageType::Plain => {
-                if let Some(value) = map.remove("plain_storage_data_type") {
-                    let upper = value.to_ascii_uppercase();
-                    option.storage_option.plain_storage_data_type =
-                        EmbeddingDataType::parse(&upper).ok_or_else(|| {
-                            invalid(format!("Unexpected embedding type: {value}"))
-                        })?;
-                }
-            }
-            StorageType::ScalarQuantization => {
-                let value = map
-                    .remove("scalar_quantization_bits")
-                    .ok_or_else(|| invalid("Missing parameter 'scalar_quantization_bits'."))?;
-                option.storage_option.scalar_quantization_bits =
-                    parse_u32("scalar_quantization_bits", &value)?;
-            }
-            StorageType::ProductQuantization => {
-                let value = map
-                    .remove("product_quantization_subspace_num")
-                    .ok_or_else(|| {
-                        invalid("Missing parameter 'product_quantization_subspace_num'.")
-                    })?;
-                let n = parse_u32("product_quantization_subspace_num", &value)?;
-                if n < 1 {
-                    return Err(invalid(format!(
-                        "'product_quantization_subspace_num' parameter value '{n}' is out of range."
-                    )));
-                }
-                option.storage_option.product_quantization_subspace_num = n;
-                let value = map
-                    .remove("product_quantization_subspace_bits")
-                    .ok_or_else(|| {
-                        invalid("Missing parameter 'product_quantization_subspace_bits'.")
-                    })?;
-                let bits: i64 = value.trim().parse().map_err(|_| {
-                    invalid(format!(
-                        "invalid product_quantization_subspace_bits: {value}"
-                    ))
-                })?;
-                if !(4..=16).contains(&bits) {
-                    return Err(invalid(format!(
-                        "'product_quantization_subspace_bits' parameter value '{bits}' is out of range."
-                    )));
-                }
-                option.storage_option.product_quantization_subspace_bits = bits as u32;
-            }
-        }
-        if !map.is_empty() {
-            let rest: Vec<String> = map.iter().map(|(k, v)| format!(" ({k}, {v})")).collect();
-            return Err(invalid(format!(
-                "Following parameters are left unused:{}.",
-                rest.join("")
-            )));
-        }
+        apply_metric_options(&mut map, &mut option)?;
+        apply_storage_type(&mut map, &mut option)?;
+        apply_storage_params(&mut map, &mut option)?;
+        reject_unused_params(&map)?;
         Ok(Self {
             index_name: index_name.to_string(),
             index_comment: index_comment.to_string(),
@@ -357,7 +264,7 @@ impl IndexIvf {
         })
     }
 
-    /// C++ `IndexIVF::ValidateColumnDataType`.
+    /// C++ `IndexIVF::ValidateColumnDataType`.    /// C++ `IndexIVF::ValidateColumnDataType`.
     pub fn validate_column(&self, table: &[Column], column_name: &str) -> Result<()> {
         let column = table
             .iter()
@@ -415,6 +322,125 @@ impl IndexIvf {
     }
 }
 
+type ParamMap = std::collections::BTreeMap<String, String>;
+
+fn parse_param_map(params: &[(&str, &str)]) -> Result<ParamMap> {
+    let mut map = ParamMap::new();
+    for (name, value) in params {
+        let lowered = name.to_ascii_lowercase();
+        if map.insert(lowered, (*value).to_string()).is_some() {
+            return Err(invalid("Duplicate parameter names"));
+        }
+    }
+    Ok(map)
+}
+
+fn apply_metric_options(map: &mut ParamMap, option: &mut IvfOption) -> Result<()> {
+    let value = map
+        .remove("metric")
+        .ok_or_else(|| invalid("Missing parameter 'metric'."))?;
+    option.metric = Metric::parse(&value.to_ascii_lowercase());
+    if let Some(value) = map.remove("centroids_num_ratio") {
+        option.centroid_option.centroids_num_ratio = value
+            .trim()
+            .parse()
+            .map_err(|_| invalid(format!("invalid centroids_num_ratio: {value}")))?;
+    }
+    if let Some(value) = map.remove("min_points_per_centroid") {
+        option.centroid_option.min_points_per_centroid =
+            parse_u32("min_points_per_centroid", &value)?;
+    }
+    if let Some(value) = map.remove("max_points_per_centroid") {
+        option.centroid_option.max_points_per_centroid =
+            parse_u32("max_points_per_centroid", &value)?;
+    }
+    Ok(())
+}
+
+fn apply_storage_type(map: &mut ParamMap, option: &mut IvfOption) -> Result<()> {
+    let Some(value) = map.remove("storage_type") else {
+        return Ok(());
+    };
+    option.storage_option.storage_type = parse_storage_type(&value)?;
+    Ok(())
+}
+
+fn parse_storage_type(value: &str) -> Result<StorageType> {
+    match value.to_ascii_lowercase().as_str() {
+        "plain" => Ok(StorageType::Plain),
+        "scalar_quantization" => Ok(StorageType::ScalarQuantization),
+        "product_quantization" => Ok(StorageType::ProductQuantization),
+        other => Err(invalid(format!(
+            "Unrecognized storage_type '{other}', valid choices: 'plain', \
+             'scalar_quantization', 'product_quantization'"
+        ))),
+    }
+}
+
+fn apply_storage_params(map: &mut ParamMap, option: &mut IvfOption) -> Result<()> {
+    match option.storage_option.storage_type {
+        StorageType::Plain => apply_plain_params(map, option),
+        StorageType::ScalarQuantization => apply_scalar_params(map, option),
+        StorageType::ProductQuantization => apply_product_params(map, option),
+    }
+}
+
+fn apply_plain_params(map: &mut ParamMap, option: &mut IvfOption) -> Result<()> {
+    if let Some(value) = map.remove("plain_storage_data_type") {
+        let upper = value.to_ascii_uppercase();
+        option.storage_option.plain_storage_data_type = EmbeddingDataType::parse(&upper)
+            .ok_or_else(|| invalid(format!("Unexpected embedding type: {value}")))?;
+    }
+    Ok(())
+}
+
+fn apply_scalar_params(map: &mut ParamMap, option: &mut IvfOption) -> Result<()> {
+    let value = map
+        .remove("scalar_quantization_bits")
+        .ok_or_else(|| invalid("Missing parameter 'scalar_quantization_bits'."))?;
+    option.storage_option.scalar_quantization_bits = parse_u32("scalar_quantization_bits", &value)?;
+    Ok(())
+}
+
+fn apply_product_params(map: &mut ParamMap, option: &mut IvfOption) -> Result<()> {
+    let value = map
+        .remove("product_quantization_subspace_num")
+        .ok_or_else(|| invalid("Missing parameter 'product_quantization_subspace_num'."))?;
+    let n = parse_u32("product_quantization_subspace_num", &value)?;
+    if n < 1 {
+        return Err(invalid(format!(
+            "'product_quantization_subspace_num' parameter value '{n}' is out of range."
+        )));
+    }
+    option.storage_option.product_quantization_subspace_num = n;
+    let value = map
+        .remove("product_quantization_subspace_bits")
+        .ok_or_else(|| invalid("Missing parameter 'product_quantization_subspace_bits'."))?;
+    let bits: i64 = value.trim().parse().map_err(|_| {
+        invalid(format!(
+            "invalid product_quantization_subspace_bits: {value}"
+        ))
+    })?;
+    if !(4..=16).contains(&bits) {
+        return Err(invalid(format!(
+            "'product_quantization_subspace_bits' parameter value '{bits}' is out of range."
+        )));
+    }
+    option.storage_option.product_quantization_subspace_bits = bits as u32;
+    Ok(())
+}
+
+fn reject_unused_params(map: &ParamMap) -> Result<()> {
+    if map.is_empty() {
+        return Ok(());
+    }
+    let rest: Vec<String> = map.iter().map(|(k, v)| format!(" ({k}, {v})")).collect();
+    Err(invalid(format!(
+        "Following parameters are left unused:{}.",
+        rest.join("")
+    )))
+}
+
 fn check_centroid_option(option: &CentroidOption) -> Result<()> {
     if option.centroids_num_ratio < 0.0 {
         return Err(invalid(format!(
@@ -438,88 +464,133 @@ fn check_storage_option(option: &StorageOption, column_type: ColumnType) -> Resu
         return Ok(());
     };
     match option.storage_type {
-        StorageType::Plain => match option.plain_storage_data_type {
-            EmbeddingDataType::Int8 | EmbeddingDataType::UInt8 => {
-                if option.plain_storage_data_type != embedding_data_type {
-                    return Err(invalid(format!(
-                        "Invalid plain storage type: {} on Embedding column: {}",
-                        option.plain_storage_data_type.name(),
-                        column_type.describe()
-                    )));
-                }
-            }
-            EmbeddingDataType::Float | EmbeddingDataType::Float16 | EmbeddingDataType::BFloat16 => {
-                match embedding_data_type {
-                    dt if dt.is_floating() => {}
-                    _ => {
-                        return Err(invalid(format!(
-                            "Attempt to use floating point plain storage on embedding column with \
-                         type: {}.",
-                            column_type.describe()
-                        )))
-                    }
-                }
-            }
-            EmbeddingDataType::Double
-            | EmbeddingDataType::Bit
-            | EmbeddingDataType::Int16
-            | EmbeddingDataType::Int32
-            | EmbeddingDataType::Int64 => {
-                return Err(invalid(format!(
-                    "Invalid plain storage type: {}. Can only choose: int8 for int8, uint8 for \
-                     uint8, float, float16 or bfloat16 for floating type",
-                    option.plain_storage_data_type.name()
-                )))
-            }
-            EmbeddingDataType::Invalid => match embedding_data_type {
-                EmbeddingDataType::UInt8 | EmbeddingDataType::Int8 => {}
-                dt if dt.is_floating() => {}
-                _ => {
-                    return Err(invalid(format!(
-                        "Attempt to use floating point plain storage on embedding column with \
-                         type: {}.",
-                        column_type.describe()
-                    )))
-                }
-            },
-        },
-        StorageType::ScalarQuantization | StorageType::ProductQuantization => {
-            if !embedding_data_type.is_floating() {
-                return Err(invalid(format!(
-                    "Attempt to use scalar quantization on embedding column with type: {}. Can \
-                     only use scalar quantization on float32, float16, bfloat16, float64 embedding.",
-                    column_type.describe()
-                )));
-            }
-            match option.storage_type {
-                StorageType::ScalarQuantization => {
-                    if option.scalar_quantization_bits != 4 && option.scalar_quantization_bits != 8
-                    {
-                        return Err(invalid(format!(
-                            "scalar_quantization_bits can only be 4 or 8, now it is {}.",
-                            option.scalar_quantization_bits
-                        )));
-                    }
-                }
-                StorageType::ProductQuantization => {
-                    let n = option.product_quantization_subspace_num;
-                    if n == 0 || n >= dimension as u32 || dimension % n as usize != 0 {
-                        return Err(invalid(format!(
-                            "product_quantization_subspace_num ({n}) is not divisor of \
-                             embedding_dimension({dimension})!"
-                        )));
-                    }
-                    let bits = option.product_quantization_subspace_bits;
-                    if !(4..=16).contains(&bits) {
-                        return Err(invalid(format!(
-                            "product_quantization_subspace_bits can only be in range [4, 16], \
-                             now it is {bits}."
-                        )));
-                    }
-                }
-                StorageType::Plain => unreachable!(),
-            }
+        StorageType::Plain => check_plain_storage_option(option, embedding_data_type, column_type),
+        StorageType::ScalarQuantization => {
+            check_quantized_storage(option, embedding_data_type, column_type, dimension)
         }
+        StorageType::ProductQuantization => {
+            check_quantized_storage(option, embedding_data_type, column_type, dimension)
+        }
+    }
+}
+
+fn check_plain_storage_option(
+    option: &StorageOption,
+    embedding_data_type: EmbeddingDataType,
+    column_type: ColumnType,
+) -> Result<()> {
+    match option.plain_storage_data_type {
+        EmbeddingDataType::Int8 | EmbeddingDataType::UInt8 => {
+            check_integer_plain_storage(option, embedding_data_type, column_type)
+        }
+        EmbeddingDataType::Float | EmbeddingDataType::Float16 | EmbeddingDataType::BFloat16 => {
+            check_floating_plain_storage(embedding_data_type, column_type)
+        }
+        EmbeddingDataType::Double
+        | EmbeddingDataType::Bit
+        | EmbeddingDataType::Int16
+        | EmbeddingDataType::Int32
+        | EmbeddingDataType::Int64 => Err(invalid(format!(
+            "Invalid plain storage type: {}. Can only choose: int8 for int8, uint8 for \
+             uint8, float, float16 or bfloat16 for floating type",
+            option.plain_storage_data_type.name()
+        ))),
+        EmbeddingDataType::Invalid => check_default_plain_storage(embedding_data_type, column_type),
+    }
+}
+
+fn check_integer_plain_storage(
+    option: &StorageOption,
+    embedding_data_type: EmbeddingDataType,
+    column_type: ColumnType,
+) -> Result<()> {
+    if option.plain_storage_data_type != embedding_data_type {
+        return Err(invalid(format!(
+            "Invalid plain storage type: {} on Embedding column: {}",
+            option.plain_storage_data_type.name(),
+            column_type.describe()
+        )));
+    }
+    Ok(())
+}
+
+fn check_floating_plain_storage(
+    embedding_data_type: EmbeddingDataType,
+    column_type: ColumnType,
+) -> Result<()> {
+    if embedding_data_type.is_floating() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "Attempt to use floating point plain storage on embedding column with \
+         type: {}.",
+        column_type.describe()
+    )))
+}
+
+fn check_default_plain_storage(
+    embedding_data_type: EmbeddingDataType,
+    column_type: ColumnType,
+) -> Result<()> {
+    let floating = embedding_data_type.is_floating();
+    if matches!(
+        embedding_data_type,
+        EmbeddingDataType::UInt8 | EmbeddingDataType::Int8
+    ) || floating
+    {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "Attempt to use floating point plain storage on embedding column with \
+         type: {}.",
+        column_type.describe()
+    )))
+}
+
+fn check_quantized_storage(
+    option: &StorageOption,
+    embedding_data_type: EmbeddingDataType,
+    column_type: ColumnType,
+    dimension: usize,
+) -> Result<()> {
+    if !embedding_data_type.is_floating() {
+        return Err(invalid(format!(
+            "Attempt to use scalar quantization on embedding column with type: {}. Can \
+             only use scalar quantization on float32, float16, bfloat16, float64 embedding.",
+            column_type.describe()
+        )));
+    }
+    match option.storage_type {
+        StorageType::ScalarQuantization => check_scalar_bits(option),
+        StorageType::ProductQuantization => check_product_quantization(option, dimension),
+        StorageType::Plain => unreachable!(),
+    }
+}
+
+fn check_scalar_bits(option: &StorageOption) -> Result<()> {
+    let bits = option.scalar_quantization_bits;
+    if bits != 4 && bits != 8 {
+        return Err(invalid(format!(
+            "scalar_quantization_bits can only be 4 or 8, now it is {bits}."
+        )));
+    }
+    Ok(())
+}
+
+fn check_product_quantization(option: &StorageOption, dimension: usize) -> Result<()> {
+    let n = option.product_quantization_subspace_num;
+    if n == 0 || n >= dimension as u32 || dimension % n as usize != 0 {
+        return Err(invalid(format!(
+            "product_quantization_subspace_num ({n}) is not divisor of \
+             embedding_dimension({dimension})!"
+        )));
+    }
+    let bits = option.product_quantization_subspace_bits;
+    if !(4..=16).contains(&bits) {
+        return Err(invalid(format!(
+            "product_quantization_subspace_bits can only be in range [4, 16], \
+             now it is {bits}."
+        )));
     }
     Ok(())
 }
