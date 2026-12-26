@@ -24,18 +24,7 @@ func makeRow(i int) map[string]interface{} {
 }
 
 func batchInsert(tbl *infinity.Table, rows int) error {
-	const batch = 1000
-	for start := 0; start < rows; start += batch {
-		end := min(start+batch, rows)
-		chunk := make([]map[string]interface{}, 0, end-start)
-		for i := start; i < end; i++ {
-			chunk = append(chunk, makeRow(i))
-		}
-		if _, err := tbl.Insert(chunk); err != nil {
-			return err
-		}
-	}
-	return nil
+	return benchutil.InsertRows(tbl, rows, 1000, makeRow)
 }
 
 func runQuery(tbl *infinity.Table, kind string, i int) error {
@@ -80,10 +69,7 @@ func main() {
 	if err := batchInsert(tbl, rows); err != nil {
 		log.Fatalf("insert: %v", err)
 	}
-	if err := conn.FlushData(); err != nil {
-		log.Fatalf("flush: %v", err)
-	}
-	time.Sleep(1 * time.Second)
+	benchutil.FlushAndWait(conn)
 	fmt.Printf("ROWS %d\n", rows)
 
 	indexes := []struct {

@@ -375,11 +375,7 @@ fn read_global_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
 }
 
 fn read_global_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
-    let v = bytes
-        .get(*at..*at + 4)
-        .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?;
-    *at += 4;
-    Ok(f32::from_le_bytes(v.try_into().unwrap()))
+    super::read_f32_le_at(bytes, at, "PlaidGlobalCentroids::Load: truncated")
 }
 
 fn read_global_header(
@@ -670,24 +666,14 @@ impl PlaidGlobalCentroids {
 
     /// C++: `PlaidGlobalCentroids::Save` / `SaveToPtr`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        super::push_plaid_centroid_header(
-            &mut out,
+        super::serialize_plaid_centroids(
             self.embedding_dimension,
             self.nbits,
             self.n_centroids,
-            self.quantizer.is_some(),
-        );
-        for v in &self.centroids_data {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in &self.centroid_norms_neg_half {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        if let Some(q) = &self.quantizer {
-            out.extend_from_slice(&q.to_bytes());
-        }
-        out
+            &self.centroids_data,
+            &self.centroid_norms_neg_half,
+            self.quantizer.as_ref(),
+        )
     }
 
     /// C++: `PlaidGlobalCentroids::Load` / `LoadFromPtr`.

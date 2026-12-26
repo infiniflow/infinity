@@ -351,27 +351,28 @@ impl CatalogRelation {
     }
 
     fn name(self) -> &'static str {
-        const NAMES: &[(CatalogRelation, &str)] = &[
-            (CatalogRelation::Database, "pg_database"),
-            (CatalogRelation::Namespace, "pg_namespace"),
-            (CatalogRelation::Class, "pg_class"),
-            (CatalogRelation::Inherits, "pg_inherits"),
-            (CatalogRelation::Description, "pg_description"),
-            (CatalogRelation::Columns, "columns"),
-            (CatalogRelation::TableConstraints, "table_constraints"),
-            (CatalogRelation::KeyColumnUsage, "key_column_usage"),
-            (CatalogRelation::Attribute, "pg_attribute"),
-            (CatalogRelation::Type, "pg_type"),
-            (CatalogRelation::Attrdef, "pg_attrdef"),
-            (CatalogRelation::Index, "pg_index"),
-            (CatalogRelation::Constraint, "pg_constraint"),
-            (CatalogRelation::Depend, "pg_depend"),
-            (CatalogRelation::Sequence, "pg_sequence"),
-            (CatalogRelation::Enum, "pg_enum"),
+        const NAMES: [&str; 16] = [
+            "pg_database",
+            "pg_namespace",
+            "pg_class",
+            "pg_inherits",
+            "pg_description",
+            "columns",
+            "table_constraints",
+            "key_column_usage",
+            "pg_attribute",
+            "pg_type",
+            "pg_attrdef",
+            "pg_index",
+            "pg_constraint",
+            "pg_depend",
+            "pg_sequence",
+            "pg_enum",
         ];
-        NAMES
+        RELATIONS
             .iter()
-            .find_map(|(candidate, name)| (*candidate == self).then_some(*name))
+            .zip(NAMES)
+            .find_map(|(relation, name)| (*relation == self).then_some(name))
             .unwrap_or("unknown")
     }
 
@@ -576,19 +577,19 @@ fn type_rows_reader(
     pg_catalog::type_rows(budget)
 }
 
-fn table_constraints_rows(
-    snapshot: &CatalogSnapshot<'_>,
-    budget: &mut Materialization,
-) -> Result<Vec<Vec<Value>>, QueryError> {
-    information_schema::constraint_rows(snapshot.tables()?, false, budget)
+macro_rules! constraint_reader {
+    ($name:ident, $key_column:expr) => {
+        fn $name(
+            snapshot: &CatalogSnapshot<'_>,
+            budget: &mut Materialization,
+        ) -> Result<Vec<Vec<Value>>, QueryError> {
+            information_schema::constraint_rows(snapshot.tables()?, $key_column, budget)
+        }
+    };
 }
 
-fn key_column_usage_rows(
-    snapshot: &CatalogSnapshot<'_>,
-    budget: &mut Materialization,
-) -> Result<Vec<Vec<Value>>, QueryError> {
-    information_schema::constraint_rows(snapshot.tables()?, true, budget)
-}
+constraint_reader!(table_constraints_rows, false);
+constraint_reader!(key_column_usage_rows, true);
 
 fn class_rows(
     snapshot: &CatalogSnapshot<'_>,

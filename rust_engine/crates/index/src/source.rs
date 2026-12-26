@@ -31,11 +31,18 @@
 
 /// Random read access to the vectors being indexed.
 pub trait VectorSource: Send + Sync {
+    /// Row ids in source order.
+    fn ids(&self) -> &[u64];
+
     /// Number of rows.
-    fn len(&self) -> usize;
+    fn len(&self) -> usize {
+        self.ids().len()
+    }
 
     /// Row id the index will store for position `index`.
-    fn id(&self, index: usize) -> u64;
+    fn id(&self, index: usize) -> u64 {
+        self.ids()[index]
+    }
 
     /// Vector at position `index`; must be `dims()` long.
     ///
@@ -99,12 +106,8 @@ impl Memory {
 }
 
 impl VectorSource for Memory {
-    fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    fn id(&self, index: usize) -> u64 {
-        self.ids[index]
+    fn ids(&self) -> &[u64] {
+        &self.ids
     }
 
     fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {
@@ -125,12 +128,8 @@ impl<'a> NormalizedSource<'a> {
 }
 
 impl VectorSource for NormalizedSource<'_> {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn id(&self, index: usize) -> u64 {
-        self.inner.id(index)
+    fn ids(&self) -> &[u64] {
+        self.inner.ids()
     }
 
     fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {

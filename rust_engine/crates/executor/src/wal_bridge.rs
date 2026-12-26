@@ -346,27 +346,28 @@ fn parse_wal_fulltext_def(
     }
 }
 
-fn parse_wal_bmp_def(
-    doc: &Json,
-    base: storage::wal::index_def::IndexBase,
-) -> storage::wal::index_def::IndexDef {
-    storage::wal::index_def::IndexDef::Bmp {
-        base,
-        block_size: as_i64(extract(doc, ".block_size")).unwrap_or(0) as u64,
-        compress_type: as_i64(extract(doc, ".compress_type")).unwrap_or(0) as i8,
-    }
+macro_rules! parse_wal_index_def {
+    ($fn:ident, $variant:ident, $($field:ident: $key:literal => $default:expr, $ty:ty),+ $(,)?) => {
+        fn $fn(
+            doc: &Json,
+            base: storage::wal::index_def::IndexBase,
+        ) -> storage::wal::index_def::IndexDef {
+            storage::wal::index_def::IndexDef::$variant {
+                base,
+                $($field: as_i64(extract(doc, $key)).unwrap_or($default) as $ty,)+
+            }
+        }
+    };
 }
 
-fn parse_wal_emvb_def(
-    doc: &Json,
-    base: storage::wal::index_def::IndexBase,
-) -> storage::wal::index_def::IndexDef {
-    storage::wal::index_def::IndexDef::Emvb {
-        base,
-        residual_pq_subspace_num: as_i64(extract(doc, ".pq_subspace_num")).unwrap_or(0) as u32,
-        residual_pq_subspace_bits: as_i64(extract(doc, ".pq_subspace_bits")).unwrap_or(0) as u32,
-    }
-}
+parse_wal_index_def!(parse_wal_bmp_def, Bmp,
+    block_size: ".block_size" => 0, u64,
+    compress_type: ".compress_type" => 0, i8,
+);
+parse_wal_index_def!(parse_wal_emvb_def, Emvb,
+    residual_pq_subspace_num: ".pq_subspace_num" => 0, u32,
+    residual_pq_subspace_bits: ".pq_subspace_bits" => 0, u32,
+);
 
 fn parse_wal_plaid_def(
     doc: &Json,
@@ -380,16 +381,10 @@ fn parse_wal_plaid_def(
     }
 }
 
-fn parse_wal_smve_def(
-    doc: &Json,
-    base: storage::wal::index_def::IndexBase,
-) -> storage::wal::index_def::IndexDef {
-    storage::wal::index_def::IndexDef::Smve {
-        base,
-        width: as_i64(extract(doc, ".width")).unwrap_or(2048) as u32,
-        topk: as_i64(extract(doc, ".topk")).unwrap_or(8) as u32,
-    }
-}
+parse_wal_index_def!(parse_wal_smve_def, Smve,
+    width: ".width" => 2048, u32,
+    topk: ".topk" => 8, u32,
+);
 
 fn parse_wal_ivf_def(
     doc: &Json,

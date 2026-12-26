@@ -282,6 +282,13 @@ impl Optimizer {
     }
 }
 
+fn normalize_offset(input: LogicalPlan, n: u64) -> LogicalPlan {
+    LogicalPlan::Offset {
+        input: Box::new(normalize(input)),
+        n,
+    }
+}
+
 /// Normalizes a freshly bound plan to the shape the reference's binder
 /// produces.
 ///
@@ -316,10 +323,7 @@ pub fn normalize(plan: LogicalPlan) -> LogicalPlan {
                 return input; // statically true -> drop the filter
             }
             match input {
-                LogicalPlan::Offset { input, n } => LogicalPlan::Offset {
-                    input: Box::new(normalize(*input)),
-                    n,
-                },
+                LogicalPlan::Offset { input, n } => normalize_offset(*input, n),
                 LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
                     input: Box::new(LogicalPlan::Filter { input, predicate }),
                     keys,
@@ -350,10 +354,7 @@ pub fn normalize(plan: LogicalPlan) -> LogicalPlan {
             group_names,
             aggs,
         },
-        LogicalPlan::Offset { input, n } => LogicalPlan::Offset {
-            input: Box::new(normalize(*input)),
-            n,
-        },
+        LogicalPlan::Offset { input, n } => normalize_offset(*input, n),
         LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
             input: Box::new(normalize(*input)),
             keys,

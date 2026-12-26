@@ -33,10 +33,7 @@ fn merged_index_skipped(index_type: &str) -> bool {
 }
 
 fn checkpoint_mark(profile: bool, phase: &mut std::time::Instant, name: &str) {
-    if profile {
-        eprintln!("checkpoint {name}: {:?}", phase.elapsed());
-    }
-    *phase = std::time::Instant::now();
+    super::phase_mark("checkpoint", profile, phase, name);
 }
 
 /// Whether a SPANN segment needs a full rebuild: its chain no longer covers

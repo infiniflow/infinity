@@ -771,26 +771,38 @@ fn adapt_typed_columns<T>(
     Some(())
 }
 
+fn adapt_typed_block<T>(
+    rows: &[T],
+    types: &[String],
+    declared: &[storage::wal::ddl_def::DataType],
+    direct: &[bool],
+    port_indexes: &[usize],
+    literal_of: impl FnMut(&T, usize) -> Option<Literal>,
+) -> Option<Vec<Option<storage::wal::block::BlockColumn>>> {
+    let mut adapted: Vec<Option<storage::wal::block::BlockColumn>> = vec![None; types.len()];
+    adapt_typed_columns(
+        rows,
+        types,
+        declared,
+        direct,
+        port_indexes,
+        &mut adapted,
+        literal_of,
+    )?;
+    Some(adapted)
+}
+
 pub(crate) fn typed_append_block(
     rows: &[Vec<Literal>],
     types: &[String],
 ) -> Option<Vec<storage::wal::block::BlockColumn>> {
-    use storage::wal::block::BlockColumn;
-
     let (declared, direct) = typed_column_plan(rows, types)?;
     // The port's `DataBlock` has no tensor or sparse column, so those are built
     // straight into the reference form; everything else goes through it.
     let port_indexes: Vec<usize> = (0..types.len()).filter(|&i| !direct[i]).collect();
-    let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
-    adapt_typed_columns(
-        rows,
-        types,
-        &declared,
-        &direct,
-        &port_indexes,
-        &mut adapted,
-        |row, i| Some(row[i].clone()),
-    )?;
+    let adapted = adapt_typed_block(rows, types, &declared, &direct, &port_indexes, |row, i| {
+        Some(row[i].clone())
+    })?;
     adapted.into_iter().collect()
 }
 
@@ -869,7 +881,6 @@ pub(crate) fn typed_append_block_values(
     rows: &[Vec<Value>],
     types: &[String],
 ) -> Option<Vec<storage::wal::block::BlockColumn>> {
-    use storage::wal::block::BlockColumn;
     use storage::wal::ddl_def::LogicalType as RefType;
 
     let (declared, direct) = typed_column_plan(rows, types)?;
@@ -877,16 +888,10 @@ pub(crate) fn typed_append_block_values(
     let port_indexes: Vec<usize> = (0..types.len())
         .filter(|&i| !direct[i] && !embedding(i))
         .collect();
-    let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
-    adapt_typed_columns(
-        rows,
-        types,
-        &declared,
-        &direct,
-        &port_indexes,
-        &mut adapted,
-        |row, i| Some(value_to_literal(row[i].clone())),
-    )?;
+    let mut adapted =
+        adapt_typed_block(rows, types, &declared, &direct, &port_indexes, |row, i| {
+            Some(value_to_literal(row[i].clone()))
+        })?;
     for i in 0..types.len() {
         if !embedding(i) {
             continue;
@@ -3181,6 +3186,15 @@ pub(crate) enum Source<'a> {
     Segment(storage::invertedindex::disk_segment_reader::TermDocCursor<'a>),
 }
 
+fn live_segment_cursor<'a, 'x>(
+    source: &'a mut Source<'x>,
+) -> Option<&'a mut storage::invertedindex::disk_segment_reader::TermDocCursor<'x>> {
+    let Source::Segment(cur) = source else {
+        return None;
+    };
+    cur.doc().is_some().then_some(cur)
+}
+
 impl<'a> Source<'a> {
     /// The current posting in one dispatch: row, term frequency and document
     /// length. doc/tf/len each re-match the enum, and the segment's tf and len
@@ -4214,12 +4228,9 @@ impl<'a> TermStream<'a> {
     /// covers the TermStream block; `false` leaves it to `extend_merge_block`.
     fn try_take_concat_segment(&mut self, until: u64) -> bool {
         let src_idx = self.merge.next;
-        let Source::Segment(cur) = &mut self.merge.sources[src_idx] else {
+        let Some(cur) = live_segment_cursor(&mut self.merge.sources[src_idx]) else {
             return false;
         };
-        if cur.doc().is_none() {
-            return false;
-        }
         let base = cur.pos();
         let Some(rows) = cur.block_rows() else {
             return false;
@@ -4332,12 +4343,12 @@ impl<'a> TermStream<'a> {
     /// whole TermStream block (it straddles sources, or the cursor has nothing
     /// decoded), in which case the caller runs the eager loop.
     fn try_load_direct(&mut self, idx: usize, until: u64) -> bool {
-        let Some(Source::Segment(cur)) = self.merge.sources.get_mut(idx) else {
+        let Some(source) = self.merge.sources.get_mut(idx) else {
             return false;
         };
-        if cur.doc().is_none() {
+        let Some(cur) = live_segment_cursor(source) else {
             return false;
-        }
+        };
         let base = cur.pos();
         let Some(rows) = cur.block_rows() else {
             return false;
@@ -5743,6 +5754,29 @@ impl MultiVectorIndex {
         let n_doc = plaid.n_doc_to_score.max(topn);
         let n_full = plaid.n_full_scores.clamp(topn, n_doc);
         let has_exact = exact.is_some();
+        let hits_for = |index: &index::plaid::PlaidIndex,
+                        mask: &index::plaid::Bitmask,
+                        resolve: &dyn Fn(u32) -> Option<u64>|
+         -> Result<Vec<(u64, f32)>> {
+            let result = search_plaid_one(
+                index,
+                &flat,
+                query.len(),
+                topn,
+                n_doc,
+                n_full,
+                has_exact,
+                plaid,
+                mask,
+            )?;
+            materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
+            Ok(result
+                .ids
+                .iter()
+                .zip(&result.scores)
+                .filter_map(|(id, score)| resolve(*id).map(|seq| (seq, *score)))
+                .collect())
+        };
         let mut hits: Vec<(u64, f32)> = Vec::new();
         let mut indexed = false;
         if let Some(index) = &self.plaid {
@@ -5753,36 +5787,18 @@ impl MultiVectorIndex {
                 materialization::reserve_elements::<u64>((index.doc_num() as usize).div_ceil(64))?;
                 let mask = self
                     .plaid_filter_mask(index.doc_num() as usize, SearchFilter { dead, allowed });
-                hits.extend(plaid_search_hits(
-                    index,
-                    &flat,
-                    query.len(),
-                    topn,
-                    n_doc,
-                    n_full,
-                    has_exact,
-                    plaid,
-                    &mask,
-                    |id| self.plaid_seqs.get(id as usize).copied(),
-                )?);
+                hits.extend(hits_for(index, &mask, &|id| {
+                    self.plaid_seqs.get(id as usize).copied()
+                })?);
             }
         }
         for chunk in &self.plaid_chunks {
             indexed = true;
             materialization::reserve_elements::<u64>(chunk.row_ids.len().div_ceil(64))?;
             let mask = plaid_mask_rows(&chunk.row_ids, SearchFilter { dead, allowed });
-            hits.extend(plaid_search_hits(
-                &chunk.index,
-                &flat,
-                query.len(),
-                topn,
-                n_doc,
-                n_full,
-                has_exact,
-                plaid,
-                &mask,
-                |id| chunk.row_ids.get(id as usize).copied(),
-            )?);
+            hits.extend(hits_for(&chunk.index, &mask, &|id| {
+                chunk.row_ids.get(id as usize).copied()
+            })?);
         }
         if !indexed {
             return Ok(None);
@@ -6242,31 +6258,6 @@ fn search_plaid_one(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plaid_search_hits(
-    index: &index::plaid::PlaidIndex,
-    flat: &[f32],
-    query_len: usize,
-    topn: usize,
-    n_doc: usize,
-    n_full: usize,
-    has_exact: bool,
-    plaid: &PlaidSearchOptions,
-    mask: &index::plaid::Bitmask,
-    resolve: impl Fn(u32) -> Option<u64>,
-) -> Result<Vec<(u64, f32)>> {
-    let result = search_plaid_one(
-        index, flat, query_len, topn, n_doc, n_full, has_exact, plaid, mask,
-    )?;
-    materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
-    Ok(result
-        .ids
-        .iter()
-        .zip(&result.scores)
-        .filter_map(|(id, score)| resolve(*id).map(|seq| (seq, *score)))
-        .collect())
-}
-
 fn sort_topk_hits(mut hits: Vec<(u64, f32)>, k: usize) -> Vec<(u64, f32)> {
     common::utility::sort_desc_then_id(&mut hits);
     hits.truncate(k);
@@ -6663,27 +6654,6 @@ impl SparseIndex {
         options: index::sparse::BmpSearchOptions,
         allowed: Option<&common::RowMask>,
     ) -> Result<Vec<(u64, f32)>> {
-        let mut hits = self.search_sealed_chunks(query, k, dead, options, allowed)?;
-        // The memory segment is the reference's in-memory `BMPAlg`. It is
-        // extended in place for ordinary appends; only replacements/removals
-        // (which cannot be applied to block maxima incrementally) rebuild it.
-        materialization::reserve_elements::<(u32, f32)>(query.len())?;
-        let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
-        let tail_snapshot = self.tail_snapshot()?;
-        if let Some(tail) = tail_snapshot.as_ref() {
-            search_sparse_tail_into(&mut hits, tail, &qv, k, dead, options, allowed)?;
-        }
-        Ok(sort_topk_hits(hits, k))
-    }
-
-    fn search_sealed_chunks(
-        &self,
-        query: &[(i32, f32)],
-        k: usize,
-        dead: &common::RowBitmap,
-        options: index::sparse::BmpSearchOptions,
-        allowed: Option<&common::RowMask>,
-    ) -> Result<Vec<(u64, f32)>> {
         let mut hits: Vec<(u64, f32)> = Vec::new();
         let filtered = !dead.is_empty() || allowed.is_some();
         for (segment, reader) in &self.sealed {
@@ -6705,7 +6675,16 @@ impl SparseIndex {
                 hits.push((seq, score));
             }
         }
-        Ok(hits)
+        // The memory segment is the reference's in-memory `BMPAlg`. It is
+        // extended in place for ordinary appends; only replacements/removals
+        // (which cannot be applied to block maxima incrementally) rebuild it.
+        materialization::reserve_elements::<(u32, f32)>(query.len())?;
+        let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
+        let tail_snapshot = self.tail_snapshot()?;
+        if let Some(tail) = tail_snapshot.as_ref() {
+            search_sparse_tail_into(&mut hits, tail, &qv, k, dead, options, allowed)?;
+        }
+        Ok(sort_topk_hits(hits, k))
     }
 
     fn tail_snapshot(&self) -> Result<Option<std::sync::Arc<SparseTailBmp>>> {

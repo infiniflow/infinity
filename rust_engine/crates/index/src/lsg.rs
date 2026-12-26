@@ -30,14 +30,18 @@ pub struct LsgConfig {
 impl Default for LsgConfig {
     fn default() -> Self {
         Self {
-            sample_ratio: 0.01,
-            ls_k: 10,
-            alpha: 1.0,
+            sample_ratio: Self::DEFAULT_SAMPLE_RATIO,
+            ls_k: Self::DEFAULT_LS_K,
+            alpha: Self::DEFAULT_ALPHA,
         }
     }
 }
 
 impl LsgConfig {
+    const DEFAULT_SAMPLE_RATIO: f32 = 0.01;
+    const DEFAULT_LS_K: usize = 10;
+    const DEFAULT_ALPHA: f32 = 1.0;
+
     /// C++ `LSGConfig::FromString`: `key=value` pairs separated by commas
     /// (`sample_raito`, `ls_k`, `alpha`).
     ///

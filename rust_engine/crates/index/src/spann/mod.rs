@@ -202,10 +202,8 @@ impl Encode {
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Encode::None => "none",
-            Encode::Rabitq => "rabitq",
-        }
+        const NAMES: [&str; 2] = ["none", "rabitq"];
+        NAMES[self as usize]
     }
 
     /// Bytes of the payload column group (§6.2): codes, or the raw vector.

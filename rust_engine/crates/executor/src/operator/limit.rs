@@ -34,6 +34,21 @@ pub struct UnSyncCounter {
     total_hits_count: usize,
 }
 
+fn take_budget(remaining: &mut i64, row_count: usize) -> usize {
+    if *remaining <= 0 {
+        return 0;
+    }
+    let left = *remaining - row_count as i64;
+    if left > 0 {
+        *remaining = left;
+        row_count
+    } else {
+        let result = *remaining as usize;
+        *remaining = 0;
+        result
+    }
+}
+
 impl UnSyncCounter {
     pub fn new(offset: u64, limit: u64) -> Self {
         Self {
@@ -45,34 +60,12 @@ impl UnSyncCounter {
 
     /// Rows to skip at the front of a `row_count`-row batch.
     pub fn offset(&mut self, row_count: usize) -> usize {
-        if self.offset <= 0 {
-            return 0;
-        }
-        let last_offset = self.offset - row_count as i64;
-        if last_offset > 0 {
-            self.offset = last_offset;
-            row_count
-        } else {
-            let result = self.offset as usize;
-            self.offset = 0;
-            result
-        }
+        take_budget(&mut self.offset, row_count)
     }
 
     /// Rows to keep at the back of a `row_count`-row batch.
     pub fn limit(&mut self, row_count: usize) -> usize {
-        if self.limit <= 0 {
-            return 0;
-        }
-        let last_limit = self.limit - row_count as i64;
-        if last_limit > 0 {
-            self.limit = last_limit;
-            row_count
-        } else {
-            let result = self.limit as usize;
-            self.limit = 0;
-            result
-        }
+        take_budget(&mut self.limit, row_count)
     }
 
     /// `UnSyncCounter::IsLimitOver`.
@@ -127,10 +120,6 @@ impl PhysicalOperator for Limit {
         PhysicalOperatorType::Limit
     }
 
-    fn output_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     fn init(&mut self) -> Result<()> {
         // `PhysicalLimit::Init` rebuilds the counter from the offset/limit
         // expressions on every run.
@@ -144,8 +133,7 @@ impl PhysicalOperator for Limit {
         states: &mut OperatorStates,
         id: usize,
     ) -> Result<bool> {
-        let prev_complete = states.prev_complete(id);
-        let input = states.take_prev(id);
+        let (prev_complete, input) = states.take_input_complete(id);
         let input_row_count: usize = input.iter().map(DataChunk::row_count).sum();
 
         let mut counter = self.counter.get();

@@ -68,9 +68,9 @@ impl Extended {
     pub fn finish_cycle(&mut self) {
         // Outside an explicit transaction, Sync closes all portals and keeps
         // prepared statements available for the next cycle.
-        self.portals.clear();
+        let _ = self.pending_write.take();
         self.executed = false;
-        self.pending_write = None;
+        self.portals.clear();
     }
 
     pub fn has_pending_write(&self) -> bool {

@@ -23,22 +23,23 @@ pub(super) const COLUMNS: &[(&str, Type, i16)] = &[
     ("numeric_precision", Type::Int4, 11),
     ("numeric_scale", Type::Int4, 13),
 ];
-pub(super) const TABLE_CONSTRAINTS: &[(&str, Type, i16)] = &[
-    ("constraint_catalog", Type::Name, 1),
-    ("constraint_schema", Type::Name, 2),
-    ("constraint_name", Type::Name, 3),
-    ("table_catalog", Type::Name, 4),
-    ("table_schema", Type::Name, 5),
-    ("table_name", Type::Name, 6),
-    ("constraint_type", Type::Text, 7),
-];
-pub(super) const KEY_COLUMN_USAGE: &[(&str, Type, i16)] = &[
-    ("constraint_catalog", Type::Name, 1),
-    ("constraint_schema", Type::Name, 2),
-    ("constraint_name", Type::Name, 3),
-    ("table_catalog", Type::Name, 4),
-    ("table_schema", Type::Name, 5),
-    ("table_name", Type::Name, 6),
+macro_rules! constraint_columns {
+    ($($tail:tt)*) => {
+        &[
+            ("constraint_catalog", Type::Name, 1),
+            ("constraint_schema", Type::Name, 2),
+            ("constraint_name", Type::Name, 3),
+            ("table_catalog", Type::Name, 4),
+            ("table_schema", Type::Name, 5),
+            ("table_name", Type::Name, 6),
+            $($tail)*
+        ]
+    };
+}
+
+pub(super) const TABLE_CONSTRAINTS: &[(&str, Type, i16)] =
+    constraint_columns![("constraint_type", Type::Text, 7),];
+pub(super) const KEY_COLUMN_USAGE: &[(&str, Type, i16)] = constraint_columns![
     ("column_name", Type::Name, 7),
     ("ordinal_position", Type::Int4, 8),
 ];

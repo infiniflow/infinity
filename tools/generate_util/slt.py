@@ -45,6 +45,19 @@ def write_ok(slt_file, sql: str) -> None:
     slt_file.write(f"statement ok\n{sql}\n")
 
 
+def write_import_round(
+    slt_file, table_name: str, copy_path: str, import_n: int
+) -> None:
+    """Write one DROP/CREATE plus `import_n` COPY statements."""
+    write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
+    write_ok(slt_file, f"CREATE TABLE {table_name} (c1 INTEGER);\n")
+    for _ in range(import_n):
+        write_ok(
+            slt_file,
+            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n",
+        )
+
+
 def write_query(slt_file, query: str, expected: str) -> None:
     slt_file.write(f"\nquery I\n{query}----\n{expected}\n")
 

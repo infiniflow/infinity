@@ -119,10 +119,8 @@ pub enum StorageType {
 impl StorageType {
     /// The spelling `[storage] storage_type` accepts.
     pub fn as_str(self) -> &'static str {
-        match self {
-            StorageType::Local => "local",
-            StorageType::Minio => "minio",
-        }
+        const NAMES: [&str; 2] = ["local", "minio"];
+        NAMES[self as usize]
     }
 }
 
@@ -1068,14 +1066,8 @@ impl LogLevel {
     /// The spelling `parse_log_level` accepts, so a round trip is lossless and
     /// `SHOW CONFIGS` reports what the config file said.
     pub fn as_str(self) -> &'static str {
-        match self {
-            LogLevel::Trace => "trace",
-            LogLevel::Debug => "debug",
-            LogLevel::Info => "info",
-            LogLevel::Warning => "warning",
-            LogLevel::Error => "error",
-            LogLevel::Critical => "critical",
-        }
+        const NAMES: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
+        NAMES.get(self as usize).copied().unwrap_or("critical")
     }
 }
 

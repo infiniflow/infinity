@@ -472,11 +472,18 @@ func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, err
 	return callThriftMethod("drop snapshot", c.client.DropSnapshot, req)
 }
 
-func (c *InfinityConnection) connectedNoop() (interface{}, error) {
+func (c *InfinityConnection) ensureConnectedNoop() error {
 	if err := c.ensureConnected(); err != nil {
-		return nil, err
+		return err
 	}
 	// TODO: Implement thrift call
+	return nil
+}
+
+func (c *InfinityConnection) connectedNoop() (interface{}, error) {
+	if err := c.ensureConnectedNoop(); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
@@ -492,11 +499,7 @@ func (c *InfinityConnection) Optimize(dbName string, tableName string) (interfac
 
 // TestCommand executes a test command
 func (c *InfinityConnection) TestCommand(commandContent string) error {
-	if err := c.ensureConnected(); err != nil {
-		return err
-	}
-	// TODO: Implement thrift call
-	return nil
+	return c.ensureConnectedNoop()
 }
 
 // FlushData flushes data to disk
@@ -533,11 +536,7 @@ func (c *InfinityConnection) FlushData() error {
 
 // FlushCatalog flushes catalog to disk
 func (c *InfinityConnection) FlushCatalog() error {
-	if err := c.ensureConnected(); err != nil {
-		return err
-	}
-	// TODO: Implement thrift call
-	return nil
+	return c.ensureConnectedNoop()
 }
 
 // SetConfig sets a configuration value

@@ -959,20 +959,14 @@ fn lower_binary_op(
 }
 
 fn lower_value(value: Value) -> ExprAst {
-    ExprAst::Literal(match value {
-        Value::Null => Literal::Null,
-        Value::Int(value) => Literal::Int(value),
-        Value::Float(value) => Literal::Float(value),
-        Value::Str(value) => Literal::Str(value),
-        value @ Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
-        Value::Bool(value) => {
-            return ExprAst::Cmp(
-                Box::new(ExprAst::Literal(Literal::Int(i64::from(value)))),
-                CmpOp::Eq,
-                Box::new(ExprAst::Literal(Literal::Int(1))),
-            )
-        }
-    })
+    match value {
+        Value::Bool(value) => ExprAst::Cmp(
+            Box::new(ExprAst::Literal(Literal::Int(i64::from(value)))),
+            CmpOp::Eq,
+            Box::new(ExprAst::Literal(Literal::Int(1))),
+        ),
+        other => ExprAst::Literal(super::write::write_literal(other)),
+    }
 }
 
 pub(super) fn lower_predicate(

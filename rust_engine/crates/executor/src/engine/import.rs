@@ -418,6 +418,32 @@ fn parse_copy_evidence_line(
     Ok((key, evidence))
 }
 
+fn json_objects_from_lines(text: &str) -> Vec<Vec<(String, expression::json::Json)>> {
+    let mut objects = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(expression::json::Json::Obj(fields)) = expression::json::parse(line) {
+            objects.push(fields);
+        }
+    }
+    objects
+}
+
+fn json_objects_from_array(text: &str) -> Vec<Vec<(String, expression::json::Json)>> {
+    let mut objects = Vec::new();
+    if let Some(expression::json::Json::Arr(items)) = expression::json::parse(text.trim()) {
+        for item in items {
+            if let expression::json::Json::Obj(fields) = item {
+                objects.push(fields);
+            }
+        }
+    }
+    objects
+}
+
 impl Engine {
     pub(super) async fn recover_import_staging(
         &self,
@@ -990,17 +1016,7 @@ impl Engine {
         types: &[String],
         defaults: &[Option<String>],
     ) -> Result<QueryResult> {
-        use expression::json::Json;
-        let mut objects: Vec<Vec<(String, Json)>> = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(Json::Obj(fields)) = expression::json::parse(line) {
-                objects.push(fields);
-            }
-        }
+        let objects = json_objects_from_lines(text);
         self.insert_json_objects(table, &objects, types, defaults)
             .await
     }
@@ -1014,15 +1030,7 @@ impl Engine {
         types: &[String],
         defaults: &[Option<String>],
     ) -> Result<QueryResult> {
-        use expression::json::Json;
-        let mut objects: Vec<Vec<(String, Json)>> = Vec::new();
-        if let Some(Json::Arr(items)) = expression::json::parse(text.trim()) {
-            for it in items {
-                if let Json::Obj(fields) = it {
-                    objects.push(fields);
-                }
-            }
-        }
+        let objects = json_objects_from_array(text);
         self.insert_json_objects(table, &objects, types, defaults)
             .await
     }

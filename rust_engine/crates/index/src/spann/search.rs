@@ -32,6 +32,11 @@ use std::collections::HashMap;
 use super::PartitionKey;
 use crate::vector::{dot, l2_sq, Metric};
 
+/// Whether `q` is a non-empty query of `dims` dimensions for a positive `k`.
+pub fn query_fits(q: &[f32], k: usize, dims: usize) -> bool {
+    k > 0 && q.len() == dims
+}
+
 /// One result slot. `score` is the estimate, `err` the bound on its error.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -450,11 +455,7 @@ impl SearchSet {
             .into_iter()
             .map(|(id, e)| (id, e.score - e.err, e.score + e.err))
             .collect();
-        out.sort_by(|a, b| {
-            a.1.total_cmp(&b.1)
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        out.sort_by(interval_order);
         out
     }
 
@@ -465,6 +466,12 @@ impl SearchSet {
             .map(|e| (e.id, e.score))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
+}
+
+fn interval_order(a: &(u64, f32, f32), b: &(u64, f32, f32)) -> std::cmp::Ordering {
+    a.1.total_cmp(&b.1)
+        .then_with(|| a.2.total_cmp(&b.2))
+        .then_with(|| a.0.cmp(&b.0))
 }
 
 /// Chooses the rows that exact rescoring must score from `(id, lower, upper)`
@@ -513,11 +520,7 @@ pub fn choose_rescore(intervals: &[(u64, f32, f32)], topn: usize, cap: usize) ->
         });
         kept.truncate(cap);
     } else {
-        kept.sort_by(|a, b| {
-            a.1.total_cmp(&b.1)
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        kept.sort_by(interval_order);
     }
     (kept.into_iter().map(|(id, _, _)| id).collect(), eligible)
 }
@@ -541,11 +544,7 @@ pub fn merge_intervals(mut parts: Vec<Vec<(u64, f32, f32)>>, cap: usize) -> Vec<
         .into_iter()
         .map(|(id, (lower, upper))| (id, lower, upper))
         .collect();
-    out.sort_by(|a, b| {
-        a.1.total_cmp(&b.1)
-            .then_with(|| a.2.total_cmp(&b.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    out.sort_by(interval_order);
     if cap > 0 && out.len() > cap {
         out.truncate(cap);
     }

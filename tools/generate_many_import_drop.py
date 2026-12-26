@@ -3,7 +3,7 @@
 
 from generate_util.cli import run_generate
 from generate_util.import_case import prepare_import_case
-from generate_util.slt import write_ok
+from generate_util.slt import write_import_round, write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -17,19 +17,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
     if slt_path is None:
         return
     with open(slt_path, "w") as slt_file:
-        for i in range(loop_n):
-            write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
-
-            write_ok(slt_file, f"CREATE TABLE {table_name} (c1 INTEGER);\n")
-
-            for _ in range(import_n):
-                write_ok(
-                    slt_file,
-                    f"COPY {table_name} FROM '{copy_dir}{csv_name}' WITH ( DELIMITER ',', FORMAT CSV );\n",
-                )
-
+        for _ in range(loop_n):
+            write_import_round(slt_file, table_name, f"{copy_dir}{csv_name}", import_n)
             write_ok(slt_file, f"DROP TABLE {table_name};\n")
-        # # The delete will throw exception when compacting, so add this to wait for sometime
         # slt_file.write("statement ok\n")
         # slt_file.write("SELECT * FROM {};\n".format(table_name))
         # slt_file.write("\n")

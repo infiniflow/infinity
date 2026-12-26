@@ -206,23 +206,20 @@ class MockInfinityCluster(InfinityCluster):
         self._run_cmd(f"ip link set {veth_br_name} master {self.bridge_name}")
         self._run_cmd(f"ip link set {veth_br_name} up")
 
-    def block_peer_net(self, node_name: str):
+    def _set_peer_net(self, node_name: str, action: str):
         cur_runner: MockedInfinityRunner = self._get_runner(node_name)
         peer_ip, peer_port = cur_runner.peer_uri()
         ns = cur_runner.ns_name
         self._run_cmd(
-            f"ip netns exec {ns} iptables -A INPUT -s {peer_ip} -p tcp --dport {peer_port} -j DROP",
+            f"ip netns exec {ns} iptables {action} INPUT -s {peer_ip} -p tcp --dport {peer_port} -j DROP",
             check=True,
         )
 
+    def block_peer_net(self, node_name: str):
+        self._set_peer_net(node_name, "-A")
+
     def restore_peer_net(self, node_name: str):
-        cur_runner: MockedInfinityRunner = self._get_runner(node_name)
-        peer_ip, peer_port = cur_runner.peer_uri()
-        ns = cur_runner.ns_name
-        self._run_cmd(
-            f"ip netns exec {ns} iptables -D INPUT -s {peer_ip} -p tcp --dport {peer_port} -j DROP",
-            check=True,
-        )
+        self._set_peer_net(node_name, "-D")
 
     def _next_mock_ip(self):
         mock_ip = f"{self.mock_ip_prefix}{self.cur_ip_suffix}/{self.mock_ip_mask}"

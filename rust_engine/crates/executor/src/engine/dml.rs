@@ -166,8 +166,8 @@ impl IndexRows {
 
     fn len(&self) -> usize {
         match self {
-            Self::Values(rows) => rows.len(),
-            Self::Literals(rows) => rows.len(),
+            Self::Values(rows) => rows.as_slice().len(),
+            Self::Literals(rows) => rows.as_slice().len(),
         }
     }
 
@@ -645,6 +645,40 @@ fn tokenize_text_column(
         .collect()
 }
 
+pub(crate) trait CommitPrepare:
+    for<'x> FnOnce(&'x Engine, &mut Txn, RowRange) -> Result<()> + Send + 'static
+{
+}
+impl<F> CommitPrepare for F where
+    F: for<'x> FnOnce(&'x Engine, &mut Txn, RowRange) -> Result<()> + Send + 'static
+{
+}
+
+pub(crate) type BoxedCommitFuture<'x> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'x>>;
+pub(crate) trait CommitAfter:
+    for<'x> FnOnce(&'x Engine, RowRange) -> BoxedCommitFuture<'x> + Send + 'static
+{
+}
+impl<G> CommitAfter for G where
+    G: for<'x> FnOnce(&'x Engine, RowRange) -> BoxedCommitFuture<'x> + Send + 'static
+{
+}
+
+macro_rules! literal_batch_entry {
+    ($(#[$meta:meta])* $name:ident, $new_segment:expr) => {
+        $(#[$meta])*
+        pub async fn $name(
+            &self,
+            table: &str,
+            columns: Option<&[String]>,
+            rows: Vec<Vec<Literal>>,
+        ) -> Result<QueryResult> {
+            self.insert_in_batches(table, columns, rows, $new_segment).await
+        }
+    };
+}
+
 impl Engine {
     /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
@@ -1119,18 +1153,14 @@ impl Engine {
         error.with_write_progress(inserted, total)
     }
 
-    /// Inserts literal rows into `table`. Every front end calls this directly -
-    /// the Thrift `Insert` RPC and the HTTP `POST …/docs` handler included:
-    /// rebuilding SQL text for a 1000-row batch and re-parsing it cost more
-    /// than the insert itself, and the REST path paid it once per **row**.
-    pub async fn insert_literals(
-        &self,
-        table: &str,
-        columns: Option<&[String]>,
-        rows: Vec<Vec<Literal>>,
-    ) -> Result<QueryResult> {
-        self.insert_in_batches(table, columns, rows, false).await
-    }
+    literal_batch_entry!(
+        /// Inserts literal rows into `table`. Every front end calls this directly -
+        /// the Thrift `Insert` RPC and the HTTP `POST …/docs` handler included:
+        /// rebuilding SQL text for a 1000-row batch and re-parsing it cost more
+        /// than the insert itself, and the REST path paid it once per **row**.
+        insert_literals,
+        false
+    );
 
     /// Commits `rows` in batches of at most [`Engine::MAX_APPEND_ROWS`], one
     /// transaction each.
@@ -1222,16 +1252,12 @@ impl Engine {
         Ok(())
     }
 
-    /// `NewTxn::Import`: like [`Self::insert_literals`], but the batch always
-    /// opens a fresh segment (`TableMeta::GetSegmentIDs1` gains a new id).
-    pub async fn import_literals(
-        &self,
-        table: &str,
-        columns: Option<&[String]>,
-        rows: Vec<Vec<Literal>>,
-    ) -> Result<QueryResult> {
-        self.insert_in_batches(table, columns, rows, true).await
-    }
+    literal_batch_entry!(
+        /// `NewTxn::Import`: like [`Self::insert_literals`], but the batch always
+        /// opens a fresh segment (`TableMeta::GetSegmentIDs1` gains a new id).
+        import_literals,
+        true
+    );
 
     pub async fn insert_literals_inner(
         &self,
@@ -1585,10 +1611,10 @@ impl Engine {
             self.publish_values_with(
                 table,
                 &values,
-                range_seq,
                 // Nothing to keep in step: rows are read back from the
                 // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
                 |_, _| Ok(()),
+                range_seq,
             )?;
         } else {
             self.publish_literal_rows_with(
@@ -1960,14 +1986,8 @@ impl Engine {
         after_commit: G,
     ) -> Result<RowRange>
     where
-        F: for<'x> FnOnce(&'x Engine, &mut Txn, RowRange) -> Result<()> + Send + 'static,
-        G: for<'x> FnOnce(
-                &'x Engine,
-                RowRange,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<()>> + Send + 'x>,
-            > + Send
-            + 'static,
+        F: CommitPrepare,
+        G: CommitAfter,
     {
         let table = table.to_string();
         let deletes = deletes.to_vec();
@@ -1995,14 +2015,8 @@ impl Engine {
         after_commit: G,
     ) -> Result<RowRange>
     where
-        F: for<'x> FnOnce(&'x Engine, &mut Txn, RowRange) -> Result<()> + Send + 'static,
-        G: for<'x> FnOnce(
-                &'x Engine,
-                RowRange,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<()>> + Send + 'x>,
-            > + Send
-            + 'static,
+        F: CommitPrepare,
+        G: CommitAfter,
     {
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();

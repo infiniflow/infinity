@@ -1693,24 +1693,38 @@ enum ColumnRead<'a> {
     One(&'a str),
 }
 
-pub fn read_table(
-    store: &dyn MetaStore,
-    db_name: &str,
-    table_name: &str,
-) -> Result<Option<TableLayout>> {
-    read_table_impl(store, db_name, table_name, ColumnRead::All)
+macro_rules! read_table_fn {
+    ($(#[$meta:meta])* $name:ident, $col_read:expr) => {
+        $(#[$meta])*
+        pub fn $name(
+            store: &dyn MetaStore,
+            db_name: &str,
+            table_name: &str,
+        ) -> Result<Option<TableLayout>> {
+            read_table_impl(store, db_name, table_name, $col_read)
+        }
+    };
 }
 
-/// Like [`read_table`], but skips reading and decoding column records.
-/// Used by `CreateIndex` for non-secondary index types that only need
-/// `db_id`/`table_id`/`table_name`.
-pub fn read_table_header_only(
-    store: &dyn MetaStore,
-    db_name: &str,
-    table_name: &str,
-) -> Result<Option<TableLayout>> {
-    read_table_impl(store, db_name, table_name, ColumnRead::None)
-}
+read_table_fn!(
+    /// One table, resolved **by name**: its newest `catalog|tbl|` record and that
+    /// record's columns.
+    ///
+    /// This is the point lookup `get_table_by_name` needs. Reading the whole layout
+    /// instead made every statement that touches a table (`SELECT`, `INSERT`, a DDL
+    /// on another table) decode every table and every column in the catalog - O(n)
+    /// work per row on a directory with many tables.
+    read_table,
+    ColumnRead::All
+);
+
+read_table_fn!(
+    /// Like [`read_table`], but skips reading and decoding column records.
+    /// Used by `CreateIndex` for non-secondary index types that only need
+    /// `db_id`/`table_id`/`table_name`.
+    read_table_header_only,
+    ColumnRead::None
+);
 
 /// Like [`read_table`], but only decodes the single column named `column_name`.
 /// Used by `CreateIndex` for secondary indexes that only inspect one column's type.
@@ -2204,52 +2218,10 @@ pub fn read_segments(store: &dyn MetaStore) -> Result<Vec<SegmentSet>> {
 /// The C++ reader derives a block's column files from the column ids and its
 /// row count from the block's `version` file (`ColumnMeta::FilePaths`,
 /// `GetBlockRowCount`), so there are no per-block column records to write.
-macro_rules! key_ss_u32 {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: &str, c: u32) -> String {
-            format!($fmt, a, b, c)
-        }
-    };
-}
-macro_rules! key_ss_u64_u32 {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: &str, c: u64, d: u32) -> String {
-            format!($fmt, a, b, c, d)
-        }
-    };
-}
-macro_rules! key_s_u64_s {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: u64, c: &str) -> String {
-            format!($fmt, a, b, c)
-        }
-    };
-}
-macro_rules! key_ss_u64_s {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: &str, c: u64, d: &str) -> String {
-            format!($fmt, a, b, c, d)
-        }
-    };
-}
-macro_rules! key_sss_u64_s {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: &str, c: &str, d: u64, e: &str) -> String {
-            format!($fmt, a, b, c, d, e)
-        }
-    };
-}
-macro_rules! key_sss_u32_u64 {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: &str, c: &str, d: u32, e: u64) -> String {
-            format!($fmt, a, b, c, d, e)
-        }
-    };
-}
-macro_rules! key_sss_u32 {
-    ($name:ident, $fmt:literal) => {
-        pub fn $name(a: &str, b: &str, c: &str, d: u32) -> String {
-            format!($fmt, a, b, c, d)
+macro_rules! key_fn {
+    ($name:ident, $fmt:literal, $($param:ident: $ty:ty),+ $(,)?) => {
+        pub fn $name($($param: $ty),+) -> String {
+            format!($fmt, $($param),+)
         }
     };
 }
@@ -2258,12 +2230,19 @@ macro_rules! key_sss_u32 {
 // deprecated by a compaction (`NewTxn::Compact` -> the WAL's deprecated
 // segment list). A reader whose `begin_ts` is at or above it ignores the
 // segment; the files and the catalog records stay until `Cleanup`.
-key_ss_u32!(dropped_segment_key, "drop|seg|{}/{}/{}");
+key_fn!(dropped_segment_key, "drop|seg|{}/{}/{}", a: &str, b: &str, c: u32);
 
 // `drop|idx_seg|{db}/{table}/{index}/{segment}` — the same for one index's
 // copy of a deprecated segment (`drop|idx_seg|1/0/1/0 = 32` in a probe of a
 // four-segment table compacted at ts 32).
-key_ss_u64_u32!(dropped_index_segment_key, "drop|idx_seg|{}/{}/{}/{}");
+key_fn!(
+    dropped_index_segment_key,
+    "drop|idx_seg|{}/{}/{}/{}",
+    a: &str,
+    b: &str,
+    c: u64,
+    d: u32
+);
 
 // `drop|db|{name}/{create_ts}/{db_id}` — the commit ts at which
 // `DROP DATABASE` deprecated the database (`NewTxn::PrepareCommitDropDB` ->
@@ -2274,12 +2253,25 @@ key_ss_u64_u32!(dropped_index_segment_key, "drop|idx_seg|{}/{}/{}/{}");
 // `CatalogMeta::GetDBMeta` report the database as gone. `Cleanup` deletes the
 // marker and the records it deprecated, in that order, so a directory that
 // crashed between the two is still readable.
-key_s_u64_s!(dropped_db_key, "drop|db|{}/{}/{}");
+key_fn!(
+    dropped_db_key,
+    "drop|db|{}/{}/{}",
+    a: &str,
+    b: u64,
+    c: &str
+);
 
 // `drop|tbl|{db}/{name}/{create_ts}/{table_id}` — the same for a table
 // (`NewTxn::PrepareCommitDropTable`; `DBMeta::GetTableID` consults it after
 // resolving the name to its newest `catalog|tbl|…` record).
-key_ss_u64_s!(dropped_table_key, "drop|tbl|{}/{}/{}/{}");
+key_fn!(
+    dropped_table_key,
+    "drop|tbl|{}/{}/{}/{}",
+    a: &str,
+    b: &str,
+    c: u64,
+    d: &str
+);
 
 // `drop|tbl_name|{db}/{name}/{create_ts}/{table_id}` — the marker an
 // `ALTER TABLE … RENAME TO` leaves on the **old** name
@@ -2289,11 +2281,26 @@ key_ss_u64_s!(dropped_table_key, "drop|tbl|{}/{}/{}/{}");
 // record: it adds the new name's `catalog|tbl|` record (same id) and this
 // marker, which is what makes the old name stop resolving
 // (`DBMeta::GetTableID` checks it next to `drop|tbl|`).
-key_ss_u64_s!(renamed_table_key, "drop|tbl_name|{}/{}/{}/{}");
+key_fn!(
+    renamed_table_key,
+    "drop|tbl_name|{}/{}/{}/{}",
+    a: &str,
+    b: &str,
+    c: u64,
+    d: &str
+);
 
 // `drop|idx|{db}/{table}/{name}/{create_ts}/{index_id}` — the same for an
 // index (`NewTxn::ReplayDropIndex`).
-key_sss_u64_s!(dropped_index_key, "drop|idx|{}/{}/{}/{}/{}");
+key_fn!(
+    dropped_index_key,
+    "drop|idx|{}/{}/{}/{}/{}",
+    a: &str,
+    b: &str,
+    c: &str,
+    d: u64,
+    e: &str
+);
 
 /// Whether `key` (a `drop|…` record) is present.
 pub(crate) fn is_dropped(store: &dyn MetaStore, key: &str) -> Result<bool> {
@@ -3410,10 +3417,25 @@ pub fn read_index_coverage(
 // optimize superseded. `Cleanup` deletes the chunk file and only then the
 // marker, so a crash in between leaves the chunk invisible instead of
 // resurrecting it.
-key_sss_u32_u64!(drop_index_chunk_key, "drop|idx_chunk|{}|{}|{}|{}|{}");
+key_fn!(
+    drop_index_chunk_key,
+    "drop|idx_chunk|{}|{}|{}|{}|{}",
+    a: &str,
+    b: &str,
+    c: &str,
+    d: u32,
+    e: u64
+);
 
 // The prefix every marker of one segment index shares.
-key_sss_u32!(drop_index_chunk_prefix, "drop|idx_chunk|{}|{}|{}|{}|");
+key_fn!(
+    drop_index_chunk_prefix,
+    "drop|idx_chunk|{}|{}|{}|{}|",
+    a: &str,
+    b: &str,
+    c: &str,
+    d: u32
+);
 
 /// Whatever an optimize merged away, in the reference's two steps: the chunk
 /// leaves the segment's chunk list now (`SegmentIndexMeta::RemoveChunkIDs`,

@@ -623,17 +623,27 @@ impl ReaderState {
         Some((flush_len, *slice.fields.get(self.location_cursor)))
     }
 
+    fn buffered_values<T>(
+        &mut self,
+        slice: &PostingByteSlice,
+        count: usize,
+        location: usize,
+        read: impl FnOnce(usize) -> Vec<T>,
+    ) -> Option<Vec<T>> {
+        if slice.buffer_size() > count {
+            return None;
+        }
+        self.posting_buffer_cursor += 1;
+        Some(read(location))
+    }
+
     /// `PostingByteSliceReader::Decode<u32>`: `None` is the C++ `false`.
     pub fn decode_u32(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u32>> {
         let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
-            let buffer_size = slice.buffer_size();
-            if buffer_size > count {
-                return None;
-            }
-            let values = slice.buffer.row_u32(field.location).to_vec();
-            self.posting_buffer_cursor += 1;
-            values
+            self.buffered_values(slice, count, field.location, |location| {
+                slice.buffer.row_u32(location).to_vec()
+            })?
         } else {
             if field.ty != FieldType::U32 {
                 panic!("decode_u32 on a u16 row");
@@ -658,13 +668,8 @@ impl ReaderState {
     pub fn decode_u16(&mut self, count: usize, slice: &PostingByteSlice) -> Option<Vec<u16>> {
         let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
-            let buffer_size = slice.buffer_size();
-            if buffer_size > count {
-                return None;
-            }
-            let values = slice.buffer.row_u16(field.location).to_vec();
-            self.posting_buffer_cursor += 1;
-            values
+            let read = |location: usize| slice.buffer.row_u16(location).to_vec();
+            self.buffered_values(slice, count, field.location, read)?
         } else {
             if field.ty != FieldType::U16 {
                 panic!("decode_u16 on a u32 row");

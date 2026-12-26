@@ -921,15 +921,23 @@ impl<'a> PageTree<'a> {
         }
     }
 
+    fn splittable_rows(
+        &mut self,
+        key: u64,
+        source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
+    ) -> Result<Option<LeafRows>, PageTreeError> {
+        let rows = self.gather_rows(key, source)?;
+        Ok((rows.0.len() >= 2).then_some(rows))
+    }
+
     fn split(
         &mut self,
         key: u64,
         source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
     ) -> Result<(), PageTreeError> {
-        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
-        if vectors.len() < 2 {
+        let Some((vectors, ids, slacks)) = self.splittable_rows(key, source)? else {
             return Ok(());
-        }
+        };
         let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         let (groups_wanted, seed) = split_plan(&self.opts, vectors.len(), key);
         // The page keeps its centroid and becomes an interior node (I1), so one
@@ -1034,10 +1042,10 @@ impl<'a> PageTree<'a> {
         if parent_children.len() >= FANOUT {
             return Ok(());
         }
-        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
-        if vectors.len() < 2 {
+        let Some(rows) = self.splittable_rows(key, source)? else {
             return Ok(());
-        }
+        };
+        let (vectors, ids, slacks) = rows;
         let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         // The page keeps its key and moves to one half, so that half stays in its
         // region: pin the current centroid and find only the sibling's.

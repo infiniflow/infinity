@@ -443,14 +443,18 @@ impl<'a> Cursor<'a> {
     /// block whose bounds are not cached yet. `block_last()` and `block_max()`
     /// both read through here, so a cursor that was `seek`-ed can never answer
     /// with the bounds of the block it left.
+    fn refresh_block_stats(&mut self, id: u64) {
+        let (last, max_tf, pct) = self.stream.block_stats();
+        self.block_index = id;
+        self.block_last_doc = last;
+        self.block_stats_cache = (last, max_tf as f32, pct);
+    }
+
     #[inline(always)]
     fn block_bounds(&mut self) -> (u64, f32, u16) {
         let id = self.stream.block_id();
         if self.block_index != id {
-            let (last, max_tf, pct) = self.stream.block_stats();
-            self.block_index = id;
-            self.block_last_doc = last;
-            self.block_stats_cache = (last, max_tf as f32, pct);
+            self.refresh_block_stats(id);
         }
         self.block_stats_cache
     }
@@ -471,10 +475,7 @@ impl<'a> Cursor<'a> {
         let id = self.stream.block_id();
         if self.block_max_index != id {
             if self.block_index != id {
-                let (last, max_tf, pct) = self.stream.block_stats();
-                self.block_index = id;
-                self.block_last_doc = last;
-                self.block_stats_cache = (last, max_tf as f32, pct);
+                self.refresh_block_stats(id);
             }
             let (_, max_tf, pct) = self.block_stats_cache;
             self.block_max = self.bound_from(mode, max_tf, pct);

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
+	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
 )
 
 const hnswIndexName = "idx_hnsw"
@@ -156,16 +157,11 @@ type benchConfig struct {
 }
 
 func insertSyntheticRows(tbl *infinity.Table, rows, dim int) {
-	const batch = 1000
-	for start := 0; start < rows; start += batch {
-		end := min(start+batch, rows)
-		chunk := make([]map[string]interface{}, 0, end-start)
-		for i := start; i < end; i++ {
-			chunk = append(chunk, map[string]interface{}{"v": synthVec(i, dim)})
-		}
-		if _, err := tbl.Insert(chunk); err != nil {
-			log.Fatalf("insert batch %d: %v", start, err)
-		}
+	makeRow := func(i int) map[string]interface{} {
+		return map[string]interface{}{"v": synthVec(i, dim)}
+	}
+	if err := benchutil.InsertRows(tbl, rows, 1000, makeRow); err != nil {
+		log.Fatalf("insert: %v", err)
 	}
 }
 

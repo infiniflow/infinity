@@ -41,6 +41,24 @@ pub struct EmvbSearchOptions {
     pub threshold_final: f32,
 }
 
+/// Squared L2 distance used when training EMVB centroids and PQ codewords.
+pub fn squared_l2(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// Borrows each document's token vectors as a slice.
+pub fn borrowed_docs(docs: &[(u32, Vec<Vec<f32>>)]) -> Vec<(u32, &[Vec<f32>])> {
+    docs.iter()
+        .map(|(row, tokens)| (*row, tokens.as_slice()))
+        .collect()
+}
+
+fn rank_score_desc(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
+    b.0.partial_cmp(&a.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.1.cmp(&b.1))
+}
+
 impl EmvbSearchOptions {
     /// `PLAID_N_IVF_PROBE = 8`, `PLAID_CENTROID_SCORE_THRESHOLD = -0.1`,
     /// `PLAID_N_DOC_TO_SCORE_FACTOR = 100`, `PLAID_N_FULL_SCORES_FACTOR = 10`.
@@ -421,11 +439,10 @@ impl ResidualPqModel {
                     let mut best = 0usize;
                     let mut best_d = f32::INFINITY;
                     for c in 0..k {
-                        let d: f32 = self.centroids[base + c * sub_dim..base + (c + 1) * sub_dim]
-                            .iter()
-                            .zip(part)
-                            .map(|(a, b)| (a - b) * (a - b))
-                            .sum();
+                        let d = squared_l2(
+                            &self.centroids[base + c * sub_dim..base + (c + 1) * sub_dim],
+                            part,
+                        );
                         if d < best_d {
                             best_d = d;
                             best = c;
@@ -459,11 +476,10 @@ impl ResidualPqModel {
             let mut best = 0usize;
             let mut best_d = f32::INFINITY;
             for c in 0..self.k {
-                let d: f32 = self.centroids[base + c * self.sub_dim..base + (c + 1) * self.sub_dim]
-                    .iter()
-                    .zip(&x[lo..lo + self.sub_dim])
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum();
+                let d = squared_l2(
+                    &self.centroids[base + c * self.sub_dim..base + (c + 1) * self.sub_dim],
+                    &x[lo..lo + self.sub_dim],
+                );
                 if d < best_d {
                     best_d = d;
                     best = c;
@@ -885,11 +901,7 @@ impl EmvbView<'_> {
             .iter()
             .map(|&doc| (self.centroid_maxsim(doc as usize, doc_offsets, scores), doc))
             .collect();
-        stage2.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.cmp(&b.1))
-        });
+        stage2.sort_by(rank_score_desc);
         stage2.truncate(out_second_stage);
         stage2
     }
@@ -913,11 +925,7 @@ impl EmvbView<'_> {
                 )
             })
             .collect();
-        refined.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.cmp(&b.1))
-        });
+        refined.sort_by(rank_score_desc);
         refined.truncate(top_n);
         refined
             .into_iter()

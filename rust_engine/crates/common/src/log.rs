@@ -83,15 +83,9 @@ pub enum Level {
 impl Level {
     /// spdlog's spelling (`SPDLOG_LEVEL_NAME_*`), which is what the reference
     /// log prints for `%l`. `warning`, not `warn`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Level::Trace => "trace",
-            Level::Debug => "debug",
-            Level::Info => "info",
-            Level::Warning => "warning",
-            Level::Error => "error",
-            Level::Critical => "critical",
-        }
+    pub fn as_str(self) -> &'static str {
+        const NAMES: [&str; 6] = ["trace", "debug", "info", "warning", "error", "critical"];
+        NAMES[self as usize]
     }
 
     fn from_u8(value: u8) -> Level {

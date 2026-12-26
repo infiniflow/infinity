@@ -46,7 +46,7 @@ use roaring::RoaringBitmap;
 use std::path::Path;
 
 use crate::format::FormatError;
-use crate::secondary_segment::{decode_key, Key, KeyKind};
+use crate::secondary_segment::{decode_key_at, Key, KeyKind};
 
 /// `Bitmap::WriteAdv` (`roaring_bitmap.cppm:298`): `u32 count_`, `i32 size`,
 /// then the CRoaring portable image (`roaring::Roaring::write`).
@@ -354,9 +354,7 @@ impl LowCardReader {
     }
 
     fn fixed_key(&self, i: usize) -> Key {
-        let at = 4 + i * self.kind.key_width();
-        let width = self.kind.key_width();
-        decode_key(self.kind, &self.map[at..at + width])
+        decode_key_at(self.kind, &self.map, 4 + i * self.kind.key_width())
     }
 
     fn bytes_key(&self, i: usize) -> &[u8] {
@@ -386,12 +384,11 @@ impl LowCardReader {
         }
     }
 
-    /// First index whose key is `>= key`.
-    fn lower_bound(&self, key: &LowCardKey) -> usize {
+    fn bound(&self, key: &LowCardKey, advance: impl Fn(std::cmp::Ordering) -> bool) -> usize {
         let (mut lo, mut hi) = (0usize, self.count);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.compare_at(mid, key) == std::cmp::Ordering::Less {
+            if advance(self.compare_at(mid, key)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -400,18 +397,14 @@ impl LowCardReader {
         lo
     }
 
+    /// First index whose key is `>= key`.
+    fn lower_bound(&self, key: &LowCardKey) -> usize {
+        self.bound(key, |ord| ord == std::cmp::Ordering::Less)
+    }
+
     /// First index whose key is `> key`.
     fn upper_bound(&self, key: &LowCardKey) -> usize {
-        let (mut lo, mut hi) = (0usize, self.count);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.compare_at(mid, key) == std::cmp::Ordering::Greater {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        lo
+        self.bound(key, |ord| ord != std::cmp::Ordering::Greater)
     }
 
     /// The ascending unique keys (`GetUniqueKeysPtr`) of a `u64` chunk; `None`

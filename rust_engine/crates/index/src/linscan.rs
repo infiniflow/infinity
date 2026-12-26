@@ -74,20 +74,9 @@ impl LinScan {
             let Some(list) = self.inverted.get(index as usize) else {
                 continue;
             };
-            for posting in list {
-                *scores.entry(posting.doc_id).or_insert(0.0) += value * posting.val;
-            }
+            accumulate_postings(list, value, &mut scores);
         }
-        let mut hits: Vec<(u32, f32)> = scores
-            .into_iter()
-            .filter(|(_, score)| *score >= 0.0)
-            .collect();
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(top_k.min(self.row_num as usize));
-        (
-            hits.iter().map(|(id, _)| *id).collect(),
-            hits.iter().map(|(_, score)| *score).collect(),
-        )
+        rank_linscan_hits(scores, top_k, self.row_num)
     }
 
     /// C++: `SearchKnn(query, top_k, budget)` — candidates in posting order
@@ -120,23 +109,12 @@ impl LinScan {
                 continue;
             };
             used += list.len() as i64;
-            for posting in list {
-                *scores.entry(posting.doc_id).or_insert(0.0) += value * posting.val;
-            }
+            accumulate_postings(list, value, &mut scores);
         }
-        let mut hits: Vec<(u32, f32)> = scores
-            .into_iter()
-            .filter(|(_, score)| *score >= 0.0)
-            .collect();
         // `HeapResultHandler` keeps the best `top_k`; `EndWithoutSort` only
         // skips the final ordering, so select by score before truncating.
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(top_k.min(self.row_num as usize));
-        (
-            hits.iter().map(|(id, _)| *id).collect(),
-            hits.iter().map(|(_, score)| *score).collect(),
-            used,
-        )
+        let (ids, values) = rank_linscan_hits(scores, top_k, self.row_num);
+        (ids, values, used)
     }
 
     /// C++: `LinScan::Save`.
@@ -172,24 +150,39 @@ impl LinScan {
     }
 }
 
+fn accumulate_postings(list: &[Posting], value: f32, scores: &mut HashMap<u32, f32>) {
+    for posting in list {
+        *scores.entry(posting.doc_id).or_insert(0.0) += value * posting.val;
+    }
+}
+
+fn rank_linscan_hits(
+    scores: HashMap<u32, f32>,
+    top_k: usize,
+    row_num: u32,
+) -> (Vec<u32>, Vec<f32>) {
+    let mut hits: Vec<(u32, f32)> = scores
+        .into_iter()
+        .filter(|(_, score)| *score >= 0.0)
+        .collect();
+    common::utility::sort_desc_f32_then_id(&mut hits);
+    hits.truncate(top_k.min(row_num as usize));
+    (
+        hits.iter().map(|(id, _)| *id).collect(),
+        hits.iter().map(|(_, score)| *score).collect(),
+    )
+}
+
 fn read_linscan_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
     crate::plaid::read_u32_le_at(bytes, at, "LinScan: truncated")
 }
 
 fn read_linscan_u64(bytes: &[u8], at: &mut usize) -> Result<u64> {
-    let v = bytes
-        .get(*at..*at + 8)
-        .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
-    *at += 8;
-    Ok(u64::from_le_bytes(v.try_into().unwrap()))
+    crate::plaid::read_u64_le_at(bytes, at, "LinScan: truncated")
 }
 
 fn read_linscan_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
-    let v = bytes
-        .get(*at..*at + 4)
-        .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
-    *at += 4;
-    Ok(f32::from_le_bytes(v.try_into().unwrap()))
+    crate::plaid::read_f32_le_at(bytes, at, "LinScan: truncated")
 }
 
 fn read_linscan_list(bytes: &[u8], at: &mut usize, count: usize) -> Result<Vec<Posting>> {

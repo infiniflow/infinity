@@ -86,18 +86,16 @@ func dropNamedIndexes(tbl *infinity.Table, names []string) {
 }
 
 func main() {
-	hostFlag := flag.String("host", "127.0.0.1", "server host")
-	portFlag := flag.Int("port", 23817, "server port")
-	rowsFlag := flag.Int("rows", benchutil.EnvInt("SEC_ROWS", 100000), "number of rows")
+	flags := benchutil.DefineSecondaryFlags("SEC_ROWS", 100000)
 	pointsFlag := flag.Int("points", benchutil.EnvInt("SEC_POINTS", 200), "number of point queries")
 	rangesFlag := flag.Int("ranges", benchutil.EnvInt("SEC_RANGES", 100), "number of range queries")
 	flag.Parse()
 
-	rows := *rowsFlag
+	rows := *flags.Rows
 	points := *pointsFlag
 	ranges := *rangesFlag
 
-	conn, db := benchutil.ConnectOrFatal(*hostFlag, *portFlag, true)
+	conn, db := benchutil.ConnectOrFatal(*flags.Host, *flags.Port, true)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	_, err := db.DropTable("sec_bench", infinity.ConflictTypeIgnore)

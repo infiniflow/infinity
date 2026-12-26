@@ -113,6 +113,17 @@ fn hash_batch(hash: u64, filter: &Fuse8) -> [u32; 3] {
     ]
 }
 
+/// The three hash slots repeated round-robin, indexed by `found + n`.
+fn fuse_h012(hash: u64, filter: &Fuse8) -> [u32; 5] {
+    [
+        hash_index(0, hash, filter),
+        hash_index(1, hash, filter),
+        hash_index(2, hash, filter),
+        hash_index(0, hash, filter),
+        hash_index(1, hash, filter),
+    ]
+}
+
 fn mod3(x: u8) -> u8 {
     if x > 2 {
         x - 3
@@ -251,13 +262,7 @@ impl Fuse8 {
             let hash = reverse_order[i];
             let xor2 = fingerprint(hash);
             let found = reverse_h[i];
-            let h012 = [
-                hash_index(0, hash, filter),
-                hash_index(1, hash, filter),
-                hash_index(2, hash, filter),
-                hash_index(0, hash, filter),
-                hash_index(1, hash, filter),
-            ];
+            let h012 = fuse_h012(hash, filter);
             filter.fingerprints[h012[found as usize] as usize] = xor2
                 ^ filter.fingerprints[h012[found as usize + 1] as usize]
                 ^ filter.fingerprints[h012[found as usize + 2] as usize];
@@ -359,13 +364,7 @@ fn peel_fuse_stack(
         let index = alone[qsize] as usize;
         if (t2count[index] >> 2) == 1 {
             let hash = t2hash[index];
-            let h012 = [
-                hash_index(0, hash, filter),
-                hash_index(1, hash, filter),
-                hash_index(2, hash, filter),
-                hash_index(0, hash, filter),
-                hash_index(1, hash, filter),
-            ];
+            let h012 = fuse_h012(hash, filter);
             let found = t2count[index] & 3;
             reverse_h[stacksize] = found;
             reverse_order[stacksize] = hash;

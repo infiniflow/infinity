@@ -174,8 +174,7 @@ impl MergeKnn {
             slots.sort();
             self.results[q] = slots.into_iter().map(|e| (e.dist, e.row_id)).collect();
         }
-        self.result_size = Some(self.results[0].len().min(self.top_k));
-        self.begun = false;
+        self.finish_end();
     }
 
     /// C++: `EndWithoutSort` — materializes the heap order, which is enough
@@ -187,6 +186,10 @@ impl MergeKnn {
         for (q, heap) in self.heaps.iter_mut().enumerate() {
             self.results[q] = heap.drain().map(|e| (e.dist, e.row_id)).collect();
         }
+        self.finish_end();
+    }
+
+    fn finish_end(&mut self) {
         self.result_size = Some(self.results[0].len().min(self.top_k));
         self.begun = false;
     }

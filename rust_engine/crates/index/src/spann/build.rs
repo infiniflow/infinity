@@ -142,9 +142,7 @@ fn subtree_nodes(n: usize, max_partition_size: usize) -> usize {
 }
 
 fn workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    common::utility::available_parallelism()
 }
 
 impl Builder<'_> {

@@ -32,7 +32,8 @@
 use std::cell::Cell;
 
 use ::common::Result;
-use expression::{Expr, Value};
+use expression::Expr;
+use expression::Value;
 
 use super::{OperatorContext, OperatorStates, PhysicalOperator, PhysicalOperatorType};
 use crate::chunk::DataChunk;
@@ -146,18 +147,13 @@ impl PhysicalOperator for Sort {
         PhysicalOperatorType::Sort
     }
 
-    fn output_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     fn execute(
         &self,
         _ctx: &mut OperatorContext,
         states: &mut OperatorStates,
         id: usize,
     ) -> Result<bool> {
-        let prev_complete = states.prev_complete(id);
-        let input = states.take_prev(id);
+        let (prev_complete, input) = states.take_input_complete(id);
         let state = states.state_mut(id);
         let width = input
             .first()

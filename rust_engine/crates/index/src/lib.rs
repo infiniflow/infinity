@@ -120,9 +120,30 @@ macro_rules! ivf_candidates {
     () => {
         /// Top-k candidate row offsets.
         pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
-            self.candidates_filtered(query, k, nprobe, metric, None)
+            self.candidates_filtered($crate::IvfFilteredQuery {
+                query,
+                k,
+                nprobe,
+                metric,
+                allowed: None,
+            })
         }
     };
+}
+
+/// Arguments of an IVF candidate scan with an optional row-mask filter.
+#[derive(Clone, Copy)]
+pub struct IvfFilteredQuery<'a> {
+    /// Query vector.
+    pub query: &'a [f32],
+    /// Number of top candidates to keep.
+    pub k: usize,
+    /// Number of centroids to probe.
+    pub nprobe: usize,
+    /// Distance metric name.
+    pub metric: &'a str,
+    /// Optional row mask applied per candidate.
+    pub allowed: Option<&'a common::RowMask>,
 }
 
 pub mod bp;
@@ -673,6 +694,29 @@ impl SecondaryIndex {
     }
 }
 
+fn prune_secondary_map(map: &Map, keep: impl Fn(RowID) -> bool) -> (Map, usize, usize) {
+    let mut out = Map::new();
+    let mut removed = 0usize;
+    let mut bytes = 0usize;
+    for (key, ids) in map {
+        let before = ids.len();
+        let kept: Vec<RowID> = ids.iter().copied().filter(|id| keep(*id)).collect();
+        let gone = before - kept.len();
+        if gone == 0 {
+            out.insert(key.clone(), kept);
+            continue;
+        }
+        removed += gone;
+        if kept.is_empty() {
+            bytes += key.len() + 16 + 24 + before * std::mem::size_of::<RowID>();
+            continue;
+        }
+        bytes += gone * std::mem::size_of::<RowID>();
+        out.insert(key.clone(), kept);
+    }
+    (out, removed, bytes)
+}
+
 impl SecondaryIndex {
     /// Drops `row_id` from every key's posting list, in both maps.
     ///
@@ -681,39 +725,15 @@ impl SecondaryIndex {
     /// first batch). Keys left with no row ids are removed, so a key that only
     /// the undone rows mentioned stops matching.
     pub fn remove_row(&self, row_id: RowID) {
-        fn prune(map: &Map, row_id: RowID) -> (Map, usize, usize) {
-            let mut out: Map = Map::new();
-            let mut removed = 0usize;
-            let mut bytes = 0usize;
-            for (key, ids) in map {
-                let before = ids.len();
-                let kept: Vec<RowID> = ids.iter().copied().filter(|id| *id != row_id).collect();
-                removed += before - kept.len();
-                if kept.is_empty() {
-                    continue;
-                }
-                bytes += key.len() + 16 + 24 + kept.len() * std::mem::size_of::<RowID>();
-                out.insert(key.clone(), kept);
-            }
-            (out, removed, bytes)
-        }
         {
             let mut pending = self.pending.lock().unwrap();
-            let (next, removed, _) = prune(&pending, row_id);
+            let (next, removed, _) = prune_secondary_map(&pending, |id| id != row_id);
             *pending = next;
             self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
         }
         let mut published = self.published.write().unwrap();
-        let (next, removed, bytes) = prune(&published, row_id);
-        if removed > 0 {
-            let keys = next.len();
-            *published = Arc::new(next);
-            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
-            self.published_keys.store(keys, AtomicOrdering::Relaxed);
-            // `bytes` is approximate by design: recomputing it exactly here
-            // means walking the pending map too, which the quota does not need.
-            let _ = bytes;
-        }
+        let (next, removed, _) = prune_secondary_map(&published, |id| id != row_id);
+        self.store_published_prune(&mut published, next, removed);
     }
 
     /// Drops the row ids of `segment` whose offset is below `end_offset` from
@@ -724,36 +744,11 @@ impl SecondaryIndex {
     /// build's frozen row range covers `0..end_offset`, while rows appended
     /// to that segment afterwards must stay in the memory tail.
     pub fn remove_segment_prefix(&self, segment: u32, end_offset: u64) {
-        fn prune(map: &Map, segment: u32, end_offset: u64) -> (Map, usize, usize) {
-            let mut out = Map::new();
-            let mut removed = 0usize;
-            let mut bytes = 0usize;
-            for (key, ids) in map {
-                let before = ids.len();
-                let kept: Vec<RowID> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        let in_segment = (*id >> 32) == u64::from(segment);
-                        let offset = *id & 0xffff_ffff;
-                        !(in_segment && offset < end_offset)
-                    })
-                    .collect();
-                let gone = before - kept.len();
-                if gone == 0 {
-                    out.insert(key.clone(), kept);
-                    continue;
-                }
-                removed += gone;
-                if kept.is_empty() {
-                    bytes += key.len() + 16 + 24 + before * std::mem::size_of::<RowID>();
-                    continue;
-                }
-                bytes += gone * std::mem::size_of::<RowID>();
-                out.insert(key.clone(), kept);
-            }
-            (out, removed, bytes)
-        }
+        let keep = |id: RowID| {
+            let in_segment = (id >> 32) == u64::from(segment);
+            let offset = id & 0xffff_ffff;
+            !(in_segment && offset < end_offset)
+        };
         {
             let mut unindexed = self.unindexed.lock().unwrap();
             if let Some((lo, hi)) = unindexed.get(&u64::from(segment)).copied() {
@@ -765,7 +760,7 @@ impl SecondaryIndex {
             }
         }
         let mut pending = self.pending.lock().unwrap();
-        let (next, removed, bytes) = prune(&pending, segment, end_offset);
+        let (next, removed, bytes) = prune_secondary_map(&pending, keep);
         *pending = next;
         if removed > 0 {
             self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
@@ -781,19 +776,25 @@ impl SecondaryIndex {
         // `pending` before copying `published`, so releasing it in between
         // would let a fold restore the pruned entries without their row charge.
         let mut published = self.published.write().unwrap();
-        let (next, removed, bytes) = prune(&published, segment, end_offset);
-        if removed > 0 {
-            let keys = next.len();
-            *published = Arc::new(next);
-            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
-            self.published_keys.store(keys, AtomicOrdering::Relaxed);
-        }
+        let (next, removed, bytes) = prune_secondary_map(&published, keep);
+        self.store_published_prune(&mut published, next, removed);
         if bytes > 0 {
             let _ = self.bytes.try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
                 |current| Some(current.saturating_sub(bytes)),
             );
+        }
+    }
+}
+
+impl SecondaryIndex {
+    fn store_published_prune(&self, published: &mut Arc<Map>, next: Map, removed: usize) {
+        if removed > 0 {
+            let keys = next.len();
+            *published = Arc::new(next);
+            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
+            self.published_keys.store(keys, AtomicOrdering::Relaxed);
         }
     }
 }

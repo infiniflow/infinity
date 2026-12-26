@@ -313,7 +313,6 @@ impl PlaidQuantizer {
         }
         let dim = self.embedding_dim as usize;
         let packed_dim = self.packed_dim as usize;
-        let keys_per_byte = (8 / self.nbits) as usize;
         if centroid_ids.len() < n_embeddings
             || packed_residuals.len() < n_embeddings * packed_dim
             || output.len() < n_embeddings * dim
@@ -333,20 +332,7 @@ impl PlaidQuantizer {
             let packed = &packed_residuals[i * packed_dim..(i + 1) * packed_dim];
             let out = &mut output[i * dim..(i + 1) * dim];
             let centroid = &centroids_data[centroid_id * dim..(centroid_id + 1) * dim];
-            let mut residual_idx = 0usize;
-            for &byte_val in packed {
-                let reversed = self.byte_reversed_bits_map[byte_val as usize];
-                let indices = &self.bucket_weight_indices_lookup[reversed as usize * keys_per_byte
-                    ..reversed as usize * keys_per_byte + keys_per_byte];
-                for &bucket in indices {
-                    if residual_idx >= dim {
-                        break;
-                    }
-                    out[residual_idx] =
-                        centroid[residual_idx] + self.bucket_weights[bucket as usize];
-                    residual_idx += 1;
-                }
-            }
+            self.unpack_row_add_centroid(packed, centroid, out);
             let norm_sq: f32 = out.iter().map(|v| v * v).sum();
             let norm = norm_sq.sqrt();
             if norm > 1e-12 {
@@ -471,6 +457,13 @@ impl PlaidQuantizer {
     /// order, so the last bits of a score can differ.
     pub(crate) fn unpack_row_add_centroid(&self, packed: &[u8], centroid: &[f32], out: &mut [f32]) {
         let dim = self.embedding_dim as usize;
+        let weights: &[f32] = &self.bucket_weights;
+        self.for_each_residual(packed, dim, |idx, bucket| {
+            out[idx] = centroid[idx] + weights[bucket as usize];
+        });
+    }
+
+    fn for_each_residual(&self, packed: &[u8], dim: usize, mut each: impl FnMut(usize, u8)) {
         let keys_per_byte = (8 / self.nbits) as usize;
         let mut residual_idx = 0usize;
         for &byte_val in packed {
@@ -481,7 +474,7 @@ impl PlaidQuantizer {
                 if residual_idx >= dim {
                     break;
                 }
-                out[residual_idx] = centroid[residual_idx] + self.bucket_weights[bucket as usize];
+                each(residual_idx, bucket);
                 residual_idx += 1;
             }
         }
@@ -496,23 +489,12 @@ impl PlaidQuantizer {
     ) -> f32 {
         let dim = self.embedding_dim as usize;
         let packed_dim = self.packed_dim as usize;
-        let keys_per_byte = (8 / self.nbits) as usize;
         let n_buckets = self.n_buckets as usize;
         let packed = &packed_residuals[embedding_id * packed_dim..(embedding_id + 1) * packed_dim];
         let mut result = 0.0f32;
-        let mut residual_idx = 0usize;
-        for &byte_val in packed {
-            let reversed = self.byte_reversed_bits_map[byte_val as usize];
-            let indices = &self.bucket_weight_indices_lookup[reversed as usize * keys_per_byte
-                ..reversed as usize * keys_per_byte + keys_per_byte];
-            for &bucket in indices {
-                if residual_idx >= dim {
-                    break;
-                }
-                result += ip_table[residual_idx * n_buckets + bucket as usize];
-                residual_idx += 1;
-            }
-        }
+        self.for_each_residual(packed, dim, |residual_idx, bucket| {
+            result += ip_table[residual_idx * n_buckets + usize::from(bucket)];
+        });
         result
     }
 
@@ -657,19 +639,11 @@ impl PlaidQuantizer {
 }
 
 fn read_quantizer_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
-    let v = bytes
-        .get(*at..*at + 4)
-        .ok_or_else(|| Error::Invalid("PlaidQuantizer::Load: truncated".into()))?;
-    *at += 4;
-    Ok(u32::from_le_bytes(v.try_into().unwrap()))
+    super::read_u32_le_at(bytes, at, "PlaidQuantizer::Load: truncated")
 }
 
 fn read_quantizer_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
-    let v = bytes
-        .get(*at..*at + 4)
-        .ok_or_else(|| Error::Invalid("PlaidQuantizer::Load: truncated".into()))?;
-    *at += 4;
-    Ok(f32::from_le_bytes(v.try_into().unwrap()))
+    super::read_f32_le_at(bytes, at, "PlaidQuantizer::Load: truncated")
 }
 
 fn read_quantizer_header(

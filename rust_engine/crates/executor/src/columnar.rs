@@ -1244,6 +1244,16 @@ pub struct Batch {
     pub row_count: usize,
 }
 
+/// Materialises one row from a column-major slice.
+pub(crate) fn column_row(columns: &[ColumnData], row: usize) -> Vec<Value> {
+    columns.iter().map(|c| c.value_at(row)).collect()
+}
+
+/// Materialises every row of a column-major slice.
+pub(crate) fn column_rows(columns: &[ColumnData], row_count: usize) -> Vec<Vec<Value>> {
+    (0..row_count).map(|row| column_row(columns, row)).collect()
+}
+
 impl Batch {
     pub fn new(columns: Vec<String>, data: Vec<ColumnData>, row_count: usize) -> Self {
         Self {
@@ -1408,17 +1418,12 @@ impl Batch {
 
     /// Row `r`, materialised.
     pub fn row(&self, r: usize) -> Option<Vec<Value>> {
-        if r >= self.row_count {
-            return None;
-        }
-        Some(self.data.iter().map(|c| c.value_at(r)).collect())
+        (r < self.row_count).then(|| column_row(&self.data, r))
     }
 
     /// Every row, materialised.
     pub fn rows(&self) -> Vec<Vec<Value>> {
-        (0..self.row_count)
-            .map(|r| self.data.iter().map(|c| c.value_at(r)).collect())
-            .collect()
+        column_rows(&self.data, self.row_count)
     }
 
     /// The rows, materialised, as an iterator.

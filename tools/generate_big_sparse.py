@@ -12,18 +12,15 @@ def _sparse_values(indices, data, start, end, fmt):
     return ",".join(f"{indices[j]}:{fmt(data[j])}" for j in range(start, end))
 
 
-def _write_sparse_csv_rows(csv_file, indptr, indices, data, row_n):
-    for row_id in range(row_n):
+def _write_sparse_rows(out, indptr, indices, data, style):
+    for row_id in range(len(indptr) - 1):
         start, end = indptr[row_id], indptr[row_id + 1]
-        values = _sparse_values(indices, data, start, end, str)
-        csv_file.write(f'{row_id},"[{values}]"\n')
-
-
-def _write_sparse_import_rows(import_slt_file, indptr, indices, data, row_n):
-    for row_id in range(row_n):
-        start, end = indptr[row_id], indptr[row_id + 1]
-        values = _sparse_values(indices, data, start, end, sparse_format_float)
-        import_slt_file.write(f"{row_id} [{values}]\n")
+        if style == "csv":
+            values = _sparse_values(indices, data, start, end, str)
+            out.write(f'{row_id},"[{values}]"\n')
+        else:
+            values = _sparse_values(indices, data, start, end, sparse_format_float)
+            out.write(f"{row_id} [{values}]\n")
 
 
 def _write_sparse_insert_batches(
@@ -41,13 +38,6 @@ def _write_sparse_insert_batches(
                 insert_slt_file.write(",\n")
         insert_slt_file.write(";\n")
         insert_slt_file.write("\n")
-
-
-def _write_sparse_expected_rows(insert_slt_file, indptr, indices, data, row_n):
-    for i in range(row_n):
-        start, end = indptr[i], indptr[i + 1]
-        values = _sparse_values(indices, data, start, end, sparse_format_float)
-        insert_slt_file.write(f"{i} [{values}]\n")
 
 
 def _write_sparse_knn_queries(
@@ -134,8 +124,8 @@ def generate(generate_if_exists: bool, copy_dir: str):
         import_slt_file.write("query I\n")
         import_slt_file.write(f"SELECT * FROM {table_name};\n")
         import_slt_file.write("----\n")
-        _write_sparse_csv_rows(csv_file, indptr, indices, data, row_n)
-        _write_sparse_import_rows(import_slt_file, indptr, indices, data, row_n)
+        _write_sparse_rows(csv_file, indptr, indices, data, "csv")
+        _write_sparse_rows(import_slt_file, indptr, indices, data, "slt")
 
         import_slt_file.write("\n")
         import_slt_file.write("statement ok\n")
@@ -162,7 +152,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
         insert_slt_file.write("query I\n")
         insert_slt_file.write(f"SELECT * FROM {table_name};\n")
         insert_slt_file.write("----\n")
-        _write_sparse_expected_rows(insert_slt_file, indptr, indices, data, row_n)
+        _write_sparse_rows(insert_slt_file, indptr, indices, data, "slt")
 
     index_name = "bmp_index"
     topk = 3

@@ -1067,28 +1067,26 @@ impl PhraseDocIterator {
             terms,
             postings,
             cursors,
+            k1: K1,
+            b: B,
+            weight,
+            delta,
+            scored_doc: INVALID_DOC_ID,
+            score_cache: 0.0,
+            slop,
+            doc_lens,
             doc_id: INVALID_DOC_ID,
             doc_freq: 0,
             term_freq: 0.0,
             phrase_freq: 0.0,
-            slop,
-            doc_lens,
             n_docs,
             avg_len,
-            weight,
-            delta,
-            k1: K1,
-            b: B,
-            scored_doc: INVALID_DOC_ID,
-            score_cache: 0.0,
         }
     }
 
     /// `bm25_param_k1=<f>` / `bm25_param_b=<f>`: the per-query BM25 constants.
-    pub fn with_bm25(mut self, k1: f64, b: f64) -> Self {
-        self.k1 = k1;
-        self.b = b;
-        self
+    pub fn with_bm25(self, k1: f64, b: f64) -> Self {
+        Self { k1, b, ..self }
     }
 
     pub fn terms(&self) -> &[String] {

@@ -114,11 +114,8 @@ impl Pressure {
     }
 
     fn from_byte(value: u8) -> Self {
-        match value {
-            2 => Self::Critical,
-            1 => Self::High,
-            _ => Self::Ok,
-        }
+        const LEVELS: [Pressure; 3] = [Pressure::Ok, Pressure::High, Pressure::Critical];
+        LEVELS.get(value as usize).copied().unwrap_or(Pressure::Ok)
     }
 }
 

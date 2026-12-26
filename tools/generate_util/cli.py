@@ -1,5 +1,6 @@
 import argparse
 import os
+from contextlib import contextmanager
 
 
 def run_generate(generate):
@@ -44,3 +45,37 @@ def prepare_dirs_and_skip(
     os.makedirs(first_dir, exist_ok=True)
     os.makedirs(second_dir, exist_ok=True)
     return skip_if_exists(first_path, second_path, generate_if_exists)
+
+
+def prepare_named_case(
+    csv_dir: str,
+    slt_dir: str,
+    csv_name: str,
+    slt_name: str,
+    generate_if_exists: bool,
+):
+    """Prepare both fixture paths, or `None` when the outputs already exist."""
+    csv_path = csv_dir + csv_name
+    slt_path = slt_dir + slt_name
+    if prepare_dirs_and_skip(csv_dir, slt_dir, csv_path, slt_path, generate_if_exists):
+        return None
+    return csv_path, slt_path
+
+
+@contextmanager
+def open_named_case(
+    csv_dir: str,
+    slt_dir: str,
+    csv_name: str,
+    slt_name: str,
+    generate_if_exists: bool,
+    copy_dir: str,
+):
+    """Open both fixture outputs, or yield `None` when they already exist."""
+    paths = prepare_named_case(csv_dir, slt_dir, csv_name, slt_name, generate_if_exists)
+    if paths is None:
+        yield None
+        return
+    csv_path, slt_path = paths
+    with open(csv_path, "w") as csv_file, open(slt_path, "w") as slt_file:
+        yield csv_file, slt_file, copy_dir + csv_name

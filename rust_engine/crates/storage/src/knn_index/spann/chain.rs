@@ -463,8 +463,7 @@ impl ChunkChain {
         beam: Option<usize>,
         allowed: Option<&RowMask>,
     ) -> SearchSet {
-        let dims = self.dims();
-        if k == 0 || q.len() != dims || self.owners.is_empty() {
+        if self.owners.is_empty() || !index::spann::search::query_fits(q, k, self.dims()) {
             return SearchSet::new(1, 0);
         }
         let metric = self.metric();

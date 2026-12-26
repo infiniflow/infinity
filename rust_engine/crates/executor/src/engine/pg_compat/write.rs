@@ -727,7 +727,7 @@ fn constant(
     Ok(write_literal(scalars.cast_value(value, source, target)?))
 }
 
-fn write_literal(value: Value) -> Literal {
+pub(super) fn write_literal(value: Value) -> Literal {
     match value {
         Value::Null => Literal::Null,
         Value::Int(value) => Literal::Int(value),
@@ -755,10 +755,8 @@ fn native_type(column: &ResultColumn) -> Result<(LogicalType, &'static str), Que
 }
 
 fn unsupported(feature: &str) -> QueryError {
-    QueryError::new(
-        "0A000",
-        format!("unsupported PostgreSQL autocommit {feature}"),
-    )
+    let message = format!("unsupported PostgreSQL autocommit {feature}");
+    QueryError::new("0A000", message)
 }
 
 #[cfg(test)]

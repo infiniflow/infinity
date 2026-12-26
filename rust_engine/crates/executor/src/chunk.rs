@@ -150,10 +150,7 @@ impl DataChunk {
 
     /// Row `row` as an owned slice, in column order.
     pub fn row(&self, row: usize) -> Option<Vec<Value>> {
-        if row >= self.row_count {
-            return None;
-        }
-        Some(self.columns.iter().map(|c| c.value_at(row)).collect())
+        (row < self.row_count).then(|| crate::columnar::column_row(&self.columns, row))
     }
 
     /// Marks the chunk ready for consumption (C++ `DataBlock::Finalize`). The
@@ -174,9 +171,7 @@ impl DataChunk {
 
     /// Row-major view of the chunk.
     pub fn into_rows(self) -> Vec<Vec<Value>> {
-        (0..self.row_count)
-            .map(|r| self.columns.iter().map(|c| c.value_at(r)).collect())
-            .collect()
+        crate::columnar::column_rows(&self.columns, self.row_count)
     }
 
     pub(crate) fn into_rows_checked(self) -> Result<Vec<Vec<Value>>> {

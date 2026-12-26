@@ -4,22 +4,14 @@ authoritative generated Python codec. Run:
     cargo run -q -p server --bin emit-select-columns | python3 py_decode_columns.py
 """
 
-import os
 import sys
 
-REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-sys.path.append(
-    os.path.join(REPO, "python", "infinity_sdk", "infinity", "remote_thrift")
-)
-
-from infinity_thrift_rpc import ttypes
-from thrift.protocol import TBinaryProtocol
-from thrift.transport import TTransport
+from _thrift_decode import decode_buffer, ttypes
 
 
 def main():
     data = sys.stdin.buffer.read()
-    proto = TBinaryProtocol.TBinaryProtocol(TTransport.TMemoryBuffer(data))
+    proto = decode_buffer(data)
     _etype, size = proto.readListBegin()
     fields = []
     for _ in range(size):

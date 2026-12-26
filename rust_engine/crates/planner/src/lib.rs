@@ -174,30 +174,28 @@ pub enum LogicalPlan {
     },
 }
 
+macro_rules! single_input_match {
+    ($plan:expr) => {
+        match $plan {
+            Self::Filter { input, .. }
+            | Self::Projection { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::Sort { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Offset { input, .. } => Some(input),
+            _ => None,
+        }
+    };
+}
+
 impl LogicalPlan {
     /// The single child of a unary node (`Filter`, `Projection`, ...).
     pub fn single_input(&self) -> Option<&LogicalPlan> {
-        match self {
-            Self::Filter { input, .. }
-            | Self::Projection { input, .. }
-            | Self::Aggregate { input, .. }
-            | Self::Sort { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Offset { input, .. } => Some(input),
-            _ => None,
-        }
+        single_input_match!(self)
     }
 
     pub fn single_input_mut(&mut self) -> Option<&mut LogicalPlan> {
-        match self {
-            Self::Filter { input, .. }
-            | Self::Projection { input, .. }
-            | Self::Aggregate { input, .. }
-            | Self::Sort { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Offset { input, .. } => Some(input),
-            _ => None,
-        }
+        single_input_match!(self)
     }
 }
 
@@ -689,6 +687,17 @@ fn compile_predicate_expr_in(pred: &Predicate, scope: &ColumnScope<'_>) -> Resul
     }
 }
 
+fn compile_in_predicate(
+    a: &ExprAst,
+    vals: &[ExprAst],
+    neg: bool,
+    mut compile: impl FnMut(&ExprAst) -> Result<Expr>,
+) -> Result<Expr> {
+    let ca = compile(a)?;
+    let compiled: Vec<Expr> = vals.iter().map(compile).collect::<Result<Vec<_>>>()?;
+    Ok(Expr::In(Box::new(ca), compiled, neg))
+}
+
 fn compile_predicate_leaf(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> {
     Ok(match pred {
         Predicate::Cmp(l, op, r) => {
@@ -703,15 +712,31 @@ fn compile_predicate_leaf(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<E
             Expr::Like(Box::new(ca), Box::new(cp), *esc, *neg)
         }
         Predicate::In(a, vals, neg) => {
-            let ca = compile_expr_in(a, scope)?;
-            let compiled: Vec<Expr> = vals
-                .iter()
-                .map(|v| compile_expr_in(v, scope))
-                .collect::<Result<Vec<_>>>()?;
-            Expr::In(Box::new(ca), compiled, *neg)
+            compile_in_predicate(a, vals, *neg, |e| compile_expr_in(e, scope))?
         }
         _ => return Err(Error::Invalid("unexpected predicate".into())),
     })
+}
+
+fn agg_texts(args: &[ExprAst], star: bool) -> Vec<String> {
+    if star {
+        Vec::new()
+    } else {
+        args.iter().map(key_text).collect()
+    }
+}
+
+fn agg_names(func: AggFunc, texts: &[String], distinct: bool) -> (String, String) {
+    (agg_label(func, texts), agg_key(func, texts, distinct))
+}
+
+fn column_arg_names(args: &[ExprAst]) -> Vec<String> {
+    args.iter()
+        .filter_map(|a| match a {
+            ExprAst::Column(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn agg_label(func: AggFunc, args: &[String]) -> String {
@@ -883,13 +908,8 @@ impl AggGather<'_> {
         distinct: bool,
         star: bool,
     ) -> Result<()> {
-        let texts: Vec<String> = if star {
-            Vec::new()
-        } else {
-            args.iter().map(key_text).collect()
-        };
-        let label = agg_label(func, &texts);
-        let key = agg_key(func, &texts, distinct);
+        let texts = agg_texts(args, star);
+        let (label, key) = agg_names(func, &texts, distinct);
         if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) {
             // A computed argument was projected as a trailing column by the
             // caller, so it resolves through `pre_pos`; a plain one is a
@@ -921,15 +941,8 @@ impl AggGather<'_> {
 
     fn gather_func(&mut self, name: &str, args: &[ExprAst]) -> Result<()> {
         if let Some(f) = AggFunc::from_name(name) {
-            let arg_vec: Vec<String> = args
-                .iter()
-                .filter_map(|a| match a {
-                    ExprAst::Column(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .collect();
-            let label = agg_label(f, &arg_vec);
-            let key = agg_key(f, &arg_vec, false);
+            let arg_vec = column_arg_names(args);
+            let (label, key) = agg_names(f, &arg_vec, false);
             if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) {
                 let idxs: Vec<usize> = arg_vec
                     .iter()
@@ -992,12 +1005,7 @@ fn compile_agg_predicate_leaf(
             Expr::Like(Box::new(ca), Box::new(cb), *esc, *neg)
         }
         Predicate::In(a, vals, neg) => {
-            let ca = compile_agg_expr(a, agg_index, group_by)?;
-            let compiled: Vec<Expr> = vals
-                .iter()
-                .map(|v| compile_agg_expr(v, agg_index, group_by))
-                .collect::<Result<Vec<_>>>()?;
-            Expr::In(Box::new(ca), compiled, *neg)
+            compile_in_predicate(a, vals, *neg, |e| compile_agg_expr(e, agg_index, group_by))?
         }
         _ => return Err(Error::Invalid("unexpected predicate".into())),
     })
@@ -1042,13 +1050,8 @@ fn compile_agg_node_expr(
     // An aggregate that is part of a larger expression
     // (`SUM(DISTINCT c1) + 1`) resolves through the same registry key
     // `gather_agg` recorded, so it keeps its DISTINCT flag.
-    let texts: Vec<String> = if star {
-        Vec::new()
-    } else {
-        args.iter().map(key_text).collect()
-    };
-    let label = agg_label(func, &texts);
-    let key = agg_key(func, &texts, distinct);
+    let texts = agg_texts(args, star);
+    let (label, key) = agg_names(func, &texts, distinct);
     let idx = *agg_index
         .get(&key)
         .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
@@ -1062,15 +1065,8 @@ fn compile_agg_func_expr(
     group_by: &[String],
 ) -> Result<Expr> {
     if let Some(f) = AggFunc::from_name(name) {
-        let arg_vec: Vec<String> = args
-            .iter()
-            .filter_map(|a| match a {
-                ExprAst::Column(c) => Some(c.clone()),
-                _ => None,
-            })
-            .collect();
-        let label = agg_label(f, &arg_vec);
-        let key = agg_key(f, &arg_vec, false);
+        let arg_vec = column_arg_names(args);
+        let (label, key) = agg_names(f, &arg_vec, false);
         let idx = *agg_index
             .get(&key)
             .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;

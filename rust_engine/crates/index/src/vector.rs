@@ -61,6 +61,18 @@ pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
     crate::simd::l2_sq(a, b)
 }
 
+/// Replaces each non-empty centroid with the mean of its member sums.
+pub fn set_centroid_means(centroids: &mut [Vec<f32>], sums: &[Vec<f64>], counts: &[usize]) {
+    for (c, centroid) in centroids.iter_mut().enumerate() {
+        if counts[c] > 0 {
+            *centroid = sums[c]
+                .iter()
+                .map(|s| (*s / counts[c] as f64) as f32)
+                .collect();
+        }
+    }
+}
+
 /// Inner product `⟨a, b⟩`.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()

@@ -40,6 +40,12 @@ pub struct RowIdT {
 
 impl RowIdT {
     pub fn new(segment_id: u32, segment_offset: u32) -> Self {
+        Self::from((segment_id, segment_offset))
+    }
+}
+
+impl From<(u32, u32)> for RowIdT {
+    fn from((segment_id, segment_offset): (u32, u32)) -> Self {
         Self {
             segment_id,
             segment_offset,

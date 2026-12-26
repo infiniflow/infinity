@@ -444,17 +444,16 @@ impl Json {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
     }
-    fn get_u32(&self, key: &str, default: u32) -> u32 {
-        self.get(key)
-            .and_then(Json::as_f64)
-            .map(|v| v as u32)
-            .unwrap_or(default)
+    fn number(&self, key: &str) -> Option<f64> {
+        self.get(key).and_then(Json::as_f64)
     }
+
+    fn get_u32(&self, key: &str, default: u32) -> u32 {
+        self.number(key).map(|v| v as u32).unwrap_or(default)
+    }
+
     fn get_u64(&self, key: &str, default: u64) -> u64 {
-        self.get(key)
-            .and_then(Json::as_f64)
-            .map(|v| v as u64)
-            .unwrap_or(default)
+        self.number(key).map(|v| v as u64).unwrap_or(default)
     }
     fn as_object(&self) -> Option<&[(String, Json)]> {
         match self {

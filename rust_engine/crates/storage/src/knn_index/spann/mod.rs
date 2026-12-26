@@ -63,7 +63,7 @@ use index::vector::Metric;
 mod chain;
 mod writer;
 pub use chain::{ChainMeta, ChunkChain, Coverage};
-pub use writer::{write, write_dirty, write_dirty_to, write_keys, write_range, write_to};
+pub use writer::{write, write_dirty_to, write_keys, write_range, write_to};
 
 /// The chunk's signature: the name, a NUL pad (the field is eight bytes wide so
 /// the offsets that follow are the ones `docs/SPANN_FORMAT.md` tabulates) and the
@@ -1037,7 +1037,7 @@ impl FileIndex {
         allowed: Option<&RowMask>,
     ) -> SearchSet {
         let dims = self.dims();
-        if k == 0 || q.len() != dims {
+        if !search::query_fits(q, k, dims) {
             return SearchSet::new(1, 0);
         }
         let chunk = self.chunk();

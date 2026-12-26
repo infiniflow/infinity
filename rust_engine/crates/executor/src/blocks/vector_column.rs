@@ -90,12 +90,8 @@ struct SourceBlock {
 }
 
 impl index::source::VectorSource for VectorColumn {
-    fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    fn id(&self, index: usize) -> u64 {
-        self.ids[index]
+    fn ids(&self) -> &[u64] {
+        &self.ids
     }
 
     fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {

@@ -125,9 +125,7 @@ impl BmpSegmentReader {
     pub fn open(path: &Path) -> Result<Self, FormatError> {
         // The chunk store owns the bytes: a persistence profile may hold this
         // file only as an object part.
-        let map = crate::chunk_store::chunk_store()
-            .open(path)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+        let map = crate::format::open_mapped_file(path)?;
         if map.len() < HEADER_LEN || &map[..8] != MAGIC {
             return Err(FormatError::BadMagic(0));
         }

@@ -63,18 +63,13 @@ impl PhysicalOperator for Top {
         PhysicalOperatorType::Top
     }
 
-    fn output_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     fn execute(
         &self,
         _ctx: &mut OperatorContext,
         states: &mut OperatorStates,
         id: usize,
     ) -> Result<bool> {
-        let prev_complete = states.prev_complete(id);
-        let input = states.take_prev(id);
+        let (prev_complete, input) = states.take_input_complete(id);
         let hits: usize = input.iter().map(DataChunk::row_count).sum();
         let width = input
             .first()

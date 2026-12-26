@@ -210,8 +210,8 @@ impl TermIds {
 
     fn len(&self) -> usize {
         match self {
-            Self::U16(v) => v.len(),
-            Self::U32(v) => v.len(),
+            Self::U16(values) => values.len(),
+            Self::U32(values) => values.len(),
         }
     }
 
@@ -990,7 +990,7 @@ impl BmpAlg {
         topk: usize,
         options: BmpSearchOptions,
     ) -> Vec<(usize, f32)> {
-        self.search_impl(query, topk, options, |_| true, false)
+        self.search_knn_filtered(query, topk, options, None)
     }
 
     /// C++: `BMPAlgBase::SearchKnn` with the reference's per-document filter
@@ -1223,9 +1223,7 @@ fn prepare_search_query(query: &[(u32, f32)], options: BmpSearchOptions) -> Vec<
 }
 
 fn collect_search_results(best: BinaryHeap<std::cmp::Reverse<OrdF32>>) -> Vec<(usize, f32)> {
-    let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    out
+    common::utility::sorted_ranked_heap(best)
 }
 
 /// Orders candidate blocks by descending upper bound (ties by ascending block
@@ -1284,6 +1282,11 @@ fn push_topk(
 /// (`result_handler.cppm:33`): `a < b || (a == b && i > j)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OrdF32(f32, usize);
+impl common::utility::RankedScore for OrdF32 {
+    fn into_ranked(self) -> (usize, f32) {
+        (self.1, self.0)
+    }
+}
 impl Eq for OrdF32 {}
 impl PartialOrd for OrdF32 {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {

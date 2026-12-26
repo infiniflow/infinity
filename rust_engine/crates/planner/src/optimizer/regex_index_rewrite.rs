@@ -111,12 +111,7 @@ fn try_rewrite(expr: &Expr, catalog: &RegexIndexCatalog) -> Option<Expr> {
         .collect();
     // The pattern itself stays, verifying every candidate the grams admit.
     conjuncts.push(expr.clone());
-    let mut iter = conjuncts.into_iter();
-    let mut acc = iter.next().unwrap();
-    for next in iter {
-        acc = Expr::And(Box::new(acc), Box::new(next));
-    }
-    Some(acc)
+    Some(crate::index_scan::and_exprs(conjuncts).unwrap())
 }
 
 fn rewrite_node(expr: &Expr, catalog: &RegexIndexCatalog) -> Expr {

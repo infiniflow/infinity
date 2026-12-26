@@ -398,9 +398,7 @@ func (p *ConnectionPool) releaseLocked(pooledConn *PooledConnection) *InfinityCo
 
 // isClosed checks if the pool is closed
 func (p *ConnectionPool) isClosed() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.closed
+	return p.Stats().Closed
 }
 
 // Close closes all connections in the pool
@@ -463,14 +461,10 @@ func (p *ConnectionPool) Stats() PoolStats {
 
 // Size returns the current number of connections in the pool
 func (p *ConnectionPool) Size() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.createdCount
+	return p.Stats().TotalConnections
 }
 
 // Available returns the number of available connections in the pool
 func (p *ConnectionPool) Available() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.available)
+	return p.Stats().AvailableConnections
 }

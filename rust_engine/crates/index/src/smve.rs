@@ -265,10 +265,7 @@ impl SmveIndex {
     /// C++: `SMVEIndexInMem::BuildFromColumn` — the sparse code of each
     /// document is its average-pooled SMVE transform.
     pub fn build_from_column(&mut self, docs: &[(u32, Vec<Vec<f32>>)]) -> Result<usize> {
-        let refs: Vec<(u32, &[Vec<f32>])> = docs
-            .iter()
-            .map(|(row, tokens)| (*row, tokens.as_slice()))
-            .collect();
+        let refs = crate::emvb::borrowed_docs(docs);
         self.build_from_column_refs(&refs)
     }
 
@@ -346,22 +343,7 @@ impl SmveIndex {
 
     /// One row of `BuildFromColumn` (also the incremental insert path).
     pub fn add_document(&mut self, row_id: u32, tokens: &[Vec<f32>]) -> Result<()> {
-        let flat: Vec<f32> = tokens.iter().flatten().copied().collect();
-        let smve = smve_transform(
-            &flat,
-            tokens.len(),
-            self.embedding_dim as usize,
-            &self.projection_matrix,
-            self.width as usize,
-            self.topk as usize,
-            false,
-        )?;
-        let entries: Vec<(u32, f32)> = smve
-            .indices
-            .into_iter()
-            .zip(smve.values)
-            .filter(|(_, v)| *v != 0.0)
-            .collect();
+        let entries = self.encode_tokens(tokens)?;
         self.bmp.add_doc(&entries);
         self.docs.push((row_id, entries));
         self.labels.push(row_id);

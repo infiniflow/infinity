@@ -639,13 +639,8 @@ impl Engine {
         for id in tail.row_ids() {
             let id = id as usize;
             let admitted = q.allowed.is_none_or(|allowed| allowed.contains(id as u64));
-            if admitted
-                && !tail_answered.contains(&id)
-                && !candidates.contains(&id)
-                && uncovered_seen.insert(id)
-            {
-                materialization::reserve_elements::<usize>(1).ok()?;
-                uncovered.push(id);
+            if admitted {
+                push_uncovered_row(id, tail_answered, candidates, uncovered_seen, uncovered)?;
             }
         }
         Some(())
@@ -667,13 +662,8 @@ impl Engine {
         materialization::reserve_elements::<usize>(ranges.len().saturating_mul(64)).ok()?;
         for id in self.live_row_ids_in_ranges(q.table, ranges) {
             let admitted = q.allowed.is_none_or(|allowed| allowed.contains(id as u64));
-            if admitted
-                && !handled.contains(&id)
-                && !candidates.contains(&id)
-                && uncovered_seen.insert(id)
-            {
-                materialization::reserve_elements::<usize>(1).ok()?;
-                uncovered.push(id);
+            if admitted {
+                push_uncovered_row(id, handled, candidates, uncovered_seen, uncovered)?;
             }
         }
         Some(())
@@ -963,17 +953,7 @@ impl Engine {
         {
             return Answered(None);
         }
-        let raw: Vec<(usize, f32)> = match q.allowed {
-            Some(allowed) => {
-                seg.index
-                    .search_index_filtered(q.query, seg_k, search_option, &|node| {
-                        seg.labels
-                            .get(node)
-                            .is_some_and(|label| allowed.contains(u64::from(*label)))
-                    })
-            }
-            None => seg.index.search_index(q.query, seg_k, search_option),
-        };
+        let raw = hnsw_segment_search(seg, q, seg_k, search_option);
         let candidates: HashSet<usize> = raw
             .iter()
             .map(|&(node, _)| seg.labels[node] as usize)
@@ -1023,17 +1003,7 @@ impl Engine {
             // The filter is pushed into the traversal (`hnsw_alg.cppm:133-148`):
             // a vertex the mask rejects is still walked through and only kept
             // out of the result heap, so the graph stays connected.
-            let raw: Vec<(usize, f32)> = match q.allowed {
-                Some(allowed) => {
-                    seg.index
-                        .search_index_filtered(q.query, seg_k, search_option, &|node| {
-                            seg.labels
-                                .get(node)
-                                .is_some_and(|label| allowed.contains(u64::from(*label)))
-                        })
-                }
-                None => seg.index.search_index(q.query, seg_k, search_option),
-            };
+            let raw = hnsw_segment_search(seg, q, seg_k, search_option);
             let hits: Vec<(f32, u64)> = raw
                 .into_iter()
                 .map(|(node, dist)| (dist, seg.labels[node] as u64))
@@ -1487,13 +1457,7 @@ impl PhysicalKnnScan<'_> {
         }
         if scored.len() > self.topn {
             let use_sim = self.is_sparse || self.is_tensor || self.is_knn_min_heap();
-            let better = |a: &(usize, f64, f64), b: &(usize, f64, f64)| -> std::cmp::Ordering {
-                let (x, y) = if use_sim { (b.1, a.1) } else { (a.2, b.2) };
-                x.partial_cmp(&y)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
-            };
-            scored.select_nth_unstable_by(self.topn - 1, better);
+            scored.select_nth_unstable_by(self.topn - 1, |a, b| better_order(a, b, use_sim));
             scored.truncate(self.topn);
         }
         scored
@@ -1535,12 +1499,6 @@ impl PhysicalKnnScan<'_> {
             }
         };
         // `a` sorts before `b` when `a` is the better answer.
-        let better = |a: &(usize, f64, f64), b: &(usize, f64, f64)| -> std::cmp::Ordering {
-            let (x, y) = if use_sim { (b.1, a.1) } else { (a.2, b.2) };
-            x.partial_cmp(&y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        };
         let mut scored: Vec<(usize, f64, f64)> = if self.threshold.is_some() {
             state
                 .scored
@@ -1552,12 +1510,51 @@ impl PhysicalKnnScan<'_> {
         };
         if scored.len() > self.topn {
             // Partition so the first `topn` are the best ones (unordered).
-            scored.select_nth_unstable_by(self.topn - 1, better);
+            scored.select_nth_unstable_by(self.topn - 1, |a, b| better_order(a, b, use_sim));
             scored.truncate(self.topn);
         }
-        scored.sort_by(better);
+        scored.sort_by(|a, b| better_order(a, b, use_sim));
         KnnScanOperatorState { scored, use_sim }
     }
+}
+
+fn push_uncovered_row(
+    id: usize,
+    handled: &HashSet<usize>,
+    candidates: &HashSet<usize>,
+    uncovered_seen: &mut HashSet<usize>,
+    uncovered: &mut Vec<usize>,
+) -> Option<()> {
+    if !handled.contains(&id) && !candidates.contains(&id) && uncovered_seen.insert(id) {
+        materialization::reserve_elements::<usize>(1).ok()?;
+        uncovered.push(id);
+    }
+    Some(())
+}
+
+fn hnsw_segment_search(
+    seg: &crate::blocks::LoadedVectorIndex,
+    q: &KnnCandidateScan<'_>,
+    seg_k: usize,
+    search_option: index::hnsw_handler::KnnSearchOption,
+) -> Vec<(usize, f32)> {
+    match q.allowed {
+        Some(allowed) => seg
+            .index
+            .search_index_filtered(q.query, seg_k, search_option, &|node| {
+                seg.labels
+                    .get(node)
+                    .is_some_and(|label| allowed.contains(u64::from(*label)))
+            }),
+        None => seg.index.search_index(q.query, seg_k, search_option),
+    }
+}
+
+fn better_order(a: &(usize, f64, f64), b: &(usize, f64, f64), use_sim: bool) -> std::cmp::Ordering {
+    let (x, y) = if use_sim { (b.1, a.1) } else { (a.2, b.2) };
+    x.partial_cmp(&y)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.0.cmp(&b.0))
 }
 
 #[cfg(test)]

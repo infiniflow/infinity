@@ -425,11 +425,16 @@ fn read_hnsw_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
     })
 }
 
+fn read_u32_pair(r: &mut Reader<'_>) -> Result<(u32, u32)> {
+    Ok((r.u32()?, r.u32()?))
+}
+
 fn read_emvb_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let (residual_pq_subspace_num, residual_pq_subspace_bits) = read_u32_pair(r)?;
     Ok(IndexDef::Emvb {
         base,
-        residual_pq_subspace_num: r.u32()?,
-        residual_pq_subspace_bits: r.u32()?,
+        residual_pq_subspace_num,
+        residual_pq_subspace_bits,
     })
 }
 
@@ -443,11 +448,8 @@ fn read_plaid_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
 }
 
 fn read_smve_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
-    Ok(IndexDef::Smve {
-        base,
-        width: r.u32()?,
-        topk: r.u32()?,
-    })
+    let (width, topk) = read_u32_pair(r)?;
+    Ok(IndexDef::Smve { base, width, topk })
 }
 
 fn read_ivf_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {

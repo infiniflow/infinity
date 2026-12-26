@@ -34,27 +34,34 @@ use parser::CmpOp;
 
 use crate::columnar::{Batch, ColumnData};
 
-/// The mask `expr` produces over `batch`, or `None` when this module does not
-/// evaluate that shape.
-///
-/// `column` maps a schema position to the index of the batch column carrying it.
-pub(crate) fn predicate_mask(
-    expr: &Expr,
-    batch: &Batch,
-    column: &dyn Fn(usize) -> Option<usize>,
-) -> Option<Vec<Option<bool>>> {
-    evaluate_mask(expr, batch, column, false)
+macro_rules! mask_entry {
+    ($(#[$meta:meta])* $name:ident, $allow_literal_like:expr) => {
+        $(#[$meta])*
+        pub(crate) fn $name(
+            expr: &Expr,
+            batch: &Batch,
+            column: &dyn Fn(usize) -> Option<usize>,
+        ) -> Option<Vec<Option<bool>>> {
+            evaluate_mask(expr, batch, column, $allow_literal_like)
+        }
+    };
 }
 
-/// Keep LIKE masks confined to SELECT scans: allowing them in vector search
-/// can replace exact scoring with approximate index search and change top-k.
-pub(crate) fn select_predicate_mask(
-    expr: &Expr,
-    batch: &Batch,
-    column: &dyn Fn(usize) -> Option<usize>,
-) -> Option<Vec<Option<bool>>> {
-    evaluate_mask(expr, batch, column, true)
-}
+mask_entry!(
+    /// The mask `expr` produces over `batch`, or `None` when this module does not
+    /// evaluate that shape.
+    ///
+    /// `column` maps a schema position to the index of the batch column carrying it.
+    predicate_mask,
+    false
+);
+
+mask_entry!(
+    /// Keep LIKE masks confined to SELECT scans: allowing them in vector search
+    /// can replace exact scoring with approximate index search and change top-k.
+    select_predicate_mask,
+    true
+);
 
 fn evaluate_mask(
     expr: &Expr,

@@ -11,18 +11,18 @@ fn tables() -> Vec<(String, Vec<String>)> {
 fn binds_a_select_with_where_and_limit() {
     let binder = QueryBinder::new();
     let bound = binder
-        .bind_select(
-            &[SelectItem::Column("id".into())],
-            &tables(),
-            None,
-            Some(&Predicate::simple("id", CmpOp::Ge, Literal::Int(1))),
-            &[],
-            None,
-            &[],
-            Some(10),
-            None,
-            false,
-        )
+        .bind_select(&SelectBindRequest {
+            items: &[SelectItem::Column("id".into())],
+            tables: &tables(),
+            join: None,
+            where_pred: Some(&Predicate::simple("id", CmpOp::Ge, Literal::Int(1))),
+            group_by: &[],
+            having: None,
+            order_by: &[],
+            limit: Some(10),
+            offset: None,
+            distinct: false,
+        })
         .unwrap();
     assert_eq!(bound.output_names, vec!["id".to_string()]);
     // `bound_select_statement_impl.cpp:840-860` puts LIMIT below the final
@@ -88,18 +88,18 @@ fn binds_qualified_columns_through_the_bind_context() {
     // `t1.name`: the flat tuple is (t1.id, t1.name, t2.id, t2.other), so the
     // scan of `t1` keeps `name`.
     let bound = binder
-        .bind_select(
-            &[SelectItem::Column("t1.name".into())],
-            &tables,
-            Some(&join),
-            None,
-            &[],
-            None,
-            &[],
-            None,
-            None,
-            false,
-        )
+        .bind_select(&SelectBindRequest {
+            items: &[SelectItem::Column("t1.name".into())],
+            tables: &tables,
+            join: Some(&join),
+            where_pred: None,
+            group_by: &[],
+            having: None,
+            order_by: &[],
+            limit: None,
+            offset: None,
+            distinct: false,
+        })
         .unwrap();
     assert_eq!(bound.output_names, vec!["name".to_string()]);
     // The join key keeps `t1.id`; `t1.name` binds at flat position 1, and
@@ -117,18 +117,18 @@ fn binds_qualified_columns_through_the_bind_context() {
 
     // A qualified column in WHERE binds the same way.
     let bound = binder
-        .bind_select(
-            &[SelectItem::Star],
-            &tables,
-            Some(&join),
-            Some(&Predicate::simple("t2.other", CmpOp::Eq, Literal::Int(1))),
-            &[],
-            None,
-            &[],
-            None,
-            None,
-            false,
-        )
+        .bind_select(&SelectBindRequest {
+            items: &[SelectItem::Star],
+            tables: &tables,
+            join: Some(&join),
+            where_pred: Some(&Predicate::simple("t2.other", CmpOp::Eq, Literal::Int(1))),
+            group_by: &[],
+            having: None,
+            order_by: &[],
+            limit: None,
+            offset: None,
+            distinct: false,
+        })
         .unwrap();
     assert_eq!(
         scan_columns(&bound.plan, "t2").as_deref(),
@@ -139,18 +139,18 @@ fn binds_qualified_columns_through_the_bind_context() {
 
     // `id` exists in both tables: unqualified is ambiguous.
     let err = binder
-        .bind_select(
-            &[SelectItem::Column("id".into())],
-            &tables,
-            Some(&join),
-            None,
-            &[],
-            None,
-            &[],
-            None,
-            None,
-            false,
-        )
+        .bind_select(&SelectBindRequest {
+            items: &[SelectItem::Column("id".into())],
+            tables: &tables,
+            join: Some(&join),
+            where_pred: None,
+            group_by: &[],
+            having: None,
+            order_by: &[],
+            limit: None,
+            offset: None,
+            distinct: false,
+        })
         .unwrap_err();
     assert!(
         err.to_string().contains("Ambiguous column table_name: id"),
@@ -159,18 +159,18 @@ fn binds_qualified_columns_through_the_bind_context() {
 
     // Qualifying it resolves.
     assert!(binder
-        .bind_select(
-            &[SelectItem::Column("t2.id".into())],
-            &tables,
-            Some(&join),
-            None,
-            &[],
-            None,
-            &[],
-            None,
-            None,
-            false,
-        )
+        .bind_select(&SelectBindRequest {
+            items: &[SelectItem::Column("t2.id".into())],
+            tables: &tables,
+            join: Some(&join),
+            where_pred: None,
+            group_by: &[],
+            having: None,
+            order_by: &[],
+            limit: None,
+            offset: None,
+            distinct: false,
+        })
         .is_ok());
 }
 

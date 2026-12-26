@@ -638,14 +638,14 @@ impl FilterExpressionPushDownHelper {
             FilterCompareType::Equal => json_equal_term(func_name, path, type_tag, value),
             FilterCompareType::Greater => {
                 *compare_type = FilterCompareType::GreaterEqual;
-                json_greater_term(func_name, path, type_tag, value, compare_type)
+                json_bound_term(func_name, path, type_tag, value, compare_type, true)
             }
             FilterCompareType::GreaterEqual | FilterCompareType::LessEqual => {
                 Self::json_value_term(func_name, path, type_tag, value).unwrap_or_default()
             }
             FilterCompareType::Less => {
                 *compare_type = FilterCompareType::LessEqual;
-                json_less_term(func_name, path, type_tag, value, compare_type)
+                json_bound_term(func_name, path, type_tag, value, compare_type, false)
             }
             _ => String::new(),
         }
@@ -727,26 +727,6 @@ fn json_bound_term(
         _ => String::new(),
     };
     term
-}
-
-fn json_greater_term(
-    func_name: &str,
-    path: &str,
-    type_tag: &str,
-    value: &Value,
-    compare_type: &mut FilterCompareType,
-) -> String {
-    json_bound_term(func_name, path, type_tag, value, compare_type, true)
-}
-
-fn json_less_term(
-    func_name: &str,
-    path: &str,
-    type_tag: &str,
-    value: &Value,
-    compare_type: &mut FilterCompareType,
-) -> String {
-    json_bound_term(func_name, path, type_tag, value, compare_type, false)
 }
 
 fn rewrite_compare(value: &mut Value, compare_type: &mut FilterCompareType, greater: bool) {
@@ -1366,6 +1346,59 @@ pub struct IndexFilterEvaluatorFulltext {
     pub optimized: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DocCombine {
+    And,
+    Or,
+}
+
+fn combine_doc_lists(
+    combine: DocCombine,
+    minimum_should_match: usize,
+    children: &[FulltextQuery],
+    query_set: &mut impl FnMut(&FulltextQuery) -> Result<BTreeSet<u32>>,
+    reserve: &impl Fn(usize) -> Result<()>,
+) -> Result<Vec<u32>> {
+    match combine {
+        DocCombine::And => {
+            let mut acc: Option<BTreeSet<u32>> = None;
+            for child in children {
+                let set = query_set(child)?;
+                acc = Some(match acc {
+                    None => set,
+                    Some(prev) => {
+                        reserve_fulltext_rows(reserve, prev.len().min(set.len()))?;
+                        prev.intersection(&set).copied().collect()
+                    }
+                });
+            }
+            let intersection = acc.unwrap_or_default();
+            reserve(intersection.len().saturating_mul(size_of::<u32>()))?;
+            Ok(intersection.into_iter().collect())
+        }
+        DocCombine::Or => {
+            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for child in children {
+                for doc in query_set(child)? {
+                    if let Some(count) = counts.get_mut(&doc) {
+                        *count += 1;
+                    } else {
+                        reserve_fulltext_rows(reserve, 1)?;
+                        counts.insert(doc, 1);
+                    }
+                }
+            }
+            let minimum = minimum_should_match.min(children.len()).max(1);
+            reserve(counts.len().saturating_mul(size_of::<u32>()))?;
+            Ok(counts
+                .into_iter()
+                .filter(|(_, n)| *n >= minimum)
+                .map(|(doc, _)| doc)
+                .collect())
+        }
+    }
+}
+
 impl IndexFilterEvaluatorFulltext {
     pub fn new(src_expr: Expr, query_tree: FulltextQuery) -> Self {
         let column = first_fulltext_column(&src_expr).unwrap_or(0);
@@ -1431,10 +1464,10 @@ impl IndexFilterEvaluatorFulltext {
         let docs: Vec<u32> = match query {
             FulltextQuery::Term(_) => unreachable!("single terms use the streaming path"),
             FulltextQuery::And(children) => {
-                self.and_query_docs(children, index, row_count, reserve)?
+                self.query_docs(children, index, row_count, reserve, DocCombine::And)?
             }
             FulltextQuery::Or(children) => {
-                self.or_query_docs(children, index, row_count, reserve)?
+                self.query_docs(children, index, row_count, reserve, DocCombine::Or)?
             }
         };
         // Providers with an infallible postings method can latch a budget
@@ -1469,54 +1502,23 @@ impl IndexFilterEvaluatorFulltext {
         Ok((0..row_count).filter(|row| mask.is_true(*row)).collect())
     }
 
-    fn and_query_docs(
+    fn query_docs(
         &self,
         children: &[FulltextQuery],
         index: &dyn FulltextIndex,
         row_count: u32,
         reserve: &impl Fn(usize) -> Result<()>,
+        combine: DocCombine,
     ) -> Result<Vec<u32>> {
-        let mut acc: Option<BTreeSet<u32>> = None;
-        for child in children {
-            let set = self.query_doc_set(child, index, row_count, reserve)?;
-            acc = Some(match acc {
-                None => set,
-                Some(prev) => {
-                    reserve_fulltext_rows(reserve, prev.len().min(set.len()))?;
-                    prev.intersection(&set).copied().collect()
-                }
-            });
-        }
-        let intersection = acc.unwrap_or_default();
-        reserve(intersection.len().saturating_mul(size_of::<u32>()))?;
-        Ok(intersection.into_iter().collect())
-    }
-
-    fn or_query_docs(
-        &self,
-        children: &[FulltextQuery],
-        index: &dyn FulltextIndex,
-        row_count: u32,
-        reserve: &impl Fn(usize) -> Result<()>,
-    ) -> Result<Vec<u32>> {
-        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-        for child in children {
-            for doc in self.query_doc_set(child, index, row_count, reserve)? {
-                if let Some(count) = counts.get_mut(&doc) {
-                    *count += 1;
-                } else {
-                    reserve_fulltext_rows(reserve, 1)?;
-                    counts.insert(doc, 1);
-                }
-            }
-        }
-        let minimum = self.minimum_should_match.min(children.len()).max(1);
-        reserve(counts.len().saturating_mul(size_of::<u32>()))?;
-        Ok(counts
-            .into_iter()
-            .filter(|(_, n)| *n >= minimum)
-            .map(|(doc, _)| doc)
-            .collect())
+        let mut query_set =
+            |child: &FulltextQuery| self.query_doc_set(child, index, row_count, reserve);
+        combine_doc_lists(
+            combine,
+            self.minimum_should_match,
+            children,
+            &mut query_set,
+            reserve,
+        )
     }
 
     /// Flat unions and intersections can stream postings into sparse bitmaps.
@@ -2382,7 +2384,7 @@ pub struct IndexScanFilterExpressionPushDownResult {
     pub index_filter_evaluator: IndexFilterEvaluator,
 }
 
-fn and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
+pub(crate) fn and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
     match exprs.len() {
         0 => None,
         1 => exprs.pop(),
@@ -3598,6 +3600,22 @@ fn rough_for_compare(expr: &Expr, catalog: &IndexCatalog) -> FastRoughFilterEval
     rough_for_unwound(&unwound, catalog)
 }
 
+fn min_max_range(unwound: &UnwindCast) -> FastRoughFilterEvaluator {
+    use FastRoughFilterEvaluator::*;
+    CombineAnd(
+        Box::new(MinMaxFilter {
+            column_id: unwound.column_id,
+            value: unwound.value.clone(),
+            compare_type: FilterCompareType::LessEqual,
+        }),
+        Box::new(MinMaxFilter {
+            column_id: unwound.column_id,
+            value: unwound.value.clone(),
+            compare_type: FilterCompareType::GreaterEqual,
+        }),
+    )
+}
+
 fn rough_for_unwound(unwound: &UnwindCast, catalog: &IndexCatalog) -> FastRoughFilterEvaluator {
     use FastRoughFilterEvaluator::*;
     match unwound.compare_type {
@@ -3612,35 +3630,13 @@ fn rough_for_unwound(unwound: &UnwindCast, catalog: &IndexCatalog) -> FastRoughF
                     column_id: unwound.column_id,
                     value: unwound.value.clone(),
                 },
-                k if k.is_float() => CombineAnd(
-                    Box::new(MinMaxFilter {
-                        column_id: unwound.column_id,
-                        value: unwound.value.clone(),
-                        compare_type: FilterCompareType::LessEqual,
-                    }),
-                    Box::new(MinMaxFilter {
-                        column_id: unwound.column_id,
-                        value: unwound.value.clone(),
-                        compare_type: FilterCompareType::GreaterEqual,
-                    }),
-                ),
+                k if k.is_float() => min_max_range(unwound),
                 _ => CombineAnd(
                     Box::new(ProbabilisticDataFilter {
                         column_id: unwound.column_id,
                         value: unwound.value.clone(),
                     }),
-                    Box::new(CombineAnd(
-                        Box::new(MinMaxFilter {
-                            column_id: unwound.column_id,
-                            value: unwound.value.clone(),
-                            compare_type: FilterCompareType::LessEqual,
-                        }),
-                        Box::new(MinMaxFilter {
-                            column_id: unwound.column_id,
-                            value: unwound.value.clone(),
-                            compare_type: FilterCompareType::GreaterEqual,
-                        }),
-                    )),
+                    Box::new(min_max_range(unwound)),
                 ),
             }
         }

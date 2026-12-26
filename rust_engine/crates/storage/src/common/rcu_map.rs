@@ -22,7 +22,7 @@
 //! snapshots are kept until `check_gc` to protect concurrent readers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> u64 {
@@ -37,6 +37,25 @@ fn now_ms() -> u64 {
 struct MapValue<V> {
     value: V,
     used_time: u64,
+}
+
+/// State a multimap delete needs while retiring removed values.
+type RetireState<'a, K, V> = (
+    Arc<BTreeMap<K, Vec<MapValue<V>>>>,
+    MutexGuard<'a, Vec<MapValue<V>>>,
+    MutexGuard<'a, BTreeSet<(K, u64)>>,
+);
+
+fn collect_value_pairs<'a, K, V>(
+    entries: impl Iterator<Item = (&'a K, &'a MapValue<V>)>,
+) -> Vec<(K, V)>
+where
+    K: Clone + 'a,
+    V: Clone + 'a,
+{
+    entries
+        .map(|(key, value)| (key.clone(), value.value.clone()))
+        .collect()
 }
 
 /// C++: `RcuMultiMap::DeletedMap` (kept for GC bookkeeping).
@@ -174,15 +193,20 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
         deleted.push(map_value);
     }
 
+    fn retire_state(&self) -> RetireState<'_, K, V> {
+        let snapshot = self.read_map.read().unwrap().clone();
+        let deleted = self.deleted_values.lock().unwrap();
+        let deleted_entries = self.deleted_entries.lock().unwrap();
+        (snapshot, deleted, deleted_entries)
+    }
+
     /// C++: `Delete(key)` — only the dirty map is mutated.
     pub fn delete(&self, key: &K) {
         let mut dirty = self.dirty_map.lock().unwrap();
         let Some(values) = dirty.remove(key) else {
             return;
         };
-        let snapshot = self.read_map.read().unwrap().clone();
-        let mut deleted = self.deleted_values.lock().unwrap();
-        let mut deleted_entries = self.deleted_entries.lock().unwrap();
+        let (snapshot, mut deleted, mut deleted_entries) = self.retire_state();
         for map_value in values {
             Self::retire_value(
                 key,
@@ -200,10 +224,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
         let Some(values) = dirty.get_mut(key) else {
             return;
         };
-        let snapshot = self.read_map.read().unwrap().clone();
-        let mut deleted = self.deleted_values.lock().unwrap();
-        let mut deleted_entries = self.deleted_entries.lock().unwrap();
-        let mut removed = Vec::new();
+        let (snapshot, mut deleted, mut deleted_entries) = self.retire_state();
         values.retain(|map_value| {
             if map_value.value != *value {
                 return true;
@@ -212,12 +233,11 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
                 key,
                 map_value.clone(),
                 &snapshot,
-                &mut removed,
+                &mut deleted,
                 &mut deleted_entries,
             );
             false
         });
-        deleted.extend(removed);
         if values.is_empty() {
             dirty.remove(key);
         }
@@ -257,14 +277,13 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
     pub fn get_all_key_value_pairs(&self) -> Vec<(K, V)> {
         let dirty = self.dirty_map.lock().unwrap();
         let read = self.read_map.read().unwrap().clone();
-        let mut pairs = Vec::new();
-        for (key, values) in dirty.iter() {
-            pairs.extend(values.iter().map(|v| (key.clone(), v.value.clone())));
-        }
-        for (key, values) in read.iter() {
-            pairs.extend(values.iter().map(|v| (key.clone(), v.value.clone())));
-        }
-        pairs
+        let dirty_pairs = dirty
+            .iter()
+            .flat_map(|(key, values)| values.iter().map(move |value| (key, value)));
+        let read_pairs = read
+            .iter()
+            .flat_map(|(key, values)| values.iter().map(move |value| (key, value)));
+        collect_value_pairs(dirty_pairs.chain(read_pairs))
     }
 
     /// C++: `GetMergedMultiMap`.
@@ -479,14 +498,9 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMap<K, V> {
     /// C++: `GetAllKeyValuePairs`.
     pub fn get_all_key_value_pairs(&self) -> Vec<(K, V)> {
         let dirty = self.dirty_map.lock().unwrap();
+        let mut pairs = collect_value_pairs(dirty.iter());
         let read = self.read_map.read().unwrap().clone();
-        let mut pairs = Vec::new();
-        for (key, value) in dirty.iter() {
-            pairs.push((key.clone(), value.value.clone()));
-        }
-        for (key, value) in read.iter() {
-            pairs.push((key.clone(), value.value.clone()));
-        }
+        pairs.extend(collect_value_pairs(read.iter()));
         pairs
     }
 

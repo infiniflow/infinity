@@ -923,6 +923,21 @@ pub struct IndexDefValue {
     pub index_id: Option<u64>,
 }
 
+macro_rules! index_with_int_options {
+    ($(#[$meta:meta])* $name:ident, $kind:expr, $($field:ident => $key:literal),+ $(,)?) => {
+        $(#[$meta])*
+        pub fn $name(
+            index_name: &str,
+            table_name: &str,
+            column: &str,
+            $($field: i64),+
+        ) -> Self {
+            Self::base($kind, index_name, table_name, column)
+                .with_int_options(&[$(($key, $field)),+])
+        }
+    };
+}
+
 impl IndexDefValue {
     pub fn new(base: IndexBaseValue) -> Self {
         Self {
@@ -949,6 +964,13 @@ impl IndexDefValue {
 
     fn with_int(self, key: &str, value: i64) -> Self {
         self.with(key, Json::Int(value))
+    }
+
+    fn with_int_options(mut self, options: &[(&str, i64)]) -> Self {
+        for &(key, value) in options {
+            self = self.with_int(key, value);
+        }
+        self
     }
 
     /// `IndexHnsw::Serialize()` (`index_hnsw_impl.cpp:278-290`).
@@ -1124,25 +1146,21 @@ impl IndexDefValue {
         Self::base(index_type::IVF, index_name, table_name, column).with("ivf_option", option)
     }
 
-    /// `IndexBMP::Serialize()` (`index_bmp_impl.cpp:118-123`).
-    pub fn bmp(
-        index_name: &str,
-        table_name: &str,
-        column: &str,
-        block_size: i64,
-        compress_type: i64,
-    ) -> Self {
-        Self::base(index_type::BMP, index_name, table_name, column)
-            .with_int("block_size", block_size)
-            .with_int("compress_type", compress_type)
-    }
+    index_with_int_options!(
+        /// `IndexBMP::Serialize()` (`index_bmp_impl.cpp:118-123`).
+        bmp,
+        index_type::BMP,
+        block_size => "block_size",
+        compress_type => "compress_type",
+    );
 
-    /// `IndexSMVE::Serialize()` (`index_smve_impl.cpp:99-104`).
-    pub fn smve(index_name: &str, table_name: &str, column: &str, width: i64, topk: i64) -> Self {
-        Self::base(index_type::SMVE, index_name, table_name, column)
-            .with_int("width", width)
-            .with_int("topk", topk)
-    }
+    index_with_int_options!(
+        /// `IndexSMVE::Serialize()` (`index_smve_impl.cpp:99-104`).
+        smve,
+        index_type::SMVE,
+        width => "width",
+        topk => "topk",
+    );
 
     /// `IndexPLAID::Serialize()` (`index_plaid_impl.cpp:133-139`).
     pub fn plaid(
@@ -1159,18 +1177,13 @@ impl IndexDefValue {
             .with("colbertsar_mode", Json::Bool(colbertsar_mode))
     }
 
-    /// `IndexEMVB::Serialize()` (`index_emvb_impl.cpp:128-133`).
-    pub fn emvb(
-        index_name: &str,
-        table_name: &str,
-        column: &str,
-        pq_subspace_num: i64,
-        pq_subspace_bits: i64,
-    ) -> Self {
-        Self::base(index_type::EMVB, index_name, table_name, column)
-            .with_int("pq_subspace_num", pq_subspace_num)
-            .with_int("pq_subspace_bits", pq_subspace_bits)
-    }
+    index_with_int_options!(
+        /// `IndexEMVB::Serialize()` (`index_emvb_impl.cpp:128-133`).
+        emvb,
+        index_type::EMVB,
+        pq_subspace_num => "pq_subspace_num",
+        pq_subspace_bits => "pq_subspace_bits",
+    );
 
     /// `IndexDiskAnn::Serialize()` (`index_diskann_impl.cpp:142-151`).
     #[allow(clippy::too_many_arguments)]

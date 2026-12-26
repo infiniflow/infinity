@@ -485,9 +485,7 @@ impl ChunkStore for PersistentChunkStore {
 
 impl std::fmt::Debug for PersistentChunkStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PersistentChunkStore")
-            .field("root", &self.root)
-            .finish_non_exhaustive()
+        write!(f, "PersistentChunkStore {{ root: {:?} }}", self.root)
     }
 }
 

@@ -203,10 +203,7 @@ impl HugeIntT {
     }
 
     pub fn from_i128(value: i128) -> Self {
-        Self {
-            upper: (value >> 64) as i64,
-            lower: value as i64,
-        }
+        Self::new((value >> 64) as i64, value as i64)
     }
 }
 

@@ -338,6 +338,14 @@ impl Default for BindContext {
     }
 }
 
+macro_rules! table_like_binding {
+    ($name:ident, $kind:expr) => {
+        pub fn $name(&mut self, name: &str, table_index: usize, column_names: Vec<String>) {
+            self.add_table_like_binding($kind, name, table_index, column_names);
+        }
+    };
+}
+
 impl BindContext {
     /// C++ `BindContext::Make(parent)`.
     pub fn make(parent: Option<Rc<BindContext>>) -> Self {
@@ -597,14 +605,7 @@ impl BindContext {
         self.add_table_entry(name, table_index);
     }
 
-    pub fn add_subquery_binding(
-        &mut self,
-        name: &str,
-        table_index: usize,
-        column_names: Vec<String>,
-    ) {
-        self.add_table_like_binding(BindingType::Subquery, name, table_index, column_names);
-    }
+    table_like_binding!(add_subquery_binding, BindingType::Subquery);
 
     pub fn add_cte_binding(&mut self, name: &str, table_index: usize, column_names: Vec<String>) {
         self.add_table_like_binding(BindingType::Cte, name, table_index, column_names);
@@ -618,14 +619,7 @@ impl BindContext {
         self.add_binding(binding);
     }
 
-    pub fn add_table_binding(
-        &mut self,
-        table_name: &str,
-        table_index: usize,
-        column_names: Vec<String>,
-    ) {
-        self.add_table_like_binding(BindingType::Table, table_name, table_index, column_names);
-    }
+    table_like_binding!(add_table_binding, BindingType::Table);
 
     fn add_table_entry(&mut self, name: &str, table_index: usize) {
         self.table_names.push(name.to_string());

@@ -45,6 +45,18 @@ fn lane8(chunk: &[f32; LANES]) -> f32x8 {
     f32x8::from_array(*chunk)
 }
 
+type LaneHalves<'a> = (&'a [[f32; 16]], &'a [[f32; 16]], &'a [f32], &'a [f32]);
+
+/// Splits two equal-prefix slices into 16-lane blocks and their tails.
+#[inline(always)]
+fn lane_halves<'a>(a: &'a [f32], b: &'a [f32]) -> LaneHalves<'a> {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (av16, at16) = a.as_chunks::<16>();
+    let (bv16, bt16) = b.as_chunks::<16>();
+    (av16, bv16, at16, bt16)
+}
+
 /// Calls `op16` for each 16-lane block, then `op8` for the next 8 lanes,
 /// then `op` for the tail, reducing each stage into one scalar in order.
 #[inline(always)]
@@ -56,10 +68,7 @@ fn fold_lanes(
     mut op8: impl FnMut(f32x8, f32x8) -> f32x8,
     mut op: impl FnMut(f32, f32) -> f32,
 ) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
+    let (av16, bv16, at16, bt16) = lane_halves(a, b);
     let mut acc16 = identity;
     for (x, y) in av16.iter().zip(bv16) {
         acc16 = op16(acc16, f32x16::from_array(*x), f32x16::from_array(*y));
@@ -190,10 +199,7 @@ pub fn ip_x4(rows: [&[f32]; 4], b: &[f32]) -> [f32; 4] {
 /// carries three accumulators through the same loop).
 #[inline]
 fn triple_dot(a: &[f32], b: &[f32]) -> [(f32, f32, f32); 2] {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
+    let (av16, bv16, at16, bt16) = lane_halves(a, b);
     let (mut dot16, mut na16, mut nb16) =
         (f32x16::splat(0.0), f32x16::splat(0.0), f32x16::splat(0.0));
     for (xc, yc) in av16.iter().zip(bv16) {

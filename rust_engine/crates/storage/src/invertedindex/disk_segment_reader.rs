@@ -69,11 +69,10 @@ use crate::mapped::MappedFile;
 use crate::format::FormatError;
 use crate::invertedindex::format::position_list::decode_position_list;
 use crate::invertedindex::format::{
-    build_fst, decode_dic_meta_at, decode_u32_block_all, dic_fst, encode_column_lengths,
-    encode_dic, encode_term_meta_region_with_offsets, fst_get, fulltext_chunk_file,
-    DocListFormatOption, FstStream, SkipListFormat, SkipListReader, TermMeta, TermMetaFlags,
-    TermPostings, FULLTEXT_DICT_SUFFIX, FULLTEXT_LENGTH_SUFFIX, FULLTEXT_POSTING_SUFFIX,
-    POSTING_MINI_BLOCK,
+    decode_dic_meta_at, decode_u32_block_all, dic_fst, encode_column_lengths, encode_term_dic,
+    fst_get, fulltext_chunk_file, DocListFormatOption, FstStream, SkipListFormat, SkipListReader,
+    TermMeta, TermMetaFlags, TermPostings, FULLTEXT_DICT_SUFFIX, FULLTEXT_LENGTH_SUFFIX,
+    FULLTEXT_POSTING_SUFFIX, POSTING_MINI_BLOCK,
 };
 use crate::invertedindex::index_merger::{decode_doc_block, PostingWriter};
 
@@ -582,10 +581,7 @@ pub async fn write_segment_index_streaming_with_live(
         .await?;
     }
 
-    let (meta_region, offsets) = encode_term_meta_region_with_offsets(&metas, flags);
-    let entries: Vec<(Vec<u8>, u64)> = terms.into_iter().zip(offsets).collect();
-    let fst = build_fst(&entries);
-    let dic = encode_dic(&meta_region, &fst);
+    let dic = encode_term_dic(&metas, flags, terms);
 
     // Every file goes through the chunk store, dedicated (`try_compose = false`
     // like the reference's full-text writer): a persistence profile publishes it
@@ -869,14 +865,24 @@ impl SegmentIndexReader {
         })
     }
 
-    /// Decodes one term's posting list into `(row id, term frequency)` pairs,
-    /// ascending by row id, with `base_row_id` added back.
-    pub fn postings(&self, term: &str) -> Result<Vec<(u64, u32)>, FormatError> {
+    fn decoded_term_postings(
+        &self,
+        term: &str,
+    ) -> Result<Option<(TermMeta, TermPostings)>, FormatError> {
         let Some(meta) = self.lookup(term)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let slice = self.posting_slice_of(&meta)?;
         let (framed, _) = TermPostings::decode(slice)?;
+        Ok(Some((meta, framed)))
+    }
+
+    /// Decodes one term's posting list into `(row id, term frequency)` pairs,
+    /// ascending by row id, with `base_row_id` added back.
+    pub fn postings(&self, term: &str) -> Result<Vec<(u64, u32)>, FormatError> {
+        let Some((meta, framed)) = self.decoded_term_postings(term)? else {
+            return Ok(Vec::new());
+        };
         let df = meta.doc_freq as usize;
         let mut docs: Vec<u32> = Vec::with_capacity(df);
         let mut tfs: Vec<u32> = Vec::with_capacity(df);
@@ -912,11 +918,9 @@ impl SegmentIndexReader {
         if !DocListFormatOption::new(self.flags.option_flag()).has_doc_payload {
             return Ok(Vec::new());
         }
-        let Some(meta) = self.lookup(term)? else {
+        let Some((meta, framed)) = self.decoded_term_postings(term)? else {
             return Ok(Vec::new());
         };
-        let slice = self.posting_slice_of(&meta)?;
-        let (framed, _) = TermPostings::decode(slice)?;
         let mut off = 0usize;
         let mut left = meta.doc_freq as usize;
         let mut out = Vec::with_capacity(left);

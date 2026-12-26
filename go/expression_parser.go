@@ -2268,25 +2268,13 @@ func parseMapConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*thr
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		// Sparse integer array
 		expr.LiteralType = thriftapi.LiteralType_SparseIntegerArray
-		indices := make([]int64, 0, rv.Len())
-		values := make([]int64, 0, rv.Len())
-		iter := rv.MapRange()
-		for iter.Next() {
-			indices = append(indices, iter.Key().Int())
-			values = append(values, iter.Value().Int())
-		}
+		indices, values := mapIntKeys(rv, reflect.Value.Int)
 		expr.I64ArrayIdx = indices
 		expr.I64ArrayValue = values
 	case reflect.Float32, reflect.Float64:
 		// Sparse double array
 		expr.LiteralType = thriftapi.LiteralType_SparseDoubleArray
-		indices := make([]int64, 0, rv.Len())
-		values := make([]float64, 0, rv.Len())
-		iter := rv.MapRange()
-		for iter.Next() {
-			indices = append(indices, iter.Key().Int())
-			values = append(values, iter.Value().Float())
-		}
+		indices, values := mapIntKeys(rv, reflect.Value.Float)
 		expr.I64ArrayIdx = indices
 		expr.F64ArrayValue = values
 	default:
@@ -2294,4 +2282,15 @@ func parseMapConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*thr
 	}
 
 	return expr, nil
+}
+
+func mapIntKeys[T int64 | float64](rv reflect.Value, convert func(reflect.Value) T) ([]int64, []T) {
+	indices := make([]int64, 0, rv.Len())
+	values := make([]T, 0, rv.Len())
+	iter := rv.MapRange()
+	for iter.Next() {
+		indices = append(indices, iter.Key().Int())
+		values = append(values, convert(iter.Value()))
+	}
+	return indices, values
 }

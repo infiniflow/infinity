@@ -235,14 +235,51 @@ fn create_table_bloom_cmd(
     }
 }
 
+fn parse_single_select(sql: &str, message: &str) -> Result<Option<Statement>> {
+    let Some(stmt) = parse(sql)?.into_iter().next() else {
+        return Ok(None);
+    };
+    if !matches!(stmt, Statement::Select { .. }) {
+        return Err(Error::Invalid(message.into()));
+    }
+    Ok(Some(stmt))
+}
+
+struct ColumnSpecArrays {
+    names: Vec<String>,
+    defaults: Vec<Option<String>>,
+    not_nulls: Vec<bool>,
+    types: Vec<String>,
+    comments: Vec<Option<String>>,
+}
+
+fn column_spec_arrays(
+    columns: &[ColumnDef],
+    default_text: impl Fn(&ColumnDef, &Literal) -> String,
+) -> ColumnSpecArrays {
+    ColumnSpecArrays {
+        names: columns.iter().map(|c| c.name.clone()).collect(),
+        defaults: columns
+            .iter()
+            .map(|c| c.default.as_ref().map(|l| default_text(c, l)))
+            .collect(),
+        not_nulls: columns.iter().map(|c| c.not_null).collect(),
+        types: columns.iter().map(|c| c.type_text.clone()).collect(),
+        comments: columns.iter().map(|c| c.comment.clone()).collect(),
+    }
+}
+
+fn row_matches(row: &[Value], pred: &Option<Expr>) -> bool {
+    match pred {
+        Some(e) => e.eval_predicate(row),
+        None => true,
+    }
+}
+
 fn matching_delete_seqs(rows: Vec<(usize, Vec<Value>)>, pred: &Option<Expr>) -> Vec<usize> {
     let mut to_del = Vec::new();
     for (seq, row) in rows {
-        let matches = match pred {
-            Some(e) => e.eval_predicate(&row),
-            None => true,
-        };
-        if matches {
+        if row_matches(&row, pred) {
             to_del.push(seq);
         }
     }
@@ -426,14 +463,9 @@ impl Engine {
     /// * the result cache and the conflict retry loop - skipped: a read cannot
     ///   conflict, and a cache miss runs the same `run_select`.
     pub(crate) async fn derived_table(&self, sql: &str) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-        let Some(stmt) = parse(sql)?.into_iter().next() else {
+        let Some(stmt) = parse_single_select(sql, "a derived table must be a SELECT")? else {
             return Ok((Vec::new(), Vec::new()));
         };
-        // The caller's prefix check already restricts this to SELECT; keep the
-        // guard so a future caller cannot hand a DML statement to a read path.
-        if !matches!(stmt, Statement::Select { .. }) {
-            return Err(Error::Invalid("a derived table must be a SELECT".into()));
-        }
         let qualified = self.qualify_tables(&stmt);
         // A derived table is an inner query: `total_hits_count` belongs to the
         // outermost SELECT, so its LIMIT keeps its early stop.
@@ -453,12 +485,9 @@ impl Engine {
         ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
         outer: &[String],
     ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-        let Some(stmt) = parse(sql)?.into_iter().next() else {
+        let Some(stmt) = parse_single_select(sql, "subquery must be a SELECT")? else {
             return Ok((Vec::new(), Vec::new()));
         };
-        if !matches!(stmt, Statement::Select { .. }) {
-            return Err(Error::Invalid("subquery must be a SELECT".into()));
-        }
         // A correlated subquery is executed by the dependent join
         // (`dependent.rs`), which substitutes the outer values and caches the
         // inner rows per key. Reaching this point with an outer reference left
@@ -2553,18 +2582,15 @@ impl Engine {
         // time: a bad codec or an element type it cannot store is rejected
         // here, not at the first block write.
         validate_create_table_columns(columns)?;
-        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        let defaults: Vec<Option<String>> = columns
-            .iter()
-            .map(|c| {
-                c.default
-                    .as_ref()
-                    .map(|l| normalize_default(&c.type_text, &l.to_slt_string()))
-            })
-            .collect();
-        let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
-        let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
-        let comments: Vec<Option<String>> = columns.iter().map(|c| c.comment.clone()).collect();
+        let ColumnSpecArrays {
+            names,
+            defaults,
+            not_nulls,
+            types,
+            comments,
+        } = column_spec_arrays(columns, |c, l| {
+            normalize_default(&c.type_text, &l.to_slt_string())
+        });
         let sparse_stores = sparse_store_hints(columns);
         // `WITH (bloom_filter_columns = '…')`: which columns ask for a
         // binary-fuse prefilter (`logical_planner_impl.cpp:690`).
@@ -2823,13 +2849,13 @@ impl Engine {
         // A column may not be added twice (`DUPLICATE_COLUMN_NAME`).
         let existing = self.table_schema(table)?;
         validate_added_columns(&existing, columns)?;
-        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        let defaults: Vec<Option<String>> = columns
-            .iter()
-            .map(|c| c.default.as_ref().map(|l| l.to_slt_string()))
-            .collect();
-        let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
-        let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
+        let ColumnSpecArrays {
+            names,
+            defaults,
+            not_nulls,
+            types,
+            ..
+        } = column_spec_arrays(columns, |_, l| l.to_slt_string());
         let sparse_stores = sparse_store_hints(columns);
         let bare = table.rsplit('.').next().unwrap_or(table).to_string();
         let base_index = self.table_schema(table)?.len() as u32;
@@ -4275,11 +4301,7 @@ impl Engine {
         let mut to_del = Vec::new();
         let mut matched: Vec<(usize, Vec<Value>)> = Vec::new();
         for (seq, row) in rows {
-            let matches = match pred {
-                Some(e) => e.eval_predicate(&row),
-                None => true,
-            };
-            if matches {
+            if row_matches(&row, pred) {
                 to_del.push(seq);
                 matched.push((seq, row));
             }

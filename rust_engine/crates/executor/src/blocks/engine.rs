@@ -48,6 +48,31 @@ pub(crate) struct RowDecodeSpec<'a> {
     pub(crate) wanted: Option<&'a [usize]>,
 }
 
+impl<'a> RowDecodeSpec<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        ids: &'a [u64],
+        type_text: &'a [String],
+        types: &'a [i32],
+        codebooks: &'a ColumnCodebooks,
+        id: BlockId,
+        version: &'a storage::definition::format::BlockVersionFile,
+        columns: &'a dyn BlockColumns,
+        wanted: Option<&'a [usize]>,
+    ) -> Self {
+        Self {
+            ids,
+            type_text,
+            types,
+            codebooks,
+            id,
+            version,
+            columns,
+            wanted,
+        }
+    }
+}
+
 /// A block's visible rows with the cells already decoded: `(row id, cells)`.
 pub(crate) type DecodedRows = Vec<(usize, Vec<Value>)>;
 
@@ -428,14 +453,7 @@ fn train_ivf_centroids(
                 sums[assign[i]][d] += *x as f64;
             }
         }
-        for c in 0..k {
-            if counts[c] > 0 {
-                centroids[c] = sums[c]
-                    .iter()
-                    .map(|s| (*s / counts[c] as f64) as f32)
-                    .collect();
-            }
-        }
+        index::vector::set_centroid_means(&mut centroids, &sums, &counts);
         if !changed {
             break;
         }
@@ -1826,19 +1844,13 @@ impl Engine {
                         &meta.ids,
                         &meta.types,
                     )?;
-                    let decoded = match Self::decode_rows_of_values(
-                        &RowDecodeSpec {
-                            ids: &meta.ids,
-                            type_text: &meta.types,
-                            types,
-                            codebooks: &codebooks,
-                            id,
-                            version: block.version(),
-                            columns: block.as_ref(),
-                            wanted: None,
-                        },
-                        None,
-                        None,
+                    let decoded = match Self::decode_block_rows(
+                        &meta.ids,
+                        &meta.types,
+                        types,
+                        &codebooks,
+                        id,
+                        block.as_ref(),
                         fold_patch,
                     ) {
                         Ok(rows) => rows,
@@ -2330,19 +2342,13 @@ impl Engine {
         };
         let codebooks =
             self.resolve_column_codebooks(id.db_id, id.table_id, &meta.ids, &meta.types)?;
-        let rows = match Self::decode_rows_of_values(
-            &RowDecodeSpec {
-                ids: &meta.ids,
-                type_text: &meta.types,
-                types,
-                codebooks: &codebooks,
-                id,
-                version: block.version(),
-                columns: block.as_ref(),
-                wanted: None,
-            },
-            None,
-            None,
+        let rows = match Self::decode_block_rows(
+            &meta.ids,
+            &meta.types,
+            types,
+            &codebooks,
+            id,
+            block.as_ref(),
             patch,
         ) {
             Ok(rows) => rows,
@@ -7540,9 +7546,9 @@ impl Engine {
         let mut append_copy = Vec::new();
         let mut deletes = Vec::new();
         let mut delete_ts = Vec::new();
+        let mut total = 0u64;
         let mut segment_rows: std::collections::BTreeMap<u32, u64> = Default::default();
         let mut segment_first_ts: std::collections::BTreeMap<u32, u64> = Default::default();
-        let mut total = 0u64;
         for id in self.visible_block_ids(&table) {
             let Ok(block) = self.block_map(&table, &root, id) else {
                 continue;
@@ -7922,7 +7928,34 @@ impl Engine {
     /// mapping. Splitting it out is what lets the parallel decode be
     /// `map_cpu_bound` instead of a blocking-pool fan-out, where a leaf that
     /// takes a lock competes with the scans parked on the same pool.
-    #[allow(clippy::too_many_arguments)] // one argument per piece of the block it reads
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_rows(
+        ids: &[u64],
+        type_text: &[String],
+        types: &[i32],
+        codebooks: &ColumnCodebooks,
+        id: BlockId,
+        block: &storage::buffer::mapped_block::MappedBlock,
+        patch: Option<PatchRead<'_>>,
+    ) -> std::result::Result<DecodedRows, DecodeFailure> {
+        Self::decode_rows_of_values(
+            &RowDecodeSpec::new(
+                ids,
+                type_text,
+                types,
+                codebooks,
+                id,
+                block.version(),
+                block,
+                None,
+            ),
+            None,
+            None,
+            patch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decode_block_visible_mapped(
         meta: &catalog::TableMeta,
         types: &[i32],
@@ -9418,17 +9451,27 @@ impl Engine {
             predicate,
             page_end: page.map(|page| page.end),
         };
-        self.read_columns_blocks(
-            &ctx,
-            &blocks,
-            &mut seqs,
-            &mut data,
-            &mut filter_row,
-            &mut out_of_order,
-            &mut last,
-            &mut limit,
-            codebook_error,
-        )?;
+        let mut shown_slots: Vec<usize> = Vec::new();
+        for block_id in &blocks {
+            if ctx.page_end.is_some_and(|end| seqs.len() >= end) {
+                break;
+            }
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(0)?;
+            }
+            self.read_columns_one_block(
+                &ctx,
+                *block_id,
+                &mut shown_slots,
+                &mut seqs,
+                &mut data,
+                &mut filter_row,
+                &mut out_of_order,
+                &mut last,
+                &mut limit,
+                codebook_error,
+            )?;
+        }
         // Rows a commit appended since the last checkpoint live in the append
         // buffer; they are `Value`s, so they are appended as they are. The
         // buffer is walked in place: copying it first cost a full row copy per
@@ -9458,43 +9501,6 @@ impl Engine {
                 row_count,
             ),
         ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn read_columns_blocks(
-        &self,
-        ctx: &ReadColumnsCtx<'_>,
-        blocks: &[BlockId],
-        seqs: &mut Vec<usize>,
-        data: &mut [ColumnData],
-        filter_row: &mut [Value],
-        out_of_order: &mut bool,
-        last: &mut usize,
-        limit: &mut Option<&mut ColumnBudget<'_>>,
-        codebook_error: &mut Option<Error>,
-    ) -> Option<()> {
-        let mut shown_slots: Vec<usize> = Vec::new();
-        for block_id in blocks {
-            if ctx.page_end.is_some_and(|end| seqs.len() >= end) {
-                break;
-            }
-            if let Some(limit) = limit.as_deref_mut() {
-                limit.charge(0)?;
-            }
-            self.read_columns_one_block(
-                ctx,
-                *block_id,
-                &mut shown_slots,
-                seqs,
-                data,
-                filter_row,
-                out_of_order,
-                last,
-                limit,
-                codebook_error,
-            )?;
-        }
-        Some(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9650,7 +9656,7 @@ impl Engine {
         };
         for &pos in positions {
             let mut column = column_buffer(&ctx.meta.types[pos]);
-            match Self::decode_block_column_limited(
+            Self::decode_block_column_limited(
                 &ctx.meta.ids,
                 &ctx.meta.types,
                 ctx.types,
@@ -9663,14 +9669,8 @@ impl Engine {
                 !*filter_outlines_charged,
                 seq_base,
                 read_patch,
-            ) {
-                Ok(Some(())) => {}
-                Ok(None) => return None,
-                Err(error) => {
-                    *codebook_error = Some(error);
-                    return None;
-                }
-            }
+                codebook_error,
+            )?;
             filter_row[pos] = column.value_at(0);
         }
         *filter_outlines_charged = true;
@@ -9694,21 +9694,19 @@ impl Engine {
                 || ctx
                     .predicate
                     .is_none_or(|(_, columns)| !columns.contains(pos));
-            decode_limited_result(
-                Self::decode_block_column_limited(
-                    &ctx.meta.ids,
-                    &ctx.meta.types,
-                    ctx.types,
-                    ctx.codebooks,
-                    columns,
-                    *pos,
-                    shown_slots,
-                    &mut data[out],
-                    limit.as_deref_mut(),
-                    charge_outline,
-                    seq_base,
-                    read_patch,
-                ),
+            Self::decode_block_column_limited(
+                &ctx.meta.ids,
+                &ctx.meta.types,
+                ctx.types,
+                ctx.codebooks,
+                columns,
+                *pos,
+                shown_slots,
+                &mut data[out],
+                limit.as_deref_mut(),
+                charge_outline,
+                seq_base,
+                read_patch,
                 codebook_error,
             )?;
         }
@@ -10201,28 +10199,8 @@ impl Engine {
         seq_base: u64,
         patch: Option<PatchRead<'_>>,
     ) -> Result<Option<()>> {
-        Self::decode_block_column_limited(
-            ids, type_text, types, codebooks, columns, pos, slots, out, None, true, seq_base, patch,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decode_block_column_limited(
-        ids: &[u64],
-        type_text: &[String],
-        types: &[i32],
-        codebooks: &ColumnCodebooks,
-        columns: &dyn BlockColumns,
-        pos: usize,
-        slots: &[usize],
-        out: &mut ColumnData,
-        limit: Option<&mut ColumnBudget<'_>>,
-        charge_outline: bool,
-        seq_base: u64,
-        patch: Option<PatchRead<'_>>,
-    ) -> Result<Option<()>> {
         let mut codebook_error = None;
-        let result = Self::decode_block_column_limited_opt(
+        let result = Self::decode_block_column_limited(
             ids,
             type_text,
             types,
@@ -10231,8 +10209,8 @@ impl Engine {
             pos,
             slots,
             out,
-            limit,
-            charge_outline,
+            None,
+            true,
             seq_base,
             patch,
             &mut codebook_error,
@@ -10280,7 +10258,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_block_column_limited_opt(
+    fn decode_block_column_limited(
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
@@ -10639,29 +10617,7 @@ impl Engine {
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
     ) -> Result<BlockValueRows> {
-        self.read_blocks_values_at(table, wanted, prune, keep, rows_wanted, crate::read_ts())
-            .await
-    }
-
-    /// [`Self::read_blocks_values`] with the statement's read timestamp passed
-    /// **by value**.
-    ///
-    /// The read timestamp lives in a thread-local, which is correct only while
-    /// the statement stays on its own thread. Decoding now runs on the blocking
-    /// pool, where that thread-local does not exist and would read
-    /// `u64::MAX` - i.e. every row would look visible, including rows deleted
-    /// after the statement began. Taking the timestamp before the dispatch and
-    /// passing it in keeps the snapshot semantics intact.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn read_blocks_values_at(
-        &self,
-        table: &str,
-        wanted: Option<&[usize]>,
-        prune: &[crate::fast_rough_filter::PruneCond],
-        keep: RowFilter<'_>,
-        rows_wanted: Option<&std::collections::HashSet<usize>>,
-        read_ts: u64,
-    ) -> Result<BlockValueRows> {
+        let read_ts = crate::read_ts();
         let (table, meta) = self.qualified_meta(table)?;
         let types = block_read_types(&meta)?;
         let db_id = self.database_id_of(&table);
@@ -13771,17 +13727,16 @@ impl Engine {
                 if skip_whole_tensor_block(&mut seen, skip, &rows_of_block, id) {
                     continue;
                 }
-                if direct_rows {
-                    if let Some(cursor) = self
-                        .walk_tensor_direct_block(&ctx, id, block_at, skip_within, &mut seen, each)
-                        .await?
-                    {
-                        return Ok(WalkEnd::Paused(cursor));
-                    }
-                    continue;
-                }
                 if let Some(cursor) = self
-                    .walk_tensor_text_block(&ctx, id, block_at, skip_within, &mut seen, each)
+                    .walk_tensor_block(
+                        &ctx,
+                        id,
+                        block_at,
+                        skip_within,
+                        &mut seen,
+                        each,
+                        direct_rows,
+                    )
                     .await?
                 {
                     return Ok(WalkEnd::Paused(cursor));
@@ -13799,7 +13754,8 @@ impl Engine {
         })
     }
 
-    async fn walk_tensor_direct_block(
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_tensor_block(
         &self,
         ctx: &TensorWalkCtx<'_>,
         id: BlockId,
@@ -13807,7 +13763,13 @@ impl Engine {
         skip_within: usize,
         seen: &mut usize,
         each: &mut (dyn FnMut(u64, &[&[f32]]) -> DocStep + Send),
+        direct: bool,
     ) -> Result<Option<WalkCursor>> {
+        if !direct {
+            return self
+                .walk_tensor_text_rows(ctx, id, seen, block_at, skip_within, each)
+                .await;
+        }
         // The one blocking call in the walk: opening and mapping a block file.
         let Ok(block) = self
             .block_map_async(ctx.table.to_string(), ctx.root.to_path_buf(), id)
@@ -13878,13 +13840,13 @@ impl Engine {
         Ok(None)
     }
 
-    async fn walk_tensor_text_block(
+    async fn walk_tensor_text_rows(
         &self,
         ctx: &TensorWalkCtx<'_>,
         id: BlockId,
+        seen: &mut usize,
         block_at: usize,
         skip_within: usize,
-        seen: &mut usize,
         each: &mut (dyn FnMut(u64, &[&[f32]]) -> DocStep + Send),
     ) -> Result<Option<WalkCursor>> {
         let wanted = [ctx.col];

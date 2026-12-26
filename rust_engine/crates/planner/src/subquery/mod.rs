@@ -743,36 +743,27 @@ impl DependentJoinFlattener {
         let left_correlated = plan_is_correlated(&left)?;
         let right_correlated = plan_is_correlated(&right)?;
         match (left_correlated, right_correlated) {
-            (_, false) => self.push_cross_left(left, right, table_idx),
-            (false, _) => self.push_cross_right(left, right, table_idx),
+            (_, false) => self.push_cross_side(left, right, table_idx, true),
+            (false, _) => self.push_cross_side(left, right, table_idx, false),
             (true, true) => self.push_cross_join(left, right, table_idx),
         }
     }
 
-    fn push_cross_left(
+    fn push_cross_side(
         &mut self,
         left: SubqueryPlan,
         right: SubqueryPlan,
         table_idx: usize,
+        push_left: bool,
     ) -> Result<SubqueryPlan> {
-        let pushed = self.push_internal(left)?;
+        let (left, right) = if push_left {
+            (Box::new(self.push_internal(left)?), Box::new(right))
+        } else {
+            (Box::new(left), Box::new(self.push_internal(right)?))
+        };
         Ok(SubqueryPlan::CrossProduct {
-            left: Box::new(pushed),
-            right: Box::new(right),
-            table_idx,
-        })
-    }
-
-    fn push_cross_right(
-        &mut self,
-        left: SubqueryPlan,
-        right: SubqueryPlan,
-        table_idx: usize,
-    ) -> Result<SubqueryPlan> {
-        let pushed = self.push_internal(right)?;
-        Ok(SubqueryPlan::CrossProduct {
-            left: Box::new(left),
-            right: Box::new(pushed),
+            left,
+            right,
             table_idx,
         })
     }

@@ -99,9 +99,7 @@ impl PhysicalOperator for Projection {
         states: &mut OperatorStates,
         id: usize,
     ) -> Result<bool> {
-        let prev_complete = states.prev_complete(id);
-        let empty_source = states.prev_empty_source(id);
-        let blocks = states.take_prev(id);
+        let (prev_complete, empty_source, blocks) = states.take_input(id);
 
         let mut output = Vec::with_capacity(blocks.len().max(1));
         if empty_source {

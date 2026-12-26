@@ -2,17 +2,15 @@
 
 import numpy as np
 import pyarrow as pa
+from generate_util import parquet as parquet_util
+from generate_util import slt as slt_util
 from generate_util.cli import run_generate
-from generate_util.parquet import (
-    prepare_parquet_case,
-    write_int_list,
-    write_two_column_parquet,
-)
-from generate_util.slt import write_parquet_import_slt
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
-    case = prepare_parquet_case(generate_if_exists, copy_dir, "tensor_array")
+    case = parquet_util.prepare_parquet_case(
+        generate_if_exists, copy_dir, "tensor_array"
+    )
     if case is None:
         return
     table_name = case.table_name
@@ -45,7 +43,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
             tensor_array.append(tensor)
         data.append(tensor_array)
 
-    write_two_column_parquet(
+    parquet_util.write_two_column_parquet(
         parquet_path, data, pa.list_(pa.list_(pa.list_(pa.int32(), dim)))
     )
 
@@ -58,7 +56,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
                 slt_file.write("[")
                 for j in range(len(data[row_id][i])):
                     slt_file.write("[")
-                    write_int_list(slt_file, data[row_id][i][j])
+                    parquet_util.write_int_list(slt_file, data[row_id][i][j])
                     slt_file.write("]")
                     if j != len(data[row_id][i]) - 1:
                         slt_file.write(",")
@@ -68,7 +66,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
             slt_file.write("]\n")
         slt_file.write("\n")
 
-    write_parquet_import_slt(
+    slt_util.write_parquet_import_slt(
         import_slt_path,
         table_name=table_name,
         table_name1=table_name1,

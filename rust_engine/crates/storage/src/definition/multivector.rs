@@ -62,15 +62,16 @@ pub enum MultiVectorStorage {
 
 impl MultiVectorStorage {
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Raw => "RAW",
-            Self::F16 => "F16",
-            Self::BFloat16 => "BF16",
-            Self::ScalarU8 => "SCALAR_U8",
-            Self::ScalarU16 => "SCALAR_U16",
-            Self::Pq => "PQ",
-            Self::IvfPq => "IVFPQ",
-        }
+        const NAMES: [&str; 7] = [
+            "RAW",
+            "F16",
+            "BF16",
+            "SCALAR_U8",
+            "SCALAR_U16",
+            "PQ",
+            "IVFPQ",
+        ];
+        NAMES[self as usize]
     }
 
     pub fn parse(text: &str) -> Option<Self> {

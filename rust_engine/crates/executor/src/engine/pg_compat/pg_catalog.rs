@@ -180,8 +180,8 @@ pub(super) fn default_rows(
     budget: &mut Materialization,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (tables, oids) = table_oids(snapshot, budget)?;
-    let mut identities = Vec::new();
     let mut defaults = Vec::new();
+    let mut identities = Vec::new();
     for (table, oid) in tables.iter().zip(oids) {
         for column in &table.columns {
             let Some(native) = &column.default else {
@@ -221,8 +221,8 @@ pub(super) fn index_rows(
     budget: &mut Materialization,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (tables, oids) = table_oids(snapshot, budget)?;
-    let mut identities = Vec::new();
     let mut keys = Vec::new();
+    let mut identities = Vec::new();
     for (table, table_oid) in tables.iter().zip(oids) {
         for index in snapshot.indexes(table)?.iter() {
             let id = index
@@ -291,8 +291,8 @@ pub(super) fn constraint_rows(
     budget: &mut Materialization,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (tables, oids) = table_oids(snapshot, budget)?;
-    let mut identities = Vec::new();
     let mut constraints_data = Vec::new();
+    let mut identities = Vec::new();
     for (table, table_oid) in tables.iter().zip(oids) {
         for constraint in constraints(table) {
             let kind = if constraint.kind == ConstraintType::PrimaryKey {

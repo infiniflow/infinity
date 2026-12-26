@@ -182,10 +182,7 @@ pub struct WalRowId {
 
 impl WalRowId {
     pub fn new(segment_id: u32, segment_offset: u32) -> Self {
-        Self {
-            segment_id,
-            segment_offset,
-        }
+        Self::from_u64((u64::from(segment_id) << 32) | u64::from(segment_offset))
     }
 
     /// The engine's packed row sequence (`segment_id << 32 | segment_offset`),
@@ -2117,16 +2114,30 @@ fn decode_wal_create_database_v2(
     })
 }
 
-fn decode_wal_drop_database_v2(
-    cursor: &mut Cursor<'_>,
-    _layout: DataBlockLayout,
-) -> Option<WalCmd> {
-    Some(WalCmd::DropDatabase {
-        db_name: cursor.string()?,
-        db_id: cursor.string()?,
-        create_ts: cursor.u64()?,
-    })
+fn decode_two_strings_u64(cursor: &mut Cursor<'_>) -> Option<(String, String, u64)> {
+    Some((cursor.string()?, cursor.string()?, cursor.u64()?))
 }
+
+macro_rules! decode_two_strings_u64_cmd {
+    ($name:ident, $variant:ident, $first:ident, $second:ident, $ts:ident) => {
+        fn $name(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+            let ($first, $second, $ts) = decode_two_strings_u64(cursor)?;
+            Some(WalCmd::$variant {
+                $first,
+                $second,
+                $ts,
+            })
+        }
+    };
+}
+
+decode_two_strings_u64_cmd!(
+    decode_wal_drop_database_v2,
+    DropDatabase,
+    db_name,
+    db_id,
+    create_ts
+);
 
 fn decode_wal_create_table_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
     Some(WalCmd::CreateTable {
@@ -2408,16 +2419,13 @@ fn decode_wal_create_table_snapshot(
     })
 }
 
-fn decode_wal_create_db_snapshot(
-    cursor: &mut Cursor<'_>,
-    _layout: DataBlockLayout,
-) -> Option<WalCmd> {
-    Some(WalCmd::CreateDbSnapshot {
-        db_name: cursor.string()?,
-        snapshot_name: cursor.string()?,
-        max_commit_ts: cursor.u64()?,
-    })
-}
+decode_two_strings_u64_cmd!(
+    decode_wal_create_db_snapshot,
+    CreateDbSnapshot,
+    db_name,
+    snapshot_name,
+    max_commit_ts
+);
 
 fn decode_wal_create_system_snapshot(
     cursor: &mut Cursor<'_>,

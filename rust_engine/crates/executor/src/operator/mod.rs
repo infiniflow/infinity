@@ -180,6 +180,22 @@ impl OperatorStates {
         blocks
     }
 
+    /// Takes operator `id`'s input together with its predecessor's completion
+    /// and empty-source flags.
+    pub fn take_input(&mut self, id: usize) -> (bool, bool, Vec<DataChunk>) {
+        (
+            self.prev_complete(id),
+            self.prev_empty_source(id),
+            self.take_prev(id),
+        )
+    }
+
+    /// Takes operator `id`'s input together with its predecessor's completion
+    /// flag.
+    pub fn take_input_complete(&mut self, id: usize) -> (bool, Vec<DataChunk>) {
+        (self.prev_complete(id), self.take_prev(id))
+    }
+
     fn predecessor(&self, id: usize) -> Option<&OperatorState> {
         (id != 0).then(|| &self.states[id - 1])
     }
@@ -260,7 +276,9 @@ pub trait PhysicalOperator: Send {
     }
 
     /// `PhysicalOperator::GetOutputNames`.
-    fn output_names(&self) -> Vec<String>;
+    fn output_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// `PhysicalOperator::Init`.
     fn init(&mut self) -> Result<()> {
@@ -456,9 +474,7 @@ pub fn block_tasklets(rows: usize) -> usize {
 
 /// `min(cpu_count, TaskletCount())`, as `CreateTasks` caps the parallel width.
 fn cpu_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
+    common::utility::available_parallelism()
 }
 
 /// Runs a fragment until its head completes (`FragmentTask` driven to the end).

@@ -172,36 +172,7 @@ where
         true
     }
 
-    /// `SkipList::Search`: exact-key lookup.
-    pub fn search(&self, key: &K) -> Option<V> {
-        let inner = self.inner.read().unwrap();
-        let mut level = inner.height - 1;
-        let mut current: Option<usize> = None;
-        loop {
-            let next = match current {
-                None => inner.head[level],
-                Some(node) => inner.nodes[node].next[level],
-            };
-            match next {
-                Some(next) if Self::key_at(&inner, next) < key => current = Some(next),
-                other => {
-                    if level == 0 {
-                        return other.and_then(|next| {
-                            if Self::key_at(&inner, next) == key {
-                                Some(inner.nodes[next].value.clone())
-                            } else {
-                                None
-                            }
-                        });
-                    }
-                    level -= 1;
-                }
-            }
-        }
-    }
-
-    fn first_index_ge(&self, key: Option<&K>) -> Option<usize> {
-        let inner = self.inner.read().unwrap();
+    fn first_index_ge_inner(inner: &Inner<K, V>, key: Option<&K>) -> Option<usize> {
         let mut level = inner.height - 1;
         let mut current: Option<usize> = None;
         loop {
@@ -211,7 +182,7 @@ where
             };
             let advance = match next {
                 Some(next) => match key {
-                    Some(key) => Self::key_at(&inner, next) < key,
+                    Some(key) => Self::key_at(inner, next) < key,
                     None => true,
                 },
                 None => false,
@@ -224,6 +195,18 @@ where
                 level -= 1;
             }
         }
+    }
+
+    /// `SkipList::Search`: exact-key lookup.
+    pub fn search(&self, key: &K) -> Option<V> {
+        let inner = self.inner.read().unwrap();
+        let next = Self::first_index_ge_inner(&inner, Some(key))?;
+        (Self::key_at(&inner, next) == key).then(|| inner.nodes[next].value.clone())
+    }
+
+    fn first_index_ge(&self, key: Option<&K>) -> Option<usize> {
+        let inner = self.inner.read().unwrap();
+        Self::first_index_ge_inner(&inner, key)
     }
 
     /// `SkipList::Begin`: the first node.

@@ -80,6 +80,13 @@ impl std::fmt::Display for FormatError {
 
 impl std::error::Error for FormatError {}
 
+/// Opens an index data file through the store-aware mapping facade, wrapping
+/// an I/O failure as [`FormatError::Io`].
+pub fn open_mapped_file(path: &Path) -> Result<crate::mapped::MappedFile, FormatError> {
+    crate::chunk_store::open_file(path)
+        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+}
+
 // ---------------------------------------------------------------------------
 // §1 — generic data file (`DataFileWorker`)
 // ---------------------------------------------------------------------------
@@ -915,6 +922,18 @@ pub struct BlockId {
     pub table_id: u64,
     pub segment_id: u32,
     pub block_id: u16,
+}
+
+impl BlockId {
+    /// The block directory under `root`: `db_*/tbl_*/seg_*/blk_*`.
+    pub fn dir(&self, root: &Path) -> PathBuf {
+        root.join(block_dir(
+            self.db_id,
+            self.table_id,
+            self.segment_id,
+            self.block_id,
+        ))
+    }
 }
 
 /// One column of a block as read back from disk: the raw `.col` body (i.e.

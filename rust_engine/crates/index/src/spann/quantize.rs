@@ -124,16 +124,7 @@ impl Rotation {
         for i in 0..self.dim {
             out[i] = v.get(i).copied().unwrap_or(0.0) * self.sign[i];
         }
-        let mut at = 0usize;
-        for &block in &self.blocks {
-            let slice = &mut out[at..at + block];
-            fwht(slice);
-            let scale = 1.0 / (block as f32).sqrt();
-            for x in slice.iter_mut() {
-                *x *= scale;
-            }
-            at += block;
-        }
+        normalize_blocks(&self.blocks, out);
     }
 
     /// `Rᵀ · v` (the inverse; only used by decode tests and `dequantize`).
@@ -141,20 +132,24 @@ impl Rotation {
         let mut out: Vec<f32> = (0..self.dim)
             .map(|i| v.get(i).copied().unwrap_or(0.0))
             .collect();
-        let mut at = 0usize;
-        for &block in &self.blocks {
-            let slice = &mut out[at..at + block];
-            fwht(slice);
-            let scale = 1.0 / (block as f32).sqrt();
-            for x in slice.iter_mut() {
-                *x *= scale;
-            }
-            at += block;
-        }
+        normalize_blocks(&self.blocks, &mut out);
         for i in 0..self.dim {
             out[i] *= self.sign[i];
         }
         out
+    }
+}
+
+fn normalize_blocks(blocks: &[usize], out: &mut [f32]) {
+    let mut at = 0usize;
+    for &block in blocks {
+        let slice = &mut out[at..at + block];
+        fwht(slice);
+        let scale = 1.0 / (block as f32).sqrt();
+        for x in slice.iter_mut() {
+            *x *= scale;
+        }
+        at += block;
     }
 }
 
@@ -222,11 +217,8 @@ fn l2_norm(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>()
 }
 
-/// Encodes `v` against `rot_centroid` (the centroid already rotated by `rot`).
-pub fn encode(rot: &Rotation, rot_centroid: &[f32], v: &[f32]) -> Code {
-    let dim = rot.dim();
-    let raw_norm = l2_norm(v);
-    let mut buf = rot.apply(v);
+/// Subtracts `rot_centroid` from `buf`, normalizes it, and returns the norm.
+fn residualize(buf: &mut [f32], rot_centroid: &[f32]) -> f32 {
     let mut norm_sq = 0.0f32;
     for (x, c) in buf.iter().zip(rot_centroid) {
         let d = x - c;
@@ -244,6 +236,15 @@ pub fn encode(rot: &Rotation, rot_centroid: &[f32], v: &[f32]) -> Code {
     for (x, c) in buf.iter_mut().zip(rot_centroid) {
         *x = (*x - c) / divisor;
     }
+    norm
+}
+
+/// Encodes `v` against `rot_centroid` (the centroid already rotated by `rot`).
+pub fn encode(rot: &Rotation, rot_centroid: &[f32], v: &[f32]) -> Code {
+    let dim = rot.dim();
+    let raw_norm = l2_norm(v);
+    let mut buf = rot.apply(v);
+    let norm = residualize(&mut buf, rot_centroid);
     let mut bits = vec![0u8; code_bytes(dim)];
     let mut sum = 0.0f32;
     for (d, x) in buf.iter().enumerate() {
@@ -272,21 +273,7 @@ pub fn make_query(rot: &Rotation, rot_centroid: &[f32], q: &[f32]) -> QueryCode 
     let dim = rot.dim();
     let raw_norm = l2_norm(q);
     let mut buf = rot.apply(q);
-    let mut norm_sq = 0.0f32;
-    for (x, c) in buf.iter().zip(rot_centroid) {
-        let d = x - c;
-        norm_sq += d * d;
-    }
-    // Same split as `encode`: a zero norm is kept, the divisor is not.
-    let norm = if is_approx_zero(norm_sq) {
-        0.0
-    } else {
-        norm_sq.sqrt()
-    };
-    let divisor = if norm == 0.0 { 1.0 } else { norm };
-    for (x, c) in buf.iter_mut().zip(rot_centroid) {
-        *x = (*x - c) / divisor;
-    }
+    let norm = residualize(&mut buf, rot_centroid);
     let mut lower = f32::MAX;
     let mut upper = f32::MIN;
     for x in &buf {

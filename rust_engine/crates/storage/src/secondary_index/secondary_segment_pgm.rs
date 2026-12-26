@@ -220,6 +220,12 @@ pub(crate) fn decode_key(kind: KeyKind, bytes: &[u8]) -> Key {
     }
 }
 
+/// Decodes the fixed-width key stored at byte offset `at`.
+pub(crate) fn decode_key_at(kind: KeyKind, map: &[u8], at: usize) -> Key {
+    let width = kind.key_width();
+    decode_key(kind, &map[at..at + width])
+}
+
 impl Key {
     pub fn kind(self) -> KeyKind {
         match self {
@@ -1922,9 +1928,7 @@ impl SecondarySegmentReader {
     }
 
     fn key(&self, i: usize) -> Key {
-        let at = i * self.kind.key_width();
-        let width = self.kind.key_width();
-        decode_key(self.kind, &self.map[at..at + width])
+        decode_key_at(self.kind, &self.map, i * self.kind.key_width())
     }
 
     fn offset(&self, i: usize) -> u32 {

@@ -82,7 +82,7 @@ pub fn write_range(
 /// its ancestors), not a numeric range. Section A is written sorted by key and
 /// rows are read back through it (`FileIndex::slot_of`), so a chunk can hold any
 /// closed set of partitions - children included - without renumbering anything.
-fn write_partition_chunk(
+pub(super) fn write_partition_chunk(
     index: &SpannIndex,
     segment: u32,
     keys: &[PartitionKey],
@@ -101,24 +101,16 @@ pub fn write_keys(
     write_partition_chunk(index, segment, keys, true)
 }
 
-/// The chunk for a **dirty set** (§5.4): the partitions a checkpoint rewrote,
-/// with edges to partitions it did not touch left **dangling**.
+/// The chunk for a **dirty set** (§5.4) streamed into `path`; returns its
+/// length in bytes. The partitions a checkpoint rewrote are written with edges
+/// to partitions it did not touch left **dangling**.
 ///
 /// A delta chunk is not a tree on its own - a leaf's parent may live in the
 /// chunk that is already published - so it is only readable through
 /// [`super::ChunkChain`], which resolves a key against the newest chunk that
-/// names it. Every other invariant is `write_keys`': keys stay as the tree
+/// names it. Every other invariant is [`write_keys`]': keys stay as the tree
 /// allocated them, and the byte layout is the same, so a full-set write through
 /// this entry point is byte-identical to [`write_keys`].
-pub fn write_dirty(
-    index: &SpannIndex,
-    segment: u32,
-    keys: &[PartitionKey],
-) -> Result<Vec<u8>, SpannError> {
-    write_partition_chunk(index, segment, keys, false)
-}
-
-/// [`write_dirty`] streamed into `path`; returns its length in bytes.
 pub fn write_dirty_to(
     index: &SpannIndex,
     path: impl AsRef<std::path::Path>,

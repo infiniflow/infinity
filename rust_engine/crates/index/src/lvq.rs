@@ -539,24 +539,22 @@ impl LvqStore {
         backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
-        let record = crate::mapped::check_record_buffer(records, self.record_size(), n)?;
         // With a mapping, nothing is read here at all: `Records::Mapped` keeps
         // the offset and the stride, and `record(i)` builds the two windows when
         // someone asks for record `i`. That is what a loaded store holds - a few
         // numbers per store instead of 64 bytes per record.
-        if let Some(owner) = backing {
-            self.data = Records::Mapped(MappedRecords {
-                window: crate::mapped::MappedRecordWindow::new(records, owner, record, self.dim, n),
-            });
+        let (record, window) =
+            crate::mapped::load_record_backing(records, backing, self.record_size(), self.dim, n)?;
+        if let Some(window) = window {
+            self.data = Records::Mapped(MappedRecords { window });
             return Some(());
         }
         let mut at = 0;
         self.data = Records::Owned(Vec::with_capacity(n));
         for _ in 0..n {
             let prefix = &records[at..at + 16];
-            at += 16;
-            let raw = &records[at..at + self.dim];
-            at += self.dim;
+            let raw = &records[at + 16..at + 16 + self.dim];
+            at += record;
             let header: LvqHeader = bytemuck::pod_read_unaligned(prefix);
             let codes: &[i8] = bytemuck::cast_slice(raw);
             let owned = match &mut self.data {

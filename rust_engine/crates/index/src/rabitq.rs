@@ -485,17 +485,15 @@ impl RabitqStore {
         backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
-        let record = crate::mapped::check_record_buffer(records, self.record_size(), n)?;
-        if let Some(owner) = backing {
-            self.data = Records::Mapped(MappedRecords {
-                window: crate::mapped::MappedRecordWindow::new(
-                    records,
-                    owner,
-                    record,
-                    self.dim / 8,
-                    n,
-                ),
-            });
+        let (record, window) = crate::mapped::load_record_backing(
+            records,
+            backing,
+            self.record_size(),
+            self.dim / 8,
+            n,
+        )?;
+        if let Some(window) = window {
+            self.data = Records::Mapped(MappedRecords { window });
             return Some(());
         }
         self.data = Records::Owned(Vec::with_capacity(n));

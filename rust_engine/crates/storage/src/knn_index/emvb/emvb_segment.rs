@@ -317,11 +317,7 @@ fn train_subspace_codebook(
             let mut best = 0usize;
             let mut best_d = f32::INFINITY;
             for c in 0..k {
-                let d: f32 = cs[c * sub_dim..c * sub_dim + v.len()]
-                    .iter()
-                    .zip(v)
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum();
+                let d = index::emvb::squared_l2(&cs[c * sub_dim..c * sub_dim + v.len()], v);
                 if d < best_d {
                     best_d = d;
                     best = c;
@@ -370,11 +366,7 @@ fn encode_residual_codes(
             let mut best_d = f32::INFINITY;
             for c in 0..k {
                 let base = (sub * k + c) * sub_dim;
-                let d: f32 = centroids[base..base + sub_dim]
-                    .iter()
-                    .zip(v)
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum();
+                let d = index::emvb::squared_l2(&centroids[base..base + sub_dim], v);
                 if d < best_d {
                     best_d = d;
                     best = c as u8;
@@ -394,10 +386,7 @@ pub fn encode_emvb(
     start_segment_offset: u32,
     docs: &[(u32, Vec<Vec<f32>>)],
 ) -> Vec<u8> {
-    let refs: Vec<(u32, &[Vec<f32>])> = docs
-        .iter()
-        .map(|(row, tokens)| (*row, tokens.as_slice()))
-        .collect();
+    let refs = index::emvb::borrowed_docs(docs);
     encode_emvb_refs(dims, start_segment_offset, &refs)
 }
 
@@ -830,9 +819,7 @@ impl EmvbReader {
     pub fn open(path: &Path) -> Result<Self, FormatError> {
         // The chunk store owns the bytes: a persistence profile may hold this
         // file only as an object part.
-        let map = crate::chunk_store::chunk_store()
-            .open(path)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+        let map = crate::format::open_mapped_file(path)?;
         if map.len() < 16 {
             return Err(FormatError::Truncated {
                 need: 16,

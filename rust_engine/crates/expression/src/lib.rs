@@ -246,20 +246,22 @@ fn eval_cmp(x: Value, op: CmpOp, y: Value) -> Value {
     }
 }
 
-pub fn sql_and(x: Value, y: Value) -> Value {
+fn sql_bool_op(x: Value, y: Value, dominant: bool) -> Value {
     match (x, y) {
-        (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
-        (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+        (Value::Bool(value), _) | (_, Value::Bool(value)) if value == dominant => {
+            Value::Bool(dominant)
+        }
+        (Value::Bool(x), Value::Bool(y)) if x == y => Value::Bool(x),
         _ => Value::Null,
     }
 }
 
+pub fn sql_and(x: Value, y: Value) -> Value {
+    sql_bool_op(x, y, false)
+}
+
 pub fn sql_or(x: Value, y: Value) -> Value {
-    match (x, y) {
-        (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
-        (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-        _ => Value::Null,
-    }
+    sql_bool_op(x, y, true)
 }
 
 fn eval_like_expr(value: Value, pattern_value: Value, esc: Option<char>, neg: bool) -> Value {
@@ -1056,10 +1058,23 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
     Value::Null
 }
 
+fn eval_arg(args: &[Expr], row: &[Value], index: usize) -> Value {
+    args.get(index).map(|e| e.eval(row)).unwrap_or(Value::Null)
+}
+
+fn arg_getters<'a>(
+    args: &'a [Expr],
+    row: &'a [Value],
+) -> (impl Fn() -> Value + 'a, impl Fn() -> Value + 'a) {
+    (
+        move || eval_arg(args, row, 0),
+        move || eval_arg(args, row, 1),
+    )
+}
+
 /// The numeric family: one arm per name, each NULL on a non-numeric argument.
 fn eval_numeric_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "POW" | "POWER" => match (a0().as_f64(), a1().as_f64()) {
             (Some(x), Some(y)) => Value::Float(x.powf(y)),
@@ -1135,8 +1150,7 @@ fn eval_trunc_func(x: Value, a1: impl Fn() -> Value) -> Value {
 
 /// The string family. Every arm answers NULL for a non-string argument.
 fn eval_string_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "CHAR_POSITION" | "STRPOS" | "INSTR" => string_position_value(a0(), a1()),
         "UPPER" | "LOWER" | "LENGTH" | "CHAR_LENGTH" | "LEN" | "REVERSE" | "TRIM" | "LTRIM"
@@ -1198,8 +1212,7 @@ fn substring_value(value: Value, start_arg: Value, len_arg: Option<Value>) -> Va
 
 /// The four LIKE spellings, which differ only in case folding and negation.
 fn eval_like_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "LIKE" | "NOT_LIKE" | "ILIKE" | "NOT_ILIKE" => {
             let text = match a0() {
@@ -1228,8 +1241,7 @@ fn eval_like_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
 
 /// The JSON family: extract, contains and parse.
 fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "JSON_EXTRACT"
         | "JSON_EXTRACT_STRING"
@@ -1280,8 +1292,7 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
 
 /// The date/time family, including both EXTRACT spellings.
 fn eval_datetime_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     if name == "INTERVAL" {
         return Some(datetime_interval_value(a0()));
     }
@@ -1373,8 +1384,7 @@ fn current_clock_value(name: &str) -> Option<Value> {
 
 /// Type-inspection predicates and CAST.
 fn eval_predicate_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "ISNAN" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_nan())),
         "ISINF" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_infinite())),

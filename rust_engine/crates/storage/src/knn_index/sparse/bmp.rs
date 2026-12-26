@@ -2144,9 +2144,7 @@ impl BmpReader {
         // The chunk store owns the bytes: a persistence profile may hold this
         // file only as an object part. The mapping is kept: posting pages stay
         // in the OS page cache instead of being copied to the Rust heap.
-        let map = crate::chunk_store::chunk_store()
-            .open(path)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+        let map = crate::format::open_mapped_file(path)?;
         Self::open_mapped_at(map, 0, width)
     }
 
@@ -2811,11 +2809,7 @@ fn normalize_flat_query(query: &[(i32, f32)], beta: f32) -> Vec<(i32, f32)> {
 }
 
 fn sorted_bmp_result(best: BinaryHeap<std::cmp::Reverse<HeapOrd>>) -> Vec<(usize, f32)> {
-    let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-    // Keep `Reverse` wrapper around the comparator used by BmpAlg/HeapOrd
-    // so ties prefer the lower document id.
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    out
+    common::utility::sorted_ranked_heap(best)
 }
 
 /// Search a memory-mapped quantized BMP image without materializing its
@@ -3183,6 +3177,11 @@ fn fill_zero_bound_blocks<F>(
 /// kept entry on top.
 #[derive(Clone, Copy, Debug)]
 struct HeapOrd(f32, usize);
+impl common::utility::RankedScore for HeapOrd {
+    fn into_ranked(self) -> (usize, f32) {
+        (self.1, self.0)
+    }
+}
 
 impl PartialEq for HeapOrd {
     fn eq(&self, other: &Self) -> bool {

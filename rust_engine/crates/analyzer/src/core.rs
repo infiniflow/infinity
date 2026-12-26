@@ -1436,6 +1436,14 @@ pub struct UserDefinedScripts {
 }
 
 #[allow(dead_code)]
+macro_rules! script_getter {
+    ($name:ident, $field:ident, $ty:ty) => {
+        pub(crate) fn $name(&self, module: &str) -> Result<$ty, UserDefinedError> {
+            self.script_fn(module, |script| &script.$field)
+        }
+    };
+}
+
 impl UserDefinedScripts {
     pub fn new() -> Self {
         Self::default()
@@ -1508,19 +1516,8 @@ impl UserDefinedScripts {
             .ok_or(UserDefinedError::MissingFunction)
     }
 
-    pub(crate) fn analyze_fn(
-        &self,
-        module: &str,
-    ) -> Result<UserDefinedAnalyzeFn, UserDefinedError> {
-        self.script_fn(module, |script| &script.analyze)
-    }
-
-    pub(crate) fn term_weight_fn(
-        &self,
-        module: &str,
-    ) -> Result<UserDefinedTermWeightFn, UserDefinedError> {
-        self.script_fn(module, |script| &script.term_weight)
-    }
+    script_getter!(analyze_fn, analyze, UserDefinedAnalyzeFn);
+    script_getter!(term_weight_fn, term_weight, UserDefinedTermWeightFn);
 }
 
 #[allow(dead_code)]
@@ -1563,10 +1560,8 @@ pub struct UserDefinedTermWeight<'a> {
 #[allow(dead_code)]
 impl<'a> UserDefinedTermWeight<'a> {
     pub fn new(scripts: &'a UserDefinedScripts, tw_path: impl Into<String>) -> Self {
-        Self {
-            scripts,
-            tw_path: tw_path.into(),
-        }
+        let tw_path = tw_path.into();
+        Self { scripts, tw_path }
     }
 
     /// C++: `UserDefinedTermWeight::Run` — calls `term_weight(tokens)` and

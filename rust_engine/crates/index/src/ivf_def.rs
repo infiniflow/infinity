@@ -92,19 +92,11 @@ impl EmbeddingDataType {
 
     /// C++ `EmbeddingDataType2String`.
     pub fn name(self) -> &'static str {
-        match self {
-            EmbeddingDataType::Bit => "BIT",
-            EmbeddingDataType::Int8 => "INT8",
-            EmbeddingDataType::Int16 => "INT16",
-            EmbeddingDataType::Int32 => "INT32",
-            EmbeddingDataType::Int64 => "INT64",
-            EmbeddingDataType::Float => "FLOAT32",
-            EmbeddingDataType::Double => "FLOAT64",
-            EmbeddingDataType::UInt8 => "UINT8",
-            EmbeddingDataType::Float16 => "FLOAT16",
-            EmbeddingDataType::BFloat16 => "BFLOAT16",
-            EmbeddingDataType::Invalid => "INVALID",
-        }
+        const NAMES: [&str; 11] = [
+            "INVALID", "BIT", "INT8", "UINT8", "INT16", "INT32", "INT64", "FLOAT32", "FLOAT64",
+            "FLOAT16", "BFLOAT16",
+        ];
+        NAMES[self as usize]
     }
 
     fn is_floating(self) -> bool {
@@ -173,10 +165,13 @@ pub struct CentroidOption {
 
 impl Default for CentroidOption {
     fn default() -> Self {
+        let centroids_num_ratio = 1.0;
+        let min_points_per_centroid = 32;
+        let max_points_per_centroid = 256;
         Self {
-            centroids_num_ratio: 1.0,
-            min_points_per_centroid: 32,
-            max_points_per_centroid: 256,
+            centroids_num_ratio,
+            min_points_per_centroid,
+            max_points_per_centroid,
         }
     }
 }

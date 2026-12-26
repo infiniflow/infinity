@@ -1816,6 +1816,27 @@ pub struct PeerServerThriftService {
     log_sink: Arc<dyn LogSyncSink>,
 }
 
+macro_rules! request_peer_node {
+    ($request:expr, $response:expr, $allow_any:expr, $now_secs:expr) => {{
+        let node_role = match resolve_peer_node_role($request.node_type, $allow_any) {
+            Ok(role) => role,
+            Err(msg) => {
+                $response.error_code = error_code::INVALID_NODE_ROLE;
+                $response.error_msg = msg;
+                return $response;
+            }
+        };
+        node_from_request(
+            node_role,
+            &$request.node_name,
+            &$request.node_ip,
+            $request.node_port,
+            $request.txn_timestamp,
+            $now_secs,
+        )
+    }};
+}
+
 impl PeerServerThriftService {
     pub fn new(cluster: Arc<ClusterManager>, log_sink: Arc<dyn LogSyncSink>) -> Self {
         Self { cluster, log_sink }
@@ -1832,22 +1853,7 @@ impl PeerServerThriftService {
             response.error_msg = "Attempt to register with a non-leader node".to_string();
             return response;
         }
-        let node_role = match resolve_peer_node_role(request.node_type, false) {
-            Ok(role) => role,
-            Err(msg) => {
-                response.error_code = error_code::INVALID_NODE_ROLE;
-                response.error_msg = msg;
-                return response;
-            }
-        };
-        let node = node_from_request(
-            node_role,
-            &request.node_name,
-            &request.node_ip,
-            request.node_port,
-            request.txn_timestamp,
-            now_secs,
-        );
+        let node = request_peer_node!(request, response, false, now_secs);
         match self.cluster.add_node_info(&node) {
             Ok(()) => {
                 if let Some(leader) = self.cluster.this_node() {
@@ -1895,22 +1901,7 @@ impl PeerServerThriftService {
             );
             return response;
         }
-        let node_role = match resolve_peer_node_role(request.node_type, true) {
-            Ok(role) => role,
-            Err(msg) => {
-                response.error_code = error_code::INVALID_NODE_ROLE;
-                response.error_msg = msg;
-                return response;
-            }
-        };
-        let node = node_from_request(
-            node_role,
-            &request.node_name,
-            &request.node_ip,
-            request.node_port,
-            request.txn_timestamp,
-            now_secs,
-        );
+        let node = request_peer_node!(request, response, true, now_secs);
         let update = self.cluster.update_node_info_by_heartbeat(&node, now_secs);
         response.error_code = update.error_code;
         response.error_msg = update.error_msg;
@@ -2306,11 +2297,15 @@ pub enum PeerThriftServerStatus {
 
 impl PeerThriftServerStatus {
     fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Running,
-            2 => Self::Stopping,
-            _ => Self::Stopped,
-        }
+        const STATES: [PeerThriftServerStatus; 3] = [
+            PeerThriftServerStatus::Stopped,
+            PeerThriftServerStatus::Running,
+            PeerThriftServerStatus::Stopping,
+        ];
+        STATES
+            .get(value as usize)
+            .copied()
+            .unwrap_or(PeerThriftServerStatus::Stopped)
     }
 }
 

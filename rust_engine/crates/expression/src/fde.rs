@@ -375,24 +375,44 @@ pub fn generate_fixed_dimensional_encoding(
     EncodingPipeline::new(config).execute(&tensor)
 }
 
-/// C++: `GenerateQueryFixedDimensionalEncoding`.
-pub fn generate_query_fixed_dimensional_encoding(
+fn generate_with_encoding(
     tensor_data: &[f32],
     config: &FixedDimensionalEncodingConfig,
+    encoding_type: EncodingType,
 ) -> Option<Vec<f32>> {
     let mut modified = config.clone();
-    modified.encoding_type = EncodingType::DefaultSum;
+    modified.encoding_type = encoding_type;
     generate_fixed_dimensional_encoding(tensor_data, &modified)
 }
 
-/// C++: `GenerateDocumentFixedDimensionalEncoding`.
-pub fn generate_document_fixed_dimensional_encoding(
-    tensor_data: &[f32],
-    config: &FixedDimensionalEncodingConfig,
-) -> Option<Vec<f32>> {
-    let mut modified = config.clone();
-    modified.encoding_type = EncodingType::Average;
-    generate_fixed_dimensional_encoding(tensor_data, &modified)
+macro_rules! generate_encoding {
+    ($(#[$meta:meta])* $name:ident, $encoding_type:expr) => {
+        $(#[$meta])*
+        pub fn $name(
+            tensor_data: &[f32],
+            config: &FixedDimensionalEncodingConfig,
+        ) -> Option<Vec<f32>> {
+            generate_with_encoding(tensor_data, config, $encoding_type)
+        }
+    };
+}
+
+generate_encoding!(
+    /// C++: `GenerateQueryFixedDimensionalEncoding`.
+    generate_query_fixed_dimensional_encoding,
+    EncodingType::DefaultSum
+);
+
+generate_encoding!(
+    /// C++: `GenerateDocumentFixedDimensionalEncoding`.
+    generate_document_fixed_dimensional_encoding,
+    EncodingType::Average
+);
+
+fn legacy_hash_partitioner(input_vector: &[f32]) -> HashPartitioner {
+    let mut rng = RandomGenerator::new(1);
+    let bits = input_vector.len().min(32) as i32;
+    HashPartitioner::new(input_vector.len() as i32, bits, &mut rng)
 }
 
 /// C++: `internal::*` (legacy compatibility helpers).
@@ -401,18 +421,12 @@ pub mod internal {
 
     /// C++: `SimHashPartitionIndex`.
     pub fn sim_hash_partition_index(input_vector: &[f32]) -> u32 {
-        let mut rng = RandomGenerator::new(1);
-        let bits = input_vector.len().min(32) as i32;
-        HashPartitioner::new(input_vector.len() as i32, bits, &mut rng)
-            .compute_partition(input_vector)
+        legacy_hash_partitioner(input_vector).compute_partition(input_vector)
     }
 
     /// C++: `DistanceToSimHashPartition`.
     pub fn distance_to_sim_hash_partition(input_vector: &[f32], index: u32) -> u32 {
-        let mut rng = RandomGenerator::new(1);
-        let bits = input_vector.len().min(32) as i32;
-        HashPartitioner::new(input_vector.len() as i32, bits, &mut rng)
-            .compute_distance(input_vector, index)
+        legacy_hash_partitioner(input_vector).compute_distance(input_vector, index)
     }
 
     /// C++: `ApplyCountSketchToVector`.

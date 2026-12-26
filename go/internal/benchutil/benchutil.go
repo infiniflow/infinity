@@ -115,27 +115,62 @@ func BenchRowSchema() infinity.TableSchema {
 	}
 }
 
-// InsertBenchRows inserts rows in batches of 2000 from start to start+count.
-func InsertBenchRows(tbl *infinity.Table, start, count int) error {
-	const batch = 2000
-	for base := start; base < start+count; base += batch {
-		end := base + batch
-		if end > start+count {
-			end = start + count
-		}
-		chunk := make([]map[string]interface{}, 0, end-base)
-		for i := base; i < end; i++ {
-			chunk = append(chunk, map[string]interface{}{
-				"id":    i,
-				"name":  fmt.Sprintf("n-%d", i),
-				"score": float64(i % 1000),
-			})
+// InsertRows inserts rows in batches using makeRow for each row index.
+func InsertRows(tbl *infinity.Table, rows, batch int, makeRow func(i int) map[string]interface{}) error {
+	for start := 0; start < rows; start += batch {
+		end := min(start+batch, rows)
+		chunk := make([]map[string]interface{}, 0, end-start)
+		for i := start; i < end; i++ {
+			chunk = append(chunk, makeRow(i))
 		}
 		if _, err := tbl.Insert(chunk); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// InsertBenchRows inserts rows in batches of 2000 from start to start+count.
+func InsertBenchRows(tbl *infinity.Table, start, count int) error {
+	const batch = 2000
+	rows := make([]int, count)
+	for i := range rows {
+		rows[i] = start + i
+	}
+	idx := 0
+	return InsertRows(tbl, count, batch, func(int) map[string]interface{} {
+		i := rows[idx]
+		idx++
+		return map[string]interface{}{
+			"id":    i,
+			"name":  fmt.Sprintf("n-%d", i),
+			"score": float64(i % 1000),
+		}
+	})
+}
+
+// FlushAndWait flushes pending data and waits for background work to settle.
+func FlushAndWait(conn *infinity.InfinityConnection) {
+	if err := conn.FlushData(); err != nil {
+		log.Fatalf("flush: %v", err)
+	}
+	time.Sleep(1 * time.Second)
+}
+
+// SecondaryFlags holds the shared host/port/rows command-line flags.
+type SecondaryFlags struct {
+	Host *string
+	Port *int
+	Rows *int
+}
+
+// DefineSecondaryFlags registers the shared secondary-benchmark flags.
+func DefineSecondaryFlags(rowsEnv string, rowsDefault int) SecondaryFlags {
+	return SecondaryFlags{
+		Host: flag.String("host", "127.0.0.1", "server host"),
+		Port: flag.Int("port", 23817, "server port"),
+		Rows: flag.Int("rows", EnvInt(rowsEnv, rowsDefault), "number of rows"),
+	}
 }
 
 // ConnectOrFatal waits for the server and exits on failure.

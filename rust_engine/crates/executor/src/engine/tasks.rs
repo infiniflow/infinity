@@ -153,6 +153,10 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
         .map_or(default, std::time::Duration::from_secs)
 }
 
+fn live_engine(engine: &EngineRef) -> Option<Engine> {
+    engine.upgrade().filter(|e| !*e.shutdown_requested.borrow())
+}
+
 /// The periodic checkpoint.
 ///
 /// It is the one long step on this side of the engine, so it gets a chain of
@@ -162,7 +166,7 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
 async fn storage_chain(engine: EngineRef, checkpoint_interval: std::time::Duration) {
     let mut last = std::time::Instant::now();
     loop {
-        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
+        let Some(engine) = live_engine(&engine) else {
             return;
         };
         let interval = chain_interval(&engine, "checkpoint_interval", checkpoint_interval);
@@ -194,7 +198,7 @@ async fn storage_chain(engine: EngineRef, checkpoint_interval: std::time::Durati
 /// eats, and the case `a_wal_flush_is_not_blocked_by_a_checkpoint` pins.
 async fn wal_chain(engine: EngineRef) {
     loop {
-        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
+        let Some(engine) = live_engine(&engine) else {
             return;
         };
         if let Err(err) = engine.txn.flush_wal_if_due().await {
@@ -225,7 +229,7 @@ async fn wal_chain(engine: EngineRef) {
 async fn dump_chain(engine: EngineRef) {
     let mut seen = 0u64;
     loop {
-        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
+        let Some(engine) = live_engine(&engine) else {
             return;
         };
         let done = engine
@@ -256,7 +260,7 @@ async fn dump_chain(engine: EngineRef) {
 /// WAL flush nor the ceiling check.
 async fn memory_chain(engine: EngineRef) {
     loop {
-        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
+        let Some(engine) = live_engine(&engine) else {
             return;
         };
         // One call: `memory_tick` runs the whole governor, and the unsealed
@@ -282,7 +286,7 @@ async fn index_chain(
     let mut last_compact = std::time::Instant::now();
     let mut last_optimize = std::time::Instant::now();
     loop {
-        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
+        let Some(engine) = live_engine(&engine) else {
             return;
         };
         let cleanup = chain_interval(&engine, "cleanup_interval", cleanup_interval);

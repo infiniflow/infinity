@@ -66,6 +66,38 @@ pub fn sort_desc_then_id<K: Ord, S: PartialOrd>(items: &mut [(K, S)]) {
     });
 }
 
+/// Orders `(id, score)` hits by descending score, then ascending id.
+pub fn sort_desc_f32_then_id<K: Ord>(items: &mut [(K, f32)]) {
+    items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+/// Number of logical CPUs available to this process, at least one.
+pub fn available_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+}
+
+/// A scored row id held in a candidate min-heap, with score first and id second.
+pub trait RankedScore {
+    fn into_ranked(self) -> (usize, f32);
+}
+
+/// Drains a `Reverse` candidate heap into rows ordered by descending score,
+/// ascending id.
+pub fn sorted_ranked_heap<I, T>(best: I) -> Vec<(usize, f32)>
+where
+    I: IntoIterator<Item = std::cmp::Reverse<T>>,
+    T: RankedScore,
+{
+    let mut out: Vec<(usize, f32)> = best
+        .into_iter()
+        .map(|entry| entry.0.into_ranked())
+        .collect();
+    sort_desc_f32_then_id(&mut out);
+    out
+}
+
 /// Reads one `key=value` option out of a `;`/`,`-separated string.
 pub fn option_value(
     params: &str,

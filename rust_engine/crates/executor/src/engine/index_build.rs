@@ -679,11 +679,7 @@ pub(crate) enum TailState {
 
 impl TailState {
     fn of(has_rows: bool) -> Self {
-        if has_rows {
-            Self::HasRows
-        } else {
-            Self::Empty
-        }
+        [Self::Empty, Self::HasRows][has_rows as usize]
     }
 }
 
@@ -788,6 +784,7 @@ fn text_index_bound_matches_predicate(value: &Value) -> bool {
     matches!(value, Value::Str(_) | Value::Bool(_))
 }
 
+#[derive(Default)]
 struct IndexRecovery {
     mounted: bool,
     filled_rows: usize,
@@ -817,11 +814,7 @@ struct VectorRecoverSpec<'a> {
 
 impl IndexRecovery {
     fn unvouched() -> Self {
-        Self {
-            mounted: false,
-            filled_rows: 0,
-            vouched: false,
-        }
+        Self::default()
     }
 
     fn mounted(filled_rows: usize) -> Self {

@@ -358,16 +358,15 @@ impl<'a> Extractor<'a> {
         Some(i + group_open_len)
     }
 
-    fn skip_lookahead(p: &[u8], i: usize) -> Option<usize> {
+    fn skip_group(p: &[u8], mut j: usize, skip_character_classes: bool) -> Option<usize> {
         let mut depth = 1i32;
-        let mut j = i + 2;
         while j < p.len() && depth > 0 {
             match p[j] {
                 b'\\' => {
                     j += 2;
                     continue;
                 }
-                b'[' => {
+                b'[' if skip_character_classes => {
                     j = skip_class(p, j)?;
                     continue;
                 }
@@ -377,33 +376,15 @@ impl<'a> Extractor<'a> {
             }
             j += 1;
         }
-        if depth != 0 {
-            None
-        } else {
-            Some(j)
-        }
+        (depth == 0).then_some(j)
+    }
+
+    fn skip_lookahead(p: &[u8], i: usize) -> Option<usize> {
+        Self::skip_group(p, i + 2, true)
     }
 
     fn skip_lookbehind(p: &[u8], i: usize) -> Option<usize> {
-        let mut depth = 1i32;
-        let mut j = i + 3;
-        while j < p.len() && depth > 0 {
-            match p[j] {
-                b'\\' => {
-                    j += 2;
-                    continue;
-                }
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
-            }
-            j += 1;
-        }
-        if depth != 0 {
-            None
-        } else {
-            Some(j)
-        }
+        Self::skip_group(p, i + 3, false)
     }
 
     fn step_inline_flags(&mut self, p: &[u8], i: usize) -> Option<usize> {

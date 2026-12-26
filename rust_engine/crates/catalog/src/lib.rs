@@ -436,36 +436,18 @@ fn parse_name_only_indexes(bytes: &[u8], table: &str) -> Vec<IndexMeta> {
     out
 }
 
-macro_rules! columns_basic_fn {
-    ($(#[$meta:meta])* $vis:vis fn $fn_name:ident ($self:ident, $name:ident, $columns:ident, $defaults:ident, $not_nulls:ident) $body:block) => {
-        $(#[$meta])*
-        $vis fn $fn_name(
-            &$self,
-            $name: &str,
-            $columns: &[String],
-            $defaults: &[Option<String>],
-            $not_nulls: &[bool],
-        ) -> Result<TableMeta> $body
-    };
-}
-
-macro_rules! columns_metadata_fn {
-    ($(#[$meta:meta])* $vis:vis fn $fn_name:ident ($self:ident, $name:ident, $columns:ident, $defaults:ident, $not_nulls:ident, $types:ident, $comments:ident) $body:block) => {
-        $(#[$meta])*
-        $vis fn $fn_name(
-            &$self,
-            $name: &str,
-            $columns: &[String],
-            $defaults: &[Option<String>],
-            $not_nulls: &[bool],
-            $types: &[String],
-            $comments: &[Option<String>],
-        ) -> Result<TableMeta> $body
-    };
-}
-
-macro_rules! columns_sparse_fn {
-    ($(#[$meta:meta])* $vis:vis fn $fn_name:ident ($self:ident, $name:ident, $columns:ident, $defaults:ident, $not_nulls:ident, $types:ident, $comments:ident, $sparse:ident) $body:block) => {
+macro_rules! columns_fn {
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $fn_name:ident (
+            $self:ident,
+            $name:ident,
+            $columns:ident,
+            $defaults:ident,
+            $not_nulls:ident
+            $(, $extra:ident : $extra_ty:ty)*
+        ) $body:block
+    ) => {
         $(#[$meta])*
         #[allow(clippy::too_many_arguments)]
         $vis fn $fn_name(
@@ -474,11 +456,20 @@ macro_rules! columns_sparse_fn {
             $columns: &[String],
             $defaults: &[Option<String>],
             $not_nulls: &[bool],
-            $types: &[String],
-            $comments: &[Option<String>],
-            $sparse: &[Option<SparseStore>],
+            $($extra: $extra_ty,)*
         ) -> Result<TableMeta> $body
     };
+}
+
+struct CreateTableResolved<'a> {
+    name: &'a str,
+    existing: Option<&'a TableMeta>,
+    columns: &'a [String],
+    defaults: &'a [Option<String>],
+    not_nulls: &'a [bool],
+    types: &'a [String],
+    comments: &'a [Option<String>],
+    sparse_stores: &'a [Option<SparseStore>],
 }
 
 impl Catalog {
@@ -1294,7 +1285,7 @@ impl Catalog {
         self.create_table_full(name, columns, defaults, &vec![false; columns.len()])
     }
 
-    columns_basic_fn!(
+    columns_fn!(
         /// Creates a table with full column metadata.
         pub fn create_table_full(self, name, columns, defaults, not_nulls) {
             let _ddl = self.begin_ddl();
@@ -1312,9 +1303,9 @@ impl Catalog {
         }
     );
 
-    columns_metadata_fn!(
+    columns_fn!(
         /// Creates a table with full column metadata including type text.
-        pub fn create_table_typed(self, name, columns, defaults, not_nulls, types, comments) {
+        pub fn create_table_typed(self, name, columns, defaults, not_nulls, types: &[String], comments: &[Option<String>]) {
             let _ddl = self.begin_ddl();
             self.create_table_typed_with_sparse_stores(
                 name,
@@ -1328,7 +1319,7 @@ impl Catalog {
         }
     );
 
-    columns_sparse_fn!(
+    columns_fn!(
         /// Creates a table with full column metadata, including the `SPARSE`
         /// storage hint per column.
         ///
@@ -1336,20 +1327,22 @@ impl Catalog {
         /// text; it is split off here so [`TableMeta::types`] always holds the
         /// bare declaration (which is what `DESCRIBE` prints, matching the C++
         /// `DataType::ToString()`).
-        pub fn create_table_typed_with_sparse_stores(self, name, columns, defaults, not_nulls, types, comments, sparse_stores) {
+        pub fn create_table_typed_with_sparse_stores(self, name, columns, defaults, not_nulls, types: &[String], comments: &[Option<String>], sparse_stores: &[Option<SparseStore>]) {
             // A bare name means `default_db.<name>`: `t` is the table, never
             // the database that happens to share its spelling.
             let qualified = qualify_new_table_name(name);
             let existing = self.get_table_by_name(&qualified)?;
             self.create_table_typed_resolved(
-                &qualified,
-                existing.as_ref(),
-                columns,
-                defaults,
-                not_nulls,
-                types,
-                comments,
-                sparse_stores,
+                CreateTableResolved {
+                    name: &qualified,
+                    existing: existing.as_ref(),
+                    columns,
+                    defaults,
+                    not_nulls,
+                    types,
+                    comments,
+                    sparse_stores,
+                },
                 true,
             )
         }
@@ -1375,6 +1368,28 @@ impl Catalog {
         sparse_stores: &[Option<SparseStore>],
     ) -> Result<TableMeta> {
         self.create_table_typed_resolved(
+            CreateTableResolved {
+                name,
+                existing,
+                columns,
+                defaults,
+                not_nulls,
+                types,
+                comments,
+                sparse_stores,
+            },
+            true,
+        )
+    }
+
+    /// The body of both entries: `resolved` says the caller already looked the
+    /// name up, so a duplicate is decided from `existing` alone.
+    fn create_table_typed_resolved(
+        &self,
+        args: CreateTableResolved<'_>,
+        resolved: bool,
+    ) -> Result<TableMeta> {
+        let CreateTableResolved {
             name,
             existing,
             columns,
@@ -1383,25 +1398,7 @@ impl Catalog {
             types,
             comments,
             sparse_stores,
-            true,
-        )
-    }
-
-    /// The body of both entries: `resolved` says the caller already looked the
-    /// name up, so a duplicate is decided from `existing` alone.
-    #[allow(clippy::too_many_arguments)]
-    fn create_table_typed_resolved(
-        &self,
-        name: &str,
-        existing: Option<&TableMeta>,
-        columns: &[String],
-        defaults: &[Option<String>],
-        not_nulls: &[bool],
-        types: &[String],
-        comments: &[Option<String>],
-        sparse_stores: &[Option<SparseStore>],
-        resolved: bool,
-    ) -> Result<TableMeta> {
+        } = args;
         let _ddl = self.begin_ddl();
         // The `CREATE TABLE … PROPERTIES (bloom_filter_columns = …)` flag is
         // **not** recorded here: the reference's `ColumnDef::ToJson` omits
@@ -1458,7 +1455,7 @@ impl Catalog {
         Ok(meta)
     }
 
-    columns_basic_fn!(
+    columns_fn!(
         /// Appends columns (with optional defaults / NOT NULL) to an existing table.
         pub fn add_columns(self, name, columns, defaults, not_nulls) {
             let _ddl = self.begin_ddl();
@@ -1475,9 +1472,9 @@ impl Catalog {
         }
     );
 
-    columns_metadata_fn!(
+    columns_fn!(
         /// Appends columns with type text.
-        pub fn add_columns_typed(self, name, columns, defaults, not_nulls, types, comments) {
+        pub fn add_columns_typed(self, name, columns, defaults, not_nulls, types: &[String], comments: &[Option<String>]) {
             let _ddl = self.begin_ddl();
             self.add_columns_typed_with_sparse_stores(
                 name,
@@ -1491,9 +1488,9 @@ impl Catalog {
         }
     );
 
-    columns_sparse_fn!(
+    columns_fn!(
         /// Appends columns with type text and their `SPARSE` storage hints.
-        pub fn add_columns_typed_with_sparse_stores(self, name, columns, defaults, not_nulls, types, comments, sparse_stores) {
+        pub fn add_columns_typed_with_sparse_stores(self, name, columns, defaults, not_nulls, types: &[String], comments: &[Option<String>], sparse_stores: &[Option<SparseStore>]) {
             let _ddl = self.begin_ddl();
             let mut meta = self
                 .get_table_by_name(name)?
@@ -1755,29 +1752,7 @@ impl Catalog {
     }
 
     pub fn get_table_by_name(&self, name: &str) -> Result<Option<TableMeta>> {
-        // Inside a capture the read is answered through an overlay of the
-        // transaction's own uncommitted DDL, so a cached record would answer
-        // from before that DDL. Captures are DDL-only and short, so they simply
-        // bypass the cache.
-        if self.captures_ddl() {
-            return self.get_table_by_name_uncached(name);
-        }
-        let epoch = self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst);
-        if let Some(meta) = self.table_cache.lock().unwrap().get(name) {
-            return Ok(Some(meta.clone()));
-        }
-        let found = self.get_table_by_name_uncached(name)?;
-        if let Some(meta) = &found {
-            // Publish only a record read inside one invalidation epoch. The
-            // comparison and the insert hold the cache lock, which
-            // `invalidate_tables` also takes to bump the epoch, so a clear
-            // cannot slip between them.
-            let mut cache = self.table_cache.lock().unwrap();
-            if self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
-                cache.insert(name.to_string(), meta.clone());
-            }
-        }
-        Ok(found)
+        self.with_cached_table(name, |meta| meta.clone())
     }
 
     fn get_table_by_name_uncached(&self, name: &str) -> Result<Option<TableMeta>> {

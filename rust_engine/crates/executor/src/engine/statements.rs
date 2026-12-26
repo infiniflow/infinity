@@ -1965,10 +1965,7 @@ fn install_engine_chunk_store(
 }
 
 fn profile_mark(profile: bool, phase: &mut std::time::Instant, name: &str) {
-    if profile {
-        eprintln!("open {name}: {:?}", phase.elapsed());
-    }
-    *phase = std::time::Instant::now();
+    super::phase_mark("open", profile, phase, name);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4065,6 +4062,30 @@ fn insert_multivector_cell(
     }
 }
 
+macro_rules! set_mv_config_field {
+    ($cfg:ident, $key:ident, $value:ident, $name:literal, $field:ident) => {
+        if $key.eq_ignore_ascii_case($name) {
+            if let Ok(v) = $value.trim().parse() {
+                $cfg.$field = v;
+            }
+        }
+    };
+}
+
+macro_rules! mv_config_fn {
+    ($(#[$meta:meta])* $fn_name:ident, $ty:ident, $index:literal, $($field:ident = $default:expr => $key:literal),+ $(,)?) => {
+        $(#[$meta])*
+        pub(crate) fn $fn_name(&self, table: &str, index: &str) -> Option<$ty> {
+            let cfg = $ty {
+                $($field: $default,)+
+            };
+            self.multivector_config(table, index, $index, cfg, |cfg, key, value| {
+                $(set_mv_config_field!(cfg, key, value, $key, $field);)+
+            })
+        }
+    };
+}
+
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
     /// and survive a reopen only if a checkpoint ran after they committed.
@@ -5341,14 +5362,13 @@ impl Engine {
     /// Per process only: a restart rebuilds the buffer by replaying the WAL
     /// above the newest checkpoint frame, so a mark kept in the store would say
     /// nothing the replay does not.
-    pub(crate) fn mirror_dirty(&self, table: &str) -> bool {
+    fn cached_table_flag(&self, table: &str, flag: impl FnOnce(&TableEntry) -> bool) -> bool {
         let key = self.table_key(table);
-        self.tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .map(|entry| entry.mirror_dirty)
-            .unwrap_or(false)
+        self.tables.lock().unwrap().get(&key).is_some_and(flag)
+    }
+
+    pub(crate) fn mirror_dirty(&self, table: &str) -> bool {
+        self.cached_table_flag(table, |entry| entry.mirror_dirty)
     }
 
     /// Whether the table has block files at all. A table whose rows were only
@@ -6095,14 +6115,7 @@ impl Engine {
 
     /// True when `table` has been written in more than one batch.
     pub(crate) fn multi_segment(&self, table: &str) -> bool {
-        let key = self.table_key(table);
-        self.tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .map(|e| e.write_batches)
-            .unwrap_or(0)
-            >= 2
+        self.cached_table_flag(table, |e| e.write_batches >= 2)
     }
 
     /// Lookup through the catalog cache, preserving its error.
@@ -6369,17 +6382,14 @@ impl Engine {
     /// Direct-from-`Literal` sibling of [`Self::publish_encoded_rows_with`]:
     /// avoids encoding every column into tab-escaped `row_text` only to split
     /// and parse it back cell by cell.
-    pub(crate) fn publish_literal_rows_with<F>(
+    pub(crate) fn publish_literal_rows_with(
         &self,
         table: &str,
         rows: &[Vec<Literal>],
         rendered: &[Vec<String>],
         seq_at: impl Fn(usize) -> usize,
-        also: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
-    {
+        also: impl FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
+    ) -> Result<()> {
         let (defaults, types) = self.publish_row_context(table);
         let len = rows.len().min(rendered.len());
         self.publish_chunks(table, len, seq_at, also, |k| {
@@ -6393,16 +6403,13 @@ impl Engine {
     /// The INSERT path converts each row once before the commit so the typed WAL
     /// and the block mirror see the same values; this only chunks and forwards
     /// them, matching `publish_literal_rows_with`'s chunked publish.
-    pub(crate) fn publish_values_with<F>(
+    pub(crate) fn publish_values_with(
         &self,
         table: &str,
         rows: &[Vec<Value>],
+        also: impl FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
         seq_at: impl Fn(usize) -> usize,
-        also: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
-    {
+    ) -> Result<()> {
         self.publish_chunks(table, rows.len(), seq_at, also, |k| Ok(rows[k].clone()))
     }
 
@@ -11666,44 +11673,16 @@ impl Engine {
             })
     }
 
-    /// `CREATE INDEX … USING EMVB WITH (pq_subspace_num=…, pq_subspace_bits=…)`
-    /// on `table.column`.
-    pub(crate) fn mv_emvb_config(&self, table: &str, index: &str) -> Option<EmvbConfig> {
-        let cfg = EmvbConfig {
-            subspace_num: 1,
-            subspace_bits: 8,
-        };
-        self.multivector_config(table, index, "EMVB", cfg, |cfg, key, value| {
-            if key.eq_ignore_ascii_case("pq_subspace_num") {
-                if let Ok(v) = value.trim().parse() {
-                    cfg.subspace_num = v;
-                }
-            } else if key.eq_ignore_ascii_case("pq_subspace_bits") {
-                if let Ok(v) = value.trim().parse() {
-                    cfg.subspace_bits = v;
-                }
-            }
-        })
-    }
+    mv_config_fn!(
+        /// `CREATE INDEX … USING EMVB WITH (pq_subspace_num=…, pq_subspace_bits=…)`
+        /// on `table.column`.
+        mv_emvb_config, EmvbConfig, "EMVB", subspace_num = 1 => "pq_subspace_num", subspace_bits = 8 => "pq_subspace_bits"
+    );
 
-    /// `CREATE INDEX … USING SMVE WITH (width=…, topk=…)` on `table.column`.
-    pub(crate) fn mv_smve_config(&self, table: &str, index: &str) -> Option<SmveConfig> {
-        let cfg = SmveConfig {
-            width: 2048,
-            topk: 8,
-        };
-        self.multivector_config(table, index, "SMVE", cfg, |cfg, key, value| {
-            if key.eq_ignore_ascii_case("width") {
-                if let Ok(v) = value.trim().parse() {
-                    cfg.width = v;
-                }
-            } else if key.eq_ignore_ascii_case("topk") {
-                if let Ok(v) = value.trim().parse() {
-                    cfg.topk = v;
-                }
-            }
-        })
-    }
+    mv_config_fn!(
+        /// `CREATE INDEX … USING SMVE WITH (width=…, topk=…)` on `table.column`.
+        mv_smve_config, SmveConfig, "SMVE", width = 2048 => "width", topk = 8 => "topk"
+    );
 
     /// Exact MaxSim for `seqs`, read from the column's blocks.
     ///
@@ -12834,27 +12813,25 @@ impl Engine {
     /// 18446744073709551615. The reference reports the configured capacity
     /// (`ResultCacheManager::cache_num_capacity`, default
     /// `DEFAULT_CACHE_RESULT_CAPACITY`), so the sentinel must not be visible.
-    pub(crate) fn reported_result_cache_capacity(&self) -> usize {
+    fn config_usize(&self, key: &str, default: usize) -> usize {
         self.context
             .config
             .lock()
             .unwrap()
-            .get("cache_result_capacity")
+            .get(key)
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1024)
+            .unwrap_or(default)
+    }
+
+    pub(crate) fn reported_result_cache_capacity(&self) -> usize {
+        self.config_usize("cache_result_capacity", 1024)
     }
 
     /// Maximum cached entries (`cache_result_capacity`); `usize::MAX` means
     /// unbounded. Only the internal cache check uses this sentinel — see
     /// [`Self::reported_result_cache_capacity`] for what a client sees.
     pub(crate) fn result_cache_capacity(&self) -> usize {
-        self.context
-            .config
-            .lock()
-            .unwrap()
-            .get("cache_result_capacity")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(usize::MAX)
+        self.config_usize("cache_result_capacity", usize::MAX)
     }
 
     /// Validates `CREATE INDEX … USING <kind> WITH (…)`: the index kind must
@@ -14280,7 +14257,7 @@ impl Engine {
         if !field_query_is_boolean(params) {
             return self
                 .search_field_query_bm25(
-                    table, query, pred, in_filter, opt_filter, params, hidden, columns,
+                    table, query, params, pred, in_filter, opt_filter, hidden, columns,
                 )
                 .await;
         }
@@ -14423,10 +14400,10 @@ impl Engine {
         &self,
         table: &str,
         query: &str,
+        params: &str,
         pred: Option<&Expr>,
         in_filter: Option<&Expr>,
         opt_filter: Option<&Expr>,
-        params: &str,
         hidden: &[String],
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {

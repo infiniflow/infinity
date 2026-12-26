@@ -42,11 +42,11 @@
 use crate::format::FormatError;
 use crate::invertedindex::disk_segment_reader::SegmentIndexReader;
 use crate::invertedindex::format::{
-    build_fst, decode_column_lengths, decode_position_list, decode_u16_block, decode_u32_field,
-    encode_column_lengths, encode_dic, encode_term_meta_region_with_offsets, fulltext_chunk_file,
-    write_vint, DocListEncoder, DocListFormatOption, PositionListEncoder, TermMeta, TermMetaFlags,
-    TermPostings, FULLTEXT_DICT_SUFFIX, FULLTEXT_LENGTH_SUFFIX, FULLTEXT_POSTING_SUFFIX,
-    MAX_DOC_PER_RECORD, OF_POSITION_LIST,
+    decode_column_lengths, decode_position_list, decode_u16_block, decode_u32_field,
+    encode_column_lengths, encode_term_dic, fulltext_chunk_file, write_vint, DocListEncoder,
+    DocListFormatOption, PositionListEncoder, TermMeta, TermMetaFlags, TermPostings,
+    FULLTEXT_DICT_SUFFIX, FULLTEXT_LENGTH_SUFFIX, FULLTEXT_POSTING_SUFFIX, MAX_DOC_PER_RECORD,
+    OF_POSITION_LIST,
 };
 
 /// One decoded doc-list mini-block (`PostingDecoder::DecodeDocList`).
@@ -679,10 +679,7 @@ impl ColumnIndexMerger {
             terms.push(term.into_bytes());
         }
 
-        let (meta_region, offsets) = encode_term_meta_region_with_offsets(&metas, self.flags);
-        let entries: Vec<(Vec<u8>, u64)> = terms.into_iter().zip(offsets).collect();
-        let fst = build_fst(&entries);
-        let dic = encode_dic(&meta_region, &fst);
+        let dic = encode_term_dic(&metas, self.flags, terms);
         let len_bytes = encode_column_lengths(&column_lengths);
 
         // What a predicate still sees once the deleted rows are dropped: the

@@ -48,9 +48,10 @@ pub(crate) fn current() -> Option<Cancellation> {
 }
 
 pub(crate) fn sync_scope<T>(cancellation: Option<Cancellation>, action: impl FnOnce() -> T) -> T {
-    match cancellation {
-        Some(cancellation) => PG_CANCELLATION.sync_scope(cancellation, action),
-        None => action(),
+    if let Some(cancellation) = cancellation {
+        PG_CANCELLATION.sync_scope(cancellation, action)
+    } else {
+        action()
     }
 }
 

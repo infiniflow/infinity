@@ -20,7 +20,7 @@ from typing import Any
 from infinity import InfinityConnection
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
-from infinity.remote_thrift.client import ThriftInfinityClient
+from infinity.remote_thrift.client import ThriftInfinityClient, disconnect_on_gc
 from infinity.remote_thrift.db import RemoteDatabase
 from infinity.remote_thrift.infinity_thrift_rpc import ttypes
 from infinity.remote_thrift.protocol_helpers import (
@@ -49,11 +49,7 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
         self._is_connected = True
 
     def __del__(self):
-        try:
-            if hasattr(self, "_is_connected") and self._is_connected:
-                self.disconnect()
-        except Exception:
-            pass  # Ignore errors in destructor
+        disconnect_on_gc(self)
 
     @name_validity_check("db_name", "DB")
     def create_database(

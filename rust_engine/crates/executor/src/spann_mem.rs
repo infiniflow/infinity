@@ -376,15 +376,25 @@ impl SpannTail {
     /// because the tail is bounded by the dump trigger (`max_partition_size ×
     /// 64` rows) - the same bound the flat candidate list had, without the raw
     /// vectors behind it.
-    #[cfg(test)]
-    pub(crate) fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
+    fn with_tail<R>(
+        &self,
+        beam: Option<usize>,
+        f: impl FnOnce(&IncIndex, &common::RowBitmap, usize) -> R,
+    ) -> R {
         let tree = recover_poisoned(self.tree.read(), "tail tree");
         let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
         let budget = self.budget(&tree, beam);
-        let mut hits = tree.search(q, k + dead.len() as usize, budget);
-        hits.retain(|(id, _)| !dead.contains(*id));
-        hits.truncate(k);
-        hits
+        f(&tree, &dead, budget)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
+        self.with_tail(beam, |tree, dead, budget| {
+            let mut hits = tree.search(q, k + dead.len() as usize, budget);
+            hits.retain(|(id, _)| !dead.contains(*id));
+            hits.truncate(k);
+            hits
+        })
     }
 
     pub(crate) fn search_intervals(
@@ -393,12 +403,11 @@ impl SpannTail {
         k: usize,
         beam: Option<usize>,
     ) -> Vec<(u64, f32, f32)> {
-        let tree = recover_poisoned(self.tree.read(), "tail tree");
-        let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
-        let budget = self.budget(&tree, beam);
-        let mut hits = tree.search_intervals(q, k + dead.len() as usize, budget);
-        hits.retain(|(id, _, _)| !dead.contains(*id));
-        hits
+        self.with_tail(beam, |tree, dead, budget| {
+            let mut hits = tree.search_intervals(q, k + dead.len() as usize, budget);
+            hits.retain(|(id, _, _)| !dead.contains(*id));
+            hits
+        })
     }
 
     pub(crate) fn search_filtered_intervals(
@@ -408,13 +417,12 @@ impl SpannTail {
         beam: Option<usize>,
         allowed: &common::RowMask,
     ) -> Vec<(u64, f32, f32)> {
-        let tree = recover_poisoned(self.tree.read(), "tail tree");
-        let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
-        let budget = self.budget(&tree, beam);
-        let mut hits =
-            tree.search_masked_intervals(q, k + dead.len() as usize, budget, Some(allowed));
-        hits.retain(|(id, _, _)| !dead.contains(*id));
-        hits
+        self.with_tail(beam, |tree, dead, budget| {
+            let mut hits =
+                tree.search_masked_intervals(q, k + dead.len() as usize, budget, Some(allowed));
+            hits.retain(|(id, _, _)| !dead.contains(*id));
+            hits
+        })
     }
 
     /// The leaf budget for a tail query.
@@ -559,6 +567,34 @@ pub(crate) enum SpannHandle {
     File(Vec<Arc<FileChain>>),
 }
 
+fn chain_fanout(
+    chains: &[Arc<FileChain>],
+    q: &[f32],
+) -> (
+    Vec<Arc<storage::knn_index::spann::ChunkChain>>,
+    Arc<[f32]>,
+    usize,
+) {
+    let items = chains
+        .iter()
+        .map(|entry| Arc::clone(&entry.chain))
+        .collect();
+    (items, Arc::from(q), chains.len())
+}
+
+fn chain_search_intervals(
+    entry: &FileChain,
+    q: &[f32],
+    k: usize,
+    beam: Option<usize>,
+    allowed: Option<&common::RowMask>,
+) -> Vec<(u64, f32, f32)> {
+    match allowed {
+        Some(allowed) => entry.chain.search_filtered_intervals(q, k, beam, allowed),
+        None => entry.chain.search_intervals(q, k, beam),
+    }
+}
+
 /// Orders a union of per-chunk answers the way the metric ranks, so truncating
 /// it keeps the global best rather than each chunk's best.
 #[cfg(test)]
@@ -628,12 +664,7 @@ impl SpannHandle {
                 // reason; the callers that used to drive it synchronously now
                 // await it.
                 let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
-                        .iter()
-                        .map(|entry| Arc::clone(&entry.chain))
-                        .collect();
-                    let shared_query: Arc<[f32]> = Arc::from(q);
-                    let workers = chains.len();
+                    let (items, shared_query, workers) = chain_fanout(chains, q);
                     match index::parallel::map_cpu_bound(items, workers, move |chain| {
                         Ok(chain.search(shared_query.as_ref(), k, beam))
                     })
@@ -798,14 +829,9 @@ impl SpannHandle {
             },
             SpannHandle::File(chains) => {
                 let per_chunk: Vec<Vec<(u64, f32, f32)>> = if chains.len() > 1 {
-                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
-                        .iter()
-                        .map(|entry| Arc::clone(&entry.chain))
-                        .collect();
-                    let shared_query: Arc<[f32]> = Arc::from(q);
+                    let (items, shared_query, workers) = chain_fanout(chains, q);
                     let shared_allowed: Option<Arc<common::RowMask>> =
                         allowed.cloned().map(Arc::new);
-                    let workers = chains.len();
                     match index::parallel::map_cpu_bound(items, workers, move |chain| {
                         Ok(match shared_allowed.as_ref() {
                             Some(allowed) => chain.search_filtered_intervals(
@@ -822,23 +848,13 @@ impl SpannHandle {
                         Ok(answers) => answers,
                         Err(_) => chains
                             .iter()
-                            .map(|entry| match allowed {
-                                Some(allowed) => {
-                                    entry.chain.search_filtered_intervals(q, k, beam, allowed)
-                                }
-                                None => entry.chain.search_intervals(q, k, beam),
-                            })
+                            .map(|entry| chain_search_intervals(entry, q, k, beam, allowed))
                             .collect(),
                     }
                 } else {
                     chains
                         .iter()
-                        .map(|entry| match allowed {
-                            Some(allowed) => {
-                                entry.chain.search_filtered_intervals(q, k, beam, allowed)
-                            }
-                            None => entry.chain.search_intervals(q, k, beam),
-                        })
+                        .map(|entry| chain_search_intervals(entry, q, k, beam, allowed))
                         .collect()
                 };
                 index::spann::search::merge_intervals(per_chunk, MAX_INTERVAL_ENTRIES)

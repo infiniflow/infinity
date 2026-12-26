@@ -49,12 +49,7 @@ pub struct BlockMeta {
 impl BlockMeta {
     /// C++ `BlockMeta::GetBlockDir()`.
     pub fn block_dir(&self, root: &Path) -> PathBuf {
-        root.join(block_dir(
-            self.id.db_id,
-            self.id.table_id,
-            self.id.segment_id,
-            self.id.block_id,
-        ))
+        self.id.dir(root)
     }
 }
 

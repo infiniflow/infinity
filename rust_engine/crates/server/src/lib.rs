@@ -178,16 +178,22 @@ impl<W: Write> TwOut<W> {
         self.write_field_begin(&TFieldIdentifier::new(field, TType::Struct, id))?;
         self.write_struct_begin(&TStructIdentifier::new(struct_name))
     }
+    fn begin_rpc_frame(
+        &mut self,
+        method: &str,
+        seq: i32,
+        request: &str,
+        reply: bool,
+    ) -> Result<()> {
+        let (msg_type, kind, field, id) = if reply {
+            (TMessageType::Reply, "result", "success", 0)
+        } else {
+            (TMessageType::Call, "args", "request", 1)
+        };
+        self.begin_rpc(method, msg_type, seq, kind, field, id, request)
+    }
     fn begin_call(&mut self, method: &str, seq: i32, request: &str) -> Result<()> {
-        self.begin_rpc(
-            method,
-            TMessageType::Call,
-            seq,
-            "args",
-            "request",
-            1,
-            request,
-        )
+        self.begin_rpc_frame(method, seq, request, false)
     }
     fn end_rpc(&mut self) -> Result<()> {
         self.write_field_stop()?;
@@ -201,15 +207,7 @@ impl<W: Write> TwOut<W> {
         self.end_rpc()
     }
     fn begin_reply(&mut self, method: &str, seq: i32, response: &str) -> Result<()> {
-        self.begin_rpc(
-            method,
-            TMessageType::Reply,
-            seq,
-            "result",
-            "success",
-            0,
-            response,
-        )
+        self.begin_rpc_frame(method, seq, response, true)
     }
     fn end_reply(&mut self) -> Result<()> {
         self.end_rpc()

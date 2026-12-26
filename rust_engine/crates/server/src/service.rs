@@ -388,20 +388,22 @@ fn as_list_database(arm: ArmResponse) -> Result<vg::ListDatabaseResponse, Server
     })
 }
 
+macro_rules! list_response {
+    ($response:ident, $field:ident, $arm:expr) => {
+        Ok(vg::$response {
+            error_code: Some(0),
+            error_msg: Some("OK".into()),
+            $field: Some(names($arm)?.into_iter().map(Into::into).collect()),
+        })
+    };
+}
+
 fn as_list_table(arm: ArmResponse) -> Result<vg::ListTableResponse, ServerError> {
-    Ok(vg::ListTableResponse {
-        error_code: Some(0),
-        error_msg: Some("OK".into()),
-        table_names: Some(names(arm)?.into_iter().map(Into::into).collect()),
-    })
+    list_response!(ListTableResponse, table_names, arm)
 }
 
 fn as_list_index(arm: ArmResponse) -> Result<vg::ListIndexResponse, ServerError> {
-    Ok(vg::ListIndexResponse {
-        error_code: Some(0),
-        error_msg: Some("OK".into()),
-        index_names: Some(names(arm)?.into_iter().map(Into::into).collect()),
-    })
+    list_response!(ListIndexResponse, index_names, arm)
 }
 
 fn as_show_table(arm: ArmResponse) -> Result<vg::ShowTableResponse, ServerError> {

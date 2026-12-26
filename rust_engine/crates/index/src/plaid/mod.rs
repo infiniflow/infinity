@@ -31,17 +31,43 @@ pub use merger::{
 };
 pub use quantizer::PlaidQuantizer;
 
+fn read_le_at<const N: usize>(
+    bytes: &[u8],
+    at: &mut usize,
+    truncated: &str,
+) -> ::common::Result<[u8; N]> {
+    let v = bytes
+        .get(*at..*at + N)
+        .ok_or_else(|| ::common::Error::Invalid(truncated.into()))?;
+    *at += N;
+    Ok(v.try_into().unwrap())
+}
+
 /// Reads one little-endian `u32` from a sectioned buffer, advancing `at`.
 pub(crate) fn read_u32_le_at(
     bytes: &[u8],
     at: &mut usize,
     truncated: &str,
 ) -> ::common::Result<u32> {
-    let v = bytes
-        .get(*at..*at + 4)
-        .ok_or_else(|| ::common::Error::Invalid(truncated.into()))?;
-    *at += 4;
-    Ok(u32::from_le_bytes(v.try_into().unwrap()))
+    Ok(u32::from_le_bytes(read_le_at::<4>(bytes, at, truncated)?))
+}
+
+/// Reads one little-endian `u64` from a sectioned buffer, advancing `at`.
+pub(crate) fn read_u64_le_at(
+    bytes: &[u8],
+    at: &mut usize,
+    truncated: &str,
+) -> ::common::Result<u64> {
+    Ok(u64::from_le_bytes(read_le_at::<8>(bytes, at, truncated)?))
+}
+
+/// Reads one little-endian `f32` from a sectioned buffer, advancing `at`.
+pub(crate) fn read_f32_le_at(
+    bytes: &[u8],
+    at: &mut usize,
+    truncated: &str,
+) -> ::common::Result<f32> {
+    Ok(f32::from_le_bytes(read_le_at::<4>(bytes, at, truncated)?))
 }
 
 /// Pushes the shared PLAID centroid header fields.
@@ -56,6 +82,50 @@ pub(crate) fn push_plaid_centroid_header(
     out.extend_from_slice(&nbits.to_le_bytes());
     out.extend_from_slice(&n_centroids.to_le_bytes());
     out.push(u8::from(has_quantizer));
+}
+
+/// Pushes the shared PLAID centroid header, centroids and norm table.
+pub(crate) fn push_plaid_centroids(
+    out: &mut Vec<u8>,
+    embedding_dimension: u32,
+    nbits: u32,
+    n_centroids: u32,
+    has_quantizer: bool,
+    centroids: &[f32],
+    norms: &[f32],
+) {
+    push_plaid_centroid_header(out, embedding_dimension, nbits, n_centroids, has_quantizer);
+    for value in centroids {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in norms {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Serializes the global centroid header, tables and optional quantizer.
+pub(crate) fn serialize_plaid_centroids(
+    embedding_dimension: u32,
+    nbits: u32,
+    n_centroids: u32,
+    centroids: &[f32],
+    norms: &[f32],
+    quantizer: Option<&PlaidQuantizer>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_plaid_centroids(
+        &mut out,
+        embedding_dimension,
+        nbits,
+        n_centroids,
+        quantizer.is_some(),
+        centroids,
+        norms,
+    );
+    if let Some(quantizer) = quantizer {
+        quantizer.save(&mut out);
+    }
+    out
 }
 
 /// Worker count for the parallel PLAID k-means.

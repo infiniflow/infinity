@@ -100,15 +100,13 @@ func SelectResToPolars(res interface{}) (interface{}, error) {
 
 // TraverseConditions traverses SQL conditions and converts them to expressions
 func TraverseConditions(cond interface{}) interface{} {
-	// This is a placeholder implementation
-	// In the actual implementation, this would traverse SQL conditions
+	// TODO: walk the condition tree once implemented.
 	return cond
 }
 
 // GetRemoteConstantExprFromValue converts a Go value to a remote constant expression
 func GetRemoteConstantExprFromValue(value interface{}) interface{} {
-	// This is a placeholder implementation
-	// In the actual implementation, this would convert the value to a remote constant expression
+	// TODO: convert supported Go types once implemented.
 	return value
 }
 

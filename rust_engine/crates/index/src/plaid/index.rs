@@ -324,24 +324,14 @@ impl PlaidIndex {
     /// then the centroids (`n × embedding_dim` f32), their `-0.5·‖c‖²` table
     /// (`n` f32) and, when present, `PlaidQuantizer::Save`.
     pub fn save_plaid_centroids(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        super::push_plaid_centroid_header(
-            &mut out,
+        super::serialize_plaid_centroids(
             self.embedding_dimension,
             self.nbits,
             self.n_centroids,
-            self.quantizer.is_some(),
-        );
-        for value in self.centroids_data() {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in self.centroid_norms_neg_half() {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        if let Some(quantizer) = &self.quantizer {
-            quantizer.save(&mut out);
-        }
-        out
+            self.centroids_data(),
+            self.centroid_norms_neg_half(),
+            self.quantizer.as_ref(),
+        )
     }
 
     pub fn centroids_data(&self) -> &[f32] {

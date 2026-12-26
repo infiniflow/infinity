@@ -209,6 +209,31 @@ fn acquire(
     Ok((map, true))
 }
 
+/// Maps `file` through the shared registry and charges the mapping counters
+/// once per object.
+#[allow(unsafe_code)]
+fn map_file(
+    file: &std::fs::File,
+    path: &Path,
+    key: ObjectKey,
+) -> std::io::Result<std::sync::Arc<Mmap>> {
+    let table = crate::format::table_of_path(path);
+    // SAFETY: the mapping is read-only and the file is immutable while it is
+    // mapped (see `open_path`/`open_range`); `Mmap` keeps the mapping valid
+    // after the descriptor is closed.
+    let (map, created) = acquire(key, table, || {
+        unsafe { Mmap::map(file) }.map(std::sync::Arc::new)
+    })?;
+    if created {
+        MAPPINGS.fetch_add(1, Ordering::Relaxed);
+        // The whole mapping is charged, even for a windowed reader: the charge
+        // is what `release_mapped_pages` reclaims, and that is a property of
+        // the mapping, not of the window one reader looks at.
+        MAPPED_BYTES.fetch_add(map.len(), Ordering::Relaxed);
+    }
+    Ok(map)
+}
+
 /// Gives back one reader's reference to `key`.
 ///
 /// The entry - and with it the mapping - stays idle, so the next open skips the
@@ -393,17 +418,7 @@ impl MappedFile {
             return Ok(Self::empty());
         }
         let key = object_key(&file, path);
-        // SAFETY: the mapping is read-only and the file is immutable while it
-        // is mapped (see the function docs). `Mmap` keeps the mapping valid
-        // after the descriptor is closed, so the file is dropped at once.
-        let table = crate::format::table_of_path(path);
-        let (map, created) = acquire(key, table, || {
-            unsafe { Mmap::map(&file) }.map(std::sync::Arc::new)
-        })?;
-        if created {
-            MAPPINGS.fetch_add(1, Ordering::Relaxed);
-            MAPPED_BYTES.fetch_add(map.len(), Ordering::Relaxed);
-        }
+        let map = map_file(&file, path, key)?;
         let len = map.len();
         Ok(Self {
             map: Some(map),
@@ -441,21 +456,7 @@ impl MappedFile {
                 )
             })?;
         let key = object_key(&file, path);
-        // SAFETY: the mapping is read-only and the object file is immutable
-        // while it is mapped (a persisted object is replaced, never truncated
-        // in place).
-        let table = crate::format::table_of_path(path);
-        let (map, created) = acquire(key, table, || {
-            unsafe { Mmap::map(&file) }.map(std::sync::Arc::new)
-        })?;
-        if created {
-            MAPPINGS.fetch_add(1, Ordering::Relaxed);
-            // The whole object is what can become resident, so it is charged
-            // whole: the charge is what `release_mapped_pages` reclaims, and
-            // that is a property of the mapping, not of the window one reader
-            // looks at.
-            MAPPED_BYTES.fetch_add(map.len(), Ordering::Relaxed);
-        }
+        let map = map_file(&file, path, key)?;
         Ok(Self {
             map: Some(map),
             range: offset..end,

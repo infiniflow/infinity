@@ -14,6 +14,12 @@ const PREVIEW: &str =
     "SELECT (tableoid::text || ':' || ctid::text || ':' || xmin::text) AS \"__DBX_ROWID\", \
     id, value FROM public.duplicate_rows ORDER BY ctid";
 
+struct PhaseRows<'a> {
+    before: &'a [Vec<Value>],
+    after: &'a [Vec<Value>],
+    evidence: &'a mut Vec<Value>,
+}
+
 fn prepare(
     rows: Vec<Vec<Value>>,
     index: usize,
@@ -145,31 +151,29 @@ async fn update_phase(
 
 async fn stale_phase(
     query: &impl AsyncFn(&str) -> Result<dbx::types::QueryResult, String>,
-    before: &[Vec<Value>],
-    after: &[Vec<Value>],
-    evidence: &mut Vec<Value>,
+    rows: &mut PhaseRows<'_>,
 ) -> Result<(), String> {
-    let stale = stale_rows(before, after)?;
+    let stale = stale_rows(rows.before, rows.after)?;
     for value in [Some("incorrect"), None] {
         let plan = prepare(stale.clone(), 1, value)?;
         check_guard(query, &plan, 0).await?;
-        evidence.push(apply_plan(query, &plan, 0).await?);
+        let evidence = apply_plan(query, &plan, 0).await?;
+        rows.evidence.push(evidence);
     }
     Ok(())
 }
 
 async fn delete_phase(
     query: &impl AsyncFn(&str) -> Result<dbx::types::QueryResult, String>,
-    before: &[Vec<Value>],
-    after: &[Vec<Value>],
-    evidence: &mut Vec<Value>,
+    rows: &mut PhaseRows<'_>,
 ) -> Result<Vec<Vec<Value>>, String> {
-    let delete = prepare(after.to_vec(), 1, None)?;
+    let delete = prepare(rows.after.to_vec(), 1, None)?;
     check_guard(query, &delete, 1).await?;
-    evidence.push(apply_plan(query, &delete, 1).await?);
+    let evidence = apply_plan(query, &delete, 1).await?;
+    rows.evidence.push(evidence);
     check_guard(query, &delete, 0).await?;
     let remaining = query(PREVIEW).await?.rows;
-    validate_remaining_rows(before, &remaining)?;
+    validate_remaining_rows(rows.before, &remaining)?;
     Ok(remaining)
 }
 
@@ -195,8 +199,13 @@ pub async fn check(url: &str) -> Result<Value, String> {
     let before = reset_duplicate_table(&query).await?;
     let mut evidence = Vec::new();
     let after = update_phase(&query, &before, &mut evidence).await?;
-    stale_phase(&query, &before, &after, &mut evidence).await?;
-    let remaining = delete_phase(&query, &before, &after, &mut evidence).await?;
+    let mut rows = PhaseRows {
+        before: &before,
+        after: &after,
+        evidence: &mut evidence,
+    };
+    stale_phase(&query, &mut rows).await?;
+    let remaining = delete_phase(&query, &mut rows).await?;
     let (concurrent, final_rows) = race_phase(&query, url, &remaining).await?;
     pool.close();
     Ok(

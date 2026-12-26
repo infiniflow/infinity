@@ -24,7 +24,7 @@
 //! (`SearchIndex`: centroid selection + part scan) and
 //! `ivf_index_storage_parts_impl.cpp` (plain part layout).
 
-use crate::vector::l2_sq;
+use crate::vector::{l2_sq, set_centroid_means};
 
 /// One centroid's assigned vectors: a parallel offset array plus the vectors
 /// themselves.
@@ -250,6 +250,25 @@ fn search_probe_centroids(
     Some(probe_centroids(centroid_count, nprobe, score))
 }
 
+fn probe_query_centroids(
+    request: &crate::IvfFilteredQuery<'_>,
+    dims: usize,
+    centroid_count: usize,
+    parts_empty: bool,
+    score: impl Fn(&[f32], usize, &str) -> f32,
+) -> Option<Vec<usize>> {
+    let query = request.query;
+    search_probe_centroids(
+        request.k,
+        dims,
+        query.len(),
+        centroid_count,
+        parts_empty,
+        request.nprobe,
+        |centroid| score(query, centroid, request.metric),
+    )
+}
+
 fn score_centroid_at(
     centroids: &[f32],
     dims: usize,
@@ -326,22 +345,20 @@ impl IvfIndex {
     /// Testing the mask after the truncation instead is what made a
     /// mostly-deleted segment answer an empty top-k: `k` slots were filled with
     /// rows the mask then rejected.
-    pub fn candidates_filtered(
-        &self,
-        query: &[f32],
-        k: usize,
-        nprobe: usize,
-        metric: &str,
-        allowed: Option<&common::RowMask>,
-    ) -> Vec<u32> {
-        let Some(centroids) = search_probe_centroids(
+    pub fn candidates_filtered(&self, request: crate::IvfFilteredQuery<'_>) -> Vec<u32> {
+        let crate::IvfFilteredQuery {
+            query,
             k,
+            metric,
+            allowed,
+            ..
+        } = request;
+        let Some(centroids) = probe_query_centroids(
+            &request,
             self.dims,
-            query.len(),
             self.centroid_count,
             self.parts.is_empty(),
-            nprobe,
-            |c| {
+            |query, c, metric| {
                 let at = c * self.dims;
                 self.score(query, &self.centroids[at..at + self.dims], metric)
             },
@@ -501,22 +518,17 @@ impl IvfSqIndex {
 
     /// [`Self::candidates`] with the statement's filter applied per offset,
     /// before the row can take a result slot (`IVF_Filter`).
-    pub fn candidates_filtered(
-        &self,
-        query: &[f32],
-        k: usize,
-        nprobe: usize,
-        metric: &str,
-        allowed: Option<&common::RowMask>,
-    ) -> Vec<u32> {
-        let Some(centroids) = search_probe_centroids(
-            k,
+    pub fn candidates_filtered(&self, request: crate::IvfFilteredQuery<'_>) -> Vec<u32> {
+        let query = request.query;
+        let k = request.k;
+        let metric = request.metric;
+        let allowed = request.allowed;
+        let Some(centroids) = probe_query_centroids(
+            &request,
             self.dims,
-            query.len(),
             self.centroid_count,
             self.parts.is_empty(),
-            nprobe,
-            |c| self.score_centroid(query, c, metric),
+            |query, c, metric| self.score_centroid(query, c, metric),
         ) else {
             return Vec::new();
         };
@@ -676,7 +688,9 @@ impl IvfSegment {
     }
 
     // Top-k candidate row offsets for `query`.
-    ivf_candidates!();
+    pub fn candidates(&self, query: &[f32], k: usize, nprobe: usize, metric: &str) -> Vec<u32> {
+        self.candidates_filtered(query, k, nprobe, metric, None)
+    }
 
     /// [`Self::candidates`] with the statement's filter, which every storage
     /// layout applies per offset as the reference's `IVF_Filter` does.
@@ -688,16 +702,17 @@ impl IvfSegment {
         metric: &str,
         allowed: Option<&common::RowMask>,
     ) -> Vec<u32> {
+        let request = crate::IvfFilteredQuery {
+            query,
+            k,
+            nprobe,
+            metric,
+            allowed,
+        };
         match self {
-            IvfSegment::Plain(index) => {
-                index.candidates_filtered(query, k, nprobe, metric, allowed)
-            }
-            IvfSegment::Scalar(index) => {
-                index.candidates_filtered(query, k, nprobe, metric, allowed)
-            }
-            IvfSegment::Product(index) => {
-                index.candidates_filtered(query, k, nprobe, metric, allowed)
-            }
+            Self::Plain(index) => index.candidates_filtered(request),
+            Self::Scalar(index) => index.candidates_filtered(request),
+            Self::Product(index) => index.candidates_filtered(request),
         }
     }
 
@@ -882,14 +897,7 @@ pub fn train_product_quantization(
                         sums[assign[i]][d] += *x as f64;
                     }
                 }
-                for c in 0..real {
-                    if counts[c] > 0 {
-                        centroids[c] = sums[c]
-                            .iter()
-                            .map(|s| (*s / counts[c] as f64) as f32)
-                            .collect();
-                    }
-                }
+                set_centroid_means(&mut centroids, &sums, &counts);
                 if !changed {
                     break;
                 }
@@ -962,14 +970,14 @@ impl IvfPqIndex {
 
     /// [`Self::candidates`] with the statement's filter applied per offset,
     /// before the row can take a result slot (`IVF_Filter`).
-    pub fn candidates_filtered(
-        &self,
-        query: &[f32],
-        k: usize,
-        nprobe: usize,
-        metric: &str,
-        allowed: Option<&common::RowMask>,
-    ) -> Vec<u32> {
+    pub fn candidates_filtered(&self, request: crate::IvfFilteredQuery<'_>) -> Vec<u32> {
+        let crate::IvfFilteredQuery {
+            query,
+            k,
+            nprobe,
+            metric,
+            allowed,
+        } = request;
         if k == 0
             || self.dims == 0
             || query.len() != self.dims

@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
 	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
@@ -21,13 +20,11 @@ func timed(label string, fn func() error) {
 }
 
 func main() {
-	hostFlag := flag.String("host", "127.0.0.1", "server host")
-	portFlag := flag.Int("port", 23817, "server port")
-	rowsFlag := flag.Int("rows", benchutil.EnvInt("SEC_ROWS", 100000), "number of rows")
+	flags := benchutil.DefineSecondaryFlags("SEC_ROWS", 100000)
 	flag.Parse()
 
-	rows := *rowsFlag
-	conn, db := benchutil.ConnectOrFatal(*hostFlag, *portFlag, true)
+	rows := *flags.Rows
+	conn, db := benchutil.ConnectOrFatal(*flags.Host, *flags.Port, true)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	if _, err := db.DropTable("sec_maint", infinity.ConflictTypeIgnore); err != nil {
@@ -41,10 +38,7 @@ func main() {
 	if err := benchutil.InsertBenchRows(tbl, 0, rows); err != nil {
 		log.Fatalf("insert: %v", err)
 	}
-	if err := conn.FlushData(); err != nil {
-		log.Fatalf("flush: %v", err)
-	}
-	time.Sleep(1 * time.Second)
+	benchutil.FlushAndWait(conn)
 
 	steps := []struct {
 		label  string

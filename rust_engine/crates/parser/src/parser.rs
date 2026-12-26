@@ -3071,22 +3071,31 @@ fn validate_fulltext_option(key: &str, value: &str) -> Result<()> {
     }
 }
 
-fn validate_operator_option(value: &str) -> Result<()> {
-    if !value.eq_ignore_ascii_case("and") && !value.eq_ignore_ascii_case("or") {
-        return Err(Error::Invalid(
-            "operator option must be \"and\" or \"or\"".into(),
-        ));
+fn validate_choice(value: &str, choices: &[&str], message: &str) -> Result<()> {
+    if !choices
+        .iter()
+        .any(|choice| value.eq_ignore_ascii_case(choice))
+    {
+        return Err(Error::Invalid(message.into()));
     }
     Ok(())
 }
 
+fn validate_operator_option(value: &str) -> Result<()> {
+    validate_choice(
+        value,
+        &["and", "or"],
+        "operator option must be \"and\" or \"or\"",
+    )
+}
+
 fn validate_similarity_option(value: &str) -> Result<()> {
-    if !value.eq_ignore_ascii_case("bm25") && !value.eq_ignore_ascii_case("boolean") {
-        return Err(Error::Invalid(
-            "similarity option must be \"BM25\" or \"boolean\"".into(),
-        ));
-    }
-    Ok(())
+    const CHOICES: &[&str] = &["bm25", "boolean"];
+    validate_choice(
+        value,
+        CHOICES,
+        "similarity option must be \"BM25\" or \"boolean\"",
+    )
 }
 
 fn validate_block_max_option(value: &str) -> Result<()> {

@@ -1,6 +1,6 @@
 import random
 
-from generate_util.cli import prepare_dirs_and_skip, run_generate
+from generate_util.cli import open_named_case, run_generate
 from generate_util.slt import write_ok
 
 
@@ -14,13 +14,12 @@ def generate(generate_if_exists: bool, copy_dir: str):
     slt_name = "/big_top.slt"
     table_name = "test_big_top"
 
-    csv_path = csv_dir + csv_name
-    slt_path = slt_dir + slt_name
-    copy_path = copy_dir + csv_name
-
-    if prepare_dirs_and_skip(csv_dir, slt_dir, csv_path, slt_path, generate_if_exists):
-        return
-    with open(csv_path, "w") as top_csv_file, open(slt_path, "w") as top_slt_file:
+    with open_named_case(
+        csv_dir, slt_dir, csv_name, slt_name, generate_if_exists, copy_dir
+    ) as case:
+        if case is None:
+            return
+        top_csv_file, top_slt_file, copy_path = case
         x = [i for i in range(row_n)]
         random.shuffle(x)
         for i in x:

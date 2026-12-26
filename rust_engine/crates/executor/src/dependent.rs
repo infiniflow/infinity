@@ -395,15 +395,18 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn map_args(&mut self, args: &[ExprAst]) -> Result<Vec<ExprAst>> {
+        args.iter()
+            .map(|arg| self.expr(arg))
+            .collect::<Result<Vec<_>>>()
+    }
+
     fn item(&mut self, item: &SelectItem) -> Result<SelectItem> {
         Ok(match item {
             SelectItem::Expr(expr) => SelectItem::Expr(self.expr(expr)?),
             SelectItem::Func { name, args } => SelectItem::Func {
                 name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.expr(arg))
-                    .collect::<Result<Vec<_>>>()?,
+                args: self.map_args(args)?,
             },
             SelectItem::Aggregate(agg) => {
                 let mut agg = agg.clone();
@@ -428,10 +431,7 @@ impl Builder<'_> {
             }
             ExprAst::Func { name, args } => ExprAst::Func {
                 name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.expr(arg))
-                    .collect::<Result<Vec<_>>>()?,
+                args: self.map_args(args)?,
             },
             ExprAst::Agg {
                 func,

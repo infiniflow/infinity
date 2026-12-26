@@ -57,27 +57,17 @@ impl PhysicalOperator for Filter {
         Some(Box::new(self.clone()))
     }
 
-    fn output_names(&self) -> Vec<String> {
-        // A filter does not rename anything; the names come from the operator
-        // below (C++ delegates `GetOutputNames` to `left_`).
-        Vec::new()
-    }
-
     fn execute(
         &self,
         _ctx: &mut OperatorContext,
         states: &mut OperatorStates,
         id: usize,
     ) -> Result<bool> {
-        let prev_complete = states.prev_complete(id);
-        let empty_source = states.prev_empty_source(id);
-        let blocks = states.take_prev(id);
-
-        let mut output = Vec::with_capacity(blocks.len());
-        for block in &blocks {
-            output.push(self.filter(block)?);
-        }
-
+        let (prev_complete, empty_source, blocks) = states.take_input(id);
+        let output = blocks
+            .iter()
+            .map(|block| self.filter(block))
+            .collect::<Result<Vec<_>>>()?;
         states.commit_output(id, empty_source, prev_complete, output);
         Ok(true)
     }

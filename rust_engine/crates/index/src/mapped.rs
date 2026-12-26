@@ -287,3 +287,17 @@ pub fn load_from_bytes<S: QuantizedStoreLoad>(
 pub(crate) fn check_record_buffer(records: &[u8], record: usize, n: usize) -> Option<usize> {
     (records.len() >= n * record).then_some(record)
 }
+
+/// Validates a record buffer and builds its mapped window when `backing` is
+/// present, returning the validated record size and optional window.
+pub(crate) fn load_record_backing(
+    records: &[u8],
+    backing: Option<common::ByteBacking>,
+    record: usize,
+    stride: usize,
+    n: usize,
+) -> Option<(usize, Option<MappedRecordWindow>)> {
+    let record = check_record_buffer(records, record, n)?;
+    let window = backing.map(|owner| MappedRecordWindow::new(records, owner, record, stride, n));
+    Some((record, window))
+}

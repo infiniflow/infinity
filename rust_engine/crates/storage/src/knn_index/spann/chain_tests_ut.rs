@@ -1,4 +1,5 @@
-use super::super::{write_dirty, write_to};
+use super::super::write_to;
+use super::super::writer::write_partition_chunk;
 use super::*;
 use index::spann::source::{row_source, Memory};
 use index::spann::{Encode, SpannIndex};
@@ -83,7 +84,7 @@ fn a_delta_over_a_published_tree_keeps_every_row() {
     let delta = tree.to_spann_delta().expect("a dirty set publishes");
     assert_eq!(delta.partitions().len(), dirty_keys.len());
     let delta_path = dir.path().join("chunk_1.idx");
-    let bytes = write_dirty(&delta, 0, &dirty_keys).unwrap();
+    let bytes = write_partition_chunk(&delta, 0, &dirty_keys, false).unwrap();
     std::fs::write(&delta_path, &bytes).unwrap();
 
     // Newest first: the delta shadows the pages it rewrote.
@@ -150,7 +151,11 @@ fn coverage_names_the_rows_the_chain_does_not_hold() {
     );
     let delta = SpannIndex::from_parts(opts(), dim, rot, vec![branch], meta.level, meta.key);
     let delta_path = dir.path().join("chunk_1.idx");
-    std::fs::write(&delta_path, write_dirty(&delta, 0, &[meta.key]).unwrap()).unwrap();
+    std::fs::write(
+        &delta_path,
+        write_partition_chunk(&delta, 0, &[meta.key], false).unwrap(),
+    )
+    .unwrap();
 
     let chain = ChunkChain::open(&[delta_path, base_path], &opts()).unwrap();
     let mut live_set: HashSet<u64> = (0..200).collect();

@@ -61,6 +61,15 @@ fn align_up(value: usize) -> usize {
     (value + OBJ_ALIGNMENT - 1) & !(OBJ_ALIGNMENT - 1)
 }
 
+/// Reads a quoted-key scalar field from the manager's flat JSON records.
+fn json_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("\"{name}\":");
+    let start = text.find(&key)? + key.len();
+    let rest = &text[start..];
+    let end = rest.find([',', '}'])?;
+    Some(rest[..end].trim())
+}
+
 /// C++ `ObjAddr`: where a persisted part lives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjAddr {
@@ -80,17 +89,10 @@ impl ObjAddr {
 
     /// C++ `ObjAddr::Deserialize` (`persistence_manager_impl.cpp:48`).
     pub fn deserialize(text: &str) -> Option<Self> {
-        let field = |name: &str| -> Option<&str> {
-            let key = format!("\"{name}\":");
-            let start = text.find(&key)? + key.len();
-            let rest = &text[start..];
-            let end = rest.find([',', '}'])?;
-            Some(rest[..end].trim())
-        };
         Some(Self {
-            obj_key: field("obj_key")?.trim_matches('"').to_string(),
-            part_offset: field("part_offset")?.parse().ok()?,
-            part_size: field("part_size")?.parse().ok()?,
+            obj_key: json_field(text, "obj_key")?.trim_matches('"').to_string(),
+            part_offset: json_field(text, "part_offset")?.parse().ok()?,
+            part_size: json_field(text, "part_size")?.parse().ok()?,
         })
     }
 
@@ -181,13 +183,7 @@ impl ObjStat {
 
     /// Parses a `pm|object_stat|` value.
     pub fn from_json(text: &str) -> Option<Self> {
-        let field = |name: &str| -> Option<usize> {
-            let key = format!("\"{name}\":");
-            let start = text.find(&key)? + key.len();
-            let rest = &text[start..];
-            let end = rest.find([',', '}'])?;
-            rest[..end].trim().parse().ok()
-        };
+        let field = |name: &str| json_field(text, name)?.parse().ok();
         let mut stat = Self::new(field("obj_size")?, field("parts")?, 0);
         let mut rest = text;
         while let Some(start) = rest.find("{\"start\":") {

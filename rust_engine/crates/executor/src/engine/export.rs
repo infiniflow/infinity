@@ -405,6 +405,25 @@ fn build_fixed_lists(cells: &[Option<String>], elem: &DataType, dim: usize) -> A
     )
 }
 
+fn build_list_array(
+    field: Arc<Field>,
+    offsets: Vec<i32>,
+    values: ArrayRef,
+    cells: &[Option<String>],
+    message: &str,
+) -> ArrayRef {
+    let nulls = NullBuffer::from(cells.iter().map(Option::is_some).collect::<Vec<_>>());
+    Arc::new(
+        ListArray::try_new(
+            field,
+            OffsetBuffer::new(offsets.into()),
+            values,
+            Some(nulls),
+        )
+        .expect(message),
+    )
+}
+
 fn build_list_of_fixed(cells: &[Option<String>], elem: &DataType, dim: usize) -> ArrayRef {
     let mut sink = ScalarSink::new(elem);
     let mut offsets: Vec<i32> = Vec::with_capacity(cells.len() + 1);
@@ -430,22 +449,20 @@ fn build_list_of_fixed(cells: &[Option<String>], elem: &DataType, dim: usize) ->
         None,
     )
     .expect("a fixed-size list over dim elements per vector");
-    let nulls = NullBuffer::from(cells.iter().map(Option::is_some).collect::<Vec<_>>());
-    Arc::new(
-        ListArray::try_new(
-            Arc::new(Field::new(
-                "element",
-                DataType::FixedSizeList(
-                    Arc::new(Field::new("element", elem.clone(), true)),
-                    dim as i32,
-                ),
-                true,
-            )),
-            OffsetBuffer::new(offsets.into()),
-            Arc::new(values),
-            Some(nulls),
-        )
-        .expect("a list of fixed-size vectors"),
+    let field = Arc::new(Field::new(
+        "element",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("element", elem.clone(), true)),
+            dim as i32,
+        ),
+        true,
+    ));
+    build_list_array(
+        field,
+        offsets,
+        Arc::new(values),
+        cells,
+        "a list of fixed-size vectors",
     )
 }
 
@@ -487,23 +504,21 @@ fn build_lists_of_lists(cells: &[Option<String>], elem: &DataType, dim: usize) -
         None,
     )
     .expect("a list of tensor rows");
-    let nulls = NullBuffer::from(cells.iter().map(Option::is_some).collect::<Vec<_>>());
-    Arc::new(
-        ListArray::try_new(
-            Arc::new(Field::new(
-                "element",
-                DataType::List(Arc::new(Field::new(
-                    "element",
-                    DataType::FixedSizeList(Arc::clone(&fixed_field), dim as i32),
-                    true,
-                ))),
-                true,
-            )),
-            OffsetBuffer::new(outer_offsets.into()),
-            Arc::new(tensors),
-            Some(nulls),
-        )
-        .expect("a list of tensors"),
+    let field = Arc::new(Field::new(
+        "element",
+        DataType::List(Arc::new(Field::new(
+            "element",
+            DataType::FixedSizeList(Arc::clone(&fixed_field), dim as i32),
+            true,
+        ))),
+        true,
+    ));
+    build_list_array(
+        field,
+        outer_offsets,
+        Arc::new(tensors),
+        cells,
+        "a list of tensors",
     )
 }
 

@@ -5,25 +5,15 @@ the SDK. Run:
     cargo run -q -p server --bin emit-connect-call | python3 py_decode.py
 """
 
-import os
 import sys
 
-REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-RPC_PARENT = os.path.join(REPO, "python", "infinity_sdk", "infinity", "remote_thrift")
-sys.path.append(RPC_PARENT)
-
-from infinity_thrift_rpc import InfinityService as S
-from thrift.protocol import TBinaryProtocol
-from thrift.transport import TTransport
+from _thrift_decode import InfinityService, read_message
 
 
 def main():
-    data = sys.stdin.buffer.read()
-    proto = TBinaryProtocol.TBinaryProtocol(TTransport.TMemoryBuffer(data))
-    name, mtype, seqid = proto.readMessageBegin()
-    args = S.Connect_args()
-    args.read(proto)
-    proto.readMessageEnd()
+    name, mtype, seqid, args = read_message(
+        sys.stdin.buffer.read(), InfinityService.Connect_args
+    )
     cv = args.request.client_version
     print(f"method={name} type={mtype} seq={seqid} client_version={cv}")
     expected = 37
