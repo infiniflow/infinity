@@ -909,6 +909,63 @@ struct Loaded {
     pub(crate) offsets: Vec<u32>,
 }
 
+fn load_buffer_from_bytes(
+    data: &[u8],
+    pos: &mut usize,
+    end: usize,
+    has_tf: bool,
+    has_block_max: bool,
+) -> Option<Loaded> {
+    if *pos >= end {
+        return None;
+    }
+    let docs = read_u32_field(data, pos)?;
+    let mut out = Loaded {
+        docs,
+        ..Loaded::default()
+    };
+    if has_tf {
+        out.ttf = read_u32_field(data, pos)?;
+    }
+    if has_block_max {
+        out.block_max_tf = read_u32_field(data, pos)?;
+        out.block_max_pct = read_u16_field(data, pos, SKIP_LIST_BUFFER_SIZE)?;
+    }
+    out.offsets = read_u32_field(data, pos)?;
+    Some(out)
+}
+
+fn load_buffer_from_posting(
+    slice: &mut PostingByteSlice,
+    state: &mut ReaderState,
+    has_tf: bool,
+    has_block_max: bool,
+) -> Option<Loaded> {
+    let flush_count = slice.total_count();
+    let decode_count = if slice.is_posting_buffer_valid() {
+        SKIP_LIST_BUFFER_SIZE
+    } else {
+        flush_count
+    };
+    if decode_count == 0 {
+        return None;
+    }
+    let docs = state.decode_u32(slice, decode_count)?;
+    let mut out = Loaded {
+        docs,
+        ..Loaded::default()
+    };
+    if has_tf {
+        out.ttf = state.decode_u32(slice, decode_count)?;
+    }
+    if has_block_max {
+        out.block_max_tf = state.decode_u32(slice, decode_count)?;
+        out.block_max_pct = state.decode_u16(decode_count, slice)?;
+    }
+    out.offsets = state.decode_u32(slice, decode_count)?;
+    Some(out)
+}
+
 /// `SkipListReader` (`skiplist_reader.cppm:21-99`,
 /// `skiplist_reader_impl.cpp:36-92`), reading either a byte range or a
 /// `PostingByteSlice`.
@@ -1024,76 +1081,18 @@ impl SkipListReader {
         let loaded = match &mut self.source {
             Source::None => return false,
             Source::Bytes { data, pos, end } => {
-                if *pos >= *end {
-                    return false;
+                let loaded = load_buffer_from_bytes(data, pos, *end, has_tf, has_block_max);
+                match loaded {
+                    Some(loaded) => loaded,
+                    None => return false,
                 }
-                let Some(docs) = read_u32_field(data, pos) else {
-                    return false;
-                };
-                let mut out = Loaded {
-                    docs,
-                    ..Loaded::default()
-                };
-                if has_tf {
-                    let Some(ttf) = read_u32_field(data, pos) else {
-                        return false;
-                    };
-                    out.ttf = ttf;
-                }
-                if has_block_max {
-                    let Some(bm) = read_u32_field(data, pos) else {
-                        return false;
-                    };
-                    let Some(pct) = read_u16_field(data, pos, SKIP_LIST_BUFFER_SIZE) else {
-                        return false;
-                    };
-                    out.block_max_tf = bm;
-                    out.block_max_pct = pct;
-                }
-                let Some(offsets) = read_u32_field(data, pos) else {
-                    return false;
-                };
-                out.offsets = offsets;
-                out
             }
             Source::Posting { slice, state } => {
-                let flush_count = slice.total_count();
-                let decode_count = if slice.is_posting_buffer_valid() {
-                    SKIP_LIST_BUFFER_SIZE
-                } else {
-                    flush_count
-                };
-                if decode_count == 0 {
-                    return false;
+                let loaded = load_buffer_from_posting(slice, state, has_tf, has_block_max);
+                match loaded {
+                    Some(loaded) => loaded,
+                    None => return false,
                 }
-                let Some(docs) = state.decode_u32(slice, decode_count) else {
-                    return false;
-                };
-                let mut out = Loaded {
-                    docs,
-                    ..Loaded::default()
-                };
-                if has_tf {
-                    let Some(ttf) = state.decode_u32(slice, decode_count) else {
-                        return false;
-                    };
-                    out.ttf = ttf;
-                }
-                if has_block_max {
-                    let Some(bm) = state.decode_u32(slice, decode_count) else {
-                        return false;
-                    };
-                    let Some(pct) = state.decode_u16(decode_count, slice) else {
-                        return false;
-                    };
-                    out.block_max_tf = bm;
-                    out.block_max_pct = pct;
-                }
-                let Some(offsets) = state.decode_u32(slice, decode_count) else {
-                    return false;
-                };
-                out.offsets = offsets;
-                out
             }
         };
         let doc_num = loaded.docs.len();

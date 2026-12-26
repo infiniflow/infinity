@@ -258,6 +258,14 @@ fn read_http_response(stream: &mut impl Read) -> Result<HttpResponse> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| Error::Storage(format!("bad HTTP status line: {status_line:?}")))?;
+    let headers = read_http_header_fields(&mut reader)?;
+    let body = read_http_body(&mut reader, &headers)?;
+    Ok(HttpResponse { status, body })
+}
+
+fn read_http_header_fields<R: Read>(
+    reader: &mut BufReader<&mut R>,
+) -> Result<BTreeMap<String, String>> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     loop {
         let mut line = String::new();
@@ -272,33 +280,19 @@ fn read_http_response(stream: &mut impl Read) -> Result<HttpResponse> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    Ok(headers)
+}
+
+fn read_http_body<R: Read>(
+    reader: &mut BufReader<&mut R>,
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
-        loop {
-            let mut size_line = String::new();
-            reader
-                .read_line(&mut size_line)
-                .map_err(|e| Error::Storage(e.to_string()))?;
-            let size = usize::from_str_radix(size_line.trim(), 16)
-                .map_err(|_| Error::Storage(format!("bad chunk size: {size_line:?}")))?;
-            if size == 0 {
-                let mut trailer = String::new();
-                let _ = reader.read_line(&mut trailer);
-                break;
-            }
-            let mut chunk = vec![0u8; size];
-            reader
-                .read_exact(&mut chunk)
-                .map_err(|e| Error::Storage(e.to_string()))?;
-            body.extend_from_slice(&chunk);
-            let mut crlf = [0u8; 2];
-            reader
-                .read_exact(&mut crlf)
-                .map_err(|e| Error::Storage(e.to_string()))?;
-        }
+        read_chunked_body(reader, &mut body)?;
     } else if let Some(len) = headers.get("content-length") {
         let len: usize = len
             .parse()
@@ -312,7 +306,33 @@ fn read_http_response(stream: &mut impl Read) -> Result<HttpResponse> {
             .read_to_end(&mut body)
             .map_err(|e| Error::Storage(e.to_string()))?;
     }
-    Ok(HttpResponse { status, body })
+    Ok(body)
+}
+
+fn read_chunked_body<R: Read>(reader: &mut BufReader<&mut R>, body: &mut Vec<u8>) -> Result<()> {
+    loop {
+        let mut size_line = String::new();
+        reader
+            .read_line(&mut size_line)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let size = usize::from_str_radix(size_line.trim(), 16)
+            .map_err(|_| Error::Storage(format!("bad chunk size: {size_line:?}")))?;
+        if size == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        let mut chunk = vec![0u8; size];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        body.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// S3 client bound to one bucket.

@@ -281,121 +281,165 @@ pub struct Layout {
     pub sections: [(usize, usize); SECTION_COUNT],
 }
 
+fn parse_metric_byte(byte: u8) -> Result<Metric, SpannError> {
+    match byte {
+        0 => Ok(Metric::L2),
+        1 => Ok(Metric::Ip),
+        2 => Ok(Metric::Cos),
+        other => Err(SpannError::Corrupt(format!("bad metric {other}"))),
+    }
+}
+
+fn parse_encode_byte(byte: u8) -> Result<Encode, SpannError> {
+    match byte {
+        0 => Ok(Encode::None),
+        1 => Ok(Encode::Rabitq),
+        other => Err(SpannError::Corrupt(format!("bad encode {other}"))),
+    }
+}
+
+fn check_header_version(version: u16, metric: Metric) -> Result<(), SpannError> {
+    let expected = expected_version(metric);
+    if version != expected {
+        // Not corruption: the bytes are a chunk of another format version
+        // (including a legacy version-1 cosine chunk whose unnormalized
+        // geometry cannot use unit-space pruning), so the segment has to be
+        // rebuilt from the column. The caller can tell the two apart and
+        // schedule that rebuild instead of treating a readable index as
+        // damaged.
+        return Err(SpannError::NeedsRebuild {
+            found: version,
+            expected,
+        });
+    }
+    Ok(())
+}
+
+fn parse_spann_header(bytes: &[u8]) -> Result<ChunkHeader, SpannError> {
+    if bytes.len() < HEADER_LEN + TRAILER_LEN {
+        return Err(SpannError::Corrupt("file shorter than header".to_string()));
+    }
+    if bytes[0..8] != MAGIC {
+        return Err(SpannError::Corrupt("bad magic".to_string()));
+    }
+    let header_len = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
+    if header_len != HEADER_LEN {
+        return Err(SpannError::Corrupt(format!(
+            "header length {header_len}, expected {HEADER_LEN}"
+        )));
+    }
+    let dims = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    if dims == 0 {
+        return Err(SpannError::Corrupt("zero dimension".to_string()));
+    }
+    let metric = parse_metric_byte(bytes[16])?;
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    check_header_version(version, metric)?;
+    let encode = parse_encode_byte(bytes[17])?;
+    let rot_algo = bytes[18];
+    let seed = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
+    let partitions = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+    if partitions == 0 {
+        return Err(SpannError::Corrupt("no partitions".to_string()));
+    }
+    let segment = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    let first_key = u32::from_le_bytes(bytes[136..140].try_into().unwrap());
+    if (first_key as usize).checked_add(partitions).is_none()
+        || first_key as usize + partitions > u32::MAX as usize
+    {
+        return Err(SpannError::Corrupt(format!(
+            "subtree base {first_key} + {partitions} partitions overflows the key space"
+        )));
+    }
+    Ok(ChunkHeader {
+        dims,
+        metric,
+        encode,
+        rot_algo,
+        seed,
+        partitions,
+        segment,
+        first_key,
+    })
+}
+
+fn parse_spann_sections(
+    bytes: &[u8],
+    tail: usize,
+) -> Result<[(usize, usize); SECTION_COUNT], SpannError> {
+    let mut sections = [(0usize, 0usize); SECTION_COUNT];
+    for section in 0..SECTION_COUNT {
+        let at = SECTION_TABLE_AT + section * 16;
+        let offset = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| SpannError::Corrupt("section overflow".to_string()))?;
+        if offset < HEADER_LEN || end > tail {
+            return Err(SpannError::Corrupt(format!(
+                "section {} out of bounds ({offset}..{end}, file {tail})",
+                SECTION_NAMES[section]
+            )));
+        }
+        let want = u32::from_le_bytes(
+            bytes[tail + 8 + section * 4..tail + 12 + section * 4]
+                .try_into()
+                .unwrap(),
+        );
+        let got = crc32c(&bytes[offset..end]);
+        if want != got {
+            return Err(SpannError::Corrupt(format!(
+                "section {} checksum {got:#x} != {want:#x}",
+                SECTION_NAMES[section]
+            )));
+        }
+        sections[section] = (offset, len);
+    }
+    Ok(sections)
+}
+
 impl Layout {
     /// Reads magic, version, header fields, the section table, and verifies one
     /// CRC32C per section.
     pub fn open(bytes: &[u8]) -> Result<Self, SpannError> {
-        if bytes.len() < HEADER_LEN + TRAILER_LEN {
-            return Err(SpannError::Corrupt("file shorter than header".to_string()));
-        }
-        if bytes[0..8] != MAGIC {
-            return Err(SpannError::Corrupt("bad magic".to_string()));
-        }
-        let header_len = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
-        if header_len != HEADER_LEN {
-            return Err(SpannError::Corrupt(format!(
-                "header length {header_len}, expected {HEADER_LEN}"
-            )));
-        }
-        let dims = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if dims == 0 {
-            return Err(SpannError::Corrupt("zero dimension".to_string()));
-        }
-        let metric = match bytes[16] {
-            0 => Metric::L2,
-            1 => Metric::Ip,
-            2 => Metric::Cos,
-            other => return Err(SpannError::Corrupt(format!("bad metric {other}"))),
-        };
-        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        let expected = expected_version(metric);
-        if version != expected {
-            // Not corruption: the bytes are a chunk of another format version
-            // (including a legacy version-1 cosine chunk whose unnormalized
-            // geometry cannot use unit-space pruning), so the segment has to be
-            // rebuilt from the column. The caller can tell the two apart and
-            // schedule that rebuild instead of treating a readable index as
-            // damaged.
-            return Err(SpannError::NeedsRebuild {
-                found: version,
-                expected,
-            });
-        }
-        let encode = match bytes[17] {
-            0 => Encode::None,
-            1 => Encode::Rabitq,
-            other => return Err(SpannError::Corrupt(format!("bad encode {other}"))),
-        };
-        let rot_algo = bytes[18];
-        let seed = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
-        let partitions = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
-        if partitions == 0 {
-            return Err(SpannError::Corrupt("no partitions".to_string()));
-        }
-        let segment = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
-        let first_key = u32::from_le_bytes(bytes[136..140].try_into().unwrap());
-        if (first_key as usize).checked_add(partitions).is_none()
-            || first_key as usize + partitions > u32::MAX as usize
-        {
-            return Err(SpannError::Corrupt(format!(
-                "subtree base {first_key} + {partitions} partitions overflows the key space"
-            )));
-        }
-
+        let header = parse_spann_header(bytes)?;
         // Section table, then bounds and CRCs.
         let tail = bytes.len() - TRAILER_LEN;
         if bytes[tail..tail + 8] != TRAILER_MAGIC {
             return Err(SpannError::Corrupt("missing trailer".to_string()));
         }
-        let mut sections = [(0usize, 0usize); SECTION_COUNT];
-        for section in 0..SECTION_COUNT {
-            let at = SECTION_TABLE_AT + section * 16;
-            let offset = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-            let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
-            let end = offset
-                .checked_add(len)
-                .ok_or_else(|| SpannError::Corrupt("section overflow".to_string()))?;
-            if offset < HEADER_LEN || end > tail {
-                return Err(SpannError::Corrupt(format!(
-                    "section {} out of bounds ({offset}..{end}, file {tail})",
-                    SECTION_NAMES[section]
-                )));
-            }
-            let want = u32::from_le_bytes(
-                bytes[tail + 8 + section * 4..tail + 12 + section * 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            let got = crc32c(&bytes[offset..end]);
-            if want != got {
-                return Err(SpannError::Corrupt(format!(
-                    "section {} checksum {got:#x} != {want:#x}",
-                    SECTION_NAMES[section]
-                )));
-            }
-            sections[section] = (offset, len);
-        }
-
+        let sections = parse_spann_sections(bytes, tail)?;
         let meta_len = sections[Section::Meta as usize].1;
-        if meta_len != partitions * META_ENTRY {
+        if meta_len != header.partitions * META_ENTRY {
             return Err(SpannError::Corrupt(format!(
-                "meta section {meta_len} B for {partitions} partitions"
+                "meta section {meta_len} B for {} partitions",
+                header.partitions
             )));
         }
-        Ok(Layout {
-            header: ChunkHeader {
-                dims,
-                metric,
-                encode,
-                rot_algo,
-                seed,
-                partitions,
-                segment,
-                first_key,
-            },
-            sections,
-        })
+        Ok(Layout { header, sections })
     }
+}
+
+fn check_index_options(opts: &Options, header: &ChunkHeader) -> Result<(), SpannError> {
+    if opts.metric != header.metric {
+        return Err(SpannError::Corrupt(format!(
+            "metric mismatch: catalog {:?}, chunk {:?}",
+            opts.metric, header.metric
+        )));
+    }
+    if opts.encode != header.encode {
+        return Err(SpannError::Corrupt(format!(
+            "encode mismatch: catalog {:?}, chunk {:?}",
+            opts.encode, header.encode
+        )));
+    }
+    if opts.seed != header.seed {
+        return Err(SpannError::Corrupt(format!(
+            "seed mismatch: catalog {}, chunk {}",
+            opts.seed, header.seed
+        )));
+    }
+    Ok(())
 }
 
 impl<'a> Chunk<'a> {
@@ -585,24 +629,7 @@ impl<'a> Chunk<'a> {
     /// the catalog; `metric`, `encode` and `seed` must match the header, because
     /// they change what the codes mean.
     pub fn to_index(&self, opts: Options) -> Result<SpannIndex, SpannError> {
-        if opts.metric != self.header.metric {
-            return Err(SpannError::Corrupt(format!(
-                "metric mismatch: catalog {:?}, chunk {:?}",
-                opts.metric, self.header.metric
-            )));
-        }
-        if opts.encode != self.header.encode {
-            return Err(SpannError::Corrupt(format!(
-                "encode mismatch: catalog {:?}, chunk {:?}",
-                opts.encode, self.header.encode
-            )));
-        }
-        if opts.seed != self.header.seed {
-            return Err(SpannError::Corrupt(format!(
-                "seed mismatch: catalog {}, chunk {}",
-                opts.seed, self.header.seed
-            )));
-        }
+        check_index_options(&opts, &self.header)?;
         let rotation = Rotation::new(self.header.dims, self.header.seed);
         let mut partitions = Vec::with_capacity(self.header.partitions);
         for key in 0..self.header.partitions as PartitionKey {

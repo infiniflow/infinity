@@ -437,22 +437,7 @@ pub async fn write_segment_index_streaming_with(
     .await
 }
 
-/// [`write_segment_index_streaming_with`] with the live statistics and the
-/// publish marker of the chunk.
-#[allow(clippy::too_many_arguments)] // one argument per piece of the chunk being built, as `write_segment_index`
-pub async fn write_segment_index_streaming_with_live(
-    index_dir: &str,
-    base_name: &str,
-    base_row_id: u64,
-    docs: &[(u64, u32)],
-    flags: TermMetaFlags,
-    batch_terms: usize,
-    live: Option<LiveStats>,
-    encode_workers: Option<usize>,
-    for_each_term: &mut (dyn FnMut(&mut TermSink<'_>) + Send),
-) -> Result<(), FormatError> {
-    let batch_terms = batch_terms.max(1);
-
+fn validate_segment_docs(docs: &[(u64, u32)], base_row_id: u64) -> Result<u32, FormatError> {
     // A segment covers the **contiguous** row-id range `base_row_id..base_row_id
     // + doc_count`, exactly like the reference's `ChunkIndexMetaInfo`: a posting's
     // `docid_t` is `row - base_row_id` and `.len` is indexed by that subtraction,
@@ -490,11 +475,37 @@ pub async fn write_segment_index_streaming_with_live(
             last_row >> 32
         )));
     }
-    let doc_count = u32::try_from(last_row - base_row_id + 1).map_err(|_| {
+    u32::try_from(last_row - base_row_id + 1).map_err(|_| {
         FormatError::Invalid(format!(
             "the segment at {base_row_id} spans more than u32::MAX rows"
         ))
-    })?;
+    })
+}
+
+/// [`write_segment_index_streaming_with`] with the live statistics and the
+/// publish marker of the chunk.
+#[allow(clippy::too_many_arguments)] // one argument per piece of the chunk being built, as `write_segment_index`
+pub async fn write_segment_index_streaming_with_live(
+    index_dir: &str,
+    base_name: &str,
+    base_row_id: u64,
+    docs: &[(u64, u32)],
+    flags: TermMetaFlags,
+    batch_terms: usize,
+    live: Option<LiveStats>,
+    encode_workers: Option<usize>,
+    for_each_term: &mut (dyn FnMut(&mut TermSink<'_>) + Send),
+) -> Result<(), FormatError> {
+    let batch_terms = batch_terms.max(1);
+
+    // A segment covers the **contiguous** row-id range `base_row_id..base_row_id
+    // + doc_count`, exactly like the reference's `ChunkIndexMetaInfo`: a posting's
+    // `docid_t` is `row - base_row_id` and `.len` is indexed by that subtraction,
+    // so a row that carries no text (the reference's `InsertGap`) is simply a
+    // document with no posting and length 0 - it is still addressable. `docs`
+    // only lists the rows that do carry text; the holes between them are padded
+    // into `.len` here instead of being compressed away.
+    let doc_count = validate_segment_docs(docs, base_row_id)?;
     // `doc_count` is the span, holes included, so a sparse segment can ask for a
     // large padding buffer. `try_reserve` turns "the span is absurd" into a
     // format error the caller can report, instead of an abort from `vec![0; n]`.

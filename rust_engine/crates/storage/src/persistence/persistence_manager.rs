@@ -234,6 +234,85 @@ pub struct PersistenceManager {
     inner: Mutex<Inner>,
 }
 
+fn merge_prev_deleted_range(stat: &mut ObjStat, range: &mut Range, obj_key: &str) -> Result<bool> {
+    let Some(prev) = stat.deleted_ranges.range(..*range).next_back().copied() else {
+        return Ok(false);
+    };
+    if prev.cover(range) {
+        // Cleanup may delete the same local file more than once.
+        return Ok(true);
+    }
+    if prev.intersect(range) {
+        return Err(Error::Unrecoverable(format!(
+            "ObjAddr {} range to delete [{}, {}) intersects with prev one [{}, {})",
+            obj_key, range.start, range.end, prev.start, prev.end
+        )));
+    }
+    if range.start == prev.end {
+        range.start = prev.start;
+        stat.deleted_ranges.remove(&prev);
+    }
+    Ok(false)
+}
+
+fn merge_next_deleted_range(stat: &mut ObjStat, range: &mut Range, obj_key: &str) -> Result<bool> {
+    let Some(next) = stat.deleted_ranges.range(*range..).next().copied() else {
+        return Ok(false);
+    };
+    if next.cover(range) {
+        return Ok(true);
+    }
+    if next.intersect(range) {
+        return Err(Error::Unrecoverable(format!(
+            "ObjAddr {} range to delete [{}, {}) intersects with next one [{}, {})",
+            obj_key, range.start, range.end, next.start, next.end
+        )));
+    }
+    if range.end == next.start {
+        range.end = next.end;
+        stat.deleted_ranges.remove(&next);
+    }
+    Ok(false)
+}
+
+fn restore_missing_file(
+    target: PathBuf,
+    object: PathBuf,
+    addr: ObjAddr,
+    rel: String,
+) -> Result<bool> {
+    match fs::File::open(&target) {
+        Ok(file) => {
+            crate::format::sync_existing_file(&target, &file).map_err(|e| Error::io(&target, e))?;
+            return Ok(false);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::io(&target, error)),
+    }
+    if let Some(parent) = target.parent() {
+        crate::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
+        crate::format::write_synced_direct(&target, b"").map_err(|e| Error::io(&target, e))?;
+        return Ok(true);
+    }
+    let blob = match fs::read(&object) {
+        Ok(blob) => blob,
+        Err(_) => return Ok(false), // no object to restore from
+    };
+    let start = addr.part_offset;
+    let end = start + addr.part_size;
+    if end > blob.len() {
+        return Err(Error::Storage(format!(
+            "object {} is shorter than its record for '{rel}'",
+            addr.obj_key
+        )));
+    }
+    crate::format::write_synced_direct(&target, &blob[start..end])
+        .map_err(|e| Error::io(&target, e))?;
+    Ok(true)
+}
+
 impl PersistenceManager {
     /// C++ `PersistenceManager::PersistenceManager` (local storage).
     pub fn new(
@@ -434,65 +513,23 @@ impl PersistenceManager {
         let old = inner.files.get(&local_path).cloned();
 
         if src_size == 0 {
-            fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
-            let obj_addr = ObjAddr {
-                obj_key: KEY_EMPTY.to_string(),
-                part_offset: 0,
-                part_size: 0,
-            };
-            self.record_file(&local_path, &obj_addr);
-            inner.files.insert(local_path, obj_addr.clone());
-            result.persist_keys.push(KEY_EMPTY.to_string());
-            result.obj_addr = obj_addr;
+            self.persist_empty_file(&local_path, tmp_file_path, &mut inner, &mut result)?;
         } else if !try_compose || src_size >= self.object_size_limit {
-            let obj_key = unique_key();
-            let dst_path = self.get_obj_path(&obj_key);
-            fs::rename(tmp_file_path, &dst_path).map_err(|e| Error::io(&dst_path, e))?;
-            // The object is what a reader will map after a crash, so it has to
-            // reach the disk before the mapping that names it is published -
-            // the bytes *and* the directory entry that finds them again.
-            sync_file(&dst_path)?;
-            crate::format::sync_parent(&dst_path).map_err(|e| Error::io(&dst_path, e))?;
-            let obj_addr = ObjAddr {
-                obj_key: obj_key.clone(),
-                part_offset: 0,
-                part_size: src_size,
-            };
-            let stat = ObjStat::new(src_size, 1, 0);
-            self.record_stat(&obj_key, &stat);
-            inner.objects.insert(obj_key.clone(), stat);
-            self.record_file(&local_path, &obj_addr);
-            inner.files.insert(local_path, obj_addr.clone());
-            result.persist_keys.push(obj_key);
-            result.obj_addr = obj_addr;
+            self.persist_dedicated_file(
+                &local_path,
+                tmp_file_path,
+                src_size,
+                &mut inner,
+                &mut result,
+            )?;
         } else {
-            if src_size >= self.current_room(&inner) {
-                self.finalize_locked(&mut inner, &mut result.persist_keys);
-            }
-            inner.current_object_size = align_up(inner.current_object_size);
-            let obj_addr = ObjAddr {
-                obj_key: inner.current_object_key.clone(),
-                part_offset: inner.current_object_size,
-                part_size: src_size,
-            };
-            self.append_locked(&mut inner, tmp_file_path, src_size)?;
-            // Same barrier as the dedicated path: `append_locked` may have just
-            // created the composed object, and the part is only findable once
-            // its directory entry is durable.
-            let object = self.get_obj_path(&obj_addr.obj_key);
-            sync_file(&object)?;
-            crate::format::sync_parent(&object).map_err(|e| Error::io(&object, e))?;
-            fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
-            let stat = ObjStat::new(
-                inner.current_object_size,
-                inner.current_object_parts,
-                inner.current_object_ref_count,
-            );
-            self.record_stat(&obj_addr.obj_key, &stat);
-            inner.objects.insert(obj_addr.obj_key.clone(), stat);
-            self.record_file(&local_path, &obj_addr);
-            inner.files.insert(local_path, obj_addr.clone());
-            result.obj_addr = obj_addr;
+            self.persist_composed_file(
+                &local_path,
+                tmp_file_path,
+                src_size,
+                &mut inner,
+                &mut result,
+            )?;
         }
 
         // The old object of this local path is no longer reachable.
@@ -506,6 +543,95 @@ impl PersistenceManager {
             )?;
         }
         Ok(result)
+    }
+
+    fn persist_empty_file(
+        &self,
+        local_path: &str,
+        tmp_file_path: &Path,
+        inner: &mut Inner,
+        result: &mut PersistWriteResult,
+    ) -> Result<()> {
+        fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
+        let obj_addr = ObjAddr {
+            obj_key: KEY_EMPTY.to_string(),
+            part_offset: 0,
+            part_size: 0,
+        };
+        self.record_file(local_path, &obj_addr);
+        inner.files.insert(local_path.to_string(), obj_addr.clone());
+        result.persist_keys.push(KEY_EMPTY.to_string());
+        result.obj_addr = obj_addr;
+        Ok(())
+    }
+
+    fn persist_dedicated_file(
+        &self,
+        local_path: &str,
+        tmp_file_path: &Path,
+        src_size: usize,
+        inner: &mut Inner,
+        result: &mut PersistWriteResult,
+    ) -> Result<()> {
+        let obj_key = unique_key();
+        let dst_path = self.get_obj_path(&obj_key);
+        fs::rename(tmp_file_path, &dst_path).map_err(|e| Error::io(&dst_path, e))?;
+        // The object is what a reader will map after a crash, so it has to
+        // reach the disk before the mapping that names it is published -
+        // the bytes *and* the directory entry that finds them again.
+        sync_file(&dst_path)?;
+        crate::format::sync_parent(&dst_path).map_err(|e| Error::io(&dst_path, e))?;
+        let obj_addr = ObjAddr {
+            obj_key: obj_key.clone(),
+            part_offset: 0,
+            part_size: src_size,
+        };
+        let stat = ObjStat::new(src_size, 1, 0);
+        self.record_stat(&obj_key, &stat);
+        inner.objects.insert(obj_key.clone(), stat);
+        self.record_file(local_path, &obj_addr);
+        inner.files.insert(local_path.to_string(), obj_addr.clone());
+        result.persist_keys.push(obj_key);
+        result.obj_addr = obj_addr;
+        Ok(())
+    }
+
+    fn persist_composed_file(
+        &self,
+        local_path: &str,
+        tmp_file_path: &Path,
+        src_size: usize,
+        inner: &mut Inner,
+        result: &mut PersistWriteResult,
+    ) -> Result<()> {
+        if src_size >= self.current_room(inner) {
+            self.finalize_locked(inner, &mut result.persist_keys);
+        }
+        inner.current_object_size = align_up(inner.current_object_size);
+        let obj_addr = ObjAddr {
+            obj_key: inner.current_object_key.clone(),
+            part_offset: inner.current_object_size,
+            part_size: src_size,
+        };
+        self.append_locked(inner, tmp_file_path, src_size)?;
+        // Same barrier as the dedicated path: `append_locked` may have just
+        // created the composed object, and the part is only findable once
+        // its directory entry is durable.
+        let object = self.get_obj_path(&obj_addr.obj_key);
+        sync_file(&object)?;
+        crate::format::sync_parent(&object).map_err(|e| Error::io(&object, e))?;
+        fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
+        let stat = ObjStat::new(
+            inner.current_object_size,
+            inner.current_object_parts,
+            inner.current_object_ref_count,
+        );
+        self.record_stat(&obj_addr.obj_key, &stat);
+        inner.objects.insert(obj_addr.obj_key.clone(), stat);
+        self.record_file(local_path, &obj_addr);
+        inner.files.insert(local_path.to_string(), obj_addr.clone());
+        result.obj_addr = obj_addr;
+        Ok(())
     }
 
     /// The address of a key, without taking a reference (`GetObjCache` without
@@ -781,37 +907,11 @@ impl PersistenceManager {
             end: align_up(obj_addr.part_offset + obj_addr.part_size),
         };
 
-        if let Some(prev) = stat.deleted_ranges.range(..range).next_back().copied() {
-            if prev.cover(&range) {
-                // Cleanup may delete the same local file more than once.
-                return Ok(());
-            }
-            if prev.intersect(&range) {
-                return Err(Error::Unrecoverable(format!(
-                    "ObjAddr {} range to delete [{}, {}) intersects with prev one [{}, {})",
-                    obj_addr.obj_key, range.start, range.end, prev.start, prev.end
-                )));
-            }
-            if range.start == prev.end {
-                range.start = prev.start;
-                stat.deleted_ranges.remove(&prev);
-            }
+        if merge_prev_deleted_range(&mut stat, &mut range, &obj_addr.obj_key)? {
+            return Ok(());
         }
-
-        if let Some(next) = stat.deleted_ranges.range(range..).next().copied() {
-            if next.cover(&range) {
-                return Ok(());
-            }
-            if next.intersect(&range) {
-                return Err(Error::Unrecoverable(format!(
-                    "ObjAddr {} range to delete [{}, {}) intersects with next one [{}, {})",
-                    obj_addr.obj_key, range.start, range.end, next.start, next.end
-                )));
-            }
-            if range.end == next.start {
-                range.end = next.end;
-                stat.deleted_ranges.remove(&next);
-            }
+        if merge_next_deleted_range(&mut stat, &mut range, &obj_addr.obj_key)? {
+            return Ok(());
         }
 
         stat.deleted_ranges.insert(range);
@@ -856,39 +956,7 @@ impl PersistenceManager {
             let target = self.local_path_of(&rel);
             let object = self.get_obj_path(&addr.obj_key);
             let copied = tokio::task::spawn_blocking(move || {
-                match fs::File::open(&target) {
-                    Ok(file) => {
-                        crate::format::sync_existing_file(&target, &file)
-                            .map_err(|e| Error::io(&target, e))?;
-                        return Ok(false);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(Error::io(&target, error)),
-                }
-                if let Some(parent) = target.parent() {
-                    crate::format::create_dir_all_synced(parent)
-                        .map_err(|e| Error::io(parent, e))?;
-                }
-                if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
-                    crate::format::write_synced_direct(&target, b"")
-                        .map_err(|e| Error::io(&target, e))?;
-                    return Ok(true);
-                }
-                let blob = match fs::read(&object) {
-                    Ok(blob) => blob,
-                    Err(_) => return Ok(false), // no object to restore from
-                };
-                let start = addr.part_offset;
-                let end = start + addr.part_size;
-                if end > blob.len() {
-                    return Err(Error::Storage(format!(
-                        "object {} is shorter than its record for '{rel}'",
-                        addr.obj_key
-                    )));
-                }
-                crate::format::write_synced_direct(&target, &blob[start..end])
-                    .map_err(|e| Error::io(&target, e))?;
-                Ok(true)
+                restore_missing_file(target, object, addr, rel)
             })
             .await
             .map_err(|e| Error::Storage(format!("persistence restore task: {e}")))??;

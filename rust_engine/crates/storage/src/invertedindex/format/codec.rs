@@ -106,6 +106,10 @@ pub fn verify_fst(buf: &[u8]) -> Result<(u64, u64), FormatError> {
     Ok((len, root_addr))
 }
 
+fn fst_byte(data: &[u8], i: usize) -> Result<u8, FormatError> {
+    data.get(i).copied().ok_or(fst_err(i + 1, data.len()))
+}
+
 impl<'a> FstNode<'a> {
     /// `State::NtransLen` (`fst/node.cppm:615-621`).
     pub(crate) fn ntrans_len(state: u8) -> usize {
@@ -139,86 +143,103 @@ impl<'a> FstNode<'a> {
         }
         let data_len = start + 1;
         let state = data[start];
-        let get = |i: usize| -> Result<u8, FormatError> {
-            data.get(i).copied().ok_or(fst_err(i + 1, data.len()))
-        };
         match state & 0b1100_0000 {
-            0b1100_0000 => {
-                // StateOneTransNext: one transition to the previously compiled
-                // node.
-                let il = Self::input_len(state);
-                let end = data_len
-                    .checked_sub(1 + il)
-                    .ok_or(fst_err(data_len, data.len()))?;
-                Ok(Self {
-                    data,
-                    start,
-                    end,
-                    ntrans: 1,
-                    state,
-                    sizes: FstPackSizes::default(),
-                    is_final: false,
-                    final_output: 0,
-                })
-            }
-            0b1000_0000 => {
-                // StateOneTrans: one transition with an output.
-                let il = Self::input_len(state);
-                let ntl = Self::ntrans_len(state);
-                let sizes = FstPackSizes::from_byte(get(data_len - 1 - ntl - 1)?);
-                let end = data_len
-                    .checked_sub(1 + il + 1 + sizes.tsize + sizes.osize)
-                    .ok_or(fst_err(data_len, data.len()))?;
-                Ok(Self {
-                    data,
-                    start,
-                    end,
-                    ntrans: 1,
-                    state,
-                    sizes,
-                    is_final: false,
-                    final_output: 0,
-                })
-            }
-            _ => {
-                // StateAnyTrans.
-                let ntl = Self::ntrans_len(state);
-                let mut ntrans = (state & 0x3f) as usize;
-                if ntrans == 0 {
-                    let v = get(data_len - 2)?;
-                    // "1" can never be a normal count, so it means 256.
-                    ntrans = if v == 1 { 256 } else { v as usize };
-                }
-                let sizes = FstPackSizes::from_byte(get(data_len - 1 - ntl - 1)?);
-                let index_size = if ntrans > FST_TRANS_INDEX_THRESHOLD {
-                    256
-                } else {
-                    0
-                };
-                let total = ntrans + ntrans * sizes.tsize + index_size;
-                let is_final = state & 0b0100_0000 != 0;
-                let final_osize = if is_final { sizes.osize } else { 0 };
-                let end = data_len
-                    .checked_sub(1 + ntl + 1 + total + ntrans * sizes.osize + final_osize)
-                    .ok_or(fst_err(data_len, data.len()))?;
-                let final_output = if sizes.osize == 0 || !is_final {
-                    0
-                } else {
-                    let at = data_len - 1 - ntl - 1 - total - ntrans * sizes.osize - sizes.osize;
-                    fst_unpack_uint(&data[at..], sizes.osize as u8)?
-                };
-                Ok(Self {
-                    data,
-                    start,
-                    end,
-                    ntrans,
-                    state,
-                    sizes,
-                    is_final,
-                    final_output,
-                })
-            }
+            0b1100_0000 => Self::one_trans_next(data, start, data_len, state),
+            0b1000_0000 => Self::one_trans(data, start, data_len, state),
+            _ => Self::any_trans(data, start, data_len, state),
         }
+    }
+
+    fn one_trans_next(
+        data: &'a [u8],
+        start: usize,
+        data_len: usize,
+        state: u8,
+    ) -> Result<Self, FormatError> {
+        // StateOneTransNext: one transition to the previously compiled node.
+        let il = Self::input_len(state);
+        let end = data_len
+            .checked_sub(1 + il)
+            .ok_or(fst_err(data_len, data.len()))?;
+        Ok(Self {
+            data,
+            start,
+            end,
+            ntrans: 1,
+            state,
+            sizes: FstPackSizes::default(),
+            is_final: false,
+            final_output: 0,
+        })
+    }
+
+    fn one_trans(
+        data: &'a [u8],
+        start: usize,
+        data_len: usize,
+        state: u8,
+    ) -> Result<Self, FormatError> {
+        // StateOneTrans: one transition with an output.
+        let il = Self::input_len(state);
+        let ntl = Self::ntrans_len(state);
+        let sizes = FstPackSizes::from_byte(fst_byte(data, data_len - 1 - ntl - 1)?);
+        let end = data_len
+            .checked_sub(1 + il + 1 + sizes.tsize + sizes.osize)
+            .ok_or(fst_err(data_len, data.len()))?;
+        Ok(Self {
+            data,
+            start,
+            end,
+            ntrans: 1,
+            state,
+            sizes,
+            is_final: false,
+            final_output: 0,
+        })
+    }
+
+    fn any_trans(
+        data: &'a [u8],
+        start: usize,
+        data_len: usize,
+        state: u8,
+    ) -> Result<Self, FormatError> {
+        // StateAnyTrans.
+        let ntl = Self::ntrans_len(state);
+        let mut ntrans = (state & 0x3f) as usize;
+        if ntrans == 0 {
+            let v = fst_byte(data, data_len - 2)?;
+            // "1" can never be a normal count, so it means 256.
+            ntrans = if v == 1 { 256 } else { v as usize };
+        }
+        let sizes = FstPackSizes::from_byte(fst_byte(data, data_len - 1 - ntl - 1)?);
+        let index_size = if ntrans > FST_TRANS_INDEX_THRESHOLD {
+            256
+        } else {
+            0
+        };
+        let total = ntrans + ntrans * sizes.tsize + index_size;
+        let is_final = state & 0b0100_0000 != 0;
+        let final_osize = if is_final { sizes.osize } else { 0 };
+        let end = data_len
+            .checked_sub(1 + ntl + 1 + total + ntrans * sizes.osize + final_osize)
+            .ok_or(fst_err(data_len, data.len()))?;
+        let final_output = if sizes.osize == 0 || !is_final {
+            0
+        } else {
+            let at = data_len - 1 - ntl - 1 - total - ntrans * sizes.osize - sizes.osize;
+            fst_unpack_uint(&data[at..], sizes.osize as u8)?
+        };
+        Ok(Self {
+            data,
+            start,
+            end,
+            ntrans,
+            state,
+            sizes,
+            is_final,
+            final_output,
+        })
     }
 
     fn trans_index_size(&self) -> usize {
@@ -811,34 +832,11 @@ impl FstBuilder {
     pub(crate) fn compile_any_trans(&mut self, node: &BuilderNode, addr: usize) {
         let ntrans = node.trans.len();
         debug_assert!(ntrans <= 256);
-        let mut tsize = 0u8;
-        let mut osize = fst_pack_size(node.final_output.value());
-        let mut any_outs = !node.final_output.is_zero();
-        for t in &node.trans {
-            tsize = tsize.max(fst_pack_delta_size(addr as u64, t.addr as u64));
-            osize = osize.max(fst_pack_size(t.out.value()));
-            any_outs = any_outs || !t.out.is_zero();
-        }
-        if !any_outs {
-            osize = 0;
-        }
+        let (tsize, osize, any_outs) = fst_trans_pack_sizes(node, addr);
         // state byte bits: final flag + ntrans (0 when > 0x3f)
         let is_final = node.is_final;
-        let state_val = (if is_final { 0b0100_0000 } else { 0 })
-            | (if ntrans <= 0b0011_1111 {
-                ntrans as u8
-            } else {
-                0
-            });
-
-        if any_outs {
-            if is_final {
-                fst_pack_uint_in(&mut self.buf, node.final_output.value(), osize);
-            }
-            for t in node.trans.iter().rev() {
-                fst_pack_uint_in(&mut self.buf, t.out.value(), osize);
-            }
-        }
+        let state_val = fst_state_byte(is_final, ntrans);
+        fst_pack_any_outputs(&mut self.buf, node, osize, any_outs);
         for t in node.trans.iter().rev() {
             let delta = if t.addr == FST_EMPTY_ADDRESS as usize {
                 FST_EMPTY_ADDRESS
@@ -865,6 +863,43 @@ impl FstBuilder {
             fst_pack_uint_in(&mut self.buf, count as u64, 1);
         }
         self.buf.push(state_val);
+    }
+}
+
+fn fst_trans_pack_sizes(node: &BuilderNode, addr: usize) -> (u8, u8, bool) {
+    let mut tsize = 0u8;
+    let mut osize = fst_pack_size(node.final_output.value());
+    let mut any_outs = !node.final_output.is_zero();
+    for t in &node.trans {
+        tsize = tsize.max(fst_pack_delta_size(addr as u64, t.addr as u64));
+        osize = osize.max(fst_pack_size(t.out.value()));
+        any_outs = any_outs || !t.out.is_zero();
+    }
+    if !any_outs {
+        osize = 0;
+    }
+    (tsize, osize, any_outs)
+}
+
+fn fst_state_byte(is_final: bool, ntrans: usize) -> u8 {
+    let final_bits = if is_final { 0b0100_0000 } else { 0 };
+    let count = if ntrans <= 0b0011_1111 {
+        ntrans as u8
+    } else {
+        0
+    };
+    final_bits | count
+}
+
+fn fst_pack_any_outputs(buf: &mut Vec<u8>, node: &BuilderNode, osize: u8, any_outs: bool) {
+    if !any_outs {
+        return;
+    }
+    if node.is_final {
+        fst_pack_uint_in(buf, node.final_output.value(), osize);
+    }
+    for t in node.trans.iter().rev() {
+        fst_pack_uint_in(buf, t.out.value(), osize);
     }
 }
 
@@ -1337,94 +1372,10 @@ pub fn decode_u16_block(buf: &[u8], expected: usize) -> Result<(Vec<u16>, usize)
     let mut pos = 0usize;
     let mut out: Vec<u16> = Vec::with_capacity(expected);
     loop {
-        if pos + 4 > buf.len() {
-            return Err(FormatError::Truncated {
-                need: pos + 4,
-                got: buf.len(),
-            });
-        }
-        let header = npf_header(u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()));
-        pos += 4;
-        let word = |i: usize| -> Result<u32, FormatError> {
-            // `TryDecompressSpecialBlock` reads the "alone" value at
-            // `src + HEADER_INT_SIZE`, i.e. the word *after* the header.
-            let at = pos + 4 * i;
-            buf.get(at..at + 4)
-                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
-                .ok_or(FormatError::Truncated {
-                    need: at + 4,
-                    got: buf.len(),
-                })
-        };
-        let dn = header.data_num;
-        let mut block = vec![0u16; dn];
-        match header.first_exception_pos {
-            NPF_SAME_INLINE => {
-                block.fill(header.exception_range as u16);
-            }
-            NPF_SAME_ALONE => {
-                let v = word(0)? as u16;
-                pos += 4;
-                block.fill(v);
-            }
-            NPF_INCREASE_INLINE => {
-                for (i, v) in block.iter_mut().enumerate() {
-                    *v = (header.exception_range as u16).wrapping_add(i as u16);
-                }
-            }
-            NPF_INCREASE_ALONE => {
-                let v = word(0)? as u16;
-                pos += 4;
-                for (i, d) in block.iter_mut().enumerate() {
-                    *d = v.wrapping_add(i as u16);
-                }
-            }
-            NPF_DECREASE_INLINE => {
-                // `dest[dataNum-1-i] = value + i`, i.e. the last value is the base.
-                for (i, v) in block.iter_mut().rev().enumerate() {
-                    *v = (header.exception_range as u16).wrapping_add(i as u16);
-                }
-            }
-            NPF_DECREASE_ALONE => {
-                let v = word(0)? as u16;
-                pos += 4;
-                for (i, d) in block.iter_mut().rev().enumerate() {
-                    *d = v.wrapping_add(i as u16);
-                }
-            }
-            fep => {
-                // General frame: `dn` packed values, then the exception words.
-                let fb = header.frame_bits;
-                let frame_words = (dn * fb as usize).div_ceil(32);
-                let nbytes = frame_words * 4;
-                if pos + nbytes > buf.len() {
-                    return Err(FormatError::Truncated {
-                        need: pos + nbytes,
-                        got: buf.len(),
-                    });
-                }
-                unpack_n_u16(&buf[pos..pos + nbytes], fb, dn, &mut block)?;
-                pos += nbytes;
-                if fep != 0 {
-                    // `exceptionIntRange` words of S9-encoded exceptions.
-                    let exc = header.exception_range as usize;
-                    if pos + exc * 4 > buf.len() {
-                        return Err(FormatError::Truncated {
-                            need: pos + exc * 4,
-                            got: buf.len(),
-                        });
-                    }
-                    let words: Vec<u32> = (0..exc)
-                        .map(|i| {
-                            u32::from_le_bytes(
-                                buf[pos + 4 * i..pos + 4 * i + 4].try_into().unwrap(),
-                            )
-                        })
-                        .collect();
-                    s9_apply(&mut block, &words, fep as usize - 1, fb);
-                    pos += exc * 4;
-                }
-            }
+        let header = read_npf_header(buf, &mut pos)?;
+        let mut block = vec![0u16; header.data_num];
+        if !fill_special_u16_block(&mut block, &header, buf, &mut pos)? {
+            decode_npf_general_block(&mut block, &header, buf, &mut pos)?;
         }
         out.extend_from_slice(&block);
         if header.is_last || out.len() >= expected {
@@ -1432,6 +1383,114 @@ pub fn decode_u16_block(buf: &[u8], expected: usize) -> Result<(Vec<u16>, usize)
         }
     }
     Ok((out, pos))
+}
+
+fn read_npf_header(buf: &[u8], pos: &mut usize) -> Result<NpfHeader, FormatError> {
+    if *pos + 4 > buf.len() {
+        return Err(FormatError::Truncated {
+            need: *pos + 4,
+            got: buf.len(),
+        });
+    }
+    let header = npf_header(u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap()));
+    *pos += 4;
+    Ok(header)
+}
+
+fn npf_word(buf: &[u8], pos: usize, i: usize) -> Result<u32, FormatError> {
+    // `TryDecompressSpecialBlock` reads the "alone" value at
+    // `src + HEADER_INT_SIZE`, i.e. the word *after* the header.
+    let at = pos + 4 * i;
+    buf.get(at..at + 4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        .ok_or(FormatError::Truncated {
+            need: at + 4,
+            got: buf.len(),
+        })
+}
+
+fn fill_special_u16_block(
+    block: &mut [u16],
+    header: &NpfHeader,
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<bool, FormatError> {
+    match header.first_exception_pos {
+        NPF_SAME_INLINE => {
+            block.fill(header.exception_range as u16);
+        }
+        NPF_SAME_ALONE => {
+            let v = npf_word(buf, *pos, 0)? as u16;
+            *pos += 4;
+            block.fill(v);
+        }
+        NPF_INCREASE_INLINE => {
+            for (i, v) in block.iter_mut().enumerate() {
+                *v = (header.exception_range as u16).wrapping_add(i as u16);
+            }
+        }
+        NPF_INCREASE_ALONE => {
+            let v = npf_word(buf, *pos, 0)? as u16;
+            *pos += 4;
+            for (i, d) in block.iter_mut().enumerate() {
+                *d = v.wrapping_add(i as u16);
+            }
+        }
+        NPF_DECREASE_INLINE => {
+            // `dest[dataNum-1-i] = value + i`, i.e. the last value is the base.
+            for (i, v) in block.iter_mut().rev().enumerate() {
+                *v = (header.exception_range as u16).wrapping_add(i as u16);
+            }
+        }
+        NPF_DECREASE_ALONE => {
+            let v = npf_word(buf, *pos, 0)? as u16;
+            *pos += 4;
+            for (i, d) in block.iter_mut().rev().enumerate() {
+                *d = v.wrapping_add(i as u16);
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn decode_npf_general_block(
+    block: &mut [u16],
+    header: &NpfHeader,
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<(), FormatError> {
+    // General frame: `dn` packed values, then the exception words.
+    let fep = header.first_exception_pos;
+    let dn = header.data_num;
+    let fb = header.frame_bits;
+    let frame_words = (dn * fb as usize).div_ceil(32);
+    let nbytes = frame_words * 4;
+    if *pos + nbytes > buf.len() {
+        return Err(FormatError::Truncated {
+            need: *pos + nbytes,
+            got: buf.len(),
+        });
+    }
+    unpack_n_u16(&buf[*pos..*pos + nbytes], fb, dn, block)?;
+    *pos += nbytes;
+    if fep == 0 {
+        return Ok(());
+    }
+    // `exceptionIntRange` words of S9-encoded exceptions.
+    let exc = header.exception_range as usize;
+    if *pos + exc * 4 > buf.len() {
+        return Err(FormatError::Truncated {
+            need: *pos + exc * 4,
+            got: buf.len(),
+        });
+    }
+    let words: Vec<u32> = (0..exc)
+        .map(|i| u32::from_le_bytes(buf[*pos + 4 * i..*pos + 4 * i + 4].try_into().unwrap()))
+        .collect();
+    s9_apply(block, &words, fep as usize - 1, fb);
+    *pos += exc * 4;
+    Ok(())
 }
 
 /// `unpack_N<T>` (`unpack.h`): `n` values of `bits` bits each, packed LSB-first
@@ -1492,17 +1551,38 @@ pub(crate) fn npf_make_header(
         | u32::from(is_last_block)
 }
 
+fn npf_frame_bit_map(i: usize) -> u32 {
+    // `FRAME_BIT_MAP[i] == i` except for 31/32 which map to 32.
+    if i >= 31 {
+        32
+    } else {
+        i as u32
+    }
+}
+
+fn npf_inline(v: u16) -> u32 {
+    if (v as u32) <= 2047 {
+        0
+    } else {
+        1
+    }
+}
+
+fn npf_exception_bytes(exception_bits: u32) -> u32 {
+    if exception_bits <= 7 {
+        2
+    } else if exception_bits <= 9 {
+        3
+    } else if exception_bits <= 14 {
+        4
+    } else {
+        8
+    }
+}
+
 /// `SelectCompressBits` (`:228-309`): the frame width and either the exception
 /// count or a special-frame marker.
 pub(crate) fn npf_select_bits(block: &[u16]) -> (u32, u32) {
-    // `FRAME_BIT_MAP[i] == i` except for 31/32 which map to 32.
-    let frame_bit_map = |i: usize| -> u32 {
-        if i >= 31 {
-            32
-        } else {
-            i as u32
-        }
-    };
     let mut num_bit_array = [0u32; 33];
     let first_value = block[0];
     let mut is_all_same = true;
@@ -1520,22 +1600,16 @@ pub(crate) fn npf_select_bits(block: &[u16]) -> (u32, u32) {
     if max_bits == 0 {
         return (0, 0);
     }
-    let inline = |v: u16| -> u32 {
-        if (v as u32) <= 2047 {
-            0
-        } else {
-            1
-        }
-    };
+
     if is_all_same {
-        return (0, NPF_SAME_INLINE - inline(first_value));
+        return (0, NPF_SAME_INLINE - npf_inline(first_value));
     }
     if is_increase {
-        return (0, NPF_INCREASE_INLINE - inline(first_value));
+        return (0, NPF_INCREASE_INLINE - npf_inline(first_value));
     }
     if is_decrease {
         let base = block[block.len() - 1];
-        return (0, NPF_DECREASE_INLINE - inline(base));
+        return (0, NPF_DECREASE_INLINE - npf_inline(base));
     }
     for j in 1..33 {
         num_bit_array[j] += num_bit_array[j - 1];
@@ -1544,9 +1618,9 @@ pub(crate) fn npf_select_bits(block: &[u16]) -> (u32, u32) {
     let mut num_exceptions = 0u32;
     let mut best_frame_bits = 32u32;
     let mut best_total_bytes = 4 * block.len() as u32;
-    let mut i = frame_bit_map(max_bits as usize) as i32;
+    let mut i = npf_frame_bit_map(max_bits as usize) as i32;
     while i >= 0 {
-        if frame_bit_map(i as usize) != i as u32 {
+        if npf_frame_bit_map(i as usize) != i as u32 {
             i -= 1;
             continue;
         }
@@ -1556,15 +1630,7 @@ pub(crate) fn npf_select_bits(block: &[u16]) -> (u32, u32) {
             break;
         }
         let exception_bits = max_bits - frame_bits;
-        let bytes_per_exception = if exception_bits <= 7 {
-            2
-        } else if exception_bits <= 9 {
-            3
-        } else if exception_bits <= 14 {
-            4
-        } else {
-            8
-        };
+        let bytes_per_exception = npf_exception_bytes(exception_bits);
         let bytes_for_frame = (block.len() as u32 * frame_bits).div_ceil(32) * 4;
         let bytes_for_exception = (exception_num * bytes_per_exception).div_ceil(4) * 4;
         if bytes_for_exception + bytes_for_frame < best_total_bytes {

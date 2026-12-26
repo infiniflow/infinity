@@ -164,68 +164,16 @@ where
         let file_len = fs::metadata(&self.path)
             .map_err(|err| FormatError::Io(err.to_string()))?
             .len();
-        let file = File::open(&self.path).map_err(|err| FormatError::Io(err.to_string()))?;
-        let mut reader = BufReader::new(file);
-        let mut count_bytes = [0u8; 8];
-        reader
-            .read_exact(&mut count_bytes)
-            .map_err(|err| FormatError::Io(err.to_string()))?;
-        let count = u64::from_le_bytes(count_bytes);
-
-        let mut runs: Vec<RunReader> = Vec::new();
-        let mut offset = 8u64;
-        while runs.len() < self.group_size && offset < file_len {
-            reader
-                .seek(SeekFrom::Start(offset))
-                .map_err(|err| FormatError::Io(err.to_string()))?;
-            let mut header = [0u8; 16];
-            reader
-                .read_exact(&mut header)
-                .map_err(|err| FormatError::Io(err.to_string()))?;
-            let size = u64::from(u32::from_le_bytes(
-                header[..4].try_into().expect("length checked"),
-            ));
-            let next = u64::from_le_bytes(header[8..16].try_into().expect("length checked"));
-            let start = offset + 16;
-            let end = start.saturating_add(size).min(file_len);
-            runs.push(RunReader::open(
-                &self.path,
-                start,
-                end,
-                L::WIDTH,
-                self.buffer_size,
-            )?);
-            if next <= offset || next >= file_len {
-                break;
-            }
-            offset = next;
-        }
-
-        let mut heap: BinaryHeap<Reverse<(K, usize, Vec<u8>)>> = BinaryHeap::new();
-        for (index, run) in runs.iter_mut().enumerate() {
-            if let Some(record) = run.next_record()? {
-                heap.push(Reverse((decode_key::<K>(&record)?, index, record)));
-            }
-        }
-
+        let count = read_sort_count(&self.path)?;
+        let mut runs =
+            open_sort_runs::<L>(&self.path, file_len, self.group_size, self.buffer_size)?;
+        let mut heap = load_sort_heap::<K>(&mut runs)?;
         let out_path = format!("{}.out", self.path);
         let out = File::create(&out_path).map_err(|err| FormatError::Io(err.to_string()))?;
         let mut out = BufWriter::new(out);
         out.write_all(&count.to_le_bytes())
             .map_err(|err| FormatError::Io(err.to_string()))?;
-        let mut written = 0u64;
-        while let Some(Reverse((_key, index, record))) = heap.pop() {
-            let mut len = [0u8; 4];
-            L::write(&mut len, record.len());
-            out.write_all(&len[..L::WIDTH])
-                .map_err(|err| FormatError::Io(err.to_string()))?;
-            out.write_all(&record)
-                .map_err(|err| FormatError::Io(err.to_string()))?;
-            written += 1;
-            if let Some(record) = runs[index].next_record()? {
-                heap.push(Reverse((decode_key::<K>(&record)?, index, record)));
-            }
-        }
+        let written = merge_sort_heap::<K, L>(&mut heap, &mut runs, &mut out)?;
         out.flush()
             .map_err(|err| FormatError::Io(err.to_string()))?;
         if written != count {
@@ -238,6 +186,82 @@ where
         fs::rename(&out_path, &self.path).map_err(|err| FormatError::Io(err.to_string()))?;
         Ok(())
     }
+}
+
+fn read_sort_count(path: &str) -> Result<u64, FormatError> {
+    let file = File::open(path).map_err(|err| FormatError::Io(err.to_string()))?;
+    let mut reader = BufReader::new(file);
+    let mut count_bytes = [0u8; 8];
+    reader
+        .read_exact(&mut count_bytes)
+        .map_err(|err| FormatError::Io(err.to_string()))?;
+    Ok(u64::from_le_bytes(count_bytes))
+}
+
+fn open_sort_runs<L: RecordLen>(
+    path: &str,
+    file_len: u64,
+    group_size: usize,
+    buffer_size: usize,
+) -> Result<Vec<RunReader>, FormatError> {
+    let file = File::open(path).map_err(|err| FormatError::Io(err.to_string()))?;
+    let mut reader = BufReader::new(file);
+    let mut runs: Vec<RunReader> = Vec::new();
+    let mut offset = 8u64;
+    while runs.len() < group_size && offset < file_len {
+        reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|err| FormatError::Io(err.to_string()))?;
+        let mut header = [0u8; 16];
+        reader
+            .read_exact(&mut header)
+            .map_err(|err| FormatError::Io(err.to_string()))?;
+        let size = u64::from(u32::from_le_bytes(
+            header[..4].try_into().expect("length checked"),
+        ));
+        let next = u64::from_le_bytes(header[8..16].try_into().expect("length checked"));
+        let start = offset + 16;
+        let end = start.saturating_add(size).min(file_len);
+        runs.push(RunReader::open(path, start, end, L::WIDTH, buffer_size)?);
+        if next <= offset || next >= file_len {
+            break;
+        }
+        offset = next;
+    }
+    Ok(runs)
+}
+
+fn load_sort_heap<K: SortKey>(
+    runs: &mut [RunReader],
+) -> Result<BinaryHeap<Reverse<(K, usize, Vec<u8>)>>, FormatError> {
+    let mut heap: BinaryHeap<Reverse<(K, usize, Vec<u8>)>> = BinaryHeap::new();
+    for (index, run) in runs.iter_mut().enumerate() {
+        if let Some(record) = run.next_record()? {
+            heap.push(Reverse((decode_key::<K>(&record)?, index, record)));
+        }
+    }
+    Ok(heap)
+}
+
+fn merge_sort_heap<K: SortKey, L: RecordLen>(
+    heap: &mut BinaryHeap<Reverse<(K, usize, Vec<u8>)>>,
+    runs: &mut [RunReader],
+    out: &mut BufWriter<File>,
+) -> Result<u64, FormatError> {
+    let mut written = 0u64;
+    while let Some(Reverse((_key, index, record))) = heap.pop() {
+        let mut len = [0u8; 4];
+        L::write(&mut len, record.len());
+        out.write_all(&len[..L::WIDTH])
+            .map_err(|err| FormatError::Io(err.to_string()))?;
+        out.write_all(&record)
+            .map_err(|err| FormatError::Io(err.to_string()))?;
+        written += 1;
+        if let Some(record) = runs[index].next_record()? {
+            heap.push(Reverse((decode_key::<K>(&record)?, index, record)));
+        }
+    }
+    Ok(written)
 }
 
 fn decode_key<K: SortKey>(record: &[u8]) -> Result<K, FormatError> {

@@ -662,32 +662,7 @@ impl ColumnIndexMerger {
         // `prepare column length info`: each source's `.len` lands at
         // `base_row_id - merge_base_rowid` in the merged array
         // (`column_index_merger_impl.cpp:96-137`).
-        let mut column_lengths: Vec<u32> = Vec::new();
-        for source in sources {
-            // `docid_t` is a `u32` in the reference, so a source more than
-            // `u32::MAX` rows above the merge base cannot be placed at all. Check
-            // before sizing the array: two sources straddling a segment boundary
-            // are 2^32 apart, and `as usize` would ask for a 16 GiB vector before
-            // `PostingMerger` ever sees the offset.
-            let offset = u32::try_from(source.base_row_id - merge_base_rowid).map_err(|_| {
-                FormatError::Invalid(format!(
-                    "source base row id {} is more than u32::MAX rows above the merge base \
-                     {merge_base_rowid}",
-                    source.base_row_id
-                ))
-            })? as usize;
-            let path =
-                fulltext_chunk_file(&self.index_dir, &source.base_name, FULLTEXT_LENGTH_SUFFIX);
-            let bytes = store
-                .read(std::path::Path::new(&path))
-                .map_err(|e| FormatError::Io(e.to_string()))?;
-            let lengths = decode_column_lengths(&bytes)?;
-            if column_lengths.len() < offset + lengths.len() {
-                column_lengths.resize(offset + lengths.len(), 0);
-            }
-            column_lengths[offset..offset + lengths.len()].copy_from_slice(&lengths);
-        }
-
+        let column_lengths = merge_column_lengths(&self.index_dir, sources, merge_base_rowid)?;
         let source_refs: Vec<(String, u64)> = sources
             .iter()
             .map(|source| (source.base_name.clone(), source.base_row_id))
@@ -752,6 +727,39 @@ impl ColumnIndexMerger {
         .write(&self.index_dir, dst_base_name)?;
         Ok(MergedChunk { span_docs, live })
     }
+}
+
+fn merge_column_lengths(
+    index_dir: &str,
+    sources: &[ColumnSource],
+    merge_base_rowid: u64,
+) -> Result<Vec<u32>, FormatError> {
+    let store = crate::chunk_store::chunk_store();
+    let mut column_lengths: Vec<u32> = Vec::new();
+    for source in sources {
+        // `docid_t` is a `u32` in the reference, so a source more than
+        // `u32::MAX` rows above the merge base cannot be placed at all. Check
+        // before sizing the array: two sources straddling a segment boundary
+        // are 2^32 apart, and `as usize` would ask for a 16 GiB vector before
+        // `PostingMerger` ever sees the offset.
+        let offset = u32::try_from(source.base_row_id - merge_base_rowid).map_err(|_| {
+            FormatError::Invalid(format!(
+                "source base row id {} is more than u32::MAX rows above the merge base \
+                 {merge_base_rowid}",
+                source.base_row_id
+            ))
+        })? as usize;
+        let path = fulltext_chunk_file(index_dir, &source.base_name, FULLTEXT_LENGTH_SUFFIX);
+        let bytes = store
+            .read(std::path::Path::new(&path))
+            .map_err(|e| FormatError::Io(e.to_string()))?;
+        let lengths = decode_column_lengths(&bytes)?;
+        if column_lengths.len() < offset + lengths.len() {
+            column_lengths.resize(offset + lengths.len(), 0);
+        }
+        column_lengths[offset..offset + lengths.len()].copy_from_slice(&lengths);
+    }
+    Ok(column_lengths)
 }
 
 /// What a merged chunk covers, for the caller that has to publish it: the row

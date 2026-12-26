@@ -134,6 +134,68 @@ fn push_f32s(out: &mut Vec<u8>, vs: &[f32]) {
     }
 }
 
+fn emvb_u32_at(m: &[u8], o: usize) -> Option<u32> {
+    m.get(o..o + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn emvb_f32_vec(m: &[u8], at: usize, count: usize) -> Option<Vec<f32>> {
+    if m.len() < at + count * 4 {
+        return None;
+    }
+    Some(
+        (0..count)
+            .map(|i| f32::from_le_bytes(m[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
+            .collect(),
+    )
+}
+
+fn emvb_u32_vec(m: &[u8], o: usize) -> Option<(Vec<u32>, usize)> {
+    let n = emvb_u32_at(m, o)? as usize;
+    if m.len() < o + 4 + n * 4 {
+        return None;
+    }
+    let values = (0..n)
+        .map(|i| u32::from_le_bytes(m[o + 4 + i * 4..o + 8 + i * 4].try_into().unwrap()))
+        .collect();
+    Some((values, o + 4 + n * 4))
+}
+
+fn emvb_read_codes(m: &[u8], at: usize, sn: usize) -> Option<(Vec<u8>, usize)> {
+    let code_len = emvb_u32_at(m, at)? as usize;
+    let start = at + 4;
+    let code_bytes = code_len * sn;
+    if m.len() < start + code_bytes {
+        return None;
+    }
+    Some((m[start..start + code_bytes].to_vec(), start + code_bytes))
+}
+
+fn emvb_read_rotation(m: &[u8], at: usize, dims: usize) -> Option<Vec<f32>> {
+    if m.len() < at + 4 {
+        return None;
+    }
+    emvb_f32_vec(m, at + 4, dims * dims)
+}
+
+fn build_centroids_to_docid(
+    doc_lens: &[u32],
+    assignments: &[u32],
+    centroids_to_docid: &mut [Vec<u32>],
+) {
+    let mut offset = 0u32;
+    for (doc, &len) in doc_lens.iter().enumerate() {
+        for e in offset..offset + len {
+            if let Some(&c) = assignments.get(e as usize) {
+                if let Some(list) = centroids_to_docid.get_mut(c as usize) {
+                    list.push(doc as u32);
+                }
+            }
+        }
+        offset += len;
+    }
+}
+
 /// Residual product quantizer (`PQ::Save` / `OPQ::Save`): per-subspace
 /// centroids over `(token - coarse centroid)·R`, their `-0.5 * norm` table and
 /// one code per embedding. `R` is the trained `matrix_R_`; the encoded data
@@ -172,15 +234,7 @@ fn train_residual_pq(
     // `OPQ::AddEmbeddings` / `OPQ::Train`: quantize `x·R`, not `x`. Rotated in
     // place through one scratch vector: collecting a rotated copy per residual
     // doubled this phase's heap (a 64 MiB segment paid another 64 MiB here).
-    let mut scratch = vec![0.0f32; dims];
-    for r in &mut residuals {
-        if r.len() == dims {
-            rotation.rotate_into(r, &mut scratch);
-            r.copy_from_slice(&scratch);
-        } else {
-            *r = rotation.rotate(r);
-        }
-    }
+    rotate_residuals(&mut residuals, rotation, dims);
     let mut centroids = Vec::with_capacity(subspace_num * k * width);
     let mut norms = Vec::with_capacity(subspace_num * k);
     // Sample so training stays bounded on large segments.
@@ -193,51 +247,8 @@ fn train_residual_pq(
         let hi = (lo + width).min(dims);
         let sub_dim = hi - lo;
         let mut cs = vec![0.0f32; k * sub_dim];
-        for c in 0..k {
-            let t = sample.get((c * sample.len()) / k.max(1)).copied();
-            if let Some(t) = t {
-                let n = sub_dim.min(t.len().saturating_sub(lo));
-                cs[c * sub_dim..c * sub_dim + n].copy_from_slice(&t[lo..lo + n]);
-            }
-        }
-        for _ in 0..4 {
-            let mut sums = vec![0.0f32; k * sub_dim];
-            let mut counts = vec![0usize; k];
-            for t in &sample {
-                if lo >= t.len() {
-                    continue;
-                }
-                let v = &t[lo..hi.min(t.len())];
-                let mut best = 0usize;
-                let mut best_d = f32::INFINITY;
-                for c in 0..k {
-                    let d: f32 = cs[c * sub_dim..c * sub_dim + v.len()]
-                        .iter()
-                        .zip(v)
-                        .map(|(a, b)| (a - b) * (a - b))
-                        .sum();
-                    if d < best_d {
-                        best_d = d;
-                        best = c;
-                    }
-                }
-                counts[best] += 1;
-                for (acc, x) in sums[best * sub_dim..best * sub_dim + v.len()]
-                    .iter_mut()
-                    .zip(v)
-                {
-                    *acc += x;
-                }
-            }
-            for (c, &count) in counts.iter().enumerate() {
-                if count == 0 {
-                    continue;
-                }
-                for i in 0..sub_dim {
-                    cs[c * sub_dim + i] = sums[c * sub_dim + i] / count as f32;
-                }
-            }
-        }
+        seed_subspace_codebook(&mut cs, &sample, lo, sub_dim, k);
+        train_subspace_codebook(&sample, lo, hi, k, sub_dim, &mut cs);
         for c in 0..k {
             let norm: f32 = cs[c * sub_dim..(c + 1) * sub_dim]
                 .iter()
@@ -249,6 +260,100 @@ fn train_residual_pq(
         centroids.extend_from_slice(&cs);
     }
     // Encode every embedding.
+    let codes = encode_residual_codes(&residuals, subspace_num, width, dims, k, &centroids);
+    ResidualPq {
+        subspace_num,
+        bits,
+        centroids,
+        norms,
+        codes,
+    }
+}
+
+fn rotate_residuals(residuals: &mut [Vec<f32>], rotation: &OpqRotation, dims: usize) {
+    let mut scratch = vec![0.0f32; dims];
+    for r in residuals {
+        if r.len() == dims {
+            rotation.rotate_into(r, &mut scratch);
+            r.copy_from_slice(&scratch);
+        } else {
+            *r = rotation.rotate(r);
+        }
+    }
+}
+
+fn seed_subspace_codebook(
+    cs: &mut [f32],
+    sample: &[&Vec<f32>],
+    lo: usize,
+    sub_dim: usize,
+    k: usize,
+) {
+    for c in 0..k {
+        let t = sample.get((c * sample.len()) / k.max(1)).copied();
+        if let Some(t) = t {
+            let n = sub_dim.min(t.len().saturating_sub(lo));
+            cs[c * sub_dim..c * sub_dim + n].copy_from_slice(&t[lo..lo + n]);
+        }
+    }
+}
+
+fn train_subspace_codebook(
+    sample: &[&Vec<f32>],
+    lo: usize,
+    hi: usize,
+    k: usize,
+    sub_dim: usize,
+    cs: &mut [f32],
+) {
+    for _ in 0..4 {
+        let mut sums = vec![0.0f32; k * sub_dim];
+        let mut counts = vec![0usize; k];
+        for t in sample {
+            if lo >= t.len() {
+                continue;
+            }
+            let v = &t[lo..hi.min(t.len())];
+            let mut best = 0usize;
+            let mut best_d = f32::INFINITY;
+            for c in 0..k {
+                let d: f32 = cs[c * sub_dim..c * sub_dim + v.len()]
+                    .iter()
+                    .zip(v)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum();
+                if d < best_d {
+                    best_d = d;
+                    best = c;
+                }
+            }
+            counts[best] += 1;
+            for (acc, x) in sums[best * sub_dim..best * sub_dim + v.len()]
+                .iter_mut()
+                .zip(v)
+            {
+                *acc += x;
+            }
+        }
+        for (c, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            for i in 0..sub_dim {
+                cs[c * sub_dim + i] = sums[c * sub_dim + i] / count as f32;
+            }
+        }
+    }
+}
+
+fn encode_residual_codes(
+    residuals: &[Vec<f32>],
+    subspace_num: usize,
+    width: usize,
+    dims: usize,
+    k: usize,
+    centroids: &[f32],
+) -> Vec<Vec<u8>> {
     let mut codes = Vec::with_capacity(residuals.len());
     for r in residuals {
         let mut code = Vec::with_capacity(subspace_num);
@@ -279,13 +384,7 @@ fn train_residual_pq(
         }
         codes.push(code);
     }
-    ResidualPq {
-        subspace_num,
-        bits,
-        centroids,
-        norms,
-        codes,
-    }
+    codes
 }
 
 /// Encodes one multi-vector segment. `docs` are `(row offset, tokens)` in row
@@ -777,45 +876,26 @@ impl EmvbReader {
     /// centroid tables. `None` when the file is truncated or carries no codes.
     pub fn pq_index(&self) -> Option<EmvbPqIndex> {
         let m = &self.map;
-        let u32_at = |o: usize| -> Option<u32> {
-            m.get(o..o + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        };
         let mut at = 28usize;
         // Coarse centroids (floats) and their -0.5*norm table.
-        let clen = u32_at(at)? as usize;
+        let clen = emvb_u32_at(m, at)? as usize;
         at += 4;
-        if m.len() < at + clen * 4 {
-            return None;
-        }
-        let centroids: Vec<f32> = (0..clen)
-            .map(|i| f32::from_le_bytes(m[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
-            .collect();
+        let centroids = emvb_f32_vec(m, at, clen)?;
         at += clen * 4;
-        let nlen = u32_at(at)? as usize;
+        let nlen = emvb_u32_at(m, at)? as usize;
         at += 4 + nlen * 4;
         // n_docs / n_embeddings.
         at += 8;
-        let read_u32s = |o: usize| -> Option<(Vec<u32>, usize)> {
-            let n = u32_at(o)? as usize;
-            if m.len() < o + 4 + n * 4 {
-                return None;
-            }
-            let values = (0..n)
-                .map(|i| u32::from_le_bytes(m[o + 4 + i * 4..o + 8 + i * 4].try_into().unwrap()))
-                .collect();
-            Some((values, o + 4 + n * 4))
-        };
-        let (doc_lens, next) = read_u32s(at)?;
+        let (doc_lens, next) = emvb_u32_vec(m, at)?;
         at = next;
-        let (doc_segment_offsets, next) = read_u32s(at)?;
+        let (doc_segment_offsets, next) = emvb_u32_vec(m, at)?;
         at = next;
-        let (_doc_offsets, next) = read_u32s(at)?;
+        let (_doc_offsets, next) = emvb_u32_vec(m, at)?;
         at = next;
-        let (assignments, next) = read_u32s(at)?;
+        let (assignments, next) = emvb_u32_vec(m, at)?;
         at = next;
         for _ in 0..self.header.n_centroids {
-            let (_, next) = read_u32s(at)?;
+            let (_, next) = emvb_u32_vec(m, at)?;
             at = next;
         }
         let sn = self.header.subspace_num as usize;
@@ -826,50 +906,18 @@ impl EmvbReader {
         let k = 1usize << self.header.subspace_bits.min(8);
         let sub_dim = dims.div_ceil(sn);
         let cb_len = sn * k * sub_dim;
-        if m.len() < at + cb_len * 4 {
-            return None;
-        }
-        let codebook: Vec<f32> = (0..cb_len)
-            .map(|i| f32::from_le_bytes(m[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
-            .collect();
+        let codebook = emvb_f32_vec(m, at, cb_len)?;
         at += cb_len * 4;
         // Residual-code norms: one per code word.
         at += sn * k * 4;
         // The prefix counts embeddings; each code is `subspace_num` bytes.
-        let code_len = u32_at(at)? as usize;
-        at += 4;
-        let code_bytes = code_len * sn;
-        if m.len() < at + code_bytes {
-            return None;
-        }
-        let codes = m[at..at + code_bytes].to_vec();
-        at += code_bytes;
+        let (codes, at) = emvb_read_codes(m, at, sn)?;
         // `next_embedding_id`, then `OPQ::Save`'s `matrix_R_` block.
-        if m.len() < at + 4 {
-            return None;
-        }
-        at += 4;
-        let rotation_len = dims * dims;
-        if m.len() < at + rotation_len * 4 {
-            return None;
-        }
-        let rotation: Vec<f32> = (0..rotation_len)
-            .map(|i| f32::from_le_bytes(m[at + i * 4..at + i * 4 + 4].try_into().unwrap()))
-            .collect();
+        let rotation = emvb_read_rotation(m, at, dims)?;
         // `centroids_to_docid_`: one document list per coarse centroid.
         let n_centroids = self.header.n_centroids as usize;
         let mut centroids_to_docid: Vec<Vec<u32>> = vec![Vec::new(); n_centroids];
-        let mut offset = 0u32;
-        for (doc, &len) in doc_lens.iter().enumerate() {
-            for e in offset..offset + len {
-                if let Some(&c) = assignments.get(e as usize) {
-                    if let Some(list) = centroids_to_docid.get_mut(c as usize) {
-                        list.push(doc as u32);
-                    }
-                }
-            }
-            offset += len;
-        }
+        build_centroids_to_docid(&doc_lens, &assignments, &mut centroids_to_docid);
         Some(EmvbPqIndex {
             dims,
             subspace_num: sn,

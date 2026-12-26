@@ -1190,32 +1190,54 @@ pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
     create_dir_synced(dir, &sync_parent).map(|_| ())
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum DirectoryBarrier {
+    #[default]
+    Unconfirmed,
+    NewEntry,
+    Confirmed,
+}
+
+type DirectoryBarriers = std::collections::HashMap<
+    std::path::PathBuf,
+    std::sync::Arc<std::sync::Mutex<DirectoryBarrier>>,
+>;
+static BARRIERS: std::sync::LazyLock<std::sync::Mutex<DirectoryBarriers>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
 fn create_dir_synced(
     dir: &Path,
     sync: &impl Fn(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<PathBuf> {
-    use std::collections::HashMap;
-    use std::io::ErrorKind;
-    use std::path::Component;
-    use std::sync::{Arc, LazyLock, Mutex};
-
     // Confirm entries once per process, including those left in the kernel
     // cache by an earlier process whose parent sync failed.
-    #[derive(Default, PartialEq, Eq)]
-    enum DirectoryBarrier {
-        #[default]
-        Unconfirmed,
-        NewEntry,
-        Confirmed,
+    let dir = canonical_dir(dir, sync)?;
+    let barrier = BARRIERS
+        .lock()
+        .unwrap()
+        .entry(dir.clone())
+        .or_default()
+        .clone();
+    let mut state = barrier.lock().unwrap();
+    let exists = dir.is_dir();
+    if *state != DirectoryBarrier::Confirmed || !exists {
+        confirm_directory_entry(&dir, exists, &mut state, sync)?;
     }
-    type DirectoryBarriers = HashMap<PathBuf, Arc<Mutex<DirectoryBarrier>>>;
-    static BARRIERS: LazyLock<Mutex<DirectoryBarriers>> = LazyLock::new(Mutex::default);
+    Ok(dir)
+}
+
+fn canonical_dir(
+    dir: &Path,
+    sync: &impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    use std::path::Component;
 
     // Canonical names make different spellings, including symlinked parents,
     // coordinate on the same entry. Resolve `..` only after its preceding
     // directory exists so traversal through a symlink follows the filesystem.
-    let dir = match dir.canonicalize() {
-        Ok(path) => path,
+    match dir.canonicalize() {
+        Ok(path) => Ok(path),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let Some(parent) = dir.parent() else {
                 return Err(error);
@@ -1227,59 +1249,56 @@ fn create_dir_synced(
             };
             let parent = create_dir_synced(parent, sync)?;
             match dir.components().next_back() {
-                Some(Component::Normal(name)) => parent.join(name),
-                Some(Component::ParentDir) => {
-                    return create_dir_synced(&parent.join(".."), sync);
-                }
-                _ => return Err(error),
+                Some(Component::Normal(name)) => Ok(parent.join(name)),
+                Some(Component::ParentDir) => create_dir_synced(&parent.join(".."), sync),
+                _ => Err(error),
             }
         }
-        Err(error) => return Err(error),
-    };
-
-    let barrier = BARRIERS
-        .lock()
-        .unwrap()
-        .entry(dir.clone())
-        .or_default()
-        .clone();
-    let mut state = barrier.lock().unwrap();
-    let exists = dir.is_dir();
-    if *state != DirectoryBarrier::Confirmed || !exists {
-        // Gates are acquired only from a child toward its ancestors. The
-        // process-wide registry mutex is released before any gate or I/O.
-        if let Some(parent) = dir.parent() {
-            create_dir_synced(parent, sync)?;
-        }
-        let created = if exists {
-            false
-        } else {
-            match std::fs::create_dir(&dir) {
-                Ok(()) => {
-                    *state = DirectoryBarrier::NewEntry;
-                    true
-                }
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
-                Err(error) => return Err(error),
-            }
-        };
-        if let Err(error) = sync(&dir) {
-            // An existing directory under an unreadable parent is the
-            // boundary provided by the filesystem owner. Inside it, every
-            // new entry still needs a successful parent barrier.
-            if error.kind() != ErrorKind::PermissionDenied || *state == DirectoryBarrier::NewEntry {
-                if created {
-                    std::fs::remove_dir(&dir)?;
-                }
-                return Err(error);
-            }
-        }
-        *state = DirectoryBarrier::Confirmed;
+        Err(error) => Err(error),
     }
-    Ok(dir)
 }
 
-/// `fsync`s the directory holding `path`, so a rename (or an unlink) in it is
+fn confirm_directory_entry(
+    dir: &Path,
+    exists: bool,
+    state: &mut DirectoryBarrier,
+    sync: &impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    // Gates are acquired only from a child toward its ancestors. The
+    // process-wide registry mutex is released before any gate or I/O.
+    if let Some(parent) = dir.parent() {
+        create_dir_synced(parent, sync)?;
+    }
+    let created = if exists {
+        false
+    } else {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {
+                *state = DirectoryBarrier::NewEntry;
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
+            Err(error) => return Err(error),
+        }
+    };
+    if let Err(error) = sync(dir) {
+        // An existing directory under an unreadable parent is the
+        // boundary provided by the filesystem owner. Inside it, every
+        // new entry still needs a successful parent barrier.
+        if error.kind() != ErrorKind::PermissionDenied || *state == DirectoryBarrier::NewEntry {
+            if created {
+                std::fs::remove_dir(dir)?;
+            }
+            return Err(error);
+        }
+    }
+    *state = DirectoryBarrier::Confirmed;
+    Ok(())
+}
+
+/// `fsync`s the directory holding `path`/// `fsync`s the directory holding `path`, so a rename (or an unlink) in it is
 /// durable.
 ///
 /// The barrier is what makes "the file is on the disk" mean "the entry naming
@@ -1640,28 +1659,33 @@ pub enum ColumnLayout {
 /// Maps the SDK/wire `ColumnType` code to its `.col` layout. `None` for types
 /// this module does not pack yet (embedding/tensor/… — fixed but dim-dependent).
 pub fn column_layout(column_type: i32) -> Option<ColumnLayout> {
-    Some(match column_type {
-        0 => ColumnLayout::CompactBit,           // Boolean
-        1 => ColumnLayout::Fixed(1),             // Int8
-        2 => ColumnLayout::Fixed(2),             // Int16
-        3 => ColumnLayout::Fixed(4),             // Int32
-        4 => ColumnLayout::Fixed(8),             // Int64
-        5 => ColumnLayout::Fixed(4),             // Float32
-        6 => ColumnLayout::Fixed(8),             // Float64
-        7 => ColumnLayout::Fixed(2),             // Float16
-        8 => ColumnLayout::Fixed(2),             // BFloat16
-        9 => ColumnLayout::VarLen(16),           // Varchar
-        13 => ColumnLayout::VarLen(16),          // Sparse (i64 nnz + i64 offset)
-        16 => ColumnLayout::Fixed(4),            // Date
-        17 => ColumnLayout::Fixed(4),            // Time
-        18 => ColumnLayout::Fixed(8),            // DateTime
-        19 => ColumnLayout::Fixed(8),            // Timestamp
-        20 => ColumnLayout::Fixed(8),            // Interval
-        21 => ColumnLayout::VarLen(8),           // Array
-        22 => ColumnLayout::VarLen(16),          // Json
-        11 | 12 | 14 => ColumnLayout::VarLen(8), // Tensor / TensorArray / MultiVector
-        _ => return None,
-    })
+    const LAYOUTS: &[(i32, ColumnLayout)] = &[
+        (0, ColumnLayout::CompactBit),  // Boolean
+        (1, ColumnLayout::Fixed(1)),    // Int8
+        (2, ColumnLayout::Fixed(2)),    // Int16
+        (3, ColumnLayout::Fixed(4)),    // Int32
+        (4, ColumnLayout::Fixed(8)),    // Int64
+        (5, ColumnLayout::Fixed(4)),    // Float32
+        (6, ColumnLayout::Fixed(8)),    // Float64
+        (7, ColumnLayout::Fixed(2)),    // Float16
+        (8, ColumnLayout::Fixed(2)),    // BFloat16
+        (9, ColumnLayout::VarLen(16)),  // Varchar
+        (13, ColumnLayout::VarLen(16)), // Sparse (i64 nnz + i64 offset)
+        (16, ColumnLayout::Fixed(4)),   // Date
+        (17, ColumnLayout::Fixed(4)),   // Time
+        (18, ColumnLayout::Fixed(8)),   // DateTime
+        (19, ColumnLayout::Fixed(8)),   // Timestamp
+        (20, ColumnLayout::Fixed(8)),   // Interval
+        (21, ColumnLayout::VarLen(8)),  // Array
+        (22, ColumnLayout::VarLen(16)), // Json
+        (11, ColumnLayout::VarLen(8)),  // Tensor
+        (12, ColumnLayout::VarLen(8)),  // TensorArray
+        (14, ColumnLayout::VarLen(8)),  // MultiVector
+    ];
+    LAYOUTS
+        .iter()
+        .find(|(code, _)| *code == column_type)
+        .map(|(_, layout)| *layout)
 }
 
 /// The `.col` layout of an embedding/vector column: `dimension * element_width`
@@ -1721,20 +1745,58 @@ pub fn push_embedding_element(out: &mut Vec<u8>, element_type: i32, value: f64) 
 
 /// Reads one embedding element, little-endian, for the SDK `ElementType` code.
 pub fn read_embedding_element(bytes: &[u8], element_type: i32) -> Option<f64> {
+    match element_type {
+        0 | 1 => Some(f64::from(bytes[0])),
+        2 => Some(f64::from(bytes[0] as i8)),
+        3 | 4 | 5 => read_integer_element(bytes, element_type),
+        7 | 8 | 9 => read_float_element(bytes, element_type),
+        _ => read_le_f32(bytes).map(f64::from),
+    }
+}
+
+fn read_le_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    bytes.try_into().ok()
+}
+
+fn read_le_u16(bytes: &[u8]) -> Option<u16> {
+    read_le_array(bytes).map(u16::from_le_bytes)
+}
+
+fn read_le_i16(bytes: &[u8]) -> Option<i16> {
+    read_le_array(bytes).map(i16::from_le_bytes)
+}
+
+fn read_le_i32(bytes: &[u8]) -> Option<i32> {
+    read_le_array(bytes).map(i32::from_le_bytes)
+}
+
+fn read_le_i64(bytes: &[u8]) -> Option<i64> {
+    read_le_array(bytes).map(i64::from_le_bytes)
+}
+
+fn read_le_f32(bytes: &[u8]) -> Option<f32> {
+    read_le_array(bytes).map(f32::from_le_bytes)
+}
+
+fn read_le_f64(bytes: &[u8]) -> Option<f64> {
+    read_le_array(bytes).map(f64::from_le_bytes)
+}
+
+fn read_integer_element(bytes: &[u8], element_type: i32) -> Option<f64> {
     Some(match element_type {
-        0 | 1 => f64::from(bytes[0]),
-        2 => f64::from(bytes[0] as i8),
-        3 => f64::from(i16::from_le_bytes(bytes.try_into().ok()?)),
-        4 => f64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
-        5 => i64::from_le_bytes(bytes.try_into().ok()?) as f64,
-        7 => f64::from_le_bytes(bytes.try_into().ok()?),
-        8 => f64::from(::common::fp16::f16_bits_to_f32(u16::from_le_bytes(
-            bytes.try_into().ok()?,
-        ))),
-        9 => f64::from(::common::fp16::bf16_bits_to_f32(u16::from_le_bytes(
-            bytes.try_into().ok()?,
-        ))),
-        _ => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
+        3 => f64::from(read_le_i16(bytes)?),
+        4 => f64::from(read_le_i32(bytes)?),
+        5 => read_le_i64(bytes)? as f64,
+        _ => return None,
+    })
+}
+
+fn read_float_element(bytes: &[u8], element_type: i32) -> Option<f64> {
+    Some(match element_type {
+        7 => read_le_f64(bytes)?,
+        8 => f64::from(::common::fp16::f16_bits_to_f32(read_le_u16(bytes)?)),
+        9 => f64::from(::common::fp16::bf16_bits_to_f32(read_le_u16(bytes)?)),
+        _ => return None,
     })
 }
 
@@ -1818,42 +1880,10 @@ pub fn pack_column_with_coverage(
     let mut valid = Vec::with_capacity(slots.len());
 
     match layout {
-        ColumnLayout::CompactBit => {
-            let mut bits = vec![0u8; ColumnBody::null_bitmap_len(capacity)];
-            // Same rule as `ColumnBody::build`: every bit of an appended byte
-            // starts set and only a NULL row clears its own.
-            let mut null_bitmap = vec![0u8; ColumnBody::null_bitmap_len(capacity)];
-            match bitmap_bits {
-                Some(bits) => {
-                    for row in 0..bits.min(slots.len()) {
-                        null_bitmap[row / 8] |= 1 << (row % 8);
-                    }
-                }
-                None => {
-                    let covered = slots.len().div_ceil(8).min(null_bitmap.len());
-                    null_bitmap[..covered].fill(0xff);
-                }
-            }
-            for (row, v) in slots.iter().enumerate() {
-                let Some(v) = v else {
-                    valid.push(false);
-                    null_bitmap[row / 8] &= !(1 << (row % 8));
-                    continue;
-                };
-                valid.push(true);
-                let on: &[u8] = v;
-                if on == b"1" || on.eq_ignore_ascii_case(b"true") {
-                    bits[row / 8] |= 1 << (row % 8);
-                }
-            }
-            Ok((
-                ColumnBody {
-                    data: bits,
-                    null_bitmap,
-                },
-                Vec::new(),
-            ))
-        }
+        ColumnLayout::CompactBit => Ok((
+            pack_bitmap_bits(slots, capacity, bitmap_bits, &mut valid),
+            Vec::new(),
+        )),
         ColumnLayout::Fixed(width) => {
             let data = pack_fixed_slots(slots, width, &mut valid)?;
             Ok((
@@ -1862,31 +1892,9 @@ pub fn pack_column_with_coverage(
             ))
         }
         ColumnLayout::VarLen(16) if matches!(column_type, 9 | 22) => {
-            // C++ `Varchar` (16 bytes, `varchar.h`): the first 24 bits hold the
-            // length. A payload of at most `VARCHAR_INLINE_LENGTH` (13) is stored
-            // **inline** in the remaining 13 bytes; only a longer one is appended
-            // to the outline, with the slot holding a 5-byte prefix and the offset.
-            let mut outline = Vec::new();
-            let mut data = Vec::with_capacity(slots.len() * 16);
-            for v in slots {
-                valid.push(v.is_some());
-                let Some(payload) = v else {
-                    // A NULL slot is left all-zero; nothing is appended.
-                    data.extend_from_slice(&[0u8; 16]);
-                    continue;
-                };
-                let slot = encode_varchar_slot(payload, &mut outline);
-                data.extend_from_slice(&slot);
-            }
-            Ok((
-                ColumnBody::build_with(capacity, 16, &data, &valid, bitmap_bits)?,
-                outline,
-            ))
+            pack_varchar_slots(slots, capacity, bitmap_bits, &mut valid)
         }
         ColumnLayout::VarLen(width) if !matches!(column_type, 9 | 22) => {
-            // Tensor / Sparse and friends: the caller has already built the
-            // count/offset slots and the outline, so the slots are copied
-            // verbatim and no outline is produced here.
             let data = pack_fixed_slots(slots, width, &mut valid)?;
             Ok((
                 ColumnBody::build_with(capacity, width, &data, &valid, bitmap_bits)?,
@@ -1895,6 +1903,73 @@ pub fn pack_column_with_coverage(
         }
         _ => Err(err()),
     }
+}
+
+fn pack_bitmap_bits(
+    slots: &[Option<&[u8]>],
+    capacity: usize,
+    bitmap_bits: Option<usize>,
+    valid: &mut Vec<bool>,
+) -> ColumnBody {
+    let mut bits = vec![0u8; ColumnBody::null_bitmap_len(capacity)];
+    // Same rule as `ColumnBody::build`: every bit of an appended byte
+    // starts set and only a NULL row clears its own.
+    let mut null_bitmap = vec![0u8; ColumnBody::null_bitmap_len(capacity)];
+    match bitmap_bits {
+        Some(bits) => {
+            for row in 0..bits.min(slots.len()) {
+                null_bitmap[row / 8] |= 1 << (row % 8);
+            }
+        }
+        None => {
+            let covered = slots.len().div_ceil(8).min(null_bitmap.len());
+            null_bitmap[..covered].fill(0xff);
+        }
+    }
+    for (row, v) in slots.iter().enumerate() {
+        let Some(v) = v else {
+            valid.push(false);
+            null_bitmap[row / 8] &= !(1 << (row % 8));
+            continue;
+        };
+        valid.push(true);
+        let on: &[u8] = v;
+        if on == b"1" || on.eq_ignore_ascii_case(b"true") {
+            bits[row / 8] |= 1 << (row % 8);
+        }
+    }
+    ColumnBody {
+        data: bits,
+        null_bitmap,
+    }
+}
+
+fn pack_varchar_slots(
+    slots: &[Option<&[u8]>],
+    capacity: usize,
+    bitmap_bits: Option<usize>,
+    valid: &mut Vec<bool>,
+) -> Result<(ColumnBody, Vec<u8>), FormatError> {
+    // C++ `Varchar` (16 bytes, `varchar.h`): the first 24 bits hold the
+    // length. A payload of at most `VARCHAR_INLINE_LENGTH` (13) is stored
+    // **inline** in the remaining 13 bytes; only a longer one is appended
+    // to the outline, with the slot holding a 5-byte prefix and the offset.
+    let mut outline = Vec::new();
+    let mut data = Vec::with_capacity(slots.len() * 16);
+    for v in slots {
+        valid.push(v.is_some());
+        let Some(payload) = v else {
+            // A NULL slot is left all-zero; nothing is appended.
+            data.extend_from_slice(&[0u8; 16]);
+            continue;
+        };
+        let slot = encode_varchar_slot(payload, &mut outline);
+        data.extend_from_slice(&slot);
+    }
+    Ok((
+        ColumnBody::build_with(capacity, 16, &data, valid, bitmap_bits)?,
+        outline,
+    ))
 }
 
 #[cfg(test)]

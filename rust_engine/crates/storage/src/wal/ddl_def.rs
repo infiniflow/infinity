@@ -320,27 +320,7 @@ impl DataType {
 
     pub(crate) fn read_adv(r: &mut Reader<'_>) -> Result<Self> {
         let logical_type = LogicalType::from_i8(r.u8()? as i8)?;
-        let type_info = match logical_type {
-            LogicalType::Array => TypeInfo::Array(Box::new(Self::read_adv(r)?)),
-            LogicalType::Decimal => TypeInfo::Decimal {
-                precision: r.i64()?,
-                scale: r.i64()?,
-            },
-            LogicalType::Tensor
-            | LogicalType::TensorArray
-            | LogicalType::MultiVector
-            | LogicalType::Embedding => TypeInfo::Embedding {
-                element_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
-                dimension: r.i32()?,
-            },
-            LogicalType::Sparse => TypeInfo::Sparse {
-                data_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
-                index_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
-                dimension: r.i64()?,
-                store_type: SparseStoreType::from_i8(r.u8()? as i8)?,
-            },
-            _ => TypeInfo::None,
-        };
+        let type_info = read_type_info(&logical_type, r)?;
         Ok(Self {
             logical_type,
             type_info,
@@ -351,6 +331,38 @@ impl DataType {
 // ---------------------------------------------------------------------------
 // ConstantExpr (only the literals a column default can be)
 // ---------------------------------------------------------------------------
+
+fn read_type_info(logical_type: &LogicalType, r: &mut Reader<'_>) -> Result<TypeInfo> {
+    match logical_type {
+        LogicalType::Array => Ok(TypeInfo::Array(Box::new(DataType::read_adv(r)?))),
+        LogicalType::Decimal => Ok(TypeInfo::Decimal {
+            precision: r.i64()?,
+            scale: r.i64()?,
+        }),
+        LogicalType::Tensor
+        | LogicalType::TensorArray
+        | LogicalType::MultiVector
+        | LogicalType::Embedding => read_embedding_type_info(r),
+        LogicalType::Sparse => read_sparse_type_info(r),
+        _ => Ok(TypeInfo::None),
+    }
+}
+
+fn read_embedding_type_info(r: &mut Reader<'_>) -> Result<TypeInfo> {
+    Ok(TypeInfo::Embedding {
+        element_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
+        dimension: r.i32()?,
+    })
+}
+
+fn read_sparse_type_info(r: &mut Reader<'_>) -> Result<TypeInfo> {
+    Ok(TypeInfo::Sparse {
+        data_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
+        index_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
+        dimension: r.i64()?,
+        store_type: SparseStoreType::from_i8(r.u8()? as i8)?,
+    })
+}
 
 /// `ConstantExpr` (`parser/expr/constant_expr.cpp:247`).
 #[derive(Clone, Debug, PartialEq)]

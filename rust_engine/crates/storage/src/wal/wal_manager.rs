@@ -104,6 +104,48 @@ pub struct WalManager {
     rotate_poisoned: bool,
 }
 
+async fn compact_wal_entries(
+    rd: &mut BufReader<File>,
+    wr: &mut BufWriter<File>,
+    tmp: &Path,
+    path: &Path,
+    file_len: u64,
+    ts: TxnTimeStamp,
+) -> Result<usize> {
+    let mut consumed = 0u64;
+    let mut kept = 0usize;
+    loop {
+        let mut header = [0u8; WAL_ENTRY_HEADER_LEN];
+        match rd.read_exact(&mut header).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(Error::io(path, e)),
+        }
+        // `size` indexes the rest of the record, so bound it against
+        // the bytes left in the file before allocating or reading.
+        let size = i32::from_le_bytes(header[0..4].try_into().unwrap());
+        if size <= WAL_ENTRY_HEADER_LEN as i32 || size as u64 > file_len.saturating_sub(consumed) {
+            break; // torn / corrupt tail
+        }
+        let mut frame = Vec::with_capacity(size as usize);
+        frame.extend_from_slice(&header);
+        let mut body = vec![0u8; size as usize - WAL_ENTRY_HEADER_LEN];
+        if rd.read_exact(&mut body).await.is_err() {
+            break; // torn frame at the tail
+        }
+        frame.extend_from_slice(&body);
+        let Some((entry, _)) = WalEntry::read_adv(&frame) else {
+            break; // trailing size or checksum disagrees
+        };
+        consumed += size as u64;
+        if entry.commit_ts > ts {
+            wr.write_all(&frame).await.map_err(|e| Error::io(tmp, e))?;
+            kept += 1;
+        }
+    }
+    Ok(kept)
+}
+
 impl WalManager {
     /// Cuts a WAL file back to the end of its last whole record.
     ///
@@ -398,8 +440,7 @@ impl WalManager {
     pub async fn truncate_up_to_streaming(&mut self, ts: TxnTimeStamp) -> Result<usize> {
         let tmp = self.path.with_extension("log.compact");
         let file_len = self.file_size().await?;
-        let mut consumed = 0u64;
-        let mut kept = 0usize;
+        let kept;
         {
             let src = File::open(&self.path)
                 .await
@@ -407,37 +448,7 @@ impl WalManager {
             let mut rd = BufReader::new(src);
             let out = File::create(&tmp).await.map_err(|e| Error::io(&tmp, e))?;
             let mut wr = BufWriter::new(out);
-            loop {
-                let mut header = [0u8; WAL_ENTRY_HEADER_LEN];
-                match rd.read_exact(&mut header).await {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(Error::io(&self.path, e)),
-                }
-                // `size` indexes the rest of the record, so bound it against
-                // the bytes left in the file before allocating or reading.
-                let size = i32::from_le_bytes(header[0..4].try_into().unwrap());
-                if size <= WAL_ENTRY_HEADER_LEN as i32
-                    || size as u64 > file_len.saturating_sub(consumed)
-                {
-                    break; // torn / corrupt tail
-                }
-                let mut frame = Vec::with_capacity(size as usize);
-                frame.extend_from_slice(&header);
-                let mut body = vec![0u8; size as usize - WAL_ENTRY_HEADER_LEN];
-                if rd.read_exact(&mut body).await.is_err() {
-                    break; // torn frame at the tail
-                }
-                frame.extend_from_slice(&body);
-                let Some((entry, _)) = WalEntry::read_adv(&frame) else {
-                    break; // trailing size or checksum disagrees
-                };
-                consumed += size as u64;
-                if entry.commit_ts > ts {
-                    wr.write_all(&frame).await.map_err(|e| Error::io(&tmp, e))?;
-                    kept += 1;
-                }
-            }
+            kept = compact_wal_entries(&mut rd, &mut wr, &tmp, &self.path, file_len, ts).await?;
             wr.flush().await.map_err(|e| Error::io(&tmp, e))?;
             // `sync_data` through the writer's own handle: `BufWriter` flushes
             // to it on `flush`, so the bytes are on the filesystem before the
