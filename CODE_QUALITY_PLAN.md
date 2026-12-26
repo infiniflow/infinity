@@ -1,10 +1,10 @@
 # 代码质量治理计划（非 C++ legacy）
 
-> 版本：v1.1（2026-12-26 治理后复核）
-> 基准代码：infinity `main` @ `4eab5f9bc`；治理后 @ `c14404eaa`
+> 版本：v1.2（2026-12-26 治理后复核）
+> 基准代码：infinity `main` @ `4eab5f9bc`；治理后 @ `a16a3642e`
 > 审计工具：handle-pr skill 的 `scripts/review_metrics.py`（jscpd 5.4.4：LSP 函数复杂度 + clone / Type-2 + 死代码），full 模式
 > 范围：`rust_engine/`、`python/`、`go/`、`gui/`、`tools/`
-> 状态：M1–M4 目标已达标（生产合计 490、复杂 241、克隆 234 对、非 vendored 死代码 0、`gaps=[]`；残余见 §2.3 与附录 A）
+> 状态：M1–M4 目标已达标（生产合计 245、复杂 0、克隆 230 对（含 vendored UI 53 对）、非 vendored 死代码 0、`gaps=[]`；残余见 §2.3 与附录 A）
 
 本文件是这次代码质量治理的唯一计划与状态来源。它只覆盖非 C++ legacy 代码；`src/` 整体排除。
 
@@ -24,7 +24,7 @@
 
 这些是**存量**，不是回归：full 模式没有 baseline，所有行都处于 `needsReview`、`delta=unknown`。PR 增量仍按 handle-pr 的 diff 模式判断「PR 是否新增或恶化」。
 
-治理后（2026-12-26 full 审计）：生产代码 2,625 → **490** 条（复杂 241、exact 120、similar 105、renamed 9、死代码 15，均含 vendored `gui/components/ui` 的 53 对克隆与 15 项死代码）；`gaps=[]`。非 Rust 组件从 421 降至 108（见 §2.3）。
+治理后（2026-12-26 full 审计，round19）：生产代码 2,625 → **245** 条（复杂 0、exact 104、similar 117、renamed 9、死代码 15，均含 vendored `gui/components/ui` 的 53 对克隆与 15 项死代码）；`gaps=[]`。非 Rust 组件从 421 降至 88（见 §2.3）。
 
 治理目标：
 
@@ -87,24 +87,24 @@ python3 <handle-pr skill dir>/scripts/review_metrics.py "$state" > "$state/../su
 
 | 组件 | 复杂度 | exact | similar | renamed | 死代码 | 合计 | 治理后 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `rust:executor` | 235 | 449 | 58 | 0 | 0 | **742** | 185 |
+| `rust:executor` | 235 | 449 | 58 | 0 | 0 | **742** | 63 |
 | `rust:server` | 97 | 366 | 12 | 0 | 0 | **475** | 6 |
-| `rust:storage` | 80 | 252 | 43 | 0 | 0 | **375** | 57 |
-| `rust:index` | 26 | 153 | 24 | 0 | 0 | **203** | 50 |
+| `rust:storage` | 80 | 252 | 43 | 0 | 0 | **375** | 20 |
+| `rust:index` | 26 | 153 | 24 | 0 | 0 | **203** | 30 |
 | `python/infinity_sdk` | 20 | 36 | 16 | 9 | 4 | **85** | 7 |
-| `go` | 30 | 79 | 7 | 19 | 0 | **135** | 13 |
-| `tools` | 17 | 73 | 15 | 0 | 3 | **108** | 20 |
-| `rust:catalog` | 13 | 56 | 29 | 0 | 0 | **98** | 10 |
+| `go` | 30 | 79 | 7 | 19 | 0 | **135** | 7 |
+| `tools` | 17 | 73 | 15 | 0 | 3 | **108** | 6 |
+| `rust:catalog` | 13 | 56 | 29 | 0 | 0 | **98** | 8 |
 | `gui` | 1 | 8 | 49 | 7 | 28 | **93** | 68 |
-| `rust:planner` | 43 | 40 | 5 | 0 | 0 | **88** | 38 |
-| `rust:common` | 8 | 35 | 9 | 0 | 0 | **52** | 3 |
-| `rust:parser` | 23 | 26 | 0 | 0 | 0 | **49** | 2 |
-| `rust:analyzer` | 9 | 26 | 6 | 0 | 0 | **41** | 10 |
-| `rust:expression` | 18 | 14 | 4 | 0 | 0 | **36** | 10 |
-| `rust:txn` | 5 | 14 | 0 | 0 | 0 | **19** | 1 |
-| `rust:cli` | 7 | 5 | 4 | 0 | 0 | **16** | 9 |
-| 其余 Rust crate（crc32fast-shim / analyzer-ffi / alloc-* / embedded-ffi） | 1 | 6 | 3 | 0 | 0 | **10** | 1 |
-| **合计** | **633** | **1,638** | **284** | **35** | **35** | **2,625** | **490** |
+| `rust:planner` | 43 | 40 | 5 | 0 | 0 | **88** | 18 |
+| `rust:common` | 8 | 35 | 9 | 0 | 0 | **52** | 1 |
+| `rust:parser` | 23 | 26 | 0 | 0 | 0 | **49** | 1 |
+| `rust:analyzer` | 9 | 26 | 6 | 0 | 0 | **41** | 2 |
+| `rust:expression` | 18 | 14 | 4 | 0 | 0 | **36** | 5 |
+| `rust:txn` | 5 | 14 | 0 | 0 | 0 | **19** | 0 |
+| `rust:cli` | 7 | 5 | 4 | 0 | 0 | **16** | 3 |
+| 其余 Rust crate（crc32fast-shim / analyzer-ffi / alloc-* / embedded-ffi） | 1 | 6 | 3 | 0 | 0 | **10** | 0 |
+| **合计** | **633** | **1,638** | **284** | **35** | **35** | **2,625** | **245** |
 
 - `gaps = 0`：3,741 个支持文件全部完成复杂度分析；`gaps.json` 为空。
 - 全仓原始命中的其余部分：C++ legacy（`src/` 与 `python/infinity_embedded/`）18,174、`third_party/` 6,995、生成的 Thrift/parser/stemmer 与 Rust examples/benches 1,888、测试（in-scope）2,636、`example/ benchmark/ rust_poc/ .github` 等 107。
@@ -116,36 +116,36 @@ python3 <handle-pr skill dir>/scripts/review_metrics.py "$state" > "$state/../su
 |---|---:|---:|
 | `>100` | 11 | 0 |
 | `51–100` | 57 | 0 |
-| `31–50` | 114 | 46 |
-| `21–30` | 217 | 80 |
-| `16–20` | 234 | 115 |
+| `31–50` | 114 | 0 |
+| `21–30` | 217 | 0 |
+| `16–20` | 234 | 0 |
 
-治理后 `cc > 100` 清零、`cc > 50` 清零（M1 目标）；复杂度合计 241 ≤ 250。
+治理后 `cc > 15` 的生产函数已清零（`cc > 100`、`cc > 50` 同步为 0，M1 目标）；生产复杂度合计 0 ≤ 250。
 
 ### 2.3 治理后状态与非 Rust 口径
 
-治理后（HEAD `c14404eaa`，full 审计 `round14/summary.json`，`gaps=[]`）：
+治理后（HEAD `a16a3642e`，full 审计 `round19/summary.json`，`gaps=[]`）：
 
 | 指标 | 基线 | 治理后 | M4 目标 |
 |---|---:|---:|---:|
-| 生产复杂度条目（`cc > 15`） | 633 | **241** | ≤ 250 |
+| 生产复杂度条目（`cc > 15`） | 633 | **0** | ≤ 250 |
 | 其中 `cc > 50` | 68 | **0** | 0（M1 已清零） |
-| 生产克隆（exact + similar + renamed，含 vendored UI 53 对） | 1,957 | **234** | ≤ 250 |
-| Rust 生产克隆（exact ≤ 1,000） | 1,639（exact 1,638） | **165（exact 115）** | ≤ 500（exact ≤ 1,000） |
+| 生产克隆（exact + similar + renamed，含 vendored UI 53 对） | 1,957 | **230（exact 104 / similar 117 / renamed 9）** | ≤ 250 |
+| Rust 生产克隆（exact ≤ 1,000） | 1,639（exact 1,638） | **157（exact 97 / similar 60）** | ≤ 500（exact ≤ 1,000） |
 | 非 vendored 死代码 | 20 | **0** | 0 |
-| 生产合计 | 2,625 | **490** | ≤ 500 |
+| 生产合计 | 2,625 | **245** | ≤ 500 |
 
-非 Rust 口径修正：基线为 `python 85 + go 135 + tools 108 + gui 93 = 421`；治理中间快照为 `gui 68 + tools 30 + go 28 + python 7 = 133`（此前写 113 为笔误）；本轮最终为：
+非 Rust 口径修正：基线为 `python 85 + go 135 + tools 108 + gui 93 = 421`；本轮最终为：
 
 | 非 Rust 组件 | 治理后 | 构成 |
 |---|---:|---|
 | `gui` | 68 | vendored `components/ui`：similar 49 + renamed 4 + dead-code 15；非 vendored GUI 项 0 |
-| `tools` | 20 | complexity 17 + exact 2 + similar 1 |
-| `go` | 13 | complexity 7 + exact 3 + similar 3 |
-| `python/infinity_sdk` | 7 | similar 2 + renamed 5 |
-| **合计** | **108** | 目标 ≤ 150（M3 达标） |
+| `tools` | 6 | exact 3 + similar 3（complexity 0） |
+| `go` | 7 | exact 4 + similar 3（complexity 0） |
+| `python/infinity_sdk` | 7 | similar 2 + renamed 5（complexity 0） |
+| **合计** | **88** | 目标 ≤ 150（M3 达标） |
 
-测试跟踪项单独统计（不计入生产 490）：当前 3,163（complexity 100、dead-code 9、exact 3,009、similar 38、renamed 7）；基线表为 2,636，差异来自基线后新增的跨引擎/重启/执行器测试文件，本轮未新增测试文件、未删改断言或夹具数据（夹具共享仅在 WP9 范围内保持测试口径）。
+测试跟踪项单独统计（不计入生产 245）：当前 3,163（complexity 100、dead-code 9、exact 3,009、similar 38、renamed 7）；基线表为 2,636，差异来自基线后新增的跨引擎/重启/执行器测试文件，本轮未新增测试文件、未删改断言或夹具数据（夹具共享仅在 WP9 范围内保持测试口径）。
 
 ---
 
@@ -172,7 +172,7 @@ python3 <handle-pr skill dir>/scripts/review_metrics.py "$state" > "$state/../su
 | M3 SDK / GUI / tools / 死代码 | WP4–WP8 | 非 Rust 生产 finding 421 → ≤ 150（vendored ui 68 项计入）；非 vendored 死代码 20 → 0；`gui/components/ui` 之外的 GUI 项清零 |
 | M4 长尾与收尾 | WP9、WP10 | 生产复杂度 ≤ 250、克隆 ≤ 250 对（含 vendored ui 53）、生产合计 ≤ 500；测试跟踪项不高于基线；全量审计 `gaps=0`；PR 门禁规则固化 |
 
-**里程碑状态（2026-12-26）**：M1、M2、M3、M4 均已达标：`cc > 100` 0 个、`cc > 50` 0 个、生产复杂度 241；生产克隆 234 对（含 vendored UI 53 对，Rust 165 对 / exact 115）；生产合计 490；非 Rust 108（≤150）；非 vendored 死代码 0；`gaps=[]`。测试跟踪项 3,163 含基线后新增用例（见 §2.3 说明），本轮未新增测试项。门禁执行见 §6.4。
+**里程碑状态（2026-12-26）**：M1、M2、M3、M4 均已达标：`cc > 100` 0 个、`cc > 50` 0 个、生产复杂度 0；生产克隆 230 对（含 vendored UI 53 对，Rust 157 对 / exact 97）；生产合计 245；非 Rust 88（≤150）；非 vendored 死代码 0；`gaps=[]`。测试跟踪项 3,163 含基线后新增用例（见 §2.3 说明），本轮未新增测试项。门禁执行见 §6.4。
 
 ---
 
@@ -353,13 +353,15 @@ in-scope 测试跟踪：复杂度 90、exact 2,505、similar 27、renamed 6、�
 
 ### 6.4 治理后门禁执行记录（2026-12-26）
 
-- **Rust**：`cargo +nightly-2026-12-01 fmt --all`；`cargo +nightly-2026-12-01 clippy --workspace --all-targets`（0 error）；`cargo +nightly-2026-12-01 test --workspace`（67 个测试二进制 `test result: ok`，0 failed）。
-- **Python**：`ruff check python tools`（All checks passed）；`ruff format --check python tools`（263 files already formatted）；`uv build`（sdist + wheel 构建成功）；`python/infinity_sdk` 与 `python/test_pysdk` 在 release 引擎上跑 `pytest -q python/test_pysdk -m "not complex and not slow"`：**2008 passed, 23 skipped, 6 deselected**；另修复 SDK 的 sparse 偏移推进与嵌套 list 常量分派（`types.py` / `utils.py`），并把 test_pysdk 的已迁移测试 helper 导入指向 `parallel_test/connection_pool.py` 与 `benchmark/clients/infinity_http.py`。
-- **Go**：`go vet ./...`；`go test ./...`（SDK 根包 `ok`；`./tests` 需引擎）；启动 Rust release 引擎后 `go test ./tests/... -count=1`（通过）。
-- **GUI**：`pnpm 10.34.5 lint`（0 errors，5 warnings）与 `pnpm build`（Next.js production build 成功；同步把 `next lint` 迁到 flat `eslint.config.mjs`，并修正 `'use server'` 文件中三个非 async server action 以通过 Next 16 构建）。
+以下为治理后门禁结果；本轮（`a16a3642e`）重跑 Rust fmt/clippy/test、Python lint、Go vet/test、Gate A 与 full 审计，C++ 参考/HTTP/restart/性能记录沿用上一轮治理结果（相关线协议与磁盘格式未变，C++ 参考门禁需在对应 CI lane 执行）。
+
+- **Rust**：`cargo +nightly-2026-12-01 fmt --all`（clean）；`cargo +nightly-2026-12-01 clippy --workspace --all-targets`（0 error）；`cargo +nightly-2026-12-01 test --workspace`（67 个测试二进制 `test result: ok`，0 failed）。
+- **Python**：`uv run ruff check python tools`（All checks passed）；`uv run ruff format --check python tools`（263 files already formatted）。本轮未改 `python/infinity_sdk` 与 `python/test_pysdk`，沿用上一轮 `uv build`（sdist + wheel 成功）与 `pytest -q python/test_pysdk -m "not complex and not slow"`：**2008 passed, 23 skipped, 6 deselected**。
+- **Go**：`go vet ./...`（通过）；`go test ./...` 的 SDK 根包 `ok`，`./tests` 需要运行中的引擎（本轮未启动服务，由 CI/引擎 lane 覆盖）。
+- **GUI**：本轮未改 GUI，沿用上一轮 `pnpm 10.34.5 lint`（0 errors，5 warnings）与 `pnpm build`（Next.js production build 成功；`next lint` 迁到 flat `eslint.config.mjs`，修正 `'use server'` 文件中三个非 async server action 以通过 Next 16 构建）。
 - **SQL Logic Test（Gate A）**：`rust_engine/scripts/run_gate_a.sh`：**209 file(s), 0 failed，PASS**（`test/sql/**/*.slt`）。
 - **HTTP API 兼容**：`tools/run_http_api.py -m "not complex and not slow"`：**1986 passed, 45 skipped, 6 deselected**。
-- **全量质量审计**：`review_metrics.py .scratch/code-quality-audit/round14/state`：`gaps=[]`；生产 total 490（complexity 241 + dead-code 15 + exact 120 + similar 105 + renamed 9）；克隆合计 234 对（含 vendored UI 53 对）；Rust 生产克隆 165 对（exact 115）；vendored UI 68；非 vendored dead-code 0；`cc > 50=0`、`cc > 100=0`；测试跟踪 3,163。
+- **全量质量审计**：`review_metrics.py .scratch/code-quality-audit/round19/state`：`gaps=[]`；生产 total 245（complexity 0 + dead-code 15 + exact 104 + similar 117 + renamed 9）；克隆合计 230 对（含 vendored UI 53 对；非 vendored 177 对）；Rust 生产克隆 157 对（exact 97）；vendored UI 68；非 vendored dead-code 0；`cc > 50=0`、`cc > 100=0`；测试跟踪 3,163。
 - **跨引擎字节/行为门禁**：当前工作区与容器内均无 C++ 参考二进制 `cmake-build-reldeb/src/infinity`（`cmake-build-debug/src/infinity` 亦不存在），本机无法执行 `test_cross_engine_*`；该门禁需在具备 C++ 参考构建/镜像的 CI lane 执行。Rust 侧对应字节/行为单测已随 `cargo test --workspace` 通过，WAL/chunk/Thrift 相关格式在重构中保持不变。
 - **Restart 持久化冒烟**：`python -m pytest -q python/restart_test/test_basic.py --infinity_path=rust_engine/scripts/infinity_rust_shim.sh`：**1 passed**；`test_snapshot.py` + `test_drop.py` 作为持久化/恢复代表用例子集执行：**8 passed in 105.65s**。完整 `python/restart_test` 含 25 个文件、慢例重导入/多次 kill，需在 CI restart lane 全量执行；本轮修复了测试 helper 的迁移导入路径（`parallel_test/connection_pool.py`、`benchmark/clients/infinity_http.py`）。
 - **性能基线（Gate E）**：`rust_engine/scripts/run_gate_e.sh rust_engine/golden/cpp_0.7.4_bench.txt`：**insert -22.40%（预算 15%，通过）**；按当前 `check_benchmark_result.py` 的分阶段预算，`select_all` +59.09%（预算 7%）与 `point_lookup` +221.96%（预算 100%）仍判 REGRESSED（退出码 1）。Rust 三阶段总耗时 0.244s vs C++ golden 0.301s（总耗时对比 -19%，与 `RUST_REWRITE_PLAN.md` §8.6 已记录的读路径历史缺口一致：本机 insert 0.226s、select_all 0.0145s、point_lookup 0.0037s；`select_all`/`point_lookup` 的数值仍分别优于同档历史 Rust 记录的 0.0197s/0.0059s，本次质量治理未引入读取侧回退）。
@@ -379,17 +381,15 @@ in-scope 测试跟踪：复杂度 90、exact 2,505、similar 27、renamed 6、�
 
 ## 附录 A — 残余基线台账
 
-治理后（HEAD `c14404eaa`，2026-12-26 full 审计，`gaps=[]`）所有仍超阈值但确认保留的项如下。所有计数按 full 模式 in-scope 生产口径，含 vendored `gui/components/ui`。
+治理后（HEAD `a16a3642e`，2026-12-26 full 审计 `round19/summary.json`，`gaps=[]`）所有仍超阈值但确认保留的项如下。所有计数按 full 模式 in-scope 生产口径，含 vendored `gui/components/ui`。
 
 | 路径:行 / 区间 | 指标 | 度量值 | 保留原因 | 复核前提 |
 |---|---|---|---|---|
 | `gui/components/ui/**` | exact/similar/renamed + dead-code | 克隆 53 对（similar 49 + renamed 4）+ 死代码 15 项 | vendored shadcn/ui 上游原语；不手工改写组件 API；vendored 豁免计入生产合计与克隆上限 | 上游组件升级/重生时按上游流程替换；本计划不再拆改 |
 | `python/infinity_sdk/infinity/remote_thrift/client.py` 及 SDK 其余位置 | similar/renamed | 7 对（similar 2 + renamed 5） | Thrift 请求构造的字段名/字段顺序由线协议决定；进一步抽 helper 会掩盖字段顺序且已无更高价值簇 | 线协议兼容门禁与 SDK 测试保持通过；若需改动先跑 py-sdk 线与 HTTP 门禁 |
-| Rust 生产残余克隆（`rust_engine/**`，按组件：executor 76 / storage 22 / index 25 / planner 16 / catalog 8 / cli 3 / common 1 / parser 4 / expression 5 / analyzer 2 / txn 0 / server 6 等，合计 165 对，其中 exact 115） | exact/similar/renamed | 165 对 | 已按「高 token / 高成对次数」簇收敛；剩余为跨模块的短序列样板（状态/枚举分派、配置与小 helper），继续拆分需改公开类型或序列化边界，风险高于收益 | 下一轮按 top 文件（`executor/blocks/engine.rs` 7、`executor/engine/statements.rs` 5、`planner/lib.rs` 5、`catalog/lib.rs` 4、`executor/engine/index_build.rs` 4、`executor/engine/query.rs` 4、`executor/engine/state.rs` 4、`executor/spann_mem.rs` 4、`planner/index_scan.rs` 4 等）继续抽取 helper；改后跑对应字节/行为门禁 |
-| `go/**` | complexity/exact/similar | 13（复杂 7 + 克隆 6） | SDK 导出 API 与错误文案必须保持；剩余 Go 模板为请求/选项转换与 benchmark 公共序列 | Go `go vet` / `go test` 通过后再改；不改变线协议 |
-| `tools/**` | complexity/exact/similar | 20（复杂 17 + 克隆 3） | 生成器与工具脚本的独立入口保留；已共享 `generate_util` 与 hooks 读出 helper | 修改生成器后重跑对应夹具生成与 SQL logic test |
-| 生产复杂度 `cc 16–50`（`cc > 50` 已清零；`cc > 100` 清零） | complexity | 241 条（16–20:115、21–30:80、31–50:46） | 已降至 M4 目标 ≤250；剩余为贴近阈值的解析/分派/状态函数，拆分会扩大内部接口且不减少行为风险 | 新改动若触碰超限函数不得使 CC 上升；下一轮按 `executor/engine/index_build.rs`、`index/plaid/index.rs`、`storage/wal/block.rs`、`executor/engine/dml.rs`、`planner/postgres.rs` 等热点复核 |
-| `tools/pg_compat/dbx-contract/src/main.rs`、`go/cmd/*`、Go/Python 配置枚举等 | complexity/克隆 | 已计入上列各组件 | 独立工具/基准入口的互斥参数与协议分支是边界逻辑；不合并以免入口语义变化 | 保留 CLI/工具命令兼容测试；新增分支须单测 |
+| Rust 生产残余克隆（`rust_engine/**`，按组件：executor 63 / index 30 / storage 20 / planner 18 / catalog 8 / server 6 / expression 5 / cli 3 / analyzer 2 / common 1 / parser 1 等，合计 157 对，其中 exact 97） | exact/similar/renamed | 157 对 | 剩余为短序列结构样板（函数签名/参数转发、状态与枚举分派、小 helper 的相同形状、表驱动查表），继续拆分需改公开类型或扩大内部接口，风险高于收益 | 下一轮按 top 文件（`executor/blocks/engine.rs`、`executor/engine/statements.rs`、`index/linscan.rs`、`planner/binder/mod.rs`、`planner/lib.rs`、`catalog/lib.rs`、`executor/engine/query.rs`、`executor/engine/state.rs`、`executor/spann_mem.rs` 等）继续抽取 helper；改后跑对应字节/行为门禁 |
+| `go/**` | exact/similar | 7（exact 4 + similar 3；complexity 0） | SDK 导出 API 与错误文案必须保持；剩余 Go 模板为请求/选项转换、benchmark 公共序列与枚举映射 | Go `go vet` / `go test` 通过后再改；不改变线协议 |
+| `tools/**` | exact/similar | 6（exact 3 + similar 3；complexity 0） | 生成器、hook 与 `pg_compat/dbx-contract` 脚本的独立入口保留；共用工具已抽 helper，其余为结构样板 | 修改生成器后重跑对应夹具生成与 SQL logic test |
 | 测试代码（in-scope 测试跟踪） | complexity/dead-code/exact/similar/renamed | 3,163（复杂 100 + dead-code 9 + exact 3,009 + similar 38 + renamed 7） | 基线表 2,636 之外的增量来自基线后新增的跨引擎/重启/执行器测试与夹具；本轮治理只收敛生产代码，未删除断言或测试数据 | WP9 后续只抽共享 `test_support` 夹具，不改变断言集 |
 
 规则：只登记**无法拆分或属外部生成/ vendored 边界**的项；每项给出具体原因与后续复核条件；不接受「拆分成本高」作为原因而不给出替代。
@@ -397,6 +397,7 @@ in-scope 测试跟踪：复杂度 90、exact 2,505、similar 27、renamed 6、�
 ## 附录 B — 审计源数据
 
 - 本地原始数据（不入库）：`.scratch/audit/2026-12-25/summary.json`、`report_scope.txt`、`state/metrics-k4oi7jgr/metrics.jsonl`、`state/metrics-k4oi7jgr/gaps.json`。
+- 本轮复核数据（不入库）：`.scratch/code-quality-audit/round19/summary.json`、`round19/track.txt`、`round19/state/metrics-*/metrics.jsonl`、`round19/state/metrics-*/gaps.json`。
 - 基线统计已排除 C++ legacy（`src/` 与 `python/infinity_embedded/`）。
 - 基线提交：`4eab5f9bc6ab14d4b60e04ed36e432203b67add5`（`main`，含 `#3684`）。
 - 生成工具版本：`jscpd 5.4.4`；脚本参数：`ccLimit=15`、`similarityLimit=0.85`、`type2MinLines=15`。
