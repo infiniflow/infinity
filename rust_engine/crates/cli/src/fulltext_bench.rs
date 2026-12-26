@@ -134,25 +134,7 @@ fn json_string_at(line: &str, start: usize) -> Option<(String, usize)> {
         match *s.get(i)? {
             b'"' => return Some((out, i + 1)),
             b'\\' => {
-                i += 1;
-                match *s.get(i)? {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\u{8}'),
-                    b'f' => out.push('\u{c}'),
-                    b'u' => {
-                        let hex = std::str::from_utf8(s.get(i + 1..i + 5)?).ok()?;
-                        let code = u32::from_str_radix(hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
-                        i += 4;
-                    }
-                    _ => return None,
-                }
-                i += 1;
+                i = decode_json_escape(s, i + 1, &mut out)?;
             }
             _ => {
                 let ch = line[i..].chars().next()?;
@@ -161,6 +143,27 @@ fn json_string_at(line: &str, start: usize) -> Option<(String, usize)> {
             }
         }
     }
+}
+
+fn decode_json_escape(s: &[u8], mut i: usize, out: &mut String) -> Option<usize> {
+    match *s.get(i)? {
+        b'"' => out.push('"'),
+        b'\\' => out.push('\\'),
+        b'/' => out.push('/'),
+        b'n' => out.push('\n'),
+        b'r' => out.push('\r'),
+        b't' => out.push('\t'),
+        b'b' => out.push('\u{8}'),
+        b'f' => out.push('\u{c}'),
+        b'u' => {
+            let hex = std::str::from_utf8(s.get(i + 1..i + 5)?).ok()?;
+            let code = u32::from_str_radix(hex, 16).ok()?;
+            out.push(char::from_u32(code)?);
+            i += 4;
+        }
+        _ => return None,
+    }
+    Some(i + 1)
 }
 
 /// Runs the reference's five queries (`FTBENCH_QUERY_REPEAT` samples each and
@@ -206,6 +209,15 @@ async fn run_queries(e: &Engine) -> common::Result<()> {
     Ok(())
 }
 
+fn fulltext_create_index_sql(analyzer: Option<&str>) -> String {
+    match analyzer {
+        Some(name) => format!(
+            "CREATE INDEX {INDEX} ON {TABLE} (text) USING FULLTEXT WITH (analyzer='{name}');"
+        ),
+        None => format!("CREATE INDEX {INDEX} ON {TABLE} (text) USING FULLTEXT;"),
+    }
+}
+
 /// `infinity fulltext-bench <dir> <mode> <corpus.jsonl> [batch]`.
 pub async fn run(dir: &Path, mode: &str, corpus: &str, batch: usize) -> common::Result<()> {
     let e = Engine::open_default_async(dir).await?;
@@ -229,12 +241,7 @@ pub async fn run(dir: &Path, mode: &str, corpus: &str, batch: usize) -> common::
     // (`ngram-3`, `sparsegram-2-3`, …) so the same corpus exercises the
     // streaming term paths, not just `standard`.
     let analyzer = std::env::var("FTBENCH_ANALYZER").ok();
-    let create_index_sql = match analyzer.as_deref() {
-        Some(name) => format!(
-            "CREATE INDEX {INDEX} ON {TABLE} (text) USING FULLTEXT WITH (analyzer='{name}');"
-        ),
-        None => format!("CREATE INDEX {INDEX} ON {TABLE} (text) USING FULLTEXT;"),
-    };
+    let create_index_sql = fulltext_create_index_sql(analyzer.as_deref());
     let t = Instant::now();
     e.execute(&create_index_sql).await?;
     let create_index = t.elapsed();
@@ -254,6 +261,18 @@ pub async fn run(dir: &Path, mode: &str, corpus: &str, batch: usize) -> common::
         return Err(common::Error::Invalid(format!("no rows in {corpus}")));
     }
 
+    run_bench_mode(&e, mode, &rows, batch).await?;
+    let _ = checkpoint_cost(&e).await?;
+    Ok(())
+}
+
+async fn run_bench_mode(
+    e: &Engine,
+    mode: &str,
+    rows: &[[String; 3]],
+    batch: usize,
+) -> common::Result<()> {
+    let n = rows.len();
     let columns = ["id".to_string(), "title".to_string(), "text".to_string()];
     let to_literals = |rs: &[[String; 3]]| -> Vec<Vec<Literal>> {
         rs.iter()
@@ -277,25 +296,25 @@ pub async fn run(dir: &Path, mode: &str, corpus: &str, batch: usize) -> common::
     };
 
     match mode {
-        "insert" => insert_all(&e).await?,
+        "insert" => insert_all(e).await?,
         "import" => {
             let t = Instant::now();
-            e.import_literals(QUALIFIED, Some(&columns), to_literals(&rows))
+            e.import_literals(QUALIFIED, Some(&columns), to_literals(rows))
                 .await?;
             println!("Import data cost: {:?}", t.elapsed());
         }
         "merge" => {
-            insert_all(&e).await?;
+            insert_all(e).await?;
             let t = Instant::now();
             e.optimize_indexes_async().await?;
             println!("Merge index cost: {:?}", t.elapsed());
         }
         "query" => {
-            insert_all(&e).await?;
+            insert_all(e).await?;
             let t = Instant::now();
             e.optimize_indexes_async().await?;
             println!("Merge index cost: {:?}", t.elapsed());
-            run_queries(&e).await?;
+            run_queries(e).await?;
         }
         other => {
             return Err(common::Error::Invalid(format!(
@@ -303,7 +322,6 @@ pub async fn run(dir: &Path, mode: &str, corpus: &str, batch: usize) -> common::
             )))
         }
     }
-    let _ = checkpoint_cost(&e).await?;
     Ok(())
 }
 

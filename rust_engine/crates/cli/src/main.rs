@@ -194,30 +194,14 @@ fn configured_path(text: &str, key: &str) -> Option<PathBuf> {
 /// startup checkpoint) awaits instead of parking a thread, and the Thrift front
 /// end is awaited in place rather than entered through a `block_on_runtime`.
 async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Result<()> {
-    let text = match path {
-        Some(path) => std::fs::read_to_string(path).map_err(|e| common::Error::Io {
-            path: PathBuf::from(path),
-            source: e,
-        })?,
-        None => String::new(),
-    };
+    let text = read_config_text(path)?;
     let persistence =
         toml_value(&text, "persistence_dir").unwrap_or_else(|| "/var/infinity/persistence".into());
     let root = Path::new(&persistence)
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/var/infinity"));
-    let root_to_create = root.clone();
-    executor::scheduler()
-        .spawn_blocking(move || {
-            for sub in ["catalog", "persistence", "wal", "log", "tmp"] {
-                let path = root_to_create.join(sub);
-                storage::format::create_dir_all_synced(&path)
-                    .map_err(|e| common::Error::io(path, e))?;
-            }
-            Ok::<(), common::Error>(())
-        })
-        .await?;
+    create_server_dirs(root.clone()).await?;
     let host = toml_value(&text, "server_address").unwrap_or_else(|| "0.0.0.0".into());
     let client_port = toml_value(&text, "client_port").unwrap_or_else(|| "23817".into());
     let http_port = toml_value(&text, "http_port").unwrap_or_else(|| "23820".into());
@@ -226,75 +210,30 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         std::env::var("INFINITY_HTTP_BIND").unwrap_or_else(|_| format!("{host}:{http_port}"));
     // `storage_type = "minio"`: the C++-format data files live in the bucket and
     // are downloaded before recovery, then kept in sync at every checkpoint.
-    let storage_type = toml_value(&text, "storage_type").unwrap_or_default();
-    let object_store = if storage_type.eq_ignore_ascii_case("minio") {
-        let endpoint = toml_value(&text, "url").unwrap_or_default();
-        let bucket = toml_value(&text, "bucket_name").unwrap_or_default();
-        let https = toml_value(&text, "enable_https").unwrap_or_default();
-        if endpoint.is_empty() || bucket.is_empty() {
-            eprintln!("object store: url/bucket_name missing; keeping data local");
-            None
-        } else {
-            let client = storage::s3::S3Client::new(storage::s3::S3Config {
-                endpoint,
-                bucket,
-                access_key: toml_value(&text, "access_key").unwrap_or_default(),
-                secret_key: toml_value(&text, "secret_key").unwrap_or_default(),
-                https: https.eq_ignore_ascii_case("true"),
-            });
-            match client.ensure_bucket() {
-                Ok(()) => Some(Arc::new(client)),
-                Err(e) => {
-                    common::log_warn!("object store: {e}; keeping data local");
-                    None
-                }
-            }
-        }
-    } else {
-        None
-    };
+    let object_store = object_store_from_config(&text).await;
     if let Some(client) = &object_store {
         // Every tree the checkpoints upload has to come back, not only the
         // C++-format `data/`: the catalog holds the tables, so restoring `data/`
         // alone opens an empty engine in which the block files have nothing to
         // belong to.
-        for (dir, prefix) in [("data", "data"), ("catalog", "catalog")] {
-            let root = root.join(dir);
-            let result = storage::s3::restore_tree(client, &root, prefix).await;
-            match result {
-                Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
-                Ok(_) => {}
-                Err(e) => common::log_error!("object store: restoring {prefix} failed: {e}"),
-            }
-        }
+        restore_object_trees(client, &root).await;
     }
-    // `[storage] persistence_format = "reference"`: publish the data files the
-    // way the reference's `PersistenceManager` does (`pm|object|` records plus
-    // one packed object under `persistence_dir`), and materialise them again on
-    // open. That is the layout a bucket holds, so a directory written this way
-    // is what the other engine reads from its object store.
-    let object_dir = if toml_value(&text, "persistence_format")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("reference")
-    {
-        Some(root.join("persistence"))
-    } else {
-        None
-    };
-    // `[storage] snapshot_dir`: one directory per snapshot name
-    // (`Config::SnapshotDir()`).
-    let snapshot_dir = configured_path(&text, "snapshot_dir");
-    let options = executor::EngineOptions {
-        object_dir,
-        snapshot_dir,
-        catalog_dir: configured_path(&text, "catalog_dir"),
-        ..Default::default()
-    };
+    let options = serve_engine_options(&text, &root);
     let engine = Arc::new(Engine::open_async(&root, options).await?);
     if let Some(client) = object_store {
         engine.set_object_store(client);
     }
     configure_server(&engine, &text, maintenance).await?;
+    serve_frontends(addr, http_addr, host, &text, engine).await
+}
+
+async fn serve_frontends(
+    addr: String,
+    http_addr: String,
+    host: String,
+    text: &str,
+    engine: Arc<Engine>,
+) -> common::Result<()> {
     // The reference starts both front ends on the same storage
     // (`infinity_main.cpp`: `http_server.Start(...)` next to `StartThriftServer()`).
     // All three front ends share **one** runtime (the engine's), so the process
@@ -314,10 +253,114 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // (`pg_server.Run()` on `[network] postgres_port`). A port already taken by
     // a real PostgreSQL must not take the engine down, so a failed bind only
     // disables this front end.
-    let pg_port = toml_value(&text, "postgres_port").unwrap_or_else(|| "5432".into());
+    let pg_port = toml_value(text, "postgres_port").unwrap_or_else(|| "5432".into());
     let pg_addr = std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| format!("{host}:{pg_port}"));
-    let pg_writes = toml_value(&text, "postgres_autocommit_writes").as_deref() == Some("true");
-    match server::pg::PgServer::bind(&pg_addr, engine.clone()) {
+    let pg_writes = toml_value(text, "postgres_autocommit_writes").as_deref() == Some("true");
+    start_postgres(&pg_addr, pg_writes, &engine).await?;
+    let server = server::Server::bind_with_engine(&addr, engine.clone())?;
+    let serving_addr = server.local_addr()?;
+    println!("serving on {serving_addr}");
+    common::log_info!("serving on {serving_addr}");
+    serve_until_shutdown(server, engine).await;
+    Ok(())
+}
+
+fn read_config_text(path: Option<&str>) -> common::Result<String> {
+    match path {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| common::Error::Io {
+            path: PathBuf::from(path),
+            source: e,
+        }),
+        None => Ok(String::new()),
+    }
+}
+
+async fn create_server_dirs(root: PathBuf) -> common::Result<()> {
+    executor::scheduler()
+        .spawn_blocking(move || {
+            for sub in ["catalog", "persistence", "wal", "log", "tmp"] {
+                let path = root.join(sub);
+                storage::format::create_dir_all_synced(&path)
+                    .map_err(|e| common::Error::io(path, e))?;
+            }
+            Ok::<(), common::Error>(())
+        })
+        .await
+}
+
+async fn object_store_from_config(text: &str) -> Option<Arc<storage::s3::S3Client>> {
+    if !toml_value(text, "storage_type")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("minio")
+    {
+        return None;
+    }
+    let endpoint = toml_value(text, "url").unwrap_or_default();
+    let bucket = toml_value(text, "bucket_name").unwrap_or_default();
+    let https = toml_value(text, "enable_https").unwrap_or_default();
+    if endpoint.is_empty() || bucket.is_empty() {
+        eprintln!("object store: url/bucket_name missing; keeping data local");
+        return None;
+    }
+    let client = storage::s3::S3Client::new(storage::s3::S3Config {
+        endpoint,
+        bucket,
+        access_key: toml_value(text, "access_key").unwrap_or_default(),
+        secret_key: toml_value(text, "secret_key").unwrap_or_default(),
+        https: https.eq_ignore_ascii_case("true"),
+    });
+    match client.ensure_bucket() {
+        Ok(()) => Some(Arc::new(client)),
+        Err(e) => {
+            common::log_warn!("object store: {e}; keeping data local");
+            None
+        }
+    }
+}
+
+async fn restore_object_trees(client: &storage::s3::S3Client, root: &Path) {
+    for (dir, prefix) in [("data", "data"), ("catalog", "catalog")] {
+        let root = root.join(dir);
+        let result = storage::s3::restore_tree(client, &root, prefix).await;
+        match result {
+            Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
+            Ok(_) => {}
+            Err(e) => common::log_error!("object store: restoring {prefix} failed: {e}"),
+        }
+    }
+}
+
+fn serve_engine_options(text: &str, root: &Path) -> executor::EngineOptions {
+    // `[storage] persistence_format = "reference"`: publish the data files the
+    // way the reference's `PersistenceManager` does (`pm|object|` records plus
+    // one packed object under `persistence_dir`), and materialise them again on
+    // open. That is the layout a bucket holds, so a directory written this way
+    // is what the other engine reads from its object store.
+    let object_dir = if toml_value(text, "persistence_format")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("reference")
+    {
+        Some(root.join("persistence"))
+    } else {
+        None
+    };
+    // `[storage] snapshot_dir`: one directory per snapshot name
+    // (`Config::SnapshotDir()`).
+    let snapshot_dir = configured_path(text, "snapshot_dir");
+    executor::EngineOptions {
+        object_dir,
+        snapshot_dir,
+        catalog_dir: configured_path(text, "catalog_dir"),
+        ..Default::default()
+    }
+}
+
+async fn start_postgres(
+    pg_addr: &str,
+    pg_writes: bool,
+    engine: &Arc<Engine>,
+) -> common::Result<()> {
+    match server::pg::PgServer::bind(pg_addr, engine.clone()) {
         Ok(pg) => {
             let pg = pg.with_autocommit_writes(pg_writes);
             let pg_addr = pg.local_addr()?;
@@ -327,11 +370,6 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         }
         Err(e) => common::log_warn!("postgres front end disabled: {e}"),
     }
-    let server = server::Server::bind_with_engine(&addr, engine.clone())?;
-    let serving_addr = server.local_addr()?;
-    println!("serving on {serving_addr}");
-    common::log_info!("serving on {serving_addr}");
-    serve_until_shutdown(server, engine).await;
     Ok(())
 }
 
@@ -979,6 +1017,22 @@ async fn cmd_write_bench(dir: &Path, args: &[String]) -> common::Result<()> {
     write_bench::run(dir, rows, batch.max(1), &lang, &shapes).await
 }
 
+fn knn_recall_hits(out: &[QueryResult], want: &[i32]) -> (usize, usize) {
+    let mut got: Vec<u64> = Vec::new();
+    if let Some(QueryResult::Rows { rows, .. }) = out.first() {
+        for row in rows {
+            if let Some(v) = row.first() {
+                if let Ok(id) = v.to_slt_string().parse::<u64>() {
+                    got.push(id);
+                }
+            }
+        }
+    }
+    let want: std::collections::HashSet<u64> = want.iter().map(|id| *id as u64).collect();
+    let hits = got.iter().filter(|id| want.contains(id)).count();
+    (hits, want.len())
+}
+
 async fn cmd_knn_bench(dir: &Path, args: &[String]) -> common::Result<()> {
     let query_path = args
         .get(2)
@@ -1008,19 +1062,9 @@ async fn cmd_knn_bench(dir: &Path, args: &[String]) -> common::Result<()> {
         let out = e.execute(&knn_sql(table, q, topk, ef)).await?;
         latencies.push(t0.elapsed().as_secs_f64());
         if let Some(want) = truth.get(qi) {
-            let mut got: Vec<u64> = Vec::new();
-            if let Some(QueryResult::Rows { rows, .. }) = out.first() {
-                for row in rows {
-                    if let Some(v) = row.first() {
-                        if let Ok(id) = v.to_slt_string().parse::<u64>() {
-                            got.push(id);
-                        }
-                    }
-                }
-            }
-            let want: std::collections::HashSet<u64> = want.iter().map(|id| *id as u64).collect();
-            hits += got.iter().filter(|id| want.contains(id)).count();
-            total += want.len();
+            let (hit, expected) = knn_recall_hits(&out, want);
+            hits += hit;
+            total += expected;
         }
     }
     let mut sorted = latencies.clone();

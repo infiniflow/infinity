@@ -159,6 +159,17 @@ fn batch_rows(start: usize, n: usize, text: &str) -> Vec<Vec<Literal>> {
         .collect()
 }
 
+fn select_shapes(shapes: &str) -> Vec<&'static Shape> {
+    if shapes == "all-shapes" {
+        SHAPES.iter().collect()
+    } else {
+        shapes
+            .split(',')
+            .filter_map(|n| SHAPES.iter().find(|s| s.name == n.trim()))
+            .collect()
+    }
+}
+
 pub async fn run(dir: &Path, rows: usize, batch: usize, lang: &str, shapes: &str) -> Result<()> {
     // An empty run has no interval to divide by, so the rate would print `NaN`.
     // It also measures nothing, so refuse it rather than reporting a figure.
@@ -188,14 +199,7 @@ pub async fn run(dir: &Path, rows: usize, batch: usize, lang: &str, shapes: &str
         .map(|s| s.to_string())
         .collect();
 
-    let wanted: Vec<&Shape> = if shapes == "all-shapes" {
-        SHAPES.iter().collect()
-    } else {
-        shapes
-            .split(',')
-            .filter_map(|n| SHAPES.iter().find(|s| s.name == n.trim()))
-            .collect()
-    };
+    let wanted = select_shapes(shapes);
     if wanted.is_empty() {
         return Err(common::Error::Invalid(format!(
             "write-bench: no shape in '{shapes}' (have: base, ft1, ft3, hnsw, all, sec)"
