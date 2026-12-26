@@ -45,6 +45,62 @@ type Mapping struct {
 func (c Column) IsJSON() bool { return c.Type == "json" }
 
 // LoadMapping parses the mapping file, preserving file order.
+func parseMappingDefault(raw json.RawMessage) interface{} {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var v interface{}
+	if err := json.Unmarshal(raw, &v); err == nil {
+		return v
+	}
+	return nil
+}
+
+func parseMappingAnalyzers(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return []string{one}, nil
+	}
+	var many []string
+	if err := json.Unmarshal(raw, &many); err != nil {
+		return nil, err
+	}
+	return many, nil
+}
+
+func loadMappingColumn(dec *json.Decoder, path, name string) (Column, error) {
+	var spec struct {
+		Type     string          `json:"type"`
+		Default  json.RawMessage `json:"default"`
+		Analyzer json.RawMessage `json:"analyzer"`
+		Enabled  *bool           `json:"enabled"`
+		IndexTyp json.RawMessage `json:"index_type"`
+	}
+	if err := dec.Decode(&spec); err != nil {
+		return Column{}, fmt.Errorf("%s: column %q: %w", path, name, err)
+	}
+
+	col := Column{Name: name, Type: spec.Type, Enabled: true}
+	if spec.Enabled != nil {
+		col.Enabled = *spec.Enabled
+	}
+	col.HasIdx = len(spec.IndexTyp) > 0 && string(spec.IndexTyp) != "null"
+
+	// default is a string, number or bool depending on the column type.
+	col.Default = parseMappingDefault(spec.Default)
+
+	// analyzer is either "rag-fine" or ["rag-coarse","rag-fine"].
+	analyzers, err := parseMappingAnalyzers(spec.Analyzer)
+	if err != nil {
+		return Column{}, fmt.Errorf("%s: column %q analyzer: %w", path, name, err)
+	}
+	col.Analyzer = analyzers
+	return col, nil
+}
+
 func LoadMapping(path string) (*Mapping, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -68,46 +124,10 @@ func LoadMapping(path string) (*Mapping, error) {
 			return nil, err
 		}
 		name, _ := keyTok.(string)
-
-		var spec struct {
-			Type     string          `json:"type"`
-			Default  json.RawMessage `json:"default"`
-			Analyzer json.RawMessage `json:"analyzer"`
-			Enabled  *bool           `json:"enabled"`
-			IndexTyp json.RawMessage `json:"index_type"`
+		col, err := loadMappingColumn(dec, path, name)
+		if err != nil {
+			return nil, err
 		}
-		if err := dec.Decode(&spec); err != nil {
-			return nil, fmt.Errorf("%s: column %q: %w", path, name, err)
-		}
-
-		col := Column{Name: name, Type: spec.Type, Enabled: true}
-		if spec.Enabled != nil {
-			col.Enabled = *spec.Enabled
-		}
-		col.HasIdx = len(spec.IndexTyp) > 0 && string(spec.IndexTyp) != "null"
-
-		// default is a string, number or bool depending on the column type.
-		if len(spec.Default) > 0 && string(spec.Default) != "null" {
-			var v interface{}
-			if err := json.Unmarshal(spec.Default, &v); err == nil {
-				col.Default = v
-			}
-		}
-
-		// analyzer is either "rag-fine" or ["rag-coarse","rag-fine"].
-		if len(spec.Analyzer) > 0 && string(spec.Analyzer) != "null" {
-			var one string
-			if err := json.Unmarshal(spec.Analyzer, &one); err == nil {
-				col.Analyzer = []string{one}
-			} else {
-				var many []string
-				if err := json.Unmarshal(spec.Analyzer, &many); err != nil {
-					return nil, fmt.Errorf("%s: column %q analyzer: %w", path, name, err)
-				}
-				col.Analyzer = many
-			}
-		}
-
 		m.Columns = append(m.Columns, col)
 		m.byName[name] = col
 	}

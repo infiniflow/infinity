@@ -63,6 +63,48 @@ def read_phases(path):
     return phases
 
 
+def align_phases(golden, latest):
+    missing = sorted(set(golden) - set(latest))
+    extra = sorted(set(latest) - set(golden))
+    if not missing and not extra:
+        return golden
+    # A golden produced before the driver named its phases has only
+    # `phase_1..N`; pair those positionally instead of refusing to
+    # compare, and keep refusing any other shape mismatch.
+    golden_positional = all(p.startswith("phase_") for p in golden)
+    latest_positional = any(p.startswith("phase_") for p in latest)
+    if golden_positional and not latest_positional and (len(golden) == len(latest)):
+        # Pair by position; the phase names then come from the latest log
+        # so the budgets in DEFAULT_LIMITS still apply.
+        print("golden uses positional phases; comparing by stage order")
+        return dict(zip(latest, golden.values()))
+    # A phase that stopped being measured must not silently drop out
+    # of the gate: that is how a regression goes unnoticed.
+    print(
+        f"phase mismatch: golden only={missing}, latest only={extra}; "
+        f"golden={sorted(golden)}, latest={sorted(latest)}"
+    )
+    return None
+
+
+def check_phase(phase, base, now, max_regression):
+    if base <= 0:
+        print(f"{phase}: golden {base}s is not a usable baseline")
+        return False
+    limit = (
+        max_regression
+        if max_regression is not None
+        else DEFAULT_LIMITS.get(phase, DEFAULT_LIMIT)
+    )
+    diff = 100.0 * (now - base) / base
+    verdict = "ok" if diff < limit else "REGRESSED"
+    print(
+        f"{phase}: golden {base:.6f}s, latest {now:.6f}s, "
+        f"{diff:+.2f}% (budget {limit:.0f}%) -> {verdict}"
+    )
+    return diff < limit
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("golden", help="golden benchmark log")
@@ -96,50 +138,15 @@ def main():
         for phase, seconds in run.items():
             latest[phase] = min(seconds, latest.get(phase, seconds))
 
-    missing = sorted(set(golden) - set(latest))
-    extra = sorted(set(latest) - set(golden))
-    if missing or extra:
-        # A golden produced before the driver named its phases has only
-        # `phase_1..N`; pair those positionally instead of refusing to
-        # compare, and keep refusing any other shape mismatch.
-        golden_positional = all(p.startswith("phase_") for p in golden)
-        latest_positional = any(p.startswith("phase_") for p in latest)
-        if golden_positional and not latest_positional and (len(golden) == len(latest)):
-            # Pair by position; the phase names then come from the latest log
-            # so the budgets in DEFAULT_LIMITS still apply.
-            golden = dict(zip(latest, golden.values()))
-            print("golden uses positional phases; comparing by stage order")
-        else:
-            # A phase that stopped being measured must not silently drop out
-            # of the gate: that is how a regression goes unnoticed.
-            print(
-                f"phase mismatch: golden only={missing}, latest only={extra}; "
-                f"golden={sorted(golden)}, latest={sorted(latest)}"
-            )
-            return 1
+    golden = align_phases(golden, latest)
+    if golden is None:
+        return 1
 
-    failures = []
-    for phase in golden:
-        base = golden[phase]
-        now = latest[phase]
-        if base <= 0:
-            print(f"{phase}: golden {base}s is not a usable baseline")
-            failures.append(phase)
-            continue
-        limit = (
-            args.max_regression
-            if args.max_regression is not None
-            else DEFAULT_LIMITS.get(phase, DEFAULT_LIMIT)
-        )
-        diff = 100.0 * (now - base) / base
-        verdict = "ok" if diff < limit else "REGRESSED"
-        print(
-            f"{phase}: golden {base:.6f}s, latest {now:.6f}s, "
-            f"{diff:+.2f}% (budget {limit:.0f}%) -> {verdict}"
-        )
-        if diff >= limit:
-            failures.append(phase)
-
+    failures = [
+        phase
+        for phase, base in golden.items()
+        if not check_phase(phase, base, latest[phase], args.max_regression)
+    ]
     if failures:
         print(f"benchmark result is unacceptable: {failures}")
         return 1

@@ -147,7 +147,7 @@ def protected_code_points():
     return protected | NOT_COMPOSED
 
 
-def build_tables(protected):
+def _build_compositions(protected):
     decompositions = []  # (cp, first, second), one level
     compositions = []  # (first, second, primary composite)
     for cp in range(0x110000):
@@ -168,6 +168,10 @@ def build_tables(protected):
         decompositions.append((cp, d[0], d[1]))
         compositions.append((d[0], d[1], cp))
     compositions.sort()
+    return decompositions, compositions
+
+
+def _check_composition_assumptions(compositions):
     # _compose() undoes I + U+0307 -> U+0130 by putting U+0307 back among the
     # marks after I. That equals leaving the pair out of the tables only while
     # nothing composes with U+0130, and nothing after U+0307 composes with I:
@@ -191,11 +195,8 @@ def build_tables(protected):
         "a mark of a class above U+0307 composes with I",
     )
 
-    # NFC_Quick_Check: the protected code points are all the No ones, so for
-    # the others it is Maybe for the second code point of a composition and
-    # Yes else.
-    maybe = {second for _, second, _ in compositions} | set(HANGUL_V) | set(HANGUL_T)
 
+def _non_boundary_ranges(protected, maybe):
     # Code points that are not NFC boundaries (ccc != 0 or NFC_Quick_Check !=
     # Yes) as ranges of equal (ccc, quick check is Yes). A protected code point
     # is a boundary.
@@ -210,6 +211,17 @@ def build_tables(protected):
             non_boundary[-1] = (last[0], cp, *props)
         else:
             non_boundary.append((cp, cp, *props))
+    return non_boundary
+
+
+def build_tables(protected):
+    decompositions, compositions = _build_compositions(protected)
+    _check_composition_assumptions(compositions)
+    # NFC_Quick_Check: the protected code points are all the No ones, so for
+    # the others it is Maybe for the second code point of a composition and
+    # Yes else.
+    maybe = {second for _, second, _ in compositions} | set(HANGUL_V) | set(HANGUL_T)
+    non_boundary = _non_boundary_ranges(protected, maybe)
     # Every code point below U+0300 is a boundary: ASCII never reaches a table.
     require(non_boundary[0][0] == 0x300, "a code point below U+0300 is not a boundary")
     return non_boundary, decompositions, compositions

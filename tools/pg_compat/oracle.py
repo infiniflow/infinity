@@ -31,8 +31,8 @@ def read_string(body, offset):
     return body[offset:end].decode(), end + 1
 
 
-def details(direction, kind, body):
-    if direction == "frontend" and kind == "P":
+def _frontend_details(kind, body):
+    if kind == "P":
         name, offset = read_string(body, 0)
         sql, offset = read_string(body, offset)
         num = struct.unpack_from("!H", body, offset)[0]
@@ -41,34 +41,50 @@ def details(direction, kind, body):
             "sql": sql,
             "parameter_oids": list(struct.unpack_from(f"!{num}I", body, offset + 2)),
         }
-    if direction == "frontend" and kind == "Q":
+    if kind == "Q":
         return {"sql": read_string(body, 0)[0]}
-    if direction == "backend" and kind == "t":
+    return {}
+
+
+def _column_details(body):
+    num = struct.unpack_from("!H", body)[0]
+    offset = 2
+    columns = []
+    for _ in range(num):
+        name, offset = read_string(body, offset)
+        _, _, oid, _, modifier, format_code = struct.unpack_from(
+            "!IHIhih", body, offset
+        )
+        offset += 18
+        columns.append(
+            {"name": name, "oid": oid, "typmod": modifier, "format": format_code}
+        )
+    return {"columns": columns}
+
+
+def _backend_details(kind, body):
+    if kind == "t":
         num = struct.unpack_from("!H", body)[0]
         return {"parameter_oids": list(struct.unpack_from(f"!{num}I", body, 2))}
-    if direction == "backend" and kind == "T":
-        num = struct.unpack_from("!H", body)[0]
-        offset = 2
-        columns = []
-        for _ in range(num):
-            name, offset = read_string(body, offset)
-            _, _, oid, _, modifier, format_code = struct.unpack_from(
-                "!IHIhih", body, offset
-            )
-            offset += 18
-            columns.append(
-                {"name": name, "oid": oid, "typmod": modifier, "format": format_code}
-            )
-        return {"columns": columns}
-    if direction == "backend" and kind == "C":
+    if kind == "T":
+        return _column_details(body)
+    if kind == "C":
         return {"tag": read_string(body, 0)[0]}
-    if direction == "backend" and kind == "E":
+    if kind == "E":
         fields = {
             field[:1]: field[1:].decode(errors="replace")
             for field in body.split(b"\0")
             if field
         }
         return {"sqlstate": fields.get(b"C"), "message": fields.get(b"M")}
+    return {}
+
+
+def details(direction, kind, body):
+    if direction == "frontend":
+        return _frontend_details(kind, body)
+    if direction == "backend":
+        return _backend_details(kind, body)
     return {}
 
 

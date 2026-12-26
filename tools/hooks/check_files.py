@@ -68,6 +68,34 @@ def _read(path: Path) -> bytes | None:
     return None if b"\0" in data else data
 
 
+def _apply_hunk_line(
+    line: str,
+    added: dict[str, list[str]],
+    current: str | None,
+    old_left: int,
+    new_left: int,
+) -> tuple[int, int, bool]:
+    if old_left <= 0 and new_left <= 0:
+        return old_left, new_left, False
+    if line.startswith("\\"):
+        # "\ No newline at end of file" belongs to the previous line
+        # and consumes no line count.
+        return old_left, new_left, True
+    if line.startswith("+"):
+        # Inside a hunk exactly one marker prefixes each body line, so
+        # "+++ ..." here is an added line whose text starts with "++",
+        # not a file header.
+        new_left -= 1
+        if current is not None:
+            added[current].append(line[1:])
+        return old_left, new_left, True
+    if line.startswith("-"):
+        return old_left - 1, new_left, True
+    if line.startswith(" ") or line == "":
+        return old_left - 1, new_left - 1, True
+    return old_left, new_left, False
+
+
 def _added_lines(paths: list[Path]) -> dict[str, list[str]] | None:
     """The lines this change adds, per file, or None when there is no base.
 
@@ -98,29 +126,11 @@ def _added_lines(paths: list[Path]) -> dict[str, list[str]] | None:
     in_hunk = False
     for line in proc.stdout.split("\n"):
         if in_hunk:
-            if old_left <= 0 and new_left <= 0:
-                in_hunk = False
-            elif line.startswith("\\"):
-                # "\ No newline at end of file" belongs to the previous line
-                # and consumes no line count.
+            old_left, new_left, in_hunk = _apply_hunk_line(
+                line, added, current, old_left, new_left
+            )
+            if in_hunk:
                 continue
-            elif line.startswith("+"):
-                # Inside a hunk exactly one marker prefixes each body line, so
-                # "+++ ..." here is an added line whose text starts with "++",
-                # not a file header.
-                new_left -= 1
-                if current is not None:
-                    added[current].append(line[1:])
-                continue
-            elif line.startswith("-"):
-                old_left -= 1
-                continue
-            elif line.startswith(" ") or line == "":
-                old_left -= 1
-                new_left -= 1
-                continue
-            else:
-                in_hunk = False
         match = _HUNK.match(line)
         if match:
             old_left = int(match.group(2)) if match.group(2) is not None else 1
