@@ -1097,6 +1097,14 @@ fn put_table_prefix<S: Sink>(
     put_str(sink, table_id);
 }
 
+fn put_row_ids<S: Sink>(sink: &mut S, row_ids: &[WalRowId]) {
+    put_len(sink, row_ids.len());
+    for row_id in row_ids {
+        put_u32(sink, row_id.segment_offset);
+        put_u32(sink, row_id.segment_id);
+    }
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1108,10 +1116,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
+        common::utility::take_slice(self.buf, &mut self.pos, n)
     }
 
     fn u8(&mut self) -> Option<u8> {
@@ -1671,11 +1676,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             row_ids,
         } => {
             put_table_prefix(sink, db_name, db_id, table_name, table_id);
-            put_len(sink, row_ids.len());
-            for row_id in row_ids {
-                put_u32(sink, row_id.segment_offset);
-                put_u32(sink, row_id.segment_id);
-            }
+            put_row_ids(sink, row_ids);
         }
         WalCmd::Patch {
             db_name,
@@ -1687,11 +1688,7 @@ fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             block,
         } => {
             put_table_prefix(sink, db_name, db_id, table_name, table_id);
-            put_len(sink, row_ids.len());
-            for row_id in row_ids {
-                put_u32(sink, row_id.segment_offset);
-                put_u32(sink, row_id.segment_id);
-            }
+            put_row_ids(sink, row_ids);
             put_len(sink, columns.len());
             for column in columns {
                 put_u64(sink, *column);
@@ -2395,9 +2392,8 @@ fn decode_wal_alter_info_v2(_cursor: &mut Cursor<'_>, _layout: DataBlockLayout) 
 }
 
 fn decode_wal_cleanup(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
-    Some(WalCmd::Cleanup {
-        timestamp: cursor.u64()?,
-    })
+    let timestamp = cursor.u64()?;
+    Some(WalCmd::Cleanup { timestamp })
 }
 
 fn decode_wal_create_table_snapshot(

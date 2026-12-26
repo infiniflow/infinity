@@ -2,9 +2,12 @@
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 from generate_util.cli import run_generate
-from generate_util.parquet import prepare_parquet_case
+from generate_util.parquet import (
+    prepare_parquet_case,
+    write_int_list,
+    write_two_column_parquet,
+)
 from generate_util.slt import write_parquet_import_slt
 
 
@@ -42,12 +45,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
             tensor_array.append(tensor)
         data.append(tensor_array)
 
-    col1 = pa.array(range(row_n), type=pa.int32())
-    col2 = pa.array(data, type=pa.list_(pa.list_(pa.list_(pa.int32(), dim))))
-    table = pa.table({"c1": col1, "c2": col2})
-
-    with pq.ParquetWriter(parquet_path, table.schema) as writer:
-        writer.write_table(table)
+    write_two_column_parquet(
+        parquet_path, data, pa.list_(pa.list_(pa.list_(pa.int32(), dim)))
+    )
 
     # t = pq.read_table(parquet_path)
     # print(t)
@@ -58,10 +58,7 @@ def generate(generate_if_exists: bool, copy_dir: str):
                 slt_file.write("[")
                 for j in range(len(data[row_id][i])):
                     slt_file.write("[")
-                    for k in range(dim):
-                        slt_file.write(f"{data[row_id][i][j][k]}")
-                        if k != dim - 1:
-                            slt_file.write(",")
+                    write_int_list(slt_file, data[row_id][i][j])
                     slt_file.write("]")
                     if j != len(data[row_id][i]) - 1:
                         slt_file.write(",")

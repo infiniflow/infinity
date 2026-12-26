@@ -55,11 +55,7 @@ pub fn read_vint(buf: &[u8]) -> Result<(u64, usize), FormatError> {
 /// Encodes `.len`: a bare little-endian `u32[row_cnt]`, no header
 /// (`memory_indexer_impl.cpp:550-552`).
 pub fn encode_column_lengths(lengths: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(lengths.len() * 4);
-    for l in lengths {
-        out.extend_from_slice(&l.to_le_bytes());
-    }
-    out
+    crate::common::encode_u32_le(lengths)
 }
 
 /// Decodes `.len` (`column_length_io_impl.cpp:62-66`).
@@ -113,21 +109,13 @@ pub fn verify_fst(buf: &[u8]) -> Result<(u64, u64), FormatError> {
 impl<'a> FstNode<'a> {
     /// `State::NtransLen` (`fst/node.cppm:615-621`).
     pub(crate) fn ntrans_len(state: u8) -> usize {
-        if state & 0x3f == 0 {
-            1
-        } else {
-            0
-        }
+        usize::from(state & 0x3f == 0)
     }
 
     /// `StateOneTransNext`/`StateOneTrans` `InputLen` (`fst/node.cppm:361-366`,
     /// `:438-443`).
     pub(crate) fn input_len(state: u8) -> usize {
-        if state & 0x3f == 0 {
-            1
-        } else {
-            0
-        }
+        Self::ntrans_len(state)
     }
 
     /// The `Node::Node(addr, data_ptr)` constructor (`fst/node.cppm:755-795`).
@@ -233,22 +221,20 @@ impl<'a> FstNode<'a> {
         }
     }
 
+    fn trans_index_size(&self) -> usize {
+        if self.ntrans > FST_TRANS_INDEX_THRESHOLD {
+            256
+        } else {
+            0
+        }
+    }
+
     /// The `i`th transition's input byte (`fst/node.cppm:370-378`, `:455-463`,
     /// `:672-676`).
     pub(crate) fn input_at(&self, i: usize) -> Result<u8, FormatError> {
         match self.state & 0b1100_0000 {
-            0b1100_0000 => {
-                // A common input, else the byte just before the state byte.
-                if let Some(b) = fst_common_input(self.state & 0x3f) {
-                    Ok(b)
-                } else {
-                    self.data
-                        .get(self.start.wrapping_sub(1))
-                        .copied()
-                        .ok_or(fst_err(self.start, self.data.len()))
-                }
-            }
-            0b1000_0000 => {
+            // A common input, else the byte just before the state byte.
+            0b1100_0000 | 0b1000_0000 => {
                 if let Some(b) = fst_common_input(self.state & 0x3f) {
                     Ok(b)
                 } else {
@@ -260,11 +246,7 @@ impl<'a> FstNode<'a> {
             }
             _ => {
                 let ntl = Self::ntrans_len(self.state);
-                let index_size = if self.ntrans > FST_TRANS_INDEX_THRESHOLD {
-                    256
-                } else {
-                    0
-                };
+                let index_size = self.trans_index_size();
                 let at =
                     self.start as isize - ntl as isize - 1 - index_size as isize - i as isize - 1;
                 if at < 0 {
@@ -329,11 +311,7 @@ impl<'a> FstNode<'a> {
             }
             _ => {
                 let ntl = Self::ntrans_len(self.state);
-                let index_size = if self.ntrans > FST_TRANS_INDEX_THRESHOLD {
-                    256
-                } else {
-                    0
-                };
+                let index_size = self.trans_index_size();
                 let at = self.start as isize
                     - ntl as isize
                     - 1

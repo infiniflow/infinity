@@ -287,18 +287,17 @@ impl KVStore {
     /// `KVStore::Destroy` — drops the store's directory.
     pub fn destroy(path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_err(path, error)),
+        if let Err(error) = std::fs::remove_dir_all(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_err(path, error));
+            }
         }
+        Ok(())
     }
 }
 
 fn parse_u64(value: &[u8]) -> Result<u64> {
-    std::str::from_utf8(value)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
+    crate::io::parse_utf8_u64(value)
         .ok_or_else(|| Error::Storage("merge operand is not a u64".into()))
 }
 
@@ -522,25 +521,26 @@ impl KVInstance {
         Ok(())
     }
 
-    /// `KVInstance::Put`.
-    pub fn put(&mut self, key: &str, value: &str) -> Result<()> {
+    fn stage_write(&mut self, key: &str, value: Option<&str>) -> Result<()> {
         self.ensure_open()?;
         let mut inner = self.inner.lock().unwrap();
         self.check_write(&inner, key.as_bytes())?;
         inner.locks.insert(key.as_bytes().to_vec(), self.id);
-        self.writes
-            .insert(key.as_bytes().to_vec(), Some(value.as_bytes().to_vec()));
+        self.writes.insert(
+            key.as_bytes().to_vec(),
+            value.map(|v| v.as_bytes().to_vec()),
+        );
         Ok(())
+    }
+
+    /// `KVInstance::Put`.
+    pub fn put(&mut self, key: &str, value: &str) -> Result<()> {
+        self.stage_write(key, Some(value))
     }
 
     /// `KVInstance::Delete`.
     pub fn delete(&mut self, key: &str) -> Result<()> {
-        self.ensure_open()?;
-        let mut inner = self.inner.lock().unwrap();
-        self.check_write(&inner, key.as_bytes())?;
-        inner.locks.insert(key.as_bytes().to_vec(), self.id);
-        self.writes.insert(key.as_bytes().to_vec(), None);
-        Ok(())
+        self.stage_write(key, None)
     }
 
     /// `KVInstance::Get` — own writes first, then the snapshot view.

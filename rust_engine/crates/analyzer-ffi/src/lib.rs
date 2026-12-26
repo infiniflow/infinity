@@ -617,25 +617,22 @@ pub unsafe extern "C" fn RAGToken_GetText(token: *mut libc::c_void) -> *const c_
     (*(token as *mut RAGTokenWithPosition)).text
 }
 
-/// # Safety
-/// token must point at an element of a live RAGTokenList.
-#[no_mangle]
-pub unsafe extern "C" fn RAGToken_GetOffset(token: *mut libc::c_void) -> u32 {
-    if token.is_null() {
-        return 0;
-    }
-    (*(token as *mut RAGTokenWithPosition)).offset
+macro_rules! rag_token_offset_accessor {
+    ($name:ident, $field:ident) => {
+        /// # Safety
+        /// token must point at an element of a live RAGTokenList.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(token: *mut libc::c_void) -> u32 {
+            if token.is_null() {
+                return 0;
+            }
+            (*(token as *mut RAGTokenWithPosition)).$field
+        }
+    };
 }
 
-/// # Safety
-/// token must point at an element of a live RAGTokenList.
-#[no_mangle]
-pub unsafe extern "C" fn RAGToken_GetEndOffset(token: *mut libc::c_void) -> u32 {
-    if token.is_null() {
-        return 0;
-    }
-    (*(token as *mut RAGTokenWithPosition)).end_offset
-}
+rag_token_offset_accessor!(RAGToken_GetOffset, offset);
+rag_token_offset_accessor!(RAGToken_GetEndOffset, end_offset);
 
 /// Splits space-separated tokens into fine-grained ones (CJK words further
 /// segmented); returns a malloc'd space-joined string.

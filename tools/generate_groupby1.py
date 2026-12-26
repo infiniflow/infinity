@@ -1,9 +1,8 @@
 import csv
-import os
 import random
 from collections import defaultdict
 
-from generate_util.cli import run_generate, skip_if_exists
+from generate_util.cli import prepare_dirs_and_skip, run_generate
 from generate_util.slt import write_ok
 
 
@@ -18,9 +17,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
     copy_path = copy_dir + "/test_big_groupby.csv"
     copy_path2 = copy_dir + "/test_big_groupby2.csv"
 
-    os.makedirs(data_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if skip_if_exists(data_path, slt_path, generate_if_exists):
+    if prepare_dirs_and_skip(
+        data_dir, slt_dir, data_path, slt_path, generate_if_exists
+    ):
         return
 
     row_n = 100000

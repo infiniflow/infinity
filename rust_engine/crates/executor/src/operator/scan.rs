@@ -63,6 +63,21 @@ pub struct TableScan {
 }
 
 impl TableScan {
+    async fn open_text_index(
+        &self,
+        engine: &Engine,
+        column: &str,
+    ) -> Result<(
+        crate::engine::state::SharedTextIndex,
+        crate::engine::text_index::TextTokenizer,
+    )> {
+        let tokenizer = engine.index_tokenizer(&self.table, column);
+        let index = engine
+            .text_index_for(&self.table, column, tokenizer.clone())
+            .await?;
+        Ok((index, tokenizer))
+    }
+
     /// Schema column indices this scan actually needs (its pruned `columns`
     /// plus any columns read by `candidate`). `None` means all schema columns
     /// are needed (or a non-schema column is present).
@@ -204,22 +219,10 @@ impl TableScan {
                                             )
                                             .await?
                                     }
-                                    None => {
-                                        let tokenizer = engine.index_tokenizer(&self.table, column);
-                                        let index = engine
-                                            .text_index_for(&self.table, column, tokenizer.clone())
-                                            .await?;
-                                        (index, tokenizer)
-                                    }
+                                    None => self.open_text_index(engine, column).await?,
                                 }
                             }
-                            None => {
-                                let tokenizer = engine.index_tokenizer(&self.table, column);
-                                let index = engine
-                                    .text_index_for(&self.table, column, tokenizer.clone())
-                                    .await?;
-                                (index, tokenizer)
-                            }
+                            None => self.open_text_index(engine, column).await?,
                         };
                         fulltext_indexes
                             .insert((*column_id, index_name.clone()), (index, tokenizer));

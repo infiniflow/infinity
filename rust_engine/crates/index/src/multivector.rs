@@ -23,8 +23,22 @@
 
 use std::collections::HashMap;
 
+fn nearest_centroid(v: &[f32], centroids: &[Vec<f32>]) -> usize {
+    let mut best = 0usize;
+    let mut best_d = f32::INFINITY;
+    for (ci, c) in centroids.iter().enumerate() {
+        let d: f32 = c.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
+        if d < best_d {
+            best_d = d;
+            best = ci;
+        }
+    }
+    best
+}
+
 /// Per-segment multi-vector index.
 #[derive(Debug, Default)]
+
 pub struct MultiVectorIndex {
     dims: usize,
     /// Document token vectors, in insertion order.
@@ -156,15 +170,7 @@ impl PqCodebook {
                     if v.is_empty() {
                         continue;
                     }
-                    let mut best = 0usize;
-                    let mut best_d = f32::INFINITY;
-                    for (ci, c) in cs.iter().enumerate() {
-                        let d: f32 = c.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
-                        if d < best_d {
-                            best_d = d;
-                            best = ci;
-                        }
-                    }
+                    let best = nearest_centroid(v, &cs);
                     counts[best] += 1;
                     for (acc, x) in sums[best].iter_mut().zip(v) {
                         *acc += x;
@@ -200,15 +206,7 @@ impl PqCodebook {
                 continue;
             }
             let v = &token[lo..hi.min(token.len())];
-            let mut best = 0usize;
-            let mut best_d = f32::INFINITY;
-            for (ci, c) in self.centroids[s].iter().enumerate() {
-                let d: f32 = c.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
-                if d < best_d {
-                    best_d = d;
-                    best = ci;
-                }
-            }
+            let best = nearest_centroid(v, &self.centroids[s]);
             out.push(best as u8);
         }
         out

@@ -309,6 +309,17 @@ pub struct MixedT {
 /// C++ `ShortStrMixedType`'s inline capacity.
 pub const MIXED_SHORT_STR_MAX: usize = 14;
 
+macro_rules! mixed_scalar_getter {
+    ($name:ident, $variant:ident, $ty:ty) => {
+        pub fn $name(&self) -> Option<$ty> {
+            match self.value {
+                MixedValue::$variant(v) => Some(v),
+                _ => None,
+            }
+        }
+    };
+}
+
 impl MixedT {
     /// The textual constructor used by the column/block mirror.
     pub fn new(value: impl Into<String>) -> Self {
@@ -503,18 +514,18 @@ impl MixedT {
         }
     }
 
+    fn with_value(value: MixedValue) -> Self {
+        Self { value }
+    }
+
     /// C++ `MixedType::MakeNull`.
     pub fn make_null() -> Self {
-        Self {
-            value: MixedValue::Null,
-        }
+        Self::with_value(MixedValue::Null)
     }
 
     /// C++ `MixedType::MakeMiss`.
     pub fn make_missing() -> Self {
-        Self {
-            value: MixedValue::Missing,
-        }
+        Self::with_value(MixedValue::Missing)
     }
 
     /// C++ `NullValue<MixedT>()`: the value's type tag is `kNull`.
@@ -543,19 +554,8 @@ impl MixedT {
         }
     }
 
-    pub fn as_integer(&self) -> Option<i64> {
-        match self.value {
-            MixedValue::Integer(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_float(&self) -> Option<f64> {
-        match self.value {
-            MixedValue::Float(v) => Some(v),
-            _ => None,
-        }
-    }
+    mixed_scalar_getter!(as_integer, Integer, i64);
+    mixed_scalar_getter!(as_float, Float, f64);
 
     pub fn as_text(&self) -> Option<&str> {
         match &self.value {
@@ -1119,19 +1119,21 @@ fn embedding_type_code(ty: EmbeddingDataType) -> i64 {
 }
 
 fn embedding_type_from_code(code: i64) -> Option<EmbeddingDataType> {
-    Some(match code {
-        0 => EmbeddingDataType::Bit,
-        1 => EmbeddingDataType::UInt8,
-        2 => EmbeddingDataType::Int8,
-        3 => EmbeddingDataType::Int16,
-        4 => EmbeddingDataType::Int32,
-        5 => EmbeddingDataType::Int64,
-        6 => EmbeddingDataType::Float,
-        7 => EmbeddingDataType::Double,
-        8 => EmbeddingDataType::Float16,
-        9 => EmbeddingDataType::BFloat16,
-        _ => return None,
-    })
+    const TYPES: [EmbeddingDataType; 10] = [
+        EmbeddingDataType::Bit,
+        EmbeddingDataType::UInt8,
+        EmbeddingDataType::Int8,
+        EmbeddingDataType::Int16,
+        EmbeddingDataType::Int32,
+        EmbeddingDataType::Int64,
+        EmbeddingDataType::Float,
+        EmbeddingDataType::Double,
+        EmbeddingDataType::Float16,
+        EmbeddingDataType::BFloat16,
+    ];
+    usize::try_from(code)
+        .ok()
+        .and_then(|i| TYPES.get(i).copied())
 }
 
 /// C++ `NullValue<T>()` (`src/common/types/null_value.h`): the in-band sentinel

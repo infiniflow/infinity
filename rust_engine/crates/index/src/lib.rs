@@ -77,6 +77,45 @@ macro_rules! mapped_records_impl {
     };
 }
 
+macro_rules! quantized_store_accessors {
+    () => {
+        pub fn dim(&self) -> usize {
+            self.dim
+        }
+
+        pub fn metric(&self) -> Metric {
+            self.metric
+        }
+
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.data.is_empty()
+        }
+    };
+}
+
+macro_rules! quantized_store_load_impl {
+    ($ty:ty) => {
+        impl crate::mapped::QuantizedStoreLoad for $ty {
+            fn quantized_record_size(&self) -> usize {
+                self.record_size()
+            }
+
+            fn quantized_load_records(
+                &mut self,
+                records: &[u8],
+                backing: Option<common::ByteBacking>,
+                n: usize,
+            ) -> Option<()> {
+                self.load_records(records, backing, n)
+            }
+        }
+    };
+}
+
 macro_rules! ivf_candidates {
     () => {
         /// Top-k candidate row offsets.

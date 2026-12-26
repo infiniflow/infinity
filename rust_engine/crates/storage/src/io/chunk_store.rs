@@ -60,6 +60,9 @@ use crate::persistence::PersistenceManager;
 static SPOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One chunk's byte storage.
+/// A callback that streams a chunk's bytes into a writer.
+pub type ChunkProducer<'a> = &'a mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>;
+
 pub trait ChunkStore: Send + Sync + std::fmt::Debug {
     /// Publishes `bytes` at `path`, durably.
     ///
@@ -91,7 +94,7 @@ pub trait ChunkStore: Send + Sync + std::fmt::Debug {
         &self,
         path: &Path,
         dedicated: bool,
-        produce: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+        produce: ChunkProducer<'_>,
     ) -> std::io::Result<u64> {
         let mut buf: Vec<u8> = Vec::new();
         produce(&mut buf)?;
@@ -203,7 +206,7 @@ impl ChunkStore for LocalChunkStore {
         &self,
         path: &Path,
         _dedicated: bool,
-        produce: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+        produce: ChunkProducer<'_>,
     ) -> std::io::Result<u64> {
         crate::format::write_synced_stream(path, produce)
     }
@@ -328,14 +331,21 @@ impl PersistentChunkStore {
         self.persist_and_apply(&key, &tmp, try_compose)
     }
 
+    fn apply_manager_result(
+        &self,
+        result: &crate::persistence::persistence_manager::PersistWriteResult,
+    ) -> std::io::Result<()> {
+        self.manager
+            .apply_write_result(result)
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+
     fn persist_and_apply(&self, key: &str, tmp: &Path, try_compose: bool) -> std::io::Result<()> {
         let result = self
             .manager
             .persist_keyed(key, tmp, try_compose)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        self.manager
-            .apply_write_result(&result)
-            .map_err(|error| std::io::Error::other(error.to_string()))
+        self.apply_manager_result(&result)
     }
 
     fn cleanup_and_apply(&self, key: &str) -> std::io::Result<()> {
@@ -343,9 +353,7 @@ impl PersistentChunkStore {
             .manager
             .cleanup_key(key)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        self.manager
-            .apply_write_result(&result)
-            .map_err(|error| std::io::Error::other(error.to_string()))
+        self.apply_manager_result(&result)
     }
 }
 
@@ -367,7 +375,7 @@ impl ChunkStore for PersistentChunkStore {
         &self,
         path: &Path,
         dedicated: bool,
-        produce: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+        produce: ChunkProducer<'_>,
     ) -> std::io::Result<u64> {
         let lock = self.path_lock(path);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -556,7 +564,7 @@ impl ChunkStore for RoutingStore {
         &self,
         path: &Path,
         dedicated: bool,
-        produce: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+        produce: ChunkProducer<'_>,
     ) -> std::io::Result<u64> {
         // Forwarded, not inherited: the default buffers, and buffering a chunk
         // behind a router is exactly what the streaming form avoids.

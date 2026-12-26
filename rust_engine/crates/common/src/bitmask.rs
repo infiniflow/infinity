@@ -59,21 +59,21 @@ pub struct Bitmask {
 
 impl Bitmask {
     /// C++ `Bitmask(count)`: every bit in `0..count` is set.
-    pub fn all_true(count: u32) -> Self {
+    fn uniform(count: u32, all_true: bool) -> Self {
         Self {
             count,
-            all_true: true,
+            all_true,
             values: RoaringBitmap::new(),
         }
     }
 
+    pub fn all_true(count: u32) -> Self {
+        Self::uniform(count, true)
+    }
+
     /// C++ `Bitmap(count)`: nothing is set.
     pub fn all_false(count: u32) -> Self {
-        Self {
-            count,
-            all_true: false,
-            values: RoaringBitmap::new(),
-        }
+        Self::uniform(count, false)
     }
 
     /// C++ `RoaringBitmap::count()`: the universe, not the cardinality.
@@ -262,9 +262,7 @@ impl RowBitmap {
     /// `RowBitmap` can be produced where only the inherent form reads
     /// naturally.)
     pub fn of<I: IntoIterator<Item = u64>>(rows: I) -> Self {
-        Self {
-            rows: rows.into_iter().collect(),
-        }
+        Self::from_iter(rows)
     }
 
     pub fn insert(&mut self, row: u64) -> bool {

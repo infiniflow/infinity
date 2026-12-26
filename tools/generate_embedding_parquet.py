@@ -2,9 +2,12 @@
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 from generate_util.cli import run_generate
-from generate_util.parquet import prepare_parquet_case
+from generate_util.parquet import (
+    prepare_parquet_case,
+    write_int_list,
+    write_two_column_parquet,
+)
 from generate_util.slt import write_parquet_import_slt
 
 
@@ -28,21 +31,13 @@ def generate(generate_if_exists: bool, copy_dir: str):
     for i in range(row_n):
         data.append([int(np.random.uniform(min_x, max_x)) for _ in range(dim)])
 
-    col1 = pa.array(range(row_n), type=pa.int32())
-    col2 = pa.array(data, type=pa.list_(pa.int32(), dim))
-    table = pa.table({"c1": col1, "c2": col2})
-
-    with pq.ParquetWriter(parquet_path, table.schema) as writer:
-        writer.write_table(table)
+    write_two_column_parquet(parquet_path, data, pa.list_(pa.int32(), dim))
 
     def write_rows(slt_file):
         for row_id in range(row_n):
             slt_file.write(f"{row_id} [")
 
-            for i in range(dim):
-                slt_file.write(f"{data[row_id][i]}")
-                if i != dim - 1:
-                    slt_file.write(",")
+            write_int_list(slt_file, data[row_id])
             slt_file.write("]\n")
         slt_file.write("\n")
 

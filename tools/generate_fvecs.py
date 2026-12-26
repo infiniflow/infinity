@@ -2,7 +2,7 @@ import os
 import random
 
 import numpy as np
-from generate_util.cli import run_generate, skip_if_exists
+from generate_util.cli import prepare_dirs_and_skip, run_generate
 from generate_util.format_data import format_float1
 from generate_util.slt import write_ok
 
@@ -18,9 +18,9 @@ def generate1(generate_if_exists: bool, copy_dir: str):
     slt_path = slt_dir + "/test_fvecs.slt"
     copy_path = copy_dir + "/test.fvecs"
 
-    os.makedirs(fvecs_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if skip_if_exists(fvecs_path, slt_path, generate_if_exists):
+    if prepare_dirs_and_skip(
+        fvecs_dir, slt_dir, fvecs_path, slt_path, generate_if_exists
+    ):
         return
     with open(fvecs_path, "wb") as fvecs_file, open(slt_path, "w") as slt_file:
         write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")

@@ -747,3 +747,11 @@ mod tests;
 pub mod chunk_store;
 pub mod s3;
 pub mod virtual_store;
+
+/// Parses a complete UTF-8 buffer as a base-10 `u64`, trimming surrounding
+/// whitespace; returns `None` for junk.
+pub(crate) fn parse_utf8_u64(value: &[u8]) -> Option<u64> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+}

@@ -245,21 +245,7 @@ impl LvqStore {
         }
     }
 
-    pub fn dim(&self) -> usize {
-        self.dim
-    }
-
-    pub fn metric(&self) -> Metric {
-        self.metric
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
+    quantized_store_accessors!();
 
     pub fn mean(&self) -> &[f64] {
         &self.mean
@@ -589,10 +575,7 @@ impl LvqStore {
         backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
-        let record = self.record_size();
-        if records.len() < n * record {
-            return None;
-        }
+        let record = crate::mapped::check_record_buffer(records, self.record_size(), n)?;
         // With a mapping, nothing is read here at all: `Records::Mapped` keeps
         // the offset and the stride, and `record(i)` builds the two windows when
         // someone asks for record `i`. That is what a loaded store holds - a few
@@ -652,20 +635,7 @@ impl LvqStore {
     }
 }
 
-impl crate::mapped::QuantizedStoreLoad for LvqStore {
-    fn quantized_record_size(&self) -> usize {
-        self.record_size()
-    }
-
-    fn quantized_load_records(
-        &mut self,
-        records: &[u8],
-        backing: Option<common::ByteBacking>,
-        n: usize,
-    ) -> Option<()> {
-        self.load_records(records, backing, n)
-    }
-}
+quantized_store_load_impl!(LvqStore);
 
 fn global_cache(mean: &[f64]) -> (f64, f64) {
     let mut n1 = 0.0;

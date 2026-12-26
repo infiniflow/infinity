@@ -65,6 +65,7 @@ pub fn operator_run_count() -> usize {
 /// `PhysicalOperatorType` (`physical_operator_type.cppm`): only the operators
 /// this migration slice implements are listed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(usize)]
 pub enum PhysicalOperatorType {
     #[default]
     Invalid,
@@ -79,15 +80,16 @@ pub enum PhysicalOperatorType {
 impl PhysicalOperatorType {
     /// The type's name, as `PhysicalOperator::GetName` reports it.
     pub fn name(self) -> &'static str {
-        match self {
-            PhysicalOperatorType::Invalid => "Invalid",
-            PhysicalOperatorType::Projection => "Projection",
-            PhysicalOperatorType::Filter => "Filter",
-            PhysicalOperatorType::Limit => "Limit",
-            PhysicalOperatorType::Top => "Top",
-            PhysicalOperatorType::Aggregate => "Aggregate",
-            PhysicalOperatorType::Sort => "Sort",
-        }
+        const NAMES: [&str; 7] = [
+            "Invalid",
+            "Projection",
+            "Filter",
+            "Limit",
+            "Top",
+            "Aggregate",
+            "Sort",
+        ];
+        NAMES.get(self as usize).copied().unwrap_or("Invalid")
     }
 }
 
@@ -178,21 +180,36 @@ impl OperatorStates {
         blocks
     }
 
+    fn predecessor(&self, id: usize) -> Option<&OperatorState> {
+        (id != 0).then(|| &self.states[id - 1])
+    }
+
     /// Whether operator `id`'s predecessor is done.
     pub fn prev_complete(&self, id: usize) -> bool {
-        if id == 0 {
-            self.source.complete
-        } else {
-            self.states[id - 1].complete
-        }
+        self.predecessor(id)
+            .map_or(self.source.complete, |state| state.complete)
     }
 
     /// Whether operator `id`'s predecessor has (or had) an empty source.
     pub fn prev_empty_source(&self, id: usize) -> bool {
-        if id == 0 {
-            self.source.empty_source
-        } else {
-            self.states[id - 1].empty_source
+        self.predecessor(id)
+            .map_or(self.source.empty_source, |state| state.empty_source)
+    }
+
+    /// Appends one operator's output blocks and propagates the empty-source and
+    /// completion flags from its predecessor.
+    pub fn commit_output(
+        &mut self,
+        id: usize,
+        empty_source: bool,
+        prev_complete: bool,
+        output: Vec<DataChunk>,
+    ) {
+        let state = self.state_mut(id);
+        state.empty_source = empty_source;
+        state.data_blocks.extend(output);
+        if prev_complete {
+            state.set_complete();
         }
     }
 

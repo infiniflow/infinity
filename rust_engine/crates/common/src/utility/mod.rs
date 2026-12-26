@@ -125,3 +125,11 @@ pub fn bitmap_bit(bytes: &[u8], row: usize) -> bool {
         .get(row / 8)
         .is_some_and(|byte| byte & (1 << (row % 8)) != 0)
 }
+
+/// Advances `*pos` past a borrowed `len`-byte slice of `buf`.
+pub fn take_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}

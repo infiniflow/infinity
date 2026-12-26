@@ -157,6 +157,23 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
             .push(map_value);
     }
 
+    fn retire_value(
+        key: &K,
+        mut map_value: MapValue<V>,
+        snapshot: &BTreeMap<K, Vec<MapValue<V>>>,
+        deleted: &mut Vec<MapValue<V>>,
+        deleted_entries: &mut BTreeSet<(K, u64)>,
+    ) {
+        map_value.used_time = now_ms();
+        if snapshot
+            .get(key)
+            .is_some_and(|read| read.iter().any(|v| v.value == map_value.value))
+        {
+            deleted_entries.insert((key.clone(), map_value.used_time));
+        }
+        deleted.push(map_value);
+    }
+
     /// C++: `Delete(key)` — only the dirty map is mutated.
     pub fn delete(&self, key: &K) {
         let mut dirty = self.dirty_map.lock().unwrap();
@@ -166,15 +183,14 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
         let snapshot = self.read_map.read().unwrap().clone();
         let mut deleted = self.deleted_values.lock().unwrap();
         let mut deleted_entries = self.deleted_entries.lock().unwrap();
-        for mut map_value in values {
-            map_value.used_time = now_ms();
-            if snapshot
-                .get(key)
-                .is_some_and(|read| read.iter().any(|v| v.value == map_value.value))
-            {
-                deleted_entries.insert((key.clone(), map_value.used_time));
-            }
-            deleted.push(map_value);
+        for map_value in values {
+            Self::retire_value(
+                key,
+                map_value,
+                &snapshot,
+                &mut deleted,
+                &mut deleted_entries,
+            );
         }
     }
 
@@ -192,15 +208,13 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
             if map_value.value != *value {
                 return true;
             }
-            let mut map_value = map_value.clone();
-            map_value.used_time = now_ms();
-            if snapshot
-                .get(key)
-                .is_some_and(|read| read.iter().any(|v| v.value == map_value.value))
-            {
-                deleted_entries.insert((key.clone(), map_value.used_time));
-            }
-            removed.push(map_value);
+            Self::retire_value(
+                key,
+                map_value.clone(),
+                &snapshot,
+                &mut removed,
+                &mut deleted_entries,
+            );
             false
         });
         deleted.extend(removed);

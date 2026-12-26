@@ -3,7 +3,7 @@
 
 import os
 
-from generate_util.cli import run_generate, skip_if_exists
+from generate_util.cli import prepare_dirs_and_skip, run_generate
 from generate_util.slt import write_ok
 
 
@@ -19,9 +19,7 @@ def generate1(generate_if_exists: bool, copy_dir: str):
     csv_path = csv_dir + csv_name
     slt_path = slt_dir + slt_name
 
-    os.makedirs(csv_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if skip_if_exists(csv_path, slt_path, generate_if_exists):
+    if prepare_dirs_and_skip(csv_dir, slt_dir, csv_path, slt_path, generate_if_exists):
         return
 
     with open(csv_path, "w") as csv_file:

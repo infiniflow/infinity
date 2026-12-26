@@ -1,8 +1,7 @@
 # generate 'test/sql/dml/import/test_csr.slt' & 'test/data/csr/test.csr'
 
-import os
 
-from generate_util.cli import run_generate, skip_if_exists
+from generate_util.cli import prepare_dirs_and_skip, run_generate
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import generate_sparse_data
 from generate_util.slt import write_ok
@@ -20,9 +19,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
     slt_path = slt_dir + "/test_csr.slt"
     copy_path = copy_dir + "/test.csr"
 
-    os.makedirs(fvecs_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if skip_if_exists(csr_path, slt_path, generate_if_exists):
+    if prepare_dirs_and_skip(
+        fvecs_dir, slt_dir, csr_path, slt_path, generate_if_exists
+    ):
         return
 
     nnz = int(row_n * max_dim * sparsity)

@@ -186,14 +186,18 @@ impl VirtualStore {
         path.as_ref().exists()
     }
 
-    /// C++ `VirtualStore::DeleteFile`.
-    pub fn delete_file(path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        match std::fs::remove_file(path) {
+    fn ignore_missing(path: &Path, result: std::io::Result<()>) -> Result<()> {
+        match result {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(path, e)),
         }
+    }
+
+    /// C++ `VirtualStore::DeleteFile`.
+    pub fn delete_file(path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        Self::ignore_missing(path, std::fs::remove_file(path))
     }
 
     /// C++ `VirtualStore::MakeDirectory`: creates every missing parent.
@@ -205,11 +209,7 @@ impl VirtualStore {
     /// C++ `VirtualStore::RemoveDirectory`.
     pub fn remove_directory(path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::io(path, e)),
-        }
+        Self::ignore_missing(path, std::fs::remove_dir_all(path))
     }
 
     /// C++ `VirtualStore::CleanupDirectory`: removes the directory's contents

@@ -1,8 +1,7 @@
-import os
 import random
 
-from generate_util.cli import run_generate, skip_if_exists
-from generate_util.slt import write_ok
+from generate_util.cli import prepare_dirs_and_skip, run_generate
+from generate_util.slt import write_csv_import_query
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -17,19 +16,12 @@ def generate(generate_if_exists: bool, copy_dir: str):
     slt_path = slt_dir + "/big_limit.slt"
     copy_path = copy_dir + "/test_big_limit.csv"
 
-    os.makedirs(limit_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if skip_if_exists(limit_path, slt_path, generate_if_exists):
+    if prepare_dirs_and_skip(
+        limit_dir, slt_dir, limit_path, slt_path, generate_if_exists
+    ):
         return
     with open(limit_path, "w") as limit_file, open(slt_path, "w") as slt_file:
-        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
-        write_ok(slt_file, f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
-        slt_file.write("query I\n")
-        slt_file.write(
-            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
-        )
-        slt_file.write("----\n")
-        slt_file.write("\n")
+        write_csv_import_query(slt_file, table_name, copy_path)
         slt_file.write("query I\n")
         slt_file.write(
             f"SELECT * FROM {table_name} order by c1 limit {limit} offset {offset};\n"

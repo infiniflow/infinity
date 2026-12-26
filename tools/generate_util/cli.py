@@ -35,3 +35,12 @@ def skip_if_exists(first_path, second_path, generate_if_exists):
         )
         return True
     return False
+
+
+def prepare_dirs_and_skip(
+    first_dir, second_dir, first_path, second_path, generate_if_exists
+):
+    """Create both output directories and apply the shared skip-if-exists rule."""
+    os.makedirs(first_dir, exist_ok=True)
+    os.makedirs(second_dir, exist_ok=True)
+    return skip_if_exists(first_path, second_path, generate_if_exists)

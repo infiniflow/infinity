@@ -282,3 +282,8 @@ pub fn load_from_bytes<S: QuantizedStoreLoad>(
     store.quantized_load_records(&bytes[at..], None, n)?;
     Some((store, at + n * record))
 }
+
+/// Returns `record` when `records` holds at least `n` complete records.
+pub(crate) fn check_record_buffer(records: &[u8], record: usize, n: usize) -> Option<usize> {
+    (records.len() >= n * record).then_some(record)
+}

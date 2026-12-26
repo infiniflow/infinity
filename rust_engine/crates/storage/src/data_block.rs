@@ -518,6 +518,15 @@ pub fn render_value_list<T: ToString>(values: &[T]) -> String {
     )
 }
 
+macro_rules! column_tag {
+    ($this:expr, $($variant:ident => $tag:expr),+ $(,)?) => {
+        match $this {
+            $(Column::$variant(_) => $tag,)+
+            _ => 0,
+        }
+    };
+}
+
 impl Column {
     fn is_low_column(&self) -> bool {
         matches!(
@@ -849,37 +858,14 @@ impl Column {
     }
 
     fn tag_low(&self) -> u8 {
-        match self {
-            Column::Bool(_) => 1,
-            Column::TinyInt(_) => 2,
-            Column::SmallInt(_) => 3,
-            Column::Int32(_) => 4,
-            Column::Int(_) => 5,
-            Column::Float32(_) => 6,
-            Column::Float(_) => 7,
-            Column::Str(_) => 8,
-            Column::Decimal(_) => 9,
-            Column::Date(_) => 10,
-            Column::Time(_) => 11,
-            _ => 0,
-        }
+        column_tag!(self, Bool => 1, TinyInt => 2, SmallInt => 3, Int32 => 4, Int => 5,
+            Float32 => 6, Float => 7, Str => 8, Decimal => 9, Date => 10, Time => 11)
     }
 
     fn tag_high(&self) -> u8 {
-        match self {
-            Column::DateTime(_) => 12,
-            Column::Timestamp(_) => 13,
-            Column::Interval(_) => 14,
-            Column::Uuid(_) => 15,
-            Column::RowId(_) => 16,
-            Column::HugeInt(_) => 17,
-            Column::Bytes(_) => 18,
-            Column::Embedding(_) => 19,
-            Column::Array(_) => 20,
-            Column::Mixed(_) => 21,
-            Column::Json(_) => 22,
-            _ => 0,
-        }
+        column_tag!(self, DateTime => 12, Timestamp => 13, Interval => 14, Uuid => 15,
+            RowId => 16, HugeInt => 17, Bytes => 18, Embedding => 19, Array => 20,
+            Mixed => 21, Json => 22)
     }
 
     /// C++ `ColumnVector::GetSizeInBytes`: the exact byte count
@@ -1522,10 +1508,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
+        common::utility::take_slice(self.buf, &mut self.pos, len)
     }
 }
 

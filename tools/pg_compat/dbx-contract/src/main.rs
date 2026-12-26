@@ -335,11 +335,17 @@ impl<'a> FromSql<'a> for WireValue {
     }
 }
 
-async fn wire_arrays(url: &str) -> Result<Value, String> {
+async fn connect_client(
+    url: &str,
+) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>), String> {
     let (client, connection) = tokio_postgres::connect(url, NoTls)
         .await
         .map_err(|error| error.to_string())?;
-    let connection = tokio::spawn(connection);
+    Ok((client, tokio::spawn(connection)))
+}
+
+async fn wire_arrays(url: &str) -> Result<Value, String> {
+    let (client, connection) = connect_client(url).await?;
     let result = async {
         let strings = vec![Some("null"), None, Some(""), Some("a,b"), Some("\\\""), Some("终")];
         let ints = vec![Some(i32::MIN), None, Some(i32::MAX)];
@@ -395,10 +401,7 @@ async fn wire_arrays(url: &str) -> Result<Value, String> {
 }
 
 async fn wire_values(url: &str) -> Result<Vec<Vec<u8>>, String> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls)
-        .await
-        .map_err(|error| error.to_string())?;
-    let connection = tokio::spawn(connection);
+    let (client, connection) = connect_client(url).await?;
     let result = async {
         let row = client
             .query_one(

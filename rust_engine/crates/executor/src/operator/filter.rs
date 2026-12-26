@@ -78,12 +78,7 @@ impl PhysicalOperator for Filter {
             output.push(self.filter(block)?);
         }
 
-        let state = states.state_mut(id);
-        state.empty_source = empty_source;
-        state.data_blocks.extend(output);
-        if prev_complete {
-            state.set_complete();
-        }
+        states.commit_output(id, empty_source, prev_complete, output);
         Ok(true)
     }
 }

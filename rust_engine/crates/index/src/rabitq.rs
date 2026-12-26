@@ -189,21 +189,7 @@ impl RabitqStore {
         self.origin_dim
     }
 
-    pub fn dim(&self) -> usize {
-        self.dim
-    }
-
-    pub fn metric(&self) -> Metric {
-        self.metric
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
+    quantized_store_accessors!();
 
     pub fn rom(&self) -> &[f32] {
         &self.rom
@@ -499,10 +485,7 @@ impl RabitqStore {
         backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
-        let record = self.record_size();
-        if records.len() < n * record {
-            return None;
-        }
+        let record = crate::mapped::check_record_buffer(records, self.record_size(), n)?;
         if let Some(owner) = backing {
             self.data = Records::Mapped(MappedRecords {
                 window: crate::mapped::MappedRecordWindow::new(
@@ -564,20 +547,7 @@ impl RabitqStore {
     }
 }
 
-impl crate::mapped::QuantizedStoreLoad for RabitqStore {
-    fn quantized_record_size(&self) -> usize {
-        self.record_size()
-    }
-
-    fn quantized_load_records(
-        &mut self,
-        records: &[u8],
-        backing: Option<common::ByteBacking>,
-        n: usize,
-    ) -> Option<()> {
-        self.load_records(records, backing, n)
-    }
-}
+quantized_store_load_impl!(RabitqStore);
 
 #[cfg(test)]
 #[path = "rabitq_tests_ut.rs"]

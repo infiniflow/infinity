@@ -84,12 +84,16 @@ fn array_of(logic: i32) -> Option<Box<PhysicalType>> {
     })))
 }
 
+fn int_varchar_defs() -> Vec<ColumnDef> {
+    vec![col(0, "id", 3, None), col(1, "name", 11, None)]
+}
+
 fn select_response() -> SelectResponse {
     let case = std::env::var("VOLO_WIRE_CASE").unwrap_or_default();
     let (defs, fields): (Vec<ColumnDef>, Vec<ColumnField>) = match case.as_str() {
         // t_sel(id INT, name VARCHAR), 3 rows, last NULL.
         "int_varchar" => (
-            vec![col(0, "id", 3, None), col(1, "name", 11, None)],
+            int_varchar_defs(),
             vec![
                 fld(3, "id", "01000000 02000000 03000000", vec![]),
                 fld(
@@ -102,7 +106,7 @@ fn select_response() -> SelectResponse {
         ),
         // The same shape with no NULL: no bitmask list at all.
         "int_varchar_no_null" => (
-            vec![col(0, "id", 3, None), col(1, "name", 11, None)],
+            int_varchar_defs(),
             vec![
                 fld(3, "id", "01000000 02000000 03000000", vec![]),
                 fld(

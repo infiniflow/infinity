@@ -82,14 +82,23 @@ pub fn write_range(
 /// its ancestors), not a numeric range. Section A is written sorted by key and
 /// rows are read back through it (`FileIndex::slot_of`), so a chunk can hold any
 /// closed set of partitions - children included - without renumbering anything.
+fn write_partition_chunk(
+    index: &SpannIndex,
+    segment: u32,
+    keys: &[PartitionKey],
+    full: bool,
+) -> Result<Vec<u8>, SpannError> {
+    let mut out: Vec<u8> = Vec::new();
+    sections_keys(index, segment, keys, full, &mut out)?;
+    Ok(out)
+}
+
 pub fn write_keys(
     index: &SpannIndex,
     segment: u32,
     keys: &[PartitionKey],
 ) -> Result<Vec<u8>, SpannError> {
-    let mut out: Vec<u8> = Vec::new();
-    sections_keys(index, segment, keys, true, &mut out)?;
-    Ok(out)
+    write_partition_chunk(index, segment, keys, true)
 }
 
 /// The chunk for a **dirty set** (§5.4): the partitions a checkpoint rewrote,
@@ -106,9 +115,7 @@ pub fn write_dirty(
     segment: u32,
     keys: &[PartitionKey],
 ) -> Result<Vec<u8>, SpannError> {
-    let mut out: Vec<u8> = Vec::new();
-    sections_keys(index, segment, keys, false, &mut out)?;
-    Ok(out)
+    write_partition_chunk(index, segment, keys, false)
 }
 
 /// [`write_dirty`] streamed into `path`; returns its length in bytes.
@@ -118,23 +125,10 @@ pub fn write_dirty_to(
     segment: u32,
     keys: &[PartitionKey],
 ) -> Result<u64, SpannError> {
-    let mut failure: Option<SpannError> = None;
-    let mut produce = |sink: &mut dyn std::io::Write| -> std::io::Result<()> {
-        let mut out = sink;
-        match sections_keys(index, segment, keys, false, &mut out) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                failure = Some(e);
-                Err(std::io::Error::other("chunk section failed"))
-            }
-        }
-    };
-    let len = crate::chunk_store::write_streaming_file(path, true, &mut produce)
-        .map_err(|e| SpannError::Corrupt(format!("write chunk: {e}")))?;
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(len)
+    stream_chunk(path, |out| {
+        let mut out = out;
+        sections_keys(index, segment, keys, false, &mut out)
+    })
 }
 
 /// The chunk for `index`, streamed into `path`; returns its length in bytes.
@@ -149,18 +143,22 @@ pub fn write_to(
     path: impl AsRef<std::path::Path>,
     segment: u32,
 ) -> Result<u64, SpannError> {
+    stream_chunk(path, |out| {
+        let mut out = out;
+        sections(index, segment, &mut out)
+    })
+}
+
+fn stream_chunk(
+    path: impl AsRef<std::path::Path>,
+    mut produce_sections: impl FnMut(&mut dyn Write) -> Result<(), SpannError>,
+) -> Result<u64, SpannError> {
     let mut failure: Option<SpannError> = None;
     let mut produce = |sink: &mut dyn std::io::Write| -> std::io::Result<()> {
-        // `&mut dyn Write` is itself `Write` (and sized), which is what the
-        // section builder is generic over: re-borrowing costs nothing and keeps
-        // every helper in this file off a `?Sized` bound.
         let mut out = sink;
-        match sections(index, segment, &mut out) {
+        match produce_sections(&mut out) {
             Ok(()) => Ok(()),
             Err(e) => {
-                // The section builder is fallible (`encode = none`, an id from
-                // another segment); hand its error back rather than wrapping it
-                // as an IO failure the caller cannot read.
                 failure = Some(e);
                 Err(std::io::Error::other("chunk section failed"))
             }

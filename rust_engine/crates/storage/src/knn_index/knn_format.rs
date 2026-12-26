@@ -41,6 +41,23 @@
 
 use crate::format::FormatError;
 
+fn ensure_len(buf: &[u8], need: usize) -> Result<(), FormatError> {
+    if buf.len() < need {
+        return Err(FormatError::Truncated {
+            need,
+            got: buf.len(),
+        });
+    }
+    Ok(())
+}
+
+fn write_segment_offsets(out: &mut Vec<u8>, offsets: &[u32]) {
+    out.extend_from_slice(&(offsets.len() as u32).to_le_bytes());
+    for s in offsets {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+}
+
 /// `GetMmax(M)` from `hnsw_alg.cppm:69`: returns `(Mmax0, Mmax)`.
 pub const fn get_mmax(m: u64) -> (u64, u64) {
     (2 * m, m)
@@ -104,12 +121,7 @@ impl HnswHeader {
     /// Decodes the header, returning it plus the bytes consumed (always
     /// [`HNSW_HEADER_LEN`]).
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), FormatError> {
-        if buf.len() < HNSW_HEADER_LEN {
-            return Err(FormatError::Truncated {
-                need: HNSW_HEADER_LEN,
-                got: buf.len(),
-            });
-        }
+        ensure_len(buf, HNSW_HEADER_LEN)?;
         let u64_at = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
         let i32_at = |at: usize| i32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
         Ok((
@@ -136,11 +148,7 @@ impl HnswHeader {
 /// Encodes the trailing `labels` array (`u32[cur_vec_num]`), one
 /// `SegmentOffset` (i.e. `rowid.segment_offset`) per vector.
 pub fn encode_labels(labels: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(labels.len() * 4);
-    for l in labels {
-        out.extend_from_slice(&l.to_le_bytes());
-    }
-    out
+    crate::common::encode_u32_le(labels)
 }
 
 /// Decodes the trailing `labels` array.
@@ -219,12 +227,7 @@ pub fn decode_hnsw_chunk_ext<'a>(
     vertex_l0_size: usize,
     vertex_lx_size: usize,
 ) -> Result<HnswChunkExt<'a>, FormatError> {
-    if buf.len() < 24 + store_meta_len + 24 {
-        return Err(FormatError::Truncated {
-            need: 24 + store_meta_len + 24,
-            got: buf.len(),
-        });
-    }
+    ensure_len(buf, 24 + store_meta_len + 24)?;
     let u64_at = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
     let i32_at = |at: usize| i32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
     let m = u64_at(0);
@@ -871,10 +874,7 @@ pub fn encode_ivf_sq_chunk(
         if part.codes.len() != n * per_vector || part.dot_v_e.len() != n {
             return Err(bad(n * per_vector, part.codes.len()));
         }
-        out.extend_from_slice(&(n as u32).to_le_bytes());
-        for s in &part.segment_offsets {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
+        write_segment_offsets(&mut out, &part.segment_offsets);
         out.extend_from_slice(&part.codes);
         for d in &part.dot_v_e {
             out.extend_from_slice(&d.to_le_bytes());
@@ -978,14 +978,10 @@ pub fn encode_ivf_pq_chunk(
         out.extend_from_slice(&f.to_le_bytes());
     }
     for part in parts {
-        let n = part.segment_offsets.len();
         if part.word_size == 0 || !part.codes.len().is_multiple_of(part.word_size) {
             return Err(bad(part.word_size, part.codes.len()));
         }
-        out.extend_from_slice(&(n as u32).to_le_bytes());
-        for s in &part.segment_offsets {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
+        write_segment_offsets(&mut out, &part.segment_offsets);
         out.extend_from_slice(&part.last_code_id.to_le_bytes());
         out.extend_from_slice(&((part.codes.len() / part.word_size) as u32).to_le_bytes());
         out.extend_from_slice(&part.codes);

@@ -563,14 +563,7 @@ pub fn encode_body(
             )));
         }
         let token_bytes = codec.token_width(dim);
-        let total = count
-            .checked_mul(token_bytes)
-            .ok_or_else(|| Error::Invalid("multivector row is too large".to_string()))?;
-        outline.try_reserve(total).map_err(|_| {
-            Error::Storage(format!(
-                "multivector codec cannot reserve {total} bytes for one row"
-            ))
-        })?;
+        reserve_row_bytes(outline, count, token_bytes)?;
         let mut work = vec![0.0f32; dim];
         let mut residual = vec![0.0f32; dim];
         for vector in vectors {
@@ -586,14 +579,7 @@ pub fn encode_body(
     let token_bytes = dim
         .checked_mul(width)
         .ok_or_else(|| Error::Invalid("multivector row is too wide".to_string()))?;
-    let total = count
-        .checked_mul(token_bytes)
-        .ok_or_else(|| Error::Invalid("multivector row is too large".to_string()))?;
-    outline.try_reserve(total).map_err(|_| {
-        Error::Storage(format!(
-            "multivector codec cannot reserve {total} bytes for one row"
-        ))
-    })?;
+    reserve_row_bytes(outline, count, token_bytes)?;
     let range = codec.max - codec.min;
     for vector in vectors {
         for k in 0..dim {
@@ -629,6 +615,18 @@ fn quantize_unit(v: f32, min: f32, range: f32, levels: f32) -> f32 {
     }
     let unit = ((v - min) / range).clamp(0.0, 1.0);
     (unit * levels + 0.5).floor().clamp(0.0, levels)
+}
+
+fn reserve_row_bytes(outline: &mut Vec<u8>, count: usize, token_bytes: usize) -> Result<()> {
+    let total = count
+        .checked_mul(token_bytes)
+        .ok_or_else(|| Error::Invalid("multivector row is too large".to_string()))?;
+    outline.try_reserve(total).map_err(|_| {
+        Error::Storage(format!(
+            "multivector codec cannot reserve {total} bytes for one row"
+        ))
+    })?;
+    Ok(())
 }
 
 fn storage_slot(count: usize, offset: u64) -> [u8; 8] {
@@ -984,6 +982,13 @@ impl MultiVectorCodebook {
         Ok(codebook)
     }
 
+    fn pq_layout(&self, dim: usize) -> (usize, usize, usize, usize) {
+        let subspaces = usize::from(self.subspaces);
+        let ksub = 1usize << self.bits;
+        let code_bytes = (subspaces * usize::from(self.bits)).div_ceil(8);
+        (subspaces, ksub, code_bytes, dim / subspaces)
+    }
+
     fn encode_token(
         &self,
         vector: &[f32],
@@ -991,10 +996,7 @@ impl MultiVectorCodebook {
         residual: &mut [f32],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let subspaces = usize::from(self.subspaces);
-        let ksub = 1usize << self.bits;
-        let code_bytes = (subspaces * usize::from(self.bits)).div_ceil(8);
-        let dsub = dim / subspaces;
+        let (subspaces, ksub, code_bytes, dsub) = self.pq_layout(dim);
         let token_bytes = (if self.coarse_centroids > 0 { 4 } else { 0 })
             + code_bytes
             + if self.norms { 2 } else { 0 };
@@ -1048,10 +1050,7 @@ impl MultiVectorCodebook {
     }
 
     fn decode_token(&self, token: &[u8], dim: usize, out: &mut Vec<f32>) -> Option<()> {
-        let subspaces = usize::from(self.subspaces);
-        let ksub = 1usize << self.bits;
-        let code_bytes = (subspaces * usize::from(self.bits)).div_ceil(8);
-        let dsub = dim / subspaces;
+        let (subspaces, ksub, code_bytes, dsub) = self.pq_layout(dim);
         let coarse_at = if self.coarse_centroids > 0 { 4 } else { 0 };
         let token_bytes = coarse_at + code_bytes + if self.norms { 2 } else { 0 };
         if token.len() != token_bytes {

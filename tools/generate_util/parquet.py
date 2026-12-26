@@ -20,6 +20,23 @@ class ParquetCase(NamedTuple):
     copy_path1: str
 
 
+def write_two_column_parquet(parquet_path: str, data, pa_type) -> None:
+    """Write the shared `c1`/`c2` two-column parquet fixture."""
+    col1 = pa.array(range(len(data)), type=pa.int32())
+    col2 = pa.array(data, type=pa_type)
+    table = pa.table({"c1": col1, "c2": col2})
+    with pq.ParquetWriter(parquet_path, table.schema) as writer:
+        writer.write_table(table)
+
+
+def write_int_list(slt_file, values) -> None:
+    """Write one comma-separated integer list (no brackets)."""
+    for i, value in enumerate(values):
+        if i:
+            slt_file.write(",")
+        slt_file.write(f"{value}")
+
+
 def prepare_parquet_case(
     generate_if_exists: bool,
     copy_dir: str,
@@ -79,22 +96,14 @@ def generate_nested_parquet(
             tensor.append([int(np.random.uniform(min_x, max_x)) for _ in range(dim)])
         data.append(tensor)
 
-    col1 = pa.array(range(row_n), type=pa.int32())
-    col2 = pa.array(data, type=pa.list_(pa.list_(pa.int32(), dim)))
-    table = pa.table({"c1": col1, "c2": col2})
-
-    with pq.ParquetWriter(parquet_path, table.schema) as writer:
-        writer.write_table(table)
+    write_two_column_parquet(parquet_path, data, pa.list_(pa.list_(pa.int32(), dim)))
 
     def write_rows(slt_file):
         for row_id in range(row_n):
             slt_file.write(f"{row_id} [")
             for i in range(len(data[row_id])):
                 slt_file.write("[")
-                for j in range(dim):
-                    slt_file.write(f"{data[row_id][i][j]}")
-                    if j != dim - 1:
-                        slt_file.write(",")
+                write_int_list(slt_file, data[row_id][i])
                 slt_file.write("]")
                 if i != len(data[row_id]) - 1:
                     slt_file.write(",")

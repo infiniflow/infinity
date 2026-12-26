@@ -231,6 +231,16 @@ impl Parser {
         Ok(opts)
     }
 
+    fn option_scalar_value(&mut self) -> String {
+        match self.advance() {
+            Token::Ident(v) | Token::QuotedIdent(v) => v,
+            Token::Int(i) => i.to_string(),
+            Token::Float(f) => f.to_string(),
+            Token::Str(v) => v,
+            _ => String::new(),
+        }
+    }
+
     fn option_value(&mut self) -> String {
         match self.peek().clone() {
             Token::RParen | Token::Comma => String::new(),
@@ -242,13 +252,7 @@ impl Parser {
                     _ => String::new(),
                 }
             }
-            _ => match self.advance() {
-                Token::Ident(v) | Token::QuotedIdent(v) => v,
-                Token::Int(i) => i.to_string(),
-                Token::Float(f) => f.to_string(),
-                Token::Str(v) => v,
-                _ => String::new(),
-            },
+            _ => self.option_scalar_value(),
         }
     }
 
@@ -705,13 +709,7 @@ impl Parser {
             if self.peek() == &Token::Op("=".into()) {
                 self.advance();
             }
-            let v = match self.advance() {
-                Token::Ident(v) | Token::QuotedIdent(v) => v,
-                Token::Int(i) => i.to_string(),
-                Token::Float(f) => f.to_string(),
-                Token::Str(v) => v,
-                _ => String::new(),
-            };
+            let v = self.option_scalar_value();
             opts.push((k.to_ascii_uppercase(), v));
             if self.peek() == &Token::Comma {
                 self.advance();
@@ -774,20 +772,7 @@ impl Parser {
     }
 
     fn skip_paren_group(&mut self) {
-        let mut depth = 0i32;
-        loop {
-            match self.advance() {
-                Token::LParen => depth += 1,
-                Token::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                Token::Eof | Token::Semicolon => break,
-                _ => {}
-            }
-        }
+        self.skip_balanced_parens();
     }
 
     /// The `"DROP"` arm of [`Self::statement`].
@@ -3591,16 +3576,7 @@ fn aggregate_arg_exprs(args: &[String], arg_exprs: &[Option<ExprAst>]) -> Vec<Ex
 }
 
 fn agg_func(name: &str) -> Option<AggFunc> {
-    Some(match name {
-        "COUNT" => AggFunc::Count,
-        "SUM" => AggFunc::Sum,
-        "AVG" => AggFunc::Avg,
-        "MIN" => AggFunc::Min,
-        "MAX" => AggFunc::Max,
-        "FIRST" => AggFunc::First,
-        "LAST" => AggFunc::Last,
-        _ => return None,
-    })
+    AggFunc::from_name(name)
 }
 
 /// Renders a float the way Infinity does inside vectors (shortest, no trailing zeros).

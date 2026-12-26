@@ -47,3 +47,15 @@ def write_ok(slt_file, sql: str) -> None:
 
 def write_query(slt_file, query: str, expected: str) -> None:
     slt_file.write(f"\nquery I\n{query}----\n{expected}\n")
+
+
+def write_csv_import_query(slt_file, table_name: str, copy_path: str) -> None:
+    """Write the standard CSV COPY + query preamble for a two-int table."""
+    write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
+    write_ok(slt_file, f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
+    slt_file.write("query I\n")
+    slt_file.write(
+        f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+    )
+    slt_file.write("----\n")
+    slt_file.write("\n")

@@ -321,9 +321,10 @@ pub unsafe extern "C" fn inf_embedded_addr(handle: *const InfEmbedded) -> *const
 /// [`inf_embedded_addr`]'s value must **not** be passed here).
 #[no_mangle]
 pub unsafe extern "C" fn inf_embedded_free(s: *mut c_char) {
-    if !s.is_null() {
-        libc::free(s as *mut libc::c_void);
+    if s.is_null() {
+        return;
     }
+    libc::free(s as *mut libc::c_void);
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
