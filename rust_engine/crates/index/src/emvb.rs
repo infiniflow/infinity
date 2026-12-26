@@ -141,41 +141,12 @@ impl OpqRotation {
         residuals: &[&[f32]],
         iter_cnt: usize,
     ) -> Self {
-        if dims == 0
-            || subspace_num == 0
-            || k < 2
-            || !dims.is_multiple_of(subspace_num)
-            || residuals.is_empty()
-        {
+        if invalid_opq_train_args(dims, subspace_num, k, residuals) {
             return Self::identity(dims);
         }
-        // The reference trains on a random sample (`GetKMeansCentroids` caps it
-        // at `256 * k` points); a fixed stride keeps the build deterministic.
-        // The codebook only has to expose the subspace variance while `R` is
-        // being learnt — the persistent codebook is retrained at full rate on
-        // the rotated residuals afterwards — so the sample and the k-means
-        // width are also capped to bound the build cost.
-        const MAX_KMEANS_WORK: usize = 3_000_000;
-        let stride = residuals.len().div_ceil(MAX_OPQ_TRAIN_SAMPLE).max(1);
-        let sample: Vec<&[f32]> = residuals.iter().step_by(stride).copied().collect();
-        if sample.len() < 2 {
+        let Some((sample, k)) = opq_training_sample(residuals, dims, k) else {
             return Self::identity(dims);
-        }
-        let per_centroid = (sample.len() * dims).max(1);
-        let k = k
-            .min(sample.len())
-            .min((MAX_KMEANS_WORK / per_centroid).max(2))
-            .max(2);
-        let sample: Vec<Vec<f32>> = sample
-            .iter()
-            .map(|r| {
-                let mut v = r.to_vec();
-                v.resize(dims, 0.0);
-                v
-            })
-            .collect();
-
-        // step 1. R = I
+        };
         let mut rotation = Self::identity(dims);
         // `loop_short` / `loop_middle` / `loop_long` from `OPQ::Train`
         // (`(iter_cnt + 1) / 2` there is `iter_cnt.div_ceil(2)`).
@@ -195,53 +166,22 @@ impl OpqRotation {
             } else {
                 loop_long
             };
-            // transformed = X·R
-            for (dst, src) in transformed.iter_mut().zip(&sample) {
-                dst.clear();
-                dst.extend_from_slice(&mul_row(&rotation.matrix, dims, src));
-            }
-            pq.train(&transformed, train_iter);
-            for (j, x) in transformed.iter().enumerate() {
-                pq.encode(x, &mut codes[j * subspace_num..(j + 1) * subspace_num]);
-                pq.decode(
-                    &codes[j * subspace_num..(j + 1) * subspace_num],
-                    &mut decoded[j * dims..(j + 1) * dims],
-                );
-            }
-            // A = X^T · decoded, then A = U·S·V^T and R = U·V^T.
-            let mut a = vec![0.0f32; dims * dims];
-            for (src, dec) in sample.iter().zip(decoded.chunks_exact(dims)) {
-                for row in 0..dims {
-                    let xi = src[row];
-                    if xi == 0.0 {
-                        continue;
-                    }
-                    for col in 0..dims {
-                        a[row * dims + col] += xi * dec[col];
-                    }
-                }
-            }
-            let mut u = vec![0.0f32; dims * dims];
-            let mut v = vec![0.0f32; dims * dims];
-            jacobi_svd(dims, &mut a, &mut u, &mut v);
-            // R = U·V^T (either factor's sign is free, and flipping a column of
-            // both leaves `U·S·V^T` invariant, hence `U·V^T` too).
-            let mut next = vec![0.0f32; dims * dims];
-            for row in 0..dims {
-                for col in 0..dims {
-                    let mut acc = 0.0f32;
-                    for j in 0..dims {
-                        acc += u[row * dims + j] * v[col * dims + j];
-                    }
-                    next[row * dims + col] = acc;
-                }
-            }
-            rotation.matrix = next;
+            opq_train_iteration(
+                &mut rotation,
+                &sample,
+                &mut pq,
+                &mut transformed,
+                &mut codes,
+                &mut decoded,
+                dims,
+                subspace_num,
+                train_iter,
+            );
         }
         rotation
     }
 
-    /// `x·R`; a row vector times the rotation, as `matrixA_multiply_matrixB_output_to_C`
+    /// `x·R`; a row vector times the rotation    /// `x·R`; a row vector times the rotation, as `matrixA_multiply_matrixB_output_to_C`
     /// does for both `AddEmbeddings` and `GetIPDistanceTable`.
     pub fn rotate(&self, v: &[f32]) -> Vec<f32> {
         if self.matrix.len() != self.dims * self.dims {
@@ -290,6 +230,138 @@ impl OpqRotation {
             .collect();
         Some(Self { dims, matrix })
     }
+}
+
+fn invalid_opq_train_args(
+    dims: usize,
+    subspace_num: usize,
+    k: usize,
+    residuals: &[&[f32]],
+) -> bool {
+    [
+        dims == 0,
+        subspace_num == 0,
+        k < 2,
+        !dims.is_multiple_of(subspace_num),
+        residuals.is_empty(),
+    ]
+    .contains(&true)
+}
+
+fn opq_training_sample(
+    residuals: &[&[f32]],
+    dims: usize,
+    k: usize,
+) -> Option<(Vec<Vec<f32>>, usize)> {
+    // The reference trains on a random sample (`GetKMeansCentroids` caps it
+    // at `256 * k` points); a fixed stride keeps the build deterministic.
+    // The codebook only has to expose the subspace variance while `R` is
+    // being learnt — the persistent codebook is retrained at full rate on
+    // the rotated residuals afterwards — so the sample and the k-means
+    // width are also capped to bound the build cost.
+    const MAX_KMEANS_WORK: usize = 3_000_000;
+    let stride = residuals.len().div_ceil(MAX_OPQ_TRAIN_SAMPLE).max(1);
+    let sample: Vec<&[f32]> = residuals.iter().step_by(stride).copied().collect();
+    if sample.len() < 2 {
+        return None;
+    }
+    let per_centroid = (sample.len() * dims).max(1);
+    let k = k
+        .min(sample.len())
+        .min((MAX_KMEANS_WORK / per_centroid).max(2))
+        .max(2);
+    let sample: Vec<Vec<f32>> = sample
+        .iter()
+        .map(|r| {
+            let mut v = r.to_vec();
+            v.resize(dims, 0.0);
+            v
+        })
+        .collect();
+    Some((sample, k))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn opq_train_iteration(
+    rotation: &mut OpqRotation,
+    sample: &[Vec<f32>],
+    pq: &mut ResidualPqModel,
+    transformed: &mut [Vec<f32>],
+    codes: &mut [u8],
+    decoded: &mut [f32],
+    dims: usize,
+    subspace_num: usize,
+    train_iter: usize,
+) {
+    // transformed = X·R
+    for (dst, src) in transformed.iter_mut().zip(sample) {
+        dst.clear();
+        dst.extend_from_slice(&mul_row(&rotation.matrix, dims, src));
+    }
+    pq.train(transformed, train_iter);
+    for (j, x) in transformed.iter().enumerate() {
+        pq.encode(x, &mut codes[j * subspace_num..(j + 1) * subspace_num]);
+        pq.decode(
+            &codes[j * subspace_num..(j + 1) * subspace_num],
+            &mut decoded[j * dims..(j + 1) * dims],
+        );
+    }
+    // A = X^T · decoded, then A = U·S·V^T and R = U·V^T.
+    let mut a = vec![0.0f32; dims * dims];
+    accumulate_cross_covariance(sample, decoded, dims, &mut a);
+    let mut u = vec![0.0f32; dims * dims];
+    let mut v = vec![0.0f32; dims * dims];
+    jacobi_svd(dims, &mut a, &mut u, &mut v);
+    // R = U·V^T (either factor's sign is free, and flipping a column of
+    // both leaves `U·S·V^T` invariant, hence `U·V^T` too).
+    let mut next = vec![0.0f32; dims * dims];
+    multiply_uv_transpose(&u, &v, dims, &mut next);
+    rotation.matrix = next;
+}
+
+fn accumulate_cross_covariance(sample: &[Vec<f32>], decoded: &[f32], dims: usize, a: &mut [f32]) {
+    for (src, dec) in sample.iter().zip(decoded.chunks_exact(dims)) {
+        for row in 0..dims {
+            let xi = src[row];
+            if xi == 0.0 {
+                continue;
+            }
+            for col in 0..dims {
+                a[row * dims + col] += xi * dec[col];
+            }
+        }
+    }
+}
+
+fn multiply_uv_transpose(u: &[f32], v: &[f32], dims: usize, next: &mut [f32]) {
+    for row in 0..dims {
+        for col in 0..dims {
+            let mut acc = 0.0f32;
+            for j in 0..dims {
+                acc += u[row * dims + j] * v[col * dims + j];
+            }
+            next[row * dims + col] = acc;
+        }
+    }
+}
+
+fn argmax_centroid(row: &[f32]) -> usize {
+    let mut argmax = 0usize;
+    for c in 1..row.len() {
+        if row[c] > row[argmax] {
+            argmax = c;
+        }
+    }
+    argmax
+}
+
+fn sort_centroids_by_score(filtered: &mut [usize], row: &[f32]) {
+    filtered.sort_by(|&a, &b| {
+        row[b]
+            .partial_cmp(&row[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
 }
 
 /// `out = x·R` for a row vector `x`. C++: `matrixA_multiply_matrixB_output_to_C`.
@@ -652,17 +724,56 @@ impl EmvbView<'_> {
         options: EmvbSearchOptions,
         keep: &dyn Fn(usize) -> bool,
     ) -> Vec<(u32, f32)> {
-        let n_centroids = self.n_centroids();
-        let n_docs = self.doc_lens.len();
-        if top_n == 0 || n_docs == 0 || query.is_empty() || n_centroids == 0 {
+        if self.search_inputs_empty(query, top_n) {
             return Vec::new();
         }
         let dims = self.dims;
-        let nqt = query.len();
+        let n_centroids = self.n_centroids();
+        let n_docs = self.doc_lens.len();
         let doc_offsets = self.doc_offsets();
 
         // Stage 1a: `q_t · centroid_c` for every query token.
-        let mut scores: Vec<Vec<f32>> = Vec::with_capacity(nqt);
+        let scores = self.stage1_token_scores(query, dims, n_centroids);
+
+        // Stage 1b: `find_candidate_docs`.
+        let (selected, masks) = self.select_probe_centroids(&scores, n_centroids, options);
+
+        // Candidate documents: the union of the selected centroids' doc lists,
+        // minus everything `keep` rejects - the filter runs here, on the
+        // candidates, so the stages below only ever rank live documents.
+        let candidates = self.candidate_docs(&selected, n_centroids, n_docs, keep);
+
+        // Stage 2: `compute_hit_frequency`.
+        let n_doc_to_score = options.n_doc_to_score.max(top_n);
+        let scored_docs =
+            self.hit_frequency_shortlist(candidates, n_doc_to_score, &doc_offsets, &masks);
+
+        // Stage 3: `second_stage_filtering` — MaxSim over centroid scores.
+        let out_second_stage = options.out_second_stage.max(top_n);
+        let stage2 =
+            self.second_stage_scores(&scored_docs, &doc_offsets, &scores, out_second_stage);
+
+        // Stage 4: `compute_topk_documents_selected` — residual-PQ refine.
+        self.refine_scores(query, &stage2, &doc_offsets, &scores, options, top_n)
+    }
+
+    fn search_inputs_empty(&self, query: &[Vec<f32>], top_n: usize) -> bool {
+        [
+            top_n == 0,
+            self.doc_lens.is_empty(),
+            query.is_empty(),
+            self.n_centroids() == 0,
+        ]
+        .contains(&true)
+    }
+
+    fn stage1_token_scores(
+        &self,
+        query: &[Vec<f32>],
+        dims: usize,
+        n_centroids: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut scores: Vec<Vec<f32>> = Vec::with_capacity(query.len());
         for q in query {
             let mut row = vec![f32::NEG_INFINITY; n_centroids];
             if q.len() == dims {
@@ -677,8 +788,16 @@ impl EmvbView<'_> {
             }
             scores.push(row);
         }
+        scores
+    }
 
-        // Stage 1b: `find_candidate_docs`.
+    fn select_probe_centroids(
+        &self,
+        scores: &[Vec<f32>],
+        n_centroids: usize,
+        options: EmvbSearchOptions,
+    ) -> (Vec<Vec<u32>>, Vec<Vec<u64>>) {
+        let nqt = scores.len();
         let nprobe = options.centroid_nprobe.clamp(1, n_centroids);
         let words = nqt.div_ceil(64);
         let mut masks = vec![vec![0u64; words]; n_centroids];
@@ -689,21 +808,11 @@ impl EmvbView<'_> {
                 .collect();
             if filtered.is_empty() {
                 // No centroid passes the threshold: take the closest one.
-                let mut argmax = 0usize;
-                for c in 1..n_centroids {
-                    if row[c] > row[argmax] {
-                        argmax = c;
-                    }
-                }
+                let argmax = argmax_centroid(row);
                 selected.push(vec![argmax as u32]);
             } else {
                 if filtered.len() > nprobe {
-                    filtered.sort_by(|&a, &b| {
-                        row[b]
-                            .partial_cmp(&row[a])
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then(a.cmp(&b))
-                    });
+                    sort_centroids_by_score(&mut filtered, row);
                     filtered.truncate(nprobe);
                 }
                 selected.push(filtered.into_iter().map(|c| c as u32).collect());
@@ -712,14 +821,20 @@ impl EmvbView<'_> {
                 masks[c as usize][qt / 64] |= 1u64 << (qt % 64);
             }
         }
+        (selected, masks)
+    }
 
-        // Candidate documents: the union of the selected centroids' doc lists,
-        // minus everything `keep` rejects - the filter runs here, on the
-        // candidates, so the stages below only ever rank live documents.
+    fn candidate_docs(
+        &self,
+        selected: &[Vec<u32>],
+        n_centroids: usize,
+        n_docs: usize,
+        keep: &dyn Fn(usize) -> bool,
+    ) -> Vec<u32> {
         let mut seen_centroid = vec![false; n_centroids];
         let mut seen_doc = vec![false; n_docs];
         let mut candidates: Vec<u32> = Vec::new();
-        for qsel in &selected {
+        for qsel in selected {
             for &c in qsel {
                 let c = c as usize;
                 if seen_centroid[c] {
@@ -737,36 +852,38 @@ impl EmvbView<'_> {
                 }
             }
         }
+        candidates
+    }
 
-        // Stage 2: `compute_hit_frequency`.
-        let n_doc_to_score = options.n_doc_to_score.max(top_n);
-        let scored_docs: Vec<u32> = if candidates.len() <= n_doc_to_score {
-            candidates
-        } else {
-            let mut hits: Vec<(u32, u32)> = candidates
-                .iter()
-                .map(|&doc| {
-                    (
-                        self.query_token_hits(doc as usize, &doc_offsets, &masks),
-                        doc,
-                    )
-                })
-                .collect();
-            hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            hits.truncate(n_doc_to_score);
-            hits.into_iter().map(|(_, doc)| doc).collect()
-        };
+    fn hit_frequency_shortlist(
+        &self,
+        candidates: Vec<u32>,
+        n_doc_to_score: usize,
+        doc_offsets: &[u32],
+        masks: &[Vec<u64>],
+    ) -> Vec<u32> {
+        if candidates.len() <= n_doc_to_score {
+            return candidates;
+        }
+        let mut hits: Vec<(u32, u32)> = candidates
+            .iter()
+            .map(|&doc| (self.query_token_hits(doc as usize, doc_offsets, masks), doc))
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        hits.truncate(n_doc_to_score);
+        hits.into_iter().map(|(_, doc)| doc).collect()
+    }
 
-        // Stage 3: `second_stage_filtering` — MaxSim over centroid scores.
-        let out_second_stage = options.out_second_stage.max(top_n);
+    fn second_stage_scores(
+        &self,
+        scored_docs: &[u32],
+        doc_offsets: &[u32],
+        scores: &[Vec<f32>],
+        out_second_stage: usize,
+    ) -> Vec<(f32, u32)> {
         let mut stage2: Vec<(f32, u32)> = scored_docs
             .iter()
-            .map(|&doc| {
-                (
-                    self.centroid_maxsim(doc as usize, &doc_offsets, &scores),
-                    doc,
-                )
-            })
+            .map(|&doc| (self.centroid_maxsim(doc as usize, doc_offsets, scores), doc))
             .collect();
         stage2.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
@@ -774,14 +891,24 @@ impl EmvbView<'_> {
                 .then(a.1.cmp(&b.1))
         });
         stage2.truncate(out_second_stage);
+        stage2
+    }
 
-        // Stage 4: `compute_topk_documents_selected` — residual-PQ refine.
+    fn refine_scores(
+        &self,
+        query: &[Vec<f32>],
+        stage2: &[(f32, u32)],
+        doc_offsets: &[u32],
+        scores: &[Vec<f32>],
+        options: EmvbSearchOptions,
+        top_n: usize,
+    ) -> Vec<(u32, f32)> {
         let table = self.ip_table(query);
         let mut refined: Vec<(f32, u32)> = stage2
             .iter()
             .map(|&(_, doc)| {
                 (
-                    self.residual_maxsim(doc as usize, &doc_offsets, &scores, &table, options),
+                    self.residual_maxsim(doc as usize, doc_offsets, scores, &table, options),
                     doc,
                 )
             })
@@ -806,7 +933,7 @@ impl EmvbView<'_> {
             .collect()
     }
 
-    /// Number of distinct query tokens covered by the centroids of a document's
+    /// Number of distinct query tokens covered by the centroids of a document's    /// Number of distinct query tokens covered by the centroids of a document's
     /// embeddings (`compute_hit_frequency`'s `mask.count()`).
     fn query_token_hits(&self, doc: usize, offsets: &[u32], masks: &[Vec<u64>]) -> u32 {
         let len = self.doc_lens[doc] as usize;

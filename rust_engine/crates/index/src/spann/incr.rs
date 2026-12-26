@@ -871,36 +871,10 @@ impl IncIndex {
             // The root, or a leaf an earlier merge already detached.
             return Ok(());
         };
-
-        // Candidates: leaf siblings with room.
-        let mut candidates: Vec<(usize, f32, usize)> = Vec::new();
-        for child in &self.parts[parent].children {
-            if *child == key {
-                continue;
-            }
-            let Some(at) = self.find(*child) else {
-                continue;
-            };
-            let part = &self.parts[at];
-            if !part.is_leaf() {
-                continue;
-            }
-            let room = self.opts.max_partition_size.saturating_sub(part.len());
-            if room == 0 {
-                continue;
-            }
-            let d = l2_sq(&src_centroid, &part.centroid).sqrt();
-            candidates.push((at, d, room));
-        }
-        if candidates.is_empty() || candidates.iter().map(|c| c.2).sum::<usize>() < len {
-            // Every sibling is full: the next sweep tries again.
+        let Some(candidates) = self.merge_candidates(parent, key, &src_centroid, src_radius, len)
+        else {
             return Ok(());
-        }
-        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let (nearest, nearest_d, _) = candidates[0];
-        if nearest_d > src_radius + self.parts[nearest].radius {
-            return Ok(());
-        }
+        };
 
         let (vectors, ids, slacks, missed_source) = self.gather_rows(idx, source);
         if self.require_raw_source && missed_source {
@@ -922,12 +896,73 @@ impl IncIndex {
         }) else {
             return Ok(());
         };
+        let before = leaf_row_count(&self.parts);
+        let targets = self.apply_merge_plan(&plan, &candidates, &vectors, &ids, &slacks);
+        // A target leaf grew, so the bound its ancestors prune on has to grow
+        // with it (`widen_upwards`).
+        for target in targets {
+            self.widen_upwards(target);
+        }
+        for (at, _, _) in &candidates {
+            self.parts[*at].fold_pending();
+        }
+        self.detach_merged_leaf(parent, idx, key);
+        debug_assert_eq!(
+            leaf_row_count(&self.parts),
+            before,
+            "merging {key} into its siblings lost a row"
+        );
+        Ok(())
+    }
 
-        let leaf_rows = |parts: &[IncPartition]| -> usize {
-            parts.iter().filter(|p| p.is_leaf()).map(|p| p.len()).sum()
-        };
-        let before = leaf_rows(&self.parts);
+    fn merge_candidates(
+        &self,
+        parent: usize,
+        key: u64,
+        src_centroid: &[f32],
+        src_radius: f32,
+        len: usize,
+    ) -> Option<Vec<(usize, f32, usize)>> {
+        // Candidates: leaf siblings with room.
+        let mut candidates: Vec<(usize, f32, usize)> = Vec::new();
+        for child in &self.parts[parent].children {
+            if *child == key {
+                continue;
+            }
+            let Some(at) = self.find(*child) else {
+                continue;
+            };
+            let part = &self.parts[at];
+            if !part.is_leaf() {
+                continue;
+            }
+            let room = self.opts.max_partition_size.saturating_sub(part.len());
+            if room == 0 {
+                continue;
+            }
+            let d = l2_sq(src_centroid, &part.centroid).sqrt();
+            candidates.push((at, d, room));
+        }
+        if candidates.is_empty() || candidates.iter().map(|c| c.2).sum::<usize>() < len {
+            // Every sibling is full: the next sweep tries again.
+            return None;
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (nearest, nearest_d, _) = candidates[0];
+        if nearest_d > src_radius + self.parts[nearest].radius {
+            return None;
+        }
+        Some(candidates)
+    }
 
+    fn apply_merge_plan(
+        &mut self,
+        plan: &[usize],
+        candidates: &[(usize, f32, usize)],
+        vectors: &[Vec<f32>],
+        ids: &[u64],
+        slacks: &[f32],
+    ) -> Vec<u64> {
         let mut targets: Vec<u64> = Vec::new();
         for (i, slot) in plan.iter().enumerate() {
             let at = candidates[*slot].0;
@@ -946,15 +981,10 @@ impl IncIndex {
                 targets.push(target);
             }
         }
-        // A target leaf grew, so the bound its ancestors prune on has to grow
-        // with it (`widen_upwards`).
-        for target in targets {
-            self.widen_upwards(target);
-        }
-        for (at, _, _) in &candidates {
-            self.parts[*at].fold_pending();
-        }
+        targets
+    }
 
+    fn detach_merged_leaf(&mut self, parent: usize, idx: usize, key: u64) {
         // Detach the emptied leaf. The parent keeps its centroid (I1), so
         // dropping a child invalidates nothing; a parent left with one child is
         // legal (any level width is) and is collapsed by an `optimize` pass, not
@@ -968,15 +998,9 @@ impl IncIndex {
         self.dirty.remove(&key);
         self.dirty.insert(parent_key);
         self.merges += 1;
-        debug_assert_eq!(
-            leaf_rows(&self.parts),
-            before,
-            "merging {key} into its siblings lost a row"
-        );
-        Ok(())
     }
 
-    /// Merges every leaf that a delete or a split left under the limit.
+    /// Merges every leaf that a delete or a split left under the limit.    /// Merges every leaf that a delete or a split left under the limit.
     fn merge_underfull(&mut self, source: Option<RowSource<'_>>) {
         let thin: Vec<u64> = self
             .parts
@@ -1855,3 +1879,6 @@ pub fn member_bytes(encode: Encode, dim: usize) -> usize {
 #[cfg(test)]
 #[path = "incr_tests_ut.rs"]
 mod tests;
+fn leaf_row_count(parts: &[IncPartition]) -> usize {
+    parts.iter().filter(|p| p.is_leaf()).map(|p| p.len()).sum()
+}
