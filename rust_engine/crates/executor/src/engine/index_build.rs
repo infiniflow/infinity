@@ -308,6 +308,36 @@ fn secondary_chunk_coverage(
     }
 }
 
+fn secondary_row_value(
+    functional: Option<&FunctionalIndex>,
+    col_idx: usize,
+    row: &[Value],
+) -> Option<Value> {
+    let value = match functional {
+        Some(f) => functional_value(&f.func, col_idx, row)?,
+        None => row.get(col_idx)?.clone(),
+    };
+    (!matches!(value, Value::Null)).then_some(value)
+}
+
+fn ordered_secondary_key(type_upper: &str, key_kind: KeyKind, value: Option<Value>) -> Option<Key> {
+    match key_kind {
+        KeyKind::F32 | KeyKind::F64 => float_secondary_key(type_upper, &value?),
+        _ => {
+            let text = match value? {
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
+            };
+            let value = temporal_key(type_upper, &text)?;
+            Some(if key_kind == KeyKind::I32 {
+                Key::I32(value as i32)
+            } else {
+                Key::I64(value)
+            })
+        }
+    }
+}
+
 fn index_files_by_segment(
     files: Vec<(u32, u64, std::path::PathBuf)>,
 ) -> std::collections::BTreeMap<u32, Vec<(u64, std::path::PathBuf)>> {
@@ -954,7 +984,7 @@ impl Engine {
         prefixes: &HashMap<u32, Option<SecondaryChunkCoverage>>,
         function: Option<&FunctionalIndex>,
     ) {
-        let tkey = self.table_key(table);
+        let tkey = self.table_key(&table);
         let declared = {
             let tables = self.tables.lock().unwrap();
             tables
@@ -2424,21 +2454,17 @@ impl Engine {
         if slots == 0 {
             return Ok(());
         }
-        let table = build.table.as_str();
+        let table = build.table.clone();
         let index_id = build.index_id;
         let col_idx = build.col_idx;
-        let functional = &build.functional;
-        let type_upper = build.declared.as_str();
+        let functional = build.functional.clone();
+        let type_upper = build.declared.clone();
         let low_card = build.low_card;
-        let tkey = self.table_key(table);
+        let tkey = self.table_key(&table);
         // One row's indexed value: the cell itself, or `func(cell)` for a
         // functional index. A NULL has no key (`InsertInner` skips it).
         let evaluate = |row: &[Value]| -> Option<Value> {
-            let value = match functional {
-                Some(f) => functional_value(&f.func, col_idx, row)?,
-                None => row.get(col_idx)?.clone(),
-            };
-            (!matches!(value, Value::Null)).then_some(value)
+            secondary_row_value(functional.as_ref(), col_idx, row)
         };
         // `TINYINT`/`SMALLINT`/`BIGINT` are integral but do not start with
         // `INT`, and a functional index contributes its *return* type here
@@ -2448,132 +2474,53 @@ impl Engine {
         // the declared type says which branch - integer encoding or
         // `temporal_key` - builds it. Sending the integers to the temporal
         // branch is what left `tinyint` chunks empty.
-        let int_column = key_domain(type_upper) == KeyDomain::Integer;
-        let key_kind = secondary_key_kind(type_upper);
+        let int_column = key_domain(&type_upper) == KeyDomain::Integer;
+        let key_kind = secondary_key_kind(&type_upper);
         let spans =
             std::collections::BTreeMap::from([(u64::from(segment), (0, (slots - 1) as u32))]);
         let keyed: std::collections::HashSet<u64>;
         let start = (segment as usize) << 32;
         let read_ts = build.read_ts;
         let rows = crate::engine::state::with_pool_read_ts(read_ts, || {
-            self.fetch_rows_with_ids_projected_in(table, col_idx, start..start + slots as usize)
+            self.fetch_rows_with_ids_projected_in(&table, col_idx, start..start + slots as usize)
         })?;
         if low_card {
-            // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
-            // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
-            // BOOL and JSON are always low (`NewSecondaryIndexInMem`), and
-            // `WITH (cardinality='low')` asks for it on any other type.
-            let mut grouped: HashMap<u64, std::collections::BTreeMap<Vec<u8>, Vec<u32>>> =
-                HashMap::new();
-            for (seq, row) in rows {
-                let Some(value) = evaluate(&row) else {
-                    continue;
-                };
-                let text = match &value {
-                    Value::Str(s) => s.clone(),
-                    other => other.to_slt_string(),
-                };
-                // A JSON document contributes one key per flattened term; every
-                // other column contributes exactly one.
-                let raw_keys: Vec<Vec<u8>> = if key_kind == KeyKind::Bytes {
-                    storage::json_index::flatten_json_terms(&text)
-                        .into_iter()
-                        .map(String::into_bytes)
-                        .collect()
-                } else {
-                    value_to_key(type_upper, &value)
-                };
-                for raw in raw_keys {
-                    grouped
-                        .entry((seq as u64) >> 32)
-                        .or_default()
-                        .entry(raw)
-                        .or_default()
-                        .push((seq as u64 & 0xffff_ffff) as u32);
-                }
-            }
-            keyed = grouped.keys().copied().collect();
-            let (readers, meta, written) =
-                self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
-            if !keyed.is_empty() && !written {
-                return Err(Error::Storage(format!(
-                    "index {index_id} could not publish segment {segment}"
-                )));
-            }
-            build.low.extend(readers);
-            build.meta.extend(meta);
+            keyed = self.build_secondary_low_segment(
+                build,
+                &table,
+                index_id,
+                segment,
+                &type_upper,
+                key_kind,
+                rows,
+                &spans,
+                &evaluate,
+            )?;
         } else if int_column {
-            let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-            for (seq, row) in rows {
-                let Some(Value::Int(v)) = evaluate(&row) else {
-                    continue;
-                };
-                let ordered = integer_secondary_key(type_upper, v);
-                push_by_segment(&mut by_segment, seq as u64, ordered);
-            }
-            keyed = by_segment.keys().copied().collect();
-            build.disk.extend(
-                self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans),
+            keyed = self.build_secondary_int_segment(
+                build,
+                &table,
+                index_id,
+                &type_upper,
+                key_kind,
+                rows,
+                &spans,
+                &evaluate,
             );
         } else if key_kind != KeyKind::U64 {
-            // FLOAT/DOUBLE keep the raw value ordered, like the reference's
-            // `KeepOrderedSelf` (`secondary_index_data.cppm:38`): a 4-byte f32
-            // or an 8-byte f64, compared as a float. DATE/TIME and
-            // DATETIME/TIMESTAMP are the `ConvertToOrderedI32`/`I64` kinds: the
-            // ordered day (or day+second) count, also raw.
-            let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-            for (seq, row) in rows {
-                let key = match key_kind {
-                    KeyKind::F32 | KeyKind::F64 => {
-                        match evaluate(&row).and_then(|v| float_secondary_key(type_upper, &v)) {
-                            Some(key) => key,
-                            None => continue,
-                        }
-                    }
-                    _ => {
-                        let text = match evaluate(&row) {
-                            Some(Value::Str(s)) => s,
-                            Some(other) => other.to_slt_string(),
-                            None => continue,
-                        };
-                        let Some(value) = temporal_key(type_upper, &text) else {
-                            continue;
-                        };
-                        if key_kind == KeyKind::I32 {
-                            Key::I32(value as i32)
-                        } else {
-                            Key::I64(value)
-                        }
-                    }
-                };
-                push_by_segment(&mut by_segment, seq as u64, key);
-            }
-            keyed = by_segment.keys().copied().collect();
-            build.disk.extend(
-                self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans),
+            keyed = self.build_secondary_ordered_segment(
+                build,
+                &table,
+                index_id,
+                &type_upper,
+                key_kind,
+                rows,
+                &spans,
+                &evaluate,
             );
         } else {
-            // VARCHAR (and JSON) keys are hashed to u64, exactly like the
-            // reference's `std::hash<std::string_view>` (`ConvertToOrderedKeyValue`).
-            let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-            for (seq, row) in rows {
-                let Some(value) = evaluate(&row) else {
-                    continue;
-                };
-                let ordered = storage::secondary_segment::hash_varchar(&value.to_slt_string());
-                by_segment
-                    .entry((seq as u64) >> 32)
-                    .or_default()
-                    .push((Key::U64(ordered), (seq as u64 & 0xffff_ffff) as u32));
-            }
-            keyed = by_segment.keys().copied().collect();
-            build.disk.extend(self.write_secondary_pgm_chunks(
-                table,
-                index_id,
-                KeyKind::U64,
-                by_segment,
-                &spans,
-            ));
+            keyed = self
+                .build_secondary_hashed_segment(build, &table, index_id, rows, &spans, &evaluate);
         }
         if !low_card && !keyed.is_empty() {
             if let Some((base, reader)) =
@@ -2604,6 +2551,157 @@ impl Engine {
         // holds every row the write hook saw while the chunks above were being
         // written, and replacing it here would drop exactly those rows.
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_secondary_low_segment(
+        &self,
+        build: &mut SecondaryBuild,
+        table: &str,
+        index_id: u64,
+        segment: u32,
+        type_upper: &str,
+        key_kind: KeyKind,
+        rows: Vec<(usize, Vec<Value>)>,
+        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
+        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+    ) -> Result<std::collections::HashSet<u64>> {
+        // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
+        // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
+        // BOOL and JSON are always low (`NewSecondaryIndexInMem`), and
+        // `WITH (cardinality='low')` asks for it on any other type.
+        let mut grouped: HashMap<u64, std::collections::BTreeMap<Vec<u8>, Vec<u32>>> =
+            HashMap::new();
+        for (seq, row) in rows {
+            let Some(value) = evaluate(&row) else {
+                continue;
+            };
+            let text = match &value {
+                Value::Str(s) => s.clone(),
+                other => other.to_slt_string(),
+            };
+            // A JSON document contributes one key per flattened term; every
+            // other column contributes exactly one.
+            let raw_keys: Vec<Vec<u8>> = if key_kind == KeyKind::Bytes {
+                storage::json_index::flatten_json_terms(&text)
+                    .into_iter()
+                    .map(String::into_bytes)
+                    .collect()
+            } else {
+                value_to_key(type_upper, &value)
+            };
+            for raw in raw_keys {
+                grouped
+                    .entry((seq as u64) >> 32)
+                    .or_default()
+                    .entry(raw)
+                    .or_default()
+                    .push((seq as u64 & 0xffff_ffff) as u32);
+            }
+        }
+        let keyed: std::collections::HashSet<u64> = grouped.keys().copied().collect();
+        let (readers, meta, written) =
+            self.write_secondary_low_chunks(table, index_id, key_kind, grouped, spans);
+        if !keyed.is_empty() && !written {
+            return Err(Error::Storage(format!(
+                "index {index_id} could not publish segment {segment}"
+            )));
+        }
+        build.low.extend(readers);
+        build.meta.extend(meta);
+        Ok(keyed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_secondary_int_segment(
+        &self,
+        build: &mut SecondaryBuild,
+        table: &str,
+        index_id: u64,
+        type_upper: &str,
+        key_kind: KeyKind,
+        rows: Vec<(usize, Vec<Value>)>,
+        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
+        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+    ) -> std::collections::HashSet<u64> {
+        let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
+        for (seq, row) in rows {
+            let Some(Value::Int(v)) = evaluate(&row) else {
+                continue;
+            };
+            let ordered = integer_secondary_key(type_upper, v);
+            push_by_segment(&mut by_segment, seq as u64, ordered);
+        }
+        let keyed: std::collections::HashSet<u64> = by_segment.keys().copied().collect();
+        build
+            .disk
+            .extend(self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, spans));
+        keyed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_secondary_ordered_segment(
+        &self,
+        build: &mut SecondaryBuild,
+        table: &str,
+        index_id: u64,
+        type_upper: &str,
+        key_kind: KeyKind,
+        rows: Vec<(usize, Vec<Value>)>,
+        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
+        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+    ) -> std::collections::HashSet<u64> {
+        // FLOAT/DOUBLE keep the raw value ordered, like the reference's
+        // `KeepOrderedSelf` (`secondary_index_data.cppm:38`): a 4-byte f32
+        // or an 8-byte f64, compared as a float. DATE/TIME and
+        // DATETIME/TIMESTAMP are the `ConvertToOrderedI32`/`I64` kinds: the
+        // ordered day (or day+second) count, also raw.
+        let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
+        for (seq, row) in rows {
+            let Some(key) = ordered_secondary_key(type_upper, key_kind, evaluate(&row)) else {
+                continue;
+            };
+            push_by_segment(&mut by_segment, seq as u64, key);
+        }
+        let keyed: std::collections::HashSet<u64> = by_segment.keys().copied().collect();
+        build
+            .disk
+            .extend(self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, spans));
+        keyed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_secondary_hashed_segment(
+        &self,
+        build: &mut SecondaryBuild,
+        table: &str,
+        index_id: u64,
+        rows: Vec<(usize, Vec<Value>)>,
+        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
+        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+    ) -> std::collections::HashSet<u64> {
+        // VARCHAR (and JSON) keys are hashed to u64, exactly like the
+        // reference's `std::hash<std::string_view>` (`ConvertToOrderedKeyValue`).
+        let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
+        for (seq, row) in rows {
+            let Some(value) = evaluate(&row) else {
+                continue;
+            };
+            let ordered = storage::secondary_segment::hash_varchar(&value.to_slt_string());
+            by_segment
+                .entry((seq as u64) >> 32)
+                .or_default()
+                .push((Key::U64(ordered), (seq as u64 & 0xffff_ffff) as u32));
+        }
+        let keyed: std::collections::HashSet<u64> = by_segment.keys().copied().collect();
+        build.disk.extend(self.write_secondary_pgm_chunks(
+            table,
+            index_id,
+            KeyKind::U64,
+            by_segment,
+            spans,
+        ));
+        keyed
     }
 
     /// Loads the newest spann chunk of every live segment of `index`.
