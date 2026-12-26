@@ -113,7 +113,19 @@ pub fn decode_parameters(
 pub(super) fn decode_text(data_type: Type, bytes: &[u8]) -> Result<Value, BindError> {
     let value = pg_string(bytes).ok_or(BindError::InvalidText)?;
     let token = value.trim();
-    let decoded = match data_type {
+    let scalar = decode_text_bool_int(data_type, token)
+        .or_else(|| decode_text_float(data_type, token))
+        .or_else(|| decode_text_string(data_type, token, value))
+        .or_else(|| decode_text_char(data_type, bytes));
+    match scalar {
+        Some(decoded) => decoded.ok_or(BindError::InvalidText),
+        None if data_type.array_element().is_some() => decode_array_text(data_type, value),
+        None => Err(BindError::Unsupported(data_type)),
+    }
+}
+
+fn decode_text_bool_int(data_type: Type, token: &str) -> Option<Option<Value>> {
+    Some(match data_type {
         Type::Bool => parser::postgres::parse_boolean(token).map(Value::Bool),
         Type::Int2 => token
             .parse::<i16>()
@@ -129,11 +141,23 @@ pub(super) fn decode_text(data_type: Type, bytes: &[u8]) -> Result<Value, BindEr
             .ok()
             .map(|value| Value::Int(value.into())),
         Type::Tid => super::TupleId::parse(token).map(|value| Value::Int(value.packed())),
+        _ => return None,
+    })
+}
+
+fn decode_text_float(data_type: Type, token: &str) -> Option<Option<Value>> {
+    Some(match data_type {
         Type::Float4 => token
             .parse::<f32>()
             .ok()
             .map(|value| Value::Float(value.into())),
         Type::Float8 => token.parse::<f64>().ok().map(Value::Float),
+        _ => return None,
+    })
+}
+
+fn decode_text_string(data_type: Type, token: &str, value: &str) -> Option<Option<Value>> {
+    Some(match data_type {
         Type::Text | Type::Varchar | Type::Regclass => Some(Value::Str(value.to_owned())),
         Type::Name => Some(Value::Str(pg_name(value))),
         Type::Inet => parse_inet(token).map(|(addr, bits)| Value::Str(inet_text(addr, bits))),
@@ -141,30 +165,61 @@ pub(super) fn decode_text(data_type: Type, bytes: &[u8]) -> Result<Value, BindEr
         Type::Date | Type::Time | Type::Timestamp | Type::TimestampTz => {
             super::temporal::canonical_text(data_type, token).map(Value::Str)
         }
-        Type::Char if bytes.len() <= 1 => {
-            Some(Value::Int(bytes.first().copied().unwrap_or(0).into()))
-        }
-        Type::Char => value
-            .strip_prefix('\\')
-            .filter(|octal| {
-                octal.len() == 3 && octal.bytes().all(|digit| (b'0'..=b'7').contains(&digit))
-            })
-            .and_then(|octal| u8::from_str_radix(octal, 8).ok())
-            .map(|byte| Value::Int(i64::from(byte))),
-        _ if data_type.array_element().is_some() => return decode_array_text(data_type, value),
-        _ => return Err(BindError::Unsupported(data_type)),
-    };
-    decoded.ok_or(BindError::InvalidText)
+        _ => return None,
+    })
+}
+
+fn decode_text_char(data_type: Type, bytes: &[u8]) -> Option<Option<Value>> {
+    if data_type != Type::Char {
+        return None;
+    }
+    let value = pg_string(bytes)?;
+    if bytes.len() <= 1 {
+        return Some(Some(Value::Int(bytes.first().copied().unwrap_or(0).into())));
+    }
+    let decoded = value
+        .strip_prefix('\\')
+        .filter(|octal| {
+            octal.len() == 3 && octal.bytes().all(|digit| (b'0'..=b'7').contains(&digit))
+        })
+        .and_then(|octal| u8::from_str_radix(octal, 8).ok())
+        .map(|byte| Value::Int(i64::from(byte)));
+    Some(decoded)
 }
 
 fn decode_binary(data_type: Type, bytes: &[u8]) -> Result<Value, BindError> {
-    let value = match data_type {
+    if let Some(value) = decode_binary_bool_char(data_type, bytes)? {
+        return Ok(value);
+    }
+    if let Some(value) = decode_binary_int(data_type, bytes)? {
+        return Ok(value);
+    }
+    if let Some(value) = decode_binary_float(data_type, bytes)? {
+        return Ok(value);
+    }
+    if let Some(value) = decode_binary_text(data_type, bytes)? {
+        return Ok(value);
+    }
+    if data_type.array_element().is_some() {
+        return decode_array_binary(data_type, bytes);
+    }
+    Err(BindError::Unsupported(data_type))
+}
+
+fn decode_binary_bool_char(data_type: Type, bytes: &[u8]) -> Result<Option<Value>, BindError> {
+    Ok(Some(match data_type {
         Type::Bool => match bytes {
             [0] => Value::Bool(false),
             [1] => Value::Bool(true),
             _ => return Err(BindError::InvalidBinary),
         },
         Type::Char => Value::Int(u8::from_be_bytes(exact(bytes)?).into()),
+        _ => return Ok(None),
+    }))
+}
+
+fn decode_binary_int(data_type: Type, bytes: &[u8]) -> Result<Option<Value>, BindError> {
+    Ok(Some(match data_type {
         Type::Int2 => Value::Int(i16::from_be_bytes(exact(bytes)?).into()),
         Type::Int4 => Value::Int(i32::from_be_bytes(exact(bytes)?).into()),
         Type::Int8 => Value::Int(i64::from_be_bytes(exact(bytes)?)),
@@ -172,8 +227,20 @@ fn decode_binary(data_type: Type, bytes: &[u8]) -> Result<Value, BindError> {
             Value::Int(u32::from_be_bytes(exact(bytes)?).into())
         }
         Type::Tid => Value::Int(super::TupleId::from_binary(exact(bytes)?).packed()),
+        _ => return Ok(None),
+    }))
+}
+
+fn decode_binary_float(data_type: Type, bytes: &[u8]) -> Result<Option<Value>, BindError> {
+    Ok(Some(match data_type {
         Type::Float4 => Value::Float(f32::from_be_bytes(exact(bytes)?).into()),
         Type::Float8 => Value::Float(f64::from_be_bytes(exact(bytes)?)),
+        _ => return Ok(None),
+    }))
+}
+
+fn decode_binary_text(data_type: Type, bytes: &[u8]) -> Result<Option<Value>, BindError> {
+    Ok(Some(match data_type {
         Type::Text | Type::Varchar => {
             Value::Str(pg_string(bytes).ok_or(BindError::InvalidBinary)?.to_owned())
         }
@@ -184,22 +251,18 @@ fn decode_binary(data_type: Type, bytes: &[u8]) -> Result<Value, BindError> {
         Type::Date | Type::Time | Type::Timestamp | Type::TimestampTz => Value::Str(
             super::temporal::from_binary(data_type, bytes).ok_or(BindError::InvalidBinary)?,
         ),
-        Type::Inet => {
-            let (bits, addr) = match bytes {
-                [2, bits, 0, 4, addr @ ..] if *bits <= 32 => {
-                    (*bits, IpAddr::from(exact::<4>(addr)?))
-                }
-                [3, bits, 0, 16, addr @ ..] if *bits <= 128 => {
-                    (*bits, IpAddr::from(exact::<16>(addr)?))
-                }
-                _ => return Err(BindError::InvalidBinary),
-            };
-            Value::Str(inet_text(addr, bits))
-        }
-        _ if data_type.array_element().is_some() => return decode_array_binary(data_type, bytes),
-        _ => return Err(BindError::Unsupported(data_type)),
+        Type::Inet => Value::Str(decode_binary_inet(bytes)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn decode_binary_inet(bytes: &[u8]) -> Result<String, BindError> {
+    let (bits, addr) = match bytes {
+        [2, bits, 0, 4, addr @ ..] if *bits <= 32 => (*bits, IpAddr::from(exact::<4>(addr)?)),
+        [3, bits, 0, 16, addr @ ..] if *bits <= 128 => (*bits, IpAddr::from(exact::<16>(addr)?)),
+        _ => return Err(BindError::InvalidBinary),
     };
-    Ok(value)
+    Ok(inet_text(addr, bits))
 }
 
 fn decode_array_text(data_type: Type, value: &str) -> Result<Value, BindError> {
@@ -227,44 +290,71 @@ fn decode_array_binary(data_type: Type, mut bytes: &[u8]) -> Result<Value, BindE
     let element = data_type
         .array_element()
         .ok_or(BindError::Unsupported(data_type))?;
-    let dims = take_i32(&mut bytes)?;
-    let flags = take_i32(&mut bytes)?;
-    let oid = take_i32(&mut bytes)? as u32;
+    let (dims, flags, oid) = take_array_header(&mut bytes)?;
     if !(0..=1).contains(&dims) || !(0..=1).contains(&flags) || oid != element.oid() {
         return Err(BindError::InvalidBinary);
     }
     let vector = data_type == Type::Int2Vector;
     let mut array = ArrayText::new(data_type);
     if dims == 0 {
-        return if vector || !bytes.is_empty() {
-            Err(BindError::InvalidBinary)
-        } else {
-            array.finish(1).map(Value::Str)
-        };
+        return empty_array_result(vector, bytes, array);
     }
-    let length = usize::try_from(take_i32(&mut bytes)?).map_err(|_| BindError::InvalidBinary)?;
-    let lower = take_i32(&mut bytes)?;
-    if length > bytes.len() / 4 || (vector && (lower != 0 || flags != 0)) {
-        return Err(BindError::InvalidBinary);
-    }
+    let (length, lower) = take_array_dimension(&mut bytes, vector, flags)?;
     for _ in 0..length {
-        let width = take_i32(&mut bytes)?;
-        if width == -1 && flags == 1 {
-            array.push(None)?;
-        } else {
-            let width = usize::try_from(width).map_err(|_| BindError::InvalidBinary)?;
-            let (cell, rest) = bytes
-                .split_at_checked(width)
-                .ok_or(BindError::InvalidBinary)?;
-            bytes = rest;
-            let scalar = decode_binary(element, cell)?.into_slt_string();
-            array.push(Some(&scalar))?;
-        }
+        push_array_element(&mut bytes, element, flags, &mut array)?;
     }
     if !bytes.is_empty() {
         return Err(BindError::InvalidBinary);
     }
     array.finish(lower).map(Value::Str)
+}
+
+fn take_array_header(bytes: &mut &[u8]) -> Result<(i32, i32, u32), BindError> {
+    let dims = take_i32(bytes)?;
+    let flags = take_i32(bytes)?;
+    let oid = take_i32(bytes)? as u32;
+    Ok((dims, flags, oid))
+}
+
+fn empty_array_result(vector: bool, bytes: &[u8], array: ArrayText) -> Result<Value, BindError> {
+    if vector || !bytes.is_empty() {
+        return Err(BindError::InvalidBinary);
+    }
+    array.finish(1).map(Value::Str)
+}
+
+fn take_array_dimension(
+    bytes: &mut &[u8],
+    vector: bool,
+    flags: i32,
+) -> Result<(usize, i32), BindError> {
+    let length = usize::try_from(take_i32(bytes)?).map_err(|_| BindError::InvalidBinary)?;
+    let lower = take_i32(bytes)?;
+    if length > bytes.len() / 4 || (vector && (lower != 0 || flags != 0)) {
+        return Err(BindError::InvalidBinary);
+    }
+    Ok((length, lower))
+}
+
+fn push_array_element(
+    bytes: &mut &[u8],
+    element: Type,
+    flags: i32,
+    array: &mut ArrayText,
+) -> Result<(), BindError> {
+    let width = take_i32(bytes)?;
+    if width == -1 && flags == 1 {
+        array.push(None)?;
+        return Ok(());
+    }
+    let width = usize::try_from(width).map_err(|_| BindError::InvalidBinary)?;
+    let (cell, rest) = bytes
+        .split_at_checked(width)
+        .ok_or(BindError::InvalidBinary)?;
+    *bytes = rest;
+    let scalar = decode_binary(element, cell)?.into_slt_string();
+    array.push(Some(&scalar))?;
+    Ok(())
 }
 
 fn take_i32(bytes: &mut &[u8]) -> Result<i32, BindError> {
