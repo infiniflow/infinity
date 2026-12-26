@@ -554,36 +554,43 @@ pub(crate) fn port_logical_type(type_text: &str) -> Option<::common::LogicalType
         expression::json::Json::Int(v) => *v,
         _ => return None,
     };
-    Some(match code {
-        0 => LT::Boolean,
-        1 => LT::TinyInt,
-        2 => LT::SmallInt,
-        3 => LT::Integer,
-        4 => LT::BigInt,
-        6 => LT::Decimal,
-        7 => LT::Float,
-        8 => LT::Double,
-        9 => LT::Varchar,
-        10 => LT::Date,
-        11 => LT::Time,
-        12 => LT::DateTime,
-        13 => LT::Timestamp,
+    const CODES: &[(i64, LT)] = &[
+        (0, LT::Boolean),
+        (1, LT::TinyInt),
+        (2, LT::SmallInt),
+        (3, LT::Integer),
+        (4, LT::BigInt),
+        (6, LT::Decimal),
+        (7, LT::Float),
+        (8, LT::Double),
+        (9, LT::Varchar),
+        (10, LT::Date),
+        (11, LT::Time),
+        (12, LT::DateTime),
+        (13, LT::Timestamp),
         // The port's block model has no half-precision column: the declared
         // type still reaches the WAL encoder, which packs the value to `f16`.
-        32 | 33 => LT::Float,
-        35 => LT::Json,
-        23 => {
-            let dim = match expression::json::extract(&doc, ".type_info.dimension")? {
-                expression::json::Json::Int(v) => *v as u32,
-                _ => 0,
-            };
-            LT::Embedding(dim)
-        }
-        _ => return None,
-    })
+        (32, LT::Float),
+        (33, LT::Float),
+        (35, LT::Json),
+    ];
+    if let Some(ty) = CODES
+        .iter()
+        .find_map(|(candidate, ty)| (*candidate == code).then_some(*ty))
+    {
+        return Some(ty);
+    }
+    if code != 23 {
+        return None;
+    }
+    let dim = match expression::json::extract(&doc, ".type_info.dimension")? {
+        expression::json::Json::Int(v) => *v as u32,
+        _ => 0,
+    };
+    Some(LT::Embedding(dim))
 }
 
-/// `SPARSE`: `(index, value)` pairs, sorted by index (the reference's default
+/// `SPARSE`: `(index, value)` pairs, sorted by index/// `SPARSE`: `(index, value)` pairs, sorted by index (the reference's default
 /// `kSort` store type), indices then values in the heap.
 pub(crate) fn collect_nullable_cells<R>(
     cells: &[&Literal],
@@ -649,53 +656,105 @@ pub(crate) fn unsupported_column_type(type_text: &str) -> Option<String> {
 
 /// The `DataType::ToString()` of a rejected column type (`None` when accepted).
 pub(crate) fn unsupported_column_display(type_text: &str) -> Option<String> {
+    const SUPPORTED: &[&str] = &[
+        "BOOL",
+        "BOOLEAN",
+        "TINYINT",
+        "INT8",
+        "SMALLINT",
+        "INT16",
+        "INT",
+        "INTEGER",
+        "INT32",
+        "BIGINT",
+        "INT64",
+        "FLOAT",
+        "REAL",
+        "FLOAT32",
+        "DOUBLE",
+        "FLOAT64",
+        "FLOAT16",
+        "BFLOAT16",
+        "VARCHAR",
+        "TEXT",
+        "STRING",
+        "DATE",
+        "TIME",
+        "DATETIME",
+        "TIMESTAMP",
+        "JSON",
+        "EMBEDDING",
+        "VECTOR",
+        "TENSOR",
+        "TENSORARRAY",
+        "MULTIVECTOR",
+        "SPARSE",
+    ];
     let up = type_text.trim().to_ascii_uppercase();
     let base = up.split('(').next().unwrap_or("").trim();
-    match base {
-        "BOOL" | "BOOLEAN" | "TINYINT" | "INT8" | "SMALLINT" | "INT16" | "INT" | "INTEGER"
-        | "INT32" | "BIGINT" | "INT64" | "FLOAT" | "REAL" | "FLOAT32" | "DOUBLE" | "FLOAT64"
-        | "FLOAT16" | "BFLOAT16" | "VARCHAR" | "TEXT" | "STRING" | "DATE" | "TIME" | "DATETIME"
-        | "TIMESTAMP" | "JSON" | "EMBEDDING" | "VECTOR" | "TENSOR" | "TENSORARRAY"
-        | "MULTIVECTOR" | "SPARSE" => None,
-        "ARRAY" => {
-            // The element type is the inner text (`ARRAY(INT)`); the SDK's
-            // spelling is `array,int`.
-            let inner = match up.split_once('(') {
-                Some((_, rest)) => rest.trim_end_matches(')').to_string(),
-                None => up.split_once(',').map(|(_, rest)| rest.to_string())?,
-            };
-            let element = unsupported_column_display(&inner)?;
-            let message = format!("Not supported data type: {element}");
-            Some(format!(
-                "Array({element}), error in element type: {message}"
-            ))
+    if SUPPORTED.contains(&base) {
+        return None;
+    }
+    if base == "ARRAY" {
+        return unsupported_array_display(&up);
+    }
+    if base == "DECIMAL" {
+        return Some(unsupported_decimal_display(&up));
+    }
+    Some(named_unsupported_type(base))
+}
+
+fn unsupported_array_display(up: &str) -> Option<String> {
+    // The element type is the inner text (`ARRAY(INT)`); the SDK's
+    // spelling is `array,int`.
+    let inner = match up.split_once('(') {
+        Some((_, rest)) => rest.trim_end_matches(')').to_string(),
+        None => up.split_once(',').map(|(_, rest)| rest.to_string())?,
+    };
+    let element = unsupported_column_display(&inner)?;
+    let message = format!("Not supported data type: {element}");
+    Some(format!(
+        "Array({element}), error in element type: {message}"
+    ))
+}
+
+fn unsupported_decimal_display(up: &str) -> String {
+    // `Decimal(decimal(<precision>, <scale>))`: `DecimalInfo::ToString`
+    // spells the parameters lower-case with a space after the comma.
+    match up.split_once('(') {
+        Some((_, rest)) => {
+            let inner = rest.trim_end_matches(')');
+            let mut parts = inner.split(',').map(|p| p.trim());
+            let precision: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+            let scale: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+            format!("Decimal(decimal({precision}, {scale}))")
         }
-        // `Decimal(decimal(<precision>, <scale>))`: `DecimalInfo::ToString`
-        // spells the parameters lower-case with a space after the comma.
-        "DECIMAL" => match up.split_once('(') {
-            Some((_, rest)) => {
-                let inner = rest.trim_end_matches(')');
-                let mut parts = inner.split(',').map(|p| p.trim());
-                let precision: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-                let scale: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-                Some(format!("Decimal(decimal({precision}, {scale}))"))
-            }
-            None => Some("Decimal".to_string()),
-        },
-        "HUGEINT" | "INT128" => Some("HugeInt".to_string()),
-        "UUID" => Some("UUID".to_string()),
-        "INTERVAL" => Some("Interval".to_string()),
-        "TUPLE" => Some("Tuple".to_string()),
-        "POINT" => Some("Point".to_string()),
-        "LINE" => Some("Line".to_string()),
-        "LINESEG" | "LINE_SEGMENT" => Some("LineSegment".to_string()),
-        "BOX" => Some("Box".to_string()),
-        "CIRCLE" => Some("Circle".to_string()),
-        other => Some(other.to_string()),
+        None => "Decimal".to_string(),
     }
 }
 
-/// Whether a predicate is a single `col = constant` (either order).
+fn named_unsupported_type(base: &str) -> String {
+    const NAMES: &[(&str, &str)] = &[
+        ("HUGEINT", "HugeInt"),
+        ("INT128", "HugeInt"),
+        ("UUID", "UUID"),
+        ("INTERVAL", "Interval"),
+        ("TUPLE", "Tuple"),
+        ("POINT", "Point"),
+        ("LINE", "Line"),
+        ("LINESEG", "LineSegment"),
+        ("LINE_SEGMENT", "LineSegment"),
+        ("BOX", "Box"),
+        ("CIRCLE", "Circle"),
+    ];
+    NAMES
+        .iter()
+        .find_map(|(candidate, name)| (*candidate == base).then_some(*name))
+        .unwrap_or(base)
+        .to_string()
+}
+
+/// Whether a predicate is a single `col = constant` (either order)./// Whether a predicate is a single `col = constant` (either order).
 ///
 /// The reader filters rows while it builds them, which pays off only when most
 /// of them will be rejected; this is the shape that says so.
@@ -721,96 +780,130 @@ pub(crate) fn describe_type(type_text: &str) -> String {
         return format!("Array({})", describe_type(inner));
     }
     if up.starts_with("SPARSE(") {
-        let inner = t[t.find('(').unwrap() + 1..].trim_end_matches(')');
-        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-        let raw = parts
-            .first()
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        // Integer element names are printed with their width suffix.
-        let elem = match raw.as_str() {
-            "int" | "integer" => "int32",
-            "tinyint" => "int8",
-            "smallint" => "int16",
-            "bigint" => "int64",
-            _ => raw.as_str(),
-        };
-        // The canonical spelling is `SPARSE(<elem>,<index>,<bound>)`; the
-        // two-field `SPARSE(<elem>,<bound>)` leaves the index to be derived
-        // from the bound (the reference's `SparseInfo::GetIndexType`).
-        let (index_text, bound_text): (Option<&str>, &str) = if parts.len() >= 3 {
-            (parts.get(1).copied(), parts.get(2).copied().unwrap_or("0"))
-        } else {
-            (None, parts.get(1).copied().unwrap_or("0"))
-        };
-        let bound: u64 = bound_text.parse().unwrap_or(0);
-        let idx = match index_text {
-            Some(name) => match name.to_ascii_lowercase().as_str() {
-                "int8" | "tinyint" | "uint8" => "int8",
-                "int16" | "smallint" => "int16",
-                "int" | "integer" | "int32" => "int32",
-                "int64" | "bigint" => "int64",
-                _ => "int8",
-            },
-            // No declared index: the reference derives the width from the bound.
-            None => {
-                if bound <= 127 {
-                    "int8"
-                } else if bound <= 32767 {
-                    "int16"
-                } else if bound <= 2_147_483_647 {
-                    "int32"
-                } else {
-                    "int64"
-                }
-            }
-        };
-        return format!("Sparse({elem},{idx},{bound})");
-    }
-    if up.starts_with("EMBEDDING(") {
-        let (elem, dim) = parameterized_type_parts(t);
-        return format!("Embedding({elem},{dim})");
+        return describe_sparse_type(t);
     }
     // Parameterised vector-ish types print their element type and dimension, so
     // callers can recover both from `SHOW TABLE … COLUMNS`.
-    for (kw, name) in [
+    if let Some(text) = describe_parameterized_type(&up, t) {
+        return text;
+    }
+    let base = up.split('(').next().unwrap_or(&up);
+    simple_type_name(base)
+}
+
+fn describe_sparse_type(t: &str) -> String {
+    let inner = t[t.find('(').unwrap() + 1..].trim_end_matches(')');
+    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    let raw = parts
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let elem = sparse_element_name(&raw);
+    let (index_text, bound_text): (Option<&str>, &str) = if parts.len() >= 3 {
+        (parts.get(1).copied(), parts.get(2).copied().unwrap_or("0"))
+    } else {
+        (None, parts.get(1).copied().unwrap_or("0"))
+    };
+    let bound: u64 = bound_text.parse().unwrap_or(0);
+    let idx = match index_text {
+        Some(name) => declared_sparse_index(name),
+        // No declared index: the reference derives the width from the bound.
+        None => derived_sparse_index(bound),
+    };
+    format!("Sparse({elem},{idx},{bound})")
+}
+
+fn sparse_element_name(raw: &str) -> &str {
+    const NAMES: &[(&str, &str)] = &[
+        ("int", "int32"),
+        ("integer", "int32"),
+        ("tinyint", "int8"),
+        ("smallint", "int16"),
+        ("bigint", "int64"),
+    ];
+    NAMES
+        .iter()
+        .find_map(|(candidate, name)| (*candidate == raw).then_some(*name))
+        .unwrap_or(raw)
+}
+
+fn declared_sparse_index(name: &str) -> &'static str {
+    const NAMES: &[(&str, &str)] = &[
+        ("int8", "int8"),
+        ("tinyint", "int8"),
+        ("uint8", "int8"),
+        ("int16", "int16"),
+        ("smallint", "int16"),
+        ("int", "int32"),
+        ("integer", "int32"),
+        ("int32", "int32"),
+        ("int64", "int64"),
+        ("bigint", "int64"),
+    ];
+    let lower = name.to_ascii_lowercase();
+    NAMES
+        .iter()
+        .find_map(|(candidate, index_name)| (*candidate == lower).then_some(*index_name))
+        .unwrap_or("int8")
+}
+
+fn derived_sparse_index(bound: u64) -> &'static str {
+    match bound {
+        0..=127 => "int8",
+        128..=32767 => "int16",
+        32768..=2_147_483_647 => "int32",
+        _ => "int64",
+    }
+}
+
+fn describe_parameterized_type(up: &str, t: &str) -> Option<String> {
+    const KINDS: &[(&str, &str)] = &[
+        ("EMBEDDING(", "Embedding"),
         ("TENSORARRAY(", "TensorArray"),
         ("MULTIVECTOR(", "MultiVector"),
         ("TENSOR(", "Tensor"),
-    ] {
-        if up.starts_with(kw) {
-            let (elem, dim) = parameterized_type_parts(t);
-            return format!("{name}({elem},{dim})");
-        }
+    ];
+    let (_, name) = KINDS.iter().find(|(kw, _)| up.starts_with(kw))?;
+    let (elem, dim) = parameterized_type_parts(t);
+    Some(format!("{name}({elem},{dim})"))
+}
+
+fn simple_type_name(base: &str) -> String {
+    const NAMES: &[(&str, &str)] = &[
+        ("BOOL", "Boolean"),
+        ("BOOLEAN", "Boolean"),
+        ("TINYINT", "TinyInt"),
+        ("SMALLINT", "SmallInt"),
+        ("INT", "Integer"),
+        ("INTEGER", "Integer"),
+        ("BIGINT", "BigInt"),
+        ("HUGEINT", "HugeInt"),
+        ("DECIMAL", "Decimal"),
+        ("FLOAT", "Float"),
+        ("DOUBLE", "Double"),
+        ("FLOAT16", "Float16"),
+        ("BFLOAT16", "BFloat16"),
+        ("VARCHAR", "Varchar"),
+        ("TEXT", "Varchar"),
+        ("STRING", "Varchar"),
+        ("DATE", "Date"),
+        ("TIME", "Time"),
+        ("DATETIME", "DateTime"),
+        ("TIMESTAMP", "Timestamp"),
+        ("INTERVAL", "Interval"),
+        ("JSON", "Json"),
+    ];
+    if let Some(name) = NAMES
+        .iter()
+        .find_map(|(candidate, name)| (*candidate == base).then_some(*name))
+    {
+        return name.to_string();
     }
-    let base = up.split('(').next().unwrap_or(&up);
-    match base {
-        "BOOL" | "BOOLEAN" => "Boolean".to_string(),
-        "TINYINT" => "TinyInt".to_string(),
-        "SMALLINT" => "SmallInt".to_string(),
-        "INT" | "INTEGER" => "Integer".to_string(),
-        "BIGINT" => "BigInt".to_string(),
-        "HUGEINT" => "HugeInt".to_string(),
-        "DECIMAL" => "Decimal".to_string(),
-        "FLOAT" => "Float".to_string(),
-        "DOUBLE" => "Double".to_string(),
-        "FLOAT16" => "Float16".to_string(),
-        "BFLOAT16" => "BFloat16".to_string(),
-        "VARCHAR" | "TEXT" | "STRING" => "Varchar".to_string(),
-        "DATE" => "Date".to_string(),
-        "TIME" => "Time".to_string(),
-        "DATETIME" => "DateTime".to_string(),
-        "TIMESTAMP" => "Timestamp".to_string(),
-        "INTERVAL" => "Interval".to_string(),
-        "JSON" => "Json".to_string(),
-        _ => {
-            let mut c = base.to_ascii_lowercase();
-            if let Some(f) = c.get_mut(0..1) {
-                f.make_ascii_uppercase();
-            }
-            c
-        }
+    let mut c = base.to_ascii_lowercase();
+    if let Some(f) = c.get_mut(0..1) {
+        f.make_ascii_uppercase();
     }
+    c
 }
 
 pub(crate) fn is_boolean_expr(e: &ExprAst) -> bool {
