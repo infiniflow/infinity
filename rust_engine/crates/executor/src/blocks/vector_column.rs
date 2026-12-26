@@ -66,6 +66,14 @@ pub(crate) struct VectorColumn {
     blocks: Vec<SourceBlock>,
 }
 
+struct VectorColumnShape {
+    dim: usize,
+    element: i32,
+    layout: storage::definition::format::ColumnLayout,
+    row_bytes: usize,
+    column_id: u64,
+}
+
 struct SourceBlock {
     mapped: std::sync::Arc<MappedBlock>,
     column_id: u64,
@@ -248,20 +256,7 @@ impl Engine {
         if rows == Rows::Sealed && buffered_rows > 0 {
             return None;
         }
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)
-            .ok()
-            .flatten()?;
-        let type_text = meta.types.get(column)?;
-        let (dim, element) = embedding_shape(type_text)?;
-        let layout = layout_of(type_text, column_type_of(type_text)?)?;
-        let row_bytes = match layout {
-            storage::definition::format::ColumnLayout::Fixed(width) => width,
-            _ => return None,
-        };
-        let column_id = *meta.ids.get(column)?;
+        let shape = self.vector_column_shape(&table, column)?;
         let read_ts = crate::read_ts();
         let root = self.blocks_root();
         let mut ids: Vec<u64> = Vec::new();
@@ -280,10 +275,7 @@ impl Engine {
                 &table,
                 &root,
                 id,
-                column_id,
-                layout,
-                row_bytes,
-                element,
+                &shape,
                 rows,
                 read_ts,
                 &mut ids,
@@ -297,7 +289,7 @@ impl Engine {
             self.collect_buffered_vectors(
                 &table,
                 column,
-                dim,
+                shape.dim,
                 segments,
                 &mut seen,
                 &mut ids,
@@ -309,10 +301,34 @@ impl Engine {
         }
         Some(VectorColumn {
             ids,
-            dim,
+            dim: shape.dim,
             sealed,
             buffered,
             blocks,
+        })
+    }
+
+    fn vector_column_shape(&self, table: &str, column: usize) -> Option<VectorColumnShape> {
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(table)
+            .ok()
+            .flatten()?;
+        let type_text = meta.types.get(column)?;
+        let (dim, element) = embedding_shape(type_text)?;
+        let layout = layout_of(type_text, column_type_of(type_text)?)?;
+        let row_bytes = match layout {
+            storage::definition::format::ColumnLayout::Fixed(width) => width,
+            _ => return None,
+        };
+        let column_id = *meta.ids.get(column)?;
+        Some(VectorColumnShape {
+            dim,
+            element,
+            layout,
+            row_bytes,
+            column_id,
         })
     }
 
@@ -325,10 +341,7 @@ impl Engine {
         table: &str,
         root: &PathBuf,
         id: BlockId,
-        column_id: u64,
-        layout: storage::definition::format::ColumnLayout,
-        row_bytes: usize,
-        element: i32,
+        shape: &VectorColumnShape,
         rows: Rows,
         read_ts: u64,
         ids: &mut Vec<u64>,
@@ -346,25 +359,28 @@ impl Engine {
         if ids.len() == first {
             return Some(());
         }
-        let (body, _outline) = mapped.as_ref().column(column_id)?;
-        let (data, _nulls) =
-            storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
+        let (body, _outline) = mapped.as_ref().column(shape.column_id)?;
+        let (data, _nulls) = storage::definition::format::split_body_refs(
+            body,
+            DEFAULT_BLOCK_CAPACITY,
+            shape.layout,
+        );
         // A cell is widened on demand now, so this is where a body that does
         // not hold every slot it contributes is refused: the block-wide copy
         // used to catch it row by row, at the price of holding the whole
         // block's vectors for the rest of the build.
         let last = (ids[ids.len() - 1] - base) as usize;
-        if row_bytes == 0 || data.len() < (last + 1).saturating_mul(row_bytes) {
+        if shape.row_bytes == 0 || data.len() < (last + 1).saturating_mul(shape.row_bytes) {
             return None;
         }
         blocks.push(SourceBlock {
             mapped,
-            column_id,
-            layout,
+            column_id: shape.column_id,
+            layout: shape.layout,
             first,
             base,
-            element,
-            row_bytes,
+            element: shape.element,
+            row_bytes: shape.row_bytes,
         });
         Some(())
     }

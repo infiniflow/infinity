@@ -467,6 +467,13 @@ impl Builder<'_> {
                 ExprAst::Cmp(Box::new(self.expr(a)?), *op, Box::new(self.expr(b)?))
             }
             ExprAst::Not(a) => ExprAst::Not(Box::new(self.expr(a)?)),
+            ExprAst::And(..) | ExprAst::Or(..) => self.boolean_expr(expr)?,
+            other => other.clone(),
+        })
+    }
+
+    fn boolean_expr(&mut self, expr: &ExprAst) -> Result<ExprAst> {
+        Ok(match expr {
             ExprAst::And(a, b) => ExprAst::And(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
             ExprAst::Or(a, b) => ExprAst::Or(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
             // An aggregate keeps its own node, so its DISTINCT flag and
@@ -520,25 +527,55 @@ impl Builder<'_> {
 
     fn plain_pred(&mut self, pred: &Predicate) -> Result<Predicate> {
         Ok(match pred {
-            Predicate::Cmp(a, op, b) => Predicate::Cmp(self.expr(a)?, *op, self.expr(b)?),
+            Predicate::Cmp(a, op, b) => self.pred_cmp(a, *op, b)?,
             Predicate::IsTrue(expr) => Predicate::IsTrue(self.expr(expr)?),
-            Predicate::IsNull(expr, negated) => Predicate::IsNull(self.expr(expr)?, *negated),
+            Predicate::IsNull(expr, negated) => self.pred_is_null(expr, *negated)?,
             Predicate::Like(a, pattern, escape, negated) => {
-                Predicate::Like(self.expr(a)?, self.expr(pattern)?, *escape, *negated)
+                self.pred_like(a, pattern, *escape, *negated)?
             }
-            Predicate::In(a, values, negated) => Predicate::In(
-                self.expr(a)?,
-                values
-                    .iter()
-                    .map(|value| self.expr(value))
-                    .collect::<Result<Vec<_>>>()?,
-                *negated,
-            ),
-            Predicate::Bool(a, op, b) => {
-                Predicate::Bool(Box::new(self.pred(a)?), *op, Box::new(self.pred(b)?))
-            }
+            Predicate::In(a, values, negated) => self.pred_in(a, values, *negated)?,
+            Predicate::Bool(a, op, b) => self.pred_bool(a, *op, b)?,
             Predicate::Not(a) => Predicate::Not(Box::new(self.pred(a)?)),
         })
+    }
+
+    fn pred_cmp(&mut self, a: &ExprAst, op: CmpOp, b: &ExprAst) -> Result<Predicate> {
+        Ok(Predicate::Cmp(self.expr(a)?, op, self.expr(b)?))
+    }
+
+    fn pred_is_null(&mut self, expr: &ExprAst, negated: bool) -> Result<Predicate> {
+        Ok(Predicate::IsNull(self.expr(expr)?, negated))
+    }
+
+    fn pred_like(
+        &mut self,
+        a: &ExprAst,
+        pattern: &ExprAst,
+        escape: Option<char>,
+        negated: bool,
+    ) -> Result<Predicate> {
+        Ok(Predicate::Like(
+            self.expr(a)?,
+            self.expr(pattern)?,
+            escape,
+            negated,
+        ))
+    }
+
+    fn pred_in(&mut self, a: &ExprAst, values: &[ExprAst], negated: bool) -> Result<Predicate> {
+        let values = values
+            .iter()
+            .map(|value| self.expr(value))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Predicate::In(self.expr(a)?, values, negated))
+    }
+
+    fn pred_bool(&mut self, a: &Predicate, op: parser::BoolOp, b: &Predicate) -> Result<Predicate> {
+        Ok(Predicate::Bool(
+            Box::new(self.pred(a)?),
+            op,
+            Box::new(self.pred(b)?),
+        ))
     }
 }
 

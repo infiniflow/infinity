@@ -53,24 +53,7 @@ pub(crate) fn options_from(opts: &[(String, String)]) -> Result<Options> {
     for (key, value) in opts {
         let key_upper = key.trim().to_ascii_uppercase();
         let value = value.trim().trim_matches('\'').trim_matches('"');
-        match key_upper.as_str() {
-            "METRIC" => out.metric = parse_metric(value)?,
-            "MAX_PARTITION_SIZE" => out.max_partition_size = parse_usize(key, value)?,
-            "MIN_PARTITION_SIZE" => out.min_partition_size = parse_usize(key, value)?,
-            "FILL_FACTOR" => out.fill_factor = parse_fill_factor(value)?,
-            "ENCODE" => out.encode = parse_encode(value)?,
-            "NUM_CENTROIDS" => out.root_fanout = parse_usize(key, value)?,
-            "KMEANS_ITERATIONS" => out.kmeans_iterations = parse_usize(key, value)?,
-            "SEED" => out.seed = parse_seed(value)?,
-            "BEAM" => out.base_beam = parse_usize(key, value)?,
-            "MIN_ROWS" => out.min_rows = parse_usize(key, value)?,
-            "ADAPTIVE_BEAM" => out.adaptive_beam = parse_adaptive_beam(value)?,
-            other => {
-                return Err(Error::Invalid(format!(
-                    "invalid index parameter: unsupported SPANN option '{other}'"
-                )))
-            }
-        }
+        apply_option(&mut out, &key_upper, key, value)?;
     }
     // A caller that only names `max_partition_size` must not trip over the
     // default `min_partition_size` (32): the floor cannot exceed the ceiling.
@@ -79,6 +62,91 @@ pub(crate) fn options_from(opts: &[(String, String)]) -> Result<Options> {
     }
     out.validate().map_err(|e| Error::Invalid(e.to_string()))?;
     Ok(out)
+}
+
+type OptionSetter = fn(&mut Options, &str, &str) -> Result<()>;
+
+fn apply_option(out: &mut Options, key_upper: &str, key: &str, value: &str) -> Result<()> {
+    let setter = option_setter(key_upper).ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid index parameter: unsupported SPANN option '{key_upper}'"
+        ))
+    })?;
+    setter(out, key, value)
+}
+
+fn option_setter(key_upper: &str) -> Option<OptionSetter> {
+    let setters: &[(&str, OptionSetter)] = &[
+        ("METRIC", set_metric),
+        ("MAX_PARTITION_SIZE", set_max_partition_size),
+        ("MIN_PARTITION_SIZE", set_min_partition_size),
+        ("FILL_FACTOR", set_fill_factor),
+        ("ENCODE", set_encode),
+        ("NUM_CENTROIDS", set_num_centroids),
+        ("KMEANS_ITERATIONS", set_kmeans_iterations),
+        ("SEED", set_seed),
+        ("BEAM", set_beam),
+        ("MIN_ROWS", set_min_rows),
+        ("ADAPTIVE_BEAM", set_adaptive_beam),
+    ];
+    setters
+        .iter()
+        .find_map(|(name, setter)| (*name == key_upper).then_some(*setter))
+}
+
+fn set_metric(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.metric = parse_metric(value)?;
+    Ok(())
+}
+
+fn set_max_partition_size(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.max_partition_size = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_min_partition_size(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.min_partition_size = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_fill_factor(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.fill_factor = parse_fill_factor(value)?;
+    Ok(())
+}
+
+fn set_encode(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.encode = parse_encode(value)?;
+    Ok(())
+}
+
+fn set_num_centroids(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.root_fanout = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_kmeans_iterations(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.kmeans_iterations = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_seed(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.seed = parse_seed(value)?;
+    Ok(())
+}
+
+fn set_beam(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.base_beam = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_min_rows(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.min_rows = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_adaptive_beam(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.adaptive_beam = parse_adaptive_beam(value)?;
+    Ok(())
 }
 
 fn parse_metric(value: &str) -> Result<Metric> {

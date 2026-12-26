@@ -70,8 +70,6 @@ fn evaluate_mask(
         Expr::Like(value, pattern, escape, negated) if allow_literal_like => {
             literal_like_mask(value, pattern, *escape, *negated, batch, column)
         }
-        Expr::And(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, and_mask),
-        Expr::Or(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, or_mask),
         Expr::Not(a) => Some(not_mask(&evaluate_mask(
             a,
             batch,
@@ -83,6 +81,19 @@ fn evaluate_mask(
         // A bare boolean column: `WHERE flag` (NULL is "not true", not false).
         Expr::Column(pos) => batch.data[column(*pos)?].bool_mask(),
         Expr::Literal(Value::Bool(value)) => Some(vec![Some(*value); batch.row_count]),
+        other => evaluate_logical_mask(other, batch, column, allow_literal_like),
+    }
+}
+
+fn evaluate_logical_mask(
+    expr: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+    allow_literal_like: bool,
+) -> Option<Vec<Option<bool>>> {
+    match expr {
+        Expr::And(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, and_mask),
+        Expr::Or(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, or_mask),
         _ => None,
     }
 }
