@@ -1269,19 +1269,12 @@ impl PhysicalKnnScan<'_> {
             if !keep(row) {
                 continue;
             }
-            if let Some(cands) = &self.vector_candidates {
-                if !cands.contains(seq) {
-                    continue;
-                }
+            if !self.candidate_allowed(seq) {
+                continue;
             }
             // Sparse: score with the BMP block-max index (the reference's
             // `bmp_alg.cppm:SearchKnn`) instead of a per-row dot product.
-            let bmp_dot = if self.is_sparse && !self.is_bit_sparse {
-                bmp_scores.get(seq).copied()
-            } else {
-                None
-            };
-            if let Some(dot) = bmp_dot {
+            if let Some(dot) = self.bmp_score(seq, bmp_scores) {
                 scored.push((*seq, dot, -dot));
                 continue;
             }
@@ -1291,126 +1284,17 @@ impl PhysicalKnnScan<'_> {
             // A stored embedding cell arrives as raw bytes now; sparse and
             // tensor cells remain text, and dense bytes are decoded straight
             // to elements below without a decimal round trip.
-            let v = match cell {
-                Value::Str(v) => v.as_str(),
-                Value::Embedding { .. } if !self.is_tensor && !self.is_sparse => "",
-                _ => continue,
+            let Some(v) = self.row_cell_text(cell) else {
+                continue;
             };
-            if self.is_tensor {
-                if let Some(score) = mv_scores.get(seq) {
-                    scored.push((*seq, *score, -*score));
-                    continue;
-                }
-                let qtext = format!("[{}]", self.query_items.join(","));
-                let qtext = match crate::type_dim(self.column_type) {
-                    Some(d) => crate::reshape_tensor(&qtext, d),
-                    None => qtext,
-                };
-                let q = crate::parse_tensor_leaves(&qtext);
-                // The column's declared element type and the query's declared
-                // element type both drive the rounding precision.
-                let col_elem = crate::tensor_elem_type(self.column_type);
-                let qry_elem = match self.query_elem_type {
-                    None => crate::ElemType::Float32,
-                    Some(s) => crate::elem_type_named(s).ok_or_else(|| {
-                        crate::Error::Invalid(format!("invalid tensor data type '{s}'"))
-                    })?,
-                };
-                let score = crate::tensor_score(
-                    &q,
-                    v,
-                    col_elem,
-                    qry_elem,
-                    self.column_type.starts_with("TENSORARRAY"),
-                );
-                scored.push((*seq, score, -score));
+            let entry = if self.is_tensor {
+                self.tensor_row_score(seq, v, mv_scores)?
             } else if self.is_sparse {
-                // A `bit` sparse vector holds bare indices; its inner product
-                // is the number of shared positions.
-                let dot = if self.is_bit_sparse {
-                    let qidx: Vec<i64> = self
-                        .query_items
-                        .iter()
-                        .filter_map(|x| x.trim().parse::<i64>().ok())
-                        .collect();
-                    let ridx: Vec<i64> = v
-                        .trim()
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
-                        .filter_map(|x| x.trim().parse::<i64>().ok())
-                        .collect();
-                    qidx.iter().filter(|i| ridx.contains(i)).count() as f64
-                } else {
-                    let (qv, rv) = (
-                        crate::parse_sparse(self.query_items),
-                        crate::parse_sparse_str(v),
-                    );
-                    crate::sparse_dot(&qv, &rv)
-                };
-                scored.push((*seq, dot, -dot));
+                self.sparse_row_score(v)
             } else {
-                // A `bit` embedding column stores a bit string, so both the
-                // query and the stored value are read as 0/1 positions; the
-                // query side was decoded once before the loop.
-                let bit_col = crate::is_bit_type(self.column_type);
-                let Some(qv) = dense_query.as_deref() else {
-                    continue;
-                };
-                if qv.is_empty() {
-                    continue;
-                }
-                // a MULTIVECTOR holds several vectors; the row scores by the
-                // best-matching sub-vector
-                let multivector = self.column_type.starts_with("MULTIVECTOR");
-                if multivector {
-                    // MAXSIM: split both sides into `dim`-sized rows and sum,
-                    // over the query rows, the best similarity to a stored row.
-                    let dim = crate::type_dim(self.column_type).unwrap_or(qv.len()).max(1);
-                    // A bit multivector stores one bit string per row.
-                    let doc_rows =
-                        if crate::tensor_elem_type(self.column_type) == crate::ElemType::Bit {
-                            crate::parse_bit_leaves(v)
-                        } else {
-                            crate::parse_tensor_leaves(v)
-                        };
-                    if doc_rows.is_empty() || doc_rows.iter().all(|r| r.is_empty()) {
-                        continue;
-                    }
-                    let qrows: Vec<&[f64]> = qv.chunks(dim).collect();
-                    let (mut total, mut total_dist) = (0.0f64, 0.0f64);
-                    for qr in qrows {
-                        let mut best: Option<(f64, f64)> = None;
-                        for dr in &doc_rows {
-                            if dr.len() != qr.len() {
-                                continue;
-                            }
-                            let (sim, dist) = crate::vector_score(qr, dr, self.metric);
-                            if best.map(|(b, _)| sim > b).unwrap_or(true) {
-                                best = Some((sim, dist));
-                            }
-                        }
-                        if let Some((sim, dist)) = best {
-                            total += sim;
-                            total_dist += dist;
-                        }
-                    }
-                    // MAXSIM distance is the sum of the best per-row
-                    // distances; the similarity is its `1/(1+d)` form.
-                    scored.push((*seq, total, total_dist));
-                    continue;
-                }
-                let rv: Vec<f64> = if let Some(raw) = crate::blocks::embedding_value_f64(cell) {
-                    raw
-                } else if bit_col {
-                    crate::parse_bit_leaves(v).into_iter().flatten().collect()
-                } else {
-                    crate::parse_vec_str(v)
-                };
-                if rv.len() != qv.len() {
-                    continue;
-                }
-                let (sim, dist) = crate::vector_score(qv, &rv, self.metric);
+                self.dense_row_score(cell, v, dense_query.as_deref())
+            };
+            if let Some((sim, dist)) = entry {
                 scored.push((*seq, sim, dist));
             }
         }
@@ -1421,7 +1305,157 @@ impl PhysicalKnnScan<'_> {
         })
     }
 
-    /// C++ `MergeKnn`/result-handler finish: rank in the scan's direction,
+    fn candidate_allowed(&self, seq: &usize) -> bool {
+        self.vector_candidates
+            .as_ref()
+            .is_none_or(|cands| cands.contains(seq))
+    }
+
+    fn bmp_score(&self, seq: &usize, bmp_scores: &HashMap<usize, f64>) -> Option<f64> {
+        if self.is_sparse && !self.is_bit_sparse {
+            bmp_scores.get(seq).copied()
+        } else {
+            None
+        }
+    }
+
+    fn row_cell_text<'a>(&self, cell: &'a Value) -> Option<&'a str> {
+        match cell {
+            Value::Str(v) => Some(v.as_str()),
+            Value::Embedding { .. } if !self.is_tensor && !self.is_sparse => Some(""),
+            _ => None,
+        }
+    }
+
+    fn tensor_row_score(
+        &self,
+        seq: &usize,
+        v: &str,
+        mv_scores: &HashMap<usize, f64>,
+    ) -> crate::Result<Option<(f64, f64)>> {
+        if let Some(score) = mv_scores.get(seq) {
+            return Ok(Some((*score, -*score)));
+        }
+        let qtext = format!("[{}]", self.query_items.join(","));
+        let qtext = match crate::type_dim(self.column_type) {
+            Some(d) => crate::reshape_tensor(&qtext, d),
+            None => qtext,
+        };
+        let q = crate::parse_tensor_leaves(&qtext);
+        // The column's declared element type and the query's declared
+        // element type both drive the rounding precision.
+        let col_elem = crate::tensor_elem_type(self.column_type);
+        let qry_elem = match self.query_elem_type {
+            None => crate::ElemType::Float32,
+            Some(s) => crate::elem_type_named(s)
+                .ok_or_else(|| crate::Error::Invalid(format!("invalid tensor data type '{s}'")))?,
+        };
+        let score = crate::tensor_score(
+            &q,
+            v,
+            col_elem,
+            qry_elem,
+            self.column_type.starts_with("TENSORARRAY"),
+        );
+        Ok(Some((score, -score)))
+    }
+
+    fn sparse_row_score(&self, v: &str) -> Option<(f64, f64)> {
+        // A `bit` sparse vector holds bare indices; its inner product
+        // is the number of shared positions.
+        let dot = if self.is_bit_sparse {
+            let qidx: Vec<i64> = self
+                .query_items
+                .iter()
+                .filter_map(|x| x.trim().parse::<i64>().ok())
+                .collect();
+            let ridx: Vec<i64> = v
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split(',')
+                .filter_map(|x| x.trim().parse::<i64>().ok())
+                .collect();
+            qidx.iter().filter(|i| ridx.contains(i)).count() as f64
+        } else {
+            let (qv, rv) = (
+                crate::parse_sparse(self.query_items),
+                crate::parse_sparse_str(v),
+            );
+            crate::sparse_dot(&qv, &rv)
+        };
+        Some((dot, -dot))
+    }
+
+    fn dense_row_score(
+        &self,
+        cell: &Value,
+        v: &str,
+        dense_query: Option<&[f64]>,
+    ) -> Option<(f64, f64)> {
+        // A `bit` embedding column stores a bit string, so both the
+        // query and the stored value are read as 0/1 positions; the
+        // query side was decoded once before the loop.
+        let bit_col = crate::is_bit_type(self.column_type);
+        let qv = dense_query?;
+        if qv.is_empty() {
+            return None;
+        }
+        // a MULTIVECTOR holds several vectors; the row scores by the
+        // best-matching sub-vector
+        if self.column_type.starts_with("MULTIVECTOR") {
+            return self.multivector_row_score(qv, v);
+        }
+        let rv: Vec<f64> = if let Some(raw) = crate::blocks::embedding_value_f64(cell) {
+            raw
+        } else if bit_col {
+            crate::parse_bit_leaves(v).into_iter().flatten().collect()
+        } else {
+            crate::parse_vec_str(v)
+        };
+        if rv.len() != qv.len() {
+            return None;
+        }
+        Some(crate::vector_score(qv, &rv, self.metric))
+    }
+
+    fn multivector_row_score(&self, qv: &[f64], v: &str) -> Option<(f64, f64)> {
+        // MAXSIM: split both sides into `dim`-sized rows and sum,
+        // over the query rows, the best similarity to a stored row.
+        let dim = crate::type_dim(self.column_type).unwrap_or(qv.len()).max(1);
+        // A bit multivector stores one bit string per row.
+        let doc_rows = if crate::tensor_elem_type(self.column_type) == crate::ElemType::Bit {
+            crate::parse_bit_leaves(v)
+        } else {
+            crate::parse_tensor_leaves(v)
+        };
+        if doc_rows.is_empty() || doc_rows.iter().all(|r| r.is_empty()) {
+            return None;
+        }
+        let qrows: Vec<&[f64]> = qv.chunks(dim).collect();
+        let (mut total, mut total_dist) = (0.0f64, 0.0f64);
+        for qr in qrows {
+            let mut best: Option<(f64, f64)> = None;
+            for dr in &doc_rows {
+                if dr.len() != qr.len() {
+                    continue;
+                }
+                let (sim, dist) = crate::vector_score(qr, dr, self.metric);
+                if best.map(|(b, _)| sim > b).unwrap_or(true) {
+                    best = Some((sim, dist));
+                }
+            }
+            if let Some((sim, dist)) = best {
+                total += sim;
+                total_dist += dist;
+            }
+        }
+        // MAXSIM distance is the sum of the best per-row
+        // distances; the similarity is its `1/(1+d)` form.
+        Some((total, total_dist))
+    }
+
+    /// C++ `MergeKnn`/result-handler finish: rank in the scan's direction,    /// C++ `MergeKnn`/result-handler finish: rank in the scan's direction,
     /// apply `threshold`, keep `topn`.
     ///
     /// `select_nth_unstable_by` rather than a full sort: the exact scan scores
