@@ -475,6 +475,7 @@ def parse_single_sparse_bytes(column_data_type: ttypes.DataType, column_vector, 
 
     if element_type == ttypes.ElementType.ElementBFloat16:
         values = bf16_bytes_to_float32_list(column_vector[offset : offset + nnz * 2])
+        offset += nnz * 2
     else:
         value_spec = _EMBEDDING_UNPACK.get(element_type)
         if value_spec is None:
@@ -483,6 +484,7 @@ def parse_single_sparse_bytes(column_data_type: ttypes.DataType, column_vector, 
         values = struct.unpack(
             f"<{nnz}{fmt}", column_vector[offset : offset + nnz * size]
         )
+        offset += nnz * size
     return SparseVector(list(indices), list(values)).to_dict(), offset
 
 

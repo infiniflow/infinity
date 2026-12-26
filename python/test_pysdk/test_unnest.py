@@ -2,9 +2,9 @@ import infinity
 import pandas as pd
 import pytest
 from infinity.common import Array, ConflictType
-from infinity.infinity_http import infinity_http
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.fixture(scope="class")

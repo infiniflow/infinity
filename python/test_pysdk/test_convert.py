@@ -2,10 +2,10 @@ import infinity
 import pytest
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
-from infinity.infinity_http import infinity_http
 from infinity.remote_thrift.query_builder import InfinityThriftQueryBuilder
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.mark.usefixtures("http")

@@ -10,7 +10,7 @@ from infinity.errors import ErrorCode
 @pytest.fixture(scope="class")
 def setup_class(request, http):
     if http:
-        from infinity.infinity_http import infinity_http
+        from python.benchmark.clients.infinity_http import infinity_http
 
         request.cls.infinity_obj = infinity_http()
     else:

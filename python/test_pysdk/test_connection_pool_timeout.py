@@ -23,9 +23,10 @@ import threading
 import time
 
 import pytest
-from infinity import connection_pool as connection_pool_module
 from infinity.common import NetworkAddress
-from infinity.connection_pool import ConnectionPool
+
+from python.parallel_test import connection_pool as connection_pool_module
+from python.parallel_test.connection_pool import ConnectionPool
 
 _ADDR = NetworkAddress("127.0.0.1", 23817)
 

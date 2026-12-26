@@ -795,7 +795,9 @@ def _list_constant_expr(value):
             f64_array_value=[float(x) for x in value],
         )
     if _all_nonempty_rows(value):
-        return _tensor_constant(value)
+        constant = _tensor_constant(value)
+        if constant is not None:
+            return constant
     if _all_nonempty_tensors(value):
         return _tensor_array_constant(value)
     return None

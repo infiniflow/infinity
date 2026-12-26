@@ -6,11 +6,11 @@ from common.utils import copy_data, generate_commas_enwiki
 from infinity import index
 from infinity.common import ConflictType, InfinityException, SparseVector
 from infinity.errors import ErrorCode
-from infinity.infinity_http import infinity_http
 from polars.testing import assert_frame_equal as pl_assert_frame_equal
 from polars.testing import assert_frame_not_equal as pl_assert_frame_not_equal
 
 from common import common_index, common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.fixture(scope="class")
