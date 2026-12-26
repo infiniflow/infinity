@@ -111,6 +111,31 @@ pub(crate) enum Num {
     I(i64),
 }
 
+fn vector_run_bounds(ids: &[u64], at: usize) -> (usize, u32, u16) {
+    let seq = ids[at];
+    let segment = (seq >> 32) as u32;
+    let block_no = ((seq & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY as u64) as u16;
+    let mut end = at + 1;
+    while end < ids.len()
+        && (ids[end] >> 32) as u32 == segment
+        && ((ids[end] & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY as u64) as u16 == block_no
+    {
+        end += 1;
+    }
+    (end, segment, block_no)
+}
+
+fn mask_unwanted(values: &mut [Value], wanted_cols: Option<&[usize]>) {
+    let Some(cols) = wanted_cols else {
+        return;
+    };
+    for (i, cell) in values.iter_mut().enumerate() {
+        if !cols.contains(&i) {
+            *cell = Value::Null;
+        }
+    }
+}
+
 fn sorted_block_runs(ids: &[u64]) -> Vec<(u32, u16, Vec<usize>)> {
     let mut sorted: Vec<usize> = ids.iter().map(|id| *id as usize).collect();
     sorted.sort_unstable();
@@ -132,6 +157,100 @@ fn sorted_block_runs(ids: &[u64]) -> Vec<(u32, u16, Vec<usize>)> {
         at = end;
     }
     runs
+}
+
+struct TensorBlockScore<'a> {
+    db_id: u64,
+    table_id: u64,
+    segment: u32,
+    block_no: u16,
+    rows: Vec<(u64, usize)>,
+    col: usize,
+    dim: usize,
+    query: &'a [Vec<f32>],
+    declared: &'a str,
+    elem: i32,
+    codec: storage::definition::multivector::MultiVectorCodec,
+    codebook: Option<&'a storage::definition::multivector::MultiVectorCodebook>,
+}
+
+#[allow(clippy::type_complexity)]
+fn group_ids_by_block(ids: &[u64]) -> std::collections::BTreeMap<(u32, u16), Vec<(u64, usize)>> {
+    // The ids arrive in query order, not row order: group them so each block
+    // is mapped once. The slot is the low 32 bits of the row id modulo the
+    // block capacity (`ROW_ID = segment << 32 | block * capacity + slot`).
+    let mut by_block: std::collections::BTreeMap<(u32, u16), Vec<(u64, usize)>> =
+        Default::default();
+    for seq in ids {
+        let row = (*seq & 0xffff_ffff) as usize;
+        by_block
+            .entry(((seq >> 32) as u32, (row / DEFAULT_BLOCK_CAPACITY) as u16))
+            .or_default()
+            .push((*seq, row % DEFAULT_BLOCK_CAPACITY));
+    }
+    by_block
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tensor_slot_score(
+    slots: &[u8],
+    outline: &[u8],
+    seq: u64,
+    slot: usize,
+    version: &storage::definition::format::BlockVersionFile,
+    dead: &common::RowBitmap,
+    query: &[Vec<f32>],
+    dim: usize,
+    declared: &str,
+    elem: i32,
+    codec: storage::definition::multivector::MultiVectorCodec,
+    codebook: Option<&storage::definition::multivector::MultiVectorCodebook>,
+    scratch: &mut Vec<f32>,
+) -> Result<Option<f32>> {
+    if version.deleted.stamp(slot) != 0 || dead.contains(seq) {
+        return Ok(None);
+    }
+    let at = slot * 8;
+    let Some(bytes) = slots.get(at..at + 8) else {
+        return Ok(None);
+    };
+    let Ok(word) = <[u8; 8]>::try_from(bytes) else {
+        return Ok(None);
+    };
+    let word = u64::from_le_bytes(word);
+    let count = (word & 0xffff) as usize;
+    let offset = (word >> 16) as usize;
+    if count == 0 {
+        return Ok(None);
+    }
+    check_multivector_codebook(declared, Some(codec), count, codebook)?;
+    materialization::reserve_elements::<&[f32]>(count)?;
+    reserve_tensor_scratch(scratch, count, dim, codec, elem)?;
+    Ok(storage::definition::multivector::score_row(
+        query, outline, offset, count, dim, elem, codec, codebook, scratch,
+    ))
+}
+
+fn reserve_tensor_scratch(
+    scratch: &mut Vec<f32>,
+    count: usize,
+    dim: usize,
+    codec: storage::definition::multivector::MultiVectorCodec,
+    elem: i32,
+) -> Result<()> {
+    if codec.is_raw() && elem == 6 {
+        return Ok(());
+    }
+    let needed = count.saturating_mul(dim);
+    if needed > scratch.capacity() {
+        // `score_row` clears and reuses `scratch`, so only the
+        // capacity growth beyond the current buffer is a new
+        // allocation to charge - not every decoded row.
+        let growth = needed - scratch.capacity();
+        materialization::reserve_elements::<f32>(growth)?;
+        scratch.reserve(needed - scratch.len());
+    }
+    Ok(())
 }
 
 pub(crate) struct BlockCursor<'a> {
@@ -351,84 +470,106 @@ impl<'a> BlockCursor<'a> {
     ) -> Result<Vec<(usize, Vec<Value>)>> {
         let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(ids.len());
         for (segment, block_no, run) in sorted_block_runs(ids) {
-            // The buffer is consulted once for the whole run, not per row.
-            let live: std::collections::HashSet<usize> = run
-                .into_iter()
-                .filter(|seq| !self.dead.contains(*seq as u64))
-                .collect();
-            let mut pending = self.engine.buffered_rows_for(&self.table, &live)?;
-            let mut wanted: std::collections::HashSet<usize> = Default::default();
-            for seq in &live {
-                if let Some(mut values) = pending.remove(seq) {
-                    if let Some(cols) = wanted_cols {
-                        for (i, cell) in values.iter_mut().enumerate() {
-                            if !cols.contains(&i) {
-                                *cell = Value::Null;
-                            }
-                        }
-                    }
-                    out.push((*seq, values));
-                    continue;
-                }
-                wanted.insert(*seq);
-            }
-            if wanted.is_empty() {
-                continue;
-            }
-            if !self.visible.contains(&(segment, block_no)) {
-                *complete = false;
-                continue;
-            }
-            let id = BlockId {
-                db_id: self.engine.database_id_of(&self.table),
-                table_id: self.meta.id,
-                segment_id: segment,
-                block_id: block_no,
-            };
-            // Match the checkpoint's fold lock order: take the patch read
-            // guard before resolving the block mapping, so a fold cannot
-            // replace the mapping and remove the overlaid cells between them.
-            let read_ts = crate::read_ts();
-            let patch_handle = self.engine.patch_handle(&self.table);
-            let patch_guard = patch_handle.read().unwrap();
-            let Some(block) = self.ensure_block(id) else {
-                *complete = false;
-                continue;
-            };
-            let version = block.version();
-            // A slot the version marks deleted has no row to return.
-            wanted.retain(|seq| {
-                let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                version.deleted.stamp(slot) == 0
-            });
-            if wanted.is_empty() {
-                continue;
-            }
-            let rows = match self.decode_block_rows(
-                id,
-                version,
-                block.as_ref(),
-                &patch_guard,
-                read_ts,
-                wanted_cols,
-                Some(&wanted),
-            )? {
-                Ok(rows) => rows,
-                Err(crate::blocks::engine::DecodeFailure::Undecodable) => {
-                    crate::engine::pg_compat::materialization::check_active()?;
-                    *complete = false;
-                    continue;
-                }
-                Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),
-            };
-            if rows.len() < wanted.len() {
-                *complete = false;
-            }
-            out.extend(rows);
+            self.collect_run_rows(segment, block_no, run, wanted_cols, complete, &mut out)?;
         }
         out.sort_by_key(|(seq, _)| *seq);
         Ok(out)
     }
+
+    /// Drains the buffered rows of one block run into `out`, then hands the
+    /// rest of the run to [`Self::decode_run_rows`].
+    fn collect_run_rows(
+        &mut self,
+        segment: u32,
+        block_no: u16,
+        run: Vec<usize>,
+        wanted_cols: Option<&[usize]>,
+        complete: &mut bool,
+        out: &mut Vec<(usize, Vec<Value>)>,
+    ) -> Result<()> {
+        // The buffer is consulted once for the whole run, not per row.
+        let live: std::collections::HashSet<usize> = run
+            .into_iter()
+            .filter(|seq| !self.dead.contains(*seq as u64))
+            .collect();
+        let mut pending = self.engine.buffered_rows_for(&self.table, &live)?;
+        let mut wanted: std::collections::HashSet<usize> = Default::default();
+        for seq in &live {
+            let Some(mut values) = pending.remove(seq) else {
+                wanted.insert(*seq);
+                continue;
+            };
+            mask_unwanted(&mut values, wanted_cols);
+            out.push((*seq, values));
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        self.decode_run_rows(segment, block_no, wanted, wanted_cols, complete, out)
+    }
+
+    fn decode_run_rows(
+        &mut self,
+        segment: u32,
+        block_no: u16,
+        mut wanted: std::collections::HashSet<usize>,
+        wanted_cols: Option<&[usize]>,
+        complete: &mut bool,
+        out: &mut Vec<(usize, Vec<Value>)>,
+    ) -> Result<()> {
+        if !self.visible.contains(&(segment, block_no)) {
+            *complete = false;
+            return Ok(());
+        }
+        let id = BlockId {
+            db_id: self.engine.database_id_of(&self.table),
+            table_id: self.meta.id,
+            segment_id: segment,
+            block_id: block_no,
+        };
+        // Match the checkpoint's fold lock order: take the patch read
+        // guard before resolving the block mapping, so a fold cannot
+        // replace the mapping and remove the overlaid cells between them.
+        let read_ts = crate::read_ts();
+        let patch_handle = self.engine.patch_handle(&self.table);
+        let patch_guard = patch_handle.read().unwrap();
+        let Some(block) = self.ensure_block(id) else {
+            *complete = false;
+            return Ok(());
+        };
+        let version = block.version();
+        // A slot the version marks deleted has no row to return.
+        wanted.retain(|seq| {
+            let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
+            version.deleted.stamp(slot) == 0
+        });
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let rows = match self.decode_block_rows(
+            id,
+            version,
+            block.as_ref(),
+            &patch_guard,
+            read_ts,
+            wanted_cols,
+            Some(&wanted),
+        )? {
+            Ok(rows) => rows,
+            Err(crate::blocks::engine::DecodeFailure::Undecodable) => {
+                crate::engine::pg_compat::materialization::check_active()?;
+                *complete = false;
+                return Ok(());
+            }
+            Err(crate::blocks::engine::DecodeFailure::Codebook(error)) => return Err(error),
+        };
+        if rows.len() < wanted.len() {
+            *complete = false;
+        }
+        out.extend(rows);
+        Ok(())
+    }
+
     /// The embedding column of `ids` as `f32`, one decode per block the ids
     /// touch: [`Self::rows`] for the one caller that wants numbers rather than
     /// the row's text form (the exact rescoring of a vector query).
@@ -590,24 +731,7 @@ impl<'a> BlockCursor<'a> {
         materialization::reserve_elements::<((u32, u16), Vec<(u64, usize)>)>(ids.len())?;
         materialization::reserve_elements::<(u64, usize)>(ids.len())?;
         materialization::reserve_elements::<u64>(ids.len())?;
-        let tensor = crate::blocks::engine::TensorColumn {
-            declared: &self.meta.types,
-            storage: &self.types,
-            col,
-        };
-        // The ids arrive in query order, not row order: group them so each block
-        // is mapped once. The slot is the low 32 bits of the row id modulo the
-        // block capacity (`ROW_ID = segment << 32 | block * capacity + slot`).
-        #[allow(clippy::type_complexity)]
-        let mut by_block: std::collections::BTreeMap<(u32, u16), Vec<(u64, usize)>> =
-            Default::default();
-        for seq in ids {
-            let row = (*seq & 0xffff_ffff) as usize;
-            by_block
-                .entry(((seq >> 32) as u32, (row / DEFAULT_BLOCK_CAPACITY) as u16))
-                .or_default()
-                .push((*seq, row % DEFAULT_BLOCK_CAPACITY));
-        }
+        let by_block = group_ids_by_block(ids);
         let db_id = self.engine.database_id_of(&self.table);
         let table_id = self.meta.id;
         // The column's declared type carries its storage codec (`RAW` by
@@ -624,72 +748,26 @@ impl<'a> BlockCursor<'a> {
         let mut scratch: Vec<f32> = Vec::new();
         let mut answered: std::collections::HashSet<u64> =
             std::collections::HashSet::with_capacity(ids.len());
-        for ((segment, block_id), rows) in by_block {
-            if !self.visible.contains(&(segment, block_id)) {
-                continue;
-            }
-            let id = BlockId {
-                db_id,
-                table_id,
-                segment_id: segment,
-                block_id,
-            };
-            let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                continue;
-            };
-            let version = block.version();
-            let Some((slots, outline, _live)) =
-                self.engine
-                    .block_tensor_body(&self.meta.ids, tensor, version, block.as_ref())
-            else {
-                continue;
-            };
-            for (seq, slot) in rows {
-                if version.deleted.stamp(slot) != 0 || self.dead.contains(seq) {
-                    continue;
-                }
-                let at = slot * 8;
-                let Some(bytes) = slots.get(at..at + 8) else {
-                    continue;
-                };
-                let Ok(word) = <[u8; 8]>::try_from(bytes) else {
-                    continue;
-                };
-                let word = u64::from_le_bytes(word);
-                let count = (word & 0xffff) as usize;
-                let offset = (word >> 16) as usize;
-                if count == 0 {
-                    continue;
-                }
-                check_multivector_codebook(declared, Some(codec), count, codebook.as_deref())?;
-                materialization::reserve_elements::<&[f32]>(count)?;
-                if !codec.is_raw() || elem != 6 {
-                    let needed = count.saturating_mul(dim);
-                    if needed > scratch.capacity() {
-                        // `score_row` clears and reuses `scratch`, so only the
-                        // capacity growth beyond the current buffer is a new
-                        // allocation to charge - not every decoded row.
-                        let growth = needed - scratch.capacity();
-                        materialization::reserve_elements::<f32>(growth)?;
-                        scratch.reserve(needed - scratch.len());
-                    }
-                }
-                let Some(score) = storage::definition::multivector::score_row(
-                    query,
-                    outline,
-                    offset,
-                    count,
+        for ((segment, block_no), rows) in by_block {
+            self.tensor_block_scores(
+                TensorBlockScore {
+                    db_id,
+                    table_id,
+                    segment,
+                    block_no,
+                    rows,
+                    col,
                     dim,
+                    query,
+                    declared,
                     elem,
                     codec,
-                    codebook.as_deref(),
-                    &mut scratch,
-                ) else {
-                    continue;
-                };
-                out.push((seq, score));
-                answered.insert(seq);
-            }
+                    codebook: codebook.as_deref(),
+                },
+                &mut scratch,
+                out,
+                &mut answered,
+            )?;
         }
         // Rows a commit appended since the last checkpoint have no block bytes:
         // their cell is parsed from the text it was written as, the same value
@@ -701,26 +779,108 @@ impl<'a> BlockCursor<'a> {
             .filter(|seq| !answered.contains(seq))
             .map(|seq| seq as usize)
             .collect();
-        if !missing.is_empty() {
-            materialization::reserve_elements::<(usize, Vec<Value>)>(missing.len())?;
-            let buffered = self.engine.buffered_rows_for(&self.table, &missing)?;
-            materialization::reserve_elements::<(usize, Vec<Value>)>(buffered.len())?;
-            let mut buffered: Vec<_> = buffered.into_iter().collect();
-            buffered.sort_unstable_by_key(|(seq, _)| *seq);
-            for (row, values) in buffered {
-                let seq = row as u64;
-                if self.dead.contains(seq) {
-                    continue;
-                }
-                let Some(Value::Str(text)) = values.get(col) else {
-                    continue;
-                };
-                let Some(doc) = crate::engine::state::parse_multivector_query_doc(text, dim)?
-                else {
-                    continue;
-                };
-                out.push((seq, storage::simd::maxsim_f32(query, &doc)));
+        self.score_buffered_tensors(&missing, col, dim, query, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tensor_block_scores(
+        &self,
+        spec: TensorBlockScore<'_>,
+        scratch: &mut Vec<f32>,
+        out: &mut Vec<(u64, f32)>,
+        answered: &mut std::collections::HashSet<u64>,
+    ) -> Result<()> {
+        let TensorBlockScore {
+            db_id,
+            table_id,
+            segment,
+            block_no,
+            rows,
+            col,
+            dim,
+            query,
+            declared,
+            elem,
+            codec,
+            codebook,
+        } = spec;
+        if !self.visible.contains(&(segment, block_no)) {
+            return Ok(());
+        }
+        let id = BlockId {
+            db_id,
+            table_id,
+            segment_id: segment,
+            block_id: block_no,
+        };
+        let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
+            return Ok(());
+        };
+        let version = block.version();
+        let tensor = crate::blocks::engine::TensorColumn {
+            declared: &self.meta.types,
+            storage: &self.types,
+            col,
+        };
+        let Some((slots, outline, _live)) =
+            self.engine
+                .block_tensor_body(&self.meta.ids, tensor, version, block.as_ref())
+        else {
+            return Ok(());
+        };
+        for (seq, slot) in rows {
+            let Some(score) = tensor_slot_score(
+                slots,
+                outline,
+                seq,
+                slot,
+                version,
+                self.dead.as_ref(),
+                query,
+                dim,
+                declared,
+                elem,
+                codec,
+                codebook,
+                scratch,
+            )?
+            else {
+                continue;
+            };
+            out.push((seq, score));
+            answered.insert(seq);
+        }
+        Ok(())
+    }
+
+    fn score_buffered_tensors(
+        &self,
+        missing: &std::collections::HashSet<usize>,
+        col: usize,
+        dim: usize,
+        query: &[Vec<f32>],
+        out: &mut Vec<(u64, f32)>,
+    ) -> Result<()> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        materialization::reserve_elements::<(usize, Vec<Value>)>(missing.len())?;
+        let buffered = self.engine.buffered_rows_for(&self.table, missing)?;
+        materialization::reserve_elements::<(usize, Vec<Value>)>(buffered.len())?;
+        let mut buffered: Vec<_> = buffered.into_iter().collect();
+        buffered.sort_unstable_by_key(|(seq, _)| *seq);
+        for (row, values) in buffered {
+            let seq = row as u64;
+            if self.dead.contains(seq) {
+                continue;
             }
+            let Some(Value::Str(text)) = values.get(col) else {
+                continue;
+            };
+            let Some(doc) = crate::engine::state::parse_multivector_query_doc(text, dim)? else {
+                continue;
+            };
+            out.push((seq, storage::simd::maxsim_f32(query, &doc)));
         }
         Ok(())
     }
@@ -778,7 +938,31 @@ impl<'a> BlockCursor<'a> {
         only_rows: Option<&[u64]>,
         each: &mut VectorBlockSink<'_>,
     ) -> Result<()> {
-        let ids: Vec<u64> = match only_rows {
+        let ids = self.vector_walk_ids(only_segment, only_rows);
+        let mut buffered: Vec<u64> = Vec::new();
+        let mut at = 0usize;
+        while at < ids.len() {
+            let (end, segment, block_no) = vector_run_bounds(&ids, at);
+            let run = &ids[at..end];
+            at = end;
+            if !self.collect_block_vectors(
+                run,
+                segment,
+                block_no,
+                col,
+                dim,
+                element_type,
+                &mut buffered,
+                each,
+            )? {
+                break;
+            }
+        }
+        self.emit_buffered_vectors(&buffered, col, dim, each)
+    }
+
+    fn vector_walk_ids(&self, only_segment: Option<u32>, only_rows: Option<&[u64]>) -> Vec<u64> {
+        match only_rows {
             Some(rows) => {
                 // Sorted and deduped: the loop below groups consecutive ids that
                 // share a block, so an unsorted list would open and decode the
@@ -799,100 +983,108 @@ impl<'a> BlockCursor<'a> {
                 .map(|s| s as u64)
                 .filter(|seq| only_segment.is_none_or(|only| (seq >> 32) as u32 == only))
                 .collect(),
-        };
-        let mut buffered: Vec<u64> = Vec::new();
-        let mut at = 0usize;
-        while at < ids.len() {
-            let seq = ids[at];
-            let segment = (seq >> 32) as u32;
-            let block_no = ((seq & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY as u64) as u16;
-            let mut end = at + 1;
-            while end < ids.len()
-                && (ids[end] >> 32) as u32 == segment
-                && ((ids[end] & 0xffff_ffff) / DEFAULT_BLOCK_CAPACITY as u64) as u16 == block_no
-            {
-                end += 1;
-            }
-            let run = &ids[at..end];
-            at = end;
-            let block_id = BlockId {
-                db_id: self.engine.database_id_of(&self.table),
-                table_id: self.meta.id,
-                segment_id: segment,
-                block_id: block_no,
-            };
-            let live: std::collections::HashSet<usize> = run
-                .iter()
-                .copied()
-                .filter(|s| !self.dead.contains(*s))
-                .map(|s| s as usize)
-                .collect();
-            if live.is_empty() {
-                continue;
-            }
-            // A row the append buffer holds has no block bytes; it is collected
-            // for the final batch instead of being looked for in the block.
-            let pending = self.engine.buffered_row_ids_for(&self.table, &live);
-            let mut wanted: std::collections::HashSet<usize> = Default::default();
-            for seq in &live {
-                if pending.contains(seq) {
-                    buffered.push(*seq as u64);
-                } else {
-                    wanted.insert(*seq);
-                }
-            }
-            if wanted.is_empty() {
-                continue;
-            }
-            let Ok(block) = self.engine.block_map(&self.table, &self.root, block_id) else {
-                // The block is not readable, so the rows after it cannot be
-                // indexed either: stopping leaves a prefix rather than holes.
-                break;
-            };
-            let version = block.version();
-            let mut wanted_vec: Vec<usize> = wanted.iter().copied().collect();
-            wanted_vec.sort_unstable();
-            let Some(rows) = Engine::decode_vectors_of_block(
-                &self.meta.ids,
-                crate::blocks::engine::EmbeddingColumn {
-                    declared: &self.meta.types,
-                    storage: &self.types,
-                    col,
-                    dim,
-                    element_type,
-                },
-                block_id,
-                version,
-                block.as_ref(),
-                Some(&wanted_vec),
-            ) else {
-                break;
-            };
-            if rows.is_empty() {
-                continue;
-            }
-            let batch: Vec<(u64, Vec<f32>)> =
-                rows.into_iter().map(|(s, v)| (s as u64, v)).collect();
-            if !each(&batch) {
-                return Ok(());
+        }
+    }
+
+    /// Decodes one block of `run`'s rows, buffering the append-only ones for
+    /// the final batch. Returns whether the walk may continue: an unreadable
+    /// block stops it so the caller keeps a prefix rather than holes.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_block_vectors(
+        &mut self,
+        run: &[u64],
+        segment: u32,
+        block_no: u16,
+        col: usize,
+        dim: usize,
+        element_type: i32,
+        buffered: &mut Vec<u64>,
+        each: &mut VectorBlockSink<'_>,
+    ) -> Result<bool> {
+        let live: std::collections::HashSet<usize> = run
+            .iter()
+            .copied()
+            .filter(|s| !self.dead.contains(*s))
+            .map(|s| s as usize)
+            .collect();
+        if live.is_empty() {
+            return Ok(true);
+        }
+        // A row the append buffer holds has no block bytes; it is collected
+        // for the final batch instead of being looked for in the block.
+        let pending = self.engine.buffered_row_ids_for(&self.table, &live);
+        let mut wanted: std::collections::HashSet<usize> = Default::default();
+        for seq in &live {
+            if pending.contains(seq) {
+                buffered.push(*seq as u64);
+            } else {
+                wanted.insert(*seq);
             }
         }
-        if !buffered.is_empty() {
-            let wanted: std::collections::HashSet<usize> =
-                buffered.iter().map(|s| *s as usize).collect();
-            let mut batch: Vec<_> = self
-                .engine
-                .pending_vector_cells(&self.table, col, Some(&wanted))?
-                .into_iter()
-                .filter_map(|(seq, cell)| {
-                    let vector = cell.into_vector(false)?;
-                    (vector.len() == dim).then_some((seq as u64, vector))
-                })
-                .collect();
-            batch.sort_by_key(|(seq, _)| *seq);
-            if !batch.is_empty() {
-                each(&batch);
-            }
+        if wanted.is_empty() {
+            return Ok(true);
+        }
+        let block_id = BlockId {
+            db_id: self.engine.database_id_of(&self.table),
+            table_id: self.meta.id,
+            segment_id: segment,
+            block_id: block_no,
+        };
+        let Ok(block) = self.engine.block_map(&self.table, &self.root, block_id) else {
+            // The block is not readable, so the rows after it cannot be
+            // indexed either: stopping leaves a prefix rather than holes.
+            return Ok(false);
+        };
+        let version = block.version();
+        let mut wanted_vec: Vec<usize> = wanted.iter().copied().collect();
+        wanted_vec.sort_unstable();
+        let Some(rows) = Engine::decode_vectors_of_block(
+            &self.meta.ids,
+            crate::blocks::engine::EmbeddingColumn {
+                declared: &self.meta.types,
+                storage: &self.types,
+                col,
+                dim,
+                element_type,
+            },
+            block_id,
+            version,
+            block.as_ref(),
+            Some(&wanted_vec),
+        ) else {
+            return Ok(false);
+        };
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let batch: Vec<(u64, Vec<f32>)> = rows.into_iter().map(|(s, v)| (s as u64, v)).collect();
+        Ok(each(&batch))
+    }
+
+    fn emit_buffered_vectors(
+        &self,
+        buffered: &[u64],
+        col: usize,
+        dim: usize,
+        each: &mut VectorBlockSink<'_>,
+    ) -> Result<()> {
+        if buffered.is_empty() {
+            return Ok(());
+        }
+        let wanted: std::collections::HashSet<usize> =
+            buffered.iter().map(|s| *s as usize).collect();
+        let mut batch: Vec<_> = self
+            .engine
+            .pending_vector_cells(&self.table, col, Some(&wanted))?
+            .into_iter()
+            .filter_map(|(seq, cell)| {
+                let vector = cell.into_vector(false)?;
+                (vector.len() == dim).then_some((seq as u64, vector))
+            })
+            .collect();
+        batch.sort_by_key(|(seq, _)| *seq);
+        if !batch.is_empty() {
+            each(&batch);
         }
         Ok(())
     }

@@ -186,132 +186,164 @@ impl QueryNode {
 
     fn optimize_multi(self) -> Result<QueryNode, QueryError> {
         match self {
-            // NotQueryNode::InnerGetNewOptimizedQueryTree: an `OR` child is
-            // flattened into the not-list, since `not (A or B)` is
-            // `not A and not B`.
-            QueryNode::Not(children) => {
-                let mut not_list = Vec::with_capacity(children.len());
-                for child in children {
-                    match QueryNode::optimize_child(child)? {
-                        QueryNode::Or(grandchildren) => not_list.extend(grandchildren),
-                        QueryNode::Not(_) => return Err(QueryError::NestedNot),
-                        child => not_list.push(child),
-                    }
-                }
-                Ok(QueryNode::Not(not_list))
-            }
-            // AndQueryNode::InnerGetNewOptimizedQueryTree: flatten nested
-            // `AND`s and an `AND_NOT`'s first child; collect every negation.
-            QueryNode::And(children) => {
-                let mut and_list: Vec<QueryNode> = Vec::new();
-                let mut not_list: Vec<QueryNode> = Vec::new();
-                for child in children {
-                    let child = QueryNode::optimize_child(child)?;
-                    match child {
-                        QueryNode::And(grandchildren) => and_list.extend(grandchildren),
-                        QueryNode::Term(_)
-                        | QueryNode::Phrase(_)
-                        | QueryNode::Keyword { .. }
-                        | QueryNode::Or(_) => and_list.push(child),
-                        QueryNode::Not(not_children) => not_list.extend(not_children),
-                        QueryNode::AndNot(and_not_children) => {
-                            let mut remaining = and_not_children.into_iter();
-                            if let Some(first) = remaining.next() {
-                                match first {
-                                    QueryNode::And(grandchildren) => {
-                                        and_list.extend(grandchildren);
-                                    }
-                                    first => and_list.push(first),
-                                }
-                            }
-                            not_list.extend(remaining);
-                        }
-                    }
-                }
-                match (and_list.is_empty(), not_list.is_empty()) {
-                    (true, _) => Ok(QueryNode::Not(not_list)),
-                    (false, true) => Ok(QueryNode::And(and_list)),
-                    (false, false) => {
-                        let first = if and_list.len() == 1 {
-                            // A single positive child is not wrapped in `AND`.
-                            and_list.pop().expect("and_list is non-empty")
-                        } else {
-                            QueryNode::And(and_list)
-                        };
-                        let mut children = Vec::with_capacity(1 + not_list.len());
-                        children.push(first);
-                        children.extend(not_list);
-                        Ok(QueryNode::AndNot(children))
-                    }
-                }
-            }
-            // OrQueryNode::InnerGetNewOptimizedQueryTree: flatten nested `OR`s.
-            // An `OR` is either all negations (rewritten to `not (and ...)`) or
-            // all positives; mixing them is invalid, as in the reference.
-            QueryNode::Or(children) => {
-                let (mut or_list, mut not_list): (Vec<QueryNode>, Vec<QueryNode>) =
-                    (Vec::new(), Vec::new());
-                for child in children {
-                    let child = QueryNode::optimize_child(child)?;
-                    match child {
-                        QueryNode::Or(grandchildren) => or_list.extend(grandchildren),
-                        QueryNode::Term(_)
-                        | QueryNode::Phrase(_)
-                        | QueryNode::Keyword { .. }
-                        | QueryNode::And(_)
-                        | QueryNode::AndNot(_) => {
-                            or_list.push(child);
-                        }
-                        QueryNode::Not(_) => not_list.push(child),
-                    }
-                }
-                if or_list.is_empty() {
-                    // `not A or not B` == `not (A and B)`.
-                    let mut and_children = Vec::with_capacity(not_list.len());
-                    for not_child in not_list {
-                        let QueryNode::Not(mut not_children) = not_child else {
-                            continue;
-                        };
-                        if not_children.len() == 1 {
-                            and_children.push(not_children.pop().expect("length checked"));
-                        } else {
-                            and_children.push(QueryNode::Or(not_children));
-                        }
-                    }
-                    let optimized = QueryNode::And(and_children).optimize_multi()?;
-                    Ok(QueryNode::Not(vec![optimized]))
-                } else if not_list.is_empty() {
-                    // The same field-qualified term can appear in several field
-                    // expansions. It contributes its combined boost but only
-                    // one optional clause (OrQueryNode's duplicate-term merge).
-                    let mut unique = Vec::with_capacity(or_list.len());
-                    let mut positions = std::collections::HashMap::new();
-                    for child in or_list {
-                        if let QueryNode::Term(term) = &child {
-                            let key = (term.column.clone(), term.term.clone());
-                            let pos = *positions.entry(key).or_insert(unique.len());
-                            if let Some(QueryNode::Term(first)) = unique.get_mut(pos) {
-                                first.boost += term.boost;
-                                continue;
-                            }
-                        }
-                        unique.push(child);
-                    }
-                    let mut or_list = unique;
-                    if or_list.len() == 1 {
-                        Ok(or_list.pop().expect("length checked"))
-                    } else {
-                        Ok(QueryNode::Or(or_list))
-                    }
-                } else {
-                    Err(QueryError::OrWithNotAndNonNot)
-                }
-            }
+            QueryNode::Not(children) => Self::optimize_not(children),
+            QueryNode::And(children) => Self::optimize_and(children),
+            QueryNode::Or(children) => Self::optimize_or(children),
             QueryNode::Term(_)
             | QueryNode::Phrase(_)
             | QueryNode::Keyword { .. }
             | QueryNode::AndNot(_) => Err(QueryError::UnexpectedAndNot),
         }
+    }
+
+    // NotQueryNode::InnerGetNewOptimizedQueryTree: an `OR` child is
+    // flattened into the not-list, since `not (A or B)` is
+    // `not A and not B`.
+    fn optimize_not(children: Vec<QueryNode>) -> Result<QueryNode, QueryError> {
+        let mut not_list = Vec::with_capacity(children.len());
+        for child in children {
+            match QueryNode::optimize_child(child)? {
+                QueryNode::Or(grandchildren) => not_list.extend(grandchildren),
+                QueryNode::Not(_) => return Err(QueryError::NestedNot),
+                child => not_list.push(child),
+            }
+        }
+        Ok(QueryNode::Not(not_list))
+    }
+
+    // AndQueryNode::InnerGetNewOptimizedQueryTree: flatten nested
+    // `AND`s and an `AND_NOT`'s first child; collect every negation.
+    fn optimize_and(children: Vec<QueryNode>) -> Result<QueryNode, QueryError> {
+        let mut and_list: Vec<QueryNode> = Vec::new();
+        let mut not_list: Vec<QueryNode> = Vec::new();
+        for child in children {
+            let child = QueryNode::optimize_child(child)?;
+            Self::push_and_child(child, &mut and_list, &mut not_list);
+        }
+        Self::combine_and_lists(and_list, not_list)
+    }
+
+    fn push_and_child(
+        child: QueryNode,
+        and_list: &mut Vec<QueryNode>,
+        not_list: &mut Vec<QueryNode>,
+    ) {
+        match child {
+            QueryNode::And(grandchildren) => and_list.extend(grandchildren),
+            QueryNode::Term(_)
+            | QueryNode::Phrase(_)
+            | QueryNode::Keyword { .. }
+            | QueryNode::Or(_) => and_list.push(child),
+            QueryNode::Not(not_children) => not_list.extend(not_children),
+            QueryNode::AndNot(and_not_children) => {
+                let mut remaining = and_not_children.into_iter();
+                if let Some(first) = remaining.next() {
+                    match first {
+                        QueryNode::And(grandchildren) => and_list.extend(grandchildren),
+                        first => and_list.push(first),
+                    }
+                }
+                not_list.extend(remaining);
+            }
+        }
+    }
+
+    fn combine_and_lists(
+        and_list: Vec<QueryNode>,
+        not_list: Vec<QueryNode>,
+    ) -> Result<QueryNode, QueryError> {
+        match (and_list.is_empty(), not_list.is_empty()) {
+            (true, _) => Ok(QueryNode::Not(not_list)),
+            (false, true) => Ok(QueryNode::And(and_list)),
+            (false, false) => {
+                let mut and_list = and_list;
+                let first = if and_list.len() == 1 {
+                    // A single positive child is not wrapped in `AND`.
+                    and_list.pop().expect("and_list is non-empty")
+                } else {
+                    QueryNode::And(and_list)
+                };
+                let mut children = Vec::with_capacity(1 + not_list.len());
+                children.push(first);
+                children.extend(not_list);
+                Ok(QueryNode::AndNot(children))
+            }
+        }
+    }
+
+    // OrQueryNode::InnerGetNewOptimizedQueryTree: flatten nested `OR`s.
+    // An `OR` is either all negations (rewritten to `not (and ...)`) or
+    // all positives; mixing them is invalid, as in the reference.
+    fn optimize_or(children: Vec<QueryNode>) -> Result<QueryNode, QueryError> {
+        let (mut or_list, mut not_list): (Vec<QueryNode>, Vec<QueryNode>) =
+            (Vec::new(), Vec::new());
+        for child in children {
+            let child = QueryNode::optimize_child(child)?;
+            match child {
+                QueryNode::Or(grandchildren) => or_list.extend(grandchildren),
+                QueryNode::Term(_)
+                | QueryNode::Phrase(_)
+                | QueryNode::Keyword { .. }
+                | QueryNode::And(_)
+                | QueryNode::AndNot(_) => {
+                    or_list.push(child);
+                }
+                QueryNode::Not(_) => not_list.push(child),
+            }
+        }
+        if or_list.is_empty() {
+            Self::negated_or_to_and(not_list)
+        } else if not_list.is_empty() {
+            Self::positive_or(or_list)
+        } else {
+            Err(QueryError::OrWithNotAndNonNot)
+        }
+    }
+
+    fn negated_or_to_and(not_list: Vec<QueryNode>) -> Result<QueryNode, QueryError> {
+        // `not A or not B` == `not (A and B)`.
+        let mut and_children = Vec::with_capacity(not_list.len());
+        for not_child in not_list {
+            let QueryNode::Not(mut not_children) = not_child else {
+                continue;
+            };
+            if not_children.len() == 1 {
+                and_children.push(not_children.pop().expect("length checked"));
+            } else {
+                and_children.push(QueryNode::Or(not_children));
+            }
+        }
+        let optimized = QueryNode::And(and_children).optimize_multi()?;
+        Ok(QueryNode::Not(vec![optimized]))
+    }
+
+    fn positive_or(or_list: Vec<QueryNode>) -> Result<QueryNode, QueryError> {
+        let mut or_list = Self::merge_duplicate_terms(or_list);
+        if or_list.len() == 1 {
+            Ok(or_list.pop().expect("length checked"))
+        } else {
+            Ok(QueryNode::Or(or_list))
+        }
+    }
+
+    /// The same field-qualified term can appear in several field
+    /// expansions. It contributes its combined boost but only one optional
+    /// clause (OrQueryNode's duplicate-term merge).
+    fn merge_duplicate_terms(or_list: Vec<QueryNode>) -> Vec<QueryNode> {
+        let mut unique = Vec::with_capacity(or_list.len());
+        let mut positions = std::collections::HashMap::new();
+        for child in or_list {
+            if let QueryNode::Term(term) = &child {
+                let key = (term.column.clone(), term.term.clone());
+                let pos = *positions.entry(key).or_insert(unique.len());
+                if let Some(QueryNode::Term(first)) = unique.get_mut(pos) {
+                    first.boost += term.boost;
+                    continue;
+                }
+            }
+            unique.push(child);
+        }
+        unique
     }
 
     /// `QueryNode::LeafCount`: the number of positive leaves. A
@@ -338,63 +370,79 @@ impl QueryNode {
                 column,
                 terms,
                 boost,
-            } => {
-                let children: Vec<_> = terms
-                    .iter()
-                    .filter_map(|term| lookup.lookup(column, term, 1.0))
-                    .collect();
-                if children.is_empty() {
-                    return None;
-                }
-                let mut keyword = OrIterator::new(children);
-                keyword.constant_score = Some(f64::from(*boost));
-                Some(Box::new(keyword))
-            }
+            } => Self::keyword_search(lookup, column, terms, *boost),
             QueryNode::Phrase(phrase) => lookup.lookup_phrase(
                 &phrase.column,
                 &phrase.terms,
                 phrase.slop,
                 f64::from(phrase.boost),
             ),
-            QueryNode::And(children) => {
-                let mut iterators = Vec::with_capacity(children.len());
-                for child in children {
-                    iterators.push(child.create_search(lookup)?);
-                }
-                match iterators.len() {
-                    0 => None,
-                    1 => iterators.pop(),
-                    _ => Some(Box::new(AndIterator::new(iterators))),
-                }
-            }
-            QueryNode::Or(children) => {
-                let mut iterators = Vec::with_capacity(children.len());
-                for child in children {
-                    if let Some(iterator) = child.create_search(lookup) {
-                        iterators.push(iterator);
-                    }
-                }
-                match iterators.len() {
-                    0 => None,
-                    1 => iterators.pop(),
-                    _ => Some(Box::new(OrIterator::new(iterators))),
-                }
-            }
-            QueryNode::AndNot(children) => {
-                let mut children = children.iter();
-                let mut iterators = vec![children.next()?.create_search(lookup)?];
-                for child in children {
-                    if let Some(iterator) = child.create_search(lookup) {
-                        iterators.push(iterator);
-                    }
-                }
-                match iterators.len() {
-                    1 => iterators.pop(),
-                    _ => Some(Box::new(AndNotIterator::new(iterators))),
-                }
-            }
+            QueryNode::And(children) => Self::and_search(children, lookup),
+            QueryNode::Or(children) => Self::or_search(children, lookup),
+            QueryNode::AndNot(children) => Self::and_not_search(children, lookup),
             // `NOT` must have been consumed by the optimizer.
             QueryNode::Not(_) => None,
+        }
+    }
+
+    fn keyword_search(
+        lookup: &dyn TermLookup,
+        column: &str,
+        terms: &[String],
+        boost: f32,
+    ) -> Option<Box<dyn DocIterator>> {
+        let children: Vec<_> = terms
+            .iter()
+            .filter_map(|term| lookup.lookup(column, term, 1.0))
+            .collect();
+        if children.is_empty() {
+            return None;
+        }
+        let mut keyword = OrIterator::new(children);
+        keyword.constant_score = Some(f64::from(boost));
+        Some(Box::new(keyword))
+    }
+
+    fn and_search(children: &[QueryNode], lookup: &dyn TermLookup) -> Option<Box<dyn DocIterator>> {
+        let mut iterators = Vec::with_capacity(children.len());
+        for child in children {
+            iterators.push(child.create_search(lookup)?);
+        }
+        match iterators.len() {
+            0 => None,
+            1 => iterators.pop(),
+            _ => Some(Box::new(AndIterator::new(iterators))),
+        }
+    }
+
+    fn or_search(children: &[QueryNode], lookup: &dyn TermLookup) -> Option<Box<dyn DocIterator>> {
+        let mut iterators = Vec::with_capacity(children.len());
+        for child in children {
+            if let Some(iterator) = child.create_search(lookup) {
+                iterators.push(iterator);
+            }
+        }
+        match iterators.len() {
+            0 => None,
+            1 => iterators.pop(),
+            _ => Some(Box::new(OrIterator::new(iterators))),
+        }
+    }
+
+    fn and_not_search(
+        children: &[QueryNode],
+        lookup: &dyn TermLookup,
+    ) -> Option<Box<dyn DocIterator>> {
+        let mut children = children.iter();
+        let mut iterators = vec![children.next()?.create_search(lookup)?];
+        for child in children {
+            if let Some(iterator) = child.create_search(lookup) {
+                iterators.push(iterator);
+            }
+        }
+        match iterators.len() {
+            1 => iterators.pop(),
+            _ => Some(Box::new(AndNotIterator::new(iterators))),
         }
     }
 }
@@ -463,67 +511,97 @@ impl<'a> QueryBuilder<'a> {
         &self,
         context: FullTextQueryContext,
     ) -> Result<Option<Box<dyn DocIterator>>, QueryError> {
-        let optimized = context.query_tree.optimize()?;
+        let FullTextQueryContext {
+            query_tree,
+            topn,
+            early_term_algo,
+            minimum_should_match: msm_spec,
+        } = context;
+        let optimized = query_tree.optimize()?;
         // `minimum_should_match` is a count of matched *clauses*, and the only
         // node with optional clauses is the root: the reference passes
         // `CreateSearchParams::RemoveMSM()` to every child, so a nested group is
         // never filtered by it. `OrQueryNode::CreateSearch` turns the count into
         // an `AndIterator` once it reaches the child count, counts children below
         // that, and reports an uninhabited node when the count exceeds them.
-        let minimum_should_match = context
-            .minimum_should_match
+        let minimum_should_match = msm_spec
             .as_deref()
             .map(|spec| expression::minimum_should_match(spec, optimized.leaf_count()))
             .unwrap_or(0);
         let has_keyword = matches!(&optimized, QueryNode::Or(children) if children.iter().any(|c| matches!(c, QueryNode::Keyword { .. })));
         if minimum_should_match > 1 || (has_keyword && minimum_should_match == 1) {
-            match &optimized {
-                QueryNode::Or(children) => {
-                    let mut iterators = Vec::with_capacity(children.len());
-                    for child in children {
-                        if let Some(iterator) = child.create_search(self.lookup) {
-                            iterators.push(iterator);
-                        }
-                    }
-                    return Ok(minimum_should_match_search(iterators, minimum_should_match));
-                }
-                QueryNode::And(children) => {
-                    let mut iterators = Vec::with_capacity(children.len());
-                    for child in children {
-                        // An `AND` with a missing term is uninhabited.
-                        let Some(iterator) = child.create_search(self.lookup) else {
-                            return Ok(None);
-                        };
-                        iterators.push(iterator);
-                    }
-                    // Every child already has to match, so a count above them
-                    // can never be satisfied (the reference's null iterator).
-                    if minimum_should_match > iterators.len() {
-                        return Ok(None);
-                    }
-                    return Ok(match iterators.len() {
-                        0 => None,
-                        _ => Some(Box::new(AndIterator::new(iterators))),
-                    });
-                }
-                // A single leaf carries no optional clause of its own.
-                QueryNode::Term(_)
-                | QueryNode::Phrase(_)
-                | QueryNode::Keyword { .. }
-                | QueryNode::AndNot(_)
-                | QueryNode::Not(_) => {}
+            if let Some(result) =
+                Self::minimum_should_match_tree(self.lookup, &optimized, minimum_should_match)
+            {
+                return Ok(result);
             }
         }
-        // `OrQueryNode::CreateSearch`: a top-level OR whose children are all
-        // term leaves may use block-max WAND when a result size is known.
-        if context.early_term_algo == EarlyTermAlgo::Bmw && context.topn > 0 {
-            if let QueryNode::Or(children) = &optimized {
-                if let Some(iter) = self.bmw_search(children, context.topn) {
-                    return Ok(Some(iter));
-                }
-            }
+        if let Some(iter) = self.maybe_bmw_search(early_term_algo, topn, &optimized) {
+            return Ok(Some(iter));
         }
         Ok(optimized.create_search(self.lookup))
+    }
+
+    /// The reference's minimum-should-match tree walk; `None` lets a leaf
+    /// fall through to the ordinary iterator build.
+    fn minimum_should_match_tree(
+        lookup: &dyn TermLookup,
+        optimized: &QueryNode,
+        minimum_should_match: usize,
+    ) -> Option<Option<Box<dyn DocIterator>>> {
+        match optimized {
+            QueryNode::Or(children) => {
+                let mut iterators = Vec::with_capacity(children.len());
+                for child in children {
+                    if let Some(iterator) = child.create_search(lookup) {
+                        iterators.push(iterator);
+                    }
+                }
+                Some(minimum_should_match_search(iterators, minimum_should_match))
+            }
+            QueryNode::And(children) => {
+                let mut iterators = Vec::with_capacity(children.len());
+                for child in children {
+                    // An `AND` with a missing term is uninhabited.
+                    let Some(iterator) = child.create_search(lookup) else {
+                        return Some(None);
+                    };
+                    iterators.push(iterator);
+                }
+                // Every child already has to match, so a count above them
+                // can never be satisfied (the reference's null iterator).
+                if minimum_should_match > iterators.len() {
+                    return Some(None);
+                }
+                Some(match iterators.len() {
+                    0 => None,
+                    _ => Some(Box::new(AndIterator::new(iterators))),
+                })
+            }
+            // A single leaf carries no optional clause of its own.
+            QueryNode::Term(_)
+            | QueryNode::Phrase(_)
+            | QueryNode::Keyword { .. }
+            | QueryNode::AndNot(_)
+            | QueryNode::Not(_) => None,
+        }
+    }
+
+    /// `OrQueryNode::CreateSearch`: a top-level OR whose children are all
+    /// term leaves may use block-max WAND when a result size is known.
+    fn maybe_bmw_search(
+        &self,
+        early_term_algo: EarlyTermAlgo,
+        topn: usize,
+        optimized: &QueryNode,
+    ) -> Option<Box<dyn DocIterator>> {
+        if early_term_algo != EarlyTermAlgo::Bmw || topn == 0 {
+            return None;
+        }
+        let QueryNode::Or(children) = optimized else {
+            return None;
+        };
+        self.bmw_search(children, topn)
     }
 
     /// Builds the WAND iterator when every child is a term on one column and

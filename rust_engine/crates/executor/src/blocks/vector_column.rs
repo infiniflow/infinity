@@ -276,82 +276,33 @@ impl Engine {
             if segments.is_some_and(|set| !set.contains(&id.segment_id)) {
                 continue;
             }
-            let Ok(mapped) = self.block_map(&table, &root, id) else {
-                continue;
-            };
-            let version = mapped.version();
-            let created_at = Self::created_at(version, read_ts);
-            let base = ((id.segment_id as u64) << 32)
-                | (id.block_id as u64 * DEFAULT_BLOCK_CAPACITY as u64);
-            let first = ids.len();
-            for slot in 0..created_at {
-                // `Chunk` takes the whole slot range: a tombstone still occupies
-                // a slot of the segment, and the chain's coverage is compared
-                // with that count.
-                if rows != Rows::Chunk && !Self::slot_visible(version, slot, created_at, read_ts) {
-                    continue;
-                }
-                let seq = base + slot as u64;
-                if !seen.insert(seq) {
-                    continue;
-                }
-                ids.push(seq);
-            }
-            if ids.len() == first {
-                continue;
-            }
-            let (body, _outline) = mapped.as_ref().column(column_id)?;
-            let (data, _nulls) =
-                storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
-            // A cell is widened on demand now, so this is where a body that does
-            // not hold every slot it contributes is refused: the block-wide copy
-            // used to catch it row by row, at the price of holding the whole
-            // block's vectors for the rest of the build.
-            let last = (ids[ids.len() - 1] - base) as usize;
-            if row_bytes == 0 || data.len() < (last + 1).saturating_mul(row_bytes) {
-                return None;
-            }
-            blocks.push(SourceBlock {
-                mapped,
+            self.collect_block_vectors(
+                &table,
+                &root,
+                id,
                 column_id,
                 layout,
-                first,
-                base,
-                element,
                 row_bytes,
-            });
+                element,
+                rows,
+                read_ts,
+                &mut ids,
+                &mut blocks,
+                &mut seen,
+            )?;
         }
         let sealed = ids.len();
         let mut buffered: Vec<Vec<f32>> = Vec::new();
         if rows != Rows::Sealed && buffered_rows > 0 {
-            use crate::blocks::engine::BufferedVectorCell;
-            for (seq, cell) in self.pending_vector_cells(&table, column, None).ok()? {
-                let seq = seq as u64;
-                if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
-                    continue;
-                }
-                if seen.contains(&seq) {
-                    continue;
-                }
-                // A NULL cell is a zero vector everywhere else in this path (the
-                // block body of a NULL slot is zeroed), so it is one here too -
-                // a row that dropped out of the build would leave the chunk's
-                // row count short and rebuild forever.
-                let vector = match cell {
-                    BufferedVectorCell::Typed(vector) => vector,
-                    BufferedVectorCell::Stored(Value::Null) => vec![0.0; dim],
-                    BufferedVectorCell::Stored(value @ Value::Embedding { .. }) => {
-                        crate::blocks::embedding_value_f32(&value)?
-                    }
-                    BufferedVectorCell::Stored(_) => return None,
-                };
-                if vector.len() != dim {
-                    return None;
-                }
-                seen.insert(seq);
-                ids.push(seq);
-                buffered.push(vector);
-            }
+            self.collect_buffered_vectors(
+                &table,
+                column,
+                dim,
+                segments,
+                &mut seen,
+                &mut ids,
+                &mut buffered,
+            )?;
         }
         if ids.is_empty() {
             return None;
@@ -363,6 +314,128 @@ impl Engine {
             buffered,
             blocks,
         })
+    }
+
+    /// Adds the visible slots of one block to `ids` and its body to `blocks`.
+    /// A mapping that cannot be read is skipped; a body shorter than the slots
+    /// it claims is `None`, refusing the whole column.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_block_vectors(
+        &self,
+        table: &str,
+        root: &PathBuf,
+        id: BlockId,
+        column_id: u64,
+        layout: storage::definition::format::ColumnLayout,
+        row_bytes: usize,
+        element: i32,
+        rows: Rows,
+        read_ts: u64,
+        ids: &mut Vec<u64>,
+        blocks: &mut Vec<SourceBlock>,
+        seen: &mut std::collections::HashSet<u64>,
+    ) -> Option<()> {
+        let Ok(mapped) = self.block_map(table, root, id) else {
+            return Some(());
+        };
+        let version = mapped.version();
+        let created_at = Self::created_at(version, read_ts);
+        let base =
+            ((id.segment_id as u64) << 32) | (id.block_id as u64 * DEFAULT_BLOCK_CAPACITY as u64);
+        let first = Self::push_block_slots(ids, seen, version, created_at, base, rows, read_ts);
+        if ids.len() == first {
+            return Some(());
+        }
+        let (body, _outline) = mapped.as_ref().column(column_id)?;
+        let (data, _nulls) =
+            storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
+        // A cell is widened on demand now, so this is where a body that does
+        // not hold every slot it contributes is refused: the block-wide copy
+        // used to catch it row by row, at the price of holding the whole
+        // block's vectors for the rest of the build.
+        let last = (ids[ids.len() - 1] - base) as usize;
+        if row_bytes == 0 || data.len() < (last + 1).saturating_mul(row_bytes) {
+            return None;
+        }
+        blocks.push(SourceBlock {
+            mapped,
+            column_id,
+            layout,
+            first,
+            base,
+            element,
+            row_bytes,
+        });
+        Some(())
+    }
+
+    /// Appends the slots of one block that belong to the requested row set.
+    fn push_block_slots(
+        ids: &mut Vec<u64>,
+        seen: &mut std::collections::HashSet<u64>,
+        version: &storage::definition::format::BlockVersionFile,
+        created_at: usize,
+        base: u64,
+        rows: Rows,
+        read_ts: u64,
+    ) -> usize {
+        let first = ids.len();
+        for slot in 0..created_at {
+            // `Chunk` takes the whole slot range: a tombstone still occupies
+            // a slot of the segment, and the chain's coverage is compared
+            // with that count.
+            if rows != Rows::Chunk && !Self::slot_visible(version, slot, created_at, read_ts) {
+                continue;
+            }
+            let seq = base + slot as u64;
+            if seen.insert(seq) {
+                ids.push(seq);
+            }
+        }
+        first
+    }
+
+    /// Appends the rows still in the append buffer, skipping any the sealed
+    /// blocks already contributed.
+    fn collect_buffered_vectors(
+        &self,
+        table: &str,
+        column: usize,
+        dim: usize,
+        segments: Option<&std::collections::HashSet<u32>>,
+        seen: &mut std::collections::HashSet<u64>,
+        ids: &mut Vec<u64>,
+        buffered: &mut Vec<Vec<f32>>,
+    ) -> Option<()> {
+        use crate::blocks::engine::BufferedVectorCell;
+        for (seq, cell) in self.pending_vector_cells(table, column, None).ok()? {
+            let seq = seq as u64;
+            if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
+                continue;
+            }
+            if seen.contains(&seq) {
+                continue;
+            }
+            // A NULL cell is a zero vector everywhere else in this path (the
+            // block body of a NULL slot is zeroed), so it is one here too -
+            // a row that dropped out of the build would leave the chunk's
+            // row count short and rebuild forever.
+            let vector = match cell {
+                BufferedVectorCell::Typed(vector) => vector,
+                BufferedVectorCell::Stored(Value::Null) => vec![0.0; dim],
+                BufferedVectorCell::Stored(value @ Value::Embedding { .. }) => {
+                    crate::blocks::embedding_value_f32(&value)?
+                }
+                BufferedVectorCell::Stored(_) => return None,
+            };
+            if vector.len() != dim {
+                return None;
+            }
+            seen.insert(seq);
+            ids.push(seq);
+            buffered.push(vector);
+        }
+        Some(())
     }
 }
 

@@ -1006,61 +1006,16 @@ impl ColumnData {
         if matches!(value, Value::Null) {
             return Some(vec![None; self.len()]);
         }
-        let literal_number = match value {
-            Value::Int(i) => Some(*i as f64),
-            Value::Float(f) => Some(*f),
-            Value::Str(s) => s.trim().parse::<f64>().ok(),
-            _ => None,
-        };
-        let mask = |valid: &Bitmap, len: usize, decide: &dyn Fn(usize) -> Option<bool>| {
-            (0..len)
-                .map(|i| if valid.get(i) { decide(i) } else { None })
-                .collect::<Vec<Option<bool>>>()
-        };
         match self {
             ColumnData::Int32 { values, valid } => {
-                let rhs = literal_number?;
-                Some(mask(valid, values.len(), &|i| {
-                    f64::from(values[i])
-                        .partial_cmp(&rhs)
-                        .map(|o| order_matches(o, op))
-                }))
+                int_cmp_mask(values, valid, value, op, |v| f64::from(*v))
             }
             ColumnData::Int64 { values, valid } => {
-                let rhs = literal_number?;
-                Some(mask(valid, values.len(), &|i| {
-                    (values[i] as f64)
-                        .partial_cmp(&rhs)
-                        .map(|o| order_matches(o, op))
-                }))
+                int_cmp_mask(values, valid, value, op, |v| *v as f64)
             }
-            ColumnData::Float64 { values, valid } => {
-                let rhs = literal_number?;
-                Some(mask(valid, values.len(), &|i| {
-                    values[i].partial_cmp(&rhs).map(|o| order_matches(o, op)) // NaN stays unknown
-                }))
-            }
-            ColumnData::Bool { values, valid } => {
-                let Value::Bool(rhs) = value else {
-                    return None;
-                };
-                Some(mask(valid, values.len(), &|i| {
-                    Some(order_matches(values[i].cmp(rhs), op))
-                }))
-            }
-            ColumnData::Utf8 { text, valid } => {
-                // Text vs a number parses each *cell* in the row path, so it is
-                // left to the fallback; text vs `true`/`false` compares the
-                // rendering, as `partial_cmp_value` does.
-                let rhs = match value {
-                    Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
-                    Value::Bool(b) => std::borrow::Cow::Owned(b.to_string()),
-                    _ => return None,
-                };
-                Some(mask(valid, text.len(), &|i| {
-                    Some(order_matches(text.get(i).cmp(rhs.as_ref()), op))
-                }))
-            }
+            ColumnData::Float64 { values, valid } => float_cmp_mask(values, valid, value, op),
+            ColumnData::Bool { values, valid } => bool_cmp_mask(values, valid, value, op),
+            ColumnData::Utf8 { text, valid } => utf8_cmp_mask(text, valid, value, op),
             // No type yet: nothing to compare against (the first push decides).
             ColumnData::Empty { .. } => None,
             ColumnData::Embedding { .. } => None,
@@ -1170,7 +1125,20 @@ impl ColumnData {
 
     /// Appends every cell of `other` (the same column of a later block).
     pub fn append(&mut self, other: &ColumnData) {
-        let incompatible_shape = match (&*self, other) {
+        if self.kind() != other.kind() || Self::incompatible_shape(self, other) {
+            // The two blocks disagree about the column; widening keeps the
+            // values instead of dropping them.
+            for i in 0..other.len() {
+                let value = other.value_at(i);
+                self.push_value(&value);
+            }
+            return;
+        }
+        self.append_same_kind(other);
+    }
+
+    fn incompatible_shape(a: &ColumnData, b: &ColumnData) -> bool {
+        match (a, b) {
             (
                 ColumnData::Embedding {
                     dimension,
@@ -1184,16 +1152,10 @@ impl ColumnData {
                 },
             ) => dimension != other_dimension || element_type != other_element_type,
             _ => false,
-        };
-        if self.kind() != other.kind() || incompatible_shape {
-            // The two blocks disagree about the column; widening keeps the
-            // values instead of dropping them.
-            for i in 0..other.len() {
-                let value = other.value_at(i);
-                self.push_value(&value);
-            }
-            return;
         }
+    }
+
+    fn append_same_kind(&mut self, other: &ColumnData) {
         match (self, other) {
             (ColumnData::Empty { nulls }, ColumnData::Empty { nulls: other_nulls }) => {
                 *nulls += other_nulls;
@@ -1498,106 +1460,204 @@ fn declared_base(declared: &str) -> String {
 /// One pass, no per-column `Vec` of cell references: this runs over the whole
 /// result set when the rows come out of the operator chain.
 pub(crate) fn column_for_rows(rows: &[Vec<Value>], c: usize) -> ColumnData {
-    let mut text = false;
-    let mut float = false;
-    let mut bools = true;
-    let mut exact = true;
-    let mut any = false;
-    let mut embedding: Option<(usize, i32)> = None;
-    let mut has_non_embedding = false;
+    let mut shape = ColumnShape {
+        bools: true,
+        exact: true,
+        ..Default::default()
+    };
     for cell in rows.iter().filter_map(|row| row.get(c)) {
+        shape.observe(cell);
+        if shape.text {
+            break;
+        }
+    }
+    shape.into_column()
+}
+
+#[derive(Default)]
+struct ColumnShape {
+    text: bool,
+    float: bool,
+    bools: bool,
+    exact: bool,
+    any: bool,
+    embedding: Option<(usize, i32)>,
+    has_non_embedding: bool,
+}
+
+impl ColumnShape {
+    fn observe(&mut self, cell: &Value) {
         match cell {
             Value::Null => {}
             Value::Str(_) => {
-                text = true;
-                bools = false;
-                any = true;
-                has_non_embedding = true;
+                self.text = true;
+                self.bools = false;
+                self.any = true;
+                self.has_non_embedding = true;
             }
             Value::Float(_) => {
-                float = true;
-                bools = false;
-                any = true;
-                has_non_embedding = true;
+                self.float = true;
+                self.bools = false;
+                self.any = true;
+                self.has_non_embedding = true;
             }
             Value::Bool(_) => {
-                any = true;
-                has_non_embedding = true;
+                self.any = true;
+                self.has_non_embedding = true;
             }
             Value::Int(i) => {
                 // An integer and a float in one column force the column to
                 // `f64`, which holds `i` exactly only up to 2^53.
                 if i.unsigned_abs() > (1u64 << 53) {
-                    exact = false;
+                    self.exact = false;
                 }
-                bools = false;
-                any = true;
-                has_non_embedding = true;
+                self.bools = false;
+                self.any = true;
+                self.has_non_embedding = true;
             }
             Value::Embedding {
                 dimension,
                 element_type,
                 ..
             } => {
-                any = true;
-                bools = false;
-                match embedding {
-                    None => embedding = Some((*dimension, *element_type)),
+                self.any = true;
+                self.bools = false;
+                match self.embedding {
+                    None => self.embedding = Some((*dimension, *element_type)),
                     Some((d, e)) if d == *dimension && e == *element_type => {}
-                    Some(_) => text = true,
+                    Some(_) => self.text = true,
                 }
             }
         }
-        if text {
-            break;
-        }
     }
-    if text {
-        return ColumnData::Utf8 {
-            text: Utf8Column::default(),
-            valid: Bitmap::new(),
-        };
-    }
-    if let Some((dimension, element_type)) = embedding {
-        if !has_non_embedding {
-            return ColumnData::Embedding {
-                dimension,
-                element_type,
-                data: Vec::new(),
+
+    fn into_column(self) -> ColumnData {
+        if self.text {
+            return ColumnData::Utf8 {
+                text: Utf8Column::default(),
                 valid: Bitmap::new(),
             };
         }
-        return ColumnData::Utf8 {
-            text: Utf8Column::default(),
-            valid: Bitmap::new(),
-        };
-    }
-    if float {
-        // Mixed integers and floats whose integers do not survive `f64` exactly
-        // go to text: `i as f64` would hand back a different number
-        // (`9223372036854775807` becomes `...808`), and text is the only buffer
-        // that keeps both kinds as they are.
-        if exact {
-            return ColumnData::Float64 {
+        if let Some((dimension, element_type)) = self.embedding {
+            if !self.has_non_embedding {
+                return ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    data: Vec::new(),
+                    valid: Bitmap::new(),
+                };
+            }
+            return ColumnData::Utf8 {
+                text: Utf8Column::default(),
+                valid: Bitmap::new(),
+            };
+        }
+        if self.float {
+            // Mixed integers and floats whose integers do not survive `f64` exactly
+            // go to text: `i as f64` would hand back a different number
+            // (`9223372036854775807` becomes `...808`), and text is the only buffer
+            // that keeps both kinds as they are.
+            if self.exact {
+                return ColumnData::Float64 {
+                    values: Vec::new(),
+                    valid: Bitmap::new(),
+                };
+            }
+            return ColumnData::Utf8 {
+                text: Utf8Column::default(),
+                valid: Bitmap::new(),
+            };
+        }
+        if self.any && self.bools {
+            return ColumnData::Bool {
                 values: Vec::new(),
                 valid: Bitmap::new(),
             };
         }
-        return ColumnData::Utf8 {
-            text: Utf8Column::default(),
-            valid: Bitmap::new(),
-        };
-    }
-    if any && bools {
-        return ColumnData::Bool {
+        ColumnData::Int64 {
             values: Vec::new(),
             valid: Bitmap::new(),
-        };
+        }
     }
-    ColumnData::Int64 {
-        values: Vec::new(),
-        valid: Bitmap::new(),
+}
+
+fn validity_mask(
+    valid: &Bitmap,
+    len: usize,
+    decide: &dyn Fn(usize) -> Option<bool>,
+) -> Vec<Option<bool>> {
+    (0..len)
+        .map(|i| if valid.get(i) { decide(i) } else { None })
+        .collect()
+}
+
+fn literal_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(f) => Some(*f),
+        Value::Str(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
     }
+}
+
+fn int_cmp_mask<T: Copy>(
+    values: &[T],
+    valid: &Bitmap,
+    value: &Value,
+    op: CmpOp,
+    to_f64: impl Fn(&T) -> f64,
+) -> Option<Vec<Option<bool>>> {
+    let rhs = literal_number(value)?;
+    Some(validity_mask(valid, values.len(), &|i| {
+        to_f64(&values[i])
+            .partial_cmp(&rhs)
+            .map(|o| order_matches(o, op))
+    }))
+}
+
+fn float_cmp_mask(
+    values: &[f64],
+    valid: &Bitmap,
+    value: &Value,
+    op: CmpOp,
+) -> Option<Vec<Option<bool>>> {
+    let rhs = literal_number(value)?;
+    Some(validity_mask(valid, values.len(), &|i| {
+        values[i].partial_cmp(&rhs).map(|o| order_matches(o, op)) // NaN stays unknown
+    }))
+}
+
+fn bool_cmp_mask(
+    values: &[bool],
+    valid: &Bitmap,
+    value: &Value,
+    op: CmpOp,
+) -> Option<Vec<Option<bool>>> {
+    let Value::Bool(rhs) = value else {
+        return None;
+    };
+    Some(validity_mask(valid, values.len(), &|i| {
+        Some(order_matches(values[i].cmp(rhs), op))
+    }))
+}
+
+fn utf8_cmp_mask(
+    text: &Utf8Column,
+    valid: &Bitmap,
+    value: &Value,
+    op: CmpOp,
+) -> Option<Vec<Option<bool>>> {
+    // Text vs a number parses each *cell* in the row path, so it is
+    // left to the fallback; text vs `true`/`false` compares the
+    // rendering, as `partial_cmp_value` does.
+    let rhs = match value {
+        Value::Str(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        Value::Bool(b) => std::borrow::Cow::Owned(b.to_string()),
+        _ => return None,
+    };
+    Some(validity_mask(valid, text.len(), &|i| {
+        Some(order_matches(text.get(i).cmp(rhs.as_ref()), op))
+    }))
 }
 
 impl From<Vec<Vec<Value>>> for Batch {

@@ -54,50 +54,17 @@ pub(crate) fn options_from(opts: &[(String, String)]) -> Result<Options> {
         let key_upper = key.trim().to_ascii_uppercase();
         let value = value.trim().trim_matches('\'').trim_matches('"');
         match key_upper.as_str() {
-            "METRIC" => {
-                out.metric = match value.to_ascii_lowercase().as_str() {
-                    "l2" => Metric::L2,
-                    "ip" | "inner_product" => Metric::Ip,
-                    "cosine" | "cos" => Metric::Cos,
-                    other => {
-                        return Err(Error::Invalid(format!(
-                            "invalid metric '{other}' for a SPANN index"
-                        )))
-                    }
-                };
-            }
+            "METRIC" => out.metric = parse_metric(value)?,
             "MAX_PARTITION_SIZE" => out.max_partition_size = parse_usize(key, value)?,
             "MIN_PARTITION_SIZE" => out.min_partition_size = parse_usize(key, value)?,
-            "FILL_FACTOR" => {
-                out.fill_factor = value.parse::<f32>().map_err(|_| {
-                    Error::Invalid(format!(
-                        "invalid fill_factor '{value}' (expected 0.3..=1.0)"
-                    ))
-                })?;
-            }
-            "ENCODE" => {
-                out.encode = Encode::parse(value).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "invalid encode '{value}' (expected 'rabitq' or 'none')"
-                    ))
-                })?;
-            }
+            "FILL_FACTOR" => out.fill_factor = parse_fill_factor(value)?,
+            "ENCODE" => out.encode = parse_encode(value)?,
             "NUM_CENTROIDS" => out.root_fanout = parse_usize(key, value)?,
             "KMEANS_ITERATIONS" => out.kmeans_iterations = parse_usize(key, value)?,
-            "SEED" => {
-                out.seed = value.parse::<u64>().map_err(|_| {
-                    Error::Invalid(format!("invalid seed '{value}' (expected a u64)"))
-                })?;
-            }
+            "SEED" => out.seed = parse_seed(value)?,
             "BEAM" => out.base_beam = parse_usize(key, value)?,
             "MIN_ROWS" => out.min_rows = parse_usize(key, value)?,
-            "ADAPTIVE_BEAM" => {
-                out.adaptive_beam = value.parse::<bool>().map_err(|_| {
-                    Error::Invalid(format!(
-                        "invalid adaptive_beam '{value}' (expected 'true' or 'false')"
-                    ))
-                })?;
-            }
+            "ADAPTIVE_BEAM" => out.adaptive_beam = parse_adaptive_beam(value)?,
             other => {
                 return Err(Error::Invalid(format!(
                     "invalid index parameter: unsupported SPANN option '{other}'"
@@ -112,6 +79,47 @@ pub(crate) fn options_from(opts: &[(String, String)]) -> Result<Options> {
     }
     out.validate().map_err(|e| Error::Invalid(e.to_string()))?;
     Ok(out)
+}
+
+fn parse_metric(value: &str) -> Result<Metric> {
+    match value.to_ascii_lowercase().as_str() {
+        "l2" => Ok(Metric::L2),
+        "ip" | "inner_product" => Ok(Metric::Ip),
+        "cosine" | "cos" => Ok(Metric::Cos),
+        other => Err(Error::Invalid(format!(
+            "invalid metric '{other}' for a SPANN index"
+        ))),
+    }
+}
+
+fn parse_fill_factor(value: &str) -> Result<f32> {
+    value.parse::<f32>().map_err(|_| {
+        Error::Invalid(format!(
+            "invalid fill_factor '{value}' (expected 0.3..=1.0)"
+        ))
+    })
+}
+
+fn parse_encode(value: &str) -> Result<Encode> {
+    Encode::parse(value).ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid encode '{value}' (expected 'rabitq' or 'none')"
+        ))
+    })
+}
+
+fn parse_seed(value: &str) -> Result<u64> {
+    value
+        .parse::<u64>()
+        .map_err(|_| Error::Invalid(format!("invalid seed '{value}' (expected a u64)")))
+}
+
+fn parse_adaptive_beam(value: &str) -> Result<bool> {
+    value.parse::<bool>().map_err(|_| {
+        Error::Invalid(format!(
+            "invalid adaptive_beam '{value}' (expected 'true' or 'false')"
+        ))
+    })
 }
 
 fn parse_usize(key: &str, value: &str) -> Result<usize> {

@@ -68,102 +68,131 @@ fn evaluate_mask(
             batch.data[column(pos)?].cmp_mask(op, value)
         }
         Expr::Like(value, pattern, escape, negated) if allow_literal_like => {
-            let (Expr::Column(pos), Expr::Literal(Value::Str(pattern))) =
-                (value.as_ref(), pattern.as_ref())
-            else {
-                return None;
-            };
-            let literal = LiteralLike::parse(pattern, escape.unwrap_or('\\'))?;
-            let ColumnData::Utf8 { text, valid } = &batch.data[column(*pos)?] else {
-                return None;
-            };
-            debug_assert_eq!(text.len(), batch.row_count);
-            Some(
-                (0..text.len())
-                    .map(|row| {
-                        valid
-                            .get(row)
-                            .then(|| literal.matches(text.get(row)) != *negated)
-                    })
-                    .collect(),
-            )
+            literal_like_mask(value, pattern, *escape, *negated, batch, column)
         }
-        Expr::And(a, b) => {
-            let left = evaluate_mask(a, batch, column, allow_literal_like)?;
-            let right = evaluate_mask(b, batch, column, allow_literal_like)?;
-            Some(and_mask(&left, &right))
-        }
-        Expr::Or(a, b) => {
-            let left = evaluate_mask(a, batch, column, allow_literal_like)?;
-            let right = evaluate_mask(b, batch, column, allow_literal_like)?;
-            Some(or_mask(&left, &right))
-        }
+        Expr::And(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, and_mask),
+        Expr::Or(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, or_mask),
         Expr::Not(a) => Some(not_mask(&evaluate_mask(
             a,
             batch,
             column,
             allow_literal_like,
         )?)),
-        Expr::IsNull(a, neg) => {
-            let Expr::Column(pos) = **a else {
-                return None;
-            };
-            let nulls = batch.data[column(pos)?].null_mask();
-            Some(
-                nulls
-                    .into_iter()
-                    .map(|is_null| Some(is_null != *neg))
-                    .collect(),
-            )
-        }
-        Expr::In(a, values, negated) => {
-            let Expr::Column(pos) = **a else {
-                return None;
-            };
-            let data = &batch.data[column(pos)?];
-            let nulls = data.null_mask();
-            let has_null_literal = values
-                .iter()
-                .any(|v| matches!(v, Expr::Literal(Value::Null)));
-            let mut matched = vec![false; batch.row_count];
-            for value in values {
-                let Expr::Literal(value) = value else {
-                    return None;
-                };
-                if matches!(value, Value::Null) {
-                    continue;
-                }
-                // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
-                // falls back to the row path, which applies the implicit coercion.
-                let equal = data.cmp_mask(CmpOp::Eq, value)?;
-                for (hit, bit) in matched.iter_mut().zip(equal) {
-                    *hit |= bit == Some(true);
-                }
-            }
-            // Same three-valued rules as `Expr::eval`: a NULL cell is unknown, a
-            // match decides regardless of NULLs in the list, and no match with a
-            // NULL in the list is unknown.
-            Some(
-                (0..batch.row_count)
-                    .map(|row| {
-                        if nulls[row] {
-                            None
-                        } else if matched[row] {
-                            Some(!*negated)
-                        } else if has_null_literal {
-                            None
-                        } else {
-                            Some(*negated)
-                        }
-                    })
-                    .collect(),
-            )
-        }
+        Expr::IsNull(a, neg) => is_null_mask(a, *neg, batch, column),
+        Expr::In(a, values, negated) => in_list_mask(a, values, *negated, batch, column),
         // A bare boolean column: `WHERE flag` (NULL is "not true", not false).
         Expr::Column(pos) => batch.data[column(*pos)?].bool_mask(),
         Expr::Literal(Value::Bool(value)) => Some(vec![Some(*value); batch.row_count]),
         _ => None,
     }
+}
+
+fn combine_expr_masks(
+    a: &Expr,
+    b: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+    allow_literal_like: bool,
+    combine: fn(&[Option<bool>], &[Option<bool>]) -> Vec<Option<bool>>,
+) -> Option<Vec<Option<bool>>> {
+    let left = evaluate_mask(a, batch, column, allow_literal_like)?;
+    let right = evaluate_mask(b, batch, column, allow_literal_like)?;
+    Some(combine(&left, &right))
+}
+
+fn literal_like_mask(
+    value: &Expr,
+    pattern: &Expr,
+    escape: Option<char>,
+    negated: bool,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let (Expr::Column(pos), Expr::Literal(Value::Str(pattern))) = (value, pattern) else {
+        return None;
+    };
+    let literal = LiteralLike::parse(pattern, escape.unwrap_or('\\'))?;
+    let ColumnData::Utf8 { text, valid } = &batch.data[column(*pos)?] else {
+        return None;
+    };
+    debug_assert_eq!(text.len(), batch.row_count);
+    Some(
+        (0..text.len())
+            .map(|row| {
+                valid
+                    .get(row)
+                    .then(|| literal.matches(text.get(row)) != negated)
+            })
+            .collect(),
+    )
+}
+
+fn is_null_mask(
+    a: &Expr,
+    neg: bool,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let Expr::Column(pos) = a else {
+        return None;
+    };
+    let nulls = batch.data[column(*pos)?].null_mask();
+    Some(
+        nulls
+            .into_iter()
+            .map(|is_null| Some(is_null != neg))
+            .collect(),
+    )
+}
+
+fn in_list_mask(
+    a: &Expr,
+    values: &[Expr],
+    negated: bool,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let Expr::Column(pos) = a else {
+        return None;
+    };
+    let data = &batch.data[column(*pos)?];
+    let nulls = data.null_mask();
+    let has_null_literal = values
+        .iter()
+        .any(|v| matches!(v, Expr::Literal(Value::Null)));
+    let mut matched = vec![false; batch.row_count];
+    for value in values {
+        let Expr::Literal(value) = value else {
+            return None;
+        };
+        if matches!(value, Value::Null) {
+            continue;
+        }
+        // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
+        // falls back to the row path, which applies the implicit coercion.
+        let equal = data.cmp_mask(CmpOp::Eq, value)?;
+        for (hit, bit) in matched.iter_mut().zip(equal) {
+            *hit |= bit == Some(true);
+        }
+    }
+    // Same three-valued rules as `Expr::eval`: a NULL cell is unknown, a
+    // match decides regardless of NULLs in the list, and no match with a
+    // NULL in the list is unknown.
+    Some(
+        (0..batch.row_count)
+            .map(|row| {
+                if nulls[row] {
+                    None
+                } else if matched[row] {
+                    Some(!negated)
+                } else if has_null_literal {
+                    None
+                } else {
+                    Some(negated)
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The rows kept by a three-valued mask: `Some(true)` only.

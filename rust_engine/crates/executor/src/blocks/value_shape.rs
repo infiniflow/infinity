@@ -259,82 +259,86 @@ pub(crate) fn encode_array_slot(
     let elem = array_shape(type_text)
         .ok_or_else(|| Error::Invalid(format!("not a supported array type: '{type_text}'")))?;
     match elem {
-        ArrayElem::Fixed(col) => {
-            let width = fixed_scalar_width(col)
-                .ok_or_else(|| Error::Invalid("array element is not fixed-width".into()))?;
-            let elems = parse_braces(value);
-            let offset = outline.len() as u64;
-            for e in &elems {
-                match encode_value("", col, e)? {
-                    Some(bytes) => outline.extend_from_slice(&bytes),
-                    // A NULL element is a zeroed slot (the element bitmap lives
-                    // in the inner column, which the C++ reader supplies).
-                    None => outline.extend_from_slice(&vec![0u8; width]),
-                }
-            }
-            Ok(Some(
-                storage::definition::format::varlen_count_offset_slot(elems.len() as u64, offset)
-                    .to_vec(),
-            ))
-        }
-        ArrayElem::Nested(col) => {
-            let width = fixed_scalar_width(col)
-                .ok_or_else(|| Error::Invalid("array element is not fixed-width".into()))?;
-            let groups = parse_nested_braces(value);
-            // Each inner array's data first (recording its offset), then the
-            // `ArrayType` slot that points at it; the outer slot points at the
-            // run of inner slots.
-            let mut inner_slots: Vec<[u8; 8]> = Vec::with_capacity(groups.len());
-            for g in &groups {
-                let data_offset = outline.len() as u64;
-                for e in g {
-                    match encode_value("", col, e)? {
-                        Some(bytes) => outline.extend_from_slice(&bytes),
-                        None => outline.extend_from_slice(&vec![0u8; width]),
-                    }
-                }
-                inner_slots.push(storage::definition::format::varlen_count_offset_slot(
-                    g.len() as u64,
-                    data_offset,
-                ));
-            }
-            let slots_offset = outline.len() as u64;
-            for s in &inner_slots {
-                outline.extend_from_slice(s);
-            }
-            Ok(Some(
-                storage::definition::format::varlen_count_offset_slot(
-                    groups.len() as u64,
-                    slots_offset,
-                )
-                .to_vec(),
-            ))
-        }
-        ArrayElem::VarLen(_) => {
-            // Each element is a 16-byte `VarcharT` slot; its payload inlines or
-            // moves to the outline per `encode_varchar_slot`. The outer slot
-            // points at the run of element slots.
-            let elems = parse_braces(value);
-            let mut slots: Vec<[u8; 16]> = Vec::with_capacity(elems.len());
-            for e in &elems {
-                slots.push(storage::definition::format::encode_varchar_slot(
-                    e.as_bytes(),
-                    outline,
-                ));
-            }
-            let slots_offset = outline.len() as u64;
-            for s in &slots {
-                outline.extend_from_slice(s);
-            }
-            Ok(Some(
-                storage::definition::format::varlen_count_offset_slot(
-                    slots.len() as u64,
-                    slots_offset,
-                )
-                .to_vec(),
-            ))
+        ArrayElem::Fixed(col) => encode_fixed_array(col, value, outline),
+        ArrayElem::Nested(col) => encode_nested_array(col, value, outline),
+        ArrayElem::VarLen(_) => encode_varlen_array(value, outline),
+    }
+}
+
+fn encode_fixed_array(col: i32, value: &str, outline: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    let width = fixed_scalar_width(col)
+        .ok_or_else(|| Error::Invalid("array element is not fixed-width".into()))?;
+    let elems = parse_braces(value);
+    let offset = outline.len() as u64;
+    append_fixed_array_elements(outline, col, &elems, width)?;
+    Ok(Some(
+        storage::definition::format::varlen_count_offset_slot(elems.len() as u64, offset).to_vec(),
+    ))
+}
+
+fn append_fixed_array_elements(
+    outline: &mut Vec<u8>,
+    col: i32,
+    elems: &[String],
+    width: usize,
+) -> Result<()> {
+    for e in elems {
+        match encode_value("", col, e)? {
+            Some(bytes) => outline.extend_from_slice(&bytes),
+            // A NULL element is a zeroed slot (the element bitmap lives
+            // in the inner column, which the C++ reader supplies).
+            None => outline.extend_from_slice(&vec![0u8; width]),
         }
     }
+    Ok(())
+}
+
+fn encode_nested_array(col: i32, value: &str, outline: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    let width = fixed_scalar_width(col)
+        .ok_or_else(|| Error::Invalid("array element is not fixed-width".into()))?;
+    let groups = parse_nested_braces(value);
+    // Each inner array's data first (recording its offset), then the
+    // `ArrayType` slot that points at it; the outer slot points at the
+    // run of inner slots.
+    let mut inner_slots: Vec<[u8; 8]> = Vec::with_capacity(groups.len());
+    for g in &groups {
+        let data_offset = outline.len() as u64;
+        append_fixed_array_elements(outline, col, g, width)?;
+        inner_slots.push(storage::definition::format::varlen_count_offset_slot(
+            g.len() as u64,
+            data_offset,
+        ));
+    }
+    let slots_offset = outline.len() as u64;
+    for s in &inner_slots {
+        outline.extend_from_slice(s);
+    }
+    Ok(Some(
+        storage::definition::format::varlen_count_offset_slot(groups.len() as u64, slots_offset)
+            .to_vec(),
+    ))
+}
+
+fn encode_varlen_array(value: &str, outline: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    // Each element is a 16-byte `VarcharT` slot; its payload inlines or
+    // moves to the outline per `encode_varchar_slot`. The outer slot
+    // points at the run of element slots.
+    let elems = parse_braces(value);
+    let mut slots: Vec<[u8; 16]> = Vec::with_capacity(elems.len());
+    for e in &elems {
+        slots.push(storage::definition::format::encode_varchar_slot(
+            e.as_bytes(),
+            outline,
+        ));
+    }
+    let slots_offset = outline.len() as u64;
+    for s in &slots {
+        outline.extend_from_slice(s);
+    }
+    Ok(Some(
+        storage::definition::format::varlen_count_offset_slot(slots.len() as u64, slots_offset)
+            .to_vec(),
+    ))
 }
 
 /// Decodes one array slot out of the outline.
@@ -344,51 +348,55 @@ pub(crate) fn decode_array_value(type_text: &str, slot: &[u8], outline: &[u8]) -
     let count = (word & 0xffff) as usize;
     let offset = (word >> 16) as usize;
     match elem {
-        ArrayElem::Fixed(col) => {
-            let width = fixed_scalar_width(col)?;
-            let tail = outline.get(offset..offset + count * width)?;
-            let mut parts = Vec::with_capacity(count);
-            for k in 0..count {
-                parts.push(decode_value("", col, tail, k, outline)?);
-            }
-            Some(format!("{{{}}}", parts.join(",")))
-        }
-        ArrayElem::Nested(col) => {
-            let width = fixed_scalar_width(col)?;
-            let mut groups = Vec::with_capacity(count);
-            for gi in 0..count {
-                let at = offset + gi * 8;
-                let inner = u64::from_le_bytes(outline.get(at..at + 8)?.try_into().ok()?);
-                let inner_count = (inner & 0xffff) as usize;
-                let inner_offset = (inner >> 16) as usize;
-                let mut parts = Vec::with_capacity(inner_count);
-                for k in 0..inner_count {
-                    let base = inner_offset + k * width;
-                    parts.push(decode_value(
-                        "",
-                        col,
-                        outline.get(base..base + width)?,
-                        0,
-                        outline,
-                    )?);
-                }
-                groups.push(format!("{{{}}}", parts.join(",")));
-            }
-            Some(format!("{{{}}}", groups.join(",")))
-        }
-        ArrayElem::VarLen(_) => {
-            let mut parts = Vec::with_capacity(count);
-            for k in 0..count {
-                let at = offset + k * 16;
-                let bytes = storage::definition::format::decode_varchar_slot(
-                    outline.get(at..at + 16)?,
-                    outline,
-                )?;
-                parts.push(String::from_utf8_lossy(&bytes).to_string());
-            }
-            Some(format!("{{{}}}", parts.join(",")))
-        }
+        ArrayElem::Fixed(col) => decode_fixed_array(col, outline, offset, count),
+        ArrayElem::Nested(col) => decode_nested_array(col, outline, offset, count),
+        ArrayElem::VarLen(_) => decode_varlen_array(outline, offset, count),
     }
+}
+
+fn decode_fixed_array(col: i32, outline: &[u8], offset: usize, count: usize) -> Option<String> {
+    let width = fixed_scalar_width(col)?;
+    let tail = outline.get(offset..offset + count * width)?;
+    let mut parts = Vec::with_capacity(count);
+    for k in 0..count {
+        parts.push(decode_value("", col, tail, k, outline)?);
+    }
+    Some(format!("{{{}}}", parts.join(",")))
+}
+
+fn decode_nested_array(col: i32, outline: &[u8], offset: usize, count: usize) -> Option<String> {
+    let width = fixed_scalar_width(col)?;
+    let mut groups = Vec::with_capacity(count);
+    for gi in 0..count {
+        let at = offset + gi * 8;
+        let inner = u64::from_le_bytes(outline.get(at..at + 8)?.try_into().ok()?);
+        let inner_count = (inner & 0xffff) as usize;
+        let inner_offset = (inner >> 16) as usize;
+        let mut parts = Vec::with_capacity(inner_count);
+        for k in 0..inner_count {
+            let base = inner_offset + k * width;
+            parts.push(decode_value(
+                "",
+                col,
+                outline.get(base..base + width)?,
+                0,
+                outline,
+            )?);
+        }
+        groups.push(format!("{{{}}}", parts.join(",")));
+    }
+    Some(format!("{{{}}}", groups.join(",")))
+}
+
+fn decode_varlen_array(outline: &[u8], offset: usize, count: usize) -> Option<String> {
+    let mut parts = Vec::with_capacity(count);
+    for k in 0..count {
+        let at = offset + k * 16;
+        let bytes =
+            storage::definition::format::decode_varchar_slot(outline.get(at..at + 16)?, outline)?;
+        parts.push(String::from_utf8_lossy(&bytes).to_string());
+    }
+    Some(format!("{{{}}}", parts.join(",")))
 }
 
 /// Encodes one tensor value: appends the element bytes to `outline` and returns
