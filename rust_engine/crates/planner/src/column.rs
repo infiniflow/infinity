@@ -24,7 +24,8 @@
 use std::collections::BTreeSet;
 
 use common::{Error, Result};
-use expression::Expr;
+use expression::{Expr, Value};
+use parser::AggFunc;
 
 use crate::optimize::OptimizerRule;
 use crate::{output_width, LogicalPlan};
@@ -72,59 +73,81 @@ pub fn collect_expr_columns(expr: &Expr, out: &mut BTreeSet<usize>) {
 /// Replaces every column reference through `map` (C++ `BindingRemapper`).
 pub fn remap_expr(expr: &Expr, map: &[Option<usize>]) -> Result<Expr> {
     Ok(match expr {
-        Expr::Column(i) => {
-            let mapped = map.get(*i).copied().flatten().ok_or_else(|| {
-                Error::Unexpected(format!("column {i} is not present in the remapping table"))
-            })?;
-            Expr::Column(mapped)
-        }
+        Expr::Column(i) => Expr::Column(remap_column(*i, map)?),
         Expr::Literal(v) => Expr::Literal(v.clone()),
-        Expr::Cmp(a, op, b) => Expr::Cmp(
-            Box::new(remap_expr(a, map)?),
-            *op,
-            Box::new(remap_expr(b, map)?),
-        ),
-        Expr::And(a, b) => Expr::And(Box::new(remap_expr(a, map)?), Box::new(remap_expr(b, map)?)),
-        Expr::Or(a, b) => Expr::Or(Box::new(remap_expr(a, map)?), Box::new(remap_expr(b, map)?)),
-        Expr::Not(a) => Expr::Not(Box::new(remap_expr(a, map)?)),
-        Expr::IsNull(a, neg) => Expr::IsNull(Box::new(remap_expr(a, map)?), *neg),
-        Expr::Like(a, b, esc, neg) => Expr::Like(
-            Box::new(remap_expr(a, map)?),
-            Box::new(remap_expr(b, map)?),
-            *esc,
-            *neg,
-        ),
-        Expr::In(a, vals, neg) => Expr::In(
-            Box::new(remap_expr(a, map)?),
-            vals.iter()
-                .map(|v| remap_expr(v, map))
-                .collect::<Result<Vec<_>>>()?,
-            *neg,
-        ),
-        Expr::Binary(a, op, b) => Expr::Binary(
-            Box::new(remap_expr(a, map)?),
-            *op,
-            Box::new(remap_expr(b, map)?),
-        ),
+        other => remap_compound(other, map)?,
+    })
+}
+
+fn remap_column(index: usize, map: &[Option<usize>]) -> Result<usize> {
+    map.get(index).copied().flatten().ok_or_else(|| {
+        Error::Unexpected(format!(
+            "column {index} is not present in the remapping table"
+        ))
+    })
+}
+
+fn remap_child(expr: &Expr, map: &[Option<usize>]) -> Result<Box<Expr>> {
+    Ok(Box::new(remap_expr(expr, map)?))
+}
+
+fn remap_pair(a: &Expr, b: &Expr, map: &[Option<usize>]) -> Result<(Box<Expr>, Box<Expr>)> {
+    Ok((remap_child(a, map)?, remap_child(b, map)?))
+}
+
+fn remap_expr_list(exprs: &[Expr], map: &[Option<usize>]) -> Result<Vec<Expr>> {
+    exprs.iter().map(|e| remap_expr(e, map)).collect()
+}
+
+fn remap_compound(expr: &Expr, map: &[Option<usize>]) -> Result<Expr> {
+    match expr {
+        Expr::Cmp(..) | Expr::And(..) | Expr::Or(..) | Expr::Binary(..) => {
+            remap_binary_compound(expr, map)
+        }
+        Expr::Not(a) => Ok(Expr::Not(remap_child(a, map)?)),
+        Expr::IsNull(a, neg) => Ok(Expr::IsNull(remap_child(a, map)?, *neg)),
+        other => remap_other_compound(other, map),
+    }
+}
+
+fn remap_binary_compound(expr: &Expr, map: &[Option<usize>]) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Cmp(a, op, b) => {
+            let (a, b) = remap_pair(a, b, map)?;
+            Expr::Cmp(a, *op, b)
+        }
+        Expr::And(a, b) => {
+            let (a, b) = remap_pair(a, b, map)?;
+            Expr::And(a, b)
+        }
+        Expr::Or(a, b) => {
+            let (a, b) = remap_pair(a, b, map)?;
+            Expr::Or(a, b)
+        }
+        Expr::Binary(a, op, b) => {
+            let (a, b) = remap_pair(a, b, map)?;
+            Expr::Binary(a, *op, b)
+        }
+        other => other.clone(),
+    })
+}
+
+fn remap_other_compound(expr: &Expr, map: &[Option<usize>]) -> Result<Expr> {
+    Ok(match expr {
+        Expr::Like(a, b, esc, neg) => {
+            let (a, b) = remap_pair(a, b, map)?;
+            Expr::Like(a, b, *esc, *neg)
+        }
+        Expr::In(a, vals, neg) => Expr::In(remap_child(a, map)?, remap_expr_list(vals, map)?, *neg),
         Expr::Func { name, args } => Expr::Func {
             name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| remap_expr(a, map))
-                .collect::<Result<Vec<_>>>()?,
+            args: remap_expr_list(args, map)?,
         },
         Expr::FullText(i, q, opts) => {
-            let mapped = map.get(*i).copied().flatten().ok_or_else(|| {
-                Error::Unexpected(format!("column {i} is not present in the remapping table"))
-            })?;
-            Expr::FullText(mapped, q.clone(), opts.clone())
+            Expr::FullText(remap_column(*i, map)?, q.clone(), opts.clone())
         }
-        Expr::Regex(i, pat) => {
-            let mapped = map.get(*i).copied().flatten().ok_or_else(|| {
-                Error::Unexpected(format!("column {i} is not present in the remapping table"))
-            })?;
-            Expr::Regex(mapped, Box::new(remap_expr(pat, map)?))
-        }
+        Expr::Regex(i, pat) => Expr::Regex(remap_column(*i, map)?, remap_child(pat, map)?),
+        other => other.clone(),
     })
 }
 
@@ -142,79 +165,76 @@ fn indices(required: &BTreeSet<usize>) -> Vec<usize> {
 
 /// The highest column position any expression in `plan` reads.
 fn max_position(plan: &LogicalPlan) -> Option<usize> {
-    fn of_exprs(exprs: &[Expr], max: &mut Option<usize>) {
-        let mut cols = BTreeSet::new();
-        for expr in exprs {
-            collect_expr_columns(expr, &mut cols);
-        }
-        if let Some(last) = cols.last() {
-            *max = Some(max.map_or(*last, |m| m.max(*last)));
-        }
-    }
-    fn walk(plan: &LogicalPlan, max: &mut Option<usize>) {
-        match plan {
-            LogicalPlan::CrossProduct { .. } => {
-                if let Some(last) = output_width(plan).checked_sub(1) {
-                    *max = Some(max.map_or(last, |m| m.max(last)));
-                }
-            }
-            LogicalPlan::Values { columns, .. } => {
-                if !columns.is_empty() {
-                    *max = Some(max.map_or(columns.len() - 1, |m| m.max(columns.len() - 1)));
-                }
-            }
-            LogicalPlan::Scan { columns, .. } | LogicalPlan::IndexScan { columns, .. } => {
-                if !columns.is_empty() {
-                    *max = Some(max.map_or(columns.len() - 1, |m| m.max(columns.len() - 1)));
-                }
-            }
-            LogicalPlan::Projection { input, exprs, .. } => {
-                of_exprs(exprs, max);
-                walk(input, max);
-            }
-            LogicalPlan::Filter { input, predicate } => {
-                of_exprs(std::slice::from_ref(predicate), max);
-                walk(input, max);
-            }
-            LogicalPlan::Sort { input, keys } => {
-                let exprs: Vec<Expr> = keys.iter().map(|(e, _)| e.clone()).collect();
-                of_exprs(&exprs, max);
-                walk(input, max);
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_keys,
-                aggs,
-                ..
-            } => {
-                of_exprs(group_keys, max);
-                for (_, args, _, _) in aggs {
-                    if let Some(last) = args.iter().max() {
-                        *max = Some(max.map_or(*last, |m| m.max(*last)));
-                    }
-                }
-                walk(input, max);
-            }
-            LogicalPlan::Limit { input, .. } | LogicalPlan::Offset { input, .. } => {
-                walk(input, max)
-            }
-            LogicalPlan::Join {
-                left,
-                right,
-                left_key,
-                right_key,
-                left_width,
-            } => {
-                let pos = left_width + right_key;
-                *max = Some(max.map_or(pos.max(*left_key), |m| m.max(pos).max(*left_key)));
-                walk(left, max);
-                walk(right, max);
-            }
-        }
-    }
     let mut max = None;
-    walk(plan, &mut max);
+    max_position_walk(plan, &mut max);
     max
+}
+
+fn bump_max(max: &mut Option<usize>, value: Option<usize>) {
+    if let Some(last) = value {
+        *max = Some(max.map_or(last, |m| m.max(last)));
+    }
+}
+
+fn max_of_exprs(exprs: &[Expr], max: &mut Option<usize>) {
+    let mut cols = BTreeSet::new();
+    for expr in exprs {
+        collect_expr_columns(expr, &mut cols);
+    }
+    bump_max(max, cols.last().copied());
+}
+
+fn max_position_walk(plan: &LogicalPlan, max: &mut Option<usize>) {
+    match plan {
+        LogicalPlan::CrossProduct { .. } => {
+            bump_max(max, output_width(plan).checked_sub(1));
+        }
+        LogicalPlan::Values { columns, .. }
+        | LogicalPlan::Scan { columns, .. }
+        | LogicalPlan::IndexScan { columns, .. } => {
+            bump_max(max, columns.len().checked_sub(1));
+        }
+        LogicalPlan::Projection { input, exprs, .. } => {
+            max_of_exprs(exprs, max);
+            max_position_walk(input, max);
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            max_of_exprs(std::slice::from_ref(predicate), max);
+            max_position_walk(input, max);
+        }
+        LogicalPlan::Sort { input, keys } => {
+            let exprs: Vec<Expr> = keys.iter().map(|(e, _)| e.clone()).collect();
+            max_of_exprs(&exprs, max);
+            max_position_walk(input, max);
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_keys,
+            aggs,
+            ..
+        } => {
+            max_of_exprs(group_keys, max);
+            for (_, args, _, _) in aggs {
+                bump_max(max, args.iter().max().copied());
+            }
+            max_position_walk(input, max);
+        }
+        LogicalPlan::Limit { input, .. } | LogicalPlan::Offset { input, .. } => {
+            max_position_walk(input, max);
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            left_key,
+            right_key,
+            left_width,
+        } => {
+            let pos = left_width + right_key;
+            bump_max(max, Some(pos.max(*left_key)));
+            max_position_walk(left, max);
+            max_position_walk(right, max);
+        }
+    }
 }
 
 /// Prunes the columns produced/consumed by `plan`.
@@ -228,195 +248,44 @@ fn prune_node(
     prune_projections: bool,
 ) -> Result<(LogicalPlan, ColumnMap)> {
     match plan {
-        LogicalPlan::CrossProduct { tables } => {
-            let width = tables.iter().map(|(_, cols)| cols.len()).sum();
-            let mut offset = 0;
-            let tables = tables
-                .into_iter()
-                .map(|(name, columns)| {
-                    let base = offset;
-                    offset += columns.len();
-                    let kept = columns
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(i, c)| required.contains(&(base + i)).then_some(c))
-                        .collect();
-                    (name, kept)
-                })
-                .collect();
-            Ok((
-                LogicalPlan::CrossProduct { tables },
-                map_for(&indices(required), width),
-            ))
-        }
-        LogicalPlan::Values { columns, rows } => {
-            let keep = indices(required);
-            let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
-            let kept_rows = rows
-                .into_iter()
-                .map(|row| keep.iter().map(|i| row[*i].clone()).collect())
-                .collect();
-            let map = map_for(&keep, columns.len());
-            Ok((
-                LogicalPlan::Values {
-                    columns: kept_columns,
-                    rows: kept_rows,
-                },
-                map,
-            ))
-        }
-        LogicalPlan::Scan { table, columns } => {
-            let keep = indices(required);
-            let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
-            let map = map_for(&keep, columns.len());
-            Ok((
-                LogicalPlan::Scan {
-                    table,
-                    columns: kept_columns,
-                },
-                map,
-            ))
-        }
+        LogicalPlan::CrossProduct { tables } => prune_cross_product(tables, required),
+        LogicalPlan::Values { columns, rows } => prune_values(columns, rows, required),
+        LogicalPlan::Scan { table, columns } => prune_scan(table, columns, required),
         // C++ `ColumnPruner`: `case LogicalNodeType::kIndexScan: // do not
         // visit node expression`. The candidate's evaluator addresses columns
         // by position, so narrowing the scan under it would mis-bind them.
-        plan @ LogicalPlan::IndexScan { .. } => {
-            let width = output_width(&plan);
-            Ok((plan, map_for(&(0..width).collect::<Vec<_>>(), width)))
-        }
+        plan @ LogicalPlan::IndexScan { .. } => prune_index_scan(plan),
         LogicalPlan::Projection {
             input,
             exprs,
             names,
-        } => {
-            let keep: Vec<usize> = if prune_projections {
-                indices(required)
-                    .into_iter()
-                    .filter(|i| *i < exprs.len())
-                    .collect()
-            } else {
-                (0..exprs.len()).collect()
-            };
-            let kept_exprs: Vec<Expr> = keep.iter().map(|i| exprs[*i].clone()).collect();
-            let kept_names: Vec<String> = keep.iter().map(|i| names[*i].clone()).collect();
-            let input_required = required_refs(kept_exprs.clone());
-            let (new_input, input_map) = prune_node(*input, &input_required, prune_projections)?;
-            let remapper = ColumnRemapper::new(input_map.clone());
-            let exprs = kept_exprs
-                .iter()
-                .map(|e| remapper.remap_expr(e))
-                .collect::<Result<Vec<_>>>()?;
-            let map = map_for(&keep, names.len());
-            Ok((
-                LogicalPlan::Projection {
-                    input: Box::new(new_input),
-                    exprs,
-                    names: kept_names,
-                },
-                map,
-            ))
-        }
+        } => prune_projection(*input, exprs, names, required, prune_projections),
         LogicalPlan::Aggregate {
             input,
             group_keys,
             group_names,
             aggs,
-        } => {
-            let group_len = group_keys.len();
-            let old_agg_len = aggs.len();
-            // Group keys define the groups and cannot be removed; aggregates
-            // that nothing references are pruned (C++ `ClearUnusedExpressions`).
-            let kept: Vec<(usize, _)> = aggs
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| required.contains(&(group_len + i)))
-                .map(|(i, a)| (i, a.clone()))
-                .collect();
-            let kept_aggs: Vec<_> = kept.iter().map(|(_, a)| a.clone()).collect();
-            let mut input_required = required_refs(group_keys.clone());
-            for (_, args, _, _) in &kept_aggs {
-                input_required.extend(args.iter().copied());
-            }
-            let (new_input, input_map) = prune_node(*input, &input_required, prune_projections)?;
-            let remapper = ColumnRemapper::new(input_map.clone());
-            let group_keys = group_keys
-                .iter()
-                .map(|e| remapper.remap_expr(e))
-                .collect::<Result<Vec<_>>>()?;
-            let aggs = kept_aggs
-                .into_iter()
-                .map(|(f, args, distinct, label)| {
-                    Ok((f, remap_agg_args(args, &input_map)?, distinct, label))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut map = vec![None; group_len + old_agg_len];
-            for (i, slot) in map.iter_mut().enumerate().take(group_len) {
-                *slot = Some(i);
-            }
-            for (new_i, (old_i, _)) in kept.iter().enumerate() {
-                map[group_len + old_i] = Some(group_len + new_i);
-            }
-            Ok((
-                LogicalPlan::Aggregate {
-                    input: Box::new(new_input),
-                    group_keys,
-                    group_names,
-                    aggs,
-                },
-                map,
-            ))
-        }
+        } => prune_aggregate(
+            *input,
+            group_keys,
+            group_names,
+            aggs,
+            required,
+            prune_projections,
+        ),
         LogicalPlan::Filter { input, predicate } => {
-            let mut input_required = required.clone();
-            collect_expr_columns(&predicate, &mut input_required);
-            let (new_input, input_map) = prune_node(*input, &input_required, prune_projections)?;
-            let remapper = ColumnRemapper::new(input_map.clone());
-            Ok((
-                LogicalPlan::Filter {
-                    input: Box::new(new_input),
-                    predicate: remapper.remap_expr(&predicate)?,
-                },
-                input_map,
-            ))
+            prune_filter(*input, predicate, required, prune_projections)
         }
-        LogicalPlan::Sort { input, keys } => {
-            let mut input_required = required.clone();
-            for (key, _) in &keys {
-                collect_expr_columns(key, &mut input_required);
-            }
-            let (new_input, input_map) = prune_node(*input, &input_required, prune_projections)?;
-            let remapper = ColumnRemapper::new(input_map.clone());
-            let keys = keys
-                .iter()
-                .map(|(key, asc)| Ok((remapper.remap_expr(key)?, *asc)))
-                .collect::<Result<Vec<_>>>()?;
-            Ok((
-                LogicalPlan::Sort {
-                    input: Box::new(new_input),
-                    keys,
-                },
-                input_map,
-            ))
-        }
+        LogicalPlan::Sort { input, keys } => prune_sort(*input, keys, required, prune_projections),
         LogicalPlan::Limit { input, n } => {
-            let (new_input, input_map) = prune_node(*input, required, prune_projections)?;
-            Ok((
-                LogicalPlan::Limit {
-                    input: Box::new(new_input),
-                    n,
-                },
-                input_map,
-            ))
+            prune_passthrough(*input, required, prune_projections, |input| {
+                LogicalPlan::Limit { input, n }
+            })
         }
         LogicalPlan::Offset { input, n } => {
-            let (new_input, input_map) = prune_node(*input, required, prune_projections)?;
-            Ok((
-                LogicalPlan::Offset {
-                    input: Box::new(new_input),
-                    n,
-                },
-                input_map,
-            ))
+            prune_passthrough(*input, required, prune_projections, |input| {
+                LogicalPlan::Offset { input, n }
+            })
         }
         LogicalPlan::Join {
             left,
@@ -424,57 +293,302 @@ fn prune_node(
             left_key,
             right_key,
             left_width,
-        } => {
-            let old_right_width = output_width(&right);
-            let mut left_required: BTreeSet<usize> = required
-                .iter()
-                .copied()
-                .filter(|i| *i < left_width)
+        } => prune_join(
+            *left,
+            *right,
+            left_key,
+            right_key,
+            left_width,
+            required,
+            prune_projections,
+        ),
+    }
+}
+
+fn prune_cross_product(
+    tables: Vec<(String, Vec<String>)>,
+    required: &BTreeSet<usize>,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let width = tables.iter().map(|(_, cols)| cols.len()).sum();
+    let mut offset = 0;
+    let tables = tables
+        .into_iter()
+        .map(|(name, columns)| {
+            let base = offset;
+            offset += columns.len();
+            let kept = columns
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, c)| required.contains(&(base + i)).then_some(c))
                 .collect();
-            left_required.insert(left_key);
-            let mut right_required: BTreeSet<usize> = required
-                .iter()
-                .copied()
-                .filter(|i| *i >= left_width)
-                .map(|i| i - left_width)
-                .collect();
-            right_required.insert(right_key);
-            let (new_left, left_map) = prune_node(*left, &left_required, prune_projections)?;
-            let (new_right, right_map) = prune_node(*right, &right_required, prune_projections)?;
-            let new_left_width = output_width(&new_left);
-            let new_left_key = left_map
-                .get(left_key)
-                .copied()
-                .flatten()
-                .ok_or_else(|| Error::Unexpected("join left key was pruned".into()))?;
-            let new_right_key = right_map
-                .get(right_key)
-                .copied()
-                .flatten()
-                .ok_or_else(|| Error::Unexpected("join right key was pruned".into()))?;
-            let mut map = vec![None; left_width + old_right_width];
-            for (i, slot) in left_map.iter().enumerate() {
-                if i < map.len() {
-                    map[i] = *slot;
-                }
-            }
-            for (i, slot) in right_map.iter().enumerate() {
-                if let Some(new_i) = slot {
-                    map[left_width + i] = Some(new_left_width + new_i);
-                }
-            }
-            Ok((
-                LogicalPlan::Join {
-                    left: Box::new(new_left),
-                    right: Box::new(new_right),
-                    left_key: new_left_key,
-                    right_key: new_right_key,
-                    left_width: new_left_width,
-                },
-                map,
-            ))
+            (name, kept)
+        })
+        .collect();
+    Ok((
+        LogicalPlan::CrossProduct { tables },
+        map_for(&indices(required), width),
+    ))
+}
+
+fn prune_values(
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+    required: &BTreeSet<usize>,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let keep = indices(required);
+    let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
+    let kept_rows = rows
+        .into_iter()
+        .map(|row| keep.iter().map(|i| row[*i].clone()).collect())
+        .collect();
+    let map = map_for(&keep, columns.len());
+    Ok((
+        LogicalPlan::Values {
+            columns: kept_columns,
+            rows: kept_rows,
+        },
+        map,
+    ))
+}
+
+fn prune_scan(
+    table: String,
+    columns: Vec<String>,
+    required: &BTreeSet<usize>,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let keep = indices(required);
+    let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
+    let map = map_for(&keep, columns.len());
+    Ok((
+        LogicalPlan::Scan {
+            table,
+            columns: kept_columns,
+        },
+        map,
+    ))
+}
+
+fn prune_index_scan(plan: LogicalPlan) -> Result<(LogicalPlan, ColumnMap)> {
+    let width = output_width(&plan);
+    Ok((plan, map_for(&(0..width).collect::<Vec<_>>(), width)))
+}
+
+fn prune_projection(
+    input: LogicalPlan,
+    exprs: Vec<Expr>,
+    names: Vec<String>,
+    required: &BTreeSet<usize>,
+    prune_projections: bool,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let keep: Vec<usize> = if prune_projections {
+        indices(required)
+            .into_iter()
+            .filter(|i| *i < exprs.len())
+            .collect()
+    } else {
+        (0..exprs.len()).collect()
+    };
+    let kept_exprs: Vec<Expr> = keep.iter().map(|i| exprs[*i].clone()).collect();
+    let kept_names: Vec<String> = keep.iter().map(|i| names[*i].clone()).collect();
+    let input_required = required_refs(kept_exprs.clone());
+    let (new_input, input_map) = prune_node(input, &input_required, prune_projections)?;
+    let remapper = ColumnRemapper::new(input_map.clone());
+    let exprs = kept_exprs
+        .iter()
+        .map(|e| remapper.remap_expr(e))
+        .collect::<Result<Vec<_>>>()?;
+    let map = map_for(&keep, names.len());
+    Ok((
+        LogicalPlan::Projection {
+            input: Box::new(new_input),
+            exprs,
+            names: kept_names,
+        },
+        map,
+    ))
+}
+
+fn prune_aggregate(
+    input: LogicalPlan,
+    group_keys: Vec<Expr>,
+    group_names: Vec<String>,
+    aggs: Vec<(AggFunc, Vec<usize>, bool, String)>,
+    required: &BTreeSet<usize>,
+    prune_projections: bool,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let group_len = group_keys.len();
+    let old_agg_len = aggs.len();
+    // Group keys define the groups and cannot be removed; aggregates
+    // that nothing references are pruned (C++ `ClearUnusedExpressions`).
+    let kept: Vec<(usize, _)> = aggs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| required.contains(&(group_len + i)))
+        .map(|(i, a)| (i, a.clone()))
+        .collect();
+    let kept_aggs: Vec<_> = kept.iter().map(|(_, a)| a.clone()).collect();
+    let mut input_required = required_refs(group_keys.clone());
+    for (_, args, _, _) in &kept_aggs {
+        input_required.extend(args.iter().copied());
+    }
+    let (new_input, input_map) = prune_node(input, &input_required, prune_projections)?;
+    let remapper = ColumnRemapper::new(input_map.clone());
+    let group_keys = group_keys
+        .iter()
+        .map(|e| remapper.remap_expr(e))
+        .collect::<Result<Vec<_>>>()?;
+    let aggs = kept_aggs
+        .into_iter()
+        .map(|(f, args, distinct, label)| {
+            Ok((f, remap_agg_args(args, &input_map)?, distinct, label))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut map = vec![None; group_len + old_agg_len];
+    for (i, slot) in map.iter_mut().enumerate().take(group_len) {
+        *slot = Some(i);
+    }
+    for (new_i, (old_i, _)) in kept.iter().enumerate() {
+        map[group_len + old_i] = Some(group_len + new_i);
+    }
+    Ok((
+        LogicalPlan::Aggregate {
+            input: Box::new(new_input),
+            group_keys,
+            group_names,
+            aggs,
+        },
+        map,
+    ))
+}
+
+fn prune_filter(
+    input: LogicalPlan,
+    predicate: Expr,
+    required: &BTreeSet<usize>,
+    prune_projections: bool,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let mut input_required = required.clone();
+    collect_expr_columns(&predicate, &mut input_required);
+    let (new_input, input_map) = prune_node(input, &input_required, prune_projections)?;
+    let remapper = ColumnRemapper::new(input_map.clone());
+    Ok((
+        LogicalPlan::Filter {
+            input: Box::new(new_input),
+            predicate: remapper.remap_expr(&predicate)?,
+        },
+        input_map,
+    ))
+}
+
+fn prune_sort(
+    input: LogicalPlan,
+    keys: Vec<(Expr, bool)>,
+    required: &BTreeSet<usize>,
+    prune_projections: bool,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let mut input_required = required.clone();
+    for (key, _) in &keys {
+        collect_expr_columns(key, &mut input_required);
+    }
+    let (new_input, input_map) = prune_node(input, &input_required, prune_projections)?;
+    let remapper = ColumnRemapper::new(input_map.clone());
+    let keys = keys
+        .iter()
+        .map(|(key, asc)| Ok((remapper.remap_expr(key)?, *asc)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        LogicalPlan::Sort {
+            input: Box::new(new_input),
+            keys,
+        },
+        input_map,
+    ))
+}
+
+fn prune_passthrough(
+    input: LogicalPlan,
+    required: &BTreeSet<usize>,
+    prune_projections: bool,
+    wrap: impl FnOnce(Box<LogicalPlan>) -> LogicalPlan,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let (new_input, input_map) = prune_node(input, required, prune_projections)?;
+    Ok((wrap(Box::new(new_input)), input_map))
+}
+
+fn prune_join(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    left_key: usize,
+    right_key: usize,
+    left_width: usize,
+    required: &BTreeSet<usize>,
+    prune_projections: bool,
+) -> Result<(LogicalPlan, ColumnMap)> {
+    let old_right_width = output_width(&right);
+    let mut left_required: BTreeSet<usize> = required
+        .iter()
+        .copied()
+        .filter(|i| *i < left_width)
+        .collect();
+    left_required.insert(left_key);
+    let mut right_required: BTreeSet<usize> = required
+        .iter()
+        .copied()
+        .filter(|i| *i >= left_width)
+        .map(|i| i - left_width)
+        .collect();
+    right_required.insert(right_key);
+    let (new_left, left_map) = prune_node(left, &left_required, prune_projections)?;
+    let (new_right, right_map) = prune_node(right, &right_required, prune_projections)?;
+    let new_left_width = output_width(&new_left);
+    let new_left_key = left_map
+        .get(left_key)
+        .copied()
+        .flatten()
+        .ok_or_else(|| Error::Unexpected("join left key was pruned".into()))?;
+    let new_right_key = right_map
+        .get(right_key)
+        .copied()
+        .flatten()
+        .ok_or_else(|| Error::Unexpected("join right key was pruned".into()))?;
+    let map = join_pruned_map(
+        left_width,
+        old_right_width,
+        &left_map,
+        &right_map,
+        new_left_width,
+    );
+    Ok((
+        LogicalPlan::Join {
+            left: Box::new(new_left),
+            right: Box::new(new_right),
+            left_key: new_left_key,
+            right_key: new_right_key,
+            left_width: new_left_width,
+        },
+        map,
+    ))
+}
+
+fn join_pruned_map(
+    left_width: usize,
+    old_right_width: usize,
+    left_map: &ColumnMap,
+    right_map: &ColumnMap,
+    new_left_width: usize,
+) -> ColumnMap {
+    let mut map = vec![None; left_width + old_right_width];
+    for (i, slot) in left_map.iter().enumerate() {
+        if i < map.len() {
+            map[i] = *slot;
         }
     }
+    for (i, slot) in right_map.iter().enumerate() {
+        if let Some(new_i) = slot {
+            map[left_width + i] = Some(new_left_width + new_i);
+        }
+    }
+    map
 }
 
 fn map_for(keep: &[usize], width: usize) -> ColumnMap {
@@ -572,95 +686,138 @@ impl OptimizerRule for ColumnRemapper {
 }
 
 fn remap_plan(plan: LogicalPlan, map: &[Option<usize>]) -> Result<LogicalPlan> {
-    Ok(match plan {
-        LogicalPlan::Values { columns, rows } => LogicalPlan::Values { columns, rows },
-        LogicalPlan::Scan { table, columns } => LogicalPlan::Scan { table, columns },
-        plan @ (LogicalPlan::IndexScan { .. } | LogicalPlan::CrossProduct { .. }) => plan,
+    match plan {
+        LogicalPlan::Values { columns, rows } => Ok(LogicalPlan::Values { columns, rows }),
+        LogicalPlan::Scan { table, columns } => Ok(LogicalPlan::Scan { table, columns }),
+        plan @ (LogicalPlan::IndexScan { .. } | LogicalPlan::CrossProduct { .. }) => Ok(plan),
+        plan => remap_complex_plan(plan, map),
+    }
+}
+
+fn remap_complex_plan(plan: LogicalPlan, map: &[Option<usize>]) -> Result<LogicalPlan> {
+    match plan {
         LogicalPlan::Projection {
             input,
             exprs,
             names,
-        } => LogicalPlan::Projection {
-            input: Box::new(remap_plan(*input, map)?),
-            exprs: exprs
-                .iter()
-                .map(|e| remap_expr(e, map))
-                .collect::<Result<Vec<_>>>()?,
-            names,
-        },
+        } => remap_projection(*input, exprs, names, map),
         LogicalPlan::Aggregate {
             input,
             group_keys,
             group_names,
             aggs,
-        } => LogicalPlan::Aggregate {
-            input: Box::new(remap_plan(*input, map)?),
-            group_keys: group_keys
-                .iter()
-                .map(|e| remap_expr(e, map))
-                .collect::<Result<Vec<_>>>()?,
-            group_names,
-            aggs: aggs
-                .into_iter()
-                .map(|(f, args, distinct, label)| {
-                    Ok((f, remap_agg_args(args, map)?, distinct, label))
-                })
-                .collect::<Result<Vec<_>>>()?,
-        },
-        LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
-            input: Box::new(remap_plan(*input, map)?),
-            predicate: remap_expr(&predicate, map)?,
-        },
-        LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
-            input: Box::new(remap_plan(*input, map)?),
-            keys: keys
-                .iter()
-                .map(|(e, asc)| Ok((remap_expr(e, map)?, *asc)))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        LogicalPlan::Limit { input, n } => LogicalPlan::Limit {
-            input: Box::new(remap_plan(*input, map)?),
+        } => remap_aggregate(*input, group_keys, group_names, aggs, map),
+        LogicalPlan::Filter { input, predicate } => remap_filter(*input, predicate, map),
+        LogicalPlan::Sort { input, keys } => remap_sort(*input, keys, map),
+        LogicalPlan::Limit { input, n } => Ok(LogicalPlan::Limit {
+            input: remap_boxed_plan(*input, map)?,
             n,
-        },
-        LogicalPlan::Offset { input, n } => LogicalPlan::Offset {
-            input: Box::new(remap_plan(*input, map)?),
+        }),
+        LogicalPlan::Offset { input, n } => Ok(LogicalPlan::Offset {
+            input: remap_boxed_plan(*input, map)?,
             n,
-        },
+        }),
         LogicalPlan::Join {
             left,
             right,
             left_key,
             right_key,
             left_width,
-        } => {
-            let new_left_key = map
-                .get(left_key)
-                .copied()
-                .flatten()
-                .ok_or_else(|| Error::Unexpected("join left key was pruned".into()))?;
-            let new_right_key = map
-                .get(left_width + right_key)
-                .copied()
-                .flatten()
-                .ok_or_else(|| Error::Unexpected("join right key was pruned".into()))?;
-            let left_map: ColumnMap = (0..left_width)
-                .map(|i| map.get(i).copied().flatten())
-                .collect();
-            let new_left = remap_plan(*left, &left_map)?;
-            let new_left_width = output_width(&new_left);
-            let right_map: ColumnMap = map
-                .iter()
-                .skip(left_width)
-                .map(|slot| slot.map(|v| v.saturating_sub(new_left_width)))
-                .collect();
-            LogicalPlan::Join {
-                left: Box::new(new_left),
-                right: Box::new(remap_plan(*right, &right_map)?),
-                left_key: new_left_key,
-                right_key: new_right_key.saturating_sub(new_left_width),
-                left_width: new_left_width,
-            }
-        }
+        } => remap_join(*left, *right, left_key, right_key, left_width, map),
+        other => Ok(other),
+    }
+}
+
+fn remap_boxed_plan(plan: LogicalPlan, map: &[Option<usize>]) -> Result<Box<LogicalPlan>> {
+    Ok(Box::new(remap_plan(plan, map)?))
+}
+
+fn remap_projection(
+    input: LogicalPlan,
+    exprs: Vec<Expr>,
+    names: Vec<String>,
+    map: &[Option<usize>],
+) -> Result<LogicalPlan> {
+    Ok(LogicalPlan::Projection {
+        input: remap_boxed_plan(input, map)?,
+        exprs: remap_expr_list(&exprs, map)?,
+        names,
+    })
+}
+
+fn remap_aggregate(
+    input: LogicalPlan,
+    group_keys: Vec<Expr>,
+    group_names: Vec<String>,
+    aggs: Vec<(AggFunc, Vec<usize>, bool, String)>,
+    map: &[Option<usize>],
+) -> Result<LogicalPlan> {
+    Ok(LogicalPlan::Aggregate {
+        input: remap_boxed_plan(input, map)?,
+        group_keys: remap_expr_list(&group_keys, map)?,
+        group_names,
+        aggs: aggs
+            .into_iter()
+            .map(|(f, args, distinct, label)| Ok((f, remap_agg_args(args, map)?, distinct, label)))
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+fn remap_filter(input: LogicalPlan, predicate: Expr, map: &[Option<usize>]) -> Result<LogicalPlan> {
+    Ok(LogicalPlan::Filter {
+        input: remap_boxed_plan(input, map)?,
+        predicate: remap_expr(&predicate, map)?,
+    })
+}
+
+fn remap_sort(
+    input: LogicalPlan,
+    keys: Vec<(Expr, bool)>,
+    map: &[Option<usize>],
+) -> Result<LogicalPlan> {
+    Ok(LogicalPlan::Sort {
+        input: remap_boxed_plan(input, map)?,
+        keys: keys
+            .iter()
+            .map(|(e, asc)| Ok((remap_expr(e, map)?, *asc)))
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+fn remap_join(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    left_key: usize,
+    right_key: usize,
+    left_width: usize,
+    map: &[Option<usize>],
+) -> Result<LogicalPlan> {
+    let new_left_key = map
+        .get(left_key)
+        .copied()
+        .flatten()
+        .ok_or_else(|| Error::Unexpected("join left key was pruned".into()))?;
+    let new_right_key = map
+        .get(left_width + right_key)
+        .copied()
+        .flatten()
+        .ok_or_else(|| Error::Unexpected("join right key was pruned".into()))?;
+    let left_map: ColumnMap = (0..left_width)
+        .map(|i| map.get(i).copied().flatten())
+        .collect();
+    let new_left = remap_plan(left, &left_map)?;
+    let new_left_width = output_width(&new_left);
+    let right_map: ColumnMap = map
+        .iter()
+        .skip(left_width)
+        .map(|slot| slot.map(|v| v.saturating_sub(new_left_width)))
+        .collect();
+    Ok(LogicalPlan::Join {
+        left: Box::new(new_left),
+        right: Box::new(remap_plan(right, &right_map)?),
+        left_key: new_left_key,
+        right_key: new_right_key.saturating_sub(new_left_width),
+        left_width: new_left_width,
     })
 }
 
@@ -736,40 +893,17 @@ fn push_scan_load(
 fn collect_loads(plan: &LogicalPlan, required: &BTreeSet<usize>, out: &mut Vec<ScanLoad>) {
     match plan {
         LogicalPlan::Scan { table, columns } | LogicalPlan::IndexScan { table, columns, .. } => {
-            let column_indices: Vec<usize> = required
-                .iter()
-                .copied()
-                .filter(|i| *i < columns.len())
-                .collect();
-            push_scan_load(out, table, columns, column_indices);
+            collect_scan_load(table, columns, required, out);
         }
         LogicalPlan::Projection { input, exprs, .. } => {
-            let mut req = BTreeSet::new();
-            for i in required {
-                if let Some(e) = exprs.get(*i) {
-                    collect_expr_columns(e, &mut req);
-                }
-            }
-            collect_loads(input, &req, out);
+            collect_projection_loads(input, exprs, required, out);
         }
         LogicalPlan::Aggregate {
             input,
             group_keys,
             aggs,
             ..
-        } => {
-            let mut req = BTreeSet::new();
-            for key in group_keys {
-                collect_expr_columns(key, &mut req);
-            }
-            let group_len = group_keys.len();
-            for (i, (_, args, _, _)) in aggs.iter().enumerate() {
-                if required.contains(&(group_len + i)) {
-                    req.extend(args.iter().copied());
-                }
-            }
-            collect_loads(input, &req, out);
-        }
+        } => collect_aggregate_loads(input, group_keys, aggs, required, out),
         LogicalPlan::Filter { input, predicate } => {
             let mut req = required.clone();
             collect_expr_columns(predicate, &mut req);
@@ -791,34 +925,109 @@ fn collect_loads(plan: &LogicalPlan, required: &BTreeSet<usize>, out: &mut Vec<S
             left_key,
             right_key,
             left_width,
-        } => {
-            let mut left_req: BTreeSet<usize> = required
-                .iter()
-                .copied()
-                .filter(|i| *i < *left_width)
-                .collect();
-            left_req.insert(*left_key);
-            let mut right_req: BTreeSet<usize> = required
-                .iter()
-                .copied()
-                .filter(|i| *i >= *left_width)
-                .map(|i| i - *left_width)
-                .collect();
-            right_req.insert(*right_key);
-            collect_loads(left, &left_req, out);
-            collect_loads(right, &right_req, out);
-        }
+        } => collect_join_loads(
+            left,
+            right,
+            *left_key,
+            *right_key,
+            *left_width,
+            required,
+            out,
+        ),
         LogicalPlan::CrossProduct { tables } => {
-            let mut base = 0;
-            for (table, columns) in tables {
-                let column_indices: Vec<_> = (0..columns.len())
-                    .filter(|i| required.contains(&(base + i)))
-                    .collect();
-                push_scan_load(out, table, columns, column_indices);
-                base += columns.len();
-            }
+            collect_cross_product_loads(tables, required, out);
         }
         LogicalPlan::Values { .. } => {}
+    }
+}
+
+fn collect_scan_load(
+    table: &str,
+    columns: &[String],
+    required: &BTreeSet<usize>,
+    out: &mut Vec<ScanLoad>,
+) {
+    let column_indices: Vec<usize> = required
+        .iter()
+        .copied()
+        .filter(|i| *i < columns.len())
+        .collect();
+    push_scan_load(out, table, columns, column_indices);
+}
+
+fn collect_projection_loads(
+    input: &LogicalPlan,
+    exprs: &[Expr],
+    required: &BTreeSet<usize>,
+    out: &mut Vec<ScanLoad>,
+) {
+    let mut req = BTreeSet::new();
+    for i in required {
+        if let Some(e) = exprs.get(*i) {
+            collect_expr_columns(e, &mut req);
+        }
+    }
+    collect_loads(input, &req, out);
+}
+
+fn collect_aggregate_loads(
+    input: &LogicalPlan,
+    group_keys: &[Expr],
+    aggs: &[(AggFunc, Vec<usize>, bool, String)],
+    required: &BTreeSet<usize>,
+    out: &mut Vec<ScanLoad>,
+) {
+    let mut req = BTreeSet::new();
+    for key in group_keys {
+        collect_expr_columns(key, &mut req);
+    }
+    let group_len = group_keys.len();
+    for (i, (_, args, _, _)) in aggs.iter().enumerate() {
+        if required.contains(&(group_len + i)) {
+            req.extend(args.iter().copied());
+        }
+    }
+    collect_loads(input, &req, out);
+}
+
+fn collect_join_loads(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    left_key: usize,
+    right_key: usize,
+    left_width: usize,
+    required: &BTreeSet<usize>,
+    out: &mut Vec<ScanLoad>,
+) {
+    let mut left_req: BTreeSet<usize> = required
+        .iter()
+        .copied()
+        .filter(|i| *i < left_width)
+        .collect();
+    left_req.insert(left_key);
+    let mut right_req: BTreeSet<usize> = required
+        .iter()
+        .copied()
+        .filter(|i| *i >= left_width)
+        .map(|i| i - left_width)
+        .collect();
+    right_req.insert(right_key);
+    collect_loads(left, &left_req, out);
+    collect_loads(right, &right_req, out);
+}
+
+fn collect_cross_product_loads(
+    tables: &[(String, Vec<String>)],
+    required: &BTreeSet<usize>,
+    out: &mut Vec<ScanLoad>,
+) {
+    let mut base = 0;
+    for (table, columns) in tables {
+        let column_indices: Vec<_> = (0..columns.len())
+            .filter(|i| required.contains(&(base + i)))
+            .collect();
+        push_scan_load(out, table, columns, column_indices);
+        base += columns.len();
     }
 }
 
