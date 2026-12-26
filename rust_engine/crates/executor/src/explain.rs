@@ -209,64 +209,16 @@ fn arith_operand(this: &ExprAst, other: &ExprAst, ids: &HashMap<String, usize>) 
 /// cast rule (see [`arith_operand`]).
 pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: bool) -> String {
     match e {
-        ExprAst::Column(c) => {
-            // The reference plan prints a qualified column by its bare name.
-            let name = c.split('.').next_back().unwrap_or(c);
-            match ids.get(name) {
-                Some(i) => explain_format!("{name} (#{i})"),
-                None => name.to_string(),
-            }
-        }
+        ExprAst::Column(c) => render_column_expr(c, ids),
         ExprAst::Literal(l) => explain_format!("{l}"),
-        ExprAst::Func { name, args }
-            if name.eq_ignore_ascii_case("filter_fulltext")
-                || name.eq_ignore_ascii_case("filter_text") =>
-        {
-            fulltext_filter_text(args)
-        }
-        ExprAst::Func { name, args } => {
-            let inner: Vec<String> = args
-                .iter()
-                .map(|a| render_expr_m(a, ids, logical))
-                .collect();
-            explain_format!(
-                "{}({})",
-                name.to_ascii_lowercase(),
-                inner.join_plan_parts(", ")
-            )
-        }
+        ExprAst::Func { name, args } => render_func_expr(name, args, ids, logical),
         ExprAst::Agg {
             func,
             args,
             distinct,
             star,
-        } => {
-            let inner = if *star {
-                "*".to_string()
-            } else {
-                args.iter()
-                    .map(|a| render_expr_m(a, ids, logical))
-                    .collect::<Vec<_>>()
-                    .join_plan_parts(", ")
-            };
-            explain_format!(
-                "{}({}{})",
-                func.as_str(),
-                if *distinct { "distinct " } else { "" },
-                inner
-            )
-        }
-        ExprAst::Binary(a, op, b) => {
-            let (ra, rb) = if logical {
-                (arith_operand(a, b, ids), arith_operand(b, a, ids))
-            } else {
-                (
-                    render_expr_m(a, ids, logical),
-                    render_expr_m(b, ids, logical),
-                )
-            };
-            explain_format!("{ra} {} {rb}", bin_text(*op))
-        }
+        } => render_agg_expr(*func, args, *distinct, *star, ids, logical),
+        ExprAst::Binary(a, op, b) => render_binary_expr(a, *op, b, ids, logical),
         ExprAst::Cmp(a, op, b) => explain_format!(
             "{} {} {}",
             render_expr_m(a, ids, logical),
@@ -285,6 +237,77 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
             render_expr_m(b, ids, logical)
         ),
     }
+}
+
+fn render_column_expr(c: &str, ids: &HashMap<String, usize>) -> String {
+    // The reference plan prints a qualified column by its bare name.
+    let name = c.split('.').next_back().unwrap_or(c);
+    match ids.get(name) {
+        Some(i) => explain_format!("{name} (#{i})"),
+        None => name.to_string(),
+    }
+}
+
+fn render_func_expr(
+    name: &str,
+    args: &[ExprAst],
+    ids: &HashMap<String, usize>,
+    logical: bool,
+) -> String {
+    if name.eq_ignore_ascii_case("filter_fulltext") || name.eq_ignore_ascii_case("filter_text") {
+        return fulltext_filter_text(args);
+    }
+    let inner: Vec<String> = args
+        .iter()
+        .map(|a| render_expr_m(a, ids, logical))
+        .collect();
+    explain_format!(
+        "{}({})",
+        name.to_ascii_lowercase(),
+        inner.join_plan_parts(", ")
+    )
+}
+
+fn render_agg_expr(
+    func: AggFunc,
+    args: &[ExprAst],
+    distinct: bool,
+    star: bool,
+    ids: &HashMap<String, usize>,
+    logical: bool,
+) -> String {
+    let inner = if star {
+        "*".to_string()
+    } else {
+        args.iter()
+            .map(|a| render_expr_m(a, ids, logical))
+            .collect::<Vec<_>>()
+            .join_plan_parts(", ")
+    };
+    explain_format!(
+        "{}({}{})",
+        func.as_str(),
+        if distinct { "distinct " } else { "" },
+        inner
+    )
+}
+
+fn render_binary_expr(
+    a: &ExprAst,
+    op: BinOp,
+    b: &ExprAst,
+    ids: &HashMap<String, usize>,
+    logical: bool,
+) -> String {
+    let (ra, rb) = if logical {
+        (arith_operand(a, b, ids), arith_operand(b, a, ids))
+    } else {
+        (
+            render_expr_m(a, ids, logical),
+            render_expr_m(b, ids, logical),
+        )
+    };
+    explain_format!("{ra} {} {rb}", bin_text(op))
 }
 
 /// A comparison operand: a column is widened to BigInt only when matched
@@ -712,71 +735,19 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
     let mut ids = agg_plan_ids(&keys, p.items, false);
     add_column_id(&mut ids, "__rowid");
     let anno = |c: &str| annotate_column(c, &ids);
-    let rowid = anno("__rowid");
 
     let has_sort = !p.order_by.is_empty();
     let project_id = if has_sort { 5 } else { 4 };
     let mut lines = Vec::new();
-    let exprs: Vec<String> = p
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            SelectItem::Column(c) => Some(anno(c)),
-            SelectItem::Aggregate(a) if a.args.is_empty() => {
-                let id = ids.get("__rowid").copied().unwrap_or(0);
-                Some(explain_format!("count(star) (#{id})"))
-            }
-            SelectItem::Aggregate(a) => {
-                let id = ids.get(&a.args[0]).copied().unwrap_or(0);
-                if a.distinct {
-                    Some(explain_format!(
-                        "{}(DISTINCT {}) (#{id})",
-                        a.func.as_str(),
-                        a.args[0]
-                    ))
-                } else {
-                    Some(explain_format!(
-                        "{}({}) (#{id})",
-                        a.func.as_str(),
-                        a.args[0]
-                    ))
-                }
-            }
-            _ => None,
-        })
-        .collect();
+    let exprs = group_agg_projection_exprs(p, &ids);
     push_project_header(&mut lines, "table index: #4", project_id, &exprs);
 
     // The aggregate list as `AGGREGATE` prints it.
-    let agg_txt: Vec<String> = p
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            SelectItem::Aggregate(a) => {
-                let arg = if a.args.is_empty() {
-                    rowid.clone()
-                } else {
-                    anno(&a.args[0])
-                };
-                Some(explain_format!("{}({})", func_label(a.func), arg))
-            }
-            _ => None,
-        })
-        .collect();
+    let agg_txt = group_agg_text(p, &ids);
 
     if has_sort {
         append_sort_expressions(&mut lines, 4, p.order_by, &ids);
-        let mut out = keys.clone();
-        for it in p.items {
-            if let SelectItem::Aggregate(a) = it {
-                let arg = if a.args.is_empty() {
-                    "__rowid".to_string()
-                } else {
-                    a.args[0].clone()
-                };
-                out.push(explain_format!("{}({})", func_label(a.func), arg));
-            }
-        }
+        let out = group_agg_output_columns(&keys, p.items);
         lines.push(attr(
             1,
             &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
@@ -810,6 +781,68 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
     add_col(&mut scan_out, "__rowid");
     append_scan_output(&mut lines, scan_d, alias, db, &scan_out);
     lines
+}
+
+fn group_agg_projection_exprs(p: &HashAggPlan, ids: &HashMap<String, usize>) -> Vec<String> {
+    p.items
+        .iter()
+        .filter_map(|it| match it {
+            SelectItem::Column(c) => Some(annotate_column(c, ids)),
+            SelectItem::Aggregate(a) if a.args.is_empty() => {
+                let id = ids.get("__rowid").copied().unwrap_or(0);
+                Some(explain_format!("count(star) (#{id})"))
+            }
+            SelectItem::Aggregate(a) => {
+                let id = ids.get(&a.args[0]).copied().unwrap_or(0);
+                if a.distinct {
+                    Some(explain_format!(
+                        "{}(DISTINCT {}) (#{id})",
+                        a.func.as_str(),
+                        a.args[0]
+                    ))
+                } else {
+                    Some(explain_format!(
+                        "{}({}) (#{id})",
+                        a.func.as_str(),
+                        a.args[0]
+                    ))
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn group_agg_text(p: &HashAggPlan, ids: &HashMap<String, usize>) -> Vec<String> {
+    p.items
+        .iter()
+        .filter_map(|it| match it {
+            SelectItem::Aggregate(a) => {
+                let arg = if a.args.is_empty() {
+                    annotate_column("__rowid", ids)
+                } else {
+                    annotate_column(&a.args[0], ids)
+                };
+                Some(explain_format!("{}({})", func_label(a.func), arg))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn group_agg_output_columns(keys: &[String], items: &[SelectItem]) -> Vec<String> {
+    let mut out = keys.to_vec();
+    for it in items {
+        if let SelectItem::Aggregate(a) = it {
+            let arg = if a.args.is_empty() {
+                "__rowid".to_string()
+            } else {
+                a.args[0].clone()
+            };
+            out.push(explain_format!("{}({})", func_label(a.func), arg));
+        }
+    }
+    out
 }
 
 pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
@@ -950,33 +983,20 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
     let has_filter = p.where_pred.is_some();
     let has_sort = !p.order_by.is_empty();
     let has_distinct = p.distinct && !has_filter && !has_sort;
-    let mut ops: Vec<&str> = vec!["TABLE SCAN"];
-    if has_filter {
-        ops.push("FILTER");
-    }
-    if has_distinct {
-        ops.push("AGGREGATE");
-    }
-    if has_sort {
-        // `ORDER BY … LIMIT n` is planned as a physical `TOP`, which also
-        // carries the limit budget.
-        ops.push(if p.limit.is_some() { "TOP" } else { "SORT" });
-    }
-    ops.push("PROJECT");
+    let ops = select_ops(has_filter, has_distinct, has_sort, p.limit.is_some());
     let node_id = |i: usize| 2 + i as u64;
     let depth_of = |i: usize| ops.len() - 1 - i;
 
     // 3. output columns, bottom-up.
     let mut scan_out: Vec<String> = Vec::new();
-    let required_by_parent: Vec<String> = if has_filter {
-        filter_cols.clone()
-    } else if has_distinct {
-        project_cols.clone()
-    } else if has_sort {
-        sort_cols.clone()
-    } else {
-        project_cols.clone()
-    };
+    let required_by_parent: Vec<String> = select_required_columns(
+        has_filter,
+        has_distinct,
+        has_sort,
+        &filter_cols,
+        &sort_cols,
+        &project_cols,
+    );
     for c in &required_by_parent {
         add_col(&mut scan_out, c);
     }
@@ -1017,6 +1037,47 @@ struct ExplainColumns {
     filter_cols: Vec<String>,
     sort_cols: Vec<String>,
     project_cols: Vec<String>,
+}
+
+fn select_ops(
+    has_filter: bool,
+    has_distinct: bool,
+    has_sort: bool,
+    has_limit: bool,
+) -> Vec<&'static str> {
+    let mut ops: Vec<&str> = vec!["TABLE SCAN"];
+    if has_filter {
+        ops.push("FILTER");
+    }
+    if has_distinct {
+        ops.push("AGGREGATE");
+    }
+    if has_sort {
+        // `ORDER BY … LIMIT n` is planned as a physical `TOP`, which also
+        // carries the limit budget.
+        ops.push(if has_limit { "TOP" } else { "SORT" });
+    }
+    ops.push("PROJECT");
+    ops
+}
+
+fn select_required_columns(
+    has_filter: bool,
+    has_distinct: bool,
+    has_sort: bool,
+    filter_cols: &[String],
+    sort_cols: &[String],
+    project_cols: &[String],
+) -> Vec<String> {
+    if has_filter {
+        filter_cols.to_vec()
+    } else if has_distinct {
+        project_cols.to_vec()
+    } else if has_sort {
+        sort_cols.to_vec()
+    } else {
+        project_cols.to_vec()
+    }
 }
 
 fn collect_explain_ids(
@@ -1589,15 +1650,9 @@ fn idx_pred(
 /// conjunct is index-eligible.
 pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     let (alias, db) = explain_table_alias_db(p.table);
-    let ann = |c: &str| match p.schema.iter().position(|x| x == c) {
-        Some(i) => explain_format!("{c} (#1.{i})"),
-        None => c.to_string(),
-    };
+    let ann = |c: &str| index_scan_annotate(p.schema, c);
     // A comparison widens an integer column to BigInt, but never a varchar/date.
-    let cast = |c: &str| match p.schema.iter().position(|x| x == c) {
-        Some(i) => p.types.get(i).map(|t| is_integer_type(t)).unwrap_or(false),
-        None => false,
-    };
+    let cast = |c: &str| index_scan_cast(p.schema, p.types, c);
 
     let funcs: Vec<String> = p
         .indexed
@@ -1612,42 +1667,12 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     for c in conjuncts {
         // A `regex(col, pattern)` over a full-text-indexed column is rewritten
         // into `filter_fulltext` conjuncts plus the residual regex.
-        if let Some((col, pat)) = regex_pred(c) {
-            let iname = p
-                .index_names
-                .iter()
-                .find(|(cc, _)| cc == bare(col))
-                .map(|(_, n)| n.clone());
-            if let Some(iname) = iname {
-                // C++ rewrites only when the column has sparse-gram parameters
-                // (an index built with a sparsegram analyzer).
-                let params = p
-                    .sparsegram
-                    .iter()
-                    .find(|(c, _, _, _)| c == bare(col))
-                    .map(|(_, min_n, max_n, fold)| (*min_n, *max_n, *fold));
-                if let Some((min_n, max_n, fold)) = params {
-                    let mut runs = extract_regex_literal_runs(pat, false, fold);
-                    // A run the analyzer turns into no gram cannot be pushed
-                    // down: an empty full-text query is an error, not an
-                    // empty result.
-                    runs.retain(|r| has_any_sparse_gram(r, min_n, max_n));
-                    runs.sort_by_key(|r| std::cmp::Reverse(r.chars().count()));
-                    runs.truncate(4);
-                    if !runs.is_empty() {
-                        for r in runs {
-                            idx_parts.push((
-                                explain_format!(
-                                    "FILTER_FULLTEXT('{col}@{iname}', '{r}', 'operator=and;similarity=boolean')"
-                                ),
-                                true,
-                            ));
-                        }
-                        left.push(c);
-                        continue;
-                    }
-                }
+        if let Some(parts) = regex_fulltext_parts(c, p) {
+            for part in parts {
+                idx_parts.push((part, true));
             }
+            left.push(c);
+            continue;
         }
         if is_index_eligible(c, p.indexed) {
             idx_parts.push((idx_pred(c, &ann, &cast, &funcs), is_fulltext_pred(c)));
@@ -1658,23 +1683,7 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     if idx_parts.is_empty() {
         return None;
     }
-    // One conjunct is left bare; several are joined by ` AND `, each wrapped in
-    // parentheses except a bare full-text filter.
-    let index_filter = if idx_parts.len() == 1 {
-        explain_format!("{}", idx_parts[0].0)
-    } else {
-        idx_parts
-            .iter()
-            .map(|(s, bare_ft)| {
-                if *bare_ft {
-                    explain_format!("{s}")
-                } else {
-                    explain_format!("({s})")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join_plan_parts(" AND ")
-    };
+    let index_filter = index_filter_text(&idx_parts);
 
     // 1. column ids (bottom-up): leftover-filter columns, sort keys, projection.
     let mut leftover_cols = Vec::new();
@@ -1703,61 +1712,11 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     let mut depth = 0;
     if has_sort {
         depth = 1;
-        // `ORDER BY … LIMIT n` is planned as a physical `TOP`.
-        let top = p.limit.is_some();
-        if top {
-            lines.push(header(1, "TOP", 4));
-        } else {
-            lines.push(header(1, "SORT", 4));
-        }
-        let keys: Vec<String> = p
-            .order_by
-            .iter()
-            .map(|k| {
-                let col = match ids.get(&k.column) {
-                    Some(id) => explain_format!("{} (#{id})", k.column),
-                    None => k.column.clone(),
-                };
-                explain_format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
-            })
-            .collect();
-        let key_label = if top {
-            "sort expressions"
-        } else {
-            "expressions"
-        };
-        lines.push(attr(
-            1,
-            &explain_format!("{key_label}: [{}]", keys.join_plan_parts(", ")),
-        ));
-        if top {
-            lines.push(attr(1, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
-        }
-        let mut out = leftover_cols.clone();
-        for c in &sort_cols {
-            add_col(&mut out, c);
-        }
-        add_col(&mut out, "__rowid");
-        lines.push(attr(
-            1,
-            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
-        ));
+        append_index_scan_sort(&mut lines, p, &ids, &leftover_cols, &sort_cols);
     }
     if has_filter {
         depth += 1;
-        lines.push(header(depth, "FILTER", 3));
-        let f = left
-            .iter()
-            .map(|c| render_pred_m(c, &ids, false))
-            .collect::<Vec<_>>()
-            .join_plan_parts(" AND ");
-        lines.push(attr(depth, &explain_format!("filter: {f}")));
-        let mut out = leftover_cols.clone();
-        add_col(&mut out, "__rowid");
-        lines.push(attr(
-            depth,
-            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
-        ));
+        append_index_scan_filter(&mut lines, depth, &left, &ids, &leftover_cols);
     }
 
     let d = depth + 1;
@@ -1770,6 +1729,139 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     lines.push(attr(d, &explain_format!("filter: {index_filter}")));
     lines.push(attr(d, "output_columns: [__rowid]"));
     Some(lines)
+}
+
+fn append_index_scan_sort(
+    lines: &mut Vec<String>,
+    p: &IndexScanPlan,
+    ids: &HashMap<String, usize>,
+    leftover_cols: &[String],
+    sort_cols: &[String],
+) {
+    // `ORDER BY … LIMIT n` is planned as a physical `TOP`.
+    let top = p.limit.is_some();
+    if top {
+        lines.push(header(1, "TOP", 4));
+    } else {
+        lines.push(header(1, "SORT", 4));
+    }
+    let keys: Vec<String> = p
+        .order_by
+        .iter()
+        .map(|k| {
+            let col = match ids.get(&k.column) {
+                Some(id) => explain_format!("{} (#{id})", k.column),
+                None => k.column.clone(),
+            };
+            explain_format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
+        })
+        .collect();
+    let key_label = if top {
+        "sort expressions"
+    } else {
+        "expressions"
+    };
+    lines.push(attr(
+        1,
+        &explain_format!("{key_label}: [{}]", keys.join_plan_parts(", ")),
+    ));
+    if top {
+        lines.push(attr(1, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
+    }
+    let mut out = leftover_cols.to_vec();
+    for c in sort_cols {
+        add_col(&mut out, c);
+    }
+    add_col(&mut out, "__rowid");
+    lines.push(attr(
+        1,
+        &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+    ));
+}
+
+fn append_index_scan_filter(
+    lines: &mut Vec<String>,
+    depth: usize,
+    left: &[&Predicate],
+    ids: &HashMap<String, usize>,
+    leftover_cols: &[String],
+) {
+    lines.push(header(depth, "FILTER", 3));
+    let f = left
+        .iter()
+        .map(|c| render_pred_m(c, ids, false))
+        .collect::<Vec<_>>()
+        .join_plan_parts(" AND ");
+    lines.push(attr(depth, &explain_format!("filter: {f}")));
+    let mut out = leftover_cols.to_vec();
+    add_col(&mut out, "__rowid");
+    lines.push(attr(
+        depth,
+        &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+    ));
+}
+
+fn index_scan_annotate(schema: &[String], c: &str) -> String {
+    match schema.iter().position(|x| x == c) {
+        Some(i) => explain_format!("{c} (#1.{i})"),
+        None => c.to_string(),
+    }
+}
+
+fn index_scan_cast(schema: &[String], types: &[String], c: &str) -> bool {
+    match schema.iter().position(|x| x == c) {
+        Some(i) => types.get(i).map(|t| is_integer_type(t)).unwrap_or(false),
+        None => false,
+    }
+}
+
+fn regex_fulltext_parts(c: &Predicate, p: &IndexScanPlan) -> Option<Vec<String>> {
+    let (col, pat) = regex_pred(c)?;
+    let (_, iname) = p.index_names.iter().find(|(cc, _)| cc == bare(col))?;
+    // C++ rewrites only when the column has sparse-gram parameters
+    // (an index built with a sparsegram analyzer).
+    let (min_n, max_n, fold) = p
+        .sparsegram
+        .iter()
+        .find(|(c, _, _, _)| c == bare(col))
+        .map(|(_, min_n, max_n, fold)| (*min_n, *max_n, *fold))?;
+    let mut runs = extract_regex_literal_runs(pat, false, fold);
+    // A run the analyzer turns into no gram cannot be pushed down: an empty
+    // full-text query is an error, not an empty result.
+    runs.retain(|r| has_any_sparse_gram(r, min_n, max_n));
+    runs.sort_by_key(|r| std::cmp::Reverse(r.chars().count()));
+    runs.truncate(4);
+    if runs.is_empty() {
+        return None;
+    }
+    Some(
+        runs.into_iter()
+            .map(|r| {
+                explain_format!(
+                    "FILTER_FULLTEXT('{col}@{iname}', '{r}', 'operator=and;similarity=boolean')"
+                )
+            })
+            .collect(),
+    )
+}
+
+fn index_filter_text(parts: &[(String, bool)]) -> String {
+    // One conjunct is left bare; several are joined by ` AND `, each wrapped in
+    // parentheses except a bare full-text filter.
+    if parts.len() == 1 {
+        return explain_format!("{}", parts[0].0);
+    }
+    parts
+        .iter()
+        .map(|(s, bare_ft)| {
+            if *bare_ft {
+                explain_format!("{s}")
+            } else {
+                explain_format!("({s})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join_plan_parts(" AND ")
 }
 
 /// The label of a column with any `table.` qualifier stripped.

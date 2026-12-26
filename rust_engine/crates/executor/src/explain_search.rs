@@ -431,12 +431,7 @@ fn search_knn_filter(
     })
 }
 
-/// Produces the physical `EXPLAIN` text for a `SEARCH MATCH` plan. Returns
-/// `None` for shapes this printer does not yet model (fusion, merges, …).
-pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
-    if p.search.fusion.is_some() {
-        return explain_fusion(p);
-    }
+fn single_search_match<'a>(p: &'a SearchPlan<'_>) -> Option<(&'a MatchClause, String)> {
     if p.search.matches.len() != 1 {
         return None;
     }
@@ -448,6 +443,44 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     if p.offset.is_some() {
         return None;
     }
+    Some((m, kind))
+}
+
+fn fragment_plan_info(p: &SearchPlan) -> Option<(Vec<(String, String)>, bool)> {
+    let matches = &p.search.matches;
+    if matches.is_empty() {
+        return None;
+    }
+    let fusion_list: Vec<(String, String)> = if !p.search.fusions.is_empty() {
+        p.search.fusions.clone()
+    } else if let Some(f) = &p.search.fusion {
+        vec![(
+            f.clone(),
+            p.search.fusion_params.clone().unwrap_or_default(),
+        )]
+    } else {
+        Vec::new()
+    };
+    let fused = !fusion_list.is_empty();
+    if !fused && matches.len() != 1 {
+        return None;
+    }
+    for m in matches {
+        let kind = m.kind.to_ascii_uppercase();
+        if !matches!(kind.as_str(), "TEXT" | "VECTOR" | "TENSOR" | "SPARSE") {
+            return None;
+        }
+    }
+    Some((fusion_list, fused))
+}
+
+/// Produces the physical `EXPLAIN` text for a `SEARCH MATCH` plan. Returns
+/// `None` for shapes this printer does not yet model (fusion, merges, …).
+pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
+    if p.search.fusion.is_some() {
+        return explain_fusion(p);
+    }
+    let (m, kind) = single_search_match(p)?;
 
     let (alias, db) = crate::explain::explain_table_alias_db(p.table);
 
@@ -854,29 +887,7 @@ fn canonical_fusion_params(params: &str) -> String {
 /// two ids each.
 pub fn fragment_lines(p: &SearchPlan) -> Option<Vec<String>> {
     let matches = &p.search.matches;
-    if matches.is_empty() {
-        return None;
-    }
-    let fusion_list: Vec<(String, String)> = if !p.search.fusions.is_empty() {
-        p.search.fusions.clone()
-    } else if let Some(f) = &p.search.fusion {
-        vec![(
-            f.clone(),
-            p.search.fusion_params.clone().unwrap_or_default(),
-        )]
-    } else {
-        Vec::new()
-    };
-    let fused = !fusion_list.is_empty();
-    if !fused && matches.len() != 1 {
-        return None;
-    }
-    for m in matches {
-        let kind = m.kind.to_ascii_uppercase();
-        if !matches!(kind.as_str(), "TEXT" | "VECTOR" | "TENSOR" | "SPARSE") {
-            return None;
-        }
-    }
+    let (fusion_list, fused) = fragment_plan_info(p)?;
 
     let SearchPlanLayout {
         alias,
