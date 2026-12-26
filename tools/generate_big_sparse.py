@@ -3,9 +3,9 @@
 
 import os
 
+from generate_util.cli import run_generate
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import find_topk, generate_sparse_data
-from generate_util.cli import run_generate
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
