@@ -731,6 +731,32 @@ func (qb *QueryBuilder) Option(optionKV map[string]interface{}) *QueryBuilder {
 	return qb
 }
 
+func parseSortExpr(expr string) (*thriftapi.ParsedExpr, error) {
+	switch expr {
+	case "*":
+		return &thriftapi.ParsedExpr{
+			Type: &thriftapi.ParsedExprType{
+				ColumnExpr: &thriftapi.ColumnExpr{
+					Star:       true,
+					ColumnName: []string{},
+				},
+			},
+		}, nil
+	case "_row_id", "_create_timestamp", "_delete_timestamp", "_score", "_similarity",
+		"_distance", "_score_factors", "_similarity_factors", "_distance_factors":
+		return &thriftapi.ParsedExpr{
+			Type: &thriftapi.ParsedExprType{
+				FunctionExpr: &thriftapi.FunctionExpr{
+					FunctionName: strings.TrimPrefix(expr, "_"),
+					Arguments:    []*thriftapi.ParsedExpr{},
+				},
+			},
+		}, nil
+	default:
+		return ParseExpr(expr)
+	}
+}
+
 // Sort sets sort order
 func (qb *QueryBuilder) Sort(orderByExprList [][2]interface{}) (*QueryBuilder, error) {
 	sortList := make([]*thriftapi.OrderByExpr, 0, len(orderByExprList))
@@ -751,124 +777,9 @@ func (qb *QueryBuilder) Sort(orderByExprList [][2]interface{}) (*QueryBuilder, e
 			return nil, NewInfinityException(int(ErrorCodeInvalidParameterValue), "order by sort type must be SortType")
 		}
 
-		var parsedExpr *thriftapi.ParsedExpr
-		switch orderByExprStr {
-		case "*":
-			columnExpr := &thriftapi.ColumnExpr{
-				Star:       true,
-				ColumnName: []string{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				ColumnExpr: columnExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_row_id":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "row_id",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_create_timestamp":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "create_timestamp",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_delete_timestamp":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "delete_timestamp",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_score":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "score",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_similarity":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "similarity",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_distance":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "distance",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_score_factors":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "score_factors",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_similarity_factors":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "similarity_factors",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		case "_distance_factors":
-			funcExpr := &thriftapi.FunctionExpr{
-				FunctionName: "distance_factors",
-				Arguments:    []*thriftapi.ParsedExpr{},
-			}
-			exprType := &thriftapi.ParsedExprType{
-				FunctionExpr: funcExpr,
-			}
-			parsedExpr = &thriftapi.ParsedExpr{
-				Type: exprType,
-			}
-		default:
-			var err error
-			parsedExpr, err = ParseExpr(orderByExprStr)
-			if err != nil {
-				return nil, err
-			}
+		parsedExpr, err := parseSortExpr(orderByExprStr)
+		if err != nil {
+			return nil, err
 		}
 
 		orderByExprObj := &thriftapi.OrderByExpr{
@@ -1014,69 +925,8 @@ func makeMatchTensorExpr(
 	extraOption string,
 	filterExpr *thriftapi.ParsedExpr,
 ) *thriftapi.MatchTensorExpr {
-	// Convert embedding data to slice
-	var tensorData [][]float64
-	switch v := embeddingData.(type) {
-	case [][]float64:
-		tensorData = v
-	case []float64:
-		tensorData = [][]float64{v}
-	case []float32:
-		inner := make([]float64, len(v))
-		for i, val := range v {
-			inner[i] = float64(val)
-		}
-		tensorData = [][]float64{inner}
-	case [][]float32:
-		tensorData = make([][]float64, len(v))
-		for i, inner := range v {
-			tensorData[i] = make([]float64, len(inner))
-			for j, val := range inner {
-				tensorData[i][j] = float64(val)
-			}
-		}
-	case Float64Vector:
-		tensorData = [][]float64{[]float64(v)}
-	case Float32Vector:
-		inner := make([]float64, len(v))
-		for i, val := range v {
-			inner[i] = float64(val)
-		}
-		tensorData = [][]float64{inner}
-	case [][][]float32:
-		tensorData = [][]float64{flattenTensor3D(v)}
-	case [][][]float64:
-		tensorData = [][]float64{flattenTensor3D(v)}
-	default:
-		tensorData = [][]float64{}
-	}
-
-	// Determine element type
-	var elemType thriftapi.ElementType
-	switch strings.ToLower(embeddingDataType) {
-	case "bit":
-		elemType = thriftapi.ElementType_ElementBit
-	case "uint8":
-		elemType = thriftapi.ElementType_ElementUInt8
-	case "int8":
-		elemType = thriftapi.ElementType_ElementInt8
-	case "int16":
-		elemType = thriftapi.ElementType_ElementInt16
-	case "int", "int32":
-		elemType = thriftapi.ElementType_ElementInt32
-	case "int64":
-		elemType = thriftapi.ElementType_ElementInt64
-	case "float", "float32":
-		elemType = thriftapi.ElementType_ElementFloat32
-	case "double", "float64":
-		elemType = thriftapi.ElementType_ElementFloat64
-	case "float16":
-		elemType = thriftapi.ElementType_ElementFloat16
-	case "bfloat16":
-		elemType = thriftapi.ElementType_ElementBFloat16
-	default:
-		elemType = thriftapi.ElementType_ElementFloat32
-	}
+	tensorData := convertTensorData(embeddingData)
+	elemType := parseTensorElementType(embeddingDataType)
 
 	// Create column expression
 	columnExpr := thriftapi.NewColumnExpr()
@@ -1090,17 +940,7 @@ func makeMatchTensorExpr(
 	// query to its first token, and MaxSim then summed a single row and ranked
 	// every document by a one-token match.
 	data := thriftapi.NewEmbeddingData()
-	if len(tensorData) > 0 {
-		if len(tensorData) == 1 {
-			data.F64ArrayValue = tensorData[0]
-		} else {
-			flat := make([]float64, 0, len(tensorData)*len(tensorData[0]))
-			for _, row := range tensorData {
-				flat = append(flat, row...)
-			}
-			data.F64ArrayValue = flat
-		}
-	}
+	data.F64ArrayValue = flattenTensorRows(tensorData)
 
 	matchTensorExpr := thriftapi.NewMatchTensorExpr()
 	matchTensorExpr.SearchMethod = methodType
@@ -1112,6 +952,86 @@ func makeMatchTensorExpr(
 
 	return matchTensorExpr
 }
+
+func convertTensorData(embeddingData interface{}) [][]float64 {
+	switch v := embeddingData.(type) {
+	case [][]float64:
+		return v
+	case []float64:
+		return [][]float64{v}
+	case []float32:
+		inner := make([]float64, len(v))
+		for i, val := range v {
+			inner[i] = float64(val)
+		}
+		return [][]float64{inner}
+	case [][]float32:
+		tensorData := make([][]float64, len(v))
+		for i, inner := range v {
+			tensorData[i] = make([]float64, len(inner))
+			for j, val := range inner {
+				tensorData[i][j] = float64(val)
+			}
+		}
+		return tensorData
+	case Float64Vector:
+		return [][]float64{[]float64(v)}
+	case Float32Vector:
+		inner := make([]float64, len(v))
+		for i, val := range v {
+			inner[i] = float64(val)
+		}
+		return [][]float64{inner}
+	case [][][]float32:
+		return [][]float64{flattenTensor3D(v)}
+	case [][][]float64:
+		return [][]float64{flattenTensor3D(v)}
+	default:
+		return [][]float64{}
+	}
+}
+
+func parseTensorElementType(embeddingDataType string) thriftapi.ElementType {
+	switch strings.ToLower(embeddingDataType) {
+	case "bit":
+		return thriftapi.ElementType_ElementBit
+	case "uint8":
+		return thriftapi.ElementType_ElementUInt8
+	case "int8":
+		return thriftapi.ElementType_ElementInt8
+	case "int16":
+		return thriftapi.ElementType_ElementInt16
+	case "int", "int32":
+		return thriftapi.ElementType_ElementInt32
+	case "int64":
+		return thriftapi.ElementType_ElementInt64
+	case "float", "float32":
+		return thriftapi.ElementType_ElementFloat32
+	case "double", "float64":
+		return thriftapi.ElementType_ElementFloat64
+	case "float16":
+		return thriftapi.ElementType_ElementFloat16
+	case "bfloat16":
+		return thriftapi.ElementType_ElementBFloat16
+	default:
+		return thriftapi.ElementType_ElementFloat32
+	}
+}
+
+func flattenTensorRows(tensorData [][]float64) []float64 {
+	if len(tensorData) == 0 {
+		return nil
+	}
+	if len(tensorData) == 1 {
+		return tensorData[0]
+	}
+	flat := make([]float64, 0, len(tensorData)*len(tensorData[0]))
+	for _, row := range tensorData {
+		flat = append(flat, row...)
+	}
+	return flat
+}
+
 func flattenTensor3D[T ~float32 | ~float64](v [][][]T) []float64 {
 	totalLen := 0
 	for _, dim1 := range v {

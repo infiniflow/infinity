@@ -75,52 +75,16 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 	}
 
 	// Convert IndexType to thrift IndexType
-	var thriftIndexType thriftapi.IndexType
-	switch indexInfo.IndexType {
-	case IndexTypeIVF:
-		thriftIndexType = thriftapi.IndexType_IVF
-	case IndexTypeHnsw:
-		thriftIndexType = thriftapi.IndexType_Hnsw
-	case IndexTypeFullText:
-		thriftIndexType = thriftapi.IndexType_FullText
-	case IndexTypeSecondary:
-		thriftIndexType = thriftapi.IndexType_Secondary
-	case IndexTypeSecondaryFunctional:
-		thriftIndexType = thriftapi.IndexType_SecondaryFunctional
-	case IndexTypeEMVB:
-		thriftIndexType = thriftapi.IndexType_EMVB
-	case IndexTypeBMP:
-		thriftIndexType = thriftapi.IndexType_BMP
-	case IndexTypeDiskAnn:
-		thriftIndexType = thriftapi.IndexType_DiskAnn
-	case IndexTypePLAID:
-		thriftIndexType = thriftapi.IndexType_PLAID
-	case IndexTypeSMVE:
-		thriftIndexType = thriftapi.IndexType_SMVE
-	case IndexTypeCSPANN:
-		thriftIndexType = thriftapi.IndexType_CSPANN
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidIndexType), "Invalid index type")
+	thriftIndexType, err := toThriftIndexType(indexInfo.IndexType)
+	if err != nil {
+		return nil, err
 	}
 
 	// Build the InitParameter list in sorted key order, for the same reason the
 	// insert columns are sorted: Go randomises map iteration, and the server
 	// records these options in the index definition - so an unsorted map made
 	// two identical `CREATE INDEX` calls write different WAL bytes.
-	var initParams []*thriftapi.InitParameter
-	if indexInfo.Params != nil {
-		keys := make([]string, 0, len(indexInfo.Params))
-		for key := range indexInfo.Params {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			param := thriftapi.NewInitParameter()
-			param.ParamName = key
-			param.ParamValue = indexInfo.Params[key]
-			initParams = append(initParams, param)
-		}
-	}
+	initParams := sortedInitParams(indexInfo.Params)
 
 	// Build thrift IndexInfo
 	thriftIndexInfo := thriftapi.NewIndexInfo()
@@ -152,6 +116,53 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 	req.CreateOption.ConflictType = createConflict
 
 	return callThriftMethod("create index", t.db.conn.client.CreateIndex, req)
+}
+
+func toThriftIndexType(indexType IndexType) (thriftapi.IndexType, error) {
+	switch indexType {
+	case IndexTypeIVF:
+		return thriftapi.IndexType_IVF, nil
+	case IndexTypeHnsw:
+		return thriftapi.IndexType_Hnsw, nil
+	case IndexTypeFullText:
+		return thriftapi.IndexType_FullText, nil
+	case IndexTypeSecondary:
+		return thriftapi.IndexType_Secondary, nil
+	case IndexTypeSecondaryFunctional:
+		return thriftapi.IndexType_SecondaryFunctional, nil
+	case IndexTypeEMVB:
+		return thriftapi.IndexType_EMVB, nil
+	case IndexTypeBMP:
+		return thriftapi.IndexType_BMP, nil
+	case IndexTypeDiskAnn:
+		return thriftapi.IndexType_DiskAnn, nil
+	case IndexTypePLAID:
+		return thriftapi.IndexType_PLAID, nil
+	case IndexTypeSMVE:
+		return thriftapi.IndexType_SMVE, nil
+	case IndexTypeCSPANN:
+		return thriftapi.IndexType_CSPANN, nil
+	default:
+		return 0, NewInfinityException(int(ErrorCodeInvalidIndexType), "Invalid index type")
+	}
+}
+
+func sortedInitParams(params map[string]string) []*thriftapi.InitParameter {
+	var initParams []*thriftapi.InitParameter
+	if params != nil {
+		keys := make([]string, 0, len(params))
+		for key := range params {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			param := thriftapi.NewInitParameter()
+			param.ParamName = key
+			param.ParamValue = params[key]
+			initParams = append(initParams, param)
+		}
+	}
+	return initParams
 }
 
 // DropIndex drops an index
@@ -1802,76 +1813,104 @@ func parseArrayVector(data []byte, arrayType *thriftapi.ArrayType) []interface{}
 func parsePrimitiveArrayElement(data []byte, offset int, logicType thriftapi.LogicType) (interface{}, int, bool) {
 	switch logicType {
 	case thriftapi.LogicType_TinyInt:
-		if offset+1 > len(data) {
-			return nil, offset, true
-		}
-		return int8(data[offset]), offset + 1, true
+		return parseArrayInt8(data, offset)
 	case thriftapi.LogicType_SmallInt:
-		if offset+2 > len(data) {
-			return nil, offset, true
-		}
-		val := int16(data[offset]) | int16(data[offset+1])<<8
-		return val, offset + 2, true
-	case thriftapi.LogicType_Integer:
-		if offset+4 > len(data) {
-			return nil, offset, true
-		}
-		val := int32(readUint32LE(data, offset))
-		return val, offset + 4, true
+		return parseArrayInt16(data, offset)
+	case thriftapi.LogicType_Integer, thriftapi.LogicType_Date, thriftapi.LogicType_Time:
+		return parseArrayInt32(data, offset)
 	case thriftapi.LogicType_BigInt:
-		if offset+8 > len(data) {
-			return nil, offset, true
-		}
-		val := int64(data[offset]) | int64(data[offset+1])<<8 | int64(data[offset+2])<<16 | int64(data[offset+3])<<24 |
-			int64(data[offset+4])<<32 | int64(data[offset+5])<<40 | int64(data[offset+6])<<48 | int64(data[offset+7])<<56
-		return val, offset + 8, true
+		return parseArrayInt64(data, offset)
 	case thriftapi.LogicType_Float:
-		if offset+4 > len(data) {
-			return nil, offset, true
-		}
-		bits := readUint32LE(data, offset)
-		return math.Float32frombits(bits), offset + 4, true
+		return parseArrayFloat32(data, offset)
 	case thriftapi.LogicType_Double:
-		if offset+8 > len(data) {
-			return nil, offset, true
-		}
-		bits := uint64(data[offset]) | uint64(data[offset+1])<<8 | uint64(data[offset+2])<<16 | uint64(data[offset+3])<<24 |
-			uint64(data[offset+4])<<32 | uint64(data[offset+5])<<40 | uint64(data[offset+6])<<48 | uint64(data[offset+7])<<56
-		return math.Float64frombits(bits), offset + 8, true
+		return parseArrayFloat64(data, offset)
 	case thriftapi.LogicType_Varchar, thriftapi.LogicType_Json:
 		// A varchar / json element is `u32 length + UTF-8`, the server's
 		// `pack_array_element` writes the length, not a NUL terminator; reading
 		// to a NUL turned every element into the rest of the row.
-		if offset+4 > len(data) {
-			return nil, offset, true
-		}
-		n := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
-		offset += 4
-		if offset+n > len(data) {
-			return nil, offset, true
-		}
-		return string(data[offset : offset+n]), offset + n, true
+		return parseArrayString(data, offset)
 	case thriftapi.LogicType_Boolean:
-		if offset+1 > len(data) {
-			return nil, offset, true
-		}
-		return data[offset] != 0, offset + 1, true
-	case thriftapi.LogicType_Date, thriftapi.LogicType_Time:
-		if offset+4 > len(data) {
-			return nil, offset, true
-		}
-		val := int32(readUint32LE(data, offset))
-		return val, offset + 4, true
+		return parseArrayBool(data, offset)
 	case thriftapi.LogicType_DateTime:
-		if offset+8 > len(data) {
-			return nil, offset, true
-		}
-		day := int32(readUint32LE(data, offset))
-		sec := int32(data[offset+4]) | int32(data[offset+5])<<8 | int32(data[offset+6])<<16 | int32(data[offset+7])<<24
-		return []interface{}{day, sec}, offset + 8, true
+		return parseArrayDateTime(data, offset)
 	default:
 		return nil, offset, false
 	}
+}
+
+func parseArrayInt8(data []byte, offset int) (interface{}, int, bool) {
+	if offset+1 > len(data) {
+		return nil, offset, true
+	}
+	return int8(data[offset]), offset + 1, true
+}
+
+func parseArrayInt16(data []byte, offset int) (interface{}, int, bool) {
+	if offset+2 > len(data) {
+		return nil, offset, true
+	}
+	val := int16(data[offset]) | int16(data[offset+1])<<8
+	return val, offset + 2, true
+}
+
+func parseArrayInt32(data []byte, offset int) (interface{}, int, bool) {
+	if offset+4 > len(data) {
+		return nil, offset, true
+	}
+	return int32(readUint32LE(data, offset)), offset + 4, true
+}
+
+func parseArrayInt64(data []byte, offset int) (interface{}, int, bool) {
+	if offset+8 > len(data) {
+		return nil, offset, true
+	}
+	val := int64(data[offset]) | int64(data[offset+1])<<8 | int64(data[offset+2])<<16 | int64(data[offset+3])<<24 |
+		int64(data[offset+4])<<32 | int64(data[offset+5])<<40 | int64(data[offset+6])<<48 | int64(data[offset+7])<<56
+	return val, offset + 8, true
+}
+
+func parseArrayFloat32(data []byte, offset int) (interface{}, int, bool) {
+	if offset+4 > len(data) {
+		return nil, offset, true
+	}
+	return math.Float32frombits(readUint32LE(data, offset)), offset + 4, true
+}
+
+func parseArrayFloat64(data []byte, offset int) (interface{}, int, bool) {
+	if offset+8 > len(data) {
+		return nil, offset, true
+	}
+	bits := uint64(data[offset]) | uint64(data[offset+1])<<8 | uint64(data[offset+2])<<16 | uint64(data[offset+3])<<24 |
+		uint64(data[offset+4])<<32 | uint64(data[offset+5])<<40 | uint64(data[offset+6])<<48 | uint64(data[offset+7])<<56
+	return math.Float64frombits(bits), offset + 8, true
+}
+
+func parseArrayString(data []byte, offset int) (interface{}, int, bool) {
+	if offset+4 > len(data) {
+		return nil, offset, true
+	}
+	n := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+	offset += 4
+	if offset+n > len(data) {
+		return nil, offset, true
+	}
+	return string(data[offset : offset+n]), offset + n, true
+}
+
+func parseArrayBool(data []byte, offset int) (interface{}, int, bool) {
+	if offset+1 > len(data) {
+		return nil, offset, true
+	}
+	return data[offset] != 0, offset + 1, true
+}
+
+func parseArrayDateTime(data []byte, offset int) (interface{}, int, bool) {
+	if offset+8 > len(data) {
+		return nil, offset, true
+	}
+	day := int32(readUint32LE(data, offset))
+	sec := int32(data[offset+4]) | int32(data[offset+5])<<8 | int32(data[offset+6])<<16 | int32(data[offset+7])<<24
+	return []interface{}{day, sec}, offset + 8, true
 }
 
 // parseSingleArrayElement parses a single array element from bytes

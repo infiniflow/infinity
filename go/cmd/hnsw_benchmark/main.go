@@ -141,6 +141,261 @@ func connectWithRetry(addr infinity.NetworkAddress, timeout time.Duration) (*inf
 	}
 }
 
+type benchConfig struct {
+	tableName      string
+	dataset        string
+	encode         string
+	basePath       string
+	dim            int
+	rows           int
+	mParam         int
+	efConstruction int
+	skipImport     bool
+	dumpIndex      bool
+	ciOut          bool
+}
+
+func insertSyntheticRows(tbl *infinity.Table, rows, dim int) {
+	const batch = 1000
+	for start := 0; start < rows; start += batch {
+		end := start + batch
+		if end > rows {
+			end = rows
+		}
+		chunk := make([]map[string]interface{}, 0, end-start)
+		for i := start; i < end; i++ {
+			chunk = append(chunk, map[string]interface{}{"v": synthVec(i, dim)})
+		}
+		if _, err := tbl.Insert(chunk); err != nil {
+			log.Fatalf("insert batch %d: %v", start, err)
+		}
+	}
+}
+
+func setupBenchTable(conn *infinity.InfinityConnection, db *infinity.Database, cfg benchConfig) *infinity.Table {
+	var tbl *infinity.Table
+	if !cfg.skipImport {
+		_, _ = db.DropTable(cfg.tableName, infinity.ConflictTypeIgnore)
+		schema := infinity.TableSchema{
+			{
+				Name:     "v",
+				DataType: fmt.Sprintf("vector,%d,float", cfg.dim),
+			},
+		}
+		var err error
+		tbl, err = db.CreateTable(cfg.tableName, schema, infinity.ConflictTypeError)
+		if err != nil {
+			log.Fatalf("create table: %v", err)
+		}
+
+		t0 := time.Now()
+		if cfg.dataset == "synthetic" {
+			insertSyntheticRows(tbl, cfg.rows, cfg.dim)
+			_ = conn.FlushData()
+		} else {
+			if _, err := tbl.ImportData(cfg.basePath, &infinity.ImportOption{CopyFileType: infinity.CopyFileTypeFVECS}); err != nil {
+				log.Fatalf("import_data: %v", err)
+			}
+		}
+		importSec := time.Since(t0).Seconds()
+		fmt.Printf("Import %s: %.2fs\n", cfg.dataset, importSec)
+
+		t0 = time.Now()
+		idxInfo := infinity.NewIndexInfo(
+			"v",
+			infinity.IndexTypeHnsw,
+			map[string]string{
+				"M":               fmt.Sprintf("%d", cfg.mParam),
+				"ef_construction": fmt.Sprintf("%d", cfg.efConstruction),
+				"metric":          "l2",
+				"encode":          cfg.encode,
+			},
+		)
+		if _, err := tbl.CreateIndex(hnswIndexName, idxInfo, infinity.ConflictTypeError, ""); err != nil {
+			log.Fatalf("create_index: %v", err)
+		}
+		buildSec := time.Since(t0).Seconds()
+		fmt.Printf("Build HNSW (%s): %.2fs\n", cfg.encode, buildSec)
+		if cfg.ciOut {
+			fmt.Printf("Total cost : %.6f s\n", buildSec)
+		}
+	} else {
+		var err error
+		tbl, err = db.GetTable(cfg.tableName)
+		if err != nil {
+			log.Fatalf("get table: %v", err)
+		}
+	}
+
+	// Seal the index before timing anything. Intent: every engine under this
+	// benchmark must be measured in the *same* shape, and that shape is the
+	// sealed one. The reference writes the chunk inside `CREATE INDEX`
+	// (`PopulateHnswIndexInner` ends with `memory_hnsw_index->Dump`); this
+	// engine keeps the rows as a memory tail and publishes it only in a
+	// `DumpMemIndex` transaction (`FLUSH DATA` is just a checkpoint). Without
+	// this call the two engines would be timed on different paths: this one on
+	// the tail, where every query takes a `tokio::sync::Mutex` and the numbers
+	// measure that lock instead of the graph. So the dump is part of "the index
+	// is built" here, not an optional extra.
+	if cfg.dumpIndex && !cfg.skipImport {
+		if _, err := tbl.DumpIndex(hnswIndexName); err != nil {
+			log.Fatalf("dump index: %v", err)
+		}
+	}
+	return tbl
+}
+
+func loadBenchQueries(dataset, queryPath, gtPath string, dim, nqTarget int) ([][]float64, [][]int64) {
+	var queries [][]float64
+	var gt [][]int64
+	if dataset == "synthetic" {
+		queries = make([][]float64, nqTarget)
+		for i := 0; i < nqTarget; i++ {
+			queries[i] = synthVec(i*7+1, dim)
+		}
+	} else {
+		var err error
+		queries, err = readFvecs(queryPath, nqTarget)
+		if err != nil {
+			log.Fatalf("read queries: %v", err)
+		}
+		gt, err = readIvecs(gtPath, nqTarget)
+		if err != nil {
+			log.Fatalf("read gt: %v", err)
+		}
+	}
+	return queries, gt
+}
+
+func warmupQueries(tbl *infinity.Table, queries [][]float64, topn int, knnParams map[string]string) {
+	nq := len(queries)
+	warmup := 50
+	if warmup > nq {
+		warmup = nq
+	}
+	for i := 0; i < warmup; i++ {
+		if _, err := tbl.Output([]string{"_row_id"}).MatchDense("v", queries[i], "float", "l2", topn, knnParams).ToResult(); err != nil {
+			log.Fatalf("warmup: %v", err)
+		}
+	}
+}
+
+func runSingleThreadQueries(tbl *infinity.Table, queries [][]float64, gt [][]int64, topn int, knnParams map[string]string, ciOut bool) {
+	nq := len(queries)
+	latencies := make([]float64, nq)
+	recallSum := 0.0
+	tStart := time.Now()
+	for i := 0; i < nq; i++ {
+		t0 := time.Now()
+		resAny, err := tbl.Output([]string{"_row_id"}).MatchDense("v", queries[i], "float", "l2", topn, knnParams).ToResult()
+		dt := time.Since(t0).Seconds() * 1000.0
+		if err != nil {
+			log.Fatalf("query %d: %v", i, err)
+		}
+		latencies[i] = dt
+
+		if len(gt) > i {
+			qr := resAny.(*infinity.QueryResult)
+			col, ok := qr.Data["ROW_ID"]
+			if !ok {
+				col = qr.Data["_row_id"]
+			}
+			truth := make(map[int64]struct{}, topn)
+			for _, id := range gt[i][:topn] {
+				truth[id] = struct{}{}
+			}
+			hits := 0
+			for _, v := range col {
+				if _, ok := truth[toInt64(v)]; ok {
+					hits++
+				}
+			}
+			recallSum += float64(hits) / float64(topn)
+		}
+	}
+	total1 := time.Since(tStart).Seconds()
+	sort.Float64s(latencies)
+	mean := 0.0
+	for _, l := range latencies {
+		mean += l
+	}
+	mean /= float64(nq)
+	p50 := latencies[nq*50/100]
+	p95 := latencies[nq*95/100]
+	p99 := latencies[nq*99/100]
+	if len(gt) > 0 {
+		fmt.Printf("[1-thread] queries=%d total=%.2fs QPS=%.1f mean=%.3fms p50=%.3fms p95=%.3fms p99=%.3fms recall@%d=%.4f\n",
+			nq, total1, float64(nq)/total1, mean, p50, p95, p99, topn, recallSum/float64(nq))
+	} else {
+		fmt.Printf("[1-thread] queries=%d total=%.2fs QPS=%.1f mean=%.3fms p50=%.3fms p95=%.3fms p99=%.3fms\n",
+			nq, total1, float64(nq)/total1, mean, p50, p95, p99)
+	}
+	if ciOut {
+		fmt.Printf("Total cost : %.6f s\n", total1)
+	}
+}
+
+func runMultiThreadQueries(
+	addr infinity.NetworkAddress,
+	tableName string,
+	queries [][]float64,
+	topn int,
+	knnParams map[string]string,
+	threads int,
+	mqTarget int,
+	ciOut bool,
+) {
+	conns := make([]*infinity.InfinityConnection, threads)
+	tbls := make([]*infinity.Table, threads)
+	for tid := 0; tid < threads; tid++ {
+		c, err := infinity.Connect(addr)
+		if err != nil {
+			log.Fatalf("connect %d: %v", tid, err)
+		}
+		conns[tid] = c
+		d, err := c.GetDatabase("default_db")
+		if err != nil {
+			log.Fatalf("get db %d: %v", tid, err)
+		}
+		t, err := d.GetTable(tableName)
+		if err != nil {
+			log.Fatalf("get table %d: %v", tid, err)
+		}
+		tbls[tid] = t
+	}
+
+	perThread := mqTarget / threads
+	if perThread < 1 {
+		perThread = 1
+	}
+	var wg sync.WaitGroup
+	wg.Add(threads)
+	t0 := time.Now()
+	for tid := 0; tid < threads; tid++ {
+		go func(id int) {
+			defer wg.Done()
+			t := tbls[id]
+			for j := 0; j < perThread; j++ {
+				idx := (id*perThread + j) % len(queries)
+				if _, err := t.Output([]string{"_row_id"}).MatchDense("v", queries[idx], "float", "l2", topn, knnParams).ToResult(); err != nil {
+					log.Fatalf("worker %d query %d: %v", id, j, err)
+				}
+			}
+		}(tid)
+	}
+	wg.Wait()
+	elapsed := time.Since(t0).Seconds()
+	totalQ := perThread * threads
+	fmt.Printf("[%d-threads] queries=%d total=%.2fs QPS=%.1f\n", threads, totalQ, elapsed, float64(totalQ)/elapsed)
+	if ciOut {
+		fmt.Printf("Total cost : %.6f s\n", elapsed)
+	}
+
+	for _, c := range conns {
+		c.Disconnect()
+	}
+}
+
 func main() {
 	host := flag.String("host", "127.0.0.1", "server host")
 	port := flag.Int("port", 23817, "server port")
@@ -184,218 +439,27 @@ func main() {
 		log.Fatalf("get db: %v", err)
 	}
 
-	var tbl *infinity.Table
-	if !*skipImport {
-		_, _ = db.DropTable(tableName, infinity.ConflictTypeIgnore)
-		schema := infinity.TableSchema{
-			{
-				Name:     "v",
-				DataType: fmt.Sprintf("vector,%d,float", dim),
-			},
-		}
-		tbl, err = db.CreateTable(tableName, schema, infinity.ConflictTypeError)
-		if err != nil {
-			log.Fatalf("create table: %v", err)
-		}
-
-		t0 := time.Now()
-		if *dataset == "synthetic" {
-			const batch = 1000
-			for start := 0; start < *rows; start += batch {
-				end := start + batch
-				if end > *rows {
-					end = *rows
-				}
-				chunk := make([]map[string]interface{}, 0, end-start)
-				for i := start; i < end; i++ {
-					chunk = append(chunk, map[string]interface{}{"v": synthVec(i, dim)})
-				}
-				if _, err := tbl.Insert(chunk); err != nil {
-					log.Fatalf("insert batch %d: %v", start, err)
-				}
-			}
-			_ = conn.FlushData()
-		} else {
-			if _, err := tbl.ImportData(*basePath, &infinity.ImportOption{CopyFileType: infinity.CopyFileTypeFVECS}); err != nil {
-				log.Fatalf("import_data: %v", err)
-			}
-		}
-		importSec := time.Since(t0).Seconds()
-		fmt.Printf("Import %s: %.2fs\n", *dataset, importSec)
-
-		t0 = time.Now()
-		idxInfo := infinity.NewIndexInfo(
-			"v",
-			infinity.IndexTypeHnsw,
-			map[string]string{
-				"M":               fmt.Sprintf("%d", *mParam),
-				"ef_construction": fmt.Sprintf("%d", *efConstruction),
-				"metric":          "l2",
-				"encode":          *encode,
-			},
-		)
-		if _, err := tbl.CreateIndex(hnswIndexName, idxInfo, infinity.ConflictTypeError, ""); err != nil {
-			log.Fatalf("create_index: %v", err)
-		}
-		buildSec := time.Since(t0).Seconds()
-		fmt.Printf("Build HNSW (%s): %.2fs\n", *encode, buildSec)
-		if *ciOut {
-			fmt.Printf("Total cost : %.6f s\n", buildSec)
-		}
-	} else {
-		tbl, err = db.GetTable(tableName)
-		if err != nil {
-			log.Fatalf("get table: %v", err)
-		}
+	cfg := benchConfig{
+		tableName:      tableName,
+		dataset:        *dataset,
+		encode:         *encode,
+		basePath:       *basePath,
+		dim:            dim,
+		rows:           *rows,
+		mParam:         *mParam,
+		efConstruction: *efConstruction,
+		skipImport:     *skipImport,
+		dumpIndex:      *dumpIndex,
+		ciOut:          *ciOut,
 	}
+	tbl := setupBenchTable(conn, db, cfg)
 
-	// Seal the index before timing anything. Intent: every engine under this
-	// benchmark must be measured in the *same* shape, and that shape is the
-	// sealed one. The reference writes the chunk inside `CREATE INDEX`
-	// (`PopulateHnswIndexInner` ends with `memory_hnsw_index->Dump`); this
-	// engine keeps the rows as a memory tail and publishes it only in a
-	// `DumpMemIndex` transaction (`FLUSH DATA` is just a checkpoint). Without
-	// this call the two engines would be timed on different paths: this one on
-	// the tail, where every query takes a `tokio::sync::Mutex` and the numbers
-	// measure that lock instead of the graph. So the dump is part of "the index
-	// is built" here, not an optional extra.
-	if *dumpIndex && !*skipImport {
-		if _, err := tbl.DumpIndex(hnswIndexName); err != nil {
-			log.Fatalf("dump index: %v", err)
-		}
-	}
-
-	var queries [][]float64
-	var gt [][]int64
-	if *dataset == "synthetic" {
-		queries = make([][]float64, nqTarget)
-		for i := 0; i < nqTarget; i++ {
-			queries[i] = synthVec(i*7+1, dim)
-		}
-	} else {
-		queries, err = readFvecs(*queryPath, nqTarget)
-		if err != nil {
-			log.Fatalf("read queries: %v", err)
-		}
-		gt, err = readIvecs(*gtPath, nqTarget)
-		if err != nil {
-			log.Fatalf("read gt: %v", err)
-		}
-	}
-	nq := len(queries)
+	queries, gt := loadBenchQueries(*dataset, *queryPath, *gtPath, dim, nqTarget)
 	knnParams := map[string]string{"ef": fmt.Sprintf("%d", *ef)}
-
-	warmup := 50
-	if warmup > nq {
-		warmup = nq
-	}
-	for i := 0; i < warmup; i++ {
-		if _, err := tbl.Output([]string{"_row_id"}).MatchDense("v", queries[i], "float", "l2", *topn, knnParams).ToResult(); err != nil {
-			log.Fatalf("warmup: %v", err)
-		}
-	}
-
-	latencies := make([]float64, nq)
-	recallSum := 0.0
-	tStart := time.Now()
-	for i := 0; i < nq; i++ {
-		t0 := time.Now()
-		resAny, err := tbl.Output([]string{"_row_id"}).MatchDense("v", queries[i], "float", "l2", *topn, knnParams).ToResult()
-		dt := time.Since(t0).Seconds() * 1000.0
-		if err != nil {
-			log.Fatalf("query %d: %v", i, err)
-		}
-		latencies[i] = dt
-
-		if len(gt) > i {
-			qr := resAny.(*infinity.QueryResult)
-			col, ok := qr.Data["ROW_ID"]
-			if !ok {
-				col = qr.Data["_row_id"]
-			}
-			truth := make(map[int64]struct{}, *topn)
-			for _, id := range gt[i][:*topn] {
-				truth[id] = struct{}{}
-			}
-			hits := 0
-			for _, v := range col {
-				if _, ok := truth[toInt64(v)]; ok {
-					hits++
-				}
-			}
-			recallSum += float64(hits) / float64(*topn)
-		}
-	}
-	total1 := time.Since(tStart).Seconds()
-	sort.Float64s(latencies)
-	mean := 0.0
-	for _, l := range latencies {
-		mean += l
-	}
-	mean /= float64(nq)
-	p50 := latencies[nq*50/100]
-	p95 := latencies[nq*95/100]
-	p99 := latencies[nq*99/100]
-	if len(gt) > 0 {
-		fmt.Printf("[1-thread] queries=%d total=%.2fs QPS=%.1f mean=%.3fms p50=%.3fms p95=%.3fms p99=%.3fms recall@%d=%.4f\n",
-			nq, total1, float64(nq)/total1, mean, p50, p95, p99, *topn, recallSum/float64(nq))
-	} else {
-		fmt.Printf("[1-thread] queries=%d total=%.2fs QPS=%.1f mean=%.3fms p50=%.3fms p95=%.3fms p99=%.3fms\n",
-			nq, total1, float64(nq)/total1, mean, p50, p95, p99)
-	}
-	if *ciOut {
-		fmt.Printf("Total cost : %.6f s\n", total1)
-	}
+	warmupQueries(tbl, queries, *topn, knnParams)
+	runSingleThreadQueries(tbl, queries, gt, *topn, knnParams, *ciOut)
 
 	if *threads > 1 {
-		conns := make([]*infinity.InfinityConnection, *threads)
-		tbls := make([]*infinity.Table, *threads)
-		for tid := 0; tid < *threads; tid++ {
-			c, err := infinity.Connect(addr)
-			if err != nil {
-				log.Fatalf("connect %d: %v", tid, err)
-			}
-			conns[tid] = c
-			d, err := c.GetDatabase("default_db")
-			if err != nil {
-				log.Fatalf("get db %d: %v", tid, err)
-			}
-			t, err := d.GetTable(tableName)
-			if err != nil {
-				log.Fatalf("get table %d: %v", tid, err)
-			}
-			tbls[tid] = t
-		}
-
-		perThread := mqTarget / *threads
-		if perThread < 1 {
-			perThread = 1
-		}
-		var wg sync.WaitGroup
-		wg.Add(*threads)
-		t0 := time.Now()
-		for tid := 0; tid < *threads; tid++ {
-			go func(id int) {
-				defer wg.Done()
-				t := tbls[id]
-				for j := 0; j < perThread; j++ {
-					idx := (id*perThread + j) % nq
-					if _, err := t.Output([]string{"_row_id"}).MatchDense("v", queries[idx], "float", "l2", *topn, knnParams).ToResult(); err != nil {
-						log.Fatalf("worker %d query %d: %v", id, j, err)
-					}
-				}
-			}(tid)
-		}
-		wg.Wait()
-		elapsed := time.Since(t0).Seconds()
-		totalQ := perThread * *threads
-		fmt.Printf("[%d-threads] queries=%d total=%.2fs QPS=%.1f\n", *threads, totalQ, elapsed, float64(totalQ)/elapsed)
-		if *ciOut {
-			fmt.Printf("Total cost : %.6f s\n", elapsed)
-		}
-
-		for _, c := range conns {
-			c.Disconnect()
-		}
+		runMultiThreadQueries(addr, tableName, queries, *topn, knnParams, *threads, mqTarget, *ciOut)
 	}
 }
