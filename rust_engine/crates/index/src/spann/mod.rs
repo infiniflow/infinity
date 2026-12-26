@@ -124,7 +124,7 @@ pub fn best_first_search(
     metric: Metric,
     root_key: u64,
     mut node_is_leaf: impl FnMut(PartitionKey) -> Option<bool>,
-    mut scan_leaf: impl FnMut(PartitionKey, &mut SearchSet) -> usize,
+    mut scan_leaf: impl FnMut(PartitionKey, &[f32], &mut SearchSet) -> usize,
     mut for_each_child: impl FnMut(PartitionKey, &mut dyn FnMut(PartitionKey, &[f32], f32)),
 ) -> SearchSet {
     let prepared = if metric == Metric::Cos {
@@ -157,7 +157,7 @@ pub fn best_first_search(
             if scanned >= budget {
                 break;
             }
-            let admitted = scan_leaf(key, &mut set);
+            let admitted = scan_leaf(key, q, &mut set);
             if admitted > 0 || allowed.is_none() {
                 scanned += 1;
             }
@@ -559,12 +559,12 @@ impl SpannIndex {
             metric,
             root as u64,
             |key| self.store.partition(key).map(|part| part.is_leaf()),
-            |key, set| {
+            |key, query, set| {
                 let Some(part) = self.store.partition(key) else {
                     return 0;
                 };
-                let query = part.make_query(&self.rotation, q);
-                part.search_into(&query, q, metric, set, allowed)
+                let rotated = part.make_query(&self.rotation, query);
+                part.search_into(&rotated, query, metric, set, allowed)
             },
             |key, emit| {
                 let Some(part) = self.store.partition(key) else {

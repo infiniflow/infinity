@@ -3017,6 +3017,7 @@ fn validate_is_true_expr(schema: &[String], types: &[String], e: &ExprAst) -> Re
     }
 }
 
+#[cfg(debug_assertions)]
 fn spann_leaf_reachable(chain: &storage::knn_index::spann::ChunkChain, target: u32) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![chain.root()];

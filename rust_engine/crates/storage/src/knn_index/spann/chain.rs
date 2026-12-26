@@ -477,8 +477,8 @@ impl ChunkChain {
             metric,
             u64::from(self.root),
             |key| self.meta(key).map(|meta| meta.level <= 1),
-            |key, set| match self.owner(key) {
-                Some(layer) => self.layers[layer].scan_leaf_into(key, q, allowed, set),
+            |key, query, set| match self.owner(key) {
+                Some(layer) => self.layers[layer].scan_leaf_into(key, query, allowed, set),
                 None => 0,
             },
             |key, emit| {
