@@ -32,27 +32,62 @@ fn bind(
         return Ok(Rc::clone(plan));
     }
     let select = ordinary_select(query)?;
-    if !matches!(select.distinct, None | Some(ast::Distinct::All)) {
+    require_no_distinct(select)?;
+    let (mut relations, local_count) = bind_local_relations(select, parent, snapshot)?;
+    append_outer_relations(parent, &mut relations)?;
+    let scoped = Scalars {
+        relations: &relations,
+        row: None,
+        ..*parent
+    };
+    let columns = describe_projection_with(&select.projection, &relations, |expr| {
+        scoped.describe_checked(expr).map_err(Into::into)
+    })?;
+    validate_subqueries(&select.projection, &scoped)?;
+    if let Some(expr) = &select.selection {
+        validate_predicate(&scoped, expr, "WHERE")?;
+    }
+    validate_join_conditions(select, &relations, local_count, &scoped)?;
+    validate_order_by(query.order_by.as_ref(), &scoped)?;
+    let plan = Rc::new(SubqueryPlan {
+        relations,
+        local_count,
+        columns,
+    });
+    snapshot
+        .subqueries
+        .borrow_mut()
+        .insert(key, Rc::clone(&plan));
+    Ok(plan)
+}
+
+fn require_no_distinct(select: &ast::Select) -> Result<(), QueryError> {
+    if matches!(select.distinct, None | Some(ast::Distinct::All)) {
+        return Ok(());
+    }
+    Err(QueryError::new(
+        "0A000",
+        "unsupported PostgreSQL EXISTS DISTINCT",
+    ))
+}
+
+fn bind_local_relations(
+    select: &ast::Select,
+    parent: &Scalars<'_>,
+    snapshot: &CatalogSnapshot<'_>,
+) -> Result<(Vec<Relation>, usize), QueryError> {
+    let mut relations = Vec::new();
+    let Some(first) = select.from.first() else {
+        return Ok((relations, 0));
+    };
+    if select.from.len() > 1 {
         return Err(QueryError::new(
             "0A000",
-            "unsupported PostgreSQL EXISTS DISTINCT",
+            "unsupported PostgreSQL subquery FROM clause",
         ));
     }
-    let mut relations = Vec::new();
-    let joins = match select.from.as_slice() {
-        [] => &[][..],
-        [from] => {
-            relations.push(snapshot.bind_factor(&from.relation, parent.connection)?);
-            &from.joins
-        }
-        _ => {
-            return Err(QueryError::new(
-                "0A000",
-                "unsupported PostgreSQL subquery FROM clause",
-            ))
-        }
-    };
-    for join in joins {
+    relations.push(snapshot.bind_factor(&first.relation, parent.connection)?);
+    for join in &first.joins {
         let (_, left_outer) = join_on(join)?;
         let mut relation = snapshot.bind_factor(&join.relation, parent.connection)?;
         if relations
@@ -72,6 +107,13 @@ fn bind(
         relations.push(relation);
     }
     let local_count = relations.len();
+    Ok((relations, local_count))
+}
+
+fn append_outer_relations(
+    parent: &Scalars<'_>,
+    relations: &mut Vec<Relation>,
+) -> Result<(), QueryError> {
     for relation in parent.relations {
         reserve_row(
             &mut parent.materialization.borrow_mut(),
@@ -82,48 +124,44 @@ fn bind(
         outer.scope_depth += 1;
         relations.push(outer);
     }
-    let scoped = Scalars {
-        relations: &relations,
-        row: None,
-        ..*parent
+    Ok(())
+}
+
+fn validate_join_conditions(
+    select: &ast::Select,
+    relations: &[Relation],
+    local_count: usize,
+    scoped: &Scalars<'_>,
+) -> Result<(), QueryError> {
+    let Some(first) = select.from.first() else {
+        return Ok(());
     };
-    let columns = describe_projection_with(&select.projection, &relations, |expr| {
-        scoped.describe_checked(expr).map_err(Into::into)
-    })?;
-    validate_subqueries(&select.projection, &scoped)?;
-    if let Some(expr) = &select.selection {
-        validate_predicate(&scoped, expr, "WHERE")?;
-    }
-    for (index, join) in joins.iter().enumerate() {
-        let visible = join_scope(&relations, index + 1, local_count);
+    for (index, join) in first.joins.iter().enumerate() {
+        let visible = join_scope(relations, index + 1, local_count);
         let on_scope = Scalars {
             relations: &visible,
-            ..scoped
+            ..*scoped
         };
         validate_predicate(&on_scope, join_on(join)?.0, "JOIN ON")?;
     }
-    if let Some(order) = &query.order_by {
-        let ast::OrderByKind::Expressions(keys) = &order.kind else {
-            return Err(QueryError::new(
-                "0A000",
-                "unsupported PostgreSQL subquery ORDER BY",
-            ));
-        };
-        for key in keys {
-            scoped.describe(&key.expr)?;
-            validate_subqueries(&key.expr, &scoped)?;
-        }
+    Ok(())
+}
+
+fn validate_order_by(order: Option<&ast::OrderBy>, scoped: &Scalars<'_>) -> Result<(), QueryError> {
+    let Some(order) = order else {
+        return Ok(());
+    };
+    let ast::OrderByKind::Expressions(keys) = &order.kind else {
+        return Err(QueryError::new(
+            "0A000",
+            "unsupported PostgreSQL subquery ORDER BY",
+        ));
+    };
+    for key in keys {
+        scoped.describe(&key.expr)?;
+        validate_subqueries(&key.expr, scoped)?;
     }
-    let plan = Rc::new(SubqueryPlan {
-        relations,
-        local_count,
-        columns,
-    });
-    snapshot
-        .subqueries
-        .borrow_mut()
-        .insert(key, Rc::clone(&plan));
-    Ok(plan)
+    Ok(())
 }
 
 pub(super) fn describe_scalar(
