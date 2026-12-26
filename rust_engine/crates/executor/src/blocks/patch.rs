@@ -445,28 +445,37 @@ impl Engine {
         Ok(rows)
     }
 
+    fn read_revision_sidecar(path: &std::path::Path) -> Result<Option<Vec<(u64, u64)>>> {
+        match storage::chunk_store::chunk_store().read(path) {
+            Ok(bytes) => Self::parse_row_revisions(&bytes, path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Storage(format!(
+                "row revisions {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn merge_row_revisions(out: &mut HashMap<u64, u64>, rows: Vec<(u64, u64)>) {
+        for (row, ts) in rows {
+            let slot = out.entry(row).or_insert(0);
+            if ts > *slot {
+                *slot = ts;
+            }
+        }
+    }
+
     /// Loads a block's revision file into `out`, taking the max per row.
     pub(crate) fn load_block_row_revisions(
         &self,
         path: &std::path::Path,
         out: &mut HashMap<u64, u64>,
     ) -> Result<()> {
-        match storage::chunk_store::chunk_store().read(path) {
-            Ok(bytes) => {
-                for (row, ts) in Self::parse_row_revisions(&bytes, path)? {
-                    let slot = out.entry(row).or_insert(0);
-                    if ts > *slot {
-                        *slot = ts;
-                    }
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Storage(format!(
-                "row revisions {}: {e}",
-                path.display()
-            ))),
-        }
+        let Some(rows) = Self::read_revision_sidecar(path)? else {
+            return Ok(());
+        };
+        Self::merge_row_revisions(out, rows);
+        Ok(())
     }
 
     /// Merges a legacy table-level revision sidecar into the table's current
@@ -475,26 +484,14 @@ impl Engine {
         let Some(path) = self.legacy_row_revisions_path(table)? else {
             return Ok(());
         };
-        match storage::chunk_store::chunk_store().read(&path) {
-            Ok(bytes) => {
-                let rows = Self::parse_row_revisions(&bytes, &path)?;
-                let key = self.table_key(table);
-                let mut all = self.inner.patch_row_revisions.lock().unwrap();
-                let map = all.entry(key).or_default();
-                for (row, ts) in rows {
-                    let slot = map.entry(row).or_insert(0);
-                    if ts > *slot {
-                        *slot = ts;
-                    }
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Storage(format!(
-                "row revisions {}: {e}",
-                path.display()
-            ))),
-        }
+        let Some(rows) = Self::read_revision_sidecar(&path)? else {
+            return Ok(());
+        };
+        let key = self.table_key(table);
+        let mut all = self.inner.patch_row_revisions.lock().unwrap();
+        let map = all.entry(key).or_default();
+        Self::merge_row_revisions(map, rows);
+        Ok(())
     }
 
     /// Replaces one table's in-memory revision map during startup loading.

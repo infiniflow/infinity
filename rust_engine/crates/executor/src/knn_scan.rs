@@ -930,12 +930,7 @@ impl Engine {
         let entry = tables.get(tkey)?;
         let segments = entry.vector.get(&index_id).cloned().unwrap_or_default();
         let trust_label_count = !entry.invalid_hnsw_coverage.contains(&index_id);
-        let mems = entry
-            .hnsw_mem
-            .iter()
-            .filter(|((id, _), _)| *id == index_id)
-            .map(|(_, m)| std::sync::Arc::clone(m))
-            .collect();
+        let mems = entry.hnsw_memories(index_id);
         Some(HnswProbeSnapshot {
             segments,
             trust_label_count,

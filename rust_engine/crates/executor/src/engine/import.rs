@@ -1706,7 +1706,7 @@ fn parquet_list_values(
 /// literal text this engine's own export writes.
 fn parquet_type_matches(file: &arrow_schema::DataType, type_text: &str) -> bool {
     let upper = type_text.trim().to_ascii_uppercase();
-    let head = upper.split(['(', ',', ' ']).next().unwrap_or("").trim();
+    let head = super::export::type_head(&upper);
     let dim = type_dim(&upper).unwrap_or(0);
     match head {
         "BOOLEAN" | "BOOL" | "TINYINT" | "INT8" | "SMALLINT" | "INT16" | "INT" | "INTEGER"
@@ -1799,17 +1799,7 @@ fn fixed_list_dim(data_type: &arrow_schema::DataType) -> Option<usize> {
 fn parquet_scalar_type(type_text: &str) -> arrow_schema::DataType {
     use arrow_schema::DataType;
     let upper = type_text.trim().to_ascii_uppercase();
-    let head = upper.split(['(', ',', ' ']).next().unwrap_or("").trim();
-    match head {
-        "BOOLEAN" | "BOOL" => DataType::Boolean,
-        "TINYINT" | "INT8" => DataType::Int8,
-        "SMALLINT" | "INT16" => DataType::Int16,
-        "INT" | "INTEGER" | "INT32" => DataType::Int32,
-        "BIGINT" | "INT64" => DataType::Int64,
-        "FLOAT" => DataType::Float32,
-        "DOUBLE" => DataType::Float64,
-        _ => DataType::Utf8,
-    }
+    super::export::arrow_scalar_type(super::export::type_head(&upper)).unwrap_or(DataType::Utf8)
 }
 
 fn list_elem(data_type: &arrow_schema::DataType) -> Option<&arrow_schema::DataType> {

@@ -24,8 +24,8 @@ fn element_width(element_type: i32) -> usize {
 /// BFLOAT16 widened to `f32`).
 pub fn embedding_element_text(bytes: &[u8], element_type: i32) -> Option<String> {
     match element_type {
-        1 | 2 | 3 | 4 | 5 => integer_element_text(bytes, element_type),
-        6 | 7 | 8 | 9 => float_element_text(bytes, element_type),
+        1..=5 => integer_element_text(bytes, element_type),
+        6..=9 => float_element_text(bytes, element_type),
         _ => None,
     }
 }

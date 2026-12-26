@@ -90,7 +90,7 @@ fn lookup_builtin(name: &str) -> Option<Builtin> {
         .find_map(|(candidate, builtin)| (*candidate == name).then_some(*builtin))
 }
 
-fn function_has_modifiers(function: &ast::Function) -> bool {
+pub(super) fn function_has_modifiers(function: &ast::Function) -> bool {
     function.over.is_some()
         || function.filter.is_some()
         || function.null_treatment.is_some()
@@ -98,7 +98,7 @@ fn function_has_modifiers(function: &ast::Function) -> bool {
         || !matches!(function.parameters, ast::FunctionArguments::None)
 }
 
-fn function_args<'a>(function: &'a ast::Function, builtin: Builtin) -> Option<Vec<&'a Expr>> {
+fn function_args(function: &ast::Function, builtin: Builtin) -> Option<Vec<&Expr>> {
     match &function.args {
         ast::FunctionArguments::List(args)
             if args.duplicate_treatment.is_none() && args.clauses.is_empty() =>

@@ -1801,7 +1801,7 @@ fn append_index_scan_filter(
     ));
 }
 
-fn index_scan_annotate(schema: &[String], c: &str) -> String {
+pub(crate) fn index_scan_annotate(schema: &[String], c: &str) -> String {
     match schema.iter().position(|x| x == c) {
         Some(i) => explain_format!("{c} (#1.{i})"),
         None => c.to_string(),

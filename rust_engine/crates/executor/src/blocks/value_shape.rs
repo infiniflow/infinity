@@ -187,14 +187,16 @@ pub fn array_shape(type_text: &str) -> Option<ArrayElem> {
     }
 }
 
+fn brace_inner(cell: &str) -> &str {
+    let t = cell.trim();
+    t.strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(t)
+}
+
 /// Parses the engine's array rendering `{1,2,3}` into its elements.
 pub fn parse_braces(cell: &str) -> Vec<String> {
-    let t = cell.trim();
-    let inner = if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    };
+    let inner = brace_inner(cell);
     if inner.trim().is_empty() {
         return Vec::new();
     }
@@ -234,13 +236,7 @@ pub(crate) fn split_top_braces(inner: &str) -> Vec<String> {
 /// Parses the engine's nested-array rendering `{{0,3},{1}}` into one inner
 /// element list per outer element.
 pub(crate) fn parse_nested_braces(cell: &str) -> Vec<Vec<String>> {
-    let t = cell.trim();
-    let inner = if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    };
-    split_top_braces(inner)
+    split_top_braces(brace_inner(cell))
         .iter()
         .map(|g| parse_braces(g))
         .collect()
@@ -253,9 +249,6 @@ pub(crate) fn encode_array_slot(
     value: &str,
     outline: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-    if value.eq_ignore_ascii_case("null") {
-        return Ok(None);
-    }
     let elem = array_shape(type_text)
         .ok_or_else(|| Error::Invalid(format!("not a supported array type: '{type_text}'")))?;
     match elem {
@@ -587,9 +580,6 @@ pub(crate) fn encode_tensorarray_slot(
     value: &str,
     outline: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-    if value.eq_ignore_ascii_case("null") {
-        return Ok(None);
-    }
     let (_, dim, elem) = tensorarray_shape(type_text)
         .ok_or_else(|| Error::Invalid(format!("not a tensor-array type: '{type_text}'")))?;
     // `[[[a,b],[c,d]], …]`: one entry per tensor, each a list of rows. A bit

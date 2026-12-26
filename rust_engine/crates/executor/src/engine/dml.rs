@@ -299,7 +299,7 @@ fn truncate_integer_literals(rows: &mut [Vec<Literal>], types: &[String]) {
     }
 }
 
-fn is_integer_type_text(declared: &str) -> bool {
+pub(super) fn is_integer_type_text(declared: &str) -> bool {
     let t = declared.trim().to_ascii_uppercase();
     t.starts_with("INT")
         || t.starts_with("TINYINT")
@@ -460,6 +460,7 @@ fn columns_decode_slots(types: &[String], shape: &crate::fast_rough_filter::Filt
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_block_rows(
     slots: &[Option<Vec<Option<Vec<u8>>>>],
     base: usize,
@@ -506,13 +507,15 @@ fn staged_block_filter(
     filter
 }
 
+type PreparedTextSlots = (Vec<Option<PreparedDoc>>, Vec<(usize, u64, String)>);
+
 fn prepare_text_slots(
     run: &[(usize, &[String])],
     ci: usize,
     index_id: u64,
     column: &str,
     prepared: &mut Option<PreparedText>,
-) -> (Vec<Option<PreparedDoc>>, Vec<(usize, u64, String)>) {
+) -> PreparedTextSlots {
     let mut slots: Vec<Option<PreparedDoc>> = Vec::with_capacity(run.len());
     let mut to_analyse: Vec<(usize, u64, String)> = Vec::new();
     for (seq, cells) in run {
@@ -3658,7 +3661,7 @@ impl Engine {
         schema: &[String],
         rows: &[(usize, &[String])],
         indexes: Vec<(u64, String, SharedTextIndex)>,
-        mut prepared: Option<&mut PreparedText>,
+        prepared: Option<&mut PreparedText>,
     ) {
         let owned: std::sync::Arc<Vec<(usize, Vec<String>)>> = std::sync::Arc::new(
             rows.iter()
@@ -3668,7 +3671,7 @@ impl Engine {
         // Split the pre-computed columns into one owned map per index.
         let mut prepared_by_index: std::collections::HashMap<u64, PreparedText> =
             std::collections::HashMap::new();
-        if let Some(prepared) = prepared.as_deref_mut() {
+        if let Some(prepared) = prepared {
             for (index_id, column, _) in &indexes {
                 if let Some(terms) = prepared.take_column(column, *index_id) {
                     prepared_by_index.insert(*index_id, terms);
@@ -3856,6 +3859,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_text_run(
         &self,
         table: &str,

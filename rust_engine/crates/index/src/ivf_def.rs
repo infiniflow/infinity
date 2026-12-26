@@ -579,7 +579,7 @@ fn check_scalar_bits(option: &StorageOption) -> Result<()> {
 
 fn check_product_quantization(option: &StorageOption, dimension: usize) -> Result<()> {
     let n = option.product_quantization_subspace_num;
-    if n == 0 || n >= dimension as u32 || dimension % n as usize != 0 {
+    if n == 0 || n >= dimension as u32 || !dimension.is_multiple_of(n as usize) {
         return Err(invalid(format!(
             "product_quantization_subspace_num ({n}) is not divisor of \
              embedding_dimension({dimension})!"

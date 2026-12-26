@@ -869,12 +869,7 @@ fn check_boolean_argument(expr: &ast::Expr, data_type: Type) -> Result<()> {
 }
 
 pub fn is_count_star(function: &ast::Function) -> bool {
-    if function.over.is_some()
-        || function.filter.is_some()
-        || function.null_treatment.is_some()
-        || !function.within_group.is_empty()
-        || !matches!(function.parameters, ast::FunctionArguments::None)
-    {
+    if functions::function_has_modifiers(function) {
         return false;
     }
     let Ok(name) = relation_name(&function.name) else {

@@ -206,6 +206,26 @@ async fn database_name_map(store: &Arc<dyn MetaStore>) -> Result<HashMap<String,
     Ok(databases)
 }
 
+async fn reclaimable_markers(
+    store: &Arc<dyn MetaStore>,
+    prefix: &str,
+    visible_ts: u64,
+) -> Result<Vec<(Vec<u8>, String)>> {
+    let mut out = Vec::new();
+    let mut markers = CleanupScan::new(store, prefix);
+    while let Some((key, value)) = markers.next().await? {
+        if !marker_reclaimable(&value, visible_ts) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&key).to_string();
+        let Some(rest) = text.strip_prefix(prefix) else {
+            continue;
+        };
+        out.push((key, rest.to_string()));
+    }
+    Ok(out)
+}
+
 fn marker_reclaimable(value: &[u8], visible_ts: u64) -> bool {
     let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
     // A marker whose value is not a timestamp (`0` from the parse
@@ -222,15 +242,15 @@ impl Engine {
         let store = self.storage.catalog.store();
         // Markers left after the first pass protect entities still visible to
         // older readers or replay. A dropped database protects its tables too.
-        let pending_dbs = pending_dropped_dbs(&store).await?;
-        let pending = pending_dropped_tables(&store).await?;
+        let pending_dbs = pending_dropped_dbs(store).await?;
+        let pending = pending_dropped_tables(store).await?;
         // Walk the IDs directly. Loading all TableMeta records would read every
         // column of every table just to discover which directories are live.
         // Collect possible orphans before scanning records. Directories created
         // after the scan starts must never be swept using stale catalog IDs.
         let mut orphans = self.table_directories().await;
-        let live = live_table_ids(&store, &mut orphans).await?;
-        self.reclaim_segment_markers(&store, &live, &pending, &pending_dbs)
+        let live = live_table_ids(store, &mut orphans).await?;
+        self.reclaim_segment_markers(store, &live, &pending, &pending_dbs)
             .await?;
         // Include markers whose name record has already disappeared.
         for (id, path) in orphans {
@@ -339,12 +359,12 @@ impl Engine {
     pub(super) async fn reclaim_dropped_entities(&self, visible_ts: u64) -> Result<()> {
         let store = self.storage.catalog.store();
         let fulltext = self.dir.join("fulltext");
-        self.reclaim_dropped_databases(&store, &fulltext, visible_ts)
+        self.reclaim_dropped_databases(store, &fulltext, visible_ts)
             .await?;
-        let databases = database_name_map(&store).await?;
-        self.reclaim_dropped_tables(&store, &fulltext, visible_ts, &databases)
+        let databases = database_name_map(store).await?;
+        self.reclaim_dropped_tables(store, &fulltext, visible_ts, &databases)
             .await?;
-        self.reclaim_dropped_indexes(&store, visible_ts).await
+        self.reclaim_dropped_indexes(store, visible_ts).await
     }
 
     async fn reclaim_dropped_databases(
@@ -354,15 +374,7 @@ impl Engine {
         visible_ts: u64,
     ) -> Result<()> {
         // `drop|db|{name}/{create_ts}/{db_id}`
-        let mut markers = CleanupScan::new(store, "drop|db|");
-        while let Some((key, value)) = markers.next().await? {
-            if !marker_reclaimable(&value, visible_ts) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|db|") else {
-                continue;
-            };
+        for (key, rest) in reclaimable_markers(store, "drop|db|", visible_ts).await? {
             let parts: Vec<&str> = rest.split('/').collect();
             if parts.len() != 3 {
                 continue;
@@ -410,15 +422,7 @@ impl Engine {
         databases: &HashMap<String, String>,
     ) -> Result<()> {
         // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}`
-        let mut markers = CleanupScan::new(store, "drop|tbl|");
-        while let Some((key, value)) = markers.next().await? {
-            if !marker_reclaimable(&value, visible_ts) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|tbl|") else {
-                continue;
-            };
+        for (key, rest) in reclaimable_markers(store, "drop|tbl|", visible_ts).await? {
             let parts: Vec<&str> = rest.split('/').collect();
             if parts.len() != 4 {
                 continue;
@@ -456,15 +460,7 @@ impl Engine {
         visible_ts: u64,
     ) -> Result<()> {
         // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`
-        let mut markers = CleanupScan::new(store, "drop|idx|");
-        while let Some((key, value)) = markers.next().await? {
-            if !marker_reclaimable(&value, visible_ts) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|idx|") else {
-                continue;
-            };
+        for (key, rest) in reclaimable_markers(store, "drop|idx|", visible_ts).await? {
             let parts: Vec<&str> = rest.split('/').collect();
             if parts.len() != 5 {
                 continue;

@@ -118,33 +118,25 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 	return callThriftMethod("create index", t.db.conn.client.CreateIndex, req)
 }
 
+var thriftIndexTypes = map[IndexType]thriftapi.IndexType{
+	IndexTypeIVF:                 thriftapi.IndexType_IVF,
+	IndexTypeHnsw:                thriftapi.IndexType_Hnsw,
+	IndexTypeFullText:            thriftapi.IndexType_FullText,
+	IndexTypeSecondary:           thriftapi.IndexType_Secondary,
+	IndexTypeSecondaryFunctional: thriftapi.IndexType_SecondaryFunctional,
+	IndexTypeEMVB:                thriftapi.IndexType_EMVB,
+	IndexTypeBMP:                 thriftapi.IndexType_BMP,
+	IndexTypeDiskAnn:             thriftapi.IndexType_DiskAnn,
+	IndexTypePLAID:               thriftapi.IndexType_PLAID,
+	IndexTypeSMVE:                thriftapi.IndexType_SMVE,
+	IndexTypeCSPANN:              thriftapi.IndexType_CSPANN,
+}
+
 func toThriftIndexType(indexType IndexType) (thriftapi.IndexType, error) {
-	switch indexType {
-	case IndexTypeIVF:
-		return thriftapi.IndexType_IVF, nil
-	case IndexTypeHnsw:
-		return thriftapi.IndexType_Hnsw, nil
-	case IndexTypeFullText:
-		return thriftapi.IndexType_FullText, nil
-	case IndexTypeSecondary:
-		return thriftapi.IndexType_Secondary, nil
-	case IndexTypeSecondaryFunctional:
-		return thriftapi.IndexType_SecondaryFunctional, nil
-	case IndexTypeEMVB:
-		return thriftapi.IndexType_EMVB, nil
-	case IndexTypeBMP:
-		return thriftapi.IndexType_BMP, nil
-	case IndexTypeDiskAnn:
-		return thriftapi.IndexType_DiskAnn, nil
-	case IndexTypePLAID:
-		return thriftapi.IndexType_PLAID, nil
-	case IndexTypeSMVE:
-		return thriftapi.IndexType_SMVE, nil
-	case IndexTypeCSPANN:
-		return thriftapi.IndexType_CSPANN, nil
-	default:
-		return 0, NewInfinityException(int(ErrorCodeInvalidIndexType), "Invalid index type")
+	if ty, ok := thriftIndexTypes[indexType]; ok {
+		return ty, nil
 	}
+	return 0, NewInfinityException(int(ErrorCodeInvalidIndexType), "Invalid index type")
 }
 
 func sortedInitParams(params map[string]string) []*thriftapi.InitParameter {
@@ -439,23 +431,20 @@ func (t *Table) Insert(data interface{}) (interface{}, error) {
 	return callThriftMethod("insert data", t.db.conn.client.Insert, req)
 }
 
+var thriftCopyFileTypes = map[CopyFileType]thriftapi.CopyFileType{
+	CopyFileTypeCSV:   thriftapi.CopyFileType_CSV,
+	CopyFileTypeJSON:  thriftapi.CopyFileType_JSON,
+	CopyFileTypeJSONL: thriftapi.CopyFileType_JSONL,
+	CopyFileTypeFVECS: thriftapi.CopyFileType_FVECS,
+	CopyFileTypeCSR:   thriftapi.CopyFileType_CSR,
+	CopyFileTypeBVECS: thriftapi.CopyFileType_BVECS,
+}
+
 func thriftCopyFileTypeOf(kind CopyFileType) (thriftapi.CopyFileType, error) {
-	switch kind {
-	case CopyFileTypeCSV:
-		return thriftapi.CopyFileType_CSV, nil
-	case CopyFileTypeJSON:
-		return thriftapi.CopyFileType_JSON, nil
-	case CopyFileTypeJSONL:
-		return thriftapi.CopyFileType_JSONL, nil
-	case CopyFileTypeFVECS:
-		return thriftapi.CopyFileType_FVECS, nil
-	case CopyFileTypeCSR:
-		return thriftapi.CopyFileType_CSR, nil
-	case CopyFileTypeBVECS:
-		return thriftapi.CopyFileType_BVECS, nil
-	default:
-		return 0, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", kind))
+	if ty, ok := thriftCopyFileTypes[kind]; ok {
+		return ty, nil
 	}
+	return 0, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", kind))
 }
 
 // ImportData imports data from a file

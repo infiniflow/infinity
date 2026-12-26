@@ -32,13 +32,6 @@ fn merged_index_skipped(index_type: &str) -> bool {
         || index_type.eq_ignore_ascii_case("SPANN")
 }
 
-fn is_merged_seal_kind(index_type: &str) -> bool {
-    index_type.eq_ignore_ascii_case("PLAID")
-        || index_type.eq_ignore_ascii_case("SMVE")
-        || index_type.eq_ignore_ascii_case("EMVB")
-        || index_type.eq_ignore_ascii_case("MULTIVECTOR")
-}
-
 fn checkpoint_mark(profile: bool, phase: &mut std::time::Instant, name: &str) {
     if profile {
         eprintln!("checkpoint {name}: {:?}", phase.elapsed());
@@ -316,6 +309,17 @@ impl Engine {
     ///
     /// `held` is `(segment, base_name, base_row_id, row_count, term_count)` per
     /// chunk the index holds now.
+    fn table_segment_set(&self, table: &str) -> Option<(String, catalog::layout::SegmentSet)> {
+        let qualified = self.qualified_table(table);
+        let meta = self.table_meta_lookup(&qualified).ok().flatten()?;
+        let set = catalog::layout::SegmentSet {
+            db_id: self.database_id_of(&qualified).to_string(),
+            table_id: meta.id.to_string(),
+            segments: Vec::new(),
+        };
+        Some((qualified, set))
+    }
+
     pub(crate) fn republish_text_chunks_of(
         &self,
         table: &str,
@@ -323,14 +327,8 @@ impl Engine {
         column: &str,
         held: &[(u32, String, u64, u64, u64)],
     ) {
-        let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
+        let Some((qualified, set)) = self.table_segment_set(table) else {
             return;
-        };
-        let set = catalog::layout::SegmentSet {
-            db_id: self.database_id_of(&qualified).to_string(),
-            table_id: meta.id.to_string(),
-            segments: Vec::new(),
         };
         let existing = self
             .read_index_chunks_of(&set.db_id, &set.table_id, &index_id.to_string())
@@ -548,7 +546,7 @@ impl Engine {
             self.populate_merged_hnsw_index(table, im).await;
         } else if im.index_type.eq_ignore_ascii_case("IVF") {
             self.populate_merged_ivf_index(table, im).await;
-        } else if is_merged_seal_kind(&im.index_type) {
+        } else if super::index_build::is_multivector_kind(&im.index_type) {
             let _ = self
                 .seal_index_tail(table, im, None, Some(compact_ts), false)
                 .await;
@@ -661,14 +659,8 @@ impl Engine {
         merged_segment: u32,
         sources: &[u32],
     ) {
-        let qualified = self.qualified_table(table);
-        let Ok(Some(meta)) = self.table_meta_lookup(&qualified) else {
+        let Some((qualified, set)) = self.table_segment_set(table) else {
             return;
-        };
-        let set = catalog::layout::SegmentSet {
-            db_id: self.database_id_of(&qualified).to_string(),
-            table_id: meta.id.to_string(),
-            segments: Vec::new(),
         };
         let Ok(existing) =
             self.read_index_chunks_of(&set.db_id, &set.table_id, &index_id.to_string())
@@ -1741,16 +1733,7 @@ impl Engine {
         // has block files that belong to no table (measured: the table was
         // simply absent after the local files were wiped).
         // Same block: the guard may not cross the upload's await.
-        let client = {
-            let guard = self.context.object_store.lock().unwrap();
-            guard.clone()
-        };
-        if let Some(client) = client {
-            let root = self.dir.join("catalog");
-            crate::scheduler::scheduler()
-                .spawn_blocking(move || storage::s3::sync_tree(&client, &root, "catalog"))
-                .await?;
-        }
+        self.upload_catalog_tree().await?;
         // The frame goes last, once every file it claims is on disk: the block
         // mirror, the index chunks and the store are all written and flushed
         // above, so a power loss either keeps the frame together with its data
@@ -1782,7 +1765,11 @@ impl Engine {
     /// [`Self::flush`] already uploads. No-op upload when no store is bound.
     pub async fn checkpoint_to_object_store(&self) -> Result<()> {
         self.flush().await?;
-        // Same block: the guard may not cross the upload's await.
+        self.upload_catalog_tree().await?;
+        Ok(())
+    }
+
+    async fn upload_catalog_tree(&self) -> Result<()> {
         let client = {
             let guard = self.context.object_store.lock().unwrap();
             guard.clone()

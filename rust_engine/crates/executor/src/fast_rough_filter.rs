@@ -169,7 +169,7 @@ fn integer_value_of(value: &Value) -> Option<i64> {
     }
 }
 
-fn real_value_of(value: &Value) -> Option<f64> {
+pub(crate) fn real_value_of(value: &Value) -> Option<f64> {
     match value {
         Value::Float(f) => Some(*f),
         Value::Int(i) => Some(*i as f64),

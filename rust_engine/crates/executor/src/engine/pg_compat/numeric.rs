@@ -164,22 +164,29 @@ pub fn numeric_binary(text: &str) -> Result<Vec<u8>, QueryError> {
         .ok_or_else(|| QueryError::new("22003", "invalid or out-of-range PostgreSQL numeric"))
 }
 
-pub(super) fn validate_literal(text: &str) -> Result<(), QueryError> {
+fn validate_numeric(text: &str, code: &'static str, message: &str) -> Result<(), QueryError> {
     Numeric::parse(text)
         .map(|_| ())
-        .ok_or_else(|| QueryError::new("22003", "invalid or out-of-range PostgreSQL numeric"))
+        .ok_or_else(|| QueryError::new(code, message))
+}
+
+pub(super) fn validate_literal(text: &str) -> Result<(), QueryError> {
+    validate_numeric(text, "22003", "invalid or out-of-range PostgreSQL numeric")
 }
 
 pub(super) fn validate_text(text: &str) -> Result<(), QueryError> {
-    Numeric::parse(text)
-        .map(|_| ())
-        .ok_or_else(|| QueryError::new("22P02", "invalid PostgreSQL numeric value"))
+    validate_numeric(text, "22P02", "invalid PostgreSQL numeric value")
 }
 
-pub(super) fn compare(left: &str, right: &str) -> Result<Ordering, QueryError> {
+fn parse_pair(left: &str, right: &str) -> Result<(Numeric, Numeric), QueryError> {
     let (Some(left), Some(right)) = (Numeric::parse(left), Numeric::parse(right)) else {
         return Err(QueryError::new("22P02", "invalid PostgreSQL numeric value"));
     };
+    Ok((left, right))
+}
+
+pub(super) fn compare(left: &str, right: &str) -> Result<Ordering, QueryError> {
+    let (left, right) = parse_pair(left, right)?;
     let class = left.order_class();
     let ordering = class.cmp(&right.order_class());
     if ordering != Ordering::Equal || !matches!(class, 1 | 3) {
@@ -364,9 +371,7 @@ pub(super) fn arithmetic(
     right: &str,
     reserve: impl FnOnce(usize) -> Result<(), QueryError>,
 ) -> Result<String, QueryError> {
-    let (Some(left), Some(right)) = (Numeric::parse(left), Numeric::parse(right)) else {
-        return Err(QueryError::new("22P02", "invalid PostgreSQL numeric value"));
-    };
+    let (left, right) = parse_pair(left, right)?;
     reserve(arithmetic_reserve(&left, &right, op))?;
     if let Some(text) = special_arithmetic(&left, op, &right)? {
         return Ok(text);

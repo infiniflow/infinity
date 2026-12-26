@@ -339,7 +339,7 @@ impl Engine {
     fn collect_block_vectors(
         &self,
         table: &str,
-        root: &PathBuf,
+        root: &std::path::Path,
         id: BlockId,
         shape: &VectorColumnShape,
         rows: Rows,
@@ -413,6 +413,7 @@ impl Engine {
 
     /// Appends the rows still in the append buffer, skipping any the sealed
     /// blocks already contributed.
+    #[allow(clippy::too_many_arguments)]
     fn collect_buffered_vectors(
         &self,
         table: &str,

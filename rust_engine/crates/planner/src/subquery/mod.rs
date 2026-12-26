@@ -444,6 +444,16 @@ pub struct CorrelatedExpressionsDetector {
     is_correlated: bool,
 }
 
+fn correlated_depth(depth: u32, message: &str) -> Result<bool> {
+    if depth == 0 {
+        return Ok(false);
+    }
+    if depth > 1 {
+        return Err(Error::Invalid(message.into()));
+    }
+    Ok(true)
+}
+
 impl CorrelatedExpressionsDetector {
     pub fn new(correlated_column_exprs: Vec<ColumnBinding>) -> Self {
         Self {
@@ -461,13 +471,9 @@ impl CorrelatedExpressionsDetector {
     pub fn visit_expr(&mut self, expr: &SubqueryExpr) -> Result<()> {
         match expr {
             SubqueryExpr::Column(column) => {
-                if column.depth == 0 {
+                if !correlated_depth(column.depth, "Column expression with depth > 1 is detected")?
+                {
                     return Ok(());
-                }
-                if column.depth > 1 {
-                    return Err(Error::Invalid(
-                        "Column expression with depth > 1 is detected".into(),
-                    ));
                 }
                 self.is_correlated = true;
                 Ok(())
@@ -519,13 +525,8 @@ impl RewriteCorrelatedExpressions {
     pub fn rewrite_expr(&self, expr: &mut SubqueryExpr) -> Result<()> {
         match expr {
             SubqueryExpr::Column(column) => {
-                if column.depth == 0 {
+                if !correlated_depth(column.depth, "Correlated depth > 1 is not supported now.")? {
                     return Ok(());
-                }
-                if column.depth > 1 {
-                    return Err(Error::Invalid(
-                        "Correlated depth > 1 is not supported now.".into(),
-                    ));
                 }
                 let offset = self
                     .correlated_column_map

@@ -281,7 +281,7 @@ fn index_column_number(table: &layout::TableLayout, name: &str) -> Result<i64, Q
     let column = table
         .columns
         .iter()
-        .find(|column| &column.column_name == name)
+        .find(|column| column.column_name == name)
         .ok_or_else(|| QueryError::new("XX000", "index references an absent column"))?;
     attribute_number(column.column_id)
 }
@@ -387,11 +387,16 @@ fn table_oids<'a>(
     Ok((tables, snapshot.oids(&identities)?))
 }
 
-fn catalog_column(column: &ColumnDefValue) -> Result<ResultColumn, QueryError> {
+pub(super) fn column_declaration(column: &ColumnDefValue) -> Result<(String, bool), QueryError> {
     let declared = layout::type_text_of(&column.column_type)
         .ok_or_else(|| QueryError::new("XX000", "unrecognized native catalog data type"))?;
     let nullable = !has_constraint(column, ConstraintType::NotNull)
         && !has_constraint(column, ConstraintType::PrimaryKey);
+    Ok((declared, nullable))
+}
+
+fn catalog_column(column: &ColumnDefValue) -> Result<ResultColumn, QueryError> {
+    let (declared, nullable) = column_declaration(column)?;
     Ok(describe_declared_column(
         column.column_name.clone(),
         &declared,

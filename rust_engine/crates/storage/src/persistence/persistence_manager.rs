@@ -359,33 +359,33 @@ impl PersistenceManager {
 
     /// Writes `pm|object|<rel>`; the in-memory map stays authoritative.
     fn record_file(&self, rel: &str, addr: &ObjAddr) {
-        if let Some(store) = self.store.as_ref() {
-            let key = format!("{PM_OBJECT_PREFIX}{rel}");
-            let _ = store.put(key.as_bytes(), addr.serialize().as_bytes());
-        }
+        self.write_store_record(format!("{PM_OBJECT_PREFIX}{rel}"), &addr.serialize());
     }
 
     fn forget_file(&self, rel: &str) {
-        if let Some(store) = self.store.as_ref() {
-            let key = format!("{PM_OBJECT_PREFIX}{rel}");
-            let _ = store.delete(key.as_bytes());
-        }
+        self.delete_store_record(format!("{PM_OBJECT_PREFIX}{rel}"));
     }
 
     /// Writes `pm|object_stat|<key>`.
     fn record_stat(&self, key: &str, stat: &ObjStat) {
-        if let Some(store) = self.store.as_ref() {
-            if key == KEY_EMPTY {
-                return;
-            }
-            let key = format!("{PM_OBJECT_STAT_PREFIX}{key}");
-            let _ = store.put(key.as_bytes(), stat.to_json().as_bytes());
+        if key == KEY_EMPTY {
+            return;
         }
+        self.write_store_record(format!("{PM_OBJECT_STAT_PREFIX}{key}"), &stat.to_json());
     }
 
     fn forget_stat(&self, key: &str) {
+        self.delete_store_record(format!("{PM_OBJECT_STAT_PREFIX}{key}"));
+    }
+
+    fn write_store_record(&self, key: String, value: &str) {
         if let Some(store) = self.store.as_ref() {
-            let key = format!("{PM_OBJECT_STAT_PREFIX}{key}");
+            let _ = store.put(key.as_bytes(), value.as_bytes());
+        }
+    }
+
+    fn delete_store_record(&self, key: String) {
+        if let Some(store) = self.store.as_ref() {
             let _ = store.delete(key.as_bytes());
         }
     }

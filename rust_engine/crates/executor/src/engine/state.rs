@@ -7174,6 +7174,17 @@ impl Default for TableEntry {
 }
 
 impl TableEntry {
+    pub(crate) fn hnsw_memories(
+        &self,
+        index_id: u64,
+    ) -> Vec<std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>> {
+        self.hnsw_mem
+            .iter()
+            .filter(|((id, _), _)| *id == index_id)
+            .map(|(_, m)| std::sync::Arc::clone(m))
+            .collect()
+    }
+
     /// The cached full-text index for one record, if it still describes the
     /// visible layout (`built_epoch == text_epoch`, built at/after `text_min_ts`).
     pub(crate) fn built_text_index(&self, index_id: u64) -> Option<SharedTextIndex> {
@@ -9708,11 +9719,7 @@ fn plaid_centroid_count(configured: u32, total: usize) -> Option<u32> {
 
 #[cfg(test)]
 fn is_append_integer_type(type_text: &str) -> bool {
-    let t = type_text.trim().to_ascii_uppercase();
-    t.starts_with("INT")
-        || t.starts_with("TINYINT")
-        || t.starts_with("SMALLINT")
-        || t.starts_with("BIGINT")
+    super::dml::is_integer_type_text(type_text)
 }
 
 #[cfg(test)]
@@ -10983,12 +10990,7 @@ pub(crate) fn float_secondary_key(declared: &str, value: &Value) -> Option<Key> 
 /// The number a `FLOAT`/`DOUBLE` index keys `value` from: a cell may reach the
 /// index as an integer or as its text as well as a float.
 fn float_value(value: &Value) -> Option<f64> {
-    match value {
-        Value::Float(f) => Some(*f),
-        Value::Int(i) => Some(*i as f64),
-        Value::Str(text) => text.trim().parse().ok(),
-        Value::Bool(_) | Value::Null | Value::Embedding { .. } => None,
-    }
+    crate::fast_rough_filter::real_value_of(value)
 }
 
 /// How far from its value an earlier build could key a `FLOAT`/`DOUBLE` row.

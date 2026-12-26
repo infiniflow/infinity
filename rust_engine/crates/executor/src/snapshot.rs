@@ -1565,7 +1565,7 @@ fn array_type_text(info: Option<&Json>) -> Result<String> {
     Ok(format!("ARRAY({})", scalar_text(inner.unwrap_or(3))))
 }
 
-fn sparse_type_text(info: Option<&Json>) -> Result<String> {
+fn embedding_meta(info: Option<&Json>) -> (i64, i64) {
     let elem = info
         .and_then(|i| json_get(i, "embedding_type"))
         .map(json_int)
@@ -1574,6 +1574,11 @@ fn sparse_type_text(info: Option<&Json>) -> Result<String> {
         .and_then(|i| json_get(i, "dimension"))
         .map(json_int)
         .unwrap_or(0);
+    (elem, dim)
+}
+
+fn sparse_type_text(info: Option<&Json>) -> Result<String> {
+    let (elem, dim) = embedding_meta(info);
     Ok(format!("SPARSE({},{dim})", element_text(elem)))
 }
 
@@ -1584,14 +1589,7 @@ fn multimodal_type_text(code: i64, info: Option<&Json>) -> Result<String> {
         29 => "TENSORARRAY",
         _ => "MULTIVECTOR",
     };
-    let elem = info
-        .and_then(|i| json_get(i, "embedding_type"))
-        .map(json_int)
-        .unwrap_or(5);
-    let dim = info
-        .and_then(|i| json_get(i, "dimension"))
-        .map(json_int)
-        .unwrap_or(0);
+    let (elem, dim) = embedding_meta(info);
     let text = format!("{kind}({},{dim})", element_text(elem));
     if code != 34 {
         return Ok(text);
@@ -1642,7 +1640,7 @@ fn multimodal_type_text(code: i64, info: Option<&Json>) -> Result<String> {
     ))
 }
 
-fn snapshot_column_json(meta: &catalog::TableMeta, i: usize, column: &String) -> Result<Json> {
+fn snapshot_column_json(meta: &catalog::TableMeta, i: usize, column: &str) -> Result<Json> {
     let declared = meta.types.get(i).map(String::as_str).unwrap_or("");
     let column_type = catalog::layout::data_type_of_text_with_store(
         declared,
@@ -1659,7 +1657,7 @@ fn snapshot_column_json(meta: &catalog::TableMeta, i: usize, column: &String) ->
         "column_id".into(),
         Json::Int(meta.ids.get(i).copied().unwrap_or(i as u64) as i64),
     ));
-    entries.push(("column_name".into(), Json::Str(column.clone())));
+    entries.push(("column_name".into(), Json::Str(column.to_owned())));
     entries.push(("column_type".into(), column_type));
     if meta.not_nulls.get(i).copied().unwrap_or(false) {
         // `ColumnDef::constraints_` carries the ordinal of

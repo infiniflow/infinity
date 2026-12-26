@@ -282,7 +282,7 @@ fn is_sparse_kind(index_type: &str) -> bool {
     index_type.eq_ignore_ascii_case("BMP") || index_type.eq_ignore_ascii_case("SPARSE")
 }
 
-fn is_multivector_kind(index_type: &str) -> bool {
+pub(super) fn is_multivector_kind(index_type: &str) -> bool {
     index_type.eq_ignore_ascii_case("PLAID")
         || index_type.eq_ignore_ascii_case("SMVE")
         || index_type.eq_ignore_ascii_case("EMVB")
@@ -445,6 +445,32 @@ fn lowcard_pairs(
 }
 
 /// One registered tail and a fixed scan boundary for all segments of a build.
+struct SecondarySegmentInput<'a> {
+    table: &'a str,
+    index_id: u64,
+    type_upper: &'a str,
+    key_kind: KeyKind,
+    rows: Vec<(usize, Vec<Value>)>,
+    spans: &'a std::collections::BTreeMap<u64, (u32, u32)>,
+    evaluate: &'a dyn Fn(&[Value]) -> Option<Value>,
+}
+
+fn full_tail_ids<T>(
+    indexes: &std::collections::HashMap<u64, std::sync::Arc<std::sync::RwLock<T>>>,
+    is_full: impl Fn(&T) -> bool,
+) -> Vec<u64> {
+    indexes
+        .iter()
+        .filter(|(_, index)| {
+            index
+                .try_read()
+                .map(|guard| is_full(&guard))
+                .unwrap_or(false)
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 struct SecondaryBuild {
     table: String,
     index_id: u64,
@@ -1193,6 +1219,7 @@ impl Engine {
         Ok(RecordLoad::Loaded)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_secondary_chunks(
         &self,
         table: &str,
@@ -1252,7 +1279,7 @@ impl Engine {
         prefixes: &HashMap<u32, Option<SecondaryChunkCoverage>>,
         function: Option<&FunctionalIndex>,
     ) {
-        let tkey = self.table_key(&table);
+        let tkey = self.table_key(table);
         let declared = {
             let tables = self.tables.lock().unwrap();
             tables
@@ -2754,50 +2781,29 @@ impl Engine {
         let key_kind = secondary_key_kind(&type_upper);
         let spans =
             std::collections::BTreeMap::from([(u64::from(segment), (0, (slots - 1) as u32))]);
-        let keyed: std::collections::HashSet<u64>;
         let start = (segment as usize) << 32;
         let read_ts = build.read_ts;
         let rows = crate::engine::state::with_pool_read_ts(read_ts, || {
             self.fetch_rows_with_ids_projected_in(&table, col_idx, start..start + slots as usize)
         })?;
-        if low_card {
-            keyed = self.build_secondary_low_segment(
-                build,
-                &table,
-                index_id,
-                segment,
-                &type_upper,
-                key_kind,
-                rows,
-                &spans,
-                &evaluate,
-            )?;
+        let input = SecondarySegmentInput {
+            table: &table,
+            index_id,
+            type_upper: &type_upper,
+            key_kind,
+            rows,
+            spans: &spans,
+            evaluate: &evaluate,
+        };
+        let keyed: std::collections::HashSet<u64> = if low_card {
+            self.build_secondary_low_segment(build, segment, input)?
         } else if int_column {
-            keyed = self.build_secondary_int_segment(
-                build,
-                &table,
-                index_id,
-                &type_upper,
-                key_kind,
-                rows,
-                &spans,
-                &evaluate,
-            );
+            self.build_secondary_int_segment(build, input)
         } else if key_kind != KeyKind::U64 {
-            keyed = self.build_secondary_ordered_segment(
-                build,
-                &table,
-                index_id,
-                &type_upper,
-                key_kind,
-                rows,
-                &spans,
-                &evaluate,
-            );
+            self.build_secondary_ordered_segment(build, input)
         } else {
-            keyed = self
-                .build_secondary_hashed_segment(build, &table, index_id, rows, &spans, &evaluate);
-        }
+            self.build_secondary_hashed_segment(build, input)
+        };
         if !low_card && !keyed.is_empty() {
             if let Some((base, reader)) =
                 build.disk.last().filter(|(base, _)| *base == start as u64)
@@ -2833,15 +2839,18 @@ impl Engine {
     fn build_secondary_low_segment(
         &self,
         build: &mut SecondaryBuild,
-        table: &str,
-        index_id: u64,
         segment: u32,
-        type_upper: &str,
-        key_kind: KeyKind,
-        rows: Vec<(usize, Vec<Value>)>,
-        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+        input: SecondarySegmentInput<'_>,
     ) -> Result<std::collections::HashSet<u64>> {
+        let SecondarySegmentInput {
+            table,
+            index_id,
+            type_upper,
+            key_kind,
+            rows,
+            spans,
+            evaluate,
+        } = input;
         // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
         // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
         // BOOL and JSON are always low (`NewSecondaryIndexInMem`), and
@@ -2888,26 +2897,15 @@ impl Engine {
         Ok(keyed)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_secondary_int_segment(
+    fn publish_secondary_disk(
         &self,
         build: &mut SecondaryBuild,
         table: &str,
         index_id: u64,
-        type_upper: &str,
         key_kind: KeyKind,
-        rows: Vec<(usize, Vec<Value>)>,
+        by_segment: HashMap<u64, Vec<(Key, u32)>>,
         spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
     ) -> std::collections::HashSet<u64> {
-        let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-        for (seq, row) in rows {
-            let Some(Value::Int(v)) = evaluate(&row) else {
-                continue;
-            };
-            let ordered = integer_secondary_key(type_upper, v);
-            push_by_segment(&mut by_segment, seq as u64, ordered);
-        }
         let keyed: std::collections::HashSet<u64> = by_segment.keys().copied().collect();
         build
             .disk
@@ -2915,17 +2913,33 @@ impl Engine {
         keyed
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn build_secondary_int_segment(
+        &self,
+        build: &mut SecondaryBuild,
+        input: SecondarySegmentInput<'_>,
+    ) -> std::collections::HashSet<u64> {
+        let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
+        for (seq, row) in input.rows {
+            let Some(Value::Int(v)) = (input.evaluate)(&row) else {
+                continue;
+            };
+            let ordered = integer_secondary_key(input.type_upper, v);
+            push_by_segment(&mut by_segment, seq as u64, ordered);
+        }
+        self.publish_secondary_disk(
+            build,
+            input.table,
+            input.index_id,
+            input.key_kind,
+            by_segment,
+            input.spans,
+        )
+    }
+
     fn build_secondary_ordered_segment(
         &self,
         build: &mut SecondaryBuild,
-        table: &str,
-        index_id: u64,
-        type_upper: &str,
-        key_kind: KeyKind,
-        rows: Vec<(usize, Vec<Value>)>,
-        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+        input: SecondarySegmentInput<'_>,
     ) -> std::collections::HashSet<u64> {
         // FLOAT/DOUBLE keep the raw value ordered, like the reference's
         // `KeepOrderedSelf` (`secondary_index_data.cppm:38`): a 4-byte f32
@@ -2933,29 +2947,37 @@ impl Engine {
         // DATETIME/TIMESTAMP are the `ConvertToOrderedI32`/`I64` kinds: the
         // ordered day (or day+second) count, also raw.
         let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-        for (seq, row) in rows {
-            let Some(key) = ordered_secondary_key(type_upper, key_kind, evaluate(&row)) else {
+        for (seq, row) in input.rows {
+            let Some(key) =
+                ordered_secondary_key(input.type_upper, input.key_kind, (input.evaluate)(&row))
+            else {
                 continue;
             };
             push_by_segment(&mut by_segment, seq as u64, key);
         }
-        let keyed: std::collections::HashSet<u64> = by_segment.keys().copied().collect();
-        build
-            .disk
-            .extend(self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, spans));
-        keyed
+        self.publish_secondary_disk(
+            build,
+            input.table,
+            input.index_id,
+            input.key_kind,
+            by_segment,
+            input.spans,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_secondary_hashed_segment(
         &self,
         build: &mut SecondaryBuild,
-        table: &str,
-        index_id: u64,
-        rows: Vec<(usize, Vec<Value>)>,
-        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-        evaluate: &dyn Fn(&[Value]) -> Option<Value>,
+        input: SecondarySegmentInput<'_>,
     ) -> std::collections::HashSet<u64> {
+        let SecondarySegmentInput {
+            table,
+            index_id,
+            rows,
+            spans,
+            evaluate,
+            ..
+        } = input;
         // VARCHAR (and JSON) keys are hashed to u64, exactly like the
         // reference's `std::hash<std::string_view>` (`ConvertToOrderedKeyValue`).
         let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
@@ -2969,15 +2991,7 @@ impl Engine {
                 .or_default()
                 .push((Key::U64(ordered), (seq as u64 & 0xffff_ffff) as u32));
         }
-        let keyed: std::collections::HashSet<u64> = by_segment.keys().copied().collect();
-        build.disk.extend(self.write_secondary_pgm_chunks(
-            table,
-            index_id,
-            KeyKind::U64,
-            by_segment,
-            spans,
-        ));
-        keyed
+        self.publish_secondary_disk(build, table, index_id, KeyKind::U64, by_segment, spans)
     }
 
     /// Loads the newest spann chunk of every live segment of `index`.
@@ -3408,13 +3422,7 @@ impl Engine {
             let tables = self.tables.lock().unwrap();
             tables
                 .get(key)
-                .map(|e| {
-                    e.hnsw_mem
-                        .iter()
-                        .filter(|((id, _), _)| *id == index_id)
-                        .map(|(_, m)| std::sync::Arc::clone(m))
-                        .collect()
-                })
+                .map(|e| e.hnsw_memories(index_id))
                 .unwrap_or_default()
         };
         // Any segment's memory form holding rows means this index still has
@@ -5902,6 +5910,7 @@ impl Engine {
         (pairs, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn retire_missing_secondary_source(
         &self,
         table: &str,
@@ -6717,10 +6726,7 @@ impl Engine {
             };
             return integer_key_matches_predicate(column_type, integer);
         }
-        if domain == KeyDomain::Hashed && !matches!(value, Literal::Str(_)) {
-            return false;
-        }
-        true
+        domain != KeyDomain::Hashed || matches!(value, Literal::Str(_))
     }
 
     /// The tail holds the column's ordered key encoding, so the probe is the
@@ -7477,6 +7483,7 @@ impl Engine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fulltext_terms_for_expr(
         &self,
         table: &str,
@@ -8631,28 +8638,8 @@ impl Engine {
             // `try_read`, like the HNSW probe above: a write that holds the tail
             // is already doing what this function would ask for, and waiting
             // here would put a lock the write path owns in front of the commit.
-            let sparse: Vec<u64> = entry
-                .sparse
-                .iter()
-                .filter(|(_, index)| {
-                    index
-                        .try_read()
-                        .map(|guard| guard.tail.len() >= capacity)
-                        .unwrap_or(false)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            let mv: Vec<u64> = entry
-                .mv
-                .iter()
-                .filter(|(_, index)| {
-                    index
-                        .try_read()
-                        .map(|guard| guard.tail.len() >= capacity)
-                        .unwrap_or(false)
-                })
-                .map(|(id, _)| *id)
-                .collect();
+            let sparse = full_tail_ids(&entry.sparse, |index| index.tail.len() >= capacity);
+            let mv = full_tail_ids(&entry.mv, |index| index.tail.len() >= capacity);
             (sparse, mv)
         };
         if sparse_full.is_empty() && mv_full.is_empty() {

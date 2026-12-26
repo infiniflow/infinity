@@ -317,7 +317,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn rewrite_group_by(&mut self, group_by: &[ExprAst], o_group: &mut Vec<ExprAst>) -> Result<()> {
+    fn rewrite_group_by(&mut self, group_by: &[ExprAst], o_group: &mut [ExprAst]) -> Result<()> {
         for (expr, out) in group_by.iter().zip(o_group.iter_mut()) {
             *out = self.expr(expr)?;
         }

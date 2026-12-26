@@ -160,12 +160,14 @@ fn parse_metric(value: &str) -> Result<Metric> {
     }
 }
 
+fn parse_setting<T: std::str::FromStr>(key: &str, value: &str, expected: &str) -> Result<T> {
+    value
+        .parse::<T>()
+        .map_err(|_| Error::Invalid(format!("invalid {key} '{value}' ({expected})")))
+}
+
 fn parse_fill_factor(value: &str) -> Result<f32> {
-    value.parse::<f32>().map_err(|_| {
-        Error::Invalid(format!(
-            "invalid fill_factor '{value}' (expected 0.3..=1.0)"
-        ))
-    })
+    parse_setting("fill_factor", value, "expected 0.3..=1.0")
 }
 
 fn parse_encode(value: &str) -> Result<Encode> {
@@ -177,23 +179,15 @@ fn parse_encode(value: &str) -> Result<Encode> {
 }
 
 fn parse_seed(value: &str) -> Result<u64> {
-    value
-        .parse::<u64>()
-        .map_err(|_| Error::Invalid(format!("invalid seed '{value}' (expected a u64)")))
+    parse_setting("seed", value, "expected a u64")
 }
 
 fn parse_adaptive_beam(value: &str) -> Result<bool> {
-    value.parse::<bool>().map_err(|_| {
-        Error::Invalid(format!(
-            "invalid adaptive_beam '{value}' (expected 'true' or 'false')"
-        ))
-    })
+    parse_setting("adaptive_beam", value, "expected 'true' or 'false'")
 }
 
 fn parse_usize(key: &str, value: &str) -> Result<usize> {
-    value
-        .parse::<usize>()
-        .map_err(|_| Error::Invalid(format!("invalid {key} '{value}' (expected an integer)")))
+    parse_setting(key, value, "expected an integer")
 }
 
 /// How many partitions' worth of rows a spann **mem index** may hold before a

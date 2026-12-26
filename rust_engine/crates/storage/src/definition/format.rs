@@ -1748,8 +1748,8 @@ pub fn read_embedding_element(bytes: &[u8], element_type: i32) -> Option<f64> {
     match element_type {
         0 | 1 => Some(f64::from(bytes[0])),
         2 => Some(f64::from(bytes[0] as i8)),
-        3 | 4 | 5 => read_integer_element(bytes, element_type),
-        7 | 8 | 9 => read_float_element(bytes, element_type),
+        3..=5 => read_integer_element(bytes, element_type),
+        7..=9 => read_float_element(bytes, element_type),
         _ => read_le_f32(bytes).map(f64::from),
     }
 }
@@ -1885,24 +1885,30 @@ pub fn pack_column_with_coverage(
             Vec::new(),
         )),
         ColumnLayout::Fixed(width) => {
-            let data = pack_fixed_slots(slots, width, &mut valid)?;
-            Ok((
-                ColumnBody::build_with(capacity, width, &data, &valid, bitmap_bits)?,
-                Vec::new(),
-            ))
+            pack_fixed_layout(slots, width, capacity, bitmap_bits, &mut valid)
         }
         ColumnLayout::VarLen(16) if matches!(column_type, 9 | 22) => {
             pack_varchar_slots(slots, capacity, bitmap_bits, &mut valid)
         }
         ColumnLayout::VarLen(width) if !matches!(column_type, 9 | 22) => {
-            let data = pack_fixed_slots(slots, width, &mut valid)?;
-            Ok((
-                ColumnBody::build_with(capacity, width, &data, &valid, bitmap_bits)?,
-                Vec::new(),
-            ))
+            pack_fixed_layout(slots, width, capacity, bitmap_bits, &mut valid)
         }
         _ => Err(err()),
     }
+}
+
+fn pack_fixed_layout(
+    slots: &[Option<&[u8]>],
+    width: usize,
+    capacity: usize,
+    bitmap_bits: Option<usize>,
+    valid: &mut Vec<bool>,
+) -> Result<(ColumnBody, Vec<u8>), FormatError> {
+    let data = pack_fixed_slots(slots, width, valid)?;
+    Ok((
+        ColumnBody::build_with(capacity, width, &data, valid, bitmap_bits)?,
+        Vec::new(),
+    ))
 }
 
 fn pack_bitmap_bits(

@@ -1533,22 +1533,16 @@ impl ColumnShape {
 
     fn into_column(self) -> ColumnData {
         if self.text {
-            return ColumnData::Utf8 {
-                text: Utf8Column::default(),
-                valid: Bitmap::new(),
-            };
+            return empty_utf8_column();
         }
         if let Some((dimension, element_type)) = self.embedding {
-            if !self.has_non_embedding {
-                return ColumnData::Embedding {
-                    dimension,
-                    element_type,
-                    data: Vec::new(),
-                    valid: Bitmap::new(),
-                };
+            if self.has_non_embedding {
+                return empty_utf8_column();
             }
-            return ColumnData::Utf8 {
-                text: Utf8Column::default(),
+            return ColumnData::Embedding {
+                dimension,
+                element_type,
+                data: Vec::new(),
                 valid: Bitmap::new(),
             };
         }
@@ -1563,10 +1557,7 @@ impl ColumnShape {
                     valid: Bitmap::new(),
                 };
             }
-            return ColumnData::Utf8 {
-                text: Utf8Column::default(),
-                valid: Bitmap::new(),
-            };
+            return empty_utf8_column();
         }
         if self.any && self.bools {
             return ColumnData::Bool {
@@ -1591,13 +1582,15 @@ fn validity_mask(
         .collect()
 }
 
-fn literal_number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(f) => Some(*f),
-        Value::Str(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
+fn empty_utf8_column() -> ColumnData {
+    ColumnData::Utf8 {
+        text: Utf8Column::default(),
+        valid: Bitmap::new(),
     }
+}
+
+fn literal_number(value: &Value) -> Option<f64> {
+    crate::fast_rough_filter::real_value_of(value)
 }
 
 fn int_cmp_mask<T: Copy>(

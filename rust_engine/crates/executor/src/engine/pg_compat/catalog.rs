@@ -450,8 +450,10 @@ const DESCRIPTION_COLUMNS: &[(&str, Type, i16)] = &[
     ("description", Type::Text, 4),
 ];
 
+type CatalogColumnList = &'static [(&'static str, Type, i16)];
+
 fn catalog_columns(relation: CatalogRelation) -> &'static [(&'static str, Type, i16)] {
-    let table: &[(CatalogRelation, &[(&'static str, Type, i16)])] = &[
+    let table: &[(CatalogRelation, CatalogColumnList)] = &[
         (CatalogRelation::Database, DATABASE_COLUMNS),
         (CatalogRelation::Namespace, NAMESPACE_COLUMNS),
         (CatalogRelation::Class, CLASS_COLUMNS),

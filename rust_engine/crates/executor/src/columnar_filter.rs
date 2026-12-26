@@ -63,10 +63,7 @@ fn evaluate_mask(
     allow_literal_like: bool,
 ) -> Option<Vec<Option<bool>>> {
     match expr {
-        Expr::Cmp(a, op, b) => {
-            let (pos, op, value) = column_const(a, *op, b)?;
-            batch.data[column(pos)?].cmp_mask(op, value)
-        }
+        Expr::Cmp(a, op, b) => cmp_column_mask(a, *op, b, batch, column),
         Expr::Like(value, pattern, escape, negated) if allow_literal_like => {
             literal_like_mask(value, pattern, *escape, *negated, batch, column)
         }
@@ -78,25 +75,16 @@ fn evaluate_mask(
         )?)),
         Expr::IsNull(a, neg) => is_null_mask(a, *neg, batch, column),
         Expr::In(a, values, negated) => in_list_mask(a, values, *negated, batch, column),
+        Expr::And(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, and_mask),
+        Expr::Or(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, or_mask),
         // A bare boolean column: `WHERE flag` (NULL is "not true", not false).
         Expr::Column(pos) => batch.data[column(*pos)?].bool_mask(),
         Expr::Literal(Value::Bool(value)) => Some(vec![Some(*value); batch.row_count]),
-        other => evaluate_logical_mask(other, batch, column, allow_literal_like),
-    }
-}
-
-fn evaluate_logical_mask(
-    expr: &Expr,
-    batch: &Batch,
-    column: &dyn Fn(usize) -> Option<usize>,
-    allow_literal_like: bool,
-) -> Option<Vec<Option<bool>>> {
-    match expr {
-        Expr::And(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, and_mask),
-        Expr::Or(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, or_mask),
         _ => None,
     }
 }
+
+type MaskCombine = fn(&[Option<bool>], &[Option<bool>]) -> Vec<Option<bool>>;
 
 fn combine_expr_masks(
     a: &Expr,
@@ -104,11 +92,29 @@ fn combine_expr_masks(
     batch: &Batch,
     column: &dyn Fn(usize) -> Option<usize>,
     allow_literal_like: bool,
-    combine: fn(&[Option<bool>], &[Option<bool>]) -> Vec<Option<bool>>,
+    combine: MaskCombine,
 ) -> Option<Vec<Option<bool>>> {
     let left = evaluate_mask(a, batch, column, allow_literal_like)?;
     let right = evaluate_mask(b, batch, column, allow_literal_like)?;
     Some(combine(&left, &right))
+}
+
+fn cmp_column_mask(
+    a: &Expr,
+    op: CmpOp,
+    b: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let (pos, op, value) = column_const(a, op, b)?;
+    batch.data[column(pos)?].cmp_mask(op, value)
+}
+
+fn column_position(a: &Expr, column: &dyn Fn(usize) -> Option<usize>) -> Option<usize> {
+    let Expr::Column(pos) = a else {
+        return None;
+    };
+    column(*pos)
 }
 
 fn literal_like_mask(
@@ -119,11 +125,11 @@ fn literal_like_mask(
     batch: &Batch,
     column: &dyn Fn(usize) -> Option<usize>,
 ) -> Option<Vec<Option<bool>>> {
-    let (Expr::Column(pos), Expr::Literal(Value::Str(pattern))) = (value, pattern) else {
+    let Expr::Literal(Value::Str(pattern)) = pattern else {
         return None;
     };
     let literal = LiteralLike::parse(pattern, escape.unwrap_or('\\'))?;
-    let ColumnData::Utf8 { text, valid } = &batch.data[column(*pos)?] else {
+    let ColumnData::Utf8 { text, valid } = &batch.data[column_position(value, column)?] else {
         return None;
     };
     debug_assert_eq!(text.len(), batch.row_count);
@@ -144,10 +150,7 @@ fn is_null_mask(
     batch: &Batch,
     column: &dyn Fn(usize) -> Option<usize>,
 ) -> Option<Vec<Option<bool>>> {
-    let Expr::Column(pos) = a else {
-        return None;
-    };
-    let nulls = batch.data[column(*pos)?].null_mask();
+    let nulls = batch.data[column_position(a, column)?].null_mask();
     Some(
         nulls
             .into_iter()
@@ -163,10 +166,7 @@ fn in_list_mask(
     batch: &Batch,
     column: &dyn Fn(usize) -> Option<usize>,
 ) -> Option<Vec<Option<bool>>> {
-    let Expr::Column(pos) = a else {
-        return None;
-    };
-    let data = &batch.data[column(*pos)?];
+    let data = &batch.data[column_position(a, column)?];
     let nulls = data.null_mask();
     let has_null_literal = values
         .iter()

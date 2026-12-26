@@ -330,18 +330,26 @@ fn prune_cross_product(
     ))
 }
 
+fn projection(
+    columns: &[String],
+    required: &BTreeSet<usize>,
+) -> (Vec<usize>, Vec<String>, ColumnMap) {
+    let keep = indices(required);
+    let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
+    let map = map_for(&keep, columns.len());
+    (keep, kept_columns, map)
+}
+
 fn prune_values(
     columns: Vec<String>,
     rows: Vec<Vec<Value>>,
     required: &BTreeSet<usize>,
 ) -> Result<(LogicalPlan, ColumnMap)> {
-    let keep = indices(required);
-    let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
+    let (keep, kept_columns, map) = projection(&columns, required);
     let kept_rows = rows
         .into_iter()
         .map(|row| keep.iter().map(|i| row[*i].clone()).collect())
         .collect();
-    let map = map_for(&keep, columns.len());
     Ok((
         LogicalPlan::Values {
             columns: kept_columns,
@@ -356,9 +364,7 @@ fn prune_scan(
     columns: Vec<String>,
     required: &BTreeSet<usize>,
 ) -> Result<(LogicalPlan, ColumnMap)> {
-    let keep = indices(required);
-    let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
-    let map = map_for(&keep, columns.len());
+    let (_, kept_columns, map) = projection(&columns, required);
     Ok((
         LogicalPlan::Scan {
             table,

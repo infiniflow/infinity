@@ -89,6 +89,10 @@ fn compiled_simd_feature(name: &'static str) -> bool {
         ("avx512vbmi2", cfg!(target_feature = "avx512vbmi2")),
         ("avx512vnni", cfg!(target_feature = "avx512vnni")),
     ];
+    feature_enabled(name, features)
+}
+
+fn feature_enabled(name: &str, features: &[(&str, bool)]) -> bool {
     features
         .iter()
         .find(|(candidate, _)| *candidate == name)
@@ -118,10 +122,7 @@ fn detected_simd_feature(name: &'static str) -> bool {
         ("avx512vbmi2", std::is_x86_feature_detected!("avx512vbmi2")),
         ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
     ];
-    features
-        .iter()
-        .find(|(candidate, _)| *candidate == name)
-        .is_some_and(|(_, enabled)| *enabled)
+    feature_enabled(name, features)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

@@ -231,10 +231,10 @@ fn open_sort_runs<L: RecordLen>(
     Ok(runs)
 }
 
-fn load_sort_heap<K: SortKey>(
-    runs: &mut [RunReader],
-) -> Result<BinaryHeap<Reverse<(K, usize, Vec<u8>)>>, FormatError> {
-    let mut heap: BinaryHeap<Reverse<(K, usize, Vec<u8>)>> = BinaryHeap::new();
+type SortHeap<K> = BinaryHeap<Reverse<(K, usize, Vec<u8>)>>;
+
+fn load_sort_heap<K: SortKey>(runs: &mut [RunReader]) -> Result<SortHeap<K>, FormatError> {
+    let mut heap: SortHeap<K> = BinaryHeap::new();
     for (index, run) in runs.iter_mut().enumerate() {
         if let Some(record) = run.next_record()? {
             heap.push(Reverse((decode_key::<K>(&record)?, index, record)));
@@ -244,7 +244,7 @@ fn load_sort_heap<K: SortKey>(
 }
 
 fn merge_sort_heap<K: SortKey, L: RecordLen>(
-    heap: &mut BinaryHeap<Reverse<(K, usize, Vec<u8>)>>,
+    heap: &mut SortHeap<K>,
     runs: &mut [RunReader],
     out: &mut BufWriter<File>,
 ) -> Result<u64, FormatError> {

@@ -1450,14 +1450,7 @@ fn decode_int_embedding(raw: &[u8], element_type: EmbeddingDataType) -> Option<V
 }
 
 fn decode_int_element(chunk: &[u8], element_type: EmbeddingDataType) -> Option<f32> {
-    Some(match element_type {
-        EmbeddingDataType::Int8 => *chunk.first()? as i8 as f32,
-        EmbeddingDataType::UInt8 => *chunk.first()? as f32,
-        EmbeddingDataType::Int16 => i16::from_le_bytes(chunk.get(..2)?.try_into().ok()?) as f32,
-        EmbeddingDataType::Int32 => i32::from_le_bytes(chunk.get(..4)?.try_into().ok()?) as f32,
-        EmbeddingDataType::Int64 => i64::from_le_bytes(chunk.get(..8)?.try_into().ok()?) as f32,
-        _ => return None,
-    })
+    read_integer(chunk, element_type).map(|value| value as f32)
 }
 
 #[cfg(test)]

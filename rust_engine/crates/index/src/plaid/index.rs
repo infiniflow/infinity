@@ -1381,8 +1381,8 @@ impl PlaidIndex {
             dim,
             batch_size,
             dense,
-            &centroids,
-            &norms,
+            centroids,
+            norms,
             n_ivf_probe,
             &mut scores_rm,
             &mut heaps,
@@ -1418,8 +1418,8 @@ impl PlaidIndex {
             dim,
             nq_pad,
             &probed,
-            &centroids,
-            &norms,
+            centroids,
+            norms,
             self.colbertsar_mode,
         );
         Ok((probed, sparse, Some(id_map)))

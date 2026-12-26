@@ -213,13 +213,12 @@ fn export_parquet(
     Ok(())
 }
 
-/// The Arrow type a column exports: scalars keep their type, and the compound
-/// columns get the nested shape the reference writes (`GetArrowType`,
-/// `physical_export_impl.cpp:657`).
-fn arrow_type(type_text: &str) -> DataType {
-    let upper = type_text.trim().to_ascii_uppercase();
-    let head = upper.split(['(', ',', ' ']).next().unwrap_or("").trim();
-    match head {
+pub(super) fn type_head(upper: &str) -> &str {
+    upper.split(['(', ',', ' ']).next().unwrap_or("").trim()
+}
+
+pub(super) fn arrow_scalar_type(head: &str) -> Option<DataType> {
+    Some(match head {
         "BOOLEAN" | "BOOL" => DataType::Boolean,
         "TINYINT" | "INT8" => DataType::Int8,
         "SMALLINT" | "INT16" => DataType::Int16,
@@ -227,6 +226,20 @@ fn arrow_type(type_text: &str) -> DataType {
         "BIGINT" | "INT64" => DataType::Int64,
         "FLOAT" => DataType::Float32,
         "DOUBLE" => DataType::Float64,
+        _ => return None,
+    })
+}
+
+/// The Arrow type a column exports: scalars keep their type, and the compound
+/// columns get the nested shape the reference writes (`GetArrowType`,
+/// `physical_export_impl.cpp:657`).
+fn arrow_type(type_text: &str) -> DataType {
+    let upper = type_text.trim().to_ascii_uppercase();
+    let head = type_head(&upper);
+    if let Some(scalar) = arrow_scalar_type(head) {
+        return scalar;
+    }
+    match head {
         "EMBEDDING" | "VECTOR" => fixed_list_type(&upper, embedding_dim(&upper)),
         "MULTIVECTOR" | "TENSOR" => DataType::List(Arc::new(Field::new(
             "element",

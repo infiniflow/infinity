@@ -61,9 +61,6 @@ pub(crate) fn encode_sparse_slot(
     value: &str,
     outline: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-    if value.eq_ignore_ascii_case("null") {
-        return Ok(None);
-    }
     let (elem, _index_type, index_width) = sparse_shape(type_text)
         .ok_or_else(|| Error::Invalid(format!("not a sparse type: '{type_text}'")))?;
     let (indices, values) = parse_sparse_literal(value);

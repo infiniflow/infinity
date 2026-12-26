@@ -165,6 +165,7 @@ impl Engine {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_bound_read(
         self: &Arc<Self>,
         session_id: i64,
@@ -536,7 +537,7 @@ async fn execute_sleep(
     }))
 }
 
-fn sleep_select<'a>(query: &'a ast::Query) -> Option<(&'a ast::Select, Vec<&'a ast::Expr>)> {
+fn sleep_select(query: &ast::Query) -> Option<(&ast::Select, Vec<&ast::Expr>)> {
     let select = query.body.as_select()?;
     let [item] = select.projection.as_slice() else {
         return None;

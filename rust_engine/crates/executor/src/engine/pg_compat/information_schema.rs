@@ -50,10 +50,7 @@ pub(super) fn column_rows(
     let mut rows = Vec::new();
     for table in tables {
         for column in &table.columns {
-            let declared = layout::type_text_of(&column.column_type)
-                .ok_or_else(|| QueryError::new("XX000", "unrecognized native catalog data type"))?;
-            let nullable = !has_constraint(column, ConstraintType::NotNull)
-                && !has_constraint(column, ConstraintType::PrimaryKey);
+            let (declared, nullable) = super::pg_catalog::column_declaration(column)?;
             let descriptor = describe_declared_column(String::new(), &declared, nullable)?;
             let type_name = descriptor.data_type.sql_name();
             let default = column

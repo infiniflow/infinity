@@ -28,7 +28,8 @@ use parser::{ExprAst, Literal, MatchClause, Predicate, SearchClause, SelectItem}
 
 use crate::engine::pg_compat::materialization;
 use crate::explain::{
-    add_col, annotate_column, attr, explain_format, header, pred_cols, render_expr, JoinPlanParts,
+    add_col, annotate_column, attr, explain_format, header, index_scan_annotate, pred_cols,
+    render_expr, JoinPlanParts,
 };
 
 /// A `SELECT … SEARCH MATCH …` reduced to what the printer needs.
@@ -388,20 +389,13 @@ fn search_regular_columns(
     regular
 }
 
-fn search_idx_annotation(schema: &[String], c: &str) -> String {
-    match schema.iter().position(|x| x == c) {
-        Some(i) => explain_format!("{c} (#1.{i})"),
-        None => c.to_string(),
-    }
-}
-
 fn search_filter_strings(
     filter_src: Option<&Predicate>,
     indexed_any: bool,
     schema: &[String],
     ids: &HashMap<String, usize>,
 ) -> (String, String) {
-    let idx_annotation = |c: &str| search_idx_annotation(schema, c);
+    let idx_annotation = |c: &str| index_scan_annotate(schema, c);
     let leaf_annotation = |c: &str| annotate_column(c, ids);
     let index_filter = match filter_src {
         Some(w) if indexed_any => render_pred_ids(w, &idx_annotation),
@@ -420,7 +414,7 @@ fn search_knn_filter(
     schema: &[String],
     ids: &HashMap<String, usize>,
 ) -> Option<String> {
-    let idx_annotation = |c: &str| search_idx_annotation(schema, c);
+    let idx_annotation = |c: &str| index_scan_annotate(schema, c);
     let leaf_annotation = |c: &str| annotate_column(c, ids);
     filter_src.map(|w| {
         if indexed_any {

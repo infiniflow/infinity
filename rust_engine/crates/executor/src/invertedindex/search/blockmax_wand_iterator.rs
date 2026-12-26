@@ -1225,9 +1225,7 @@ impl<'a> BlockMaxWandIterator<'a> {
     }
 
     fn reposition_for_target(&mut self, target: Option<u64>) -> Option<bool> {
-        let Some(target) = target else {
-            return None;
-        };
+        let target = target?;
         if self.doc_id.is_some_and(|current| current >= target) {
             return Some(true);
         }

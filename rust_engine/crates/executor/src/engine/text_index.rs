@@ -1687,7 +1687,7 @@ impl PosArena {
 
 enum CatalogChunkLoad {
     Loaded {
-        segment: SealedSegment,
+        segment: Box<SealedSegment>,
         end: Option<u64>,
     },
     Skipped,
@@ -1966,7 +1966,7 @@ impl TextIndex {
                     if let Some(end) = end {
                         next = next.max(end);
                     }
-                    segments.push(segment);
+                    segments.push(*segment);
                 }
             }
         }
@@ -2018,12 +2018,12 @@ impl TextIndex {
         let end = reader.row_range().map(|(_, last)| last + 1);
         log_mounted_chunk(&self.dir, chunk, base_row_id, docs);
         Ok(CatalogChunkLoad::Loaded {
-            segment: SealedSegment {
+            segment: Box::new(SealedSegment {
                 docs: docs as u32,
                 live_docs,
                 total_len,
                 reader,
-            },
+            }),
             end,
         })
     }

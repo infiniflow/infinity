@@ -316,19 +316,18 @@ fn lower_write(
         materialization: &memory,
     };
     let public = connection.is_none_or(ConnectionInfo::public_visible);
+    let lower = WriteLower {
+        scalars: &scalars,
+        database,
+        public,
+    };
     match statement {
         ast::Statement::CreateTable(create) => {
             Ok((create_table(create, connection, &scalars)?, None))
         }
-        ast::Statement::Insert(insert) => {
-            lower_insert(statement, insert, &scalars, database, public)
-        }
-        ast::Statement::Update(update) => {
-            lower_update(statement, update, &scalars, database, public)
-        }
-        ast::Statement::Delete(delete) => {
-            lower_delete(statement, delete, &scalars, database, public)
-        }
+        ast::Statement::Insert(insert) => lower.lower_insert(statement, insert),
+        ast::Statement::Update(update) => lower.lower_update(statement, update),
+        ast::Statement::Delete(delete) => lower.lower_delete(statement, delete),
         _ => Err(unsupported("write command")),
     }
 }
@@ -339,50 +338,48 @@ fn ctalog_relation_in_scope(relations: &[Relation]) -> bool {
         .any(|relation| CatalogRelation::from_binding(relation).is_some())
 }
 
-fn lower_insert(
-    statement: &ast::Statement,
-    insert: &ast::Insert,
-    scalars: &Scalars<'_>,
-    database: &str,
+struct WriteLower<'a, 'b> {
+    scalars: &'a Scalars<'b>,
+    database: &'a str,
     public: bool,
-) -> Result<(Statement, Option<RowLocator>), QueryError> {
-    let (target, _) = write_target(statement)?.ok_or_else(|| unsupported("INSERT target"))?;
-    Ok((
-        insert_values(insert, native_name(database, target, public)?, scalars)?,
-        None,
-    ))
 }
 
-fn lower_update(
-    statement: &ast::Statement,
-    update: &ast::Update,
-    scalars: &Scalars<'_>,
-    database: &str,
-    public: bool,
-) -> Result<(Statement, Option<RowLocator>), QueryError> {
-    let (target, _) = write_target(statement)?.ok_or_else(|| unsupported("UPDATE target"))?;
-    update_rows(update, native_name(database, target, public)?, scalars)
-}
-
-fn lower_delete(
-    statement: &ast::Statement,
-    delete: &ast::Delete,
-    scalars: &Scalars<'_>,
-    database: &str,
-    public: bool,
-) -> Result<(Statement, Option<RowLocator>), QueryError> {
-    let (target, _) = write_target(statement)?.ok_or_else(|| unsupported("DELETE target"))?;
-    if unsupported_delete_clause(delete) {
-        return Err(unsupported("DELETE clause"));
+impl WriteLower<'_, '_> {
+    fn target(&self, statement: &ast::Statement, kind: &str) -> Result<String, QueryError> {
+        let (target, _) = write_target(statement)?.ok_or_else(|| unsupported(kind))?;
+        native_name(self.database, target, self.public)
     }
-    let (where_pred, locator) = locator::split_filter(delete.selection.as_ref(), scalars)?;
-    Ok((
-        Statement::Delete {
-            table: native_name(database, target, public)?,
-            where_pred,
-        },
-        locator,
-    ))
+
+    fn lower_insert(
+        &self,
+        statement: &ast::Statement,
+        insert: &ast::Insert,
+    ) -> Result<(Statement, Option<RowLocator>), QueryError> {
+        let table = self.target(statement, "INSERT target")?;
+        Ok((insert_values(insert, table, self.scalars)?, None))
+    }
+
+    fn lower_update(
+        &self,
+        statement: &ast::Statement,
+        update: &ast::Update,
+    ) -> Result<(Statement, Option<RowLocator>), QueryError> {
+        let table = self.target(statement, "UPDATE target")?;
+        update_rows(update, table, self.scalars)
+    }
+
+    fn lower_delete(
+        &self,
+        statement: &ast::Statement,
+        delete: &ast::Delete,
+    ) -> Result<(Statement, Option<RowLocator>), QueryError> {
+        let table = self.target(statement, "DELETE target")?;
+        if unsupported_delete_clause(delete) {
+            return Err(unsupported("DELETE clause"));
+        }
+        let (where_pred, locator) = locator::split_filter(delete.selection.as_ref(), self.scalars)?;
+        Ok((Statement::Delete { table, where_pred }, locator))
+    }
 }
 
 fn unsupported_delete_clause(delete: &ast::Delete) -> bool {

@@ -220,6 +220,13 @@ fn encode_text_slot(
     self_outline: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
     let (declared, column_type, shape, kind) = spec.text_args();
+    if matches!(
+        kind,
+        OutlineKind::TensorArray | OutlineKind::Sparse | OutlineKind::Array
+    ) && text.eq_ignore_ascii_case("null")
+    {
+        return Ok(None);
+    }
     match kind {
         OutlineKind::Tensor => encode_tensor_slot(declared, text, spec.codebook, self_outline),
         OutlineKind::TensorArray => encode_tensorarray_slot(declared, text, self_outline),

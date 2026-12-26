@@ -123,6 +123,8 @@ fn select_joins(select: &ast::Select) -> Result<&[ast::Join], QueryError> {
     }
 }
 
+type SelectedCatalogRows = (Vec<(JoinedRow, Vec<Value>)>, i64);
+
 fn collect_catalog_rows(
     select: &ast::Select,
     count: bool,
@@ -131,7 +133,7 @@ fn collect_catalog_rows(
     scalars: &Scalars<'_>,
     outer_values: &[&[Value]],
     joined: Vec<JoinedRow>,
-) -> Result<(Vec<(JoinedRow, Vec<Value>)>, i64), QueryError> {
+) -> Result<SelectedCatalogRows, QueryError> {
     let mut selected = Vec::new();
     let mut matches = 0_i64;
     for row in joined {

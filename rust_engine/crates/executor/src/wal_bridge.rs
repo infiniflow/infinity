@@ -920,12 +920,12 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
     if replay_restore(engine, cmd).await? {
         return Ok(());
     }
-    let Some(mut batch) = replay_command_batch(engine, &catalog, cmd, commit_ts).await? else {
+    let Some(mut batch) = replay_command_batch(engine, catalog, cmd, commit_ts).await? else {
         return Ok(());
     };
     Catalog::restamp(&mut batch, commit_ts);
     catalog.store().atomic_batch(&batch)?;
-    replay_publish_create_index(engine, &catalog, cmd, commit_ts).await?;
+    replay_publish_create_index(engine, catalog, cmd, commit_ts).await?;
     Ok(())
 }
 

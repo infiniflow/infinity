@@ -26,10 +26,7 @@ func makeRow(i int) map[string]interface{} {
 func batchInsert(tbl *infinity.Table, rows int) error {
 	const batch = 1000
 	for start := 0; start < rows; start += batch {
-		end := start + batch
-		if end > rows {
-			end = rows
-		}
+		end := min(start+batch, rows)
 		chunk := make([]map[string]interface{}, 0, end-start)
 		for i := start; i < end; i++ {
 			chunk = append(chunk, makeRow(i))
