@@ -6,8 +6,9 @@ import time
 import infinity
 import psutil
 from infinity.common import InfinityException
-from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
+
+from python.parallel_test.connection_pool import ConnectionPool
 
 
 class InfinityRunner:
