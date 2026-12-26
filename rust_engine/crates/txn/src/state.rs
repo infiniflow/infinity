@@ -93,41 +93,46 @@ impl TransactionType {
     /// back to `"Normal"` in the reference.
     pub fn as_str(self) -> &'static str {
         use TransactionType::*;
-        match self {
-            Dummy => "Dummy",
-            SkippedCheckpoint => "Skipped_Checkpoint",
-            Read => "Read",
-            Append => "Append",
-            Delete => "Delete",
-            CreateIndex => "CreateIndex",
-            OptimizeIndex => "optimize_index",
-            AlterIndex => "alter_index",
-            Compact => "compact",
-            DumpMemIndex => "Dump mem index",
-            Import => "import",
-            Update => "update",
-            Replay => "Replay",
-            Recovery => "Recovery",
-            NewCheckpoint => "NewCheckpoint",
-            CreateDb => "CreateDB",
-            CreateTable => "CreateTable",
-            RestoreTable => "RestoreTable",
-            RestoreDatabase => "RestoreDatabase",
-            RestoreSystem => "RestoreSystem",
-            RenameTable => "RenameTable",
-            DropDb => "DropDB",
-            DropTable => "DropTable",
-            DropIndex => "DropIndex",
-            AddColumn => "AddColumn",
-            DropColumn => "DropColumn",
-            Cleanup => "Cleanup",
-            Invalid => "Invalid",
-            CreateTableSnapshot => "CreateTableSnapshot",
-            CreateDbSnapshot => "CreateDBSnapshot",
-            CreateSystemSnapshot => "CreateSystemSnapshot",
-            DropSnapshot => "DropSnapshot",
-            SetCommand => "SetCommand",
-        }
+        const NAMES: &[(TransactionType, &str)] = &[
+            (Dummy, "Dummy"),
+            (SkippedCheckpoint, "Skipped_Checkpoint"),
+            (Read, "Read"),
+            (Append, "Append"),
+            (Delete, "Delete"),
+            (CreateIndex, "CreateIndex"),
+            (OptimizeIndex, "optimize_index"),
+            (AlterIndex, "alter_index"),
+            (Compact, "compact"),
+            (DumpMemIndex, "Dump mem index"),
+            (Import, "import"),
+            (Update, "update"),
+            (Replay, "Replay"),
+            (Recovery, "Recovery"),
+            (NewCheckpoint, "NewCheckpoint"),
+            (CreateDb, "CreateDB"),
+            (CreateTable, "CreateTable"),
+            (RestoreTable, "RestoreTable"),
+            (RestoreDatabase, "RestoreDatabase"),
+            (RestoreSystem, "RestoreSystem"),
+            (RenameTable, "RenameTable"),
+            (DropDb, "DropDB"),
+            (DropTable, "DropTable"),
+            (DropIndex, "DropIndex"),
+            (AddColumn, "AddColumn"),
+            (DropColumn, "DropColumn"),
+            (Cleanup, "Cleanup"),
+            (Invalid, "Invalid"),
+            (CreateTableSnapshot, "CreateTableSnapshot"),
+            (CreateDbSnapshot, "CreateDBSnapshot"),
+            (CreateSystemSnapshot, "CreateSystemSnapshot"),
+            (DropSnapshot, "DropSnapshot"),
+            (SetCommand, "SetCommand"),
+        ];
+        NAMES
+            .iter()
+            .find(|(kind, _)| *kind == self)
+            .map(|(_, name)| *name)
+            .unwrap_or("Normal")
     }
 }
 

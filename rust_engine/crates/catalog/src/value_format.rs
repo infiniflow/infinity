@@ -328,33 +328,36 @@ impl TableDef {
 
 /// C++: `LogicalType2Str` (`src/parser/type/logical_type.cpp:28`).
 fn logical_name(code: i64) -> Option<&'static str> {
-    Some(match code {
-        logical::BOOLEAN => "Boolean",
-        logical::TINYINT => "TinyInt",
-        logical::SMALLINT => "SmallInt",
-        logical::INTEGER => "Integer",
-        logical::BIGINT => "BigInt",
-        logical::HUGEINT => "HugeInt",
-        logical::DECIMAL => "Decimal",
-        logical::FLOAT => "Float",
-        logical::DOUBLE => "Double",
-        logical::FLOAT16 => "Float16",
-        logical::BFLOAT16 => "BFloat16",
-        logical::VARCHAR => "Varchar",
-        logical::EMBEDDING => "Embedding",
-        logical::TENSOR => "Tensor",
-        logical::TENSORARRAY => "TensorArray",
-        logical::SPARSE => "Sparse",
-        logical::MULTIVECTOR => "MultiVector",
-        logical::DATE => "Date",
-        logical::TIME => "Time",
-        logical::DATETIME => "DateTime",
-        logical::TIMESTAMP => "Timestamp",
-        logical::INTERVAL => "Interval",
-        logical::ARRAY => "Array",
-        logical::JSON => "Json",
-        _ => return None,
-    })
+    const NAMES: &[(i64, &str)] = &[
+        (logical::BOOLEAN, "Boolean"),
+        (logical::TINYINT, "TinyInt"),
+        (logical::SMALLINT, "SmallInt"),
+        (logical::INTEGER, "Integer"),
+        (logical::BIGINT, "BigInt"),
+        (logical::HUGEINT, "HugeInt"),
+        (logical::DECIMAL, "Decimal"),
+        (logical::FLOAT, "Float"),
+        (logical::DOUBLE, "Double"),
+        (logical::FLOAT16, "Float16"),
+        (logical::BFLOAT16, "BFloat16"),
+        (logical::VARCHAR, "Varchar"),
+        (logical::EMBEDDING, "Embedding"),
+        (logical::TENSOR, "Tensor"),
+        (logical::TENSORARRAY, "TensorArray"),
+        (logical::SPARSE, "Sparse"),
+        (logical::MULTIVECTOR, "MultiVector"),
+        (logical::DATE, "Date"),
+        (logical::TIME, "Time"),
+        (logical::DATETIME, "DateTime"),
+        (logical::TIMESTAMP, "Timestamp"),
+        (logical::INTERVAL, "Interval"),
+        (logical::ARRAY, "Array"),
+        (logical::JSON, "Json"),
+    ];
+    NAMES
+        .iter()
+        .find(|(candidate, _)| *candidate == code)
+        .map(|(_, name)| *name)
 }
 
 /// `DataType::ToString()` (`src/parser/type/data_type.cpp:96`): the C++

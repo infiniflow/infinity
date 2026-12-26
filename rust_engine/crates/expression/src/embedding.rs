@@ -23,12 +23,26 @@ fn element_width(element_type: i32) -> usize {
 /// integers exactly, floats with `std::format("{}")` (including FLOAT16 /
 /// BFLOAT16 widened to `f32`).
 pub fn embedding_element_text(bytes: &[u8], element_type: i32) -> Option<String> {
+    match element_type {
+        1 | 2 | 3 | 4 | 5 => integer_element_text(bytes, element_type),
+        6 | 7 | 8 | 9 => float_element_text(bytes, element_type),
+        _ => None,
+    }
+}
+
+fn integer_element_text(bytes: &[u8], element_type: i32) -> Option<String> {
     Some(match element_type {
         1 => bytes.first().copied()?.to_string(),
         2 => (bytes.first().copied()? as i8).to_string(),
         3 => i16::from_le_bytes(bytes.try_into().ok()?).to_string(),
         4 => i32::from_le_bytes(bytes.try_into().ok()?).to_string(),
         5 => i64::from_le_bytes(bytes.try_into().ok()?).to_string(),
+        _ => return None,
+    })
+}
+
+fn float_element_text(bytes: &[u8], element_type: i32) -> Option<String> {
+    Some(match element_type {
         6 => {
             let v = f32::from_le_bytes(bytes.try_into().ok()?);
             common::fmt_f32_cpp(v)

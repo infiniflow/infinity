@@ -2377,127 +2377,158 @@ impl Catalog {
             Some((db, _)) => db,
             None => "default_db",
         };
-        let has_pending_table_writes = self.capture.read().unwrap().as_ref().is_some_and(|c| {
-            c.view
-                .keys()
-                .any(|k| k.starts_with(b"catalog|tbl|") || k.starts_with(b"catalog|tbl_col|"))
-        });
-        let fast_cached = if !has_pending_table_writes && !meta.column.is_empty() {
-            let rec = self.table_records.lock().unwrap().get(table).copied();
-            let col_type = self.table_cache.lock().unwrap().get(table).and_then(|tm| {
-                tm.columns
-                    .iter()
-                    .position(|c| c == &meta.column)
-                    .and_then(|i| tm.types.get(i).cloned())
-            });
-            rec.and_then(|(db_id_num, table_id_num, _)| {
-                crate::layout::index_def_for_cached(&meta, bare, col_type.as_deref())
-                    .map(|def| (db_id_num.to_string(), table_id_num.to_string(), def))
-            })
-        } else {
-            None
-        };
+        let fast_cached = self.fast_index_def(table, bare, &meta);
         let (db_str, table_id, mut batch, fast_def) = if let Some((db_str, table_id, def)) =
             fast_cached
         {
             (db_str, table_id, Vec::new(), Some(def))
         } else {
-            let (db_str, _) = self.db_and_bare_name(table)?;
-            let needs_columns = !meta.column.is_empty()
-                && !matches!(
-                    meta.index_type.as_str(),
-                    "HNSW" | "SPANN" | "FULLTEXT" | "BMP" | "SMVE" | "PLAID" | "EMVB" | "DISKANN"
-                );
-            let layout = if needs_columns {
-                // `FUNC_COLUMN` names the base column a functional index
-                // reads. Without one the target is the **expression**
-                // (`substring(c2, 0, 5)`), which is not a column name:
-                // filtering the read by it returned a table with no
-                // columns, and `index_def_for` then had no base column to
-                // resolve and answered "no C++ record" - a plain
-                // `CREATE INDEX` failing. Not every expression carries the
-                // option (`functional_parts` only recognises a
-                // single-argument call, so `sqrt(c1)` is described and
-                // `substring(c2, 0, 5)` is not), so the fallback is the
-                // whole column list rather than the expression.
-                let target_col = meta
-                    .options
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("FUNC_COLUMN"))
-                    .map(|(_, v)| v.as_str());
-                let read = |col: Option<&str>| match col {
-                    Some(col) => crate::layout::read_table_for_column(
-                        self.store.as_ref(),
-                        db_name,
-                        bare,
-                        col,
-                    ),
-                    None => crate::layout::read_table(self.store.as_ref(), db_name, bare),
-                };
-                read(target_col)?
-            } else {
-                crate::layout::read_table_header_only(self.store.as_ref(), db_name, bare)?
-            };
-            let Some(layout) = layout else {
-                return Err(Error::Catalog(format!("table '{table}' does not exist")));
-            };
-            let table_id = layout.table_id.to_string();
-            let def =
-                if meta.column.is_empty() {
-                    None
-                } else {
-                    Some(crate::layout::index_def_for(&meta, &layout).ok_or_else(|| {
-                        Error::Catalog(format!("index '{name}' has no C++ record"))
-                    })?)
-                };
+            let (db_str, table_id, def) = self.resolved_index_def(table, bare, db_name, &meta)?;
             (db_str, table_id, Vec::new(), def)
         };
         if meta.column.is_empty() {
             // An expression index has no `IndexBase`; the reference keeps
             // it in a table tag (see `write_layout_batch`).
-            let tag = storage::catalog_format::catalog_table_tag_key(
-                &db_str,
-                &table_id,
-                "rust_name_only_indexes",
-            );
-            let mut names: Vec<String> = self
-                .with_view(|store| store.get(tag.as_bytes()))?
-                .map(|v| {
-                    String::from_utf8_lossy(&v)
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.push(name.to_string());
-            batch.push((tag.into_bytes(), Some(names.join(",").into_bytes())));
+            self.push_name_only_index(&db_str, &table_id, name, &mut batch)?;
         } else {
             let def = fast_def
                 .ok_or_else(|| Error::Catalog(format!("index '{name}' has no C++ record")))?;
-            batch.push((
-                storage::catalog_format::catalog_index_key(
-                    &db_str,
-                    &table_id,
-                    name,
-                    DDL_TS_SENTINEL,
-                )
-                .into_bytes(),
-                Some(id.to_string().into_bytes()),
-            ));
-            batch.push((
-                storage::catalog_format::catalog_index_tag_key(
-                    &db_str,
-                    &table_id,
-                    &id.to_string(),
-                    "index_base",
-                )
-                .into_bytes(),
-                Some(value_format::index_def_bytes(&def)),
-            ));
+            Self::push_index_def_records(&mut batch, &db_str, &table_id, name, id, &def);
         }
         self.stage(&batch)?;
         Ok(meta)
+    }
+
+    fn fast_index_def(
+        &self,
+        table: &str,
+        bare: &str,
+        meta: &IndexMeta,
+    ) -> Option<(String, String, value_format::IndexDefValue)> {
+        let has_pending_table_writes = self.capture.read().unwrap().as_ref().is_some_and(|c| {
+            c.view
+                .keys()
+                .any(|k| k.starts_with(b"catalog|tbl|") || k.starts_with(b"catalog|tbl_col|"))
+        });
+        if has_pending_table_writes || meta.column.is_empty() {
+            return None;
+        }
+        let rec = self.table_records.lock().unwrap().get(table).copied();
+        let col_type = self.table_cache.lock().unwrap().get(table).and_then(|tm| {
+            tm.columns
+                .iter()
+                .position(|c| c == &meta.column)
+                .and_then(|i| tm.types.get(i).cloned())
+        });
+        rec.and_then(|(db_id_num, table_id_num, _)| {
+            crate::layout::index_def_for_cached(meta, bare, col_type.as_deref())
+                .map(|def| (db_id_num.to_string(), table_id_num.to_string(), def))
+        })
+    }
+
+    fn resolved_index_def(
+        &self,
+        table: &str,
+        bare: &str,
+        db_name: &str,
+        meta: &IndexMeta,
+    ) -> Result<(String, String, Option<value_format::IndexDefValue>)> {
+        let (db_str, _) = self.db_and_bare_name(table)?;
+        let needs_columns = !meta.column.is_empty()
+            && !matches!(
+                meta.index_type.as_str(),
+                "HNSW" | "SPANN" | "FULLTEXT" | "BMP" | "SMVE" | "PLAID" | "EMVB" | "DISKANN"
+            );
+        let layout = if needs_columns {
+            // `FUNC_COLUMN` names the base column a functional index
+            // reads. Without one the target is the **expression**
+            // (`substring(c2, 0, 5)`), which is not a column name:
+            // filtering the read by it returned a table with no
+            // columns, and `index_def_for` then had no base column to
+            // resolve and answered "no C++ record" - a plain
+            // `CREATE INDEX` failing. Not every expression carries the
+            // option (`functional_parts` only recognises a
+            // single-argument call, so `sqrt(c1)` is described and
+            // `substring(c2, 0, 5)` is not), so the fallback is the
+            // whole column list rather than the expression.
+            let target_col = meta
+                .options
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("FUNC_COLUMN"))
+                .map(|(_, v)| v.as_str());
+            let read = |col: Option<&str>| match col {
+                Some(col) => {
+                    crate::layout::read_table_for_column(self.store.as_ref(), db_name, bare, col)
+                }
+                None => crate::layout::read_table(self.store.as_ref(), db_name, bare),
+            };
+            read(target_col)?
+        } else {
+            crate::layout::read_table_header_only(self.store.as_ref(), db_name, bare)?
+        };
+        let Some(layout) = layout else {
+            return Err(Error::Catalog(format!("table '{table}' does not exist")));
+        };
+        let table_id = layout.table_id.to_string();
+        let def = if meta.column.is_empty() {
+            None
+        } else {
+            Some(crate::layout::index_def_for(meta, &layout).ok_or_else(|| {
+                Error::Catalog(format!("index '{}' has no C++ record", meta.name))
+            })?)
+        };
+        Ok((db_str, table_id, def))
+    }
+
+    fn push_name_only_index(
+        &self,
+        db_str: &str,
+        table_id: &str,
+        name: &str,
+        batch: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> Result<()> {
+        let tag = storage::catalog_format::catalog_table_tag_key(
+            db_str,
+            table_id,
+            "rust_name_only_indexes",
+        );
+        let mut names: Vec<String> = self
+            .with_view(|store| store.get(tag.as_bytes()))?
+            .map(|v| {
+                String::from_utf8_lossy(&v)
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.push(name.to_string());
+        batch.push((tag.into_bytes(), Some(names.join(",").into_bytes())));
+        Ok(())
+    }
+    fn push_index_def_records(
+        batch: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        db_str: &str,
+        table_id: &str,
+        name: &str,
+        id: u64,
+        def: &value_format::IndexDefValue,
+    ) {
+        batch.push((
+            storage::catalog_format::catalog_index_key(db_str, table_id, name, DDL_TS_SENTINEL)
+                .into_bytes(),
+            Some(id.to_string().into_bytes()),
+        ));
+        batch.push((
+            storage::catalog_format::catalog_index_tag_key(
+                db_str,
+                table_id,
+                &id.to_string(),
+                "index_base",
+            )
+            .into_bytes(),
+            Some(value_format::index_def_bytes(def)),
+        ));
     }
 
     pub fn list_indexes(&self) -> Result<Vec<IndexMeta>> {

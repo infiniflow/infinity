@@ -71,47 +71,57 @@ pub fn supported_simd_types() -> Vec<&'static str> {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn compiled_simd_feature(name: &'static str) -> bool {
-    match name {
-        "f16c" => cfg!(target_feature = "f16c"),
-        "sse2" => cfg!(target_feature = "sse2"),
-        "avx" => cfg!(target_feature = "avx"),
-        "avx2" => cfg!(target_feature = "avx2"),
-        "avx512f" => cfg!(target_feature = "avx512f"),
-        "avx512vl" => cfg!(target_feature = "avx512vl"),
-        "avx512bw" => cfg!(target_feature = "avx512bw"),
-        "avx512dq" => cfg!(target_feature = "avx512dq"),
-        "avx512cd" => cfg!(target_feature = "avx512cd"),
-        "avx512er" | "avx512pf" => true,
-        "avx512vbmi" => cfg!(target_feature = "avx512vbmi"),
-        "avx512ifma" => cfg!(target_feature = "avx512ifma"),
-        "avx512vpopcntdq" => cfg!(target_feature = "avx512vpopcntdq"),
-        "avx512vbmi2" => cfg!(target_feature = "avx512vbmi2"),
-        "avx512vnni" => cfg!(target_feature = "avx512vnni"),
-        _ => false,
-    }
+    let features: &[(&str, bool)] = &[
+        ("f16c", cfg!(target_feature = "f16c")),
+        ("sse2", cfg!(target_feature = "sse2")),
+        ("avx", cfg!(target_feature = "avx")),
+        ("avx2", cfg!(target_feature = "avx2")),
+        ("avx512f", cfg!(target_feature = "avx512f")),
+        ("avx512vl", cfg!(target_feature = "avx512vl")),
+        ("avx512bw", cfg!(target_feature = "avx512bw")),
+        ("avx512dq", cfg!(target_feature = "avx512dq")),
+        ("avx512cd", cfg!(target_feature = "avx512cd")),
+        ("avx512er", true),
+        ("avx512pf", true),
+        ("avx512vbmi", cfg!(target_feature = "avx512vbmi")),
+        ("avx512ifma", cfg!(target_feature = "avx512ifma")),
+        ("avx512vpopcntdq", cfg!(target_feature = "avx512vpopcntdq")),
+        ("avx512vbmi2", cfg!(target_feature = "avx512vbmi2")),
+        ("avx512vnni", cfg!(target_feature = "avx512vnni")),
+    ];
+    features
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .is_some_and(|(_, enabled)| *enabled)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn detected_simd_feature(name: &'static str) -> bool {
-    match name {
-        "f16c" => std::is_x86_feature_detected!("f16c"),
-        "sse2" => std::is_x86_feature_detected!("sse2"),
-        "avx" => std::is_x86_feature_detected!("avx"),
-        "avx2" => std::is_x86_feature_detected!("avx2"),
-        "avx512f" => std::is_x86_feature_detected!("avx512f"),
-        "avx512vl" => std::is_x86_feature_detected!("avx512vl"),
-        "avx512bw" => std::is_x86_feature_detected!("avx512bw"),
-        "avx512dq" => std::is_x86_feature_detected!("avx512dq"),
-        "avx512cd" => std::is_x86_feature_detected!("avx512cd"),
-        "avx512er" => std::is_x86_feature_detected!("avx512er"),
-        "avx512pf" => std::is_x86_feature_detected!("avx512pf"),
-        "avx512vbmi" => std::is_x86_feature_detected!("avx512vbmi"),
-        "avx512ifma" => std::is_x86_feature_detected!("avx512ifma"),
-        "avx512vpopcntdq" => std::is_x86_feature_detected!("avx512vpopcntdq"),
-        "avx512vbmi2" => std::is_x86_feature_detected!("avx512vbmi2"),
-        "avx512vnni" => std::is_x86_feature_detected!("avx512vnni"),
-        _ => false,
-    }
+    let features: &[(&str, bool)] = &[
+        ("f16c", std::is_x86_feature_detected!("f16c")),
+        ("sse2", std::is_x86_feature_detected!("sse2")),
+        ("avx", std::is_x86_feature_detected!("avx")),
+        ("avx2", std::is_x86_feature_detected!("avx2")),
+        ("avx512f", std::is_x86_feature_detected!("avx512f")),
+        ("avx512vl", std::is_x86_feature_detected!("avx512vl")),
+        ("avx512bw", std::is_x86_feature_detected!("avx512bw")),
+        ("avx512dq", std::is_x86_feature_detected!("avx512dq")),
+        ("avx512cd", std::is_x86_feature_detected!("avx512cd")),
+        ("avx512er", std::is_x86_feature_detected!("avx512er")),
+        ("avx512pf", std::is_x86_feature_detected!("avx512pf")),
+        ("avx512vbmi", std::is_x86_feature_detected!("avx512vbmi")),
+        ("avx512ifma", std::is_x86_feature_detected!("avx512ifma")),
+        (
+            "avx512vpopcntdq",
+            std::is_x86_feature_detected!("avx512vpopcntdq"),
+        ),
+        ("avx512vbmi2", std::is_x86_feature_detected!("avx512vbmi2")),
+        ("avx512vnni", std::is_x86_feature_detected!("avx512vnni")),
+    ];
+    features
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .is_some_and(|(_, enabled)| *enabled)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

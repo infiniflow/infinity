@@ -132,24 +132,13 @@ pub fn extract_typed(text: &str, path: &str, kind: &str) -> Value {
         return Value::Null;
     };
     let found = extract(&root, path);
+    extract_found_typed(found, kind)
+}
+
+fn extract_found_typed(found: Option<&Json>, kind: &str) -> Value {
     match kind {
-        "json_extract" => match found {
-            None => Value::Null,
-            Some(Json::Null) => Value::Null,
-            Some(Json::Int(i)) => Value::Int(*i),
-            Some(Json::Float(f)) => Value::Float(*f),
-            Some(Json::Bool(b)) => Value::Bool(*b),
-            Some(Json::Str(s)) => Value::Str(format!("\"{s}\"")),
-            Some(other) => Value::Str(other.compact()),
-        },
-        "json_extract_string" => match found {
-            Some(Json::Int(i)) => Value::Str(i.to_string()),
-            Some(Json::Float(f)) => Value::Str(Json::Float(*f).compact()),
-            Some(Json::Str(s)) => Value::Str(s.clone()),
-            Some(Json::Bool(b)) => Value::Str(b.to_string()),
-            Some(Json::Arr(_)) | Some(Json::Obj(_)) => Value::Str(found.unwrap().compact()),
-            _ => Value::Null,
-        },
+        "json_extract" => json_extract_value(found),
+        "json_extract_string" => json_extract_string_value(found),
         "json_extract_int" => match found {
             Some(Json::Int(i)) => Value::Int(*i),
             _ => Value::Null,
@@ -159,17 +148,48 @@ pub fn extract_typed(text: &str, path: &str, kind: &str) -> Value {
             Some(Json::Float(f)) => Value::Float(*f),
             _ => Value::Null,
         },
-        "json_extract_bool" => match found {
-            Some(Json::Bool(b)) => Value::Bool(*b),
-            _ => Value::Null,
-        },
-        "json_extract_isnull" => match found {
-            None => Value::Null,
-            Some(Json::Null) => Value::Bool(true),
-            _ => Value::Bool(false),
-        },
+        "json_extract_bool" => json_extract_bool_value(found),
+        "json_extract_isnull" => json_extract_isnull_value(found),
         "json_exists_path" => Value::Bool(found.is_some()),
         _ => Value::Null,
+    }
+}
+
+fn json_extract_value(found: Option<&Json>) -> Value {
+    match found {
+        None => Value::Null,
+        Some(Json::Null) => Value::Null,
+        Some(Json::Int(i)) => Value::Int(*i),
+        Some(Json::Float(f)) => Value::Float(*f),
+        Some(Json::Bool(b)) => Value::Bool(*b),
+        Some(Json::Str(s)) => Value::Str(format!("\"{s}\"")),
+        Some(other) => Value::Str(other.compact()),
+    }
+}
+
+fn json_extract_string_value(found: Option<&Json>) -> Value {
+    match found {
+        Some(Json::Int(i)) => Value::Str(i.to_string()),
+        Some(Json::Float(f)) => Value::Str(Json::Float(*f).compact()),
+        Some(Json::Str(s)) => Value::Str(s.clone()),
+        Some(Json::Bool(b)) => Value::Str(b.to_string()),
+        Some(other @ (Json::Arr(_) | Json::Obj(_))) => Value::Str(other.compact()),
+        _ => Value::Null,
+    }
+}
+
+fn json_extract_bool_value(found: Option<&Json>) -> Value {
+    match found {
+        Some(Json::Bool(b)) => Value::Bool(*b),
+        _ => Value::Null,
+    }
+}
+
+fn json_extract_isnull_value(found: Option<&Json>) -> Value {
+    match found {
+        None => Value::Null,
+        Some(Json::Null) => Value::Bool(true),
+        _ => Value::Bool(false),
     }
 }
 

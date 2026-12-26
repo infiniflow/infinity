@@ -52,25 +52,30 @@ pub enum ScalarType {
 impl ScalarType {
     /// C++ `LogicalType2Str`.
     pub fn type_name(self) -> &'static str {
-        match self {
-            ScalarType::TinyInt => "TinyInt",
-            ScalarType::SmallInt => "SmallInt",
-            ScalarType::Integer => "Integer",
-            ScalarType::BigInt => "BigInt",
-            ScalarType::HugeInt => "HugeInt",
-            ScalarType::Float16 => "Float16",
-            ScalarType::BFloat16 => "BFloat16",
-            ScalarType::Float => "Float",
-            ScalarType::Double => "Double",
-            ScalarType::Decimal => "Decimal",
-            ScalarType::Varchar => "Varchar",
-            ScalarType::Date => "Date",
-            ScalarType::Time => "Time",
-            ScalarType::DateTime => "DateTime",
-            ScalarType::Timestamp => "Timestamp",
-            ScalarType::Interval => "Interval",
-            ScalarType::Mixed => "Heterogeneous",
-        }
+        const NAMES: &[(ScalarType, &str)] = &[
+            (ScalarType::TinyInt, "TinyInt"),
+            (ScalarType::SmallInt, "SmallInt"),
+            (ScalarType::Integer, "Integer"),
+            (ScalarType::BigInt, "BigInt"),
+            (ScalarType::HugeInt, "HugeInt"),
+            (ScalarType::Float16, "Float16"),
+            (ScalarType::BFloat16, "BFloat16"),
+            (ScalarType::Float, "Float"),
+            (ScalarType::Double, "Double"),
+            (ScalarType::Decimal, "Decimal"),
+            (ScalarType::Varchar, "Varchar"),
+            (ScalarType::Date, "Date"),
+            (ScalarType::Time, "Time"),
+            (ScalarType::DateTime, "DateTime"),
+            (ScalarType::Timestamp, "Timestamp"),
+            (ScalarType::Interval, "Interval"),
+            (ScalarType::Mixed, "Heterogeneous"),
+        ];
+        NAMES
+            .iter()
+            .find(|(candidate, _)| *candidate == self)
+            .map(|(_, name)| *name)
+            .unwrap_or("Heterogeneous")
     }
 }
 
