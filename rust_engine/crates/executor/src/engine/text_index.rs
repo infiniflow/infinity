@@ -395,17 +395,7 @@ impl MemoryIndexer {
         self.deleted.remove(&seq);
         let mut toks: Vec<(u32, u32, u16)> = Vec::with_capacity(doc.terms.len());
         for (term, pos, payload) in &doc.terms {
-            let id = match self.term_ids.get(term.as_str()) {
-                Some(id) => *id,
-                None => {
-                    let id = self.term_names.len() as u32;
-                    self.term_names.push(term.clone());
-                    self.term_ids.insert(term.clone(), id);
-                    self.postings.push(TermPostings::default());
-                    self.payloads.push(std::collections::BTreeMap::new());
-                    id
-                }
-            };
+            let id = self.intern_term(term);
             toks.push((id, *pos, *payload));
         }
         self.bytes += doc.cost;
@@ -440,36 +430,51 @@ impl MemoryIndexer {
                 at += 1;
             }
             let id = toks[first].0 as usize;
+            positions.clear();
+            positions.extend(toks[first..at].iter().map(|entry| entry.1));
             // The `rankfeatures` weight of this `(term, document)`; a re-indexed
             // row replaces its old value (or clears it when the new text carries
             // no payload).
-            let payload = toks[first].2;
-            if payload != 0 {
-                self.payloads[id].insert(seq, payload);
-            } else {
-                self.payloads[id].remove(&seq);
-            }
-            positions.clear();
-            positions.extend(toks[first..at].iter().map(|entry| entry.1));
-            let list = &mut self.postings[id];
-            let (start, count) = list.append_positions(&positions);
-            let entry = (seq, positions.len() as u32, start, count);
-            // Keep the list ascending and unique: the query path walks it as a
-            // sorted posting source, and a re-indexed row replaces its copy
-            // instead of showing up twice.
-            match list.list.last().map(|p| p.0) {
-                None => list.list.push(entry),
-                Some(last) if last < seq => list.list.push(entry),
-                Some(last) if last == seq => {
-                    *list.list.last_mut().expect("the list is not empty") = entry
-                }
-                _ => match list.list.binary_search_by_key(&seq, |p| p.0) {
-                    Ok(i) => list.list[i] = entry,
-                    Err(i) => list.list.insert(i, entry),
-                },
-            }
+            self.insert_posting(id, seq, toks[first].2, &positions);
         }
         true
+    }
+
+    fn intern_term(&mut self, term: &str) -> u32 {
+        if let Some(id) = self.term_ids.get(term) {
+            return *id;
+        }
+        let id = self.term_names.len() as u32;
+        self.term_names.push(term.to_string());
+        self.term_ids.insert(term.to_string(), id);
+        self.postings.push(TermPostings::default());
+        self.payloads.push(std::collections::BTreeMap::new());
+        id
+    }
+
+    fn insert_posting(&mut self, id: usize, seq: u64, payload: u16, positions: &[u32]) {
+        if payload != 0 {
+            self.payloads[id].insert(seq, payload);
+        } else {
+            self.payloads[id].remove(&seq);
+        }
+        let list = &mut self.postings[id];
+        let (start, count) = list.append_positions(positions);
+        let entry = (seq, positions.len() as u32, start, count);
+        // Keep the list ascending and unique: the query path walks it as a
+        // sorted posting source, and a re-indexed row replaces its copy
+        // instead of showing up twice.
+        match list.list.last().map(|p| p.0) {
+            None => list.list.push(entry),
+            Some(last) if last < seq => list.list.push(entry),
+            Some(last) if last == seq => {
+                *list.list.last_mut().expect("the list is not empty") = entry
+            }
+            _ => match list.list.binary_search_by_key(&seq, |p| p.0) {
+                Ok(i) => list.list[i] = entry,
+                Err(i) => list.list.insert(i, entry),
+            },
+        }
     }
 
     /// The tail's postings for a term, if the term was ever indexed here.
@@ -1680,6 +1685,100 @@ impl PosArena {
     }
 }
 
+enum CatalogChunkLoad {
+    Loaded {
+        segment: SealedSegment,
+        end: Option<u64>,
+    },
+    Skipped,
+    Broken,
+}
+
+fn chunk_covered_by_merged(chunk: &CatalogChunk, merged_spans: &[(u64, u64)]) -> bool {
+    merged_spans.iter().any(|(start, end)| {
+        chunk.base_row_id >= *start
+            && chunk.base_row_id < *end
+            && !storage::definition::format::is_merged_fulltext_base_name(&chunk.base_name)
+    })
+}
+
+fn log_merged_chunk_drop(dir: &str, chunk: &CatalogChunk) {
+    if ft_trace_enabled(dir) {
+        common::log_info!(
+            "[FT] {} drops chunk {} (rows {}..{}): a merged chunk covers it",
+            dir,
+            chunk.base_name,
+            chunk.base_row_id,
+            chunk.row_count
+        );
+    }
+}
+
+fn log_chunk_open_failure(dir: &str, chunk: &CatalogChunk) {
+    if ft_trace_enabled(dir) {
+        common::log_warn!(
+            "[FT] {} catalog chunk {} in {} could not be opened",
+            dir,
+            chunk.base_name,
+            chunk.dir
+        );
+    }
+}
+
+fn log_mounted_chunk(dir: &str, chunk: &CatalogChunk, base_row_id: u64, docs: usize) {
+    if ft_trace_enabled("FT mount") {
+        common::log_info!(
+            "[FT] mount dir={} base={} rows={}..{} docs={}",
+            dir,
+            chunk.base_name,
+            base_row_id,
+            base_row_id + docs as u64,
+            docs
+        );
+    }
+}
+
+fn log_broken_catalog_chunks(dir: &str) {
+    if ft_trace_enabled(dir) {
+        common::log_warn!("[FT] {} rebuild: a catalog chunk could not be read", dir);
+    }
+}
+
+async fn catalog_chunk_doc_stats(
+    mut reader: storage::invertedindex::disk_segment_reader::SegmentIndexReader,
+    manifest: Option<ChunkManifest>,
+    docs: usize,
+) -> Result<(
+    u32,
+    u64,
+    storage::invertedindex::disk_segment_reader::SegmentIndexReader,
+)> {
+    let (live_docs, total_len) = match manifest {
+        Some(manifest) => (manifest.live_docs, manifest.total_len),
+        None => {
+            let mut total_len = 0u64;
+            let batch = crate::chunk::DEFAULT_VECTOR_SIZE;
+            for first in (0..docs).step_by(batch) {
+                materialization::check_active()?;
+                let end = first.saturating_add(batch).min(docs);
+                let (returned, partial) = crate::scheduler()
+                    .spawn_blocking(move || {
+                        let partial = (first as u32..end as u32)
+                            .filter_map(|doc| reader.doc_len(doc))
+                            .map(u64::from)
+                            .sum::<u64>();
+                        (reader, partial)
+                    })
+                    .await;
+                reader = returned;
+                total_len += partial;
+            }
+            (docs as u32, total_len)
+        }
+    };
+    Ok((live_docs, total_len, reader))
+}
+
 impl TextIndex {
     pub(crate) fn new(dir: String, tokenizer: TextTokenizer) -> Self {
         // Looked up before `dir` is moved: every instance on one directory has to
@@ -1853,112 +1952,26 @@ impl TextIndex {
             .collect();
         let mut broken = false;
         for chunk in catalog {
-            if merged_spans.iter().any(|(start, end)| {
-                chunk.base_row_id >= *start
-                    && chunk.base_row_id < *end
-                    && !storage::definition::format::is_merged_fulltext_base_name(&chunk.base_name)
-            }) {
-                if ft_trace_enabled(&self.dir) {
-                    common::log_info!(
-                        "[FT] {} drops chunk {} (rows {}..{}): a merged chunk covers it",
-                        self.dir,
-                        chunk.base_name,
-                        chunk.base_row_id,
-                        chunk.row_count
-                    );
-                }
+            if chunk_covered_by_merged(chunk, &merged_spans) {
+                log_merged_chunk_drop(&self.dir, chunk);
                 continue;
             }
-            // A chunk's `chunk_info` names its first row id, and that is what
-            // turns a posting's dense ordinal back into a row id.
-            let base_row_id = chunk.base_row_id;
-            materialization::reserve_elements::<u8>(
-                chunk.dir.len().saturating_add(chunk.base_name.len()),
-            )?;
-            let dir = chunk.dir.clone();
-            let base_name = chunk.base_name.clone();
-            let opened = crate::scheduler()
-                .spawn_blocking(move || {
-                    let reader =
-                        storage::invertedindex::disk_segment_reader::SegmentIndexReader::open(
-                            &dir,
-                            &base_name,
-                            base_row_id,
-                            storage::invertedindex::format::OPTION_FLAG_ALL,
-                        )?;
-                    let manifest = ChunkManifest::read(&dir, &base_name)?;
-                    Ok::<_, storage::definition::format::FormatError>((reader, manifest))
-                })
-                .await;
-            let Ok((mut reader, manifest)) = opened else {
-                if ft_trace_enabled(&self.dir) {
-                    common::log_warn!(
-                        "[FT] {} catalog chunk {} in {} could not be opened",
-                        self.dir,
-                        chunk.base_name,
-                        chunk.dir
-                    );
+            match self.load_catalog_chunk(chunk).await? {
+                CatalogChunkLoad::Broken => {
+                    broken = true;
+                    break;
                 }
-                broken = true;
-                break;
-            };
-            let docs = reader.doc_count();
-            if docs == 0 {
-                continue;
-            }
-            // The marker carries what the files cannot: after a merge drops the
-            // rows deleted before it, the span (and therefore `docs`) still
-            // covers them while BM25's `N` and `sum(dl)` do not.
-            let (live_docs, total_len) = match manifest {
-                Some(manifest) => (manifest.live_docs, manifest.total_len),
-                None => {
-                    let mut total_len = 0u64;
-                    let batch = crate::chunk::DEFAULT_VECTOR_SIZE;
-                    for first in (0..docs).step_by(batch) {
-                        materialization::check_active()?;
-                        let end = first.saturating_add(batch).min(docs);
-                        let (returned, partial) = crate::scheduler()
-                            .spawn_blocking(move || {
-                                let partial = (first as u32..end as u32)
-                                    .filter_map(|doc| reader.doc_len(doc))
-                                    .map(u64::from)
-                                    .sum::<u64>();
-                                (reader, partial)
-                            })
-                            .await;
-                        reader = returned;
-                        total_len += partial;
+                CatalogChunkLoad::Skipped => continue,
+                CatalogChunkLoad::Loaded { segment, end } => {
+                    if let Some(end) = end {
+                        next = next.max(end);
                     }
-                    (docs as u32, total_len)
+                    segments.push(segment);
                 }
-            };
-            if let Some((_, last)) = reader.row_range() {
-                next = next.max(last + 1);
             }
-            if ft_trace_enabled("FT mount") {
-                common::log_info!(
-                    "[FT] mount dir={} base={} rows={}..{} docs={}",
-                    self.dir,
-                    chunk.base_name,
-                    base_row_id,
-                    base_row_id + docs as u64,
-                    docs
-                );
-            }
-            segments.push(SealedSegment {
-                docs: docs as u32,
-                live_docs,
-                total_len,
-                reader,
-            });
         }
         if broken {
-            if ft_trace_enabled(&self.dir) {
-                common::log_warn!(
-                    "[FT] {} rebuild: a catalog chunk could not be read",
-                    self.dir
-                );
-            }
+            log_broken_catalog_chunks(&self.dir);
             return Ok(0);
         }
         if segments.is_empty() {
@@ -1966,6 +1979,53 @@ impl TextIndex {
         }
         self.reader.segments = segments;
         Ok(next)
+    }
+
+    async fn load_catalog_chunk(&self, chunk: &CatalogChunk) -> Result<CatalogChunkLoad> {
+        // A chunk's `chunk_info` names its first row id, and that is what
+        // turns a posting's dense ordinal back into a row id.
+        let base_row_id = chunk.base_row_id;
+        materialization::reserve_elements::<u8>(
+            chunk.dir.len().saturating_add(chunk.base_name.len()),
+        )?;
+        let dir = chunk.dir.clone();
+        let base_name = chunk.base_name.clone();
+        let opened = crate::scheduler()
+            .spawn_blocking(move || {
+                let reader = storage::invertedindex::disk_segment_reader::SegmentIndexReader::open(
+                    &dir,
+                    &base_name,
+                    base_row_id,
+                    storage::invertedindex::format::OPTION_FLAG_ALL,
+                )?;
+                let manifest = ChunkManifest::read(&dir, &base_name)?;
+                Ok::<_, storage::definition::format::FormatError>((reader, manifest))
+            })
+            .await;
+        let Ok((reader, manifest)) = opened else {
+            log_chunk_open_failure(&self.dir, chunk);
+            return Ok(CatalogChunkLoad::Broken);
+        };
+        let docs = reader.doc_count();
+        if docs == 0 {
+            return Ok(CatalogChunkLoad::Skipped);
+        }
+        // The marker carries what the files cannot: after a merge drops the
+        // rows deleted before it, the span (and therefore `docs`) still
+        // covers them while BM25's `N` and `sum(dl)` do not.
+        let (live_docs, total_len, reader) =
+            catalog_chunk_doc_stats(reader, manifest, docs).await?;
+        let end = reader.row_range().map(|(_, last)| last + 1);
+        log_mounted_chunk(&self.dir, chunk, base_row_id, docs);
+        Ok(CatalogChunkLoad::Loaded {
+            segment: SealedSegment {
+                docs: docs as u32,
+                live_docs,
+                total_len,
+                reader,
+            },
+            end,
+        })
     }
 
     /// Where the loaded chunk list stops being contiguous inside one `ROW_ID`

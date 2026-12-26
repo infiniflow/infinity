@@ -139,53 +139,121 @@ async fn remove_named_fulltext(fulltext: &Path, db_name: &str, table: &str) {
     }
 }
 
+fn reclaim_horizon(oldest: u64, checkpoint: TxnTimeStamp) -> u64 {
+    match (oldest, checkpoint) {
+        (0, 0) => u64::MAX,
+        (0, c) => c,
+        (o, 0) => o,
+        (o, c) => o.min(c),
+    }
+}
+
+async fn pending_dropped_dbs(
+    store: &Arc<dyn MetaStore>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut pending_dbs = std::collections::HashSet::new();
+    let mut db_drops = CleanupScan::new(store, "drop|db|");
+    while let Some((key, _)) = db_drops.next().await? {
+        if let Some(id) = String::from_utf8_lossy(&key).rsplit('/').next() {
+            pending_dbs.insert(id.to_owned());
+        }
+    }
+    Ok(pending_dbs)
+}
+
+async fn pending_dropped_tables(
+    store: &Arc<dyn MetaStore>,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    let mut pending = std::collections::HashSet::new();
+    let mut drops = CleanupScan::new(store, "drop|tbl|");
+    while let Some((key, _)) = drops.next().await? {
+        let text = String::from_utf8_lossy(&key);
+        let parts: Vec<_> = text["drop|tbl|".len()..].split('/').collect();
+        if let [db, _, _, table] = parts.as_slice() {
+            pending.insert((db.to_string(), table.to_string()));
+        }
+    }
+    Ok(pending)
+}
+
+async fn live_table_ids(
+    store: &Arc<dyn MetaStore>,
+    orphans: &mut HashMap<(String, String), PathBuf>,
+) -> Result<std::collections::HashSet<(String, String)>> {
+    let mut live = std::collections::HashSet::new();
+    let mut tables = CleanupScan::new(store, "catalog|tbl|");
+    while let Some((key, value)) = tables.next().await? {
+        let text = String::from_utf8_lossy(&key);
+        let Some(db) = text.split('|').nth(2) else {
+            continue;
+        };
+        let table = String::from_utf8_lossy(&value).into_owned();
+        let id = (db.to_owned(), table);
+        orphans.remove(&id);
+        live.insert(id);
+    }
+    Ok(live)
+}
+
+async fn database_name_map(store: &Arc<dyn MetaStore>) -> Result<HashMap<String, String>> {
+    let mut databases = HashMap::new();
+    let mut db_records = CleanupScan::new(store, "catalog|db|");
+    while let Some((key, value)) = db_records.next().await? {
+        if let Some(name) = String::from_utf8_lossy(&key).split('|').nth(2) {
+            databases.insert(String::from_utf8_lossy(&value).to_string(), name.to_owned());
+        }
+    }
+    Ok(databases)
+}
+
+fn marker_reclaimable(value: &[u8], visible_ts: u64) -> bool {
+    let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
+    // A marker whose value is not a timestamp (`0` from the parse
+    // failure) is left alone: guessing would reclaim something a reader
+    // might still hold.
+    ts != 0 && ts <= visible_ts
+}
+
 impl Engine {
     /// Keep one reclamation horizon for the entire pass, including every page.
     pub(super) async fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
-        let oldest = self.txn.oldest_alive_ts();
-        let horizon = match (oldest, checkpoint) {
-            (0, 0) => u64::MAX,
-            (0, c) => c,
-            (o, 0) => o,
-            (o, c) => o.min(c),
-        };
+        let horizon = reclaim_horizon(self.txn.oldest_alive_ts(), checkpoint);
         self.reclaim_dropped_entities(horizon).await?;
         let store = self.storage.catalog.store();
         // Markers left after the first pass protect entities still visible to
         // older readers or replay. A dropped database protects its tables too.
-        let mut pending_dbs = std::collections::HashSet::new();
-        let mut pending = std::collections::HashSet::new();
-        let mut db_drops = CleanupScan::new(store, "drop|db|");
-        while let Some((key, _)) = db_drops.next().await? {
-            if let Some(id) = String::from_utf8_lossy(&key).rsplit('/').next() {
-                pending_dbs.insert(id.to_owned());
-            }
-        }
-        let mut drops = CleanupScan::new(store, "drop|tbl|");
-        while let Some((key, _)) = drops.next().await? {
-            let text = String::from_utf8_lossy(&key);
-            let parts: Vec<_> = text["drop|tbl|".len()..].split('/').collect();
-            if let [db, _, _, table] = parts.as_slice() {
-                pending.insert((db.to_string(), table.to_string()));
-            }
-        }
+        let pending_dbs = pending_dropped_dbs(&store).await?;
+        let pending = pending_dropped_tables(&store).await?;
         // Walk the IDs directly. Loading all TableMeta records would read every
         // column of every table just to discover which directories are live.
         // Collect possible orphans before scanning records. Directories created
         // after the scan starts must never be swept using stale catalog IDs.
         let mut orphans = self.table_directories().await;
-        let mut live = std::collections::HashSet::new();
-        let mut tables = CleanupScan::new(store, "catalog|tbl|");
-        while let Some((key, value)) = tables.next().await? {
-            let text = String::from_utf8_lossy(&key);
-            let Some(db) = text.split('|').nth(2) else {
-                continue;
-            };
-            let table = String::from_utf8_lossy(&value).into_owned();
-            let id = (db.to_owned(), table);
-            orphans.remove(&id);
-            live.insert(id);
+        let live = live_table_ids(&store, &mut orphans).await?;
+        self.reclaim_segment_markers(&store, &live, &pending, &pending_dbs)
+            .await?;
+        // Include markers whose name record has already disappeared.
+        for (id, path) in orphans {
+            if !pending.contains(&id) {
+                remove_cleanup_tree(path).await;
+            }
         }
+        // A missing frame cannot establish that a column drop is durable.
+        // Keep the same checkpoint/reader horizon across every marker page.
+        // Patch cells of a segment no longer live are stale too: the rows
+        // were renumbered into a new segment whose blocks hold the cells.
+        self.prune_retired_patch_cells();
+        self.reclaim_dropped_block_columns(checkpoint.min(horizon))
+            .await
+    }
+
+    async fn reclaim_segment_markers(
+        &self,
+        store: &Arc<dyn MetaStore>,
+        live: &std::collections::HashSet<(String, String)>,
+        pending: &std::collections::HashSet<(String, String)>,
+        pending_dbs: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let mut segments = CleanupScan::new(store, "drop|seg|");
         while let Some((key, _)) = segments.next().await? {
             let text = String::from_utf8_lossy(&key);
@@ -207,19 +275,7 @@ impl Engine {
             }
             self.reclaim_segment(db, table, segment).await?;
         }
-        // Include markers whose name record has already disappeared.
-        for (id, path) in orphans {
-            if !pending.contains(&id) {
-                remove_cleanup_tree(path).await;
-            }
-        }
-        // A missing frame cannot establish that a column drop is durable.
-        // Keep the same checkpoint/reader horizon across every marker page.
-        // Patch cells of a segment no longer live are stale too: the rows
-        // were renumbered into a new segment whose blocks hold the cells.
-        self.prune_retired_patch_cells();
-        self.reclaim_dropped_block_columns(checkpoint.min(horizon))
-            .await
+        Ok(())
     }
 
     async fn reclaim_segment(&self, db: &str, table: &str, segment: u32) -> Result<()> {
@@ -283,18 +339,24 @@ impl Engine {
     pub(super) async fn reclaim_dropped_entities(&self, visible_ts: u64) -> Result<()> {
         let store = self.storage.catalog.store();
         let fulltext = self.dir.join("fulltext");
-        let reclaimable = |value: &[u8]| -> bool {
-            let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
-            // A marker whose value is not a timestamp (`0` from the parse
-            // failure) is left alone: guessing would reclaim something a reader
-            // might still hold.
-            ts != 0 && ts <= visible_ts
-        };
+        self.reclaim_dropped_databases(&store, &fulltext, visible_ts)
+            .await?;
+        let databases = database_name_map(&store).await?;
+        self.reclaim_dropped_tables(&store, &fulltext, visible_ts, &databases)
+            .await?;
+        self.reclaim_dropped_indexes(&store, visible_ts).await
+    }
 
+    async fn reclaim_dropped_databases(
+        &self,
+        store: &Arc<dyn MetaStore>,
+        fulltext: &Path,
+        visible_ts: u64,
+    ) -> Result<()> {
         // `drop|db|{name}/{create_ts}/{db_id}`
         let mut markers = CleanupScan::new(store, "drop|db|");
         while let Some((key, value)) = markers.next().await? {
-            if !reclaimable(&value) {
+            if !marker_reclaimable(&value, visible_ts) {
                 continue;
             }
             let text = String::from_utf8_lossy(&key).to_string();
@@ -317,7 +379,7 @@ impl Engine {
                 // below would need to resolve the name. The database name is in
                 // the marker itself, so nothing has to be looked up.
                 if let Some(table_name) = String::from_utf8_lossy(&tk).split('|').nth(3) {
-                    remove_named_fulltext(&fulltext, name, table_name).await;
+                    remove_named_fulltext(fulltext, name, table_name).await;
                 }
                 self.purge_table_records(store, db_id, &table_id).await?;
                 delete_keys(store, vec![tk]).await?;
@@ -337,18 +399,20 @@ impl Engine {
             delete_keys(store, keys).await?;
             self.remove_entity(format!("db_{db_id}")).await;
         }
+        Ok(())
+    }
 
+    async fn reclaim_dropped_tables(
+        &self,
+        store: &Arc<dyn MetaStore>,
+        fulltext: &Path,
+        visible_ts: u64,
+        databases: &HashMap<String, String>,
+    ) -> Result<()> {
         // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}`
-        let mut databases = HashMap::new();
-        let mut db_records = CleanupScan::new(store, "catalog|db|");
-        while let Some((key, value)) = db_records.next().await? {
-            if let Some(name) = String::from_utf8_lossy(&key).split('|').nth(2) {
-                databases.insert(String::from_utf8_lossy(&value).to_string(), name.to_owned());
-            }
-        }
         let mut markers = CleanupScan::new(store, "drop|tbl|");
         while let Some((key, value)) = markers.next().await? {
-            if !reclaimable(&value) {
+            if !marker_reclaimable(&value, visible_ts) {
                 continue;
             }
             let text = String::from_utf8_lossy(&key).to_string();
@@ -381,13 +445,20 @@ impl Engine {
             delete_keys(store, keys).await?;
             self.remove_entity(format!("db_{db_id}/tbl_{table_id}"))
                 .await;
-            remove_named_fulltext(&fulltext, db_name, name).await;
+            remove_named_fulltext(fulltext, db_name, name).await;
         }
+        Ok(())
+    }
 
+    async fn reclaim_dropped_indexes(
+        &self,
+        store: &Arc<dyn MetaStore>,
+        visible_ts: u64,
+    ) -> Result<()> {
         // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`
         let mut markers = CleanupScan::new(store, "drop|idx|");
         while let Some((key, value)) = markers.next().await? {
-            if !reclaimable(&value) {
+            if !marker_reclaimable(&value, visible_ts) {
                 continue;
             }
             let text = String::from_utf8_lossy(&key).to_string();
