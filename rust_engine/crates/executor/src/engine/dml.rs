@@ -225,6 +225,341 @@ struct PreparedInsert {
     uses_text_wal: bool,
 }
 
+fn insert_txn_op(table: &str, new_segment: bool) -> TxnOp {
+    if new_segment {
+        TxnOp::Import {
+            table: table.to_string(),
+        }
+    } else {
+        TxnOp::Append {
+            table: table.to_string(),
+        }
+    }
+}
+
+fn has_functional_index(schema: &[String], indexes: &[catalog::IndexMeta]) -> bool {
+    let column_names: std::collections::HashSet<&str> = schema.iter().map(String::as_str).collect();
+    indexes
+        .iter()
+        .any(|im| !column_names.contains(im.column.as_str()))
+}
+
+fn is_unpatchable_column(declared: &str) -> bool {
+    crate::blocks::embedding_shape(declared).is_some()
+        || crate::blocks::outline_kind(declared) != crate::blocks::OutlineKind::None
+}
+
+fn column_indexes_are_low(column: &str, declared: &str, indexes: &[catalog::IndexMeta]) -> bool {
+    let up = declared.trim().to_ascii_uppercase();
+    let base_low = up.starts_with("BOOL") || up.starts_with("JSON");
+    indexes.iter().filter(|im| im.column == column).all(|im| {
+        is_secondary_kind(&im.index_type)
+            && (base_low
+                || im.options.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("cardinality") && v.eq_ignore_ascii_case("low")
+                }))
+    })
+}
+
+/// An explicit column list must name existing columns; the C++ engine reports
+/// this as a syntax error.
+fn validate_insert_columns(
+    table: &str,
+    columns: Option<&[String]>,
+    schema: &[String],
+) -> Result<()> {
+    if let Some(cols) = columns {
+        for c in cols {
+            if !schema.iter().any(|s| s == c) {
+                return Err(Error::Invalid(format!(
+                    "syntax: column '{c}' does not exist in table '{table}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An integer column truncates a fractional value, as the reference's implicit
+/// cast does (`-6.3` -> `-6`).
+fn truncate_integer_literals(rows: &mut [Vec<Literal>], types: &[String]) {
+    for row in rows.iter_mut() {
+        for (i, cell) in row.iter_mut().enumerate() {
+            let int_col = types
+                .get(i)
+                .map(|t| is_integer_type_text(t))
+                .unwrap_or(false);
+            if !int_col {
+                continue;
+            }
+            if let Literal::Float(f) = cell {
+                *cell = Literal::Int(*f as i64);
+            }
+        }
+    }
+}
+
+fn is_integer_type_text(declared: &str) -> bool {
+    let t = declared.trim().to_ascii_uppercase();
+    t.starts_with("INT")
+        || t.starts_with("TINYINT")
+        || t.starts_with("SMALLINT")
+        || t.starts_with("BIGINT")
+}
+
+fn validate_insert_not_nulls(
+    rows: &[Vec<Literal>],
+    schema: &[String],
+    not_nulls: &[bool],
+) -> Result<()> {
+    for row in rows {
+        if let Some(i) = crate::engine::state::null_in_not_null(row, not_nulls) {
+            return Err(Error::Invalid(format!(
+                "null value in NOT NULL column '{}'",
+                schema.get(i).cloned().unwrap_or_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Render each cell's display text **once** for the whole batch. It used to be
+/// rendered three times - for the check below, for the append/WAL text and
+/// again for the index hooks - and on a table with a 2048-dim vector that is
+/// three passes over 4096 floats per row (the profile put 40% of an insert in
+/// the first of them alone). Embedding columns keep an empty placeholder:
+/// their values are validated/encoded from the `Literal` bytes directly and
+/// indexed from `IndexRows`.
+fn render_insert_cells(rows: &[Vec<Literal>], embedding_columns: &[bool]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(i, cell)| {
+                    if embedding_columns.get(i).copied().unwrap_or(false) {
+                        String::new()
+                    } else {
+                        cell.to_slt_string()
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn remove_import_segments_cleanup(
+    engine: &Engine,
+    table: &str,
+    segments: &[u32],
+    frontier: Option<catalog::BatchItem>,
+) -> Result<()> {
+    let Some((db, id, _)) = engine.storage.catalog.table_record_cached(table)? else {
+        return Ok(());
+    };
+    let dir = engine.blocks_root().join(format!("db_{db}/tbl_{id}"));
+    let manifests = engine
+        .dir
+        .join(format!("fulltext/manifests/db_{db}/tbl_{id}"));
+    let db = db.to_string();
+    let table_id = id.to_string();
+    let store = engine.storage.catalog.store();
+    let indexes = engine.storage.catalog.indexes_of_table(table)?;
+    let chunk_store = storage::chunk_store::chunk_store();
+    let mut batch = Vec::from_iter(frontier);
+    let mut failed = None;
+    for segment in segments {
+        let segment_dir = dir.join(format!("seg_{segment}"));
+        let marker = catalog::layout::dropped_segment_key(&db, &table_id, *segment);
+        if let Err(error) = chunk_store.remove_tree(&segment_dir) {
+            // Keep any surviving version files out of reads and
+            // recovery. Regular segment cleanup can retry the removal.
+            batch.push((marker.into_bytes(), Some(b"0".to_vec())));
+            failed.get_or_insert_with(|| Error::io(segment_dir, error));
+        } else {
+            batch.push((marker.into_bytes(), None));
+            let key = storage::catalog_format::catalog_segment_key(&db, &table_id, *segment);
+            batch.push((key.into_bytes(), None));
+            for prefix in [
+                storage::catalog_format::catalog_block_prefix(&db, &table_id, *segment),
+                format!("seg|{db}|{table_id}|{segment}|"),
+                format!("blk|{db}|{table_id}|{segment}|"),
+            ] {
+                batch.extend(
+                    store
+                        .scan_prefix(prefix.as_bytes())?
+                        .into_iter()
+                        .map(|(key, _)| (key, None)),
+                );
+            }
+        }
+        remove_import_index_segments(
+            &mut batch,
+            &mut failed,
+            chunk_store.as_ref(),
+            store.as_ref(),
+            &dir,
+            &manifests,
+            &db,
+            &table_id,
+            *segment,
+            &indexes,
+        )?;
+    }
+    store.atomic_batch(&batch)?;
+    store.flush()?;
+    engine.drop_block_maps(id);
+    failed.map_or(Ok(()), Err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_import_index_segments(
+    batch: &mut Vec<catalog::BatchItem>,
+    failed: &mut Option<Error>,
+    chunk_store: &dyn storage::chunk_store::ChunkStore,
+    store: &dyn storage::MetaStore,
+    dir: &std::path::Path,
+    manifests: &std::path::Path,
+    db: &str,
+    table_id: &str,
+    segment: u32,
+    indexes: &[catalog::IndexMeta],
+) -> Result<()> {
+    for index in indexes {
+        let index_dir = format!("idx_{}/seg_{segment}", index.id);
+        for path in [dir.join(&index_dir), manifests.join(&index_dir)] {
+            if let Err(error) = chunk_store.remove_tree(&path) {
+                failed.get_or_insert_with(|| Error::io(path, error));
+            }
+        }
+        let index_id = index.id.to_string();
+        let segment_key =
+            storage::catalog_format::catalog_index_segment_key(db, table_id, &index_id, segment);
+        let chunk_prefix =
+            storage::catalog_format::catalog_index_chunk_prefix(db, table_id, &index_id, segment);
+        batch.extend(
+            store
+                .scan_prefix(format!("{segment_key}|").as_bytes())?
+                .into_iter()
+                .map(|(key, _)| (key, None)),
+        );
+        batch.extend(
+            store
+                .scan_prefix(chunk_prefix.as_bytes())?
+                .into_iter()
+                .map(|(key, _)| (key, None)),
+        );
+        batch.push((segment_key.into_bytes(), None));
+    }
+    Ok(())
+}
+
+fn columns_decode_slots(types: &[String], shape: &crate::fast_rough_filter::Filters) -> bool {
+    types.iter().enumerate().all(|(col, ty)| {
+        !shape.tracks(col)
+            || crate::blocks::column_type_of(ty).is_some_and(|t| (1..=8).contains(&t) || t == 0)
+    })
+}
+
+fn complete_block_rows(
+    slots: &[Option<Vec<Option<Vec<u8>>>>],
+    base: usize,
+    done: usize,
+    take: usize,
+    capacity: usize,
+    segment: u32,
+    block: u16,
+    count: usize,
+) -> Option<(usize, Vec<(usize, crate::blocks::RowCells<'static>)>)> {
+    let block_base = ((segment as usize) << 32) | (block as usize * capacity);
+    // The block must be both complete and entirely inside this run.
+    if count != capacity || block_base < base || block_base + capacity > base + take {
+        return None;
+    }
+    let first = block_base - base + done;
+    let rows: Vec<(usize, crate::blocks::RowCells<'static>)> = (0..capacity)
+        .filter_map(|slot| {
+            let seq = block_base + slot;
+            let slot_bytes = slots.get(first + slot)?.clone()?;
+            Some((seq, crate::blocks::RowCells::Slots(slot_bytes)))
+        })
+        .collect();
+    if rows.len() != capacity {
+        // A record the reader could not produce: leave the block to the
+        // text path rather than write a hole.
+        return None;
+    }
+    Some((block_base, rows))
+}
+
+fn staged_block_filter(
+    types: &[String],
+    rows: &[(usize, crate::blocks::RowCells<'static>)],
+) -> crate::fast_rough_filter::Filters {
+    let mut filter = crate::fast_rough_filter::Filters::new(types);
+    if !filter.tracks_nothing() {
+        for (_, cells) in rows {
+            if let crate::blocks::RowCells::Slots(slot_bytes) = cells {
+                filter.add_row(&decode_slot_values(types, slot_bytes));
+            }
+        }
+    }
+    filter
+}
+
+fn prepare_text_slots(
+    run: &[(usize, &[String])],
+    ci: usize,
+    index_id: u64,
+    column: &str,
+    prepared: &mut Option<PreparedText>,
+) -> (Vec<Option<PreparedDoc>>, Vec<(usize, u64, String)>) {
+    let mut slots: Vec<Option<PreparedDoc>> = Vec::with_capacity(run.len());
+    let mut to_analyse: Vec<(usize, u64, String)> = Vec::new();
+    for (seq, cells) in run {
+        // Terms tokenised before the table's gate was taken.
+        if let Some(pre) = prepared.as_mut() {
+            if let Some((terms, cost)) = pre.take(index_id, column, *seq) {
+                slots.push(Some(PreparedDoc {
+                    seq: *seq as u64,
+                    terms,
+                    cost,
+                }));
+                continue;
+            }
+        }
+        match cells.get(ci) {
+            Some(text) => {
+                to_analyse.push((slots.len(), *seq as u64, text.clone()));
+                slots.push(None);
+            }
+            None => slots.push(None),
+        }
+    }
+    (slots, to_analyse)
+}
+
+fn validate_insert_cells(
+    rows: &[Vec<Literal>],
+    cells: &[Vec<String>],
+    types: &[String],
+    embedding_columns: &[bool],
+) -> Result<()> {
+    // tensor-like values must match the declared dimension, and
+    // sparse values must be in range
+    for (r, row) in rows.iter().enumerate() {
+        for (i, lit) in row.iter().enumerate() {
+            if let Some(t) = types.get(i) {
+                if embedding_columns.get(i).copied().unwrap_or(false) {
+                    validate_insert_embedding_literal(t, lit)?;
+                } else if let Some(cell) = cells.get(r).and_then(|row| row.get(i)) {
+                    validate_insert_value(t, cell.trim())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 trait BatchIndexUpdate {
     fn remove_and_note(&mut self, seq: u64);
     fn insert_text(&mut self, seq: u64, text: &str, dims: usize);
@@ -935,6 +1270,17 @@ impl Engine {
             .get_table_by_name(&table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let prepared = self.prepare_insert_payload(&table, columns.as_deref(), rows, &meta)?;
+        self.insert_prepared_rows(table, meta.id.to_string(), prepared, new_segment)
+            .await
+    }
+
+    async fn insert_prepared_rows(
+        &self,
+        table: String,
+        table_id: String,
+        prepared: PreparedInsert,
+        new_segment: bool,
+    ) -> Result<QueryResult> {
         let row_count = prepared.row_count;
         if row_count == 0 {
             return Ok(QueryResult::Inserted { count: 0 });
@@ -958,11 +1304,9 @@ impl Engine {
         // whole statement. The batch is capped at `TEXT_BATCH_ROWS` so a big
         // `COPY` keeps the bounded shape (it tokenises a chunk at a time inside
         // the gate).
-        let mut prepared_text = if row_count <= Self::TEXT_BATCH_ROWS {
-            self.prepare_text_terms(&table, &cells).await
-        } else {
-            None
-        };
+        let mut prepared_text = self
+            .maybe_prepare_text_terms(&table, &cells, row_count)
+            .await;
         // A memory index that already exceeds its quota is dumped
         // before these rows join it.
         let gate = self.batch_gate(&table);
@@ -971,15 +1315,7 @@ impl Engine {
         let mut t = self.txn.begin();
         // `NewTxn::Append` / `NewTxn::Import`: the conflict matrix compares the
         // store types, so an append meets a schema or index change on the table.
-        t.set_op(if new_segment {
-            TxnOp::Import {
-                table: table.clone(),
-            }
-        } else {
-            TxnOp::Append {
-                table: table.clone(),
-            }
-        });
+        t.set_op(insert_txn_op(&table, new_segment));
         // Emit the reference `WalCmdAppendV2` (real typed columns) when the
         // table's types are covered; otherwise the transaction writes the
         // text-column block through `build_commands`. A block that does not
@@ -1008,7 +1344,6 @@ impl Engine {
         // assignment and one read, never across an `.await`.
         let allocated = std::sync::Mutex::new(RowRange::single(0));
         let alloc_table = table.to_string();
-        let alloc_table_id = meta.id.to_string();
         let alloc_rows = row_count;
         // Even an exhausted cooperative budget must let the first poll reach
         // the mutex. This future only acquires one lock.
@@ -1035,7 +1370,7 @@ impl Engine {
                 if let Some(block) = typed {
                     txn.set_typed_commands(vec![self.append_command(
                         &alloc_table,
-                        &alloc_table_id,
+                        &table_id,
                         range.ranges(),
                         block,
                     )]);
@@ -1068,7 +1403,6 @@ impl Engine {
         // allocation crossed a segment boundary: it has two ranges and the ids
         // jump at the seam. Everything below states a row by its position in
         // this batch, so this is the one place the seam is handled.
-        let range_seq = move |k: usize| range.seq_at(k);
         let bottom_row_count = row_count;
         // The index pass runs **after** the bottom half, with no gate held, so
         // it needs its own copy of what the hooks read: canonical values for
@@ -1105,52 +1439,20 @@ impl Engine {
                 // engine keeps no `row:` keys. The append record already carries
                 // this transaction's ts (`reserve_rows_at`), so the block's
                 // `version` needs nothing more here.
-                if new_segment {
-                    // An import seals the segment it writes, so it also has an
-                    // extent (and, with it, the sealed-segment prefilter).
-                    let segment = (base >> 32) as u32;
-                    engine.note_import_ts(&bottom_table, segment, ts);
-                    engine.note_import_rows(
+                engine
+                    .apply_insert_bottom(
                         &bottom_table,
-                        segment,
-                        (base as u64 & 0xffff_ffff) + bottom_row_count as u64,
-                    );
-                }
-                engine.bump_writes(&bottom_table);
-                engine.note_live_rows(&bottom_table, bottom_row_count as isize);
-                // No row key for the multi-value/tensor tables either: their WAL
-                // frame is decoded back into row text by `block::to_data_block`
-                // (tensor and sparse columns render their text form), so the block
-                // is the only copy, as in the reference.
-                // `AppendInBlock`: this batch's rows go into the block's buffer -
-                // they are the batch's only copy, there is no `row:` key to read
-                // them back from.
-                // The decoded-row cache rides on this publish: convert directly
-                // from `Literal` + rendered cells without encoding/re-parsing.
-                if let Some(values) = bottom_values {
-                    engine.publish_values_with(
-                        &bottom_table,
-                        &values,
-                        range_seq,
-                        // Nothing to keep in step: rows are read back from the
-                        // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
-                        |_, _| Ok(()),
-                    )?;
-                } else {
-                    engine.publish_literal_rows_with(
-                        &bottom_table,
-                        bottom_rows.as_ref().expect("legacy rows"),
-                        &bottom_cells,
-                        range_seq,
-                        // Nothing to keep in step: rows are read back from the
-                        // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
-                        |_, _| Ok(()),
-                    )?;
-                }
-                // The rows are readable now (`AppendInBlock`), so the record may
-                // carry this transaction's ts (`BlockVersion::Append(commit_ts, …)`).
-                engine.settle_append_at(&bottom_table, append_record, ts);
-                Ok(())
+                        new_segment,
+                        base,
+                        bottom_row_count,
+                        ts,
+                        bottom_values,
+                        bottom_rows,
+                        bottom_cells,
+                        range,
+                        append_record,
+                    )
+                    .await
             })
         })
         .await?;
@@ -1178,45 +1480,36 @@ impl Engine {
         // Give the allocator's per-batch scratch back to the OS. Trimming on
         // every batch walks the whole heap; once every few batches is enough
         // to keep RSS flat and avoids adding milliseconds to each commit.
-        self.batches_since_trim
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self
-            .batches_since_trim
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= 8
-        {
-            self.batches_since_trim
-                .store(0, std::sync::atomic::Ordering::Relaxed);
-            storage::trim_allocator();
-        }
-        if std::env::var_os("INFINITY_PROFILE_INSERT").is_some() {
-            eprintln!(
-                "[INS] rows={row_count} gate={:?} commit={:?} bottom={:?}",
-                gate_waited,
-                committed,
-                bottom_started.elapsed()
-            );
-        }
-        // Only a table with no index declaration checks the quota here.
-        // An indexed table already checks inside `update_text_indexes_batch`;
-        // checking again after every insert would fire a second dump per batch,
-        // which changes the number of chunks a mem-index dump produces - the
-        // restart suite pins that count. The one-batch overshoot this leaves in
-        // the append buffer is bounded, and the next write to the table closes
-        // it.
-        if !self.has_index_declaration(&table) {
-            self.enforce_quota_after_append(&table);
-        }
+        self.finish_insert_bookkeeping(
+            &table,
+            row_count,
+            gate_waited,
+            committed,
+            bottom_started.elapsed(),
+        );
+        self.finish_insert_statement(&table, ts, batch, visible, durability)
+            .await?;
+        Ok(QueryResult::Inserted { count: row_count })
+    }
+
+    async fn finish_insert_statement(
+        &self,
+        table: &str,
+        ts: u64,
+        batch: tokio::sync::MutexGuard<'_, ()>,
+        visible: BottomGuard<'_>,
+        durability: Result<()>,
+    ) -> Result<()> {
         // §9.2's row bound, not §9.5's byte watermarks: a spann mem index is the
         // query's candidate list, so one import can put a million rows into
         // every KNN query's rerank pool. This dump is a transaction of its own,
         // which is why it runs here - after the commit, with no bottom gate held
         // - and not inside the bottom half where the other index hooks fire.
-        self.dump_spann_over_capacity(&table).await;
+        self.dump_spann_over_capacity(table).await;
         // The append buffer is the writer's only copy of the rows since the last
         // checkpoint, and the reference bounds it with a timer - which a bulk
         // import outruns. Seal it here when it passes its budget.
-        self.seal_pending_over_budget(&table).await;
+        self.seal_pending_over_budget(table).await;
         // A following point delete must be able to read this insert. Let
         // earlier commits finish without holding the table's publication gate.
         drop(batch);
@@ -1232,7 +1525,123 @@ impl Engine {
             return Err(Error::Txn("injected post-publication failure".into()));
         }
         durability?;
-        Ok(QueryResult::Inserted { count: row_count })
+        Ok(())
+    }
+
+    async fn maybe_prepare_text_terms(
+        &self,
+        table: &str,
+        cells: &Arc<Vec<Vec<String>>>,
+        row_count: usize,
+    ) -> Option<PreparedText> {
+        if row_count <= Self::TEXT_BATCH_ROWS {
+            self.prepare_text_terms(table, cells).await
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_insert_bottom(
+        &self,
+        table: &str,
+        new_segment: bool,
+        base: usize,
+        row_count: usize,
+        ts: u64,
+        values: Option<Arc<Vec<Vec<Value>>>>,
+        rows: Option<Arc<Vec<Vec<Literal>>>>,
+        cells: Arc<Vec<Vec<String>>>,
+        range: RowRange,
+        append_record: usize,
+    ) -> Result<()> {
+        let range_seq = |k: usize| range.seq_at(k);
+        if new_segment {
+            // An import seals the segment it writes, so it also has an
+            // extent (and, with it, the sealed-segment prefilter).
+            let segment = (base >> 32) as u32;
+            self.note_import_ts(table, segment, ts);
+            self.note_import_rows(
+                table,
+                segment,
+                (base as u64 & 0xffff_ffff) + row_count as u64,
+            );
+        }
+        self.bump_writes(table);
+        self.note_live_rows(table, row_count as isize);
+        // No row key for the multi-value/tensor tables either: their WAL
+        // frame is decoded back into row text by `block::to_data_block`
+        // (tensor and sparse columns render their text form), so the block
+        // is the only copy, as in the reference.
+        // `AppendInBlock`: this batch's rows go into the block's buffer -
+        // they are the batch's only copy, there is no `row:` key to read
+        // them back from.
+        // The decoded-row cache rides on this publish: convert directly
+        // from `Literal` + rendered cells without encoding/re-parsing.
+        if let Some(values) = values {
+            self.publish_values_with(
+                table,
+                &values,
+                range_seq,
+                // Nothing to keep in step: rows are read back from the
+                // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                |_, _| Ok(()),
+            )?;
+        } else {
+            self.publish_literal_rows_with(
+                table,
+                rows.as_ref().expect("legacy rows"),
+                &cells,
+                range_seq,
+                // Nothing to keep in step: rows are read back from the
+                // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                |_, _| Ok(()),
+            )?;
+        }
+        // The rows are readable now (`AppendInBlock`), so the record may
+        // carry this transaction's ts (`BlockVersion::Append(commit_ts, …)`).
+        self.settle_append_at(table, append_record, ts);
+        Ok(())
+    }
+
+    fn finish_insert_bookkeeping(
+        &self,
+        table: &str,
+        row_count: usize,
+        gate_waited: std::time::Duration,
+        committed: std::time::Duration,
+        bottom_elapsed: std::time::Duration,
+    ) {
+        // Give the allocator's per-batch scratch back to the OS. Trimming on
+        // every batch walks the whole heap; once every few batches is enough
+        // to keep RSS flat and avoids adding milliseconds to each commit.
+        self.batches_since_trim
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .batches_since_trim
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 8
+        {
+            self.batches_since_trim
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            storage::trim_allocator();
+        }
+        if std::env::var_os("INFINITY_PROFILE_INSERT").is_some() {
+            eprintln!(
+                "[INS] rows={row_count} gate={:?} commit={:?} bottom={:?}",
+                gate_waited, committed, bottom_elapsed
+            );
+        }
+        // Only a table with no index declaration checks the quota here.
+        // An indexed table already checks inside `update_text_indexes_batch`;
+        // checking again after every insert would fire a second dump per batch,
+        // which changes the number of chunks a mem-index dump produces - the
+        // restart suite pins that count. The one-batch overshoot this leaves in
+        // the append buffer is bounded, and the next write to the table closes
+        // it.
+        if !self.has_index_declaration(table) {
+            self.enforce_quota_after_append(table);
+        }
     }
 
     /// Validates a delete set against the transaction's begin timestamp, then
@@ -1318,50 +1727,10 @@ impl Engine {
         meta: &catalog::TableMeta,
     ) -> Result<PreparedInsert> {
         let schema = meta.columns.clone();
-        // An explicit column list must name existing columns; the C++
-        // engine reports this as a syntax error.
-        if let Some(cols) = columns {
-            for c in cols {
-                if !schema.iter().any(|s| s == c) {
-                    return Err(Error::Invalid(format!(
-                        "syntax: column '{c}' does not exist in table '{table}'"
-                    )));
-                }
-            }
-        }
+        validate_insert_columns(table, columns, &schema)?;
         let mut rows = align_insert_rows(&schema, &meta.defaults, columns, &rows);
-        // An integer column truncates a fractional value, as the
-        // reference's implicit cast does (`-6.3` -> `-6`).
-        for row in rows.iter_mut() {
-            for (i, cell) in row.iter_mut().enumerate() {
-                let int_col = meta
-                    .types
-                    .get(i)
-                    .map(|t| {
-                        let t = t.trim().to_ascii_uppercase();
-                        t.starts_with("INT")
-                            || t.starts_with("TINYINT")
-                            || t.starts_with("SMALLINT")
-                            || t.starts_with("BIGINT")
-                    })
-                    .unwrap_or(false);
-                if !int_col {
-                    continue;
-                }
-                if let Literal::Float(f) = cell {
-                    *cell = Literal::Int(*f as i64);
-                }
-            }
-        }
-        // enforce NOT NULL
-        for row in &rows {
-            if let Some(i) = crate::engine::state::null_in_not_null(row, &meta.not_nulls) {
-                return Err(Error::Invalid(format!(
-                    "null value in NOT NULL column '{}'",
-                    schema.get(i).cloned().unwrap_or_default()
-                )));
-            }
-        }
+        truncate_integer_literals(&mut rows, &meta.types);
+        validate_insert_not_nulls(&rows, &schema, &meta.not_nulls)?;
         if rows.is_empty() {
             return Ok(PreparedInsert {
                 row_count: 0,
@@ -1380,41 +1749,8 @@ impl Engine {
             .iter()
             .map(|t| crate::blocks::embedding_shape(t).is_some())
             .collect();
-        // Render each cell's display text **once** for the whole batch. It used
-        // to be rendered three times - for the check below, for the append/WAL
-        // text and again for the index hooks - and on a table with a 2048-dim
-        // vector that is three passes over 4096 floats per row (the profile put
-        // 40% of an insert in the first of them alone). Embedding columns keep
-        // an empty placeholder: their values are validated/encoded from the
-        // `Literal` bytes directly and indexed from `IndexRows`.
-        let cells: Vec<Vec<String>> = rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .enumerate()
-                    .map(|(i, cell)| {
-                        if embedding_columns.get(i).copied().unwrap_or(false) {
-                            String::new()
-                        } else {
-                            cell.to_slt_string()
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        // tensor-like values must match the declared dimension, and
-        // sparse values must be in range
-        for (r, row) in rows.iter().enumerate() {
-            for (i, lit) in row.iter().enumerate() {
-                if let Some(t) = types.get(i) {
-                    if embedding_columns.get(i).copied().unwrap_or(false) {
-                        validate_insert_embedding_literal(t, lit)?;
-                    } else if let Some(cell) = cells.get(r).and_then(|row| row.get(i)) {
-                        validate_insert_value(t, cell.trim())?;
-                    }
-                }
-            }
-        }
+        let cells = render_insert_cells(&rows, &embedding_columns);
+        validate_insert_cells(&rows, &cells, &types, &embedding_columns)?;
         // Canonicalize rows once for the declaration-covered column set, before
         // the commit: the typed WAL and the append buffer must see the same
         // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
@@ -2002,12 +2338,7 @@ impl Engine {
         // A functional / expression index names no real column and can read
         // any column, so the table opts out.
         let indexes = self.storage.catalog.indexes_of_table(table).ok()?;
-        let column_names: std::collections::HashSet<&str> =
-            schema.iter().map(String::as_str).collect();
-        if indexes
-            .iter()
-            .any(|im| !column_names.contains(im.column.as_str()))
-        {
+        if has_functional_index(schema, &indexes) {
             return None;
         }
         let mut plan = Vec::with_capacity(changed.len());
@@ -2016,24 +2347,11 @@ impl Engine {
             let declared = types.get(pos)?;
             let column_type = crate::blocks::column_type_of(declared)?;
             crate::blocks::layout_of(declared, column_type)?;
-            if crate::blocks::embedding_shape(declared).is_some()
-                || crate::blocks::outline_kind(declared) != crate::blocks::OutlineKind::None
-            {
+            if is_unpatchable_column(declared) {
                 return None;
             }
-            let up = declared.trim().to_ascii_uppercase();
-            let base_low = up.starts_with("BOOL") || up.starts_with("JSON");
-            for im in indexes.iter().filter(|im| im.column == *column) {
-                if !is_secondary_kind(&im.index_type) {
-                    return None;
-                }
-                let low = base_low
-                    || im.options.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case("cardinality") && v.eq_ignore_ascii_case("low")
-                    });
-                if !low {
-                    return None;
-                }
+            if !column_indexes_are_low(column, declared, &indexes) {
+                return None;
             }
             let column_id = meta.ids.get(pos).copied().unwrap_or(pos as u64);
             plan.push((pos, column_id));
@@ -3220,50 +3538,8 @@ impl Engine {
         self.update_sparse_indexes_batch(table, rows, schema);
         let by_id = self.index_column_map(table);
         let mut indexes = self.cached_text_indexes(table);
-        // A writer must not depend on a reader having built the index. The
-        // reference's write path only needs the column's mem indexer, which it
-        // creates itself; here the documents go into the **cached** index, so a
-        // column whose index is not cached yet - a build still in flight, a cache
-        // a compaction dropped, a table entry that has not loaded it - was
-        // skipped in silence and its postings existed nowhere. A rebuild recovers
-        // them only from the blocks, and a `COPY` writes those when its statement
-        // commits, so the rows of the import that hit the window are exactly the
-        // ones a following build cannot see. Build the index here instead: the
-        // read is the one the first query would have done, at most once per
-        // column, and only while the cache has no entry for it.
-        if indexes.len() < by_id.len() {
-            for column in self.fulltext_columns(table) {
-                if schema.iter().all(|c| c != &column) {
-                    continue;
-                }
-                let tokenizer = self.index_tokenizer(table, &column);
-                // One handle **per index id**, not one shared by every id on
-                // the column: each record owns its own `SharedTextIndex`
-                // (`text_index_build` keys the cache by id), so pairing one
-                // handle with two ids made the publish loop run the same
-                // documents into the same index twice - and the second pass
-                // deleted rows the first had just written.
-                let pending: Vec<u64> = self
-                    .index_ids_on_column_of_kind(table, &column, &["FULLTEXT"])
-                    .into_iter()
-                    .filter(|id| !indexes.iter().any(|(has, _, _)| has == id))
-                    .collect();
-                for id in pending {
-                    // The build runs here, with **no bottom gate held**: the
-                    // caller is `apply_index_batch`, which a write runs after its
-                    // bottom half released the gate. That is what keeps this from
-                    // waiting on a checkpoint's seal while the checkpoint waits
-                    // for that gate.
-                    let Ok((shared, _)) = self
-                        .text_index_with_tokenizer_of_id(table, id, &column, tokenizer.clone())
-                        .await
-                    else {
-                        continue;
-                    };
-                    indexes.push((id, column.clone(), shared));
-                }
-            }
-        }
+        self.ensure_text_indexes_for_batch(table, schema, &mut indexes, by_id.len())
+            .await;
         // A build that went first (the table's builder gate serialises them)
         // already read every committed row, so an index that now holds this
         // batch's **last** row must not take the batch again - every posting
@@ -3295,76 +3571,14 @@ impl Engine {
         // `Vec`, so nothing is tokenised twice and no `&mut` is shared.
         let parallel = indexes.len() > 1 && self.engine_handle().is_some();
         if parallel {
-            let owned: std::sync::Arc<Vec<(usize, Vec<String>)>> = std::sync::Arc::new(
-                rows.iter()
-                    .map(|(seq, cells)| (*seq, cells.to_vec()))
-                    .collect(),
-            );
-            // Split the pre-computed columns into one owned map per index.
-            let mut prepared_by_index: std::collections::HashMap<u64, PreparedText> =
-                std::collections::HashMap::new();
-            if let Some(prepared) = prepared.as_deref_mut() {
-                for (index_id, column, _) in &indexes {
-                    if let Some(terms) = prepared.take_column(column, *index_id) {
-                        prepared_by_index.insert(*index_id, terms);
-                    }
-                }
-            }
-            let mut tasks = Vec::with_capacity(indexes.len());
-            // `spawn_task` runs on the runtime and does **not** inherit the
-            // task-local session, and `active_session()` treats "inside a task
-            // with no binding" as "belongs to no session" rather than falling
-            // back to the pool thread's. A bare name would then resolve against
-            // `current_db` instead of the writer's own database, so qualify it
-            // here, where the session is still visible.
-            let qualified = self.table_key(table);
-            for (index_id, column, shared) in indexes {
-                let owned = std::sync::Arc::clone(&owned);
-                let column = column.clone();
-                let schema = schema.to_vec();
-                let table = qualified.clone();
-                let engine = self.engine_handle().expect("checked above");
-                let prepared = prepared_by_index.remove(&index_id);
-                tasks.push(crate::scheduler::scheduler().spawn_task(async move {
-                    let rows: Vec<(usize, &[String])> = owned
-                        .iter()
-                        .map(|(seq, cells)| (*seq, cells.as_slice()))
-                        .collect();
-                    engine
-                        .update_one_text_index(TextIndexJob {
-                            table: &table,
-                            index_id,
-                            column: &column,
-                            shared,
-                            schema: &schema,
-                            rows: &rows,
-                            prepared: prepared.as_ref(),
-                        })
-                        .await;
-                }));
-            }
-            // Every task is awaited before a panic leaves this function: the
-            // caller's unwind (`ImportStaging::drop` during an import) runs
-            // rollback, which does not wait for a detached publish. Resuming as
-            // soon as one task fails would let the rest keep writing postings
-            // for rows the statement never committed.
-            let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
-            for task in tasks {
-                // A panicking publish must not be swallowed: the serial path
-                // unwinds into the insert, so the parallel one has to as well,
-                // or the insert reports success with an index missing part of
-                // the batch. Only the first panic is kept - the others come from
-                // the same failure. A cancelled task means the scheduler is
-                // shutting this work down and is not a failure of the insert.
-                if let Err(err) = task.await {
-                    if err.is_panic() && panic.is_none() {
-                        panic = Some(err.into_panic());
-                    }
-                }
-            }
-            if let Some(payload) = panic {
-                std::panic::resume_unwind(payload);
-            }
+            self.update_text_indexes_parallel(
+                table,
+                schema,
+                rows,
+                indexes,
+                prepared.as_deref_mut(),
+            )
+            .await;
             return;
         }
         for (index_id, column, shared) in indexes {
@@ -3381,6 +3595,140 @@ impl Engine {
                 prepared: owned_prepared.as_ref(),
             })
             .await;
+        }
+    }
+
+    async fn ensure_text_indexes_for_batch(
+        &self,
+        table: &str,
+        schema: &[String],
+        indexes: &mut Vec<(u64, String, SharedTextIndex)>,
+        expected_indexes: usize,
+    ) {
+        // A writer must not depend on a reader having built the index. The
+        // reference's write path only needs the column's mem indexer, which it
+        // creates itself; here the documents go into the **cached** index, so a
+        // column whose index is not cached yet - a build still in flight, a cache
+        // a compaction dropped, a table entry that has not loaded it - was
+        // skipped in silence and its postings existed nowhere. A rebuild recovers
+        // them only from the blocks, and a `COPY` writes those when its statement
+        // commits, so the rows of the import that hit the window are exactly the
+        // ones a following build cannot see. Build the index here instead: the
+        // read is the one the first query would have done, at most once per
+        // column, and only while the cache has no entry for it.
+        if indexes.len() >= expected_indexes {
+            return;
+        }
+        for column in self.fulltext_columns(table) {
+            if schema.iter().all(|c| c != &column) {
+                continue;
+            }
+            let tokenizer = self.index_tokenizer(table, &column);
+            // One handle **per index id**, not one shared by every id on
+            // the column: each record owns its own `SharedTextIndex`
+            // (`text_index_build` keys the cache by id), so pairing one
+            // handle with two ids made the publish loop run the same
+            // documents into the same index twice - and the second pass
+            // deleted rows the first had just written.
+            let pending: Vec<u64> = self
+                .index_ids_on_column_of_kind(table, &column, &["FULLTEXT"])
+                .into_iter()
+                .filter(|id| !indexes.iter().any(|(has, _, _)| has == id))
+                .collect();
+            for id in pending {
+                // The build runs here, with **no bottom gate held**: the
+                // caller is `apply_index_batch`, which a write runs after its
+                // bottom half released the gate. That is what keeps this from
+                // waiting on a checkpoint's seal while the checkpoint waits
+                // for that gate.
+                let Ok((shared, _)) = self
+                    .text_index_with_tokenizer_of_id(table, id, &column, tokenizer.clone())
+                    .await
+                else {
+                    continue;
+                };
+                indexes.push((id, column.clone(), shared));
+            }
+        }
+    }
+
+    async fn update_text_indexes_parallel(
+        &self,
+        table: &str,
+        schema: &[String],
+        rows: &[(usize, &[String])],
+        indexes: Vec<(u64, String, SharedTextIndex)>,
+        mut prepared: Option<&mut PreparedText>,
+    ) {
+        let owned: std::sync::Arc<Vec<(usize, Vec<String>)>> = std::sync::Arc::new(
+            rows.iter()
+                .map(|(seq, cells)| (*seq, cells.to_vec()))
+                .collect(),
+        );
+        // Split the pre-computed columns into one owned map per index.
+        let mut prepared_by_index: std::collections::HashMap<u64, PreparedText> =
+            std::collections::HashMap::new();
+        if let Some(prepared) = prepared.as_deref_mut() {
+            for (index_id, column, _) in &indexes {
+                if let Some(terms) = prepared.take_column(column, *index_id) {
+                    prepared_by_index.insert(*index_id, terms);
+                }
+            }
+        }
+        let mut tasks = Vec::with_capacity(indexes.len());
+        // `spawn_task` runs on the runtime and does **not** inherit the
+        // task-local session, and `active_session()` treats "inside a task
+        // with no binding" as "belongs to no session" rather than falling
+        // back to the pool thread's. A bare name would then resolve against
+        // `current_db` instead of the writer's own database, so qualify it
+        // here, where the session is still visible.
+        let qualified = self.table_key(table);
+        for (index_id, column, shared) in indexes {
+            let owned = std::sync::Arc::clone(&owned);
+            let column = column.clone();
+            let schema = schema.to_vec();
+            let table = qualified.clone();
+            let engine = self.engine_handle().expect("checked above");
+            let prepared = prepared_by_index.remove(&index_id);
+            tasks.push(crate::scheduler::scheduler().spawn_task(async move {
+                let rows: Vec<(usize, &[String])> = owned
+                    .iter()
+                    .map(|(seq, cells)| (*seq, cells.as_slice()))
+                    .collect();
+                engine
+                    .update_one_text_index(TextIndexJob {
+                        table: &table,
+                        index_id,
+                        column: &column,
+                        shared,
+                        schema: &schema,
+                        rows: &rows,
+                        prepared: prepared.as_ref(),
+                    })
+                    .await;
+            }));
+        }
+        // Every task is awaited before a panic leaves this function: the
+        // caller's unwind (`ImportStaging::drop` during an import) runs
+        // rollback, which does not wait for a detached publish. Resuming as
+        // soon as one task fails would let the rest keep writing postings
+        // for rows the statement never committed.
+        let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for task in tasks {
+            // A panicking publish must not be swallowed: the serial path
+            // unwinds into the insert, so the parallel one has to as well,
+            // or the insert reports success with an index missing part of
+            // the batch. Only the first panic is kept - the others come from
+            // the same failure. A cancelled task means the scheduler is
+            // shutting this work down and is not a failure of the insert.
+            if let Err(err) = task.await {
+                if err.is_panic() && panic.is_none() {
+                    panic = Some(err.into_panic());
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -3455,51 +3803,10 @@ impl Engine {
                 // The leftover analysis is pure CPU over up to `TEXT_BATCH_ROWS`
                 // documents, so it runs as one blocking job instead of holding
                 // an async worker (`AGENTS.md` §7.10).
-                let mut slots: Vec<Option<PreparedDoc>> = Vec::with_capacity(run.len());
-                let mut to_analyse: Vec<(usize, u64, String)> = Vec::new();
-                for (seq, cells) in run {
-                    // Terms tokenised before the table's gate was taken.
-                    if let Some(pre) = prepared.as_mut() {
-                        if let Some((terms, cost)) = pre.take(index_id, &column, *seq) {
-                            slots.push(Some(PreparedDoc {
-                                seq: *seq as u64,
-                                terms,
-                                cost,
-                            }));
-                            continue;
-                        }
-                    }
-                    match cells.get(ci) {
-                        Some(text) => {
-                            to_analyse.push((slots.len(), *seq as u64, text.clone()));
-                            slots.push(None);
-                        }
-                        None => slots.push(None),
-                    }
-                }
-                if !to_analyse.is_empty() {
-                    let tokenizer = tokenizer.clone();
-                    // `prepare_doc` is a pure-CPU leaf over the collected
-                    // (slot, seq, text) triples; no session or `read_ts`.
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "pure-CPU tokeniser batch: reads only the collected texts, so it needs no session or read_ts"
-                    )]
-                    let handle = tokio::task::spawn_blocking(move || {
-                        to_analyse
-                            .into_iter()
-                            .map(|(slot, seq, text)| (slot, prepare_doc(seq, &text, &tokenizer)))
-                            .collect::<Vec<_>>()
-                    });
-                    let analyzed = handle
-                        .await
-                        .expect("text analysis must not fail the publish");
-                    for (slot, doc) in analyzed {
-                        if let Some(cell) = slots.get_mut(slot) {
-                            *cell = Some(doc);
-                        }
-                    }
-                }
+                let (mut slots, to_analyse) =
+                    prepare_text_slots(run, ci, index_id, &column, &mut prepared);
+                self.analyze_text_slots(&tokenizer, to_analyse, &mut slots)
+                    .await;
                 let prepared: Vec<PreparedDoc> = slots.into_iter().flatten().collect();
                 if prepared.is_empty() {
                     // No text in this segment run: skip **this** run, not the
@@ -3509,91 +3816,139 @@ impl Engine {
                     // its rows.
                     continue;
                 }
-                // Phase 2, one lock acquisition for the run.
-                let capacity = self.memindex_capacity();
-                let mut index = shared.write().await;
-                if index.unsealed_segment().is_some_and(|held| held != segment) {
-                    // Crossed into the next `ROW_ID` segment: seal the old
-                    // rows in place. This happens once per 2^32 rows, so the
-                    // lock-held write costs nothing measurable.
-                    //
-                    // This is the one seal that writes with the index lock
-                    // held, so it must not take the directory's write gate -
-                    // that would invert the `gate -> index` order every other
-                    // writer uses (`crate::engine::text_index::dir_gate`). The
-                    // chunk it writes is named after its own tail's first row
-                    // id, and no concurrent merge or rebuild reaches that tail
-                    // before this seal: both hold the gate and only see the
-                    // tail once it is sealed.
-                    index.seal().await;
-                }
-                for doc in &prepared {
-                    index_delete_row(&mut index, doc.seq);
-                }
-                // `index_rows_prepared` takes the shared handle and locks
-                // per document: the spill it may run awaits its encode
-                // fan-out, so no guard of ours may be held across it.
-                drop(index);
-                index_rows_prepared(&shared, &prepared).await;
-                let mut index = shared.write().await;
-                // The rows are in the tail: the barrier can lift before the
-                // seal below, which is this writer's own and covers exactly
-                // the rows it just published. (Through the same guard - the
-                // ticket's `Drop` would re-enter the lock.)
-                index.finish_publish(first_row);
-                let seal = index.should_seal(capacity);
-                if crate::engine::ft_trace_enabled("FT seal-check") {
-                    common::log_info!(
-                        "[FT] seal-check source=insert_capacity table={table} idx={index_id} prepared={} total_docs={} capacity={capacity} seal={seal}",
-                        prepared.len(),
-                        index.total_docs()
-                    );
-                }
-                drop(index);
-                // The chunk above may already have been sealed inside the
-                // index, but the rows are unsealed from this loop's point of
-                // view until a dump publishes their chunk; recording them
-                // here is what lets the periodic loop find the table. A seal
-                // that just happened only makes the mark conservative.
-                self.note_unsealed(table, index_id, prepared.len() as u64);
-                if seal {
-                    // The segment is written with the lock released: the
-                    // tail moves to `TextIndex::inflight`, where queries keep
-                    // reading it, so nobody waits for the fsync.
-                    //
-                    // The chunk is only reachable through its catalog record,
-                    // so the file and the record are published together under
-                    // the directory's write gate: a build that loaded the
-                    // chunk list between the two would not see the chunk,
-                    // re-index its rows and write the same
-                    // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
-                    //
-                    // **Non-blocking.** The gate is also held by a full-column
-                    // rebuild (a `MATCH` on an uncached index holds it for the
-                    // whole re-index) and by an optimize merge, which is O(the
-                    // chunk set). Waiting here put an ordinary INSERT behind
-                    // one of those for a whole statement - measured: three
-                    // writers idle 466 s while the readers and the checkpoint
-                    // kept working, every thread computing, so it looked like a
-                    // deadlock and was not. A skipped seal is harmless: the
-                    // tail stays in memory, readers merge it, and the next
-                    // write or checkpoint seals the same rows.
-                    if let Some(serial) = Self::try_text_dir_gate(&shared).await {
-                        let _ = crate::engine::state::seal_text_index_gated(&shared).await;
-                        // Only this index's own chunks. The recorder is reached
-                        // under this index's gate, but a column-wide record
-                        // would drain a sibling index's `unrecorded` queue too:
-                        // that catalog write would then run under the wrong
-                        // gate, and the sibling could release its gate and be
-                        // rebuilt from a catalog missing a finished chunk.
-                        self.record_sealed_text_chunks_of_at(table, index_id, None)
-                            .await;
-                        drop(serial);
-                    }
-                }
-                drop(ticket);
+                self.publish_text_run(
+                    table, index_id, &shared, ticket, first_row, segment, &prepared,
+                )
+                .await;
             }
         }
+    }
+
+    async fn analyze_text_slots(
+        &self,
+        tokenizer: &TextTokenizer,
+        to_analyse: Vec<(usize, u64, String)>,
+        slots: &mut [Option<PreparedDoc>],
+    ) {
+        if to_analyse.is_empty() {
+            return;
+        }
+        let tokenizer = tokenizer.clone();
+        // `prepare_doc` is a pure-CPU leaf over the collected (slot, seq, text)
+        // triples; no session or `read_ts`.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "pure-CPU tokeniser batch: reads only the collected texts, so it needs no session or read_ts"
+        )]
+        let handle = tokio::task::spawn_blocking(move || {
+            to_analyse
+                .into_iter()
+                .map(|(slot, seq, text)| (slot, prepare_doc(seq, &text, &tokenizer)))
+                .collect::<Vec<_>>()
+        });
+        let analyzed = handle
+            .await
+            .expect("text analysis must not fail the publish");
+        for (slot, doc) in analyzed {
+            if let Some(cell) = slots.get_mut(slot) {
+                *cell = Some(doc);
+            }
+        }
+    }
+
+    async fn publish_text_run(
+        &self,
+        table: &str,
+        index_id: u64,
+        shared: &SharedTextIndex,
+        ticket: PublishTicket,
+        first_row: u64,
+        segment: u64,
+        prepared: &[PreparedDoc],
+    ) {
+        // Phase 2, one lock acquisition for the run.
+        let capacity = self.memindex_capacity();
+        let mut index = shared.write().await;
+        if index.unsealed_segment().is_some_and(|held| held != segment) {
+            // Crossed into the next `ROW_ID` segment: seal the old
+            // rows in place. This happens once per 2^32 rows, so the
+            // lock-held write costs nothing measurable.
+            //
+            // This is the one seal that writes with the index lock
+            // held, so it must not take the directory's write gate -
+            // that would invert the `gate -> index` order every other
+            // writer uses (`crate::engine::text_index::dir_gate`). The
+            // chunk it writes is named after its own tail's first row
+            // id, and no concurrent merge or rebuild reaches that tail
+            // before this seal: both hold the gate and only see the
+            // tail once it is sealed.
+            index.seal().await;
+        }
+        for doc in prepared {
+            index_delete_row(&mut index, doc.seq);
+        }
+        // `index_rows_prepared` takes the shared handle and locks
+        // per document: the spill it may run awaits its encode
+        // fan-out, so no guard of ours may be held across it.
+        drop(index);
+        index_rows_prepared(shared, prepared).await;
+        let mut index = shared.write().await;
+        // The rows are in the tail: the barrier can lift before the
+        // seal below, which is this writer's own and covers exactly
+        // the rows it just published. (Through the same guard - the
+        // ticket's `Drop` would re-enter the lock.)
+        index.finish_publish(first_row);
+        let seal = index.should_seal(capacity);
+        if crate::engine::ft_trace_enabled("FT seal-check") {
+            common::log_info!(
+                "[FT] seal-check source=insert_capacity table={table} idx={index_id} prepared={} total_docs={} capacity={capacity} seal={seal}",
+                prepared.len(),
+                index.total_docs()
+            );
+        }
+        drop(index);
+        // The chunk above may already have been sealed inside the
+        // index, but the rows are unsealed from this loop's point of
+        // view until a dump publishes their chunk; recording them
+        // here is what lets the periodic loop find the table. A seal
+        // that just happened only makes the mark conservative.
+        self.note_unsealed(table, index_id, prepared.len() as u64);
+        if seal {
+            // The segment is written with the lock released: the
+            // tail moves to `TextIndex::inflight`, where queries keep
+            // reading it, so nobody waits for the fsync.
+            //
+            // The chunk is only reachable through its catalog record,
+            // so the file and the record are published together under
+            // the directory's write gate: a build that loaded the
+            // chunk list between the two would not see the chunk,
+            // re-index its rows and write the same
+            // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
+            //
+            // **Non-blocking.** The gate is also held by a full-column
+            // rebuild (a `MATCH` on an uncached index holds it for the
+            // whole re-index) and by an optimize merge, which is O(the
+            // chunk set). Waiting here put an ordinary INSERT behind
+            // one of those for a whole statement - measured: three
+            // writers idle 466 s while the readers and the checkpoint
+            // kept working, every thread computing, so it looked like a
+            // deadlock and was not. A skipped seal is harmless: the
+            // tail stays in memory, readers merge it, and the next
+            // write or checkpoint seals the same rows.
+            if let Some(serial) = Self::try_text_dir_gate(shared).await {
+                let _ = crate::engine::state::seal_text_index_gated(shared).await;
+                // Only this index's own chunks. The recorder is reached
+                // under this index's gate, but a column-wide record
+                // would drain a sibling index's `unrecorded` queue too:
+                // that catalog write would then run under the wrong
+                // gate, and the sibling could release its gate and be
+                // rebuilt from a catalog missing a finished chunk.
+                self.record_sealed_text_chunks_of_at(table, index_id, None)
+                    .await;
+                drop(serial);
+            }
+        }
+        drop(ticket);
     }
 
     /// Records the comment given to `CREATE INDEX` (the SDK reads it back from
@@ -3693,45 +4048,21 @@ impl Engine {
         // a table of `INT`/`FLOAT`/`BIGINT` takes this path too; a column the
         // filter tracks but whose slot is not a scalar (`VARCHAR`, a date) would
         // have to go back through text, so the caller keeps the text path there.
-        let can_decode = types.iter().enumerate().all(|(col, ty)| {
-            !shape.tracks(col)
-                || crate::blocks::column_type_of(ty).is_some_and(|t| (1..=8).contains(&t) || t == 0)
-        });
-        if !can_decode {
+        if !columns_decode_slots(&types, &shape) {
             return Ok(Vec::new());
         }
         let mut written: Vec<usize> = Vec::new();
         for ((segment, block), count) in blocks {
-            let block_base = ((segment as usize) << 32) | (block as usize * capacity);
-            // The block must be both complete and entirely inside this run.
-            if count != capacity || block_base < base || block_base + capacity > base + take {
+            let Some((block_base, rows)) =
+                complete_block_rows(slots, base, done, take, capacity, segment, block, count)
+            else {
                 continue;
-            }
-            let first = block_base - base + done;
-            let rows: Vec<(usize, crate::blocks::RowCells<'static>)> = (0..capacity)
-                .filter_map(|slot| {
-                    let seq = block_base + slot;
-                    let slot_bytes = slots.get(first + slot)?.clone()?;
-                    Some((seq, crate::blocks::RowCells::Slots(slot_bytes)))
-                })
-                .collect();
-            if rows.len() != capacity {
-                // A record the reader could not produce: leave the block to the
-                // text path rather than write a hole.
-                continue;
-            }
+            };
             // The filter's bounds, from the slots: a fixed-width column's slot
             // decodes straight to the `Value` the filter compares, so nothing
             // goes back through text. Columns the filter ignores contribute
             // nothing, which is every column of a pure vector table.
-            let mut filter = crate::fast_rough_filter::Filters::new(&types);
-            if !filter.tracks_nothing() {
-                for (_, cells) in &rows {
-                    if let crate::blocks::RowCells::Slots(slot_bytes) = cells {
-                        filter.add_row(&decode_slot_values(&types, slot_bytes));
-                    }
-                }
-            }
+            let filter = staged_block_filter(&types, &rows);
             self.write_import_block(table, root, segment, block, rows)
                 .await?;
             self.record_staged_import_block(table, segment, block, capacity, filter);
@@ -3972,81 +4303,11 @@ impl Engine {
         // Startup has no installed engine handle. The chunk store can also own
         // persistent mappings. Keep its directory sync and the synchronous
         // catalog batch off the runtime worker.
-        let cleanup = move || {
-            let Some((db, id, _)) = engine.storage.catalog.table_record_cached(&table)? else {
-                return Ok(());
-            };
-            let dir = engine.blocks_root().join(format!("db_{db}/tbl_{id}"));
-            let manifests = engine
-                .dir
-                .join(format!("fulltext/manifests/db_{db}/tbl_{id}"));
-            let db = db.to_string();
-            let table_id = id.to_string();
-            let store = engine.storage.catalog.store();
-            let indexes = engine.storage.catalog.indexes_of_table(&table)?;
-            let chunk_store = storage::chunk_store::chunk_store();
-            let mut batch = Vec::from_iter(frontier);
-            let mut failed = None;
-            for segment in segments {
-                let segment_dir = dir.join(format!("seg_{segment}"));
-                let marker = catalog::layout::dropped_segment_key(&db, &table_id, segment);
-                if let Err(error) = chunk_store.remove_tree(&segment_dir) {
-                    // Keep any surviving version files out of reads and
-                    // recovery. Regular segment cleanup can retry the removal.
-                    batch.push((marker.into_bytes(), Some(b"0".to_vec())));
-                    failed.get_or_insert_with(|| Error::io(segment_dir, error));
-                } else {
-                    batch.push((marker.into_bytes(), None));
-                    let key = storage::catalog_format::catalog_segment_key(&db, &table_id, segment);
-                    batch.push((key.into_bytes(), None));
-                    for prefix in [
-                        storage::catalog_format::catalog_block_prefix(&db, &table_id, segment),
-                        format!("seg|{db}|{table_id}|{segment}|"),
-                        format!("blk|{db}|{table_id}|{segment}|"),
-                    ] {
-                        batch.extend(
-                            store
-                                .scan_prefix(prefix.as_bytes())?
-                                .into_iter()
-                                .map(|(key, _)| (key, None)),
-                        );
-                    }
-                }
-                for index in &indexes {
-                    let index_dir = format!("idx_{}/seg_{segment}", index.id);
-                    for path in [dir.join(&index_dir), manifests.join(&index_dir)] {
-                        if let Err(error) = chunk_store.remove_tree(&path) {
-                            failed.get_or_insert_with(|| Error::io(path, error));
-                        }
-                    }
-                    let index_id = index.id.to_string();
-                    let segment_key = storage::catalog_format::catalog_index_segment_key(
-                        &db, &table_id, &index_id, segment,
-                    );
-                    let chunk_prefix = storage::catalog_format::catalog_index_chunk_prefix(
-                        &db, &table_id, &index_id, segment,
-                    );
-                    batch.extend(
-                        store
-                            .scan_prefix(format!("{segment_key}|").as_bytes())?
-                            .into_iter()
-                            .map(|(key, _)| (key, None)),
-                    );
-                    batch.extend(
-                        store
-                            .scan_prefix(chunk_prefix.as_bytes())?
-                            .into_iter()
-                            .map(|(key, _)| (key, None)),
-                    );
-                    batch.push((segment_key.into_bytes(), None));
-                }
-            }
-            store.atomic_batch(&batch)?;
-            store.flush()?;
-            engine.drop_block_maps(id);
-            failed.map_or(Ok(()), Err)
-        };
-        crate::scheduler::scheduler().spawn_blocking(cleanup).await
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                remove_import_segments_cleanup(&engine, &table, &segments, frontier)
+            })
+            .await
     }
 
     /// Commits the extents named by COPY. Its columns are already staged, so
