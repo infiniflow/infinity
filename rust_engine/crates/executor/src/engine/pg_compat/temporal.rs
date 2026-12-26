@@ -211,32 +211,47 @@ fn zone_offset(text: &str) -> Option<i64> {
 
 fn format(data_type: Type, value: i64) -> Option<String> {
     match data_type {
-        Type::Date if value == i64::from(i32::MIN) => Some("-infinity".into()),
-        Type::Date if value == i64::from(i32::MAX) => Some("infinity".into()),
-        Type::Date if valid_finite(data_type, value) => {
-            let (date, suffix) = format_date(value)?;
-            Some(date + suffix)
-        }
+        Type::Date => format_date_value(value),
         Type::Time => (0..=MICROS_PER_DAY)
             .contains(&value)
             .then(|| format_clock(value)),
-        Type::Timestamp | Type::TimestampTz => match value {
-            i64::MIN => Some("-infinity".into()),
-            i64::MAX => Some("infinity".into()),
-            _ if valid_finite(data_type, value) => {
-                let (date, suffix) = format_date(value.div_euclid(MICROS_PER_DAY))?;
-                let time = format_clock(value.rem_euclid(MICROS_PER_DAY));
-                let zone = if data_type == Type::TimestampTz {
-                    "+00"
-                } else {
-                    ""
-                };
-                Some(format!("{date} {time}{zone}{suffix}"))
-            }
-            _ => None,
-        },
+        Type::Timestamp | Type::TimestampTz => format_timestamp(data_type, value),
         _ => None,
     }
+}
+
+fn format_date_value(value: i64) -> Option<String> {
+    if value == i64::from(i32::MIN) {
+        return Some("-infinity".into());
+    }
+    if value == i64::from(i32::MAX) {
+        return Some("infinity".into());
+    }
+    if !valid_finite(Type::Date, value) {
+        return None;
+    }
+    let (date, suffix) = format_date(value)?;
+    Some(date + suffix)
+}
+
+fn format_timestamp(data_type: Type, value: i64) -> Option<String> {
+    if value == i64::MIN {
+        return Some("-infinity".into());
+    }
+    if value == i64::MAX {
+        return Some("infinity".into());
+    }
+    if !valid_finite(data_type, value) {
+        return None;
+    }
+    let (date, suffix) = format_date(value.div_euclid(MICROS_PER_DAY))?;
+    let time = format_clock(value.rem_euclid(MICROS_PER_DAY));
+    let zone = if data_type == Type::TimestampTz {
+        "+00"
+    } else {
+        ""
+    };
+    Some(format!("{date} {time}{zone}{suffix}"))
 }
 
 fn format_date(days: i64) -> Option<(String, &'static str)> {

@@ -172,67 +172,107 @@ impl Engine {
         let system = super::locator::references_system_columns(statement);
         match statement {
             ast::Statement::Query(query) => {
-                let ast::SetExpr::Select(select) = query.body.as_ref() else {
-                    return Err(Error::NotSupport(
-                        "PostgreSQL set operation description".into(),
-                    ));
-                };
-                if query.with.is_some() || select.into.is_some() {
-                    return Err(Error::NotSupport(
-                        "PostgreSQL WITH or SELECT INTO description".into(),
-                    ));
-                }
-                match select.from.as_slice() {
-                    [] => Ok(Vec::new()),
-                    [input] => {
-                        let (name, alias) = table_factor(&input.relation)?;
-                        let first = self
-                            .postgres_table(&database, name, alias, connection, system)
-                            .await?;
-                        let mut relations = vec![first];
-                        for join in &input.joins {
-                            let (_, left_outer) = join_on(join)?;
-                            let (name, alias) = table_factor(&join.relation)?;
-                            let mut relation = self
-                                .postgres_table(&database, name, alias, connection, system)
-                                .await?;
-                            if left_outer {
-                                for column in &mut relation.columns {
-                                    column.nullable = true;
-                                }
-                            }
-                            if relations
-                                .iter()
-                                .any(|existing| existing.name == relation.name)
-                            {
-                                return Err(Error::Invalid(format!(
-                                    "duplicate relation name {}",
-                                    relation.name.join(".")
-                                )));
-                            }
-                            relations.push(relation);
-                        }
-                        if relations.len() > 1
-                            && relations
-                                .iter()
-                                .any(|relation| CatalogRelation::from_binding(relation).is_none())
-                        {
-                            return Err(Error::NotSupport(
-                                "PostgreSQL joins involving native tables".into(),
-                            ));
-                        }
-                        Ok(relations)
-                    }
-                    _ => Err(Error::NotSupport("PostgreSQL join description".into())),
-                }
+                self.postgres_query_relations(query, &database, connection, system)
+                    .await
             }
-            _ => match super::write::write_target(statement)? {
-                Some((name, alias)) => Ok(vec![
-                    self.postgres_table(&database, name, alias, connection, system)
-                        .await?,
-                ]),
-                None => Ok(Vec::new()),
-            },
+            _ => {
+                self.postgres_write_relations(statement, &database, connection, system)
+                    .await
+            }
+        }
+    }
+
+    async fn postgres_query_relations(
+        self: &Arc<Self>,
+        query: &ast::Query,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Vec<Relation>> {
+        let ast::SetExpr::Select(select) = query.body.as_ref() else {
+            return Err(Error::NotSupport(
+                "PostgreSQL set operation description".into(),
+            ));
+        };
+        if query.with.is_some() || select.into.is_some() {
+            return Err(Error::NotSupport(
+                "PostgreSQL WITH or SELECT INTO description".into(),
+            ));
+        }
+        match select.from.as_slice() {
+            [] => Ok(Vec::new()),
+            [input] => {
+                self.postgres_from_relations(input, database, connection, system)
+                    .await
+            }
+            _ => Err(Error::NotSupport("PostgreSQL join description".into())),
+        }
+    }
+
+    async fn postgres_from_relations(
+        self: &Arc<Self>,
+        input: &ast::TableWithJoins,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Vec<Relation>> {
+        let (name, alias) = table_factor(&input.relation)?;
+        let first = self
+            .postgres_table(database, name, alias, connection, system)
+            .await?;
+        let mut relations = vec![first];
+        for join in &input.joins {
+            let relation = self
+                .postgres_join_relation(join, database, connection, system)
+                .await?;
+            ensure_unique_relation(&relations, &relation)?;
+            relations.push(relation);
+        }
+        if relations.len() > 1
+            && relations
+                .iter()
+                .any(|relation| CatalogRelation::from_binding(relation).is_none())
+        {
+            return Err(Error::NotSupport(
+                "PostgreSQL joins involving native tables".into(),
+            ));
+        }
+        Ok(relations)
+    }
+
+    async fn postgres_join_relation(
+        self: &Arc<Self>,
+        join: &ast::Join,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Relation> {
+        let (_, left_outer) = join_on(join)?;
+        let (name, alias) = table_factor(&join.relation)?;
+        let mut relation = self
+            .postgres_table(database, name, alias, connection, system)
+            .await?;
+        if left_outer {
+            for column in &mut relation.columns {
+                column.nullable = true;
+            }
+        }
+        Ok(relation)
+    }
+
+    async fn postgres_write_relations(
+        self: &Arc<Self>,
+        statement: &ast::Statement,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Vec<Relation>> {
+        match super::write::write_target(statement)? {
+            Some((name, alias)) => Ok(vec![
+                self.postgres_table(database, name, alias, connection, system)
+                    .await?,
+            ]),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -420,6 +460,52 @@ pub(super) fn describe_statement(
     .map(Some)
 }
 
+fn ensure_unique_relation(relations: &[Relation], relation: &Relation) -> Result<()> {
+    if relations
+        .iter()
+        .any(|existing| existing.name == relation.name)
+    {
+        return Err(Error::Invalid(format!(
+            "duplicate relation name {}",
+            relation.name.join(".")
+        )));
+    }
+    Ok(())
+}
+
+fn native_pg_type(logical_type: LogicalType) -> Option<Type> {
+    use LogicalType as Native;
+    const TABLE: &[(Native, Type)] = &[
+        (Native::Boolean, Type::Bool),
+        (Native::TinyInt, Type::Int2),
+        (Native::SmallInt, Type::Int2),
+        (Native::Integer, Type::Int4),
+        (Native::BigInt, Type::Int8),
+        (Native::HugeInt, Type::Numeric),
+        (Native::Decimal, Type::Numeric),
+        (Native::Float, Type::Float4),
+        (Native::Float16, Type::Float4),
+        (Native::BFloat16, Type::Float4),
+        (Native::Double, Type::Float8),
+        (Native::Varchar, Type::Varchar),
+        (Native::Date, Type::Date),
+        (Native::Time, Type::Time),
+        (Native::DateTime, Type::Timestamp),
+        (Native::Timestamp, Type::Timestamp),
+        (Native::Array, Type::Text),
+        (Native::Embedding, Type::Text),
+        (Native::Tensor, Type::Text),
+        (Native::TensorArray, Type::Text),
+        (Native::MultiVector, Type::Text),
+        (Native::Sparse, Type::Text),
+        (Native::Json, Type::Text),
+        (Native::Mixed, Type::Text),
+    ];
+    TABLE
+        .iter()
+        .find_map(|(candidate, ty)| (*candidate == logical_type).then_some(*ty))
+}
+
 pub(super) fn describe_declared_column(
     name: String,
     declaration: &str,
@@ -427,33 +513,8 @@ pub(super) fn describe_declared_column(
 ) -> Result<ResultColumn> {
     let data_type = crate::wal_bridge::data_type_of_text(declaration)
         .ok_or_else(|| Error::NotSupport(format!("PostgreSQL representation of {declaration}")))?;
-    use LogicalType as Native;
-    let pg_type = match data_type.logical_type {
-        Native::Boolean => Type::Bool,
-        Native::TinyInt | Native::SmallInt => Type::Int2,
-        Native::Integer => Type::Int4,
-        Native::BigInt => Type::Int8,
-        Native::HugeInt | Native::Decimal => Type::Numeric,
-        Native::Float | Native::Float16 | Native::BFloat16 => Type::Float4,
-        Native::Double => Type::Float8,
-        Native::Varchar => Type::Varchar,
-        Native::Date => Type::Date,
-        Native::Time => Type::Time,
-        Native::DateTime | Native::Timestamp => Type::Timestamp,
-        Native::Array
-        | Native::Embedding
-        | Native::Tensor
-        | Native::TensorArray
-        | Native::MultiVector
-        | Native::Sparse
-        | Native::Json
-        | Native::Mixed => Type::Text,
-        _ => {
-            return Err(Error::NotSupport(format!(
-                "PostgreSQL representation of {declaration}"
-            )))
-        }
-    };
+    let pg_type = native_pg_type(data_type.logical_type)
+        .ok_or_else(|| Error::NotSupport(format!("PostgreSQL representation of {declaration}")))?;
     let mut column = ResultColumn::expression(name, pg_type, nullable);
     // The native catalog persists variable-length strings as unconstrained
     // VARCHAR, even when native DDL supplies a length.
