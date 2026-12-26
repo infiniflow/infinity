@@ -924,57 +924,110 @@ fn cast(value: Value, source: Type, target: &ResultColumn) -> Result<Value, Quer
     if matches!(value, Value::Null) || (source == data_type && target.type_modifier < 0) {
         return Ok(value);
     }
-    match (data_type, value) {
-        (Text | Varchar | Name, value) => {
-            let text = if let (Tid, Value::Int(packed)) = (source, &value) {
-                super::TupleId::from_packed(*packed)
-                    .ok_or_else(|| QueryError::new("22003", "PostgreSQL tid out of range"))?
-                    .to_string()
-            } else {
-                scalar_text(value, source)
-            };
-            let text = if data_type == Varchar && target.type_modifier >= 4 {
-                text.chars()
-                    .take((target.type_modifier - 4) as usize)
-                    .collect()
-            } else {
-                text
-            };
-            Ok(decode_text(data_type, text.as_bytes())?)
+    if matches!(data_type, Text | Varchar | Name) {
+        return cast_to_text(value, source, data_type, target.type_modifier);
+    }
+    match data_type {
+        Int2 | Int4 | Int8 | Oid | Xid => cast_to_integer(value, source, data_type),
+        Float4 | Float8 => cast_to_float(value, source, data_type),
+        Numeric => cast_to_numeric(value, source, target.type_modifier),
+        Time | Timestamp | TimestampTz if target.type_modifier >= 0 => {
+            cast_temporal(value, source, data_type, target.type_modifier)
         }
-        (Int2 | Int4 | Int8 | Oid | Xid, Value::Int(value)) => {
-            integer_value(data_type, Some(value))
-        }
-        (Int2 | Int4 | Int8, Value::Float(value)) => {
+        Bool => cast_to_bool(value, source, data_type),
+        _ => cast_text_fallback(value, source, data_type),
+    }
+}
+
+fn cast_to_text(
+    value: Value,
+    source: Type,
+    data_type: Type,
+    modifier: i32,
+) -> Result<Value, QueryError> {
+    let text = if let (Type::Tid, Value::Int(packed)) = (source, &value) {
+        super::TupleId::from_packed(*packed)
+            .ok_or_else(|| QueryError::new("22003", "PostgreSQL tid out of range"))?
+            .to_string()
+    } else {
+        scalar_text(value, source)
+    };
+    let text = if data_type == Type::Varchar && modifier >= 4 {
+        text.chars().take((modifier - 4) as usize).collect()
+    } else {
+        text
+    };
+    Ok(decode_text(data_type, text.as_bytes())?)
+}
+
+fn cast_to_integer(value: Value, source: Type, data_type: Type) -> Result<Value, QueryError> {
+    match value {
+        Value::Int(value) => integer_value(data_type, Some(value)),
+        Value::Float(value) => {
             let rounded = value.round_ties_even();
             let bounded =
                 (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded);
             integer_value(data_type, bounded.then_some(rounded as i64))
         }
-        (Float4 | Float8, Value::Int(value)) => Ok(float_value(data_type, value as f64)),
-        (Float4 | Float8, Value::Float(value)) => Ok(float_value(data_type, value)),
-        (Float4 | Float8, Value::Str(text)) if source == Numeric => {
+        Value::Bool(flag) if data_type == Type::Int4 => Ok(Value::Int(i64::from(flag))),
+        Value::Str(text) => Ok(decode_text(data_type, text.as_bytes())?),
+        _ => cast_error(source, data_type),
+    }
+}
+
+fn cast_to_float(value: Value, source: Type, data_type: Type) -> Result<Value, QueryError> {
+    match value {
+        Value::Int(value) => Ok(float_value(data_type, value as f64)),
+        Value::Float(value) => Ok(float_value(data_type, value)),
+        Value::Str(text) if source == Type::Numeric => {
             numeric_to_float(&text, data_type).map(Value::Float)
         }
-        (Numeric, Value::Float(value)) => {
-            let text = float_decimal_text(value, source);
-            super::numeric::apply_modifier(&text, target.type_modifier).map(Value::Str)
-        }
-        (Numeric, value @ (Value::Str(_) | Value::Int(_))) => {
-            let text = scalar_text(value, source);
-            super::numeric::apply_modifier(&text, target.type_modifier).map(Value::Str)
-        }
-        (Time | Timestamp | TimestampTz, Value::Str(value)) if target.type_modifier >= 0 => {
-            super::temporal::cast_precision(data_type, &value, target.type_modifier).map(Value::Str)
-        }
-        (Bool, Value::Int(value)) if source == Int4 => Ok(Value::Bool(value != 0)),
-        (Int4, Value::Bool(value)) => Ok(Value::Int(i64::from(value))),
-        (_, Value::Str(value)) => Ok(decode_text(data_type, value.as_bytes())?),
-        _ => Err(QueryError::new(
-            "42846",
-            format!("cannot cast {source:?} to {data_type:?}"),
-        )),
+        other => cast_text_fallback(other, source, data_type),
     }
+}
+
+fn cast_to_numeric(value: Value, source: Type, modifier: i32) -> Result<Value, QueryError> {
+    let text = match value {
+        Value::Float(number) => float_decimal_text(number, source),
+        Value::Str(_) | Value::Int(_) => scalar_text(value, source),
+        _ => return cast_error(source, Type::Numeric),
+    };
+    super::numeric::apply_modifier(&text, modifier).map(Value::Str)
+}
+
+fn cast_temporal(
+    value: Value,
+    source: Type,
+    data_type: Type,
+    modifier: i32,
+) -> Result<Value, QueryError> {
+    match value {
+        Value::Str(text) => {
+            super::temporal::cast_precision(data_type, &text, modifier).map(Value::Str)
+        }
+        other => cast_text_fallback(other, source, data_type),
+    }
+}
+
+fn cast_to_bool(value: Value, source: Type, data_type: Type) -> Result<Value, QueryError> {
+    match value {
+        Value::Int(value) if source == Type::Int4 => Ok(Value::Bool(value != 0)),
+        other => cast_text_fallback(other, source, data_type),
+    }
+}
+
+fn cast_text_fallback(value: Value, source: Type, data_type: Type) -> Result<Value, QueryError> {
+    match value {
+        Value::Str(text) => Ok(decode_text(data_type, text.as_bytes())?),
+        _ => cast_error(source, data_type),
+    }
+}
+
+fn cast_error(source: Type, data_type: Type) -> Result<Value, QueryError> {
+    Err(QueryError::new(
+        "42846",
+        format!("cannot cast {source:?} to {data_type:?}"),
+    ))
 }
 
 fn decimal_operand(value: &Value) -> Result<Cow<'_, str>, QueryError> {
@@ -1144,98 +1197,105 @@ fn compare_order(order: Ordering, op: &Op) -> Result<Value, QueryError> {
 
 fn binary(left: Value, op: &Op, right: Value, data_type: Type) -> Result<Value, QueryError> {
     if matches!(op, Op::And | Op::Or) {
-        return match (op, left, right) {
-            (Op::And, Value::Bool(false), _) | (Op::And, _, Value::Bool(false)) => {
-                Ok(Value::Bool(false))
-            }
-            (Op::Or, Value::Bool(true), _) | (Op::Or, _, Value::Bool(true)) => {
-                Ok(Value::Bool(true))
-            }
-            (_, Value::Bool(left), Value::Bool(_)) => Ok(Value::Bool(left)),
-            (_, Value::Null, Value::Null | Value::Bool(_)) | (_, Value::Bool(_), Value::Null) => {
-                Ok(Value::Null)
-            }
-            _ => Err(QueryError::new(
-                "42804",
-                "boolean operator requires boolean arguments",
-            )),
-        };
+        return binary_boolean(op, left, right);
     }
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
-    let result = match (op, left, right) {
-        (Op::StringConcat, Value::Str(left), Value::Str(right)) => Value::Str(left + &right),
+    match (op, left, right) {
+        (Op::StringConcat, Value::Str(left), Value::Str(right)) => Ok(Value::Str(left + &right)),
         (Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq, left, right) => {
-            return compare(&left, &right, op);
+            compare(&left, &right, op)
         }
-        (op, Value::Int(left), Value::Int(right)) => {
-            if matches!(op, Op::Divide | Op::Modulo) && right == 0 {
-                return Err(QueryError::new("22012", "division by zero"));
-            }
-            let value = match op {
-                Op::Plus => left.checked_add(right),
-                Op::Minus => left.checked_sub(right),
-                Op::Multiply => left.checked_mul(right),
-                Op::Divide => left.checked_div(right),
-                Op::Modulo if right == -1 => Some(0),
-                Op::Modulo => left.checked_rem(right),
-                Op::BitwiseAnd => Some(left & right),
-                Op::PGBitwiseShiftRight => {
-                    let width = u32::try_from(data_type.length()).unwrap_or(0) * 8;
-                    let shift = u32::try_from(right)
-                        .ok()
-                        .filter(|&shift| shift < width)
-                        .ok_or_else(|| {
-                            QueryError::new("22023", "integer shift count is out of range")
-                        })?;
-                    Some(left >> shift)
-                }
-                _ => {
-                    return Err(QueryError::new(
-                        "0A000",
-                        format!("unsupported PostgreSQL operator {op}"),
-                    ))
-                }
-            };
-            integer_value(data_type, value)?
+        (op, Value::Int(left), Value::Int(right)) => binary_integer(op, left, right, data_type),
+        (op, left, right) => binary_float(op, left, right, data_type),
+    }
+}
+
+fn binary_boolean(op: &Op, left: Value, right: Value) -> Result<Value, QueryError> {
+    let is_and = matches!(op, Op::And);
+    let is_or = matches!(op, Op::Or);
+    match (is_and, is_or, left, right) {
+        (true, _, Value::Bool(false), _) | (true, _, _, Value::Bool(false)) => {
+            Ok(Value::Bool(false))
         }
-        (op, left, right) => {
-            let (Some(left), Some(right)) = (numeric_float(left), numeric_float(right)) else {
-                return Err(QueryError::new(
-                    "42883",
-                    format!("unsupported operands for {op}"),
-                ));
-            };
-            if matches!(op, Op::Divide | Op::Modulo) && right == 0.0 {
-                return Err(QueryError::new("22012", "division by zero"));
-            }
-            let value = match op {
-                Op::Plus => left + right,
-                Op::Minus => left - right,
-                Op::Multiply => left * right,
-                Op::Divide => left / right,
-                Op::Modulo => left % right,
-                _ => {
-                    return Err(QueryError::new(
-                        "0A000",
-                        format!("unsupported PostgreSQL operator {op}"),
-                    ))
-                }
-            };
-            let result = float_value(data_type, value);
-            if left.is_finite()
-                && right.is_finite()
-                && matches!(result, Value::Float(value) if value.is_infinite())
-            {
-                return Err(QueryError::new(
-                    "22003",
-                    "floating-point value out of range",
-                ));
-            }
-            result
+        (_, true, Value::Bool(true), _) | (_, true, _, Value::Bool(true)) => Ok(Value::Bool(true)),
+        (_, _, Value::Bool(left), Value::Bool(_)) => Ok(Value::Bool(left)),
+        (_, _, Value::Null, Value::Null | Value::Bool(_)) | (_, _, Value::Bool(_), Value::Null) => {
+            Ok(Value::Null)
+        }
+        _ => Err(QueryError::new(
+            "42804",
+            "boolean operator requires boolean arguments",
+        )),
+    }
+}
+
+fn binary_integer(op: &Op, left: i64, right: i64, data_type: Type) -> Result<Value, QueryError> {
+    if matches!(op, Op::Divide | Op::Modulo) && right == 0 {
+        return Err(QueryError::new("22012", "division by zero"));
+    }
+    let value = match op {
+        Op::Plus => left.checked_add(right),
+        Op::Minus => left.checked_sub(right),
+        Op::Multiply => left.checked_mul(right),
+        Op::Divide => left.checked_div(right),
+        Op::Modulo if right == -1 => Some(0),
+        Op::Modulo => left.checked_rem(right),
+        Op::BitwiseAnd => Some(left & right),
+        Op::PGBitwiseShiftRight => Some(integer_shift_right(left, right, data_type)?),
+        _ => {
+            return Err(QueryError::new(
+                "0A000",
+                format!("unsupported PostgreSQL operator {op}"),
+            ))
         }
     };
+    integer_value(data_type, value)
+}
+
+fn integer_shift_right(left: i64, right: i64, data_type: Type) -> Result<i64, QueryError> {
+    let width = u32::try_from(data_type.length()).unwrap_or(0) * 8;
+    let shift = u32::try_from(right)
+        .ok()
+        .filter(|&shift| shift < width)
+        .ok_or_else(|| QueryError::new("22023", "integer shift count is out of range"))?;
+    Ok(left >> shift)
+}
+
+fn binary_float(op: &Op, left: Value, right: Value, data_type: Type) -> Result<Value, QueryError> {
+    let (Some(left), Some(right)) = (numeric_float(left), numeric_float(right)) else {
+        return Err(QueryError::new(
+            "42883",
+            format!("unsupported operands for {op}"),
+        ));
+    };
+    if matches!(op, Op::Divide | Op::Modulo) && right == 0.0 {
+        return Err(QueryError::new("22012", "division by zero"));
+    }
+    let value = match op {
+        Op::Plus => left + right,
+        Op::Minus => left - right,
+        Op::Multiply => left * right,
+        Op::Divide => left / right,
+        Op::Modulo => left % right,
+        _ => {
+            return Err(QueryError::new(
+                "0A000",
+                format!("unsupported PostgreSQL operator {op}"),
+            ))
+        }
+    };
+    let result = float_value(data_type, value);
+    if left.is_finite()
+        && right.is_finite()
+        && matches!(result, Value::Float(value) if value.is_infinite())
+    {
+        return Err(QueryError::new(
+            "22003",
+            "floating-point value out of range",
+        ));
+    }
     Ok(result)
 }
 
