@@ -1125,29 +1125,7 @@ impl<'a> Dfs<'a> {
             return res;
         }
 
-        let mut start = s + 1;
-        if s + 2 <= len {
-            let t1: String = self.chars[s..s + 1].iter().collect();
-            let t2: String = self.chars[s..s + 2].iter().collect();
-            if self.analyzer.trie.has_prefix(key(&t1).as_bytes())
-                && !self.analyzer.trie.has_prefix(key(&t2).as_bytes())
-            {
-                start = s + 2;
-            }
-        }
-        if pre_tokens.len() > 2 {
-            let n = pre_tokens.len();
-            if char_len(&pre_tokens[n - 1].0) == 1
-                && char_len(&pre_tokens[n - 2].0) == 1
-                && char_len(&pre_tokens[n - 3].0) == 1
-            {
-                let t1 = format!("{}{}", pre_tokens[n - 1].0, self.chars[s]);
-                if self.analyzer.trie.has_prefix(key(&t1).as_bytes()) {
-                    start = s + 2;
-                }
-            }
-        }
-
+        let start = self.lookahead_start(s, len, pre_tokens);
         for e in start..=len {
             let token: String = self.chars[s..e].iter().collect();
             let k = key(&token);
@@ -1171,6 +1149,32 @@ impl<'a> Dfs<'a> {
         let value = self.analyzer.trie.exact_match(key(&token).as_bytes());
         pre_tokens.push((token, if value != -1 { value } else { encode(-12, 0) }));
         self.run(s + 1, pre_tokens, depth + 1)
+    }
+
+    fn lookahead_start(&self, s: usize, len: usize, pre_tokens: &[(String, i32)]) -> usize {
+        let mut start = s + 1;
+        if s + 2 <= len {
+            let t1: String = self.chars[s..s + 1].iter().collect();
+            let t2: String = self.chars[s..s + 2].iter().collect();
+            if self.analyzer.trie.has_prefix(key(&t1).as_bytes())
+                && !self.analyzer.trie.has_prefix(key(&t2).as_bytes())
+            {
+                start = s + 2;
+            }
+        }
+        if pre_tokens.len() > 2 {
+            let n = pre_tokens.len();
+            if char_len(&pre_tokens[n - 1].0) == 1
+                && char_len(&pre_tokens[n - 2].0) == 1
+                && char_len(&pre_tokens[n - 3].0) == 1
+            {
+                let t1 = format!("{}{}", pre_tokens[n - 1].0, self.chars[s]);
+                if self.analyzer.trie.has_prefix(key(&t1).as_bytes()) {
+                    start = s + 2;
+                }
+            }
+        }
+        start
     }
 }
 
@@ -1229,24 +1233,28 @@ pub(crate) fn rkey(text: &str) -> String {
 /// C++: `Config::ResourcePath()` fallback table for Snowball stemmers.
 pub(crate) fn snowball_algorithm(language: &str) -> Option<rust_stemmers::Algorithm> {
     use rust_stemmers::Algorithm;
-    Some(match language {
-        "english" => Algorithm::English,
-        "dutch" => Algorithm::Dutch,
-        "german" => Algorithm::German,
-        "french" => Algorithm::French,
-        "spanish" => Algorithm::Spanish,
-        "italian" => Algorithm::Italian,
-        "portuguese" | "portuguese br" => Algorithm::Portuguese,
-        "russian" => Algorithm::Russian,
-        "danish" => Algorithm::Danish,
-        "finnish" => Algorithm::Finnish,
-        "hungarian" => Algorithm::Hungarian,
-        "norwegian" => Algorithm::Norwegian,
-        "romanian" => Algorithm::Romanian,
-        "swedish" => Algorithm::Swedish,
-        "turkish" => Algorithm::Turkish,
-        _ => return None,
-    })
+    const NAMES: &[(&str, Algorithm)] = &[
+        ("english", Algorithm::English),
+        ("dutch", Algorithm::Dutch),
+        ("german", Algorithm::German),
+        ("french", Algorithm::French),
+        ("spanish", Algorithm::Spanish),
+        ("italian", Algorithm::Italian),
+        ("portuguese", Algorithm::Portuguese),
+        ("portuguese br", Algorithm::Portuguese),
+        ("russian", Algorithm::Russian),
+        ("danish", Algorithm::Danish),
+        ("finnish", Algorithm::Finnish),
+        ("hungarian", Algorithm::Hungarian),
+        ("norwegian", Algorithm::Norwegian),
+        ("romanian", Algorithm::Romanian),
+        ("swedish", Algorithm::Swedish),
+        ("turkish", Algorithm::Turkish),
+    ];
+    NAMES
+        .iter()
+        .find(|(candidate, _)| *candidate == language)
+        .map(|(_, algorithm)| *algorithm)
 }
 
 /// C++: `RAGAnalyzer::IsStopword` — the RAGFlow Chinese stopword set.

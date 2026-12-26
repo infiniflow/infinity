@@ -52,6 +52,14 @@ struct Porter {
     r2: usize,
 }
 
+fn step1b_doubled(b: &[u8]) -> bool {
+    [
+        b"bb", b"dd", b"ff", b"gg", b"mm", b"nn", b"pp", b"rr", b"tt",
+    ]
+    .iter()
+    .any(|suffix| b.ends_with(*suffix))
+}
+
 impl Porter {
     fn new(word: &[u8]) -> Self {
         Self {
@@ -221,18 +229,13 @@ impl Porter {
             return;
         }
         self.b.truncate(start);
+        self.step1b_restore();
+    }
+
+    fn step1b_restore(&mut self) {
         if self.ends_with(b"at") || self.ends_with(b"bl") || self.ends_with(b"iz") {
             self.b.push(b'e');
-        } else if self.ends_with(b"bb")
-            || self.ends_with(b"dd")
-            || self.ends_with(b"ff")
-            || self.ends_with(b"gg")
-            || self.ends_with(b"mm")
-            || self.ends_with(b"nn")
-            || self.ends_with(b"pp")
-            || self.ends_with(b"rr")
-            || self.ends_with(b"tt")
-        {
+        } else if step1b_doubled(&self.b) {
             self.b.pop();
         } else if self.b.len() == self.r1 && self.shortv(self.b.len()) {
             self.b.push(b'e');

@@ -499,7 +499,26 @@ pub fn parse_analyzer_name(name: &str) -> Result<AnalyzerName<'_>, AnalyzerNameE
         Some((family, suffix)) => (family, Some(suffix)),
         None => (name, None),
     };
-    let suffix = suffix_option.unwrap_or("");
+    parse_analyzer_family(name, family, suffix_option.unwrap_or(""), suffix_option)
+}
+
+fn standard_analyzer(language: &str) -> Analyzer {
+    // C++: divide `@#$`, unite `/`, then InitStemmer(<language>).
+    let mut analyzer = StandardAnalyzer::new();
+    let mut config = TokenizeConfig::default();
+    config.add_divides("@#$");
+    config.add_unites("/");
+    analyzer.set_tokenizer_config(config);
+    analyzer.init_stemmer(standard_stemmer(language));
+    Analyzer::Standard(Box::new(analyzer))
+}
+
+fn parse_analyzer_family<'a>(
+    name: &'a str,
+    family: &str,
+    suffix: &'a str,
+    suffix_option: Option<&'a str>,
+) -> Result<AnalyzerName<'a>, AnalyzerNameError> {
     match family {
         "rag" => Ok(AnalyzerName::Rag),
         "standard" => Ok(AnalyzerName::Standard { language: suffix }),
@@ -517,36 +536,41 @@ pub fn parse_analyzer_name(name: &str) -> Result<AnalyzerName<'_>, AnalyzerNameE
         "rankfeatures" => Ok(AnalyzerName::RankFeatures),
         "japanese" => Ok(AnalyzerName::Japanese),
         "korean" => Ok(AnalyzerName::Korean),
-        "ngram" => {
-            // No '-' at all is the reference's own error message; with one, a
-            // non-positive (after the `u32` truncation) value is rejected.
-            let Some(rest) = suffix_option else {
-                return Err(AnalyzerNameError::Invalid(format!(
-                    "NGRAM-number, but it is {name}."
-                )));
-            };
-            let n = strtol_prefix(rest) as u32;
-            if n == 0 {
-                return Err(AnalyzerNameError::Invalid(format!(
-                    "NGRAM-number, number > 0, but it is {name}."
-                )));
-            }
-            Ok(AnalyzerName::NGram { n })
-        }
-        "sparsegram" => {
-            let (min_n, max_n, fold) = SparseGramAnalyzer::from_name(name)
-                .map(|analyzer| (analyzer.min_n, analyzer.max_n, analyzer.fold))
-                .ok_or_else(|| {
-                    AnalyzerNameError::Invalid(format!(
-                        "SPARSEGRAM[-min[-max]][-fold], but it is {name}."
-                    ))
-                })?;
-            Ok(AnalyzerName::SparseGram { min_n, max_n, fold })
-        }
+        "ngram" => parse_ngram_name(name, suffix_option),
+        "sparsegram" => parse_sparsegram_name(name),
         _ => Err(AnalyzerNameError::NotFound(unsupported_analyzer_message(
             name,
         ))),
     }
+}
+
+fn parse_ngram_name<'a>(
+    name: &'a str,
+    suffix_option: Option<&'a str>,
+) -> Result<AnalyzerName<'a>, AnalyzerNameError> {
+    // No '-' at all is the reference's own error message; with one, a
+    // non-positive (after the `u32` truncation) value is rejected.
+    let Some(rest) = suffix_option else {
+        return Err(AnalyzerNameError::Invalid(format!(
+            "NGRAM-number, but it is {name}."
+        )));
+    };
+    let n = strtol_prefix(rest) as u32;
+    if n == 0 {
+        return Err(AnalyzerNameError::Invalid(format!(
+            "NGRAM-number, number > 0, but it is {name}."
+        )));
+    }
+    Ok(AnalyzerName::NGram { n })
+}
+
+fn parse_sparsegram_name<'a>(name: &'a str) -> Result<AnalyzerName<'a>, AnalyzerNameError> {
+    let (min_n, max_n, fold) = SparseGramAnalyzer::from_name(name)
+        .map(|analyzer| (analyzer.min_n, analyzer.max_n, analyzer.fold))
+        .ok_or_else(|| {
+            AnalyzerNameError::Invalid(format!("SPARSEGRAM[-min[-max]][-fold], but it is {name}."))
+        })?;
+    Ok(AnalyzerName::SparseGram { min_n, max_n, fold })
 }
 
 impl AnalyzerPool {
@@ -580,48 +604,20 @@ impl AnalyzerPool {
                 .get_rag(name)
                 .map(Analyzer::Rag)
                 .map_err(|error| error.to_string()),
-            AnalyzerName::Standard { language } => {
-                // C++: divide `@#$`, unite `/`, then InitStemmer(<language>).
-                let mut analyzer = StandardAnalyzer::new();
-                let mut config = TokenizeConfig::default();
-                config.add_divides("@#$");
-                config.add_unites("/");
-                analyzer.set_tokenizer_config(config);
-                analyzer.init_stemmer(standard_stemmer(language));
-                Ok(Analyzer::Standard(Box::new(analyzer)))
-            }
+            AnalyzerName::Standard { language } => Ok(standard_analyzer(language)),
             AnalyzerName::NGram { n } => Ok(Analyzer::NGram(NGramAnalyzer::new(n as usize))),
-            AnalyzerName::Chinese { fine } => {
-                let mut analyzer = (*self.chinese_prototype()?).clone();
-                if fine {
-                    analyzer.set_cut_grain(CutGrain::Fine);
-                }
-                Ok(Analyzer::Chinese(analyzer))
-            }
-            AnalyzerName::Ik { fine } => {
-                let mut analyzer = (*self.ik_prototype()?).clone();
-                analyzer.set_fine_grained(fine);
-                Ok(Analyzer::IK(analyzer))
-            }
+            AnalyzerName::Chinese { fine } => self.chinese_analyzer(fine),
+            AnalyzerName::Ik { fine } => self.ik_analyzer(fine),
             // C++: `keyword` and `whitespace` both build a `WhitespaceAnalyzer`;
             // the first '-' introduces the delimiter set.
             AnalyzerName::Whitespace { delimiters } => {
                 Ok(Analyzer::Whitespace(WhitespaceAnalyzer::new(delimiters)))
             }
             AnalyzerName::RankFeatures => Ok(Analyzer::RankFeatures(RankFeaturesAnalyzer)),
-            AnalyzerName::Japanese => Ok(Analyzer::Japanese((*self.japanese_prototype()?).clone())),
-            AnalyzerName::Korean => Ok(Analyzer::Korean((*self.korean_prototype()?).clone())),
+            AnalyzerName::Japanese => self.japanese_analyzer(),
+            AnalyzerName::Korean => self.korean_analyzer(),
             // C++: `traditional[-fine]` wires the suffix into `SetCutGrain`.
-            AnalyzerName::Traditional { fine } => {
-                let mut analyzer = TraditionalChineseAnalyzer::new(
-                    self.opencc_prototype()?,
-                    (*self.chinese_prototype()?).clone(),
-                );
-                if fine {
-                    analyzer.set_cut_grain(CutGrain::Fine);
-                }
-                Ok(Analyzer::Traditional(analyzer))
-            }
+            AnalyzerName::Traditional { fine } => self.traditional_analyzer(fine),
             AnalyzerName::SparseGram { min_n, max_n, fold } => {
                 Ok(Analyzer::SparseGram(SparseGramAnalyzer {
                     min_n,
@@ -630,6 +626,39 @@ impl AnalyzerPool {
                 }))
             }
         }
+    }
+
+    fn chinese_analyzer(&self, fine: bool) -> Result<Analyzer, String> {
+        let mut analyzer = (*self.chinese_prototype()?).clone();
+        if fine {
+            analyzer.set_cut_grain(CutGrain::Fine);
+        }
+        Ok(Analyzer::Chinese(analyzer))
+    }
+
+    fn ik_analyzer(&self, fine: bool) -> Result<Analyzer, String> {
+        let mut analyzer = (*self.ik_prototype()?).clone();
+        analyzer.set_fine_grained(fine);
+        Ok(Analyzer::IK(analyzer))
+    }
+
+    fn traditional_analyzer(&self, fine: bool) -> Result<Analyzer, String> {
+        let mut analyzer = TraditionalChineseAnalyzer::new(
+            self.opencc_prototype()?,
+            (*self.chinese_prototype()?).clone(),
+        );
+        if fine {
+            analyzer.set_cut_grain(CutGrain::Fine);
+        }
+        Ok(Analyzer::Traditional(analyzer))
+    }
+
+    fn japanese_analyzer(&self) -> Result<Analyzer, String> {
+        Ok(Analyzer::Japanese((*self.japanese_prototype()?).clone()))
+    }
+
+    fn korean_analyzer(&self) -> Result<Analyzer, String> {
+        Ok(Analyzer::Korean((*self.korean_prototype()?).clone()))
     }
 
     pub(crate) fn japanese_prototype(&self) -> Result<Arc<JapaneseAnalyzer>, String> {
