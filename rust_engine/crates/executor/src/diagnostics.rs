@@ -23,7 +23,7 @@
 //! reports session id `0`.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use parser::Statement;
 
@@ -255,24 +255,7 @@ pub fn elapsed_to_string(elapsed: Duration) -> String {
 
 /// Renders `ts` as C++'s `BaseProfiler::BeginTime` (`HH:MM:SS:mmm:uuu:nnn`).
 fn local_time(ts: SystemTime, with_date: bool) -> String {
-    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-    let secs = dur.as_secs() as i64;
-    let nanos = dur.subsec_nanos();
-    let (year, month, day, hour, minute, second) = common::datetime::utc_civil(secs);
-    if with_date {
-        format!(
-            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:03}.{:03}",
-            nanos / 1_000_000,
-            (nanos / 1_000) % 1_000
-        )
-    } else {
-        format!(
-            "{hour:02}:{minute:02}:{second:02}:{:03}:{:03}:{:03}",
-            nanos / 1_000_000,
-            (nanos / 1_000) % 1_000,
-            nanos % 1_000
-        )
-    }
+    common::datetime::format_system_time(ts, with_date)
 }
 
 /// The statement kind `SHOW QUERIES` reports, as `StatementType2Str`

@@ -414,16 +414,7 @@ pub(crate) fn is_embedding_type(type_text: &str) -> bool {
     t.starts_with("EMBEDDING") || t.starts_with("VECTOR")
 }
 
-/// Packs a flat bit embedding into a single bit string, e.g. `[0000000000000001]`.
-pub(crate) fn pack_bit_vector(s: &str) -> String {
-    let t = s.trim();
-    let inner = t.trim_start_matches('[').trim_end_matches(']');
-    if inner.trim().is_empty() {
-        return "[]".to_string();
-    }
-    // Already a bit string (`0100000000000000`): packing is idempotent. Without
-    // this, re-encoding a stored row (a KNN hit rebuilt from its text) parsed
-    // the whole run as one number and collapsed the vector to `[1]`.
+fn pack_bit_list(inner: &str) -> String {
     let trimmed = inner.trim();
     if trimmed.len() > 1 && trimmed.chars().all(|c| c == '0' || c == '1') {
         return format!("[{trimmed}]");
@@ -440,6 +431,27 @@ pub(crate) fn pack_bit_vector(s: &str) -> String {
         })
         .collect();
     format!("[{bits}]")
+}
+
+fn parameterized_type_parts(t: &str) -> (String, String) {
+    let inner = t[t.find('(').unwrap() + 1..].trim_end_matches(')');
+    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    let elem = parts
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let dim = parts.get(1).map(|s| s.trim()).unwrap_or("");
+    (elem, dim.to_string())
+}
+
+/// Packs a flat bit embedding into a single bit string, e.g. `[0000000000000001]`.
+pub(crate) fn pack_bit_vector(s: &str) -> String {
+    let t = s.trim();
+    let inner = t.trim_start_matches('[').trim_end_matches(']');
+    if inner.trim().is_empty() {
+        return "[]".to_string();
+    }
+    pack_bit_list(inner)
 }
 
 /// Packs a bit tensor into rows of `dim` `0`/`1` characters.
@@ -490,26 +502,7 @@ pub(crate) fn pack_bit_leaves(text: &str) -> String {
             .collect();
         format!("[{}]", groups.join(","))
     } else {
-        let trimmed = inner.trim();
-        // Already a bit string (`10110001`): the packing is idempotent. Without
-        // this, re-encoding a value that was packed once parses the whole run
-        // as one number and collapses it to `[1]`, which is what a row reproject
-        // after a block read would do.
-        if trimmed.len() > 1 && trimmed.chars().all(|c| c == '0' || c == '1') {
-            return format!("[{trimmed}]");
-        }
-        let bits: String = inner
-            .split([',', ' '])
-            .filter(|x| !x.trim().is_empty())
-            .map(|x| {
-                if x.trim().parse::<f64>().map(|f| f != 0.0).unwrap_or(false) {
-                    '1'
-                } else {
-                    '0'
-                }
-            })
-            .collect();
-        format!("[{bits}]")
+        pack_bit_list(inner)
     }
 }
 
@@ -775,13 +768,7 @@ pub(crate) fn describe_type(type_text: &str) -> String {
         return format!("Sparse({elem},{idx},{bound})");
     }
     if up.starts_with("EMBEDDING(") {
-        let inner = t[t.find('(').unwrap() + 1..].trim_end_matches(')');
-        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-        let elem = parts
-            .first()
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let dim = parts.get(1).map(|s| s.trim()).unwrap_or("");
+        let (elem, dim) = parameterized_type_parts(t);
         return format!("Embedding({elem},{dim})");
     }
     // Parameterised vector-ish types print their element type and dimension, so
@@ -792,13 +779,7 @@ pub(crate) fn describe_type(type_text: &str) -> String {
         ("TENSOR(", "Tensor"),
     ] {
         if up.starts_with(kw) {
-            let inner = t[t.find('(').unwrap() + 1..].trim_end_matches(')');
-            let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-            let elem = parts
-                .first()
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let dim = parts.get(1).map(|s| s.trim()).unwrap_or("");
+            let (elem, dim) = parameterized_type_parts(t);
             return format!("{name}({elem},{dim})");
         }
     }

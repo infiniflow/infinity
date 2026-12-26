@@ -19,7 +19,7 @@
 use crate::types::{DateT, IntervalT, TimeUnit};
 use crate::Error;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAYS_PER_YEAR_LEAP: i32 = 146097;
 const EPOCH_YEAR: i32 = 1970;
@@ -299,3 +299,20 @@ const _: i32 = DAYS_PER_YEAR_LEAP + EPOCH_YEAR;
 #[cfg(test)]
 #[path = "datetime_tests_ut.rs"]
 mod tests;
+
+/// Renders a `SystemTime` in UTC as `YYYY-MM-DD HH:MM:SS.mmm.uuu` (with date)
+/// or `HH:MM:SS:mmm:uuu:nnn`, matching the C++ profiler's timestamp columns.
+pub fn format_system_time(ts: SystemTime, with_date: bool) -> String {
+    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let secs = dur.as_secs() as i64;
+    let nanos = dur.subsec_nanos();
+    let (year, month, day, hour, minute, second) = utc_civil(secs);
+    let millis = nanos / 1_000_000;
+    let micros = (nanos / 1_000) % 1_000;
+    let sub_nanos = nanos % 1_000;
+    if with_date {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}.{micros:03}")
+    } else {
+        format!("{hour:02}:{minute:02}:{second:02}:{millis:03}:{micros:03}:{sub_nanos:03}")
+    }
+}

@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ::common::{Error, Result};
 
@@ -134,33 +134,21 @@ impl BaseProfiler {
     }
 
     pub fn get_begin(&self) -> i64 {
-        self.begin
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0)
+        timestamp_nanos(self.begin)
     }
 
     pub fn get_end(&self) -> i64 {
-        self.end
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0)
+        timestamp_nanos(self.end)
     }
 
     /// C++: `BaseProfiler::BeginTime` — local `HH:MM:SS:mmm:uuu:nnn`.
     pub fn begin_time(&self) -> String {
-        match self.begin {
-            Some(ts) => format_time(ts, false),
-            None => String::new(),
-        }
+        optional_format_time(self.begin, false)
     }
 
     /// C++: `BaseProfiler::EndTime` — local `YYYY-MM-DD HH:MM:SS.mmm.uuu`.
     pub fn end_time(&self) -> String {
-        match self.end {
-            Some(ts) => format_time(ts, true),
-            None => String::new(),
-        }
+        optional_format_time(self.end, true)
     }
 
     pub fn name(&self) -> &str {
@@ -186,20 +174,15 @@ pub fn elapsed_to_string(nanos: i64, scale: i64) -> String {
     }
 }
 
-/// Renders a `SystemTime` in UTC as C++'s `%T` (or `%F %T`) plus fractions.
-fn format_time(ts: SystemTime, with_date: bool) -> String {
-    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-    let secs = dur.as_secs() as i64;
-    let nanos = dur.subsec_nanos();
-    let (year, month, day, hour, minute, second) = common::datetime::utc_civil(secs);
-    let millis = nanos / 1_000_000;
-    let micros = (nanos / 1_000) % 1_000;
-    let sub_nanos = nanos % 1_000;
-    if with_date {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}.{micros:03}")
-    } else {
-        format!("{hour:02}:{minute:02}:{second:02}:{millis:03}:{micros:03}:{sub_nanos:03}")
-    }
+fn timestamp_nanos(ts: Option<SystemTime>) -> i64 {
+    ts.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+fn optional_format_time(ts: Option<SystemTime>, with_date: bool) -> String {
+    ts.map(|t| common::datetime::format_system_time(t, with_date))
+        .unwrap_or_default()
 }
 
 /// C++: `OptimizerProfiler` (`profiler.cppm:126`).

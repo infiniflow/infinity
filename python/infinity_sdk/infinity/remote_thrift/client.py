@@ -253,19 +253,6 @@ class ThriftInfinityClient:
             except Exception:
                 pass
 
-    def _db_request(self, call, request_type, db_name, **fields):
-        return call(request_type(session_id=self.session_id, db_name=db_name, **fields))
-
-    def _table_request(self, call, request_type, db_name, table_name, **fields):
-        return call(
-            request_type(
-                session_id=self.session_id,
-                db_name=db_name,
-                table_name=table_name,
-                **fields,
-            )
-        )
-
     def retry_wrapper(func):
         @wraps(func)
         def wrapper(self, *args, **kwargs):
@@ -333,23 +320,25 @@ class ThriftInfinityClient:
             db_comment = ""
         else:
             db_comment = comment
-        return self._db_request(
-            self.client.CreateDatabase,
-            CreateDatabaseRequest,
-            db_name,
-            db_comment=db_comment,
-            create_option=CreateOption(conflict_type=conflict_type),
+        return self.client.CreateDatabase(
+            CreateDatabaseRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                db_comment=db_comment,
+                create_option=CreateOption(conflict_type=conflict_type),
+            )
         )
 
     @retry_wrapper
     def drop_database(
         self, db_name: str, conflict_type: DropConflict = DropConflict.Error
     ):
-        return self._db_request(
-            self.client.DropDatabase,
-            DropDatabaseRequest,
-            db_name,
-            drop_option=DropOption(conflict_type=conflict_type),
+        return self.client.DropDatabase(
+            DropDatabaseRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                drop_option=DropOption(conflict_type=conflict_type),
+            )
         )
 
     @retry_wrapper
@@ -358,11 +347,15 @@ class ThriftInfinityClient:
 
     @retry_wrapper
     def show_database(self, db_name: str):
-        return self._db_request(self.client.ShowDatabase, ShowDatabaseRequest, db_name)
+        return self.client.ShowDatabase(
+            ShowDatabaseRequest(session_id=self.session_id, db_name=db_name)
+        )
 
     @retry_wrapper
     def get_database(self, db_name: str):
-        return self._db_request(self.client.GetDatabase, GetDatabaseRequest, db_name)
+        return self.client.GetDatabase(
+            GetDatabaseRequest(session_id=self.session_id, db_name=db_name)
+        )
 
     @retry_wrapper
     def create_table(
@@ -392,27 +385,31 @@ class ThriftInfinityClient:
         table_name: str,
         conflict_type: DropConflict = DropConflict.Error,
     ):
-        return self._table_request(
-            self.client.DropTable,
-            DropTableRequest,
-            db_name,
-            table_name,
-            drop_option=DropOption(conflict_type=conflict_type),
+        return self.client.DropTable(
+            DropTableRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                drop_option=DropOption(conflict_type=conflict_type),
+            )
         )
 
     @retry_wrapper
     def rename_table(self, db_name: str, table_name: str, new_table_name: str):
-        return self._table_request(
-            self.client.RenameTable,
-            RenameTableRequest,
-            db_name,
-            table_name,
-            new_table_name=new_table_name,
+        return self.client.RenameTable(
+            RenameTableRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                new_table_name=new_table_name,
+            )
         )
 
     @retry_wrapper
     def list_tables(self, db_name: str):
-        return self._db_request(self.client.ListTable, ListTableRequest, db_name)
+        return self.client.ListTable(
+            ListTableRequest(session_id=self.session_id, db_name=db_name)
+        )
 
     @retry_wrapper
     def show_table(self, db_name: str, table_name: str):
@@ -448,15 +445,16 @@ class ThriftInfinityClient:
         conflict_type: CreateConflict = CreateConflict.Error,
         index_comment: str = "",
     ):
-        return self._table_request(
-            self.client.CreateIndex,
-            CreateIndexRequest,
-            db_name,
-            table_name,
-            index_name=index_name,
-            index_comment=index_comment,
-            index_info=index_info,
-            create_option=CreateOption(conflict_type=conflict_type),
+        return self.client.CreateIndex(
+            CreateIndexRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                index_name=index_name,
+                index_comment=index_comment,
+                index_info=index_info,
+                create_option=CreateOption(conflict_type=conflict_type),
+            )
         )
 
     @retry_wrapper
@@ -467,23 +465,25 @@ class ThriftInfinityClient:
         index_name: str,
         conflict_type: DropConflict = DropConflict.Error,
     ):
-        return self._table_request(
-            self.client.DropIndex,
-            DropIndexRequest,
-            db_name,
-            table_name,
-            index_name=index_name,
-            drop_option=DropOption(conflict_type=conflict_type),
+        return self.client.DropIndex(
+            DropIndexRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                index_name=index_name,
+                drop_option=DropOption(conflict_type=conflict_type),
+            )
         )
 
     @retry_wrapper
     def show_index(self, db_name: str, table_name: str, index_name: str):
-        return self._table_request(
-            self.client.ShowIndex,
-            ShowIndexRequest,
-            db_name,
-            table_name,
-            index_name=index_name,
+        return self.client.ShowIndex(
+            ShowIndexRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                index_name=index_name,
+            )
         )
 
     @retry_wrapper
@@ -496,25 +496,27 @@ class ThriftInfinityClient:
 
     @retry_wrapper
     def insert(self, db_name: str, table_name: str, fields: list[Field]):
-        return self._table_request(
-            self.client.Insert,
-            InsertRequest,
-            db_name,
-            table_name,
-            fields=fields,
+        return self.client.Insert(
+            InsertRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                fields=fields,
+            )
         )
 
     @retry_wrapper
     def import_data(
         self, db_name: str, table_name: str, file_name: str, import_options
     ):
-        return self._table_request(
-            self.client.Import,
-            ImportRequest,
-            db_name,
-            table_name,
-            file_name=file_name,
-            import_option=import_options,
+        return self.client.Import(
+            ImportRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                file_name=file_name,
+                import_option=import_options,
+            )
         )
 
     @retry_wrapper
@@ -526,14 +528,15 @@ class ThriftInfinityClient:
         export_options: dict,
         columns: list[str],
     ):
-        return self._table_request(
-            self.client.Export,
-            ExportRequest,
-            db_name,
-            table_name,
-            columns=columns,
-            file_name=file_name,
-            export_option=export_options,
+        return self.client.Export(
+            ExportRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                columns=columns,
+                file_name=file_name,
+                export_option=export_options,
+            )
         )
 
     @retry_wrapper
@@ -552,21 +555,22 @@ class ThriftInfinityClient:
         order_by_list,
         total_hits_count,
     ):
-        return self._table_request(
-            self.client.Select,
-            SelectRequest,
-            db_name,
-            table_name,
-            select_list=select_list,
-            highlight_list=highlight_list,
-            search_expr=search_expr,
-            where_expr=where_expr,
-            group_by_list=group_by_list,
-            having_expr=having_expr,
-            limit_expr=limit_expr,
-            offset_expr=offset_expr,
-            order_by_list=order_by_list,
-            total_hits_count=total_hits_count,
+        return self.client.Select(
+            SelectRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                select_list=select_list,
+                highlight_list=highlight_list,
+                search_expr=search_expr,
+                where_expr=where_expr,
+                group_by_list=group_by_list,
+                having_expr=having_expr,
+                limit_expr=limit_expr,
+                offset_expr=offset_expr,
+                order_by_list=order_by_list,
+                total_hits_count=total_hits_count,
+            )
         )
 
     @retry_wrapper
@@ -585,42 +589,45 @@ class ThriftInfinityClient:
         explain_type,
         having_expr=None,
     ):
-        return self._table_request(
-            self.client.Explain,
-            ExplainRequest,
-            db_name,
-            table_name,
-            select_list=select_list,
-            highlight_list=highlight_list,
-            search_expr=search_expr,
-            where_expr=where_expr,
-            group_by_list=group_by_list,
-            having_expr=having_expr,
-            limit_expr=limit_expr,
-            offset_expr=offset_expr,
-            order_by_list=sort_list,
-            explain_type=explain_type,
+        return self.client.Explain(
+            ExplainRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                select_list=select_list,
+                highlight_list=highlight_list,
+                search_expr=search_expr,
+                where_expr=where_expr,
+                group_by_list=group_by_list,
+                having_expr=having_expr,
+                limit_expr=limit_expr,
+                offset_expr=offset_expr,
+                order_by_list=sort_list,
+                explain_type=explain_type,
+            )
         )
 
     @retry_wrapper
     def delete(self, db_name: str, table_name: str, where_expr):
-        return self._table_request(
-            self.client.Delete,
-            DeleteRequest,
-            db_name,
-            table_name,
-            where_expr=where_expr,
+        return self.client.Delete(
+            DeleteRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                where_expr=where_expr,
+            )
         )
 
     @retry_wrapper
     def update(self, db_name: str, table_name: str, where_expr, update_expr_array):
-        return self._table_request(
-            self.client.Update,
-            UpdateRequest,
-            db_name,
-            table_name,
-            where_expr=where_expr,
-            update_expr_array=update_expr_array,
+        return self.client.Update(
+            UpdateRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                where_expr=where_expr,
+                update_expr_array=update_expr_array,
+            )
         )
 
     @retry_wrapper
@@ -646,33 +653,36 @@ class ThriftInfinityClient:
 
     @retry_wrapper
     def show_segment(self, db_name: str, table_name: str, segment_id: int):
-        return self._table_request(
-            self.client.ShowSegment,
-            ShowSegmentRequest,
-            db_name,
-            table_name,
-            segment_id=segment_id,
+        return self.client.ShowSegment(
+            ShowSegmentRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                segment_id=segment_id,
+            )
         )
 
     @retry_wrapper
     def show_blocks(self, db_name: str, table_name: str, segment_id: int):
-        return self._table_request(
-            self.client.ShowBlocks,
-            ShowBlocksRequest,
-            db_name,
-            table_name,
-            segment_id=segment_id,
+        return self.client.ShowBlocks(
+            ShowBlocksRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                segment_id=segment_id,
+            )
         )
 
     @retry_wrapper
     def show_block(self, db_name: str, table_name: str, segment_id: int, block_id: int):
-        return self._table_request(
-            self.client.ShowBlock,
-            ShowBlockRequest,
-            db_name,
-            table_name,
-            segment_id=segment_id,
-            block_id=block_id,
+        return self.client.ShowBlock(
+            ShowBlockRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                segment_id=segment_id,
+                block_id=block_id,
+            )
         )
 
     @retry_wrapper
@@ -684,14 +694,15 @@ class ThriftInfinityClient:
         block_id: int,
         column_id: int,
     ):
-        return self._table_request(
-            self.client.ShowBlockColumn,
-            ShowBlockColumnRequest,
-            db_name,
-            table_name,
-            segment_id=segment_id,
-            block_id=block_id,
-            column_id=column_id,
+        return self.client.ShowBlockColumn(
+            ShowBlockColumnRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                segment_id=segment_id,
+                block_id=block_id,
+                column_id=column_id,
+            )
         )
 
     @retry_wrapper
@@ -712,32 +723,35 @@ class ThriftInfinityClient:
     def alter_index(
         self, db_name: str, table_name: str, alter_index_opt: ttypes.AlterIndexOptions
     ):
-        return self._table_request(
-            self.client.AlterIndex,
-            AlterIndexRequest,
-            db_name,
-            table_name,
-            alter_index_options=alter_index_opt,
+        return self.client.AlterIndex(
+            AlterIndexRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                alter_index_options=alter_index_opt,
+            )
         )
 
     @retry_wrapper
     def add_columns(self, db_name: str, table_name: str, column_defs: list):
-        return self._table_request(
-            self.client.AddColumns,
-            AddColumnsRequest,
-            db_name,
-            table_name,
-            column_defs=column_defs,
+        return self.client.AddColumns(
+            AddColumnsRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                column_defs=column_defs,
+            )
         )
 
     @retry_wrapper
     def drop_columns(self, db_name: str, table_name: str, column_names: list):
-        return self._table_request(
-            self.client.DropColumns,
-            DropColumnsRequest,
-            db_name,
-            table_name,
-            column_names=column_names,
+        return self.client.DropColumns(
+            DropColumnsRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                column_names=column_names,
+            )
         )
 
     @retry_wrapper
@@ -746,12 +760,13 @@ class ThriftInfinityClient:
 
     @retry_wrapper
     def dump_index(self, db_name: str, table_name: str, index_name: str):
-        return self._table_request(
-            self.client.DumpIndex,
-            DumpIndexRequest,
-            db_name,
-            table_name,
-            index_name=index_name,
+        return self.client.DumpIndex(
+            DumpIndexRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                index_name=index_name,
+            )
         )
 
     # @retry_wrapper
@@ -762,12 +777,13 @@ class ThriftInfinityClient:
 
     @retry_wrapper
     def create_table_snapshot(self, db_name: str, table_name: str, snapshot_name: str):
-        return self._table_request(
-            self.client.CreateTableSnapshot,
-            CreateTableSnapshotRequest,
-            db_name,
-            table_name,
-            snapshot_name=snapshot_name,
+        return self.client.CreateTableSnapshot(
+            CreateTableSnapshotRequest(
+                session_id=self.session_id,
+                db_name=db_name,
+                table_name=table_name,
+                snapshot_name=snapshot_name,
+            )
         )
 
     @retry_wrapper
