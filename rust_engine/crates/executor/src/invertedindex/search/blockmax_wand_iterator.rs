@@ -965,12 +965,7 @@ impl<'a> BlockMaxWandIterator<'a> {
         }
         let total_len = self.order.len();
         if write == 1 {
-            if total_len > 1 && self.order[0] > self.order[1] {
-                let val = self.order[0];
-                let pos = 1 + self.order[1..].partition_point(|&e| e < val);
-                self.order.copy_within(1..pos, 0);
-                self.order[pos - 1] = val;
-            }
+            self.place_single_repositioned(total_len);
             return;
         }
         self.order[..write].sort_unstable();
@@ -978,62 +973,78 @@ impl<'a> BlockMaxWandIterator<'a> {
             let left_max = self.order[write - 1];
             let right_end = self.order[write..].partition_point(|&e| e < left_max);
             if write + right_end < total_len / 2 {
-                if self.order_scratch.len() < write {
-                    self.order_scratch.resize(write, 0);
-                }
-                self.order_scratch[..write].copy_from_slice(&self.order[..write]);
-                let mut l = 0usize;
-                let mut r = write;
-                let r_end = write + right_end;
-                let mut out = 0usize;
-                while l < write && r < r_end {
-                    let lv = self.order_scratch[l];
-                    let rv = self.order[r];
-                    if lv <= rv {
-                        self.order[out] = lv;
-                        l += 1;
-                    } else {
-                        self.order[out] = rv;
-                        r += 1;
-                    }
-                    out += 1;
-                }
-                if l < write {
-                    self.order[out..out + (write - l)]
-                        .copy_from_slice(&self.order_scratch[l..write]);
-                }
+                self.merge_tail_from_scratch(write, right_end);
             } else {
-                if self.order_scratch.len() < total_len {
-                    self.order_scratch.resize(total_len, 0);
-                }
-                let (left, right) = self.order.split_at(write);
-                let scratch = &mut self.order_scratch[..total_len];
-                let mut l = 0usize;
-                let mut r = 0usize;
-                let mut out = 0usize;
-                while l < left.len() && r < right.len() {
-                    let lv = left[l];
-                    let rv = right[r];
-                    if lv <= rv {
-                        scratch[out] = lv;
-                        l += 1;
-                    } else {
-                        scratch[out] = rv;
-                        r += 1;
-                    }
-                    out += 1;
-                }
-                if l < left.len() {
-                    let rem = left.len() - l;
-                    scratch[out..out + rem].copy_from_slice(&left[l..]);
-                } else if r < right.len() {
-                    let rem = right.len() - r;
-                    scratch[out..out + rem].copy_from_slice(&right[r..]);
-                }
-                self.order_scratch.truncate(total_len);
-                std::mem::swap(&mut self.order, &mut self.order_scratch);
+                self.merge_tail_in_place(write, total_len);
             }
         }
+    }
+
+    fn place_single_repositioned(&mut self, total_len: usize) {
+        if total_len > 1 && self.order[0] > self.order[1] {
+            let val = self.order[0];
+            let pos = 1 + self.order[1..].partition_point(|&e| e < val);
+            self.order.copy_within(1..pos, 0);
+            self.order[pos - 1] = val;
+        }
+    }
+
+    fn merge_tail_from_scratch(&mut self, write: usize, right_end: usize) {
+        if self.order_scratch.len() < write {
+            self.order_scratch.resize(write, 0);
+        }
+        self.order_scratch[..write].copy_from_slice(&self.order[..write]);
+        let mut l = 0usize;
+        let mut r = write;
+        let r_end = write + right_end;
+        let mut out = 0usize;
+        while l < write && r < r_end {
+            let lv = self.order_scratch[l];
+            let rv = self.order[r];
+            if lv <= rv {
+                self.order[out] = lv;
+                l += 1;
+            } else {
+                self.order[out] = rv;
+                r += 1;
+            }
+            out += 1;
+        }
+        if l < write {
+            self.order[out..out + (write - l)].copy_from_slice(&self.order_scratch[l..write]);
+        }
+    }
+
+    fn merge_tail_in_place(&mut self, write: usize, total_len: usize) {
+        if self.order_scratch.len() < total_len {
+            self.order_scratch.resize(total_len, 0);
+        }
+        let (left, right) = self.order.split_at(write);
+        let scratch = &mut self.order_scratch[..total_len];
+        let mut l = 0usize;
+        let mut r = 0usize;
+        let mut out = 0usize;
+        while l < left.len() && r < right.len() {
+            let lv = left[l];
+            let rv = right[r];
+            if lv <= rv {
+                scratch[out] = lv;
+                l += 1;
+            } else {
+                scratch[out] = rv;
+                r += 1;
+            }
+            out += 1;
+        }
+        if l < left.len() {
+            let rem = left.len() - l;
+            scratch[out..out + rem].copy_from_slice(&left[l..]);
+        } else if r < right.len() {
+            let rem = right.len() - r;
+            scratch[out..out + rem].copy_from_slice(&right[r..]);
+        }
+        self.order_scratch.truncate(total_len);
+        std::mem::swap(&mut self.order, &mut self.order_scratch);
     }
 
     /// Recomputes the live bound from the cursors still in play.
@@ -1108,25 +1119,8 @@ impl<'a> BlockMaxWandIterator<'a> {
         if self.naive {
             return self.next_naive(target);
         }
-        if let Some(target) = target {
-            if self.doc_id.is_some_and(|current| current >= target) {
-                return true;
-            }
-            // Start the reposition at the next row the filter admits: a rejected
-            // row can never be scored, so no cursor needs to stop there.
-            let Some(target) = self.lift(target) else {
-                self.doc_id = None;
-                return false;
-            };
-            // Reposition every cursor below the target: the ones the last pivot
-            // parked on the candidate, and every cursor still in the heap that
-            // sits before it. A cursor the last round never parked on the
-            // candidate was left at its own document, and without this the next
-            // pivot would stop there and hand back a document *before* the one
-            // requested. The reference's heap variant does the same
-            // (`while (!head_.empty() && ctx_[head_.front()]->DocID() < target)
-            // PushBack(PopHead(), target)`, heap_blockmax_wand_iterator_impl.cpp:379).
-            self.skip_to(target);
+        if let Some(done) = self.reposition_for_target(target) {
+            return done;
         }
         loop {
             self.rounds += 1;
@@ -1160,28 +1154,12 @@ impl<'a> BlockMaxWandIterator<'a> {
             // reads below the bar here can still be a score above it. Stopping
             // the pivot too early is what loses the document: no pivot means the
             // round ends and that candidate is never scored.
-            let mut sum: f64 = 0.0;
-            let mut pivot = None;
-            let mut idx = 0usize;
             let thresh_conserv = if thresh_f64 > 0.0 {
                 thresh_f64 * (1.0 - live * eps_f64)
             } else {
                 thresh_f64
             };
-            for (pos, &entry) in self.order.iter().enumerate() {
-                let i = (entry & 0xffff_ffff) as usize;
-                sum += self.upper_bounds[i];
-                if sum >= thresh_conserv {
-                    let count = pos + 1;
-                    let widened = sum * (1.0 + (count as f64) * eps_f64);
-                    if widened >= thresh_f64 {
-                        pivot = Some((entry >> 32) as u64);
-                        idx = count;
-                        break;
-                    }
-                }
-            }
-            let Some(doc) = pivot else {
+            let Some((doc, mut idx)) = self.find_pivot(thresh_conserv, thresh_f64, eps_f64) else {
                 break;
             };
             while idx < self.order.len() && ((self.order[idx] >> 32) as u64) == doc {
@@ -1193,14 +1171,12 @@ impl<'a> BlockMaxWandIterator<'a> {
             // here is what makes the filter a seek instead of a post-score drop:
             // a rejected candidate would otherwise be decoded, bounded and
             // offered only to be thrown away, one pivot per rejected row.
-            if let Some(filter) = self.filter {
-                if !filter.contains(doc) {
-                    let Some(next) = filter.next_ge(doc + 1) else {
-                        break;
-                    };
-                    self.skip_to(next);
-                    continue;
-                }
+            if let Some(hop) = self.filter_hop(doc) {
+                let Some(next) = hop else {
+                    break;
+                };
+                self.skip_to(next);
+                continue;
             }
             // (2) Upper bound at the candidate. A cursor parked on the document
             // or inside a block that covers it contributes that block's bound; a
@@ -1210,43 +1186,7 @@ impl<'a> BlockMaxWandIterator<'a> {
             // Summed in `f64` with each step rounded up: this is the same
             // document-order sum as the pivot and, like it, stands in for a
             // score that `score_prefix` accumulates in creation order.
-            let mut sum_at_doc: f64 = 0.0;
-            for k in 0..self.prefix_len {
-                let entry = self.order[k];
-                let i = (entry & 0xffff_ffff) as usize;
-                if ((entry >> 32) as u64) != doc {
-                    if let Some(last) = self.cursors[i].block_last_at_or_after() {
-                        if last >= doc {
-                            let bound = if self.cursors[i].cur.is_some() {
-                                self.cursors[i].block_max(self.mode)
-                            } else {
-                                self.cursors[i]
-                                    .block_max_shallow_or(self.mode)
-                                    .unwrap_or_else(|| self.cursors[i].block_max(self.mode))
-                            };
-                            sum_at_doc += f64::from(bound);
-                            continue;
-                        }
-                    }
-                    if self.cursors[i].seek_shallow(doc) {
-                        let bound = self.cursors[i]
-                            .block_max_shallow_or(self.mode)
-                            .unwrap_or_else(|| self.cursors[i].block_max(self.mode));
-                        sum_at_doc += f64::from(bound);
-                        continue;
-                    }
-                    if self.cursors[i].done {
-                        continue;
-                    }
-                    self.cursors[i].seek(doc);
-                    self.resolve(i);
-                    if self.cursors[i].cur != Some(doc) {
-                        continue;
-                    }
-                }
-                let bound = self.cursors[i].block_max(self.mode);
-                sum_at_doc += f64::from(bound);
-            }
+            let sum_at_doc = self.sum_bounds_at_doc(doc);
             // (3) Decision, the same shape as the reference's: score only when
             // every prefix cursor is parked on the candidate, and only return a
             // document whose exact score beats the k-th.
@@ -1260,10 +1200,7 @@ impl<'a> BlockMaxWandIterator<'a> {
             // termination bar; the bounds themselves are exact `f32` values.
             let widened_at_doc = sum_at_doc * (1.0 + self.prefix_len as f64 * eps_f64);
             if widened_at_doc > thresh_f64 {
-                if self.order[..self.prefix_len]
-                    .iter()
-                    .all(|&e| self.cursors[(e & 0xffff_ffff) as usize].cur == Some(doc))
-                {
+                if self.prefix_parked_at(doc) {
                     let score = self.score_prefix();
                     if score > thresh_f64 {
                         self.doc_id = Some(doc);
@@ -1285,6 +1222,107 @@ impl<'a> BlockMaxWandIterator<'a> {
         }
         self.doc_id = None;
         false
+    }
+
+    fn reposition_for_target(&mut self, target: Option<u64>) -> Option<bool> {
+        let Some(target) = target else {
+            return None;
+        };
+        if self.doc_id.is_some_and(|current| current >= target) {
+            return Some(true);
+        }
+        // Start the reposition at the next row the filter admits: a rejected
+        // row can never be scored, so no cursor needs to stop there.
+        let Some(target) = self.lift(target) else {
+            self.doc_id = None;
+            return Some(false);
+        };
+        // Reposition every cursor below the target: the ones the last pivot
+        // parked on the candidate, and every cursor still in the heap that
+        // sits before it. A cursor the last round never parked on the
+        // candidate was left at its own document, and without this the next
+        // pivot would stop there and hand back a document *before* the one
+        // requested. The reference's heap variant does the same
+        // (`while (!head_.empty() && ctx_[head_.front()]->DocID() < target)
+        // PushBack(PopHead(), target)`, heap_blockmax_wand_iterator_impl.cpp:379).
+        self.skip_to(target);
+        None
+    }
+
+    fn find_pivot(
+        &mut self,
+        thresh_conserv: f64,
+        thresh_f64: f64,
+        eps_f64: f64,
+    ) -> Option<(u64, usize)> {
+        let mut sum: f64 = 0.0;
+        for (pos, &entry) in self.order.iter().enumerate() {
+            let i = (entry & 0xffff_ffff) as usize;
+            sum += self.upper_bounds[i];
+            if sum >= thresh_conserv {
+                let count = pos + 1;
+                let widened = sum * (1.0 + (count as f64) * eps_f64);
+                if widened >= thresh_f64 {
+                    return Some(((entry >> 32) as u64, count));
+                }
+            }
+        }
+        None
+    }
+
+    fn filter_hop(&self, doc: u64) -> Option<Option<u64>> {
+        let filter = self.filter?;
+        if filter.contains(doc) {
+            return None;
+        }
+        Some(filter.next_ge(doc + 1))
+    }
+
+    fn sum_bounds_at_doc(&mut self, doc: u64) -> f64 {
+        let mut sum_at_doc: f64 = 0.0;
+        for k in 0..self.prefix_len {
+            let entry = self.order[k];
+            let i = (entry & 0xffff_ffff) as usize;
+            if ((entry >> 32) as u64) != doc {
+                if let Some(last) = self.cursors[i].block_last_at_or_after() {
+                    if last >= doc {
+                        let bound = if self.cursors[i].cur.is_some() {
+                            self.cursors[i].block_max(self.mode)
+                        } else {
+                            self.cursors[i]
+                                .block_max_shallow_or(self.mode)
+                                .unwrap_or_else(|| self.cursors[i].block_max(self.mode))
+                        };
+                        sum_at_doc += f64::from(bound);
+                        continue;
+                    }
+                }
+                if self.cursors[i].seek_shallow(doc) {
+                    let bound = self.cursors[i]
+                        .block_max_shallow_or(self.mode)
+                        .unwrap_or_else(|| self.cursors[i].block_max(self.mode));
+                    sum_at_doc += f64::from(bound);
+                    continue;
+                }
+                if self.cursors[i].done {
+                    continue;
+                }
+                self.cursors[i].seek(doc);
+                self.resolve(i);
+                if self.cursors[i].cur != Some(doc) {
+                    continue;
+                }
+            }
+            let bound = self.cursors[i].block_max(self.mode);
+            sum_at_doc += f64::from(bound);
+        }
+        sum_at_doc
+    }
+
+    fn prefix_parked_at(&self, doc: u64) -> bool {
+        self.order[..self.prefix_len]
+            .iter()
+            .all(|&e| self.cursors[(e & 0xffff_ffff) as usize].cur == Some(doc))
     }
 
     /// Moves the prefix cursors that sit before doc up to it and restores order.
@@ -1389,10 +1427,53 @@ impl<'a> BlockMaxWandIterator<'a> {
         let start = from + 1;
         let prefix_len = self.prefix_len;
         let up_to = self.order.get(prefix_len).map(|&e| (e >> 32) as u64);
+        let mut next_doc = self.prepare_block_ranges(start, prefix_len);
 
+        // (2) Repeat "the current block range cannot compete" and push every
+        // cursor whose block ends at `min_last` forward by one block.
+        let eps_f64 = f64::from(f32::EPSILON);
+        let thresh_f64 = f64::from(self.threshold);
+        loop {
+            let (min_last, live_range, sum_range) = self.range_min_last_and_sum(next_doc);
+            if live_range == 0 {
+                break;
+            }
+            // '>' like the reference: a range that can only tie cannot produce a
+            // document that beats the k-th (ties never win on a larger doc id).
+            //
+            // Widened by `n * EPSILON` for the same reason as the termination
+            // bar: this sum is in document order, the score it protects is
+            // summed in creation order, and skipping a range whose real score
+            // clears the threshold drops the documents in it. The bounds here
+            // are exact `f32` values, so a `f64` sum plus the accumulation
+            // allowance covers every order.
+            let widened = sum_range * (1.0 + live_range as f64 * eps_f64);
+            if widened > thresh_f64 {
+                break;
+            }
+            let clamp_to_up_to = up_to.is_some_and(|up_to| min_last >= up_to);
+            if clamp_to_up_to {
+                // The range runs to the heap top, so everything below it can be
+                // crossed.
+                next_doc = next_doc.max(up_to.expect("checked above"));
+                break;
+            }
+            let skip_to = min_last + 1;
+            if skip_to <= next_doc {
+                break;
+            }
+            if !self.advance_blocks_ending_at(min_last, skip_to) {
+                break;
+            }
+            next_doc = skip_to;
+        }
+        next_doc
+    }
+
+    fn prepare_block_ranges(&mut self, start: u64, prefix_len: usize) -> u64 {
         // (1) + (2) init: Reposition the block cursor only (phase 1) and collect
         // `(last, bound, cursor_idx)` for phase 2 in a single pass over `0..prefix_len`.
-        let mut next_doc = start;
+        let next_doc = start;
         self.scratch_blocks.clear();
         for k in 0..prefix_len {
             let i = (self.order[k] & 0xffff_ffff) as usize;
@@ -1420,85 +1501,54 @@ impl<'a> BlockMaxWandIterator<'a> {
             };
             self.scratch_blocks.push((last, bound, i));
         }
-
-        // (2) Repeat "the current block range cannot compete" and push every
-        // cursor whose block ends at `min_last` forward by one block.
-        let eps_f64 = f64::from(f32::EPSILON);
-        let thresh_f64 = f64::from(self.threshold);
-        loop {
-            let mut sum_range: f64 = 0.0;
-            let mut live_range = 0usize;
-            let mut min_last = u64::MAX;
-            for &(last, bound, _) in &self.scratch_blocks {
-                if last < next_doc {
-                    continue;
-                }
-                sum_range += f64::from(bound);
-                live_range += 1;
-                if last < min_last {
-                    min_last = last;
-                }
-            }
-            if live_range == 0 {
-                break;
-            }
-            // '>' like the reference: a range that can only tie cannot produce a
-            // document that beats the k-th (ties never win on a larger doc id).
-            //
-            // Widened by `n * EPSILON` for the same reason as the termination
-            // bar: this sum is in document order, the score it protects is
-            // summed in creation order, and skipping a range whose real score
-            // clears the threshold drops the documents in it. The bounds here
-            // are exact `f32` values, so a `f64` sum plus the accumulation
-            // allowance covers every order.
-            let widened = sum_range * (1.0 + live_range as f64 * eps_f64);
-            if widened > thresh_f64 {
-                break;
-            }
-            // The reference advances every child whose block ends at
-            // `min_block_last`, not just the one picked as `earliest`.
-            let clamp_to_up_to = up_to.is_some_and(|up_to| min_last >= up_to);
-            if clamp_to_up_to {
-                // The range runs to the heap top, so everything below it can be
-                // crossed.
-                next_doc = next_doc.max(up_to.expect("checked above"));
-                break;
-            }
-            let skip_to = min_last + 1;
-            if skip_to <= next_doc {
-                break;
-            }
-            let mut moved = false;
-            for sb_idx in 0..self.scratch_blocks.len() {
-                if self.scratch_blocks[sb_idx].0 != min_last {
-                    continue;
-                }
-                let j = self.scratch_blocks[sb_idx].2;
-                if !self.cursors[j].seek_shallow(skip_to) && !self.cursors[j].done {
-                    self.cursors[j].seek(skip_to);
-                    self.cursors[j].ensure();
-                    self.child_advances += 1;
-                }
-                if let Some(last) = self.cursors[j].block_last_at_or_after() {
-                    let bound = match self.cursors[j].block_max_shallow_or(self.mode) {
-                        Some(bound) => bound,
-                        None => self.cursors[j].block_max(self.mode),
-                    };
-                    self.scratch_blocks[sb_idx].0 = last;
-                    self.scratch_blocks[sb_idx].1 = bound;
-                } else {
-                    self.scratch_blocks[sb_idx].0 = 0;
-                    self.scratch_blocks[sb_idx].1 = 0.0;
-                }
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-            next_doc = skip_to;
-        }
-
         next_doc
+    }
+
+    fn range_min_last_and_sum(&self, next_doc: u64) -> (u64, usize, f64) {
+        let mut sum_range: f64 = 0.0;
+        let mut live_range = 0usize;
+        let mut min_last = u64::MAX;
+        for &(last, bound, _) in &self.scratch_blocks {
+            if last < next_doc {
+                continue;
+            }
+            sum_range += f64::from(bound);
+            live_range += 1;
+            if last < min_last {
+                min_last = last;
+            }
+        }
+        (min_last, live_range, sum_range)
+    }
+
+    fn advance_blocks_ending_at(&mut self, min_last: u64, skip_to: u64) -> bool {
+        // The reference advances every child whose block ends at
+        // `min_block_last`, not just the one picked as `earliest`.
+        let mut moved = false;
+        for sb_idx in 0..self.scratch_blocks.len() {
+            if self.scratch_blocks[sb_idx].0 != min_last {
+                continue;
+            }
+            let j = self.scratch_blocks[sb_idx].2;
+            if !self.cursors[j].seek_shallow(skip_to) && !self.cursors[j].done {
+                self.cursors[j].seek(skip_to);
+                self.cursors[j].ensure();
+                self.child_advances += 1;
+            }
+            if let Some(last) = self.cursors[j].block_last_at_or_after() {
+                let bound = match self.cursors[j].block_max_shallow_or(self.mode) {
+                    Some(bound) => bound,
+                    None => self.cursors[j].block_max(self.mode),
+                };
+                self.scratch_blocks[sb_idx].0 = last;
+                self.scratch_blocks[sb_idx].1 = bound;
+            } else {
+                self.scratch_blocks[sb_idx].0 = 0;
+                self.scratch_blocks[sb_idx].1 = 0.0;
+            }
+            moved = true;
+        }
+        moved
     }
 
     /// Sums the exact BM25Score() of the prefix cursors, all parked on the same

@@ -152,46 +152,53 @@ fn bound_of(variant: u8, value: &Value) -> Option<Bound> {
         | variant::SMALL_INT
         | variant::INTEGER
         | variant::BIG_INT
-        | variant::HUGE_INT => Some(Bound::Integral(match value {
-            Value::Int(i) => *i,
-            Value::Str(s) => s.trim().parse::<i64>().ok()?,
-            _ => return None,
-        })),
-        variant::FLOAT | variant::DOUBLE => Some(Bound::Real(match value {
-            Value::Float(f) => *f,
-            Value::Int(i) => *i as f64,
-            Value::Str(s) => s.trim().parse::<f64>().ok()?,
-            _ => return None,
-        })),
-        variant::DATE | variant::TIME => {
-            let text = match value {
-                Value::Str(s) => s.clone(),
-                other => other.to_slt_string(),
-            };
-            // `DateT` / `TimeT` hold the ordered day / second count; the
-            // storage layer already renders the text form, so the count comes
-            // from the same conversion the block writer uses.
-            Some(Bound::Day(ordinal_of(variant, &text)?))
-        }
-        variant::DATE_TIME | variant::TIMESTAMP => {
-            let text = match value {
-                Value::Str(s) => s.clone(),
-                other => other.to_slt_string(),
-            };
-            Some(Bound::Stamp(
-                ordinal_of(variant::DATE, &text)?,
-                ordinal_of(variant::TIME, &text)?,
-            ))
-        }
-        variant::VARCHAR => {
-            let text = match value {
-                Value::Str(s) => s.as_bytes().to_vec(),
-                other => other.to_slt_string().into_bytes(),
-            };
-            Some(Bound::Text(Text::lowest().truncate(&text)))
-        }
+        | variant::HUGE_INT => Some(Bound::Integral(integer_value_of(value)?)),
+        variant::FLOAT | variant::DOUBLE => Some(Bound::Real(real_value_of(value)?)),
+        variant::DATE | variant::TIME => day_bound(variant, value),
+        variant::DATE_TIME | variant::TIMESTAMP => stamp_bound(variant, value),
+        variant::VARCHAR => Some(Bound::Text(Text::lowest().truncate(&text_bytes(value)))),
         _ => None,
     }
+}
+
+fn integer_value_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(i) => Some(*i),
+        Value::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn real_value_of(value: &Value) -> Option<f64> {
+    match value {
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => Some(*i as f64),
+        Value::Str(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Str(s) => s.clone(),
+        other => other.to_slt_string(),
+    }
+}
+
+fn day_bound(variant: u8, value: &Value) -> Option<Bound> {
+    let text = value_text(value);
+    // `DateT` / `TimeT` hold the ordered day / second count; the
+    // storage layer already renders the text form, so the count comes
+    // from the same conversion the block writer uses.
+    Some(Bound::Day(ordinal_of(variant, &text)?))
+}
+
+fn stamp_bound(_variant: u8, value: &Value) -> Option<Bound> {
+    let text = value_text(value);
+    Some(Bound::Stamp(
+        ordinal_of(variant::DATE, &text)?,
+        ordinal_of(variant::TIME, &text)?,
+    ))
 }
 
 /// The raw bytes of a string value, for the comparisons `SetToTruncate`'s
@@ -260,45 +267,112 @@ fn less(variant: u8, a: &Bound, b: &Bound) -> bool {
 
 /// Reads one bound of `variant` from `bytes` at `at`.
 fn decode_bound(variant: u8, bytes: &[u8], at: &mut usize) -> Option<Bound> {
-    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
-        let out = bytes.get(*at..*at + n)?;
-        *at += n;
-        Some(out)
-    };
-    Some(match variant {
-        variant::TINY_INT => Bound::Integral(*take(at, 1)?.first()? as i8 as i64),
-        variant::SMALL_INT => {
-            Bound::Integral(i16::from_le_bytes(take(at, 2)?.try_into().ok()?) as i64)
+    match variant {
+        variant::TINY_INT
+        | variant::SMALL_INT
+        | variant::INTEGER
+        | variant::BIG_INT
+        | variant::HUGE_INT => decode_integral_bound(variant, bytes, at),
+        variant::FLOAT | variant::DOUBLE => decode_real_bound(variant, bytes, at),
+        variant::DATE | variant::TIME | variant::DATE_TIME | variant::TIMESTAMP => {
+            decode_temporal_bound(variant, bytes, at)
         }
-        variant::INTEGER => {
-            Bound::Integral(i32::from_le_bytes(take(at, 4)?.try_into().ok()?) as i64)
-        }
-        variant::BIG_INT => Bound::Integral(i64::from_le_bytes(take(at, 8)?.try_into().ok()?)),
-        variant::HUGE_INT => {
-            let upper = i64::from_le_bytes(take(at, 8)?.try_into().ok()?);
-            let lower = i64::from_le_bytes(take(at, 8)?.try_into().ok()?);
-            // The min/max half only ever stores a sign-extended i64 (see
-            // `encode`), so the lower half carries the value.
-            let _ = upper;
-            Bound::Integral(lower)
-        }
-        variant::DATE | variant::TIME => {
-            Bound::Day(i32::from_le_bytes(take(at, 4)?.try_into().ok()?))
-        }
-        variant::DATE_TIME | variant::TIMESTAMP => Bound::Stamp(
-            i32::from_le_bytes(take(at, 4)?.try_into().ok()?),
-            i32::from_le_bytes(take(at, 4)?.try_into().ok()?),
-        ),
-        variant::VARCHAR => {
-            let mut text = Text::lowest();
-            text.bytes.copy_from_slice(take(at, VARCHAR_STORED)?);
-            text.len = *take(at, 1)?.first()?;
-            Bound::Text(text)
-        }
-        variant::FLOAT => Bound::Real(f32::from_le_bytes(take(at, 4)?.try_into().ok()?) as f64),
-        variant::DOUBLE => Bound::Real(f64::from_le_bytes(take(at, 8)?.try_into().ok()?)),
+        variant::VARCHAR => decode_text_bound(bytes, at),
+        _ => None,
+    }
+}
+
+fn read_filter_u32(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    Some(u32::from_le_bytes(take_bound_bytes(bytes, at, 4)?.try_into().ok()?) as usize)
+}
+
+fn take_bound_bytes<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let out = bytes.get(*at..*at + n)?;
+    *at += n;
+    Some(out)
+}
+
+fn read_u8_bound(bytes: &[u8], at: &mut usize) -> Option<u8> {
+    take_bound_bytes(bytes, at, 1)?.first().copied()
+}
+
+fn read_i16_bound(bytes: &[u8], at: &mut usize) -> Option<i16> {
+    Some(i16::from_le_bytes(
+        take_bound_bytes(bytes, at, 2)?.try_into().ok()?,
+    ))
+}
+
+fn read_i32_bound(bytes: &[u8], at: &mut usize) -> Option<i32> {
+    Some(i32::from_le_bytes(
+        take_bound_bytes(bytes, at, 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_i64_bound(bytes: &[u8], at: &mut usize) -> Option<i64> {
+    Some(i64::from_le_bytes(
+        take_bound_bytes(bytes, at, 8)?.try_into().ok()?,
+    ))
+}
+
+fn read_f32_bound(bytes: &[u8], at: &mut usize) -> Option<f32> {
+    Some(f32::from_le_bytes(
+        take_bound_bytes(bytes, at, 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_f64_bound(bytes: &[u8], at: &mut usize) -> Option<f64> {
+    Some(f64::from_le_bytes(
+        take_bound_bytes(bytes, at, 8)?.try_into().ok()?,
+    ))
+}
+
+fn decode_huge_int_bound(bytes: &[u8], at: &mut usize) -> Option<i64> {
+    let upper = read_i64_bound(bytes, at)?;
+    let lower = read_i64_bound(bytes, at)?;
+    // The min/max half only ever stores a sign-extended i64 (see
+    // `encode`), so the lower half carries the value.
+    let _ = upper;
+    Some(lower)
+}
+
+fn decode_integral_bound(variant: u8, bytes: &[u8], at: &mut usize) -> Option<Bound> {
+    let value = match variant {
+        variant::TINY_INT => i64::from(read_u8_bound(bytes, at)? as i8),
+        variant::SMALL_INT => i64::from(read_i16_bound(bytes, at)?),
+        variant::INTEGER => i64::from(read_i32_bound(bytes, at)?),
+        variant::BIG_INT => read_i64_bound(bytes, at)?,
+        variant::HUGE_INT => decode_huge_int_bound(bytes, at)?,
         _ => return None,
-    })
+    };
+    Some(Bound::Integral(value))
+}
+
+fn decode_real_bound(variant: u8, bytes: &[u8], at: &mut usize) -> Option<Bound> {
+    let value = match variant {
+        variant::FLOAT => f64::from(read_f32_bound(bytes, at)?),
+        variant::DOUBLE => read_f64_bound(bytes, at)?,
+        _ => return None,
+    };
+    Some(Bound::Real(value))
+}
+
+fn decode_temporal_bound(variant: u8, bytes: &[u8], at: &mut usize) -> Option<Bound> {
+    match variant {
+        variant::DATE | variant::TIME => Some(Bound::Day(read_i32_bound(bytes, at)?)),
+        variant::DATE_TIME | variant::TIMESTAMP => Some(Bound::Stamp(
+            read_i32_bound(bytes, at)?,
+            read_i32_bound(bytes, at)?,
+        )),
+        _ => None,
+    }
+}
+
+fn decode_text_bound(bytes: &[u8], at: &mut usize) -> Option<Bound> {
+    let mut text = Text::lowest();
+    text.bytes
+        .copy_from_slice(take_bound_bytes(bytes, at, VARCHAR_STORED)?);
+    text.len = read_u8_bound(bytes, at)?;
+    Some(Bound::Text(text))
 }
 
 fn encode(variant: u8, bound: &Bound, out: &mut Vec<u8>) {
@@ -474,31 +548,26 @@ impl Filters {
     /// layout), which the caller treats as "cannot prune".
     pub fn decode(bytes: &[u8]) -> Option<Filters> {
         let mut at = 0usize;
-        let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
-            let out = bytes.get(*at..*at + n)?;
-            *at += n;
-            Some(out)
-        };
-        let total = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
+        let total = read_filter_u32(bytes, &mut at)?;
         if total != bytes.len() {
             return None;
         }
-        take(&mut at, 8)?; // build_time
-                           // Both halves' size fields include themselves: `probabilistic` spans
-                           // `[size(4)][count(4)][2 * column_count]`.
-        let probabilistic = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
+        take_bound_bytes(bytes, &mut at, 8)?; // build_time
+                                              // Both halves' size fields include themselves: `probabilistic` spans
+                                              // `[size(4)][count(4)][2 * column_count]`.
+        let probabilistic = read_filter_u32(bytes, &mut at)?;
         let probabilistic_at = at - 4;
-        let columns = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
+        let columns = read_filter_u32(bytes, &mut at)?;
         let minmax_at = probabilistic_at + probabilistic;
         at = minmax_at;
-        let minmax = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
-        let minmax_columns = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
+        let minmax = read_filter_u32(bytes, &mut at)?;
+        let minmax_columns = read_filter_u32(bytes, &mut at)?;
         if minmax_columns != columns || minmax_at + minmax > bytes.len() {
             return None;
         }
         let mut out = Vec::with_capacity(columns);
         for _ in 0..columns {
-            let variant = *take(&mut at, 1)?.first()?;
+            let variant = *take_bound_bytes(bytes, &mut at, 1)?.first()?;
             if variant == variant::MONOSTATE {
                 out.push(None);
                 continue;
