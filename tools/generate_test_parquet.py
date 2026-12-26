@@ -143,5 +143,6 @@ def generate(generate_if_exist: bool, copy_dir: str):
         slt_file.write(f"DROP TABLE {table_name_err};\n")
         slt_file.write("\n")
 
+
 if __name__ == "__main__":
     run_generate(generate)

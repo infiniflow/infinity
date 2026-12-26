@@ -139,7 +139,7 @@ const fetchTableList = async <T,>(
   table_name: string,
   suffix: string,
   key: string,
-  map: (item: any) => T = (item) => item as T
+  map: (item: unknown) => T = (item) => item as T
 ): Promise<T[]> => {
   try {
     const x = await get(
@@ -155,7 +155,7 @@ const fetchTableList = async <T,>(
   }
 };
 
-export const showTableColumns = ({
+export const showTableColumns = async ({
   database_name,
   table_name
 }: {
@@ -164,7 +164,7 @@ export const showTableColumns = ({
 }): Promise<ITableColumns[]> =>
   fetchTableList(database_name, table_name, ApiUrl.columns, 'columns');
 
-export const showTableIndexes = ({
+export const showTableIndexes = async ({
   database_name,
   table_name
 }: {
@@ -177,14 +177,22 @@ export const showTableIndexes = ({
     ApiUrl.indexes,
     'indexes',
     // The server names the projected columns `index_column_names`.
-    (index: any) => ({
-      index_name: index.index_name,
-      index_type: index.index_type ?? '-',
-      columns: index.index_column_names ?? index.columns ?? '-'
-    })
+    (index: unknown) => {
+      const value = index as {
+        index_name: string;
+        index_type?: string;
+        index_column_names?: string;
+        columns?: string;
+      };
+      return {
+        index_name: value.index_name,
+        index_type: value.index_type ?? '-',
+        columns: value.index_column_names ?? value.columns ?? '-'
+      };
+    }
   );
 
-export const showTableSegments = ({
+export const showTableSegments = async ({
   database_name,
   table_name
 }: {
