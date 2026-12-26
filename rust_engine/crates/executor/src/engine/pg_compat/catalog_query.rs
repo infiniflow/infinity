@@ -41,6 +41,36 @@ pub(super) fn select_with_outer(
     sources: &Sources,
     outer_values: &[&[Value]],
 ) -> Result<QueryResult, QueryError> {
+    let select = validate_catalog_select(query, scalars)?;
+    let order = order_keys(query, scalars)?;
+    let (limit, offset) = select_limits(query, scalars)?;
+    let count = is_count_projection(&select.projection);
+    let joins = select_joins(select)?;
+    let joined = sources.joined_rows(joins, scalars, outer_values)?;
+    let (mut selected, matches) =
+        collect_catalog_rows(select, count, order, sources, scalars, outer_values, joined)?;
+    sort_selected_rows(order, &mut selected);
+    let offset = page_offset(offset);
+    let limit = page_limit(limit);
+    if count {
+        return Ok(count_query_result(description, matches, offset, limit));
+    }
+    project_catalog_rows(
+        &select.projection,
+        selected,
+        offset,
+        limit,
+        description,
+        sources,
+        scalars,
+        outer_values,
+    )
+}
+
+fn validate_catalog_select<'a>(
+    query: &'a ast::Query,
+    scalars: &Scalars<'_>,
+) -> Result<&'a ast::Select, QueryError> {
     let select = ordinary_select(query)?;
     if !matches!(&select.distinct, None | Some(ast::Distinct::All)) {
         return Err(QueryError::new(
@@ -51,38 +81,60 @@ pub(super) fn select_with_outer(
     if let Some(where_clause) = &select.selection {
         validate_predicate(scalars, where_clause, "WHERE")?;
     }
-    let order = match query.order_by.as_ref().map(|order| &order.kind) {
-        None => &[][..],
+    validate_subqueries(&select.projection, scalars)?;
+    Ok(select)
+}
+
+fn order_keys<'a>(
+    query: &'a ast::Query,
+    scalars: &Scalars<'_>,
+) -> Result<&'a [ast::OrderByExpr], QueryError> {
+    let expressions = match query.order_by.as_ref().map(|order| &order.kind) {
+        None => return Ok(&[]),
         Some(ast::OrderByKind::Expressions(expressions)) => expressions,
         _ => return Err(QueryError::new("0A000", "unsupported PostgreSQL ORDER BY")),
     };
-    validate_subqueries(&select.projection, scalars)?;
-    for key in order {
+    for key in expressions {
         scalars.describe(&key.expr)?;
         validate_subqueries(&key.expr, scalars)?;
     }
-    let (limit, offset) = select_limits(query, scalars)?;
-    let count = match select.projection.as_slice() {
+    Ok(expressions)
+}
+
+fn is_count_projection(projection: &[ast::SelectItem]) -> bool {
+    match projection {
         [ast::SelectItem::UnnamedExpr(ast::Expr::Function(function))]
         | [ast::SelectItem::ExprWithAlias {
             expr: ast::Expr::Function(function),
             ..
         }] => planner::postgres::is_count_star(function),
         _ => false,
-    };
-    let joins = match select.from.as_slice() {
-        [] => &[][..],
-        [from] => &from.joins,
-        _ => {
-            return Err(QueryError::new(
-                "0A000",
-                "unsupported PostgreSQL catalog FROM clause",
-            ))
-        }
-    };
+    }
+}
+
+fn select_joins(select: &ast::Select) -> Result<&[ast::Join], QueryError> {
+    match select.from.as_slice() {
+        [] => Ok(&[]),
+        [from] => Ok(&from.joins),
+        _ => Err(QueryError::new(
+            "0A000",
+            "unsupported PostgreSQL catalog FROM clause",
+        )),
+    }
+}
+
+fn collect_catalog_rows(
+    select: &ast::Select,
+    count: bool,
+    order: &[ast::OrderByExpr],
+    sources: &Sources,
+    scalars: &Scalars<'_>,
+    outer_values: &[&[Value]],
+    joined: Vec<JoinedRow>,
+) -> Result<(Vec<(JoinedRow, Vec<Value>)>, i64), QueryError> {
     let mut selected = Vec::new();
     let mut matches = 0_i64;
-    for row in sources.joined_rows(joins, scalars, outer_values)? {
+    for row in joined {
         let mut values = sources.bind_row(&row);
         values.extend_from_slice(outer_values);
         let scoped = Scalars {
@@ -105,39 +157,69 @@ pub(super) fn select_with_outer(
             .collect::<Result<Vec<_>, _>>()?;
         selected.push((row, sort_values));
     }
-    if !order.is_empty() {
-        selected.sort_by(|(_, left), (_, right)| {
-            order
-                .iter()
-                .zip(left.iter().zip(right))
-                .map(|(key, (left, right))| {
-                    let asc = key.options.asc.unwrap_or(true);
-                    let nulls_first = key.options.nulls_first.unwrap_or(!asc);
-                    order_values(left, right, asc, nulls_first)
-                })
-                .find(|order| !order.is_eq())
-                .unwrap_or(Ordering::Equal)
-        });
+    Ok((selected, matches))
+}
+
+fn sort_selected_rows(order: &[ast::OrderByExpr], selected: &mut [(JoinedRow, Vec<Value>)]) {
+    if order.is_empty() {
+        return;
     }
-    let offset = offset
+    selected.sort_by(|(_, left), (_, right)| {
+        order
+            .iter()
+            .zip(left.iter().zip(right))
+            .map(|(key, (left, right))| {
+                let asc = key.options.asc.unwrap_or(true);
+                let nulls_first = key.options.nulls_first.unwrap_or(!asc);
+                order_values(left, right, asc, nulls_first)
+            })
+            .find(|order| !order.is_eq())
+            .unwrap_or(Ordering::Equal)
+    });
+}
+
+fn page_offset(offset: Option<u64>) -> usize {
+    offset
         .and_then(|offset| usize::try_from(offset).ok())
-        .unwrap_or(0);
-    let limit = limit
+        .unwrap_or(0)
+}
+
+fn page_limit(limit: Option<u64>) -> usize {
+    limit
         .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(usize::MAX);
-    if count {
-        let columns = description.into_iter().map(|column| column.name).collect();
-        let rows = if limit == 0 || offset > 0 {
-            Batch::empty(1)
-        } else {
-            Batch::from_rows(vec![vec![Value::Int(matches)]])
-        };
-        return Ok(QueryResult::Rows {
-            columns,
-            rows,
-            total_hits_count: None,
-        });
+        .unwrap_or(usize::MAX)
+}
+
+fn count_query_result(
+    description: Vec<ResultColumn>,
+    matches: i64,
+    offset: usize,
+    limit: usize,
+) -> QueryResult {
+    let columns = description.into_iter().map(|column| column.name).collect();
+    let rows = if limit == 0 || offset > 0 {
+        Batch::empty(1)
+    } else {
+        Batch::from_rows(vec![vec![Value::Int(matches)]])
+    };
+    QueryResult::Rows {
+        columns,
+        rows,
+        total_hits_count: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_catalog_rows(
+    projection: &[ast::SelectItem],
+    selected: Vec<(JoinedRow, Vec<Value>)>,
+    offset: usize,
+    limit: usize,
+    description: Vec<ResultColumn>,
+    sources: &Sources,
+    scalars: &Scalars<'_>,
+    outer_values: &[&[Value]],
+) -> Result<QueryResult, QueryError> {
     let mut output = Vec::new();
     for (row, _) in selected.into_iter().skip(offset).take(limit) {
         reserve_row(
@@ -152,7 +234,7 @@ pub(super) fn select_with_outer(
             ..*scalars
         };
         output.push(project_row(
-            &select.projection,
+            projection,
             &scoped,
             &values,
             description.len(),
@@ -326,85 +408,132 @@ impl Sources {
         scalars: &Scalars<'_>,
         outer_values: &[&[Value]],
     ) -> Result<Vec<JoinedRow>, QueryError> {
-        let mut result = Vec::new();
-        if let Some(first) = self.data.first() {
-            for index in 0..first.len() {
-                reserve_row(&mut scalars.materialization.borrow_mut(), 1, 0)?;
-                result.push(vec![Some(index)]);
-            }
-        } else {
-            result.push(Vec::new());
-        }
+        let mut result = initial_join_rows(&self.data, scalars)?;
         for (index, join) in joins.iter().enumerate() {
-            let relation = index + 1;
-            let (on, left_outer) = join_on(join)?;
-            let visible = join_scope(scalars.relations, relation, self.data.len());
-            let scoped = Scalars {
-                relations: &visible,
-                ..*scalars
-            };
-            validate_predicate(&scoped, on, "JOIN ON")?;
-            // Apply equality predicates on the right relation once before
-            // trying pairs. A correlated predicate then runs only against
-            // candidates of the right kind, including in a LEFT JOIN.
-            let mut filters = Vec::new();
-            local_equalities(on, &scoped, relation, &mut filters)?;
-            let candidates = if filters.is_empty() {
-                None
-            } else {
-                let mut candidates = Vec::new();
-                for (row_index, row) in self.data[relation].iter().enumerate() {
-                    if matches_all(row, &filters)? {
-                        reserve_row(
-                            &mut scoped.materialization.borrow_mut(),
-                            0,
-                            size_of::<usize>(),
-                        )?;
-                        candidates.push(row_index);
-                    }
-                }
-                Some(candidates)
-            };
-            let candidate_count = candidates
-                .as_ref()
-                .map_or(self.data[relation].len(), Vec::len);
-            let mut next = Vec::new();
-            for left in result {
-                let start = next.len();
-                let mut values = self.bind_row(&left);
-                values.push(&[]);
-                values.extend_from_slice(outer_values);
-                for position in 0..candidate_count {
-                    let right = candidates.as_ref().map_or(position, |rows| rows[position]);
-                    // Count attempted pairs as well as the materialized matches.
-                    scoped
-                        .materialization
-                        .borrow_mut()
-                        .charge(64)
-                        .ok_or_else(limit_error)?;
-                    values[relation] = &self.data[relation][right];
-                    let eval_scope = Scalars {
-                        row: Some(&values),
-                        ..scoped
-                    };
-                    if matches!(eval(&eval_scope, on)?, Value::Bool(true)) {
-                        reserve_row(&mut scoped.materialization.borrow_mut(), relation + 1, 0)?;
-                        let mut matched = left.clone();
-                        matched.push(Some(right));
-                        next.push(matched);
-                    }
-                }
-                if left_outer && next.len() == start {
-                    reserve_row(&mut scoped.materialization.borrow_mut(), relation + 1, 0)?;
-                    let mut padded = left;
-                    padded.push(None);
-                    next.push(padded);
-                }
-            }
-            result = next;
+            result = self.join_one(result, index + 1, join, scalars, outer_values)?;
         }
         Ok(result)
     }
+
+    fn join_one(
+        &self,
+        left_rows: Vec<JoinedRow>,
+        relation: usize,
+        join: &ast::Join,
+        scalars: &Scalars<'_>,
+        outer_values: &[&[Value]],
+    ) -> Result<Vec<JoinedRow>, QueryError> {
+        let (on, left_outer) = join_on(join)?;
+        let visible = join_scope(scalars.relations, relation, self.data.len());
+        let scoped = Scalars {
+            relations: &visible,
+            ..*scalars
+        };
+        validate_predicate(&scoped, on, "JOIN ON")?;
+        // Apply equality predicates on the right relation once before
+        // trying pairs. A correlated predicate then runs only against
+        // candidates of the right kind, including in a LEFT JOIN.
+        let mut filters = Vec::new();
+        local_equalities(on, &scoped, relation, &mut filters)?;
+        let candidates = self.join_candidates(relation, &filters, &scoped)?;
+        join_pairs(
+            self,
+            left_rows,
+            relation,
+            on,
+            left_outer,
+            candidates.as_deref(),
+            outer_values,
+            &scoped,
+        )
+    }
+
+    fn join_candidates(
+        &self,
+        relation: usize,
+        filters: &[LocalEquality],
+        scoped: &Scalars<'_>,
+    ) -> Result<Option<Vec<usize>>, QueryError> {
+        if filters.is_empty() {
+            return Ok(None);
+        }
+        let mut candidates = Vec::new();
+        for (row_index, row) in self.data[relation].iter().enumerate() {
+            if matches_all(row, filters)? {
+                reserve_row(
+                    &mut scoped.materialization.borrow_mut(),
+                    0,
+                    size_of::<usize>(),
+                )?;
+                candidates.push(row_index);
+            }
+        }
+        Ok(Some(candidates))
+    }
+}
+
+fn initial_join_rows(
+    data: &[CatalogRows],
+    scalars: &Scalars<'_>,
+) -> Result<Vec<JoinedRow>, QueryError> {
+    let mut result = Vec::new();
+    if let Some(first) = data.first() {
+        for index in 0..first.len() {
+            reserve_row(&mut scalars.materialization.borrow_mut(), 1, 0)?;
+            result.push(vec![Some(index)]);
+        }
+    } else {
+        result.push(Vec::new());
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_pairs(
+    sources: &Sources,
+    left_rows: Vec<JoinedRow>,
+    relation: usize,
+    on: &ast::Expr,
+    left_outer: bool,
+    candidates: Option<&[usize]>,
+    outer_values: &[&[Value]],
+    scoped: &Scalars<'_>,
+) -> Result<Vec<JoinedRow>, QueryError> {
+    let candidate_count = candidates.map_or(sources.data[relation].len(), <[usize]>::len);
+    let mut next = Vec::new();
+    for left in left_rows {
+        let start = next.len();
+        let mut values = sources.bind_row(&left);
+        values.push(&[]);
+        values.extend_from_slice(outer_values);
+        for position in 0..candidate_count {
+            let right = candidates.map_or(position, |rows| rows[position]);
+            // Count attempted pairs as well as the materialized matches.
+            scoped
+                .materialization
+                .borrow_mut()
+                .charge(64)
+                .ok_or_else(limit_error)?;
+            values[relation] = &sources.data[relation][right];
+            let eval_scope = Scalars {
+                row: Some(&values),
+                ..*scoped
+            };
+            if matches!(eval(&eval_scope, on)?, Value::Bool(true)) {
+                reserve_row(&mut scoped.materialization.borrow_mut(), relation + 1, 0)?;
+                let mut matched = left.clone();
+                matched.push(Some(right));
+                next.push(matched);
+            }
+        }
+        if left_outer && next.len() == start {
+            reserve_row(&mut scoped.materialization.borrow_mut(), relation + 1, 0)?;
+            let mut padded = left;
+            padded.push(None);
+            next.push(padded);
+        }
+    }
+    Ok(next)
 }
 
 struct LocalEquality {
