@@ -46,6 +46,8 @@ use common::{Error, Result, TxnTimeStamp};
 use storage::data_block::{BlockValue, DataBlock};
 use storage::{KvBatchKind, MetaStore, WalCmd, WalEntry, WalEntryIterator, WalManager, WalRowId};
 
+type TableFloors = std::collections::HashMap<String, TxnTimeStamp>;
+
 /// Row record prefix of the engine's KV keys (`row:{table}:{seq:016}`).
 const ROW_PREFIX: &str = "row:";
 /// Tombstone prefix (`del:{table}:{seq:016}`).
@@ -1820,16 +1822,7 @@ impl TxnManager {
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
         note_wal_progress(WalProgress::Appending);
-        let append_seq = match self
-            .wal
-            .run_owned(move |wal| {
-                Box::pin(async move {
-                    wal.append(&entry).await?;
-                    Ok::<u64, Error>(wal.appended_seq())
-                })
-            })
-            .await
-        {
+        let append_seq = match self.append_wal_entry(entry).await {
             Ok(seq) => seq,
             Err(error) => {
                 on_rejection().await?;
@@ -2093,6 +2086,17 @@ impl TxnManager {
         .await
     }
 
+    async fn append_wal_entry(&self, entry: WalEntry) -> Result<u64> {
+        self.wal
+            .run_owned(move |wal| {
+                Box::pin(async move {
+                    wal.append(&entry).await?;
+                    Ok::<u64, Error>(wal.appended_seq())
+                })
+            })
+            .await
+    }
+
     /// [`Self::recover_into`] with a floor **per table**.
     ///
     /// A block's `create` timestamp says what that table's files already hold;
@@ -2107,7 +2111,7 @@ impl TxnManager {
     pub async fn recover_into_floors(
         &self,
         checkpoint_ts: TxnTimeStamp,
-        block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+        block_floors: &TableFloors,
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
         patches: &mut Vec<ReplayedPatch>,
@@ -2129,8 +2133,8 @@ impl TxnManager {
     pub async fn recover_into_floors_with_ids(
         &self,
         checkpoint_ts: TxnTimeStamp,
-        block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
-        block_id_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+        block_floors: &TableFloors,
+        block_id_floors: &TableFloors,
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
         patches: &mut Vec<ReplayedPatch>,
@@ -2413,15 +2417,7 @@ impl TxnManager {
                 timestamp: begin_ts,
             }],
         );
-        let append_seq = self
-            .wal
-            .run_owned(move |wal| {
-                Box::pin(async move {
-                    wal.append(&entry).await?;
-                    Ok::<u64, Error>(wal.appended_seq())
-                })
-            })
-            .await?;
+        let append_seq = self.append_wal_entry(entry).await?;
         let finalize =
             StandaloneFinalize::new(self, TxnOp::Cleanup, commit_ts, append_seq, begin_ts);
         // Publish the append frontier before waiting for the fsync: a

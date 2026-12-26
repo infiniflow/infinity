@@ -92,65 +92,43 @@ impl TransactionType {
     /// C++: `TransactionType2Str` (`txn_state.cppm:103`); unlisted kinds fall
     /// back to `"Normal"` in the reference.
     pub fn as_str(self) -> &'static str {
-        transaction_type_str_a(self)
-            .or_else(|| transaction_type_str_b(self))
-            .or_else(|| transaction_type_str_c(self))
-            .unwrap_or("Normal")
+        use TransactionType::*;
+        match self {
+            Dummy => "Dummy",
+            SkippedCheckpoint => "Skipped_Checkpoint",
+            Read => "Read",
+            Append => "Append",
+            Delete => "Delete",
+            CreateIndex => "CreateIndex",
+            OptimizeIndex => "optimize_index",
+            AlterIndex => "alter_index",
+            Compact => "compact",
+            DumpMemIndex => "Dump mem index",
+            Import => "import",
+            Update => "update",
+            Replay => "Replay",
+            Recovery => "Recovery",
+            NewCheckpoint => "NewCheckpoint",
+            CreateDb => "CreateDB",
+            CreateTable => "CreateTable",
+            RestoreTable => "RestoreTable",
+            RestoreDatabase => "RestoreDatabase",
+            RestoreSystem => "RestoreSystem",
+            RenameTable => "RenameTable",
+            DropDb => "DropDB",
+            DropTable => "DropTable",
+            DropIndex => "DropIndex",
+            AddColumn => "AddColumn",
+            DropColumn => "DropColumn",
+            Cleanup => "Cleanup",
+            Invalid => "Invalid",
+            CreateTableSnapshot => "CreateTableSnapshot",
+            CreateDbSnapshot => "CreateDBSnapshot",
+            CreateSystemSnapshot => "CreateSystemSnapshot",
+            DropSnapshot => "DropSnapshot",
+            SetCommand => "SetCommand",
+        }
     }
-}
-
-fn transaction_type_str_a(kind: TransactionType) -> Option<&'static str> {
-    use TransactionType::*;
-    Some(match kind {
-        Dummy => "Dummy",
-        SkippedCheckpoint => "Skipped_Checkpoint",
-        Read => "Read",
-        Append => "Append",
-        Delete => "Delete",
-        CreateIndex => "CreateIndex",
-        OptimizeIndex => "optimize_index",
-        AlterIndex => "alter_index",
-        Compact => "compact",
-        DumpMemIndex => "Dump mem index",
-        Import => "import",
-        _ => return None,
-    })
-}
-
-fn transaction_type_str_b(kind: TransactionType) -> Option<&'static str> {
-    use TransactionType::*;
-    Some(match kind {
-        Update => "update",
-        Replay => "Replay",
-        Recovery => "Recovery",
-        NewCheckpoint => "NewCheckpoint",
-        CreateDb => "CreateDB",
-        CreateTable => "CreateTable",
-        RestoreTable => "RestoreTable",
-        RestoreDatabase => "RestoreDatabase",
-        RestoreSystem => "RestoreSystem",
-        RenameTable => "RenameTable",
-        DropDb => "DropDB",
-        _ => return None,
-    })
-}
-
-fn transaction_type_str_c(kind: TransactionType) -> Option<&'static str> {
-    use TransactionType::*;
-    Some(match kind {
-        DropTable => "DropTable",
-        DropIndex => "DropIndex",
-        AddColumn => "AddColumn",
-        DropColumn => "DropColumn",
-        Cleanup => "Cleanup",
-        Invalid => "Invalid",
-        CreateTableSnapshot => "CreateTableSnapshot",
-        CreateDbSnapshot => "CreateDBSnapshot",
-        CreateSystemSnapshot => "CreateSystemSnapshot",
-        DropSnapshot => "DropSnapshot",
-        SetCommand => "SetCommand",
-        _ => return None,
-    })
 }
 
 /// C++: `TransactionType2Str`.

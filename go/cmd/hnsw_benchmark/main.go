@@ -79,6 +79,54 @@ func synthVec(i int, dim int) []float64 {
 	return v
 }
 
+func resolveDataset(dataset string, basePath, queryPath, gtPath *string, dim int) int {
+	switch dataset {
+	case "sift1m":
+		dim = 128
+		if *basePath == "" {
+			*basePath = "test/data/benchmark/sift_1m/sift_base.fvecs"
+		}
+		if *queryPath == "" {
+			*queryPath = "test/data/benchmark/sift_1m/sift_query.fvecs"
+		}
+		if *gtPath == "" {
+			*gtPath = "test/data/benchmark/sift_1m/sift_groundtruth.ivecs"
+		}
+	case "gist1m":
+		dim = 960
+		if *basePath == "" {
+			*basePath = "test/data/benchmark/gist_1m/gist_base.fvecs"
+		}
+		if *queryPath == "" {
+			*queryPath = "test/data/benchmark/gist_1m/gist_query.fvecs"
+		}
+		if *gtPath == "" {
+			*gtPath = "test/data/benchmark/gist_1m/gist_groundtruth.ivecs"
+		}
+	}
+	return dim
+}
+
+func resolveTargets(dataset string, numQueries, multiQueries int) (int, int) {
+	nqTarget := numQueries
+	if nqTarget <= 0 {
+		if dataset == "synthetic" {
+			nqTarget = 200
+		} else {
+			nqTarget = 1000
+		}
+	}
+	mqTarget := multiQueries
+	if mqTarget <= 0 {
+		if dataset == "synthetic" {
+			mqTarget = 1000
+		} else {
+			mqTarget = 4000
+		}
+	}
+	return nqTarget, mqTarget
+}
+
 func connectWithRetry(addr infinity.NetworkAddress, timeout time.Duration) (*infinity.InfinityConnection, error) {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -116,47 +164,8 @@ func main() {
 	dumpIndex := flag.Bool("dump-index", true, "seal the index into a chunk before querying (both engines then measure the sealed path)")
 	flag.Parse()
 
-	dim := *dimFlag
-	if *dataset == "sift1m" {
-		dim = 128
-		if *basePath == "" {
-			*basePath = "test/data/benchmark/sift_1m/sift_base.fvecs"
-		}
-		if *queryPath == "" {
-			*queryPath = "test/data/benchmark/sift_1m/sift_query.fvecs"
-		}
-		if *gtPath == "" {
-			*gtPath = "test/data/benchmark/sift_1m/sift_groundtruth.ivecs"
-		}
-	} else if *dataset == "gist1m" {
-		dim = 960
-		if *basePath == "" {
-			*basePath = "test/data/benchmark/gist_1m/gist_base.fvecs"
-		}
-		if *queryPath == "" {
-			*queryPath = "test/data/benchmark/gist_1m/gist_query.fvecs"
-		}
-		if *gtPath == "" {
-			*gtPath = "test/data/benchmark/gist_1m/gist_groundtruth.ivecs"
-		}
-	}
-
-	nqTarget := *numQueries
-	if nqTarget <= 0 {
-		if *dataset == "synthetic" {
-			nqTarget = 200
-		} else {
-			nqTarget = 1000
-		}
-	}
-	mqTarget := *multiQueries
-	if mqTarget <= 0 {
-		if *dataset == "synthetic" {
-			mqTarget = 1000
-		} else {
-			mqTarget = 4000
-		}
-	}
+	dim := resolveDataset(*dataset, basePath, queryPath, gtPath, *dimFlag)
+	nqTarget, mqTarget := resolveTargets(*dataset, *numQueries, *multiQueries)
 
 	tableName := *tableFlag
 	if tableName == "" {

@@ -268,15 +268,18 @@ fn rule_append_import(this: &TxnOp, table: &str, previous: &TxnOp) -> Option<Con
     }
 }
 
+fn rows_conflict(rows: &[u64], previous_rows: &[u64]) -> Option<Conflict> {
+    intersects(rows, previous_rows).then_some(Conflict::Retry)
+}
+
 fn rule_delete(this: &TxnOp, rows: &[u64], previous: &TxnOp) -> Option<Conflict> {
     use Conflict::Retry;
     match previous {
         TxnOp::Compact { .. } if this.same_table(previous) => Some(Retry),
-        TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
-            intersects(rows, theirs).then_some(Retry)
-        }
-        TxnOp::Update { rows: theirs, .. } if this.same_table(previous) => {
-            intersects(rows, theirs).then_some(Retry)
+        TxnOp::Delete { rows: theirs, .. } | TxnOp::Update { rows: theirs, .. }
+            if this.same_table(previous) =>
+        {
+            rows_conflict(rows, theirs)
         }
         _ => table_tail(this, previous, true),
     }
@@ -299,7 +302,7 @@ fn rule_update(this: &TxnOp, rows: &[u64], segments: &[u32], previous: &TxnOp) -
         } if this.same_table(previous) => segments_intersect(segments, theirs).then_some(Retry),
         TxnOp::Update { .. } if this.same_table(previous) => Some(Retry),
         TxnOp::Delete { rows: theirs, .. } if this.same_table(previous) => {
-            intersects(rows, theirs).then_some(Retry)
+            rows_conflict(rows, theirs)
         }
         _ => table_tail(this, previous, true),
     }
