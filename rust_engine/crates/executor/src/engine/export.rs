@@ -74,58 +74,11 @@ impl Engine {
         }
         let mut out: Vec<u8> = Vec::new();
         if fvecs {
-            for row in &selected {
-                let Some(&ci) = indices.first() else { continue };
-                let text = row.get(ci).map(|v| v.to_slt_string()).unwrap_or_default();
-                let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
-                let vals: Vec<f32> = inner
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .filter_map(|v| v.parse::<f32>().ok())
-                    .collect();
-                out.extend_from_slice(&(vals.len() as i32).to_le_bytes());
-                for v in vals {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
+            append_fvecs_rows(&mut out, &selected, &indices);
         } else if jsonl {
-            for row in &selected {
-                let fields: Vec<String> = indices
-                    .iter()
-                    .map(|&i| {
-                        let name = &schema[i];
-                        let ty = column_types.get(i).map(String::as_str).unwrap_or("");
-                        let v = row.get(i).cloned().unwrap_or(Value::Null);
-                        format!("\"{name}\":{}", json_value_typed(&v, ty))
-                    })
-                    .collect();
-                out.extend_from_slice(format!("{{{}}}\n", fields.join(",")).as_bytes());
-            }
+            append_jsonl_rows(&mut out, &selected, &indices, &schema, &column_types);
         } else {
-            for row in &selected {
-                let line = indices
-                    .iter()
-                    .map(|&i| {
-                        let text = match row.get(i) {
-                            Some(v) => v.to_slt_string(),
-                            None => String::new(),
-                        };
-                        let ty = column_types.get(i).map(String::as_str).unwrap_or("");
-                        if is_compound_export_type(ty) {
-                            format!("\"{text}\"")
-                        } else if is_json_type(ty) {
-                            // `JsonManager::escapeQuotes` doubles `"` before wrapping.
-                            format!("\"{}\"", text.replace('"', "\"\""))
-                        } else {
-                            text
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                out.extend_from_slice(line.as_bytes());
-                out.push(b'\n');
-            }
+            append_csv_rows(&mut out, &selected, &indices, &column_types);
         }
         // Tolerate unwritable export paths (statement-level success).
         //
@@ -135,6 +88,78 @@ impl Engine {
         Ok(QueryResult::Inserted {
             count: selected.len(),
         })
+    }
+}
+
+fn append_fvecs_rows(out: &mut Vec<u8>, selected: &[&Vec<Value>], indices: &[usize]) {
+    for row in selected {
+        let Some(&ci) = indices.first() else {
+            continue;
+        };
+        let text = row.get(ci).map(|v| v.to_slt_string()).unwrap_or_default();
+        let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
+        let vals: Vec<f32> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .filter_map(|v| v.parse::<f32>().ok())
+            .collect();
+        out.extend_from_slice(&(vals.len() as i32).to_le_bytes());
+        for v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn append_jsonl_rows(
+    out: &mut Vec<u8>,
+    selected: &[&Vec<Value>],
+    indices: &[usize],
+    schema: &[String],
+    column_types: &[String],
+) {
+    for row in selected {
+        let fields: Vec<String> = indices
+            .iter()
+            .map(|&i| {
+                let name = &schema[i];
+                let ty = column_types.get(i).map(String::as_str).unwrap_or("");
+                let v = row.get(i).cloned().unwrap_or(Value::Null);
+                format!("\"{name}\":{}", json_value_typed(&v, ty))
+            })
+            .collect();
+        out.extend_from_slice(format!("{{{}}}\n", fields.join(",")).as_bytes());
+    }
+}
+
+fn append_csv_rows(
+    out: &mut Vec<u8>,
+    selected: &[&Vec<Value>],
+    indices: &[usize],
+    column_types: &[String],
+) {
+    for row in selected {
+        let line = indices
+            .iter()
+            .map(|&i| {
+                let text = match row.get(i) {
+                    Some(v) => v.to_slt_string(),
+                    None => String::new(),
+                };
+                let ty = column_types.get(i).map(String::as_str).unwrap_or("");
+                if is_compound_export_type(ty) {
+                    format!("\"{text}\"")
+                } else if is_json_type(ty) {
+                    // `JsonManager::escapeQuotes` doubles `"` before wrapping.
+                    format!("\"{}\"", text.replace('"', "\"\""))
+                } else {
+                    text
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
     }
 }
 

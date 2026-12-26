@@ -11211,39 +11211,61 @@ pub(crate) fn bound_key(
             Value::Int(i) => Some(Key::I64(*i)),
             _ => None,
         },
-        _ => match kind {
-            // The planner's open ends are `i64::MIN`/`i64::MAX`, and those must clamp
-            // to the *i32* limits.
-            KeyKind::I32 => temporal_bound(declared, value)
-                .map(|v| Key::I32(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
-            KeyKind::I64 => temporal_bound(declared, value).map(Key::I64),
-            KeyKind::I8 => match value {
-                Value::Int(i) => Some(Key::I8(
-                    (*i).clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
-                )),
-                _ => None,
-            },
-            KeyKind::I16 => match value {
-                Value::Int(i) => Some(Key::I16(
-                    (*i).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16,
-                )),
-                _ => None,
-            },
-            // A BOOL column is a low-cardinality chunk; an interval still has to
-            // convert.
-            KeyKind::Bool => match value {
-                Value::Int(i) => Some(Key::Bool(*i != 0)),
-                Value::Str(text) => Some(Key::Bool(matches!(
-                    text.trim().to_ascii_lowercase().as_str(),
-                    "true" | "1"
-                ))),
-                _ => None,
-            },
-            // A JSON path range is answered by the low-cardinality term array, not
-            // by an ordered-key chunk.
-            KeyKind::Bytes => None,
+        _ => fallback_bound_key(kind, declared, value),
+    }
+}
+
+fn fallback_bound_key(
+    kind: storage::secondary_segment::KeyKind,
+    declared: &str,
+    value: &Value,
+) -> Option<storage::secondary_segment::Key> {
+    use storage::secondary_segment::{Key, KeyKind};
+    if kind == KeyKind::Bytes {
+        // A JSON path range is answered by the low-cardinality term array, not
+        // by an ordered-key chunk.
+        return None;
+    }
+    match kind {
+        // The planner's open ends are `i64::MIN`/`i64::MAX`, and those must clamp
+        // to the *i32* limits.
+        KeyKind::I32 => temporal_bound(declared, value)
+            .map(|v| Key::I32(v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)),
+        KeyKind::I64 => temporal_bound(declared, value).map(Key::I64),
+        KeyKind::I8 | KeyKind::I16 | KeyKind::Bool => small_bound_key(kind, value),
+        _ => None,
+    }
+}
+
+fn small_bound_key(
+    kind: storage::secondary_segment::KeyKind,
+    value: &Value,
+) -> Option<storage::secondary_segment::Key> {
+    use storage::secondary_segment::{Key, KeyKind};
+    match kind {
+        KeyKind::I8 => match value {
+            Value::Int(i) => Some(Key::I8(
+                (*i).clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
+            )),
             _ => None,
         },
+        KeyKind::I16 => match value {
+            Value::Int(i) => Some(Key::I16(
+                (*i).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16,
+            )),
+            _ => None,
+        },
+        // A BOOL column is a low-cardinality chunk; an interval still has to
+        // convert.
+        KeyKind::Bool => match value {
+            Value::Int(i) => Some(Key::Bool(*i != 0)),
+            Value::Str(text) => Some(Key::Bool(matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "true" | "1"
+            ))),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

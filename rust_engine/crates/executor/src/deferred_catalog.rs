@@ -185,7 +185,20 @@ pub(crate) fn rollback_pending(inner: &dyn MetaStore, catalog_dir: &Path) -> Res
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    let mut pos = MAGIC.len();
+    let records = parse_journal_records(&bytes, MAGIC.len());
+    for (key, old) in records.into_iter().rev() {
+        match old {
+            Some(value) => inner.put(&key, &value)?,
+            None => inner.delete(&key)?,
+        }
+    }
+    inner.flush()?;
+    std::fs::remove_file(&path).map_err(|e| Error::io(&path, e))?;
+    Ok(())
+}
+
+fn parse_journal_records(bytes: &[u8], start: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut pos = start;
     let mut records: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     while pos + 4 <= bytes.len() {
         let klen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
@@ -214,15 +227,7 @@ pub(crate) fn rollback_pending(inner: &dyn MetaStore, catalog_dir: &Path) -> Res
         };
         records.push((key, old));
     }
-    for (key, old) in records.into_iter().rev() {
-        match old {
-            Some(value) => inner.put(&key, &value)?,
-            None => inner.delete(&key)?,
-        }
-    }
-    inner.flush()?;
-    std::fs::remove_file(&path).map_err(|e| Error::io(&path, e))?;
-    Ok(())
+    records
 }
 
 #[cfg(test)]

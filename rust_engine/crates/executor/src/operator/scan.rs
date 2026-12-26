@@ -136,7 +136,6 @@ impl TableScan {
             // The secondary filter reads its index, which is keyed by the storage row
             // id, so an index scan carries the ids as well; the full-text filter has
             // always needed them for the same reason.
-            let needs_ids = self.candidate.is_some();
             // Only a plain full scan of the node is cacheable: an override or an
             // index filter answers a *predicate*, not the node's rows.
             let cacheable = self.override_rows.is_none() && self.candidate.is_none();
@@ -145,89 +144,13 @@ impl TableScan {
             } else {
                 None
             };
-            let (mut rows, row_ids) = match self.override_rows.take() {
-                Some(rows) => (rows, None),
-                None if needs_ids => {
-                    // Ask the indexes for the matching rows **before** reading
-                    // them. The filter's evaluator is exact over row ids, so a
-                    // disjunction (`filter_text(a) OR num > 2`) costs its two
-                    // sides instead of the whole table: the full-text side is a
-                    // posting set and the other side is a key range when its
-                    // column is indexed, or a scan of that one column when it is
-                    // not.
-                    //
-                    // A shape the row-set pass cannot answer exactly returns
-                    // `None`, and this falls back to reading every row - the
-                    // same answer, only slower.
-                    let preselected = match (&self.candidate, &self.index_positions) {
-                        (Some(candidate), Some(positions)) => {
-                            engine
-                                .index_filter_row_ids(&self.table, candidate, positions)
-                                .await
-                        }
-                        _ => None,
-                    };
-                    let (rows, ids) = match preselected {
-                        // Only the rows the indexes named: the filter then
-                        // confirms them, and nothing else is decoded.
-                        Some(ids) => {
-                            let rows = engine.fetch_rows_by_ids_wanted(
-                                &self.table,
-                                &ids,
-                                wanted.as_deref(),
-                            )?;
-                            (rows, ids.iter().map(|id| *id as usize).collect::<Vec<_>>())
-                        }
-                        None => {
-                            let pairs = engine
-                                .fetch_rows_with_ids_wanted(&self.table, &[], wanted.as_deref())
-                                .await?;
-                            let ids: Vec<usize> = pairs.iter().map(|(id, _)| *id).collect();
-                            (pairs.into_iter().map(|(_, row)| row).collect(), ids)
-                        }
-                    };
-                    (rows, Some(ids))
-                }
-                None => (
-                    engine
-                        .fetch_rows_pruned_wanted(&self.table, &self.prune, wanted.as_deref())
-                        .await?,
-                    None,
-                ),
-            };
+            let (mut rows, row_ids) = self.fetch_scan_rows(engine, wanted.as_deref()).await?;
             // The index filter refers to the pre-`LazyLoad` scan layout, so it maps
             // back onto the unpruned row before the rows compact.
             if let (Some(candidate), Some(positions)) = (&self.candidate, &self.index_positions) {
-                let mut fulltext_indexes = std::collections::BTreeMap::new();
-                if row_ids.is_some() {
-                    for (column_id, column, index_name) in &self.fulltext_index_columns {
-                        let (index, tokenizer) = match index_name {
-                            Some(index_name) => {
-                                let options = format!("index={index_name}");
-                                match engine.fulltext_filter_record(
-                                    &self.table,
-                                    column,
-                                    &options,
-                                )? {
-                                    Some((record_id, tokenizer)) => {
-                                        engine
-                                            .text_index_with_tokenizer_of_id(
-                                                &self.table,
-                                                record_id,
-                                                column,
-                                                tokenizer,
-                                            )
-                                            .await?
-                                    }
-                                    None => self.open_text_index(engine, column).await?,
-                                }
-                            }
-                            None => self.open_text_index(engine, column).await?,
-                        };
-                        fulltext_indexes
-                            .insert((*column_id, index_name.clone()), (index, tokenizer));
-                    }
-                }
+                let fulltext_indexes = self
+                    .open_fulltext_indexes(engine, row_ids.is_some())
+                    .await?;
                 // Only threshold scoring needs a pre-held guard: `score` is
                 // synchronous, while other filters keep their `try_read` path.
                 // Logical keys can name the same cached index (the default
@@ -274,6 +197,110 @@ impl TableScan {
             }
             Ok(rows)
         })
+    }
+
+    async fn fetch_scan_rows(
+        &mut self,
+        engine: &Engine,
+        wanted: Option<&[usize]>,
+    ) -> Result<(Vec<Vec<Value>>, Option<Vec<usize>>)> {
+        // A full-text index filter answers from the column's inverted index,
+        // which is keyed by the storage row id (C++ `IndexFilterEvaluatorFulltext`
+        // queries the `ColumnIndexReader`), so the scan needs the ids alongside
+        // the rows.
+        // The secondary filter reads its index, which is keyed by the storage row
+        // id, so an index scan carries the ids as well; the full-text filter has
+        // always needed them for the same reason.
+        let needs_ids = self.candidate.is_some();
+        let (rows, row_ids) = match self.override_rows.take() {
+            Some(rows) => (rows, None),
+            None if needs_ids => {
+                // Ask the indexes for the matching rows **before** reading
+                // them. The filter's evaluator is exact over row ids, so a
+                // disjunction (`filter_text(a) OR num > 2`) costs its two
+                // sides instead of the whole table: the full-text side is a
+                // posting set and the other side is a key range when its
+                // column is indexed, or a scan of that one column when it is
+                // not.
+                //
+                // A shape the row-set pass cannot answer exactly returns
+                // `None`, and this falls back to reading every row - the
+                // same answer, only slower.
+                let preselected = match (&self.candidate, &self.index_positions) {
+                    (Some(candidate), Some(positions)) => {
+                        engine
+                            .index_filter_row_ids(&self.table, candidate, positions)
+                            .await
+                    }
+                    _ => None,
+                };
+                let (rows, ids) = match preselected {
+                    // Only the rows the indexes named: the filter then
+                    // confirms them, and nothing else is decoded.
+                    Some(ids) => {
+                        let rows = engine.fetch_rows_by_ids_wanted(&self.table, &ids, wanted)?;
+                        (rows, ids.iter().map(|id| *id as usize).collect::<Vec<_>>())
+                    }
+                    None => {
+                        let pairs = engine
+                            .fetch_rows_with_ids_wanted(&self.table, &[], wanted)
+                            .await?;
+                        let ids: Vec<usize> = pairs.iter().map(|(id, _)| *id).collect();
+                        (pairs.into_iter().map(|(_, row)| row).collect(), ids)
+                    }
+                };
+                (rows, Some(ids))
+            }
+            None => (
+                engine
+                    .fetch_rows_pruned_wanted(&self.table, &self.prune, wanted)
+                    .await?,
+                None,
+            ),
+        };
+        Ok((rows, row_ids))
+    }
+
+    async fn open_fulltext_indexes(
+        &self,
+        engine: &Engine,
+        collect: bool,
+    ) -> Result<
+        std::collections::BTreeMap<
+            (usize, Option<String>),
+            (
+                crate::engine::state::SharedTextIndex,
+                crate::engine::text_index::TextTokenizer,
+            ),
+        >,
+    > {
+        let mut fulltext_indexes = std::collections::BTreeMap::new();
+        if !collect {
+            return Ok(fulltext_indexes);
+        }
+        for (column_id, column, index_name) in &self.fulltext_index_columns {
+            let (index, tokenizer) = match index_name {
+                Some(index_name) => {
+                    let options = format!("index={index_name}");
+                    match engine.fulltext_filter_record(&self.table, column, &options)? {
+                        Some((record_id, tokenizer)) => {
+                            engine
+                                .text_index_with_tokenizer_of_id(
+                                    &self.table,
+                                    record_id,
+                                    column,
+                                    tokenizer,
+                                )
+                                .await?
+                        }
+                        None => self.open_text_index(engine, column).await?,
+                    }
+                }
+                None => self.open_text_index(engine, column).await?,
+            };
+            fulltext_indexes.insert((*column_id, index_name.clone()), (index, tokenizer));
+        }
+        Ok(fulltext_indexes)
     }
 }
 

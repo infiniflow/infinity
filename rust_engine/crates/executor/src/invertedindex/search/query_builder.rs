@@ -463,104 +463,125 @@ fn lex(query: &str) -> Result<Vec<Token>, QueryParseError> {
     let chars: Vec<char> = query.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
-    let keyword = |at: usize, keyword: &str| -> bool {
-        let end = at + keyword.chars().count();
-        if end > chars.len() {
-            return false;
-        }
-        let candidate: String = chars[at..end].iter().collect();
-        candidate == keyword && (end == chars.len() || !is_word_continuation(chars[end]))
-    };
     while i < chars.len() {
         let c = chars[i];
         if c.is_whitespace() {
             i += 1;
             continue;
         }
-        if keyword(i, "AND") {
-            tokens.push(Token::And);
-            i += 3;
+        if let Some((token, next)) = lex_keyword(&chars, i) {
+            tokens.push(token);
+            i = next;
             continue;
         }
-        if keyword(i, "OR") {
-            tokens.push(Token::Or);
-            i += 2;
-            continue;
-        }
-        if keyword(i, "NOT") {
-            tokens.push(Token::Not);
-            i += 3;
-            continue;
-        }
-        match c {
-            '(' => {
-                tokens.push(Token::LParen);
-                i += 1;
-            }
-            ')' => {
-                tokens.push(Token::RParen);
-                i += 1;
-            }
-            ':' => {
-                tokens.push(Token::Colon);
-                i += 1;
-            }
-            '^' => match caret_number(&chars, i + 1) {
-                Some((boost, next)) => {
-                    tokens.push(Token::Caret(boost));
-                    i = next;
-                }
-                // An unmatched `^` is echoed and dropped by the scanner.
-                None => i += 1,
-            },
-            '~' => match digits(&chars, i + 1) {
-                Some((value, next)) => {
-                    tokens.push(Token::Tilde(value));
-                    i = next;
-                }
-                None => i += 1,
-            },
-            '"' | '\'' => {
-                let (text, next) = quoted(&chars, i, c)?;
-                tokens.push(Token::Text { text, quoted: true });
-                i = next;
-            }
-            _ => {
-                if is_noescape(c) || (c == '\\' && i + 1 < chars.len()) {
-                    let mut text = String::new();
-                    while i < chars.len() {
-                        if chars[i] == '\\' && i + 1 < chars.len() && is_escapable(chars[i + 1]) {
-                            text.push('\\');
-                            text.push(chars[i + 1]);
-                            i += 2;
-                        } else if is_noescape(chars[i]) {
-                            text.push(chars[i]);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if !text.is_empty() {
-                        tokens.push(Token::Text {
-                            text,
-                            quoted: false,
-                        });
-                    } else {
-                        // A backslash before a non-escapable character: flex's
-                        // default action echoes (drops) it, then scanning
-                        // resumes with the next character. Advance so the
-                        // scanner always makes progress.
-                        i += 1;
-                    }
-                } else {
-                    // Default scanner action: the character is echoed and
-                    // produces no token.
-                    i += 1;
-                }
-            }
-        }
+        i = lex_symbol(&chars, i, c, &mut tokens)?;
     }
     Ok(tokens)
+}
+
+fn keyword_at(chars: &[char], at: usize, keyword: &str) -> bool {
+    let end = at + keyword.chars().count();
+    if end > chars.len() {
+        return false;
+    }
+    let candidate: String = chars[at..end].iter().collect();
+    candidate == keyword && (end == chars.len() || !is_word_continuation(chars[end]))
+}
+
+fn lex_keyword(chars: &[char], at: usize) -> Option<(Token, usize)> {
+    for (word, token) in [("AND", Token::And), ("OR", Token::Or), ("NOT", Token::Not)] {
+        if keyword_at(chars, at, word) {
+            return Some((token, at + word.len()));
+        }
+    }
+    None
+}
+
+fn lex_symbol(
+    chars: &[char],
+    i: usize,
+    c: char,
+    tokens: &mut Vec<Token>,
+) -> Result<usize, QueryParseError> {
+    Ok(match c {
+        '(' => {
+            tokens.push(Token::LParen);
+            i + 1
+        }
+        ')' => {
+            tokens.push(Token::RParen);
+            i + 1
+        }
+        ':' => {
+            tokens.push(Token::Colon);
+            i + 1
+        }
+        '^' => lex_caret(chars, i, tokens),
+        '~' => lex_tilde(chars, i, tokens),
+        '"' | '\'' => {
+            let (text, next) = quoted(chars, i, c)?;
+            tokens.push(Token::Text { text, quoted: true });
+            next
+        }
+        _ => {
+            if is_noescape(c) || (c == '\\' && i + 1 < chars.len()) {
+                lex_bare_word(chars, i, tokens)
+            } else {
+                // Default scanner action: the character is echoed and
+                // produces no token.
+                i + 1
+            }
+        }
+    })
+}
+
+fn lex_caret(chars: &[char], i: usize, tokens: &mut Vec<Token>) -> usize {
+    match caret_number(chars, i + 1) {
+        Some((boost, next)) => {
+            tokens.push(Token::Caret(boost));
+            next
+        }
+        // An unmatched `^` is echoed and dropped by the scanner.
+        None => i + 1,
+    }
+}
+
+fn lex_tilde(chars: &[char], i: usize, tokens: &mut Vec<Token>) -> usize {
+    match digits(chars, i + 1) {
+        Some((value, next)) => {
+            tokens.push(Token::Tilde(value));
+            next
+        }
+        None => i + 1,
+    }
+}
+
+fn lex_bare_word(chars: &[char], mut i: usize, tokens: &mut Vec<Token>) -> usize {
+    let mut text = String::new();
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && is_escapable(chars[i + 1]) {
+            text.push('\\');
+            text.push(chars[i + 1]);
+            i += 2;
+        } else if is_noescape(chars[i]) {
+            text.push(chars[i]);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !text.is_empty() {
+        tokens.push(Token::Text {
+            text,
+            quoted: false,
+        });
+        i
+    } else {
+        // A backslash before a non-escapable character: flex's default action
+        // echoes (drops) it, then scanning resumes with the next character.
+        // Advance so the scanner always makes progress.
+        i + 1
+    }
 }
 
 /// `"^"[0-9]+("."[0-9]*)?` and `"^."[0-9]+`; returns the value and the next
