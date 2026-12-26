@@ -1042,33 +1042,69 @@ impl BmpAlg {
             return Vec::new();
         }
         let topk = topk.min(self.doc_count);
-
-        // `beta < 1` keeps the strongest query terms.
-        let mut q: Vec<(u32, f32)> = query.to_vec();
-        if options.beta < 1.0 {
-            let keep = ((query.len() as f32) * options.beta).ceil() as usize;
-            q.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            q.truncate(keep.max(1));
-        }
-        q.sort_by_key(|(term, _)| *term);
-        // Merge duplicate query terms: scoring walks block terms once and
-        // takes one weight per term, so duplicate entries must be summed first.
-        let q = common::utility::merge_adjacent_terms(&q);
-
+        let q = prepare_search_query(query, options);
         let block_size = self.fwd.block_size();
         let block_num = self.fwd.block_num();
-        let mut upper_bounds = vec![0.0f32; block_num];
-        let mut threshold = 0.0f32;
         // K-th threshold pruning requires every contribution to be
         // non-negative; otherwise a later block with negative terms can make
         // the total score fall below the per-term bound. Filtered searches
         // disable it too: the threshold is computed over all documents, and a
         // filter can exclude the documents that attain it.
-        let threshold_allowed = self.optimized
-            && !self.has_negative
-            && !filtered
-            && q.iter().all(|(_, q_score)| *q_score >= 0.0);
-        for &(term, q_score) in &q {
+        let threshold_allowed =
+            self.optimized && !self.has_negative && !self.allow_threshold(&q) && !filtered;
+        let (upper_bounds, threshold) = self.compute_upper_bounds(&q, topk, threshold_allowed);
+        let cutoff = if threshold > 0.0 {
+            threshold * (1.0 - 1e-6)
+        } else {
+            0.0
+        };
+        // Linear radix ordering of candidate block upper bounds, descending
+        // bound and ascending block id on ties.
+        let block_order = order_blocks_by_bound(&upper_bounds, cutoff);
+
+        // Min-heap of the current best (score, doc); `Reverse` keeps the worst
+        // on top, matching `HeapResultHandler<CompareMin>`.
+        let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
+        let mut scores = vec![0.0f32; block_size];
+        self.scan_blocks(
+            &q,
+            options,
+            topk,
+            &block_order,
+            &mut allow,
+            &mut best,
+            &mut scores,
+        );
+        // The tail is a candidate source of its own: the block loop's early
+        // stop says nothing about tail rows, so it is scored unconditionally
+        // when `use_tail` is set (`bmp_alg.cppm:140`).
+        if options.use_tail {
+            self.scan_tail(&q, topk, block_num * block_size, &mut allow, &mut best);
+        }
+        // Zero-bound blocks were skipped above. If the heap is still short
+        // (fewer than `topk` rows matched, or `topk` is large) fill with their
+        // zero-score rows in document order, matching the reference's `ub >=
+        // threshold` candidate set.
+        if best.len() < topk {
+            self.fill_zero_bound_blocks(&upper_bounds, topk, &mut allow, &mut best);
+        }
+        collect_search_results(best)
+    }
+
+    fn allow_threshold(&self, q: &[(u32, f32)]) -> bool {
+        !q.iter().all(|(_, q_score)| *q_score >= 0.0)
+    }
+
+    fn compute_upper_bounds(
+        &self,
+        q: &[(u32, f32)],
+        topk: usize,
+        threshold_allowed: bool,
+    ) -> (Vec<f32>, f32) {
+        let block_num = self.fwd.block_num();
+        let mut upper_bounds = vec![0.0f32; block_num];
+        let mut threshold = 0.0f32;
+        for &(term, q_score) in q {
             let Some(postings) = self.ivt.get_postings(term) else {
                 continue;
             };
@@ -1084,29 +1120,31 @@ impl BmpAlg {
                 }
             }
         }
+        (upper_bounds, threshold)
+    }
 
-        let cutoff = if threshold > 0.0 {
-            threshold * (1.0 - 1e-6)
-        } else {
-            0.0
-        };
-        // Linear radix ordering of candidate block upper bounds, descending
-        // bound and ascending block id on ties.
-        let block_order = order_blocks_by_bound(&upper_bounds, cutoff);
-
-        // Min-heap of the current best (score, doc); `Reverse` keeps the worst
-        // on top, matching `HeapResultHandler<CompareMin>`.
-        let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
-        let mut scores = vec![0.0f32; block_size];
-
-        for &(ub_score, block_id) in &block_order {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_blocks<F>(
+        &self,
+        q: &[(u32, f32)],
+        options: BmpSearchOptions,
+        topk: usize,
+        block_order: &[(f32, usize)],
+        allow: &mut F,
+        best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
+        scores: &mut [f32],
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        let block_size = self.fwd.block_size();
+        for &(ub_score, block_id) in block_order {
             scores.fill(0.0);
-            self.fwd.accumulate_block_scores(block_id, &q, &mut scores);
+            self.fwd.accumulate_block_scores(block_id, q, scores);
             let start = block_id * block_size;
             for (offset, &score) in scores.iter().enumerate() {
                 let doc = start + offset;
                 if doc < self.doc_count && allow(doc) {
-                    push_topk(&mut best, score, doc, topk);
+                    push_topk(best, score, doc, topk);
                 }
             }
             if best.len() == topk {
@@ -1116,51 +1154,78 @@ impl BmpAlg {
                 }
             }
         }
+    }
 
-        // The tail is a candidate source of its own: the block loop's early
-        // stop says nothing about tail rows, so it is scored unconditionally
-        // when `use_tail` is set (`bmp_alg.cppm:140`).
-        if options.use_tail {
-            for (i, score) in self.fwd.get_scores_tail(&q).into_iter().enumerate() {
-                let doc = block_num * block_size + i;
-                if doc < self.doc_count && allow(doc) {
-                    push_topk(&mut best, score, doc, topk);
-                }
+    fn scan_tail<F>(
+        &self,
+        q: &[(u32, f32)],
+        topk: usize,
+        tail_start: usize,
+        allow: &mut F,
+        best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        for (i, score) in self.fwd.get_scores_tail(q).into_iter().enumerate() {
+            let doc = tail_start + i;
+            if doc < self.doc_count && allow(doc) {
+                push_topk(best, score, doc, topk);
             }
         }
+    }
 
-        // Zero-bound blocks were skipped above. If the heap is still short
-        // (fewer than `topk` rows matched, or `topk` is large) fill with their
-        // zero-score rows in document order, matching the reference's `ub >=
-        // threshold` candidate set.
-        if best.len() < topk {
-            for (block_id, &upper_bound) in upper_bounds.iter().enumerate() {
-                if upper_bound > 0.0 {
-                    continue;
-                }
-                let start = block_id * block_size;
-                for offset in 0..block_size {
-                    let doc = start + offset;
-                    if doc >= self.doc_count {
-                        break;
-                    }
-                    if allow(doc) {
-                        push_topk(&mut best, 0.0, doc, topk);
-                        if best.len() == topk {
-                            break;
-                        }
-                    }
-                }
-                if best.len() == topk {
+    fn fill_zero_bound_blocks<F>(
+        &self,
+        upper_bounds: &[f32],
+        topk: usize,
+        allow: &mut F,
+        best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        let block_size = self.fwd.block_size();
+        for (block_id, &upper_bound) in upper_bounds.iter().enumerate() {
+            if upper_bound > 0.0 {
+                continue;
+            }
+            let start = block_id * block_size;
+            for offset in 0..block_size {
+                let doc = start + offset;
+                if doc >= self.doc_count {
                     break;
                 }
+                if allow(doc) {
+                    push_topk(best, 0.0, doc, topk);
+                    if best.len() == topk {
+                        break;
+                    }
+                }
+            }
+            if best.len() == topk {
+                break;
             }
         }
-
-        let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        out
     }
+}
+
+fn prepare_search_query(query: &[(u32, f32)], options: BmpSearchOptions) -> Vec<(u32, f32)> {
+    // `beta < 1` keeps the strongest query terms.
+    let mut q: Vec<(u32, f32)> = query.to_vec();
+    if options.beta < 1.0 {
+        let keep = ((query.len() as f32) * options.beta).ceil() as usize;
+        q.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        q.truncate(keep.max(1));
+    }
+    q.sort_by_key(|(term, _)| *term);
+    // Merge duplicate query terms: scoring walks block terms once and
+    // takes one weight per term, so duplicate entries must be summed first.
+    common::utility::merge_adjacent_terms(&q)
+}
+
+fn collect_search_results(best: BinaryHeap<std::cmp::Reverse<OrdF32>>) -> Vec<(usize, f32)> {
+    let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
 }
 
 /// Orders candidate blocks by descending upper bound (ties by ascending block
