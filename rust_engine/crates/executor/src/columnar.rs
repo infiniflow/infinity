@@ -873,38 +873,54 @@ impl ColumnData {
         *self = ColumnData::Utf8 { text, valid };
     }
 
-    /// Rebuilds the column as an `i64` buffer.
-    fn widen_to_int64(&mut self) {
+    fn widen_values<T>(&self, convert: impl Fn(Value) -> T) -> (Vec<T>, Bitmap) {
         let rows = self.len();
         let mut values = Vec::with_capacity(rows);
         let mut valid = Bitmap::new();
         for i in 0..rows {
-            match self.value_at(i) {
-                Value::Int(v) => values.push(v),
-                Value::Float(f) => values.push(f as i64),
-                Value::Bool(b) => values.push(i64::from(b)),
-                _ => values.push(0),
-            }
+            values.push(convert(self.value_at(i)));
             valid.push(self.valid().get(i));
         }
+        (values, valid)
+    }
+
+    /// Rebuilds the column as an `i64` buffer.
+    fn widen_to_int64(&mut self) {
+        let (values, valid) = self.widen_values(|value| match value {
+            Value::Int(v) => v,
+            Value::Float(f) => f as i64,
+            Value::Bool(b) => i64::from(b),
+            _ => 0,
+        });
         *self = ColumnData::Int64 { values, valid };
     }
 
     /// Rebuilds the column as an `f64` buffer.
     fn widen_to_float(&mut self) {
-        let rows = self.len();
-        let mut values = Vec::with_capacity(rows);
-        let mut valid = Bitmap::new();
-        for i in 0..rows {
-            match self.value_at(i) {
-                Value::Int(v) => values.push(v as f64),
-                Value::Float(f) => values.push(f),
-                Value::Bool(b) => values.push(if b { 1.0 } else { 0.0 }),
-                _ => values.push(0.0),
-            }
-            valid.push(self.valid().get(i));
-        }
+        let (values, valid) = self.widen_values(|value| match value {
+            Value::Int(v) => v as f64,
+            Value::Float(f) => f,
+            Value::Bool(b) => f64::from(u8::from(b)),
+            _ => 0.0,
+        });
         *self = ColumnData::Float64 { values, valid };
+    }
+
+    fn gather_embedding_rows(
+        data: &[u8],
+        width: usize,
+        rows: impl Iterator<Item = usize>,
+    ) -> Vec<u8> {
+        let mut next = Vec::with_capacity(rows.size_hint().0 * width);
+        for i in rows {
+            let at = i * width;
+            if let Some(row) = data.get(at..at + width) {
+                next.extend_from_slice(row);
+            } else {
+                next.resize(next.len() + width, 0);
+            }
+        }
+        next
     }
 
     /// The cell at `i`, or SQL NULL when it is beyond the end or invalid.
@@ -1102,18 +1118,8 @@ impl ColumnData {
                 valid,
             } => {
                 let width = embedding_row_width(*dimension, *element_type);
-                let mut next = Vec::with_capacity(data.len());
-                for i in 0..valid.len() {
-                    if keep.get(i).copied().unwrap_or(false) {
-                        let at = i * width;
-                        if let Some(row) = data.get(at..at + width) {
-                            next.extend_from_slice(row);
-                        } else {
-                            next.resize(next.len() + width, 0);
-                        }
-                    }
-                }
-                *data = next;
+                let rows = (0..valid.len()).filter(|i| keep.get(*i).copied().unwrap_or(false));
+                *data = Self::gather_embedding_rows(data, width, rows);
                 valid.retain(keep);
             }
         }
@@ -1151,15 +1157,7 @@ impl ColumnData {
                 ..
             } => {
                 let width = embedding_row_width(*dimension, *element_type);
-                let mut next = Vec::with_capacity(order.len() * width);
-                for i in order {
-                    let at = i * width;
-                    if let Some(row) = data.get(at..at + width) {
-                        next.extend_from_slice(row);
-                    } else {
-                        next.resize(next.len() + width, 0);
-                    }
-                }
+                let next = Self::gather_embedding_rows(data, width, order.iter().copied());
                 ColumnData::Embedding {
                     dimension: *dimension,
                     element_type: *element_type,

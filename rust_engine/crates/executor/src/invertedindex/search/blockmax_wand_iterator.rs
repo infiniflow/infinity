@@ -1089,11 +1089,7 @@ impl<'a> BlockMaxWandIterator<'a> {
             )?;
         }
         self.best.push((doc_id, score));
-        self.best.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut self.best);
         self.best.truncate(self.k);
         if self.best.len() == self.k {
             // `UpdateScoreThreshold` only ever raises the bar

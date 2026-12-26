@@ -28,6 +28,25 @@ pub(crate) struct OpenCcDict {
     pub(crate) lexicon_count: usize,
 }
 
+fn read_u32_section(
+    bytes: &[u8],
+    offset: &mut usize,
+    count: usize,
+    truncated: &str,
+) -> Result<Vec<u32>, String> {
+    let end = *offset + count * 4;
+    let values = bytes
+        .get(*offset..end)
+        .ok_or_else(|| truncated.to_string())?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    *offset = end;
+    Ok(values)
+}
+
 impl OpenCcDict {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         const HEADER: &[u8] = b"OPENCCDATRIE";
@@ -37,26 +56,20 @@ impl OpenCcDict {
         let mut offset = HEADER.len();
         let lexicon_length = mecab_u32(bytes, offset)? as usize;
         offset += 4;
-        let lexicon = bytes
-            .get(offset..offset + lexicon_length * 4)
-            .ok_or_else(|| "truncated OpenCC lexicon".to_string())?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect::<Vec<_>>();
-        offset += lexicon_length * 4;
+        let lexicon = read_u32_section(
+            bytes,
+            &mut offset,
+            lexicon_length,
+            "truncated OpenCC lexicon",
+        )?;
         let index_length = mecab_u32(bytes, offset)? as usize;
         offset += 4;
-        let lexicon_index = bytes
-            .get(offset..offset + index_length * 4)
-            .ok_or_else(|| "truncated OpenCC lexicon index".to_string())?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect::<Vec<_>>();
-        offset += index_length * 4;
+        let lexicon_index = read_u32_section(
+            bytes,
+            &mut offset,
+            index_length,
+            "truncated OpenCC lexicon index",
+        )?;
         let lexicon_count = mecab_u32(bytes, offset)? as usize;
         offset += 4;
         let item_count = mecab_u32(bytes, offset)? as usize;
@@ -81,6 +94,18 @@ impl OpenCcDict {
         })
     }
 
+    fn trie_step(&self, i: usize, p: usize, word: &[u32]) -> Option<usize> {
+        let j = self.items[i].base as i64 + i64::from(word[p]);
+        if j < 0 || j as usize >= self.items.len() {
+            return None;
+        }
+        let j = j as usize;
+        if self.items[j].parent != i as i32 {
+            return None;
+        }
+        Some(j)
+    }
+
     /// C++ `datrie_match` — returns the consumed prefix length and the trie
     /// item it stopped on.
     pub(crate) fn dat_match(&self, word: &[u32], limit: usize) -> (usize, usize) {
@@ -90,14 +115,9 @@ impl OpenCcDict {
             && (limit == 0 || p < limit)
             && self.items[i].base != OPENCC_DATRIE_UNUSED
         {
-            let j = self.items[i].base as i64 + i64::from(word[p]);
-            if j < 0 || j as usize >= self.items.len() {
+            let Some(j) = self.trie_step(i, p, word) else {
                 break;
-            }
-            let j = j as usize;
-            if self.items[j].parent != i as i32 {
-                break;
-            }
+            };
             i = j;
             p += 1;
         }
@@ -151,14 +171,9 @@ impl OpenCcDict {
         let mut i = 0usize;
         let mut p = 0usize;
         while p < word.len() && self.items[i].base != OPENCC_DATRIE_UNUSED {
-            let j = self.items[i].base as i64 + i64::from(word[p]);
-            if j < 0 || j as usize >= self.items.len() {
+            let Some(j) = self.trie_step(i, p, word) else {
                 break;
-            }
-            let j = j as usize;
-            if self.items[j].parent != i as i32 {
-                break;
-            }
+            };
             i = j;
             p += 1;
             if self.items[i].word != -1 {
@@ -188,13 +203,15 @@ impl OpenCcConverter {
                 return Err(format!("missing analyzer file: {}", path.display()));
             }
         }
-        let read = |name: &str| -> Result<Vec<u8>, String> {
-            let path = dir.join(name);
-            std::fs::read(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))
-        };
         Ok(Self {
-            phrases: OpenCcDict::parse(&read("trad_to_simp_phrases.ocd")?)?,
-            characters: OpenCcDict::parse(&read("trad_to_simp_characters.ocd")?)?,
+            phrases: OpenCcDict::parse(&crate::read_resource_file(
+                &dir,
+                "trad_to_simp_phrases.ocd",
+            )?)?,
+            characters: OpenCcDict::parse(&crate::read_resource_file(
+                &dir,
+                "trad_to_simp_characters.ocd",
+            )?)?,
         })
     }
 

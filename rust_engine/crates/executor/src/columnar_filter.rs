@@ -192,28 +192,30 @@ fn flip(op: CmpOp) -> CmpOp {
     }
 }
 
-/// `a AND b`: `false` absorbs, `true AND true` is `true`, everything else unknown.
-fn and_mask(a: &[Option<bool>], b: &[Option<bool>]) -> Vec<Option<bool>> {
+fn combine_mask(
+    a: &[Option<bool>],
+    b: &[Option<bool>],
+    absorbing: bool,
+    both: bool,
+) -> Vec<Option<bool>> {
     a.iter()
         .zip(b)
         .map(|(x, y)| match (x, y) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
+            (Some(v), _) | (_, Some(v)) if *v == absorbing => Some(absorbing),
+            (Some(_), Some(_)) => Some(both),
             _ => None,
         })
         .collect()
 }
 
+/// `a AND b`: `false` absorbs, `true AND true` is `true`, everything else unknown.
+fn and_mask(a: &[Option<bool>], b: &[Option<bool>]) -> Vec<Option<bool>> {
+    combine_mask(a, b, false, true)
+}
+
 /// `a OR b`: `true` absorbs, `false OR false` is `false`, everything else unknown.
 fn or_mask(a: &[Option<bool>], b: &[Option<bool>]) -> Vec<Option<bool>> {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| match (x, y) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), Some(false)) => Some(false),
-            _ => None,
-        })
-        .collect()
+    combine_mask(a, b, true, false)
 }
 
 /// `NOT a`: unknown stays unknown.

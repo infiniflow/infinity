@@ -948,32 +948,16 @@ impl Config {
 pub fn settings_json(settings: &[(&'static str, String)]) -> String {
     let body = settings
         .iter()
-        .map(|(key, value)| format!("\"{}\":\"{}\"", json_escape(key), json_escape(value)))
+        .map(|(key, value)| {
+            format!(
+                "\"{}\":\"{}\"",
+                common::json::escape_rfc(key),
+                common::json::escape_rfc(value)
+            )
+        })
         .collect::<Vec<_>>()
         .join(",");
     format!("{{{body}}}")
-}
-
-/// RFC 8259 string escaping for the dump.
-///
-/// A path can carry a quote or a backslash (`temp_dir = "/var/a\\b"`), and a
-/// bare `"` in the middle of the object makes it unparseable. The server has
-/// its own copy for the HTTP body; this is the same rule, kept local because
-/// `cli` does not depend on `server`'s private helpers.
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// A byte count as an operator reads it (`27GiB`, `512MiB`, `0B`).

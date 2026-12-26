@@ -186,19 +186,30 @@ fn reject_same_type(source: LogicalType, target: LogicalType) -> Result<(), Cast
     Ok(())
 }
 
-/// C++ `BindIntegerCast<SourceType>`.
-pub fn bind_integer_cast(source: LogicalType, target: LogicalType) -> Result<CastOp, CastError> {
+fn common_numeric_cast(
+    source: LogicalType,
+    target: LogicalType,
+) -> Result<Option<CastOp>, CastError> {
     reject_same_type(source, target)?;
     match target {
         LogicalType::TinyInt
         | LogicalType::SmallInt
         | LogicalType::Integer
         | LogicalType::BigInt
-        | LogicalType::HugeInt
         | LogicalType::Float
-        | LogicalType::Double
-        | LogicalType::Decimal => Ok(CastOp::Fixed),
-        LogicalType::Varchar => Ok(CastOp::Varlen),
+        | LogicalType::Double => Ok(Some(CastOp::Fixed)),
+        LogicalType::Varchar => Ok(Some(CastOp::Varlen)),
+        _ => Ok(None),
+    }
+}
+
+/// C++ `BindIntegerCast<SourceType>`.
+pub fn bind_integer_cast(source: LogicalType, target: LogicalType) -> Result<CastOp, CastError> {
+    if let Some(op) = common_numeric_cast(source, target)? {
+        return Ok(op);
+    }
+    match target {
+        LogicalType::HugeInt | LogicalType::Decimal => Ok(CastOp::Fixed),
         _ => Err(CastError::not_support(source, target)),
     }
 }
@@ -351,15 +362,10 @@ pub fn float_try_cast_to_varlen<S: FloatSource>(source: S) -> String {
 
 /// C++ `BindFloatCast<SourceType>`.
 pub fn bind_float_cast(source: LogicalType, target: LogicalType) -> Result<CastOp, CastError> {
-    reject_same_type(source, target)?;
+    if let Some(op) = common_numeric_cast(source, target)? {
+        return Ok(op);
+    }
     match target {
-        LogicalType::TinyInt
-        | LogicalType::SmallInt
-        | LogicalType::Integer
-        | LogicalType::BigInt
-        | LogicalType::Float
-        | LogicalType::Double => Ok(CastOp::Fixed),
-        LogicalType::Varchar => Ok(CastOp::Varlen),
         LogicalType::Decimal => Err(CastError::Unrecoverable(
             "Not implement cast from numeric to decimal128 type.".into(),
         )),

@@ -205,6 +205,18 @@ impl BGTaskProcessor {
         self.shared.outstanding.load(Ordering::SeqCst)
     }
 
+    fn discard_unstarted_queue(&self) {
+        if self.handles.lock().unwrap().is_empty() {
+            if let Some(queue) = self.queue.lock().unwrap().take() {
+                let queued = queue.len();
+                drop(queue);
+                if queued > 0 {
+                    self.shared.outstanding.fetch_sub(queued, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
     /// Stops the pool after the current tasks finish. Idempotent.
     pub async fn stop(&self) {
         // Closing the channel lets the worker's `recv().await` return `None`
@@ -219,15 +231,7 @@ impl BGTaskProcessor {
         // raised and `drain` below would wait forever - which is exactly what
         // `Drop` does for a processor nobody started. Dropping the receiver
         // discards those tasks, so their counts go with them.
-        if self.handles.lock().unwrap().is_empty() {
-            if let Some(queue) = self.queue.lock().unwrap().take() {
-                let queued = queue.len();
-                drop(queue);
-                if queued > 0 {
-                    self.shared.outstanding.fetch_sub(queued, Ordering::SeqCst);
-                }
-            }
-        }
+        self.discard_unstarted_queue();
         let handles: Vec<tokio::task::JoinHandle<()>> =
             std::mem::take(&mut *self.handles.lock().unwrap());
         drop(handles);
@@ -264,15 +268,7 @@ impl Drop for BGTaskProcessor {
     /// is released here so an outstanding counter cannot outlive the processor.
     fn drop(&mut self) {
         self.jobs.lock().unwrap().take();
-        if self.handles.lock().unwrap().is_empty() {
-            if let Some(queue) = self.queue.lock().unwrap().take() {
-                let queued = queue.len();
-                drop(queue);
-                if queued > 0 {
-                    self.shared.outstanding.fetch_sub(queued, Ordering::SeqCst);
-                }
-            }
-        }
+        self.discard_unstarted_queue();
     }
 }
 

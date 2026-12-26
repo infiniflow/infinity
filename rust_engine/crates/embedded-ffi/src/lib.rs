@@ -183,6 +183,23 @@ fn boot(
     })
 }
 
+unsafe fn finish_embedded_start(
+    result: Result<Result<InfEmbedded, String>, Box<dyn std::any::Any + Send>>,
+    err: *mut *mut c_char,
+) -> *mut InfEmbedded {
+    match result {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
+        Ok(Err(message)) => {
+            set_err(err, message);
+            ptr::null_mut()
+        }
+        Err(payload) => {
+            set_err(err, format!("panic: {}", panic_message(payload)));
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Opens `data_dir` and serves the thrift API on a unix socket.
 ///
 /// Returns a handle, or null with `*err` set. The socket file exists when this
@@ -212,17 +229,7 @@ pub unsafe extern "C" fn inf_embedded_start(
             Ok((bound, socket_path.clone()))
         })
     }));
-    match result {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
-        Ok(Err(message)) => {
-            set_err(err, message);
-            ptr::null_mut()
-        }
-        Err(payload) => {
-            set_err(err, format!("panic: {}", panic_message(payload)));
-            ptr::null_mut()
-        }
-    }
+    finish_embedded_start(result, err)
 }
 
 /// Opens `data_dir` and serves the thrift API on a loopback TCP port.
@@ -263,17 +270,7 @@ pub unsafe extern "C" fn inf_embedded_start_tcp(
             Ok((bound, addr))
         })
     }));
-    match result {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
-        Ok(Err(message)) => {
-            set_err(err, message);
-            ptr::null_mut()
-        }
-        Err(payload) => {
-            set_err(err, format!("panic: {}", panic_message(payload)));
-            ptr::null_mut()
-        }
-    }
+    finish_embedded_start(result, err)
 }
 
 /// Stops the engine and waits for the serving thread, which unlinks the socket.

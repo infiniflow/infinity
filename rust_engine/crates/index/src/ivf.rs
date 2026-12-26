@@ -235,6 +235,32 @@ fn finish_candidate_offsets(mut hits: Vec<(u32, f32)>, k: usize) -> Vec<u32> {
     hits.into_iter().map(|(offset, _)| offset).collect()
 }
 
+fn search_probe_centroids(
+    k: usize,
+    dims: usize,
+    query_len: usize,
+    centroid_count: usize,
+    parts_empty: bool,
+    nprobe: usize,
+    score: impl Fn(usize) -> f32,
+) -> Option<Vec<usize>> {
+    if !search_ready(k, dims, query_len, centroid_count, parts_empty) {
+        return None;
+    }
+    Some(probe_centroids(centroid_count, nprobe, score))
+}
+
+fn score_centroid_at(
+    centroids: &[f32],
+    dims: usize,
+    query: &[f32],
+    centroid: usize,
+    metric: &str,
+) -> f32 {
+    let at = centroid * dims;
+    score_vector(query, &centroids[at..at + dims], metric)
+}
+
 impl IvfIndex {
     /// A chunk whose centroid table and parts are all in the heap.
     ///
@@ -308,19 +334,20 @@ impl IvfIndex {
         metric: &str,
         allowed: Option<&common::RowMask>,
     ) -> Vec<u32> {
-        if !search_ready(
+        let Some(centroids) = search_probe_centroids(
             k,
             self.dims,
             query.len(),
             self.centroid_count,
             self.parts.is_empty(),
-        ) {
+            nprobe,
+            |c| {
+                let at = c * self.dims;
+                self.score(query, &self.centroids[at..at + self.dims], metric)
+            },
+        ) else {
             return Vec::new();
-        }
-        let centroids = probe_centroids(self.centroid_count, nprobe, |c| {
-            let at = c * self.dims;
-            self.score(query, &self.centroids[at..at + self.dims], metric)
-        });
+        };
         let mut hits: Vec<(u32, f32)> = Vec::new();
         for c in centroids {
             if let Some(part) = self.parts.get(c) {
@@ -466,8 +493,7 @@ pub fn encode_scalar_quantized(
 
 impl IvfSqIndex {
     fn score_centroid(&self, query: &[f32], centroid: usize, metric: &str) -> f32 {
-        let at = centroid * self.dims;
-        score_vector(query, &self.centroids[at..at + self.dims], metric)
+        score_centroid_at(&self.centroids, self.dims, query, centroid, metric)
     }
 
     // Top-k candidate row offsets (`SearchIndexT` for `kScalarQuantization`).
@@ -483,18 +509,17 @@ impl IvfSqIndex {
         metric: &str,
         allowed: Option<&common::RowMask>,
     ) -> Vec<u32> {
-        if !search_ready(
+        let Some(centroids) = search_probe_centroids(
             k,
             self.dims,
             query.len(),
             self.centroid_count,
             self.parts.is_empty(),
-        ) {
+            nprobe,
+            |c| self.score_centroid(query, c, metric),
+        ) else {
             return Vec::new();
-        }
-        let centroids = probe_centroids(self.centroid_count, nprobe, |c| {
-            self.score_centroid(query, c, metric)
-        });
+        };
         let bytes = sq_bytes_for(self.dims, self.sq_bits);
         let query_l2: f32 = query.iter().map(|x| x * x).sum();
         let x_mult_a: Vec<f32> = query.iter().zip(&self.a).map(|(x, a)| x * a).collect();
@@ -912,8 +937,7 @@ pub fn encode_product_quantized(
 
 impl IvfPqIndex {
     fn score_centroid(&self, query: &[f32], centroid: usize, metric: &str) -> f32 {
-        let at = centroid * self.dims;
-        score_vector(query, &self.centroids[at..at + self.dims], metric)
+        score_centroid_at(&self.centroids, self.dims, query, centroid, metric)
     }
 
     /// `IVF_Parts_Storage_Info::GetIPTable`: the inner product of `v` with every
