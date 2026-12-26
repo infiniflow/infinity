@@ -616,33 +616,12 @@ impl PlaidQuantizer {
     ) -> Result<(Self, usize)> {
         let mut quantizer = Self::new(nbits, embedding_dim)?;
         let mut at = 0usize;
-        let read_u32 = |at: &mut usize| -> Result<u32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("PlaidQuantizer::Load: truncated".into()))?;
-            *at += 4;
-            Ok(u32::from_le_bytes(v.try_into().unwrap()))
-        };
-        let read_f32 = |at: &mut usize| -> Result<f32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("PlaidQuantizer::Load: truncated".into()))?;
-            *at += 4;
-            Ok(f32::from_le_bytes(v.try_into().unwrap()))
-        };
-        let read_nbits = read_u32(&mut at)?;
-        let read_dim = read_u32(&mut at)?;
-        if read_nbits != nbits || read_dim != embedding_dim {
-            return Err(Error::Invalid(
-                "PlaidQuantizer::Load: dimension mismatch".into(),
-            ));
-        }
-        quantizer.avg_residual = read_f32(&mut at)?;
-        let n_cutoffs = read_u32(&mut at)? as usize;
+        quantizer.avg_residual = read_quantizer_header(bytes, &mut at, nbits, embedding_dim)?;
+        let n_cutoffs = read_quantizer_u32(bytes, &mut at)? as usize;
         let (cutoffs, cutoffs_end) = Self::take_floats(bytes, at, n_cutoffs, backing)?;
         at = cutoffs_end;
         quantizer.bucket_cutoffs = cutoffs;
-        let n_buckets = read_u32(&mut at)?;
+        let n_buckets = read_quantizer_u32(bytes, &mut at)?;
         if n_buckets != quantizer.n_buckets {
             return Err(Error::Invalid(
                 "PlaidQuantizer::Load: n_buckets mismatch".into(),
@@ -654,7 +633,7 @@ impl PlaidQuantizer {
         Ok((quantizer, at))
     }
 
-    /// C++: `PlaidQuantizer::MemUsage`.
+    /// C++: `PlaidQuantizer::MemUsage`.    /// C++: `PlaidQuantizer::MemUsage`.
     pub fn mem_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.bucket_cutoffs.len() * 4
@@ -675,6 +654,38 @@ impl PlaidQuantizer {
         self.bucket_weights.clone_from(&other.bucket_weights);
         Ok(())
     }
+}
+
+fn read_quantizer_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
+    let v = bytes
+        .get(*at..*at + 4)
+        .ok_or_else(|| Error::Invalid("PlaidQuantizer::Load: truncated".into()))?;
+    *at += 4;
+    Ok(u32::from_le_bytes(v.try_into().unwrap()))
+}
+
+fn read_quantizer_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
+    let v = bytes
+        .get(*at..*at + 4)
+        .ok_or_else(|| Error::Invalid("PlaidQuantizer::Load: truncated".into()))?;
+    *at += 4;
+    Ok(f32::from_le_bytes(v.try_into().unwrap()))
+}
+
+fn read_quantizer_header(
+    bytes: &[u8],
+    at: &mut usize,
+    nbits: u32,
+    embedding_dim: u32,
+) -> Result<f32> {
+    let read_nbits = read_quantizer_u32(bytes, at)?;
+    let read_dim = read_quantizer_u32(bytes, at)?;
+    if read_nbits != nbits || read_dim != embedding_dim {
+        return Err(Error::Invalid(
+            "PlaidQuantizer::Load: dimension mismatch".into(),
+        ));
+    }
+    read_quantizer_f32(bytes, at)
 }
 
 /// C++: `PlaidQuantizer::BuildLookupTables`.

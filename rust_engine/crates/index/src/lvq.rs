@@ -508,44 +508,8 @@ impl LvqStore {
         }
         let dim = u64::from_le_bytes(bytes[0..8].try_into().ok()?) as usize;
         let mut at = 8;
-        let mean_bytes = dim.checked_mul(8)?;
-        if bytes.len() < at + mean_bytes {
-            return None;
-        }
-        let mean_bytes_slice = bytes.get(at..at + mean_bytes)?;
-        at += mean_bytes;
-        let global = match metric {
-            Metric::L2 => None,
-            Metric::Ip => {
-                if bytes.len() < at + 16 {
-                    return None;
-                }
-                let a = f64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
-                let b = f64::from_le_bytes(bytes[at + 8..at + 16].try_into().ok()?);
-                at += 16;
-                Some((a, b))
-            }
-            Metric::Cos => {
-                if bytes.len() < at + 8 {
-                    return None;
-                }
-                let a = f32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
-                let b = f32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?);
-                at += 8;
-                Some((f64::from(a), f64::from(b)))
-            }
-        };
-        let mean = match mean_backing {
-            Some(owner) => MeanVec::Mapped(MappedF64s::new(owner, mean_bytes_slice)?),
-            None => MeanVec::Owned(
-                mean_bytes_slice
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| f64::from_le_bytes(*c))
-                    .collect(),
-            ),
-        };
+        let mean = read_lvq_mean(bytes, &mut at, dim, mean_backing)?;
+        let global = read_lvq_global(metric, bytes, &mut at)?;
         Some((
             Self {
                 dim,
@@ -559,7 +523,7 @@ impl LvqStore {
         ))
     }
 
-    /// Loads the per-vector records into an existing meta.
+    /// Loads the per-vector records into an existing meta.    /// Loads the per-vector records into an existing meta.
     /// Loads `n` records, borrowing their codes from `backing` when one is
     /// given.
     ///
@@ -685,6 +649,55 @@ pub fn i8_ip_residual(a: &[i8], b: &[i8]) -> i32 {
         i += 1;
     }
     sum
+}
+
+fn read_lvq_mean(
+    bytes: &[u8],
+    at: &mut usize,
+    dim: usize,
+    mean_backing: Option<common::ByteBacking>,
+) -> Option<MeanVec> {
+    let mean_bytes = dim.checked_mul(8)?;
+    if bytes.len() < *at + mean_bytes {
+        return None;
+    }
+    let mean_bytes_slice = bytes.get(*at..*at + mean_bytes)?;
+    *at += mean_bytes;
+    Some(match mean_backing {
+        Some(owner) => MeanVec::Mapped(MappedF64s::new(owner, mean_bytes_slice)?),
+        None => MeanVec::Owned(
+            mean_bytes_slice
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_le_bytes(*c))
+                .collect(),
+        ),
+    })
+}
+
+fn read_lvq_global(metric: Metric, bytes: &[u8], at: &mut usize) -> Option<Option<(f64, f64)>> {
+    Some(match metric {
+        Metric::L2 => None,
+        Metric::Ip => {
+            if bytes.len() < *at + 16 {
+                return None;
+            }
+            let a = f64::from_le_bytes(bytes[*at..*at + 8].try_into().ok()?);
+            let b = f64::from_le_bytes(bytes[*at + 8..*at + 16].try_into().ok()?);
+            *at += 16;
+            Some((a, b))
+        }
+        Metric::Cos => {
+            if bytes.len() < *at + 8 {
+                return None;
+            }
+            let a = f32::from_le_bytes(bytes[*at..*at + 4].try_into().ok()?);
+            let b = f32::from_le_bytes(bytes[*at + 4..*at + 8].try_into().ok()?);
+            *at += 8;
+            Some((f64::from(a), f64::from(b)))
+        }
+    })
 }
 
 #[cfg(test)]

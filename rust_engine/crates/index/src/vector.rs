@@ -1064,6 +1064,82 @@ pub struct ChunkParts<'a> {
     pub max_level: usize,
 }
 
+fn read_sparse_header(
+    reader: &mut SparseReader<'_>,
+) -> Result<(usize, usize, usize, usize, usize)> {
+    let dims = reader.u64()? as usize;
+    let m = reader.u64()? as usize;
+    let ef_search = reader.u64()? as usize;
+    let max_level = reader.u64()? as usize;
+    let n = reader.u64()? as usize;
+    Ok((dims, m, ef_search, max_level, n))
+}
+
+fn read_sparse_data(reader: &mut SparseReader<'_>, n: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+    let mut data = Vec::with_capacity(n);
+    for _ in 0..n {
+        let nnz = reader.u64()? as usize;
+        let mut doc = Vec::with_capacity(nnz);
+        for _ in 0..nnz {
+            let idx = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
+            let weight = f32::from_le_bytes(reader.take(4)?.try_into().unwrap());
+            doc.push((idx, weight));
+        }
+        data.push(doc);
+    }
+    Ok(data)
+}
+
+fn read_sparse_levels(reader: &mut SparseReader<'_>, n: usize) -> Result<Vec<usize>> {
+    let mut levels = Vec::with_capacity(n);
+    for _ in 0..n {
+        levels.push(reader.u64()? as usize);
+    }
+    Ok(levels)
+}
+
+fn read_sparse_entry(reader: &mut SparseReader<'_>) -> Result<Option<usize>> {
+    let entry_raw = reader.u64()?;
+    Ok((entry_raw != u64::MAX).then_some(entry_raw as usize))
+}
+
+fn read_sparse_links(
+    reader: &mut SparseReader<'_>,
+    layer_count: usize,
+) -> Result<Vec<Vec<Vec<usize>>>> {
+    let mut links = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        let rows = reader.u64()? as usize;
+        let mut layer = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let len = reader.u64()? as usize;
+            let mut neighbors = Vec::with_capacity(len);
+            for _ in 0..len {
+                neighbors.push(u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize);
+            }
+            layer.push(neighbors);
+        }
+        links.push(layer);
+    }
+    Ok(links)
+}
+
+fn update_result_heap(result: &mut std::collections::BinaryHeap<Cand>, value: Cand) {
+    if let Some(mut top) = result.peek_mut() {
+        if value < *top {
+            *top = value;
+        }
+    }
+}
+
+fn collect_search_layer_results(
+    result: &mut std::collections::BinaryHeap<Cand>,
+) -> Vec<(f32, usize)> {
+    let mut out: Vec<(f32, usize)> = result.drain().map(|c| (c.0, c.1)).collect();
+    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
+}
+
 impl HnswIndex {
     pub fn new(dims: usize, m: usize, ef_construction: usize, ef_search: usize) -> Self {
         Self::with_encoding(
@@ -1426,48 +1502,12 @@ impl HnswIndex {
         if reader.take(8)? != b"SPHNSW1\0" {
             return Err(Error::Invalid("bad sparse HNSW magic".to_string()));
         }
-        let dims = reader.u64()? as usize;
-        let m = reader.u64()? as usize;
-        let ef_search = reader.u64()? as usize;
-        let max_level = reader.u64()? as usize;
-        let n = reader.u64()? as usize;
-        let mut data = Vec::with_capacity(n);
-        for _ in 0..n {
-            let nnz = reader.u64()? as usize;
-            let mut doc = Vec::with_capacity(nnz);
-            for _ in 0..nnz {
-                let idx = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
-                let weight = f32::from_le_bytes(reader.take(4)?.try_into().unwrap());
-                doc.push((idx, weight));
-            }
-            data.push(doc);
-        }
-        let mut levels = Vec::with_capacity(n);
-        for _ in 0..n {
-            levels.push(reader.u64()? as usize);
-        }
-        let entry_raw = reader.u64()?;
-        let entry = if entry_raw == u64::MAX {
-            None
-        } else {
-            Some(entry_raw as usize)
-        };
+        let (dims, m, ef_search, max_level, n) = read_sparse_header(&mut reader)?;
+        let data = read_sparse_data(&mut reader, n)?;
+        let levels = read_sparse_levels(&mut reader, n)?;
+        let entry = read_sparse_entry(&mut reader)?;
         let layer_count = reader.u64()? as usize;
-        let mut links = Vec::with_capacity(layer_count);
-        for _ in 0..layer_count {
-            let rows = reader.u64()? as usize;
-            let mut layer = Vec::with_capacity(rows);
-            for _ in 0..rows {
-                let len = reader.u64()? as usize;
-                let mut neighbors = Vec::with_capacity(len);
-                for _ in 0..len {
-                    neighbors
-                        .push(u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize);
-                }
-                layer.push(neighbors);
-            }
-            links.push(layer);
-        }
+        let links = read_sparse_links(&mut reader, layer_count)?;
         let index = Self::from_store_parts(
             dims,
             m,
@@ -1483,7 +1523,7 @@ impl HnswIndex {
         Ok(index)
     }
 
-    /// The entry point, if any vectors were added.
+    /// The entry point, if any vectors were added.    /// The entry point, if any vectors were added.
     pub fn entry_point(&self) -> Option<usize> {
         self.entry
     }
@@ -2387,61 +2427,95 @@ impl HnswIndex {
                 break;
             }
             to_visit.clear();
-            if mapped {
-                let Some(list) = self.flat_links.get(layer, c) else {
-                    continue;
-                };
-                for &nb in list {
-                    let nb = nb as usize;
-                    if nb < nodes && visited.visit(nb) {
-                        to_visit.push(nb);
-                    }
-                }
-            } else {
-                let Some(cell) = self.links.get(layer).and_then(|l| l.get(c)) else {
-                    continue;
-                };
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                for &nb in list.iter() {
-                    let nb = nb as usize;
-                    if nb < nodes && visited.visit(nb) {
-                        to_visit.push(nb);
-                    }
+            if !self.collect_layer_neighbors(layer, c, nodes, mapped, visited, to_visit) {
+                continue;
+            }
+            self.expand_search_neighbors(
+                q,
+                self_id,
+                allowed,
+                ef,
+                candidate,
+                result,
+                to_visit,
+                PREFETCH_STEP,
+            );
+        }
+        collect_search_layer_results(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_layer_neighbors(
+        &self,
+        layer: usize,
+        c: usize,
+        nodes: usize,
+        mapped: bool,
+        visited: &mut Visited,
+        to_visit: &mut Vec<usize>,
+    ) -> bool {
+        if mapped {
+            let Some(list) = self.flat_links.get(layer, c) else {
+                return false;
+            };
+            for &nb in list {
+                let nb = nb as usize;
+                if nb < nodes && visited.visit(nb) {
+                    to_visit.push(nb);
                 }
             }
-            for &nb in to_visit.iter().take(PREFETCH_STEP) {
-                self.store.prefetch_node(nb);
+            return true;
+        }
+        let Some(cell) = self.links.get(layer).and_then(|l| l.get(c)) else {
+            return false;
+        };
+        let list = cell.read().unwrap_or_else(|e| e.into_inner());
+        for &nb in list.iter() {
+            let nb = nb as usize;
+            if nb < nodes && visited.visit(nb) {
+                to_visit.push(nb);
             }
-            for (idx, &nb) in to_visit.iter().enumerate() {
-                if let Some(&ahead) = to_visit.get(idx + PREFETCH_STEP) {
-                    self.store.prefetch_node(ahead);
-                }
-                let d = self.distance_query(q, self_id, nb);
-                let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
-                if candidate_within(d, worst, result.len(), ef) {
-                    candidate.push(Reverse(Cand(d, nb)));
-                    if allowed(nb) {
-                        // `HeapResultHandler::AddResult`: replace the root when
-                        // the new entry is better under `CompareMax`, else drop.
-                        if result.len() == ef {
-                            if let Some(mut top) = result.peek_mut() {
-                                if Cand(d, nb) < *top {
-                                    *top = Cand(d, nb);
-                                }
-                            }
-                        } else {
-                            result.push(Cand(d, nb));
-                        }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_search_neighbors(
+        &self,
+        q: &HnswQuery<'_>,
+        self_id: Option<usize>,
+        allowed: &dyn Fn(usize) -> bool,
+        ef: usize,
+        candidate: &mut std::collections::BinaryHeap<std::cmp::Reverse<Cand>>,
+        result: &mut std::collections::BinaryHeap<Cand>,
+        to_visit: &[usize],
+        prefetch_step: usize,
+    ) {
+        for &nb in to_visit.iter().take(prefetch_step) {
+            self.store.prefetch_node(nb);
+        }
+        for (idx, &nb) in to_visit.iter().enumerate() {
+            if let Some(&ahead) = to_visit.get(idx + prefetch_step) {
+                self.store.prefetch_node(ahead);
+            }
+            let d = self.distance_query(q, self_id, nb);
+            let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
+            if candidate_within(d, worst, result.len(), ef) {
+                candidate.push(Reverse(Cand(d, nb)));
+                if allowed(nb) {
+                    // `HeapResultHandler::AddResult`: replace the root when
+                    // the new entry is better under `CompareMax`, else drop.
+                    if result.len() == ef {
+                        update_result_heap(result, Cand(d, nb));
+                    } else {
+                        result.push(Cand(d, nb));
                     }
                 }
             }
         }
-        let mut out: Vec<(f32, usize)> = result.drain().map(|c| (c.0, c.1)).collect();
-        out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        out
     }
 
-    /// Approximate heap bytes held by the graph, for the memindex budget.
+    /// Approximate heap bytes held by the graph, for the memindex budget.    /// Approximate heap bytes held by the graph, for the memindex budget.
     pub fn mem_usage(&self) -> usize {
         let data = self.store.mem_bytes();
         let levels = self.levels.capacity() * std::mem::size_of::<usize>();

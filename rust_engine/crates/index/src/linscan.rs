@@ -158,50 +158,66 @@ impl LinScan {
     /// C++: `LinScan::Load` (`ReadAdv`'s duplicate/ordering checks included).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut at = 0usize;
-        let read_u32 =
-            |at: &mut usize| crate::plaid::read_u32_le_at(bytes, at, "LinScan: truncated");
-        let read_u64 = |at: &mut usize| -> Result<u64> {
-            let v = bytes
-                .get(*at..*at + 8)
-                .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
-            *at += 8;
-            Ok(u64::from_le_bytes(v.try_into().unwrap()))
-        };
-        let row_num = read_u32(&mut at)?;
-        let terms = read_u64(&mut at)? as usize;
+        let row_num = read_linscan_u32(bytes, &mut at)?;
+        let terms = read_linscan_u64(bytes, &mut at)? as usize;
         let mut scan = Self::new(terms);
         scan.row_num = row_num;
         for _ in 0..terms {
-            let index = read_u32(&mut at)? as usize;
-            let count = read_u64(&mut at)? as usize;
-            let mut list = Vec::with_capacity(count);
-            for j in 0..count {
-                let doc_id = read_u32(&mut at)?;
-                let val = f32::from_le_bytes(
-                    bytes
-                        .get(at..at + 4)
-                        .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?
-                        .try_into()
-                        .unwrap(),
-                );
-                at += 4;
-                if j > 0 && doc_id <= list.last().map(|p: &Posting| p.doc_id).unwrap_or(0) {
-                    return Err(Error::Invalid(
-                        "LinScan: duplicate doc_id in posting list".into(),
-                    ));
-                }
-                list.push(Posting { doc_id, val });
-            }
-            if scan.inverted[index].is_empty() {
-                scan.inverted[index] = list;
-            } else if !list.is_empty() {
-                return Err(Error::Invalid(
-                    "LinScan: duplicate term in inverted index".into(),
-                ));
-            }
+            let index = read_linscan_u32(bytes, &mut at)? as usize;
+            let count = read_linscan_u64(bytes, &mut at)? as usize;
+            let list = read_linscan_list(bytes, &mut at, count)?;
+            insert_linscan_term(&mut scan, index, list)?;
         }
         Ok(scan)
     }
+}
+
+fn read_linscan_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
+    crate::plaid::read_u32_le_at(bytes, at, "LinScan: truncated")
+}
+
+fn read_linscan_u64(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let v = bytes
+        .get(*at..*at + 8)
+        .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
+    *at += 8;
+    Ok(u64::from_le_bytes(v.try_into().unwrap()))
+}
+
+fn read_linscan_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
+    let v = bytes
+        .get(*at..*at + 4)
+        .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
+    *at += 4;
+    Ok(f32::from_le_bytes(v.try_into().unwrap()))
+}
+
+fn read_linscan_list(bytes: &[u8], at: &mut usize, count: usize) -> Result<Vec<Posting>> {
+    let mut list = Vec::with_capacity(count);
+    for j in 0..count {
+        let doc_id = read_linscan_u32(bytes, at)?;
+        let val = read_linscan_f32(bytes, at)?;
+        if j > 0 && doc_id <= list.last().map(|p: &Posting| p.doc_id).unwrap_or(0) {
+            return Err(Error::Invalid(
+                "LinScan: duplicate doc_id in posting list".into(),
+            ));
+        }
+        list.push(Posting { doc_id, val });
+    }
+    Ok(list)
+}
+
+fn insert_linscan_term(scan: &mut LinScan, index: usize, list: Vec<Posting>) -> Result<()> {
+    if scan.inverted[index].is_empty() {
+        scan.inverted[index] = list;
+        return Ok(());
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Invalid(
+        "LinScan: duplicate term in inverted index".into(),
+    ))
 }
 
 #[cfg(test)]

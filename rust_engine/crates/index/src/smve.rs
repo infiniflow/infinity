@@ -75,16 +75,39 @@ pub fn smve_transform(
     topk: usize,
     is_query: bool,
 ) -> Result<SmveResult> {
-    if dim == 0 || width == 0 {
-        return Err(Error::Invalid("SMVETransform: empty dimension".into()));
-    }
-    if tensor.len() < n_tokens * dim || projection_matrix.len() < width * dim {
-        return Err(Error::Invalid("SMVETransform: buffer too short".into()));
-    }
+    validate_smve_inputs(dim, width, tensor.len(), n_tokens, projection_matrix.len())?;
     let keep = topk.min(width);
     if keep == 0 || n_tokens == 0 {
         return Ok(SmveResult::default());
     }
+    let bests = smve_token_topk(tensor, n_tokens, dim, projection_matrix, width, keep);
+    Ok(pool_smve_topk(&bests, width, is_query))
+}
+
+fn validate_smve_inputs(
+    dim: usize,
+    width: usize,
+    tensor_len: usize,
+    n_tokens: usize,
+    projection_len: usize,
+) -> Result<()> {
+    if dim == 0 || width == 0 {
+        return Err(Error::Invalid("SMVETransform: empty dimension".into()));
+    }
+    if tensor_len < n_tokens * dim || projection_len < width * dim {
+        return Err(Error::Invalid("SMVETransform: buffer too short".into()));
+    }
+    Ok(())
+}
+
+fn smve_token_topk(
+    tensor: &[f32],
+    n_tokens: usize,
+    dim: usize,
+    projection_matrix: &[f32],
+    width: usize,
+    keep: usize,
+) -> Vec<Vec<(f32, u32)>> {
     // Column-major projection with an online per-token top-k: each column is
     // read from memory once and dotted with every token, and only the `keep`
     // winners per token are retained. This avoids materializing the whole
@@ -117,9 +140,13 @@ pub fn smve_transform(
             }
         }
     }
+    bests
+}
+
+fn pool_smve_topk(bests: &[Vec<(f32, u32)>], width: usize, is_query: bool) -> SmveResult {
     let mut sums = vec![0f32; width];
     let mut counts = vec![0usize; width];
-    for best in &bests {
+    for best in bests {
         for &(score, idx) in best {
             let idx = idx as usize;
             if is_query {
@@ -147,7 +174,7 @@ pub fn smve_transform(
             }
         }
     }
-    Ok(SmveResult { indices, values })
+    SmveResult { indices, values }
 }
 
 /// C++: `SMVEIndexInMem` (the in-memory build and search path).
