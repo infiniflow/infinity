@@ -410,6 +410,68 @@ fn bind_subquery_expr(
     Ok(match expr {
         ExprAst::Column(name) => bind_subquery_column(name, local, local_table, outer, correlated)?,
         ExprAst::Literal(value) => SubqueryExpr::Literal(Value::from_literal(value)),
+        other => bind_subquery_compound(other, local, local_table, outer, correlated)?,
+    })
+}
+
+fn bind_subquery_compound(
+    expr: &ExprAst,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    match expr {
+        ExprAst::Binary(..) | ExprAst::Cmp(..) | ExprAst::And(..) | ExprAst::Or(..) => {
+            bind_subquery_operator(expr, local, local_table, outer, correlated)
+        }
+        ExprAst::Not(a) => Ok(SubqueryExpr::Not(Box::new(bind_subquery_expr(
+            a,
+            local,
+            local_table,
+            outer,
+            correlated,
+        )?))),
+        ExprAst::Func { name, args } => {
+            bind_subquery_args(name.clone(), args, local, local_table, outer, correlated)
+        }
+        // An aggregate keeps its own node; a subquery expression only needs the
+        // aggregate's arguments bound (a correlated `SUM(t.c) + 1`).
+        ExprAst::Agg { args, .. } => bind_subquery_args(
+            "AGG".to_string(),
+            args,
+            local,
+            local_table,
+            outer,
+            correlated,
+        ),
+        other => bind_subquery_expr(other, local, local_table, outer, correlated),
+    }
+}
+
+fn bind_subquery_args(
+    name: String,
+    args: &[ExprAst],
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    let args = args
+        .iter()
+        .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SubqueryExpr::Func { name, args })
+}
+
+fn bind_subquery_operator(
+    expr: &ExprAst,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    Ok(match expr {
         ExprAst::Binary(a, op, b) => {
             let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
             SubqueryExpr::Binary(Box::new(a), *op, Box::new(b))
@@ -418,13 +480,6 @@ fn bind_subquery_expr(
             let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
             SubqueryExpr::Cmp(Box::new(a), *op, Box::new(b))
         }
-        ExprAst::Not(a) => SubqueryExpr::Not(Box::new(bind_subquery_expr(
-            a,
-            local,
-            local_table,
-            outer,
-            correlated,
-        )?)),
         ExprAst::And(a, b) => {
             let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
             SubqueryExpr::And(Box::new(a), Box::new(b))
@@ -433,22 +488,7 @@ fn bind_subquery_expr(
             let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
             SubqueryExpr::Or(Box::new(a), Box::new(b))
         }
-        ExprAst::Func { name, args } => SubqueryExpr::Func {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        // An aggregate keeps its own node; a subquery expression only needs the
-        // aggregate's arguments bound (a correlated `SUM(t.c) + 1`).
-        ExprAst::Agg { args, .. } => SubqueryExpr::Func {
-            name: "AGG".to_string(),
-            args: args
-                .iter()
-                .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
-                .collect::<Result<Vec<_>>>()?,
-        },
+        other => bind_subquery_expr(other, local, local_table, outer, correlated)?,
     })
 }
 
@@ -460,87 +500,72 @@ fn bind_subquery_predicate(
     correlated: &mut Vec<DepthColumn>,
 ) -> Result<SubqueryExpr> {
     Ok(match pred {
-        Predicate::Cmp(a, op, b) => SubqueryExpr::Cmp(
-            Box::new(bind_subquery_expr(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            *op,
-            Box::new(bind_subquery_expr(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
+        Predicate::Cmp(a, op, b) => {
+            let (a, b) = bind_subquery_pair(a, b, local, local_table, outer, correlated)?;
+            SubqueryExpr::Cmp(Box::new(a), *op, Box::new(b))
+        }
         Predicate::IsTrue(e) => bind_subquery_expr(e, local, local_table, outer, correlated)?,
-        Predicate::IsNull(e, neg) => SubqueryExpr::Func {
-            name: if *neg { "is_not_null" } else { "is_null" }.into(),
-            args: vec![bind_subquery_expr(
-                e,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?],
-        },
-        Predicate::Like(a, pat, _esc, neg) => SubqueryExpr::Func {
-            name: if *neg { "not_like" } else { "like" }.into(),
-            args: vec![
-                bind_subquery_expr(a, local, local_table, outer, correlated)?,
-                bind_subquery_expr(pat, local, local_table, outer, correlated)?,
-            ],
-        },
-        Predicate::In(a, values, neg) => SubqueryExpr::In(
-            Box::new(bind_subquery_expr(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            values
-                .iter()
-                .map(|v| bind_subquery_expr(v, local, local_table, outer, correlated))
-                .collect::<Result<Vec<_>>>()?,
-            *neg,
-        ),
-        Predicate::Bool(a, BoolOp::And, b) => SubqueryExpr::And(
-            Box::new(bind_subquery_predicate(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            Box::new(bind_subquery_predicate(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
-        Predicate::Bool(a, BoolOp::Or, b) => SubqueryExpr::Or(
-            Box::new(bind_subquery_predicate(
-                a,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-            Box::new(bind_subquery_predicate(
-                b,
-                local,
-                local_table,
-                outer,
-                correlated,
-            )?),
-        ),
+        Predicate::IsNull(e, neg) => {
+            bind_subquery_null(e, *neg, local, local_table, outer, correlated)?
+        }
+        Predicate::Bool(a, op, b) => {
+            bind_subquery_bool(a, *op, b, local, local_table, outer, correlated)?
+        }
+        other => bind_subquery_predicate_other(other, local, local_table, outer, correlated)?,
+    })
+}
+
+fn bind_subquery_null(
+    e: &ExprAst,
+    neg: bool,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    Ok(SubqueryExpr::Func {
+        name: if neg { "is_not_null" } else { "is_null" }.into(),
+        args: vec![bind_subquery_expr(
+            e,
+            local,
+            local_table,
+            outer,
+            correlated,
+        )?],
+    })
+}
+
+fn bind_subquery_bool(
+    a: &Predicate,
+    op: BoolOp,
+    b: &Predicate,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    let a = bind_subquery_predicate(a, local, local_table, outer, correlated)?;
+    let b = bind_subquery_predicate(b, local, local_table, outer, correlated)?;
+    Ok(match op {
+        BoolOp::And => SubqueryExpr::And(Box::new(a), Box::new(b)),
+        BoolOp::Or => SubqueryExpr::Or(Box::new(a), Box::new(b)),
+    })
+}
+
+fn bind_subquery_predicate_other(
+    pred: &Predicate,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    Ok(match pred {
+        Predicate::Like(a, pat, _esc, neg) => {
+            bind_subquery_like(a, pat, *neg, local, local_table, outer, correlated)?
+        }
+        Predicate::In(a, values, neg) => {
+            bind_subquery_in(a, values, *neg, local, local_table, outer, correlated)?
+        }
         Predicate::Not(a) => SubqueryExpr::Not(Box::new(bind_subquery_predicate(
             a,
             local,
@@ -548,7 +573,43 @@ fn bind_subquery_predicate(
             outer,
             correlated,
         )?)),
+        other => bind_subquery_predicate(other, local, local_table, outer, correlated)?,
     })
+}
+
+fn bind_subquery_like(
+    a: &ExprAst,
+    pat: &ExprAst,
+    neg: bool,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    let a = bind_subquery_expr(a, local, local_table, outer, correlated)?;
+    let pat = bind_subquery_expr(pat, local, local_table, outer, correlated)?;
+    Ok(SubqueryExpr::Func {
+        name: if neg { "not_like" } else { "like" }.into(),
+        args: vec![a, pat],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_subquery_in(
+    a: &ExprAst,
+    values: &[ExprAst],
+    neg: bool,
+    local: &[String],
+    local_table: &str,
+    outer: &[String],
+    correlated: &mut Vec<DepthColumn>,
+) -> Result<SubqueryExpr> {
+    let a = bind_subquery_expr(a, local, local_table, outer, correlated)?;
+    let values = values
+        .iter()
+        .map(|v| bind_subquery_expr(v, local, local_table, outer, correlated))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SubqueryExpr::In(Box::new(a), values, neg))
 }
 
 #[cfg(test)]
