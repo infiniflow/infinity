@@ -13,4 +13,5 @@
 // limitations under the License.
 
 pub mod bmp;
+mod bmp_reference;
 pub mod bmp_segment;

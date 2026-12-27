@@ -227,6 +227,13 @@ impl Txn {
     pub fn set_typed_commands(&mut self, cmds: Vec<WalCmd>) {
         self.typed_commands = cmds;
     }
+
+    /// Adds typed WAL commands after the ones already set, in the order the
+    /// reference appends them to one transaction (an import's `ImportV2`
+    /// entries are followed by its `DumpIndexV2` entries in the same frame).
+    pub fn append_typed_commands(&mut self, cmds: impl IntoIterator<Item = WalCmd>) {
+        self.typed_commands.extend(cmds);
+    }
     /// Records a read of every key under `prefix` (C++ `NewTxn` range read).
     pub fn read_prefix(&mut self, prefix: impl Into<Vec<u8>>) {
         self.reads.prefixes.push(prefix.into());
@@ -953,8 +960,14 @@ impl TxnManager {
     /// A front end that answers one request per task wraps the whole handler in
     /// this, so the id the handler took is the id the write path reuses.
     pub async fn with_pending_txn<F: std::future::Future>(future: F) -> F::Output {
+        // A nested scope must not hide the id an outer request scope already
+        // took: `service.rs` opens one per RPC and calls `begin_statement`, then
+        // `Engine::execute_parsed` opens another for the statement list. Reset
+        // to `None` there and the second `ensure_statement_id` spends a fresh
+        // id, leaving every write frame one id ahead of the reference's.
+        let pending = get_pending();
         PENDING_TXN_ID
-            .scope(std::cell::RefCell::new(None), future)
+            .scope(std::cell::RefCell::new(pending), future)
             .await
     }
 

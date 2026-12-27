@@ -3492,6 +3492,38 @@ impl Engine {
         // after the hooks above, because those are what change the tails it
         // sums.
         self.refresh_memindex_charge(table);
+        self.maybe_dump_over_memindex_quota().await;
+    }
+
+    /// Dumps the in-memory index tails when they exceed
+    /// `[buffer] memindex_memory_quota`, matching the reference's
+    /// `MemIndexTracer` trigger.
+    async fn maybe_dump_over_memindex_quota(&self) {
+        let quota = self.memindex_memory_quota();
+        if quota == 0 || self.memindex_bytes() <= quota {
+            return;
+        }
+        if self
+            .context
+            .memindex_quota_dump_inflight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let indexes = self.storage.catalog.list_indexes().unwrap_or_default();
+        for im in indexes {
+            let _ = self.dump_index_transaction(&im.table, &im.name).await;
+        }
+        self.recompute_memindex_total();
+        self.context
+            .memindex_quota_dump_inflight
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Builds the full-text indexes a write found uncached, now that its bottom
@@ -4392,7 +4424,7 @@ impl Engine {
             .commit_prepared(
                 txn,
                 ts,
-                async |_| {
+                async |wtxn| {
                     for &rows in &batches {
                         self.note_append(&table, rows, true, Some(ts));
                     }
@@ -4409,7 +4441,32 @@ impl Engine {
                         let _writing = writing;
                         engine.publish_import_blocks(&flush_table, &extents, ts)
                     })
-                    .await
+                    .await?;
+                    // `NewTxn::Import` runs `PopulateIndex` inside the importing
+                    // transaction: the chunk files are sealed and their catalog
+                    // records staged here, and the `DumpIndexV2` commands ride in
+                    // the same WAL frame after the `ImportV2` ones. A separate
+                    // commit spent an extra commit ts and shifted every later
+                    // segment's `build_time` and chunk timestamps.
+                    let shard_key = self.table_key(&table);
+                    let table_for_keys = table.clone();
+                    crate::engine::statements::HeldBottom::scope(&shard_key, async {
+                        crate::engine::state::with_read_ts_override_async(u64::MAX, async {
+                            let populate: std::pin::Pin<
+                                Box<dyn std::future::Future<Output = ()> + Send + '_>,
+                            > = Box::pin(self.populate_import_indexes(
+                                &table_for_keys,
+                                &segments,
+                                ts,
+                            ));
+                            populate.await;
+                        })
+                        .await;
+                    })
+                    .await;
+                    let dump_commands = self.import_dump_commands(&table, &segments)?;
+                    wtxn.append_typed_commands(dump_commands);
+                    Ok(())
                 },
                 async || {
                     self.rollback_import_prepare(&table, &segments, journal_len, (key, value))
@@ -4421,22 +4478,6 @@ impl Engine {
         let visible = BottomGuard::new(&self.txn, ts);
         self.forget_staged_import_blocks(&table);
         self.note_live_rows(&table, batches.iter().sum::<usize>() as isize);
-        let key = self.table_key(&table);
-        let table_for_keys = table.clone();
-        crate::engine::statements::HeldBottom::scope(&key, async {
-            crate::engine::state::with_read_ts_override_async(u64::MAX, async {
-                let populate: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
-                    Box::pin(self.populate_import_indexes(&table_for_keys, &segments, ts));
-                populate.await;
-            })
-            .await;
-        })
-        .await;
-        if durability.is_ok() {
-            if let Err(error) = self.log_imported_index_chunks(&table, &segments).await {
-                common::log_warn!("COPY index WAL for {table}: {error}");
-            }
-        }
         drop(bottom);
         drop(visible);
         self.txn.wait_visible(ts).await;
@@ -4564,6 +4605,7 @@ impl Engine {
     // in-memory index as soon as it holds this many rows; `0` disables the
     // row trigger.
     context_store_scalar!(set_memindex_capacity, memindex_capacity, usize);
+    context_store_scalar!(set_memindex_memory_quota, memindex_memory_quota, usize);
 
     /// `SET VARIABLE <name> <value>` at `scope`.
     ///

@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Quantized, compressed sparse BMP chunk format (own layout).
+//! Sparse BMP images: the reference's on-disk layout and an in-process
+//! quantized/compressed image (`RBMPQ\0\0\1`).
 //!
-//! Single on-disk version: 8-byte magic `RBMPQ\0\0\1`. No earlier BMP chunk
-//! format was ever shipped, so the parser accepts only this layout rather than
-//! carrying compatibility branches for intermediate development versions.
+//! Chunk files written to `idx_{id}/seg_{s}/chunk_{n}.idx` use the reference's
+//! `BMPAlg::SaveToPtr` layout (`bmp_reference.rs`), so the reference reads them
+//! byte for byte. `encode_bmp` produces the quantized `RBMPQ` image for
+//! temporary indexes; `BmpReader` accepts both layouts.
 //!
 //! Header: magic, block size / term space / block count / doc count / posting
 //! count, width flags (u8/u16/f32 scores, u16/u32 term/block ids, post prefix
@@ -43,6 +45,8 @@ use index::sparse::{
 };
 
 use crate::format::FormatError;
+
+use super::bmp_reference;
 
 /// Width of the sparse index element type (`EmbeddingDataType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,223 +148,36 @@ impl SparseDocAccess for (u32, Vec<(u32, f32)>) {
     }
 }
 
-/// Incremental builder for the quantized BMP image. It consumes documents in
-/// row order, flushes one block at a time, and assembles the section bytes in
-/// `finish`; merge/optimize can feed chunk rows without first retaining every
-/// decoded document.
+/// Incremental builder for the reference BMP layout. It consumes documents in
+/// row order and flushes one block at a time; merge/optimize can feed chunk rows
+/// without first retaining every decoded document.
 pub struct BmpStreamEncoder {
-    block_size: usize,
-    term_num: usize,
-    doc_count: u64,
-    block_term_starts: Vec<u32>,
-    term_ids: Vec<u32>,
-    term_post_starts: Vec<u32>,
-    block_post_starts: Vec<u32>,
-    offsets: Vec<u8>,
-    q_values: Vec<u16>,
-    values_f32: Vec<f32>,
-    lossless: bool,
-    block_quants: Vec<[f32; 4]>,
-    term_blocks: Vec<Vec<(u32, u16)>>,
-    threshold_builder: ThresholdBuilder,
-    term_values: Vec<f32>,
-    any_u16: bool,
-    any_post_u32: bool,
-    has_negative: bool,
-    pending_docs: u16,
-    pending: Vec<(u32, u16, f32)>,
-    doc_ids: Vec<u32>,
+    inner: bmp_reference::ReferenceEncoder,
+    width: IdxWidth,
 }
 
 impl BmpStreamEncoder {
-    pub fn new(block_size: usize, term_num: usize) -> Self {
-        Self::new_mode(block_size, term_num, false)
-    }
-
-    pub fn new_lossless(block_size: usize, term_num: usize) -> Self {
-        Self::new_mode(block_size, term_num, true)
-    }
-
-    fn new_mode(block_size: usize, term_num: usize, lossless: bool) -> Self {
+    pub fn new(block_size: usize, term_num: usize, width: IdxWidth) -> Self {
         Self {
-            block_size: block_size.clamp(1, 256),
-            term_num,
-            doc_count: 0,
-            block_term_starts: vec![0],
-            term_ids: Vec::new(),
-            term_post_starts: Vec::new(),
-            block_post_starts: vec![0],
-            offsets: Vec::new(),
-            q_values: Vec::new(),
-            values_f32: Vec::new(),
-            lossless,
-            block_quants: Vec::new(),
-            term_blocks: vec![Vec::new(); term_num],
-            threshold_builder: ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS),
-            term_values: Vec::new(),
-            any_u16: false,
-            any_post_u32: false,
-            has_negative: false,
-            pending_docs: 0,
-            pending: Vec::new(),
-            doc_ids: Vec::new(),
+            inner: bmp_reference::ReferenceEncoder::new(block_size, term_num),
+            width,
         }
+    }
+
+    pub fn new_lossless(block_size: usize, term_num: usize, width: IdxWidth) -> Self {
+        Self::new(block_size, term_num, width)
     }
 
     pub fn push_doc<I>(&mut self, row_id: u64, entries: I)
     where
         I: IntoIterator<Item = (i32, f32)>,
     {
-        let offset = self.pending_docs;
-        for (term, value) in entries {
-            if term < 0 || term as usize >= self.term_num {
-                continue;
-            }
-            if value < 0.0 {
-                self.has_negative = true;
-            }
-            self.pending.push((term as u32, offset, value));
-        }
-        self.doc_ids.push(row_id as u32);
-        self.doc_count += 1;
-        self.pending_docs += 1;
-        if self.pending_docs as usize == self.block_size {
-            self.flush_block();
-        }
+        self.inner.push_doc(row_id, entries);
     }
 
-    fn flush_block(&mut self) {
-        let block = self.block_quants.len() as u32;
-        let mut triples = std::mem::take(&mut self.pending);
-        self.pending_docs = 0;
-        triples.sort_unstable_by_key(|(term, offset, _)| (*term, *offset));
-        let (mut base, mut step, mut bits, mut scale) = plan_quant(&triples);
-        if self.lossless {
-            base = 0.0;
-            step = 0.0;
-            bits = 32;
-            scale = 0.0;
-        }
-        self.any_u16 |= bits > 8 && !self.lossless;
-        let mut abs_max = 0.0f32;
-        let mut i = 0usize;
-        let block_post_base = if self.lossless {
-            self.values_f32.len()
-        } else {
-            self.q_values.len()
-        };
-        while i < triples.len() {
-            let term = triples[i].0;
-            self.term_ids.push(term);
-            let before = if self.lossless {
-                self.values_f32.len()
-            } else {
-                self.q_values.len()
-            };
-            let local_start = (before - block_post_base) as u32;
-            self.any_post_u32 |= local_start > u32::from(u16::MAX);
-            self.term_post_starts.push(local_start);
-            let mut term_max_abs = 0.0f32;
-            self.term_values.clear();
-            while i < triples.len() && triples[i].0 == term {
-                let decoded = if self.lossless {
-                    let value = triples[i].2;
-                    self.values_f32.push(value);
-                    value
-                } else {
-                    let q = encode_quant(triples[i].2, base, step, scale);
-                    self.q_values.push(q);
-                    decode_quant(q, base, step, scale)
-                };
-                self.offsets.push(triples[i].1 as u8);
-                self.term_values.push(decoded);
-                abs_max = abs_max.max(decoded.abs());
-                term_max_abs = term_max_abs.max(decoded.abs());
-                i += 1;
-            }
-            self.threshold_builder
-                .observe_slice(term, &self.term_values);
-            let qmax = if abs_max <= 0.0 {
-                0
-            } else {
-                ((term_max_abs / abs_max) * 65535.0)
-                    .ceil()
-                    .clamp(0.0, 65535.0) as u16
-            };
-            self.term_blocks[term as usize].push((block, qmax));
-        }
-        self.block_term_starts.push(self.term_ids.len() as u32);
-        self.block_post_starts.push(if self.lossless {
-            self.values_f32.len() as u32
-        } else {
-            self.q_values.len() as u32
-        });
-        self.block_quants.push([base, step, scale, abs_max]);
+    pub fn finish(self) -> Vec<u8> {
+        self.inner.finish(self.width)
     }
-
-    pub fn finish(mut self) -> Vec<u8> {
-        if self.pending_docs > 0 {
-            self.flush_block();
-        }
-        let block_num = self.block_quants.len();
-        let score_bits: u8 = if self.lossless {
-            32
-        } else if self.any_u16 {
-            16
-        } else {
-            8
-        };
-        let post_bits: u8 = if self.any_post_u32 { 32 } else { 16 };
-        let term_bits = bmp_id_bits(self.term_num);
-        let block_bits = bmp_id_bits(block_num);
-        let mut ivt_term_starts = Vec::with_capacity(self.term_num + 1);
-        ivt_term_starts.push(0u32);
-        let mut ivt_block_ids: Vec<u32> = Vec::new();
-        let mut ivt_max_q: Vec<u16> = Vec::new();
-        for entries in &self.term_blocks {
-            for &(block, qmax) in entries {
-                ivt_block_ids.push(block);
-                ivt_max_q.push(qmax);
-            }
-            ivt_term_starts.push(ivt_block_ids.len() as u32);
-        }
-        let threshold_builder =
-            std::mem::replace(&mut self.threshold_builder, ThresholdBuilder::new(0));
-        let mut threshold_entries: Vec<(u32, [f32; 4])> =
-            threshold_builder.finish().into_iter().collect();
-        threshold_entries.sort_unstable_by_key(|(term, _)| *term);
-        build_bmp_image(
-            self.block_size,
-            self.term_num,
-            block_num,
-            &self.doc_ids,
-            score_bits,
-            term_bits,
-            block_bits,
-            post_bits,
-            self.has_negative,
-            &self.block_term_starts,
-            &self.term_ids,
-            &self.term_post_starts,
-            &self.block_quants,
-            std::mem::take(&mut self.offsets),
-            if self.lossless {
-                BmpScoreSection::F32(&self.values_f32)
-            } else {
-                BmpScoreSection::Quant(&self.q_values)
-            },
-            &ivt_term_starts,
-            &ivt_block_ids,
-            &ivt_max_q,
-            &threshold_entries,
-            &self.block_post_starts,
-        )
-    }
-}
-
-enum BmpScoreSection<'a> {
-    F32(&'a [f32]),
-    Quant(&'a [u16]),
 }
 
 fn bmp_u32_section(values: &[u32]) -> Vec<u8> {
@@ -405,22 +222,13 @@ fn bmp_quant_section(block_quants: &[[f32; 4]]) -> Vec<u8> {
     sec
 }
 
-fn bmp_score_section(scores: &BmpScoreSection<'_>, score_bits: u8, post_count: usize) -> Vec<u8> {
+fn bmp_score_section(scores: &[u16], score_bits: u8, post_count: usize) -> Vec<u8> {
     let mut sec = Vec::with_capacity(post_count * usize::from(score_bits / 8));
-    match scores {
-        BmpScoreSection::F32(values) => {
-            for v in *values {
-                sec.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        BmpScoreSection::Quant(values) => {
-            for &q in *values {
-                if score_bits == 8 {
-                    sec.push(q as u8);
-                } else {
-                    sec.extend_from_slice(&q.to_le_bytes());
-                }
-            }
+    for &q in scores {
+        if score_bits == 8 {
+            sec.push(q as u8);
+        } else {
+            sec.extend_from_slice(&q.to_le_bytes());
         }
     }
     sec
@@ -466,17 +274,14 @@ fn build_bmp_image(
     term_post_starts: &[u32],
     block_quants: &[[f32; 4]],
     offsets: Vec<u8>,
-    scores: BmpScoreSection<'_>,
+    scores: &[u16],
     ivt_term_starts: &[u32],
     ivt_block_ids: &[u32],
     ivt_max_q: &[u16],
     threshold_entries: &[(u32, [f32; 4])],
     block_post_starts: &[u32],
 ) -> Vec<u8> {
-    let post_count = match &scores {
-        BmpScoreSection::F32(values) => values.len(),
-        BmpScoreSection::Quant(values) => values.len(),
-    };
+    let post_count = scores.len();
     let mut ivt_max_section = Vec::with_capacity(ivt_max_q.len());
     for &q in ivt_max_q {
         ivt_max_section.push(pack_ivt_max_q(q));
@@ -487,7 +292,7 @@ fn build_bmp_image(
         bmp_post_start_section(term_post_starts, post_bits),
         bmp_quant_section(block_quants),
         offsets,
-        bmp_score_section(&scores, score_bits, post_count),
+        bmp_score_section(scores, score_bits, post_count),
         bmp_u32_section(ivt_term_starts),
         bmp_wide_id_section(ivt_block_ids, block_bits),
         ivt_max_section,
@@ -517,53 +322,28 @@ pub fn encode_bmp_lossless(
     docs: &[SparseDoc],
     term_num: usize,
 ) -> Vec<u8> {
-    let block_size = block_size.clamp(1, 256);
-    // Prefer the compact u8/u16 fixed-point representation when every block
-    // round-trips every decoded value bit-for-bit. Only fall back to f32
-    // (`score_bits = 32`) when regrouping cannot preserve exact scores.
-    let mut all_exact = true;
-    for block in docs.chunks(block_size) {
-        let mut triples: Vec<(u32, u16, f32)> = Vec::new();
-        for (offset, doc) in block.iter().enumerate() {
-            for ei in 0..doc.entry_len() {
-                let (term, value) = doc.entry_at(ei);
-                if term < 0 || term as usize >= term_num {
-                    continue;
-                }
-                triples.push((term as u32, offset as u16, value));
-            }
-        }
-        let (base, step, _bits, scale) = plan_quant(&triples);
-        for &(_, _, value) in &triples {
-            let q = encode_quant(value, base, step, scale);
-            if decode_quant(q, base, step, scale).to_bits() != value.to_bits() {
-                all_exact = false;
-                break;
-            }
-        }
-        if !all_exact {
-            break;
-        }
-    }
-    if all_exact {
-        return encode_bmp_generic(block_size, width, docs, term_num);
-    }
-    let mut encoder = BmpStreamEncoder::new_lossless(block_size, term_num);
-    for doc in docs {
-        encoder.push_doc(doc.row_id(), (0..doc.entry_len()).map(|i| doc.entry_at(i)));
-    }
-    encoder.finish()
+    bmp_reference::encode_reference(block_size, width, docs, term_num)
 }
 
-/// Encodes pre-projected SMVE documents without copying them into
-/// `Vec<(i64, Vec<(i32, f32)>)>`.
+/// Encodes pre-projected SMVE documents into the reference BMP layout without
+/// copying them into `Vec<(u64, Vec<(i32, f32)>)>`.
 pub fn encode_bmp_encoded(
     block_size: usize,
     width: IdxWidth,
     docs: &[(u32, Vec<(u32, f32)>)],
     term_num: usize,
 ) -> Vec<u8> {
-    encode_bmp_generic(block_size, width, docs, term_num)
+    bmp_reference::encode_reference(block_size, width, docs, term_num)
+}
+
+/// Encodes `docs` in the reference's `BMPAlg::SaveToPtr` layout.
+pub fn encode_bmp_reference(
+    block_size: usize,
+    width: IdxWidth,
+    docs: &[SparseDoc],
+    term_num: usize,
+) -> Vec<u8> {
+    bmp_reference::encode_reference(block_size, width, docs, term_num)
 }
 
 pub fn encode_bmp(
@@ -770,7 +550,7 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
         &term_post_starts,
         &block_quants,
         offsets,
-        BmpScoreSection::Quant(&q_values),
+        &q_values,
         &ivt_term_starts,
         &ivt_block_ids,
         &ivt_max_q,
@@ -898,6 +678,9 @@ pub struct BmpReader {
     term_dictionary: Vec<u8>,
     /// Mapped backing; when set, the flat tables above are empty.
     mapped: Option<MappedReader>,
+    /// Opened from a chunk file (possibly decoded flat for the reference
+    /// layout), as opposed to an in-memory pending image.
+    file_backed: bool,
 }
 
 /// Term threshold table. A chunk's `term_num` is the column's declared sparse
@@ -2153,8 +1936,23 @@ impl BmpReader {
     pub fn open_mapped_at(
         map: MappedFile,
         offset: usize,
-        _width: IdxWidth,
+        width: IdxWidth,
     ) -> Result<Self, FormatError> {
+        {
+            let bytes: &[u8] = &map;
+            let magic_end = offset.checked_add(BMP_MAGIC.len());
+            let is_quantized = magic_end
+                .and_then(|end| bytes.get(offset..end))
+                .is_some_and(|magic| magic == BMP_MAGIC);
+            if !is_quantized {
+                let tail = bytes.get(offset..).ok_or(FormatError::Truncated {
+                    need: offset,
+                    got: bytes.len(),
+                })?;
+                let tables = bmp_reference::parse_reference(tail, width)?;
+                return Ok(Self::from_reference(tables, true));
+            }
+        }
         let header = parse_bmp_header(&map, offset)?;
         let sec = header.sections;
         let (dict_at, dict_len) = read_bmp_dict_extent(&map, sec[12])?;
@@ -2205,6 +2003,7 @@ impl BmpReader {
                 term_dict_len: dict_len,
                 meta: OnceLock::new(),
             }),
+            file_backed: true,
         })
     }
 
@@ -2214,7 +2013,11 @@ impl BmpReader {
     /// borrow `bytes`: a caller may drop them. The file image itself is the
     /// quantized/compressed format; this path decodes it into f32 arrays for
     /// the materialization-budgeted and temporary-index callers.
-    pub fn from_bytes(bytes: &[u8], _width: IdxWidth) -> Result<Self, FormatError> {
+    pub fn from_bytes(bytes: &[u8], width: IdxWidth) -> Result<Self, FormatError> {
+        if !bytes.starts_with(BMP_MAGIC) {
+            let tables = bmp_reference::parse_reference(bytes, width)?;
+            return Ok(Self::from_reference(tables, false));
+        }
         let header = parse_bmp_header(bytes, 0)?;
         let sec = header.sections;
         let tables = read_bmp_flat_tables(bytes, &sec, &header)?;
@@ -2237,7 +2040,31 @@ impl BmpReader {
             term_dictionary: tables.term_dictionary,
             has_negative: header.has_negative,
             mapped: None,
+            file_backed: false,
         })
+    }
+
+    fn from_reference(tables: bmp_reference::ReferenceTables, file_backed: bool) -> Self {
+        Self {
+            block_size: tables.block_size,
+            term_block_starts: tables.term_block_starts,
+            ivt_block_ids: tables.ivt_block_ids,
+            ivt_max_scores: tables.ivt_max_scores,
+            term_num: tables.term_num,
+            term_thresholds: TermThresholds::Dense(Vec::new()),
+            block_term_starts: tables.block_term_starts,
+            term_ids: tables.term_ids,
+            term_post_starts: tables.term_post_starts,
+            block_post_starts: tables.block_post_starts,
+            post_offsets: tables.post_offsets,
+            post_values: tables.post_values,
+            block_abs_max: tables.block_abs_max,
+            doc_ids: tables.doc_ids,
+            term_dictionary: Vec::new(),
+            has_negative: tables.has_negative,
+            mapped: None,
+            file_backed,
+        }
     }
 
     /// Resident heap size estimate (bytes), used by the materialization
@@ -2449,7 +2276,7 @@ impl BmpReader {
     /// True when this reader is backed by the mapped file rather than the
     /// transient flat tables built from an in-memory image.
     pub fn is_mapped(&self) -> bool {
-        self.mapped.is_some()
+        self.mapped.is_some() || self.file_backed
     }
 
     pub fn search_workspace_bytes(&self, query_terms: usize, topk: usize) -> usize {

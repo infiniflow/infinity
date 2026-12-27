@@ -464,6 +464,9 @@ async fn configure_server(
     // validation, so this is the single source `SHOW CONFIGS` also reports.
     let capacity = usize::try_from(resolved.mem_index_capacity()).unwrap_or(usize::MAX);
     engine.set_memindex_capacity(capacity);
+    engine.set_memindex_memory_quota(
+        usize::try_from(resolved.memindex_memory_quota()).unwrap_or(usize::MAX),
+    );
     // `[storage] flush_dumps_mem_index` — `FLUSH DATA` also dumps every memory
     // index into its chunk. Off by default: the reference's flush is a bare
     // checkpoint, and the cross-engine byte gates compare directories after

@@ -2018,30 +2018,31 @@ fn parse_smve_chunk_header(
     topk: u32,
     dims: usize,
 ) -> Option<SmveChunkHeader> {
-    if bytes.len() < 20 {
+    // C++ `SMVEIndexFileWorker::WriteToFileImpl`: `width`, `topk`,
+    // `embedding_dim`, `n_docs`, then the `dim × width` projection matrix.
+    if bytes.len() < 16 {
         return None;
     }
     let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    let stored_projection_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
     if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
         return None;
     }
     let projection_bytes = (w as usize)
         .checked_mul(embedding_dim as usize)
         .and_then(|n| n.checked_mul(4))?;
-    if stored_projection_len != 0 && stored_projection_len != projection_bytes {
+    if projection_bytes == 0 {
         return None;
     }
-    let bmp_offset = 20usize.checked_add(stored_projection_len)?;
+    let bmp_offset = 16usize.checked_add(projection_bytes)?;
     if bmp_offset >= bytes.len() {
         return None;
     }
     Some(SmveChunkHeader {
         count,
-        projection_len: stored_projection_len,
+        projection_len: projection_bytes,
         bmp_offset,
     })
 }
@@ -2052,10 +2053,10 @@ fn accept_smve_projection(
     first_projection: &mut Option<Vec<u8>>,
     projection: &mut Vec<f32>,
 ) -> bool {
-    if stored_projection_len == 0 {
-        return true;
+    if stored_projection_len == 0 || 16 + stored_projection_len > bytes.len() {
+        return false;
     }
-    let raw_projection = &bytes[20..20 + stored_projection_len];
+    let raw_projection = &bytes[16..16 + stored_projection_len];
     match first_projection {
         Some(first) if first.as_slice() != raw_projection => false,
         Some(_) => true,
@@ -4175,6 +4176,10 @@ impl Engine {
                     dump_probe: Mutex::new(None),
                     memindex_total: std::sync::atomic::AtomicUsize::new(0),
                     memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
+                    memindex_memory_quota: std::sync::atomic::AtomicUsize::new(
+                        4 * 1024 * 1024 * 1024,
+                    ),
+                    memindex_quota_dump_inflight: std::sync::atomic::AtomicBool::new(false),
                     flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
                     unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
                     unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
@@ -5141,8 +5146,14 @@ impl Engine {
             .unwrap_or_else(|_| Err(Error::Txn("admitted statement task dropped".into())))
     }
 
-    /// Stops all front ends from admitting writes, waits for owned effects,
-    /// then performs the server and embedded host's final maintenance.
+    /// Stops all front ends from admitting writes and waits for owned effects.
+    ///
+    /// It deliberately runs no final checkpoint, index dump or cleanup: the
+    /// reference's `Storage::UnInitFromWriter` only stops its workers, and a
+    /// directory handed over after a graceful stop must hold the same files
+    /// and catalog markers as one the reference wrote. Durable state is
+    /// whatever the WAL and the caller's explicit `flush_data()` published;
+    /// cleanup is the configured background trigger or the `CLEANUP` RPC.
     pub async fn shutdown(&self) {
         // Wake pre-commit source reads first, then drain writes that already
         // crossed admission. A reader checks the signal under its shared guard.
@@ -5153,24 +5164,6 @@ impl Engine {
             let _ = task.await;
         }
         self.stop_background_tasks().await;
-        // The host awaits this entire sequence before tearing down its runtime.
-        // Only this task can enter the write paths after admission closes.
-        ADMITTED_TASK
-            .scope((), async {
-                if self.has_work_since_checkpoint().await {
-                    self.set_flush_dumps_mem_index(true);
-                    if let Err(e) = self.flush().await {
-                        common::log_error!("shutdown: final checkpoint failed: {e}");
-                    }
-                }
-                // Seal secondary tails even on a read-only session so the next
-                // open can skip a table scan. Cleanup prunes sealed WAL segments.
-                self.dump_secondary_indexes().await;
-                if let Err(e) = self.cleanup().await {
-                    common::log_error!("shutdown: final cleanup failed: {e}");
-                }
-            })
-            .await;
     }
 
     /// Runs one statement's post-commit work the way `NewTxnManager::

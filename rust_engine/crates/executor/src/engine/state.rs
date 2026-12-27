@@ -6631,7 +6631,8 @@ impl SparseIndex {
             // left a file the reference never writes inside `idx_{id}/seg_{n}/`
             // next to the chunk it does, which a cross-engine directory
             // comparison counted as a second chunk.
-            let bytes = storage::bmp::encode_bmp(self.block_size, self.width, &docs, term_num);
+            let bytes =
+                storage::bmp::encode_bmp_reference(self.block_size, self.width, &docs, term_num);
             self.next_chunk += 1;
             if let Ok(reader) = storage::bmp::BmpReader::from_bytes(&bytes, self.width) {
                 let first = reader.first_doc();
@@ -8870,6 +8871,11 @@ pub(crate) struct Context {
     /// it is dumped into a sealed segment (the reference's
     /// `Config::MemIndexCapacity()`). `0` disables the row trigger.
     pub(crate) memindex_capacity: std::sync::atomic::AtomicUsize,
+    /// `[buffer] memindex_memory_quota`: bytes all in-memory index tails may
+    /// hold before the engine dumps them.
+    pub(crate) memindex_memory_quota: std::sync::atomic::AtomicUsize,
+    /// One quota-driven dump sweep at a time.
+    pub(crate) memindex_quota_dump_inflight: std::sync::atomic::AtomicBool,
     /// `[storage] flush_dumps_mem_index`: `FLUSH DATA` also dumps every memory
     /// index into its chunk. Off by default, because the reference's
     /// `PhysicalFlush` only runs a checkpoint and the cross-engine byte gates

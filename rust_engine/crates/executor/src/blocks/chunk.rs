@@ -410,7 +410,7 @@ pub(crate) fn publish_bmp_chunks_from_rows(
             .unwrap_or(0)
             .max(1)
             .max(term_bound as i32) as usize;
-        let bytes = storage::bmp::encode_bmp(block_size, width, &docs, term_num);
+        let bytes = storage::bmp::encode_bmp_reference(block_size, width, &docs, term_num);
         let base_row_id = segment_row_id(segment, block * block_size.max(1) as u64);
         let chunk_id = allocate_chunk_id(existing, next_id, base_row_id);
         let path = chunk_file_path(seg_dir, chunk_id);

@@ -50,7 +50,7 @@ pub fn generate_projection_matrix(dim: usize, width: usize) -> Vec<f32> {
         for i in 0..dim {
             let val = normal.gaussian();
             mat[j * dim + i] = val;
-            sum_sq += val * val;
+            sum_sq = val.mul_add(val, sum_sq);
         }
         let norm = sum_sq.sqrt();
         if norm > 1e-12 {

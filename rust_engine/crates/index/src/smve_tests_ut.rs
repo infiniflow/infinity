@@ -96,20 +96,21 @@ fn incremental_adds_after_build_are_searchable_and_keep_candidates() {
 /// The projection matrix is written into the chunk, so it has to be the
 /// reference's sequence: `std::mt19937(42)` through
 /// `std::normal_distribution<float>` (polar method, second value cached),
-/// with the same `float` arithmetic. Expected values taken from the
-/// reference's own `chunk_0.idx` for a `TENSOR(FLOAT,4)` column.
+/// with the same `float` arithmetic (`sum_sq += val * val` is contracted to an
+/// FMA by the reference compiler). Expected values taken from the reference's
+/// own `chunk_0.idx` for a `TENSOR(FLOAT,4)` column.
 #[test]
 fn the_projection_matrix_matches_the_reference_sequence() {
     let matrix = generate_projection_matrix(4, 2048);
     let expected = [
-        0.701_173_96_f32,
+        0.701_173_9_f32,
         -0.296_649_04,
-        0.499_022_36,
-        0.413_921_65,
-        0.618_849_8,
-        0.630_404_7,
-        -0.072_897_69,
-        -0.462_926_4,
+        0.499_022_33,
+        0.413_921_62,
+        0.618_849_75,
+        0.630_404_65,
+        -0.072_897_68,
+        -0.462_926_36,
     ];
     for (i, want) in expected.iter().enumerate() {
         assert_eq!(matrix[i], *want, "element {i}");

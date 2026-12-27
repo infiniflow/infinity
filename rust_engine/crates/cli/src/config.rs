@@ -166,6 +166,8 @@ pub struct Config {
     cleanup_interval: u64,
     compact_interval: u64,
     mem_index_capacity: u64,
+    /// `[buffer] memindex_memory_quota`: the global in-memory index budget.
+    memindex_memory_quota: u64,
     /// `[storage] flush_dumps_mem_index`: `FLUSH DATA` also dumps every memory
     /// index into its chunk. Off by default, because the reference's flush is a
     /// bare checkpoint and the cross-engine byte gate compares directories after
@@ -243,6 +245,7 @@ impl Default for Config {
             cleanup_interval: DEFAULT_CLEANUP_INTERVAL_SECS,
             compact_interval: 10,
             mem_index_capacity: 65536,
+            memindex_memory_quota: 4 * 1024 * 1024 * 1024,
             flush_dumps_mem_index: false,
             snapshot_dir: "/var/infinity/snapshot".into(),
             lru_num: 7,
@@ -551,6 +554,12 @@ impl Config {
                     self.buffer_manager_size = Some(bytes);
                 }
             }
+            "memindex_memory_quota" => {
+                let bytes = parse_byte_size(&config_string(raw))?;
+                if bytes > 0 {
+                    self.memindex_memory_quota = bytes as u64;
+                }
+            }
             "lru_num" => self.lru_num = config_integer(raw)? as usize,
             "temp_dir" => self.temp_dir = config_string(raw),
             "result_cache" => self.result_cache = config_string(raw),
@@ -776,6 +785,9 @@ impl Config {
     pub fn mem_index_capacity(&self) -> u64 {
         self.mem_index_capacity
     }
+    pub fn memindex_memory_quota(&self) -> u64 {
+        self.memindex_memory_quota
+    }
     pub fn flush_dumps_mem_index(&self) -> bool {
         self.flush_dumps_mem_index
     }
@@ -897,6 +909,10 @@ impl Config {
                 bytes_human(self.buffer_manager_size()),
             ),
             ("mem_index_capacity", self.mem_index_capacity.to_string()),
+            (
+                "memindex_memory_quota",
+                bytes_human(self.memindex_memory_quota as i64),
+            ),
             ("lru_num", self.lru_num.to_string()),
             ("temp_dir", self.temp_dir.clone()),
             ("log_level", self.log_level.as_str().to_string()),

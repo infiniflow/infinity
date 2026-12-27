@@ -2224,15 +2224,7 @@ impl Engine {
         let table_id = table.id.to_string();
         let index_id = index.id.to_string();
         let store = self.storage.catalog.store();
-        let chunks = match catalog::layout::read_index_coverage(
-            store.as_ref(),
-            &db,
-            &table_id,
-            &index_id,
-        )? {
-            Some(chunks) => chunks,
-            None => catalog::layout::read_index_chunks(store.as_ref(), &db, &table_id, &index_id)?,
-        };
+        let chunks = catalog::layout::read_index_chunks(store.as_ref(), &db, &table_id, &index_id)?;
         let extents: HashMap<_, _> = self.segment_row_counts(&index.table).into_iter().collect();
         let mut prefixes = HashMap::new();
         for (segment, mut entries) in self.readable_chunks(&index.table, index.id, chunks) {
@@ -4021,38 +4013,37 @@ impl Engine {
         Ok(out)
     }
 
-    /// Index construction is best effort after Import append. Write a
-    /// separate dump frame naming only chunks that were actually published.
-    pub(crate) async fn log_imported_index_chunks(
+    /// The `DumpIndexV2` commands an import adds to its own transaction
+    /// (`ImportTxnStore::ToWalEntry`): one per imported segment and index, in
+    /// segment-outer/index-inner order, naming only the chunks just published.
+    pub(crate) fn import_dump_commands(
         &self,
         table: &str,
         segments: &[u32],
-    ) -> Result<()> {
+    ) -> Result<Vec<storage::WalCmd>> {
         let mut indexes = self.storage.catalog.indexes_of_table(table)?;
         indexes.sort_by_key(|im| im.id);
         let catalog_key = self.table_catalog_key(table)?;
         let mut commands = Vec::new();
-        for index in indexes {
-            for mut cmd in self.dump_index_commands_for(table, &index.name)? {
-                match &mut cmd {
-                    storage::WalCmd::DumpIndex {
+        for &segment in segments {
+            for index in &indexes {
+                for mut cmd in self.dump_index_commands_for(table, &index.name)? {
+                    if let storage::WalCmd::DumpIndex {
                         segment_id,
                         table_key,
                         ..
-                    } if segments.contains(segment_id) => {
+                    } = &mut cmd
+                    {
+                        if *segment_id != segment {
+                            continue;
+                        }
                         table_key.clone_from(&catalog_key);
                         commands.push(cmd);
                     }
-                    _ => {}
                 }
             }
         }
-        if !commands.is_empty() {
-            let mut txn = self.txn.begin();
-            txn.set_typed_commands(commands);
-            self.txn.commit(txn).await?;
-        }
-        Ok(())
+        Ok(commands)
     }
 
     /// Applies one `DumpMemIndex`: seals the target index's memory tail.
@@ -8526,6 +8517,7 @@ impl Engine {
     }
 
     context_load_scalar!(memindex_capacity, memindex_capacity, usize);
+    context_load_scalar!(memindex_memory_quota, memindex_memory_quota, usize);
 
     /// C++ `AppendMemIndex`: after a write batch, dump every HNSW memory
     /// segment that has reached `mem_index_capacity` rows. This is the row

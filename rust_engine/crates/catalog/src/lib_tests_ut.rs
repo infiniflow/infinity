@@ -671,13 +671,9 @@ fn index_chunk_and_coverage_publish_in_one_batch() {
     assert_eq!(counts.get("puts"), 0);
     assert_eq!(counts.get("batches"), 1);
     assert_eq!(counts.get("items"), written);
-    let covered = layout::read_index_coverage(c.store().as_ref(), "1", "0", "1")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        covered,
-        layout::read_index_chunks(c.store().as_ref(), "1", "0", "1").unwrap()
-    );
+    let records = layout::read_index_chunks(c.store().as_ref(), "1", "0", "1").unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1.len(), 1);
 }
 
 /// `DROP TABLE` is one commit: the name and the table record go together.

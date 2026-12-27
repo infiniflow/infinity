@@ -4143,21 +4143,14 @@ impl Engine {
                 .spawn_blocking(move || {
                     let (width, topk, embedding_dim, start, docs, projection) = snapshot;
                     let count = docs.len() as u32;
-                    // Delta chunks omit the repeated projection matrix; only a
-                    // full snapshot (start == 0) carries it.
-                    let projection_len = if start == 0 {
-                        (projection.len() * 4) as u32
-                    } else {
-                        0
-                    };
+                    // The reference header is exactly four u32 fields followed
+                    // by the projection matrix; every chunk carries it.
                     let mut out = Vec::new();
-                    for v in [width, topk, embedding_dim, count, projection_len] {
+                    for v in [width, topk, embedding_dim, count] {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
-                    if projection_len != 0 {
-                        for v in &projection {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
+                    for v in &projection {
+                        out.extend_from_slice(&v.to_le_bytes());
                     }
                     out.extend_from_slice(&storage::bmp::encode_bmp_encoded(
                         index::sparse::BMP_BLOCK_SIZE,
@@ -15011,7 +15004,7 @@ impl Engine {
             .max()
             .unwrap_or(1)
             .max(1);
-        let mut encoder = storage::bmp::BmpStreamEncoder::new_lossless(block_size, term_num);
+        let mut encoder = storage::bmp::BmpStreamEncoder::new_lossless(block_size, term_num, width);
         let mut first_row = None;
         let mut count = 0u32;
         let mut visited_total = 0u64;

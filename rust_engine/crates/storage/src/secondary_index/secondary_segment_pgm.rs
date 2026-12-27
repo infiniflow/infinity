@@ -1002,18 +1002,13 @@ impl<K: FloatKey> CanonicalFloatSegment<K> {
     /// finite for keys that span most of the double range
     /// (`piecewise_linear_model.hpp:298-321`).
     ///
-    /// The reference is compiled with `-ffp-contract=on` (clang's default),
-    /// but only `get_floating_point_segment`'s `i_y - (i_x - origin) * slope`
-    /// is actually contracted: the two cross products of `a` and `b` and the
-    /// `p0.x + b * slope1.dx` of `i_x`/`i_y` are evaluated as written.
-    ///
-    /// Measured, not assumed — a 65-key linear run (step 10) and a 100-key one
-    /// (step 0.5) disagree about which of the five sites is fused:
-    /// fusing `a`/`b`/`i_x`/`i_y` gives intercepts 31 and **32** (the 100-key
-    /// case then differs from the reference by one byte), while fusing only
-    /// the intercept gives 31 and 31, and fusing nothing gives 32 and 31. See
+    /// The reference is compiled with clang's default `-ffp-contract=on`, so
+    /// the cross products of `a` and `b` and the `p0.x + b * slope1.dx` of
+    /// `i_x`/`i_y` are fused as well. Both linear probes the tests pin — 65
+    /// keys at step 10 and 100 keys at step 0.5 — come out 31 and 32, matching
+    /// the reference binary built by this repository's CMake flags. See
     /// `float_intercept_matches_contracted_reference_fit` and
-    /// `float_intercept_is_not_contracted_in_the_cross_products`.
+    /// `float_intercept_contracts_the_cross_products`.
     fn get_intersection(&self) -> (f64, f64) {
         let r = &self.rectangle;
         let (p0, p1, p2, p3) = (r[0], r[1], r[2], r[3]);
@@ -1027,10 +1022,10 @@ impl<K: FloatKey> CanonicalFloatSegment<K> {
         let p0p1 = float_point_diff(p1, p0);
         let (_, exponent) = frexp(p0p1.dx.abs().max(slope1.dx.abs()).max(slope2.dx.abs()));
         let scaled = |dx: f64| ldexp(dx, -exponent);
-        let a = scaled(slope1.dx) * slope2.dy - slope1.dy * scaled(slope2.dx);
-        let b = (scaled(p0p1.dx) * slope2.dy - p0p1.dy * scaled(slope2.dx)) / a;
-        let i_x = p0.x.as_f64() + b * slope1.dx;
-        let i_y = p0.y as f64 + b * slope1.dy;
+        let a = scaled(slope1.dx).mul_add(slope2.dy, -slope1.dy * scaled(slope2.dx));
+        let b = scaled(p0p1.dx).mul_add(slope2.dy, -p0p1.dy * scaled(slope2.dx)) / a;
+        let i_x = b.mul_add(slope1.dx, p0.x.as_f64());
+        let i_y = b.mul_add(slope1.dy, p0.y as f64);
         (i_x, i_y)
     }
 

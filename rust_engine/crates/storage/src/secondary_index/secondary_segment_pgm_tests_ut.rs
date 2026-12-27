@@ -168,22 +168,22 @@ fn float_intercept_matches_contracted_reference_fit() {
     assert_eq!(pgm.segments[0].intercept, 31);
 }
 
-/// Only the intercept is contracted, measured on a second dataset.
+/// The rest of the fit is contracted too, measured on a second dataset.
 ///
 /// 100 keys of `i * 0.5` (a `FLOAT` secondary key over a two-segment
-/// table) put the same first intercept one ulp away from the 65-key case:
-/// fusing the cross products of `a`/`b` gives 32 here while the reference
-/// writes 31, and the reference's own bytes are stable across runs. With
-/// only the intercept fused both datasets match.
+/// table) put the first intercept one ulp above the 65-key case: fusing the
+/// cross products of `a`/`b` and the `i_x`/`i_y` products gives 32 here,
+/// which is what the reference binary built by the repository's CMake flags
+/// writes.
 #[test]
-fn float_intercept_is_not_contracted_in_the_cross_products() {
+fn float_intercept_contracts_the_cross_products() {
     let keys: Vec<f32> = (0..100).map(|i| i as f32 * 0.5).collect();
     let pgm = PgmFloat::build(&keys);
-    assert_eq!(pgm.segments[0].intercept, 31);
+    assert_eq!(pgm.segments[0].intercept, 32);
     assert_eq!(
         float_segment_bytes(&pgm),
         [
-            0u8, 0, 0, 0, 163, 139, 174, 63, 31, 0, 0, 0, 1, 0, 70, 66, 0, 0, 0, 0, 100, 0, 0, 0,
+            0u8, 0, 0, 0, 163, 139, 174, 63, 32, 0, 0, 0, 1, 0, 70, 66, 0, 0, 0, 0, 100, 0, 0, 0,
             0, 0, 128, 127, 0, 0, 0, 0, 100, 0, 0, 0
         ]
     );
