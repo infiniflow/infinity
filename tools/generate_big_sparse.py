@@ -16,7 +16,9 @@ def _write_sparse_rows(out, indptr, indices, data, style):
     for row_id in range(len(indptr) - 1):
         start, end = indptr[row_id], indptr[row_id + 1]
         if style == "csv":
-            values = _sparse_values(indices, data, start, end, str)
+            values = _sparse_values(
+                indices, data, start, end, lambda value: format(value, "")
+            )
             out.write(f'{row_id},"[{values}]"\n')
         else:
             values = _sparse_values(indices, data, start, end, sparse_format_float)
