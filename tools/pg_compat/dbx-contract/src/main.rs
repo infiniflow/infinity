@@ -22,6 +22,69 @@ const IDENTITY: &str = "SELECT pg_backend_pid()::text, \
      COALESCE(inet_server_port()::text, current_setting('port'))";
 const TABLE: &str = "dbx_compat_a";
 
+fn passed_exit(passed: bool) -> ExitCode {
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn columns_command(url: &str, table: &str) -> bool {
+    report("dbx.columns", async {
+        let pool = dbx::connect_with_max_connections(url, TIMEOUT, 1).await?;
+        dbx::get_columns(&pool, "public", table).await
+    })
+    .await
+}
+
+async fn completion_tables_command(url: &str) -> bool {
+    report("dbx.completion_tables", async {
+        let pool = dbx::connect_with_max_connections(url, TIMEOUT, 1).await?;
+        let request = serde_json::from_value(json!({
+            "connection_id": "contract", "database": "default_db", "mask": "dbx_compat_",
+            "global_search": true, "max_results": 10, "match_mode": "prefix"
+        }))
+        .map_err(|error| error.to_string())?;
+        dbx::completion_assistant_search(&pool, &request).await
+    })
+    .await
+}
+
+async fn command_exit(
+    url: &str,
+    mode: Option<&str>,
+    args: &mut impl Iterator<Item = String>,
+) -> Option<ExitCode> {
+    match mode {
+        Some("--schema-path") => Some(passed_exit(schema_path_acceptance(url).await)),
+        Some("--identity") => {
+            let port = args.next().expect("physical server port");
+            Some(passed_exit(identity_acceptance(url, &port).await))
+        }
+        Some("--columns") => {
+            let Some(table) = args.next() else {
+                eprintln!("--columns requires a table name");
+                return Some(ExitCode::FAILURE);
+            };
+            Some(passed_exit(columns_command(url, &table).await))
+        }
+        Some("--completion-tables") => Some(passed_exit(completion_tables_command(url).await)),
+        Some("--catalog-fixtures") => Some(passed_exit(
+            report("dbx.catalog_fixtures", fixtures::check(url)).await,
+        )),
+        Some("--wire-values") => Some(passed_exit(report("wire.values", wire_values(url)).await)),
+        Some("--wire-arrays") => Some(passed_exit(report("wire.arrays", wire_arrays(url)).await)),
+        Some("--autocommit") => Some(passed_exit(
+            report("dbx.autocommit", autocommit_writes(url)).await,
+        )),
+        Some("--row-locator") => Some(passed_exit(
+            report("dbx.row_locator", locator::check(url)).await,
+        )),
+        _ => None,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -30,109 +93,26 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if url == "--parse-fixtures" {
-        let failures = parse_fixtures();
-        return if failures == 0 {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+        return passed_exit(parse_fixtures() == 0);
     }
     if url == "--database-cases" {
         let port = args.next().expect("port").parse().expect("valid TCP port");
         let postgres_exists = args.next().as_deref() == Some("--postgres-exists");
-        return if database_cases(port, postgres_exists).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+        return passed_exit(database_cases(port, postgres_exists).await);
     }
     let mode = args.next();
-    if mode.as_deref() == Some("--schema-path") {
-        return if schema_path_acceptance(&url).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--identity") {
-        let port = args.next().expect("physical server port");
-        return if identity_acceptance(&url, &port).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--columns") {
-        let Some(table) = args.next() else {
-            eprintln!("--columns requires a table name");
-            return ExitCode::FAILURE;
-        };
-        let passed = report("dbx.columns", async {
-            let pool = dbx::connect_with_max_connections(&url, TIMEOUT, 1).await?;
-            dbx::get_columns(&pool, "public", &table).await
-        })
-        .await;
-        return if passed {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--completion-tables") {
-        let passed = report("dbx.completion_tables", async {
-            let pool = dbx::connect_with_max_connections(&url, TIMEOUT, 1).await?;
-            let request = serde_json::from_value(json!({
-                "connection_id": "contract", "database": "default_db", "mask": "dbx_compat_",
-                "global_search": true, "max_results": 10, "match_mode": "prefix"
-            }))
-            .map_err(|error| error.to_string())?;
-            dbx::completion_assistant_search(&pool, &request).await
-        })
-        .await;
-        return if passed {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--catalog-fixtures") {
-        return if report("dbx.catalog_fixtures", fixtures::check(&url)).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--wire-values") {
-        return if report("wire.values", wire_values(&url)).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--wire-arrays") {
-        return if report("wire.arrays", wire_arrays(&url)).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--autocommit") {
-        return if report("dbx.autocommit", autocommit_writes(&url)).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
-    if mode.as_deref() == Some("--row-locator") {
-        return if report("dbx.row_locator", locator::check(&url)).await {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+    if let Some(code) = command_exit(&url, mode.as_deref(), &mut args).await {
+        return code;
     }
     let oracle_writes = mode.as_deref() == Some("--oracle-writes");
+    let mut passed = wire_contract(&url).await;
+    passed &= dbx_contract(&url, oracle_writes).await;
+    passed_exit(passed)
+}
+
+async fn wire_contract(url: &str) -> bool {
     let mut passed = true;
-    match tokio::time::timeout(TIMEOUT, tokio_postgres::connect(&url, NoTls)).await {
+    match tokio::time::timeout(TIMEOUT, tokio_postgres::connect(url, NoTls)).await {
         Ok(Ok((client, connection))) => {
             let task = tokio::spawn(connection);
             passed &= report("wire.simple", async {
@@ -158,7 +138,12 @@ async fn main() -> ExitCode {
         Ok(Err(error)) => passed &= failure("wire.connect", error),
         Err(error) => passed &= failure("wire.connect", error),
     }
-    match tokio::time::timeout(TIMEOUT, dbx::connect_with_max_connections(&url, TIMEOUT, 1)).await {
+    passed
+}
+
+async fn dbx_contract(url: &str, oracle_writes: bool) -> bool {
+    let mut passed = true;
+    match tokio::time::timeout(TIMEOUT, dbx::connect_with_max_connections(url, TIMEOUT, 1)).await {
         Ok(Ok(pool)) => {
             println!("{}", json!({"case": "dbx.connect", "value": true}));
             passed &= report("dbx.query", async {
@@ -247,11 +232,7 @@ async fn main() -> ExitCode {
         Ok(Err(error)) => passed &= failure("dbx.connect", error),
         Err(error) => passed &= failure("dbx.connect", error),
     }
-    if passed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    passed
 }
 
 struct WireValue(Vec<u8>);
@@ -335,70 +316,158 @@ impl<'a> FromSql<'a> for WireValue {
     }
 }
 
-async fn wire_arrays(url: &str) -> Result<Value, String> {
+async fn connect_client(
+    url: &str,
+) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>), String> {
     let (client, connection) = tokio_postgres::connect(url, NoTls)
         .await
         .map_err(|error| error.to_string())?;
-    let connection = tokio::spawn(connection);
-    let result = async {
-        let strings = vec![Some("null"), None, Some(""), Some("a,b"), Some("\\\""), Some("终")];
-        let ints = vec![Some(i32::MIN), None, Some(i32::MAX)];
-        let empty: Vec<Option<i32>> = Vec::new();
-        let row = client.query_one(
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((client, task))
+}
+
+struct ArrayRoundtripRow {
+    text_elements: Vec<Option<String>>,
+    int_elements: Vec<Option<i32>>,
+    empty_elements: Vec<Option<i32>>,
+    subscript: String,
+    found: bool,
+    unknown: Option<bool>,
+    any_empty: bool,
+    null_element: Option<i32>,
+}
+
+fn decode_array_roundtrip(
+    row: &tokio_postgres::Row,
+) -> Result<ArrayRoundtripRow, Box<dyn std::error::Error>> {
+    Ok(ArrayRoundtripRow {
+        text_elements: row.try_get(0)?,
+        int_elements: row.try_get(1)?,
+        empty_elements: row.try_get(2)?,
+        subscript: row.try_get(3)?,
+        found: row.try_get(4)?,
+        unknown: row.try_get(5)?,
+        any_empty: row.try_get(6)?,
+        null_element: row.try_get(7)?,
+    })
+}
+
+fn array_text_matches(text_elements: &[Option<String>], strings: &[Option<&str>]) -> bool {
+    text_elements
+        .iter()
+        .map(Option::as_deref)
+        .collect::<Vec<_>>()
+        == strings
+}
+
+fn array_scalars_match(decoded: &ArrayRoundtripRow, ints: &[Option<i32>]) -> bool {
+    decoded.int_elements == ints
+        && decoded.empty_elements.is_empty()
+        && decoded.subscript.is_empty()
+        && decoded.found
+        && decoded.unknown.is_none()
+        && !decoded.any_empty
+        && decoded.null_element.is_none()
+}
+
+async fn wire_array_roundtrip(
+    client: &tokio_postgres::Client,
+) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    let strings = vec![
+        Some("null"),
+        None,
+        Some(""),
+        Some("a,b"),
+        Some("\\\""),
+        Some("终"),
+    ];
+    let ints = vec![Some(i32::MIN), None, Some(i32::MAX)];
+    let empty: Vec<Option<i32>> = Vec::new();
+    let row = client
+        .query_one(
             "SELECT $1::text[], $2::int4[], $3::int4[], \
-             ($1::text[])[3], 'null' = ANY($1::text[]), 'absent' = ANY($1::text[]), \
-             42 = ANY($3::int4[]), ($2::int4[])[2]",
+         ($1::text[])[3], 'null' = ANY($1::text[]), 'absent' = ANY($1::text[]), \
+         42 = ANY($3::int4[]), ($2::int4[])[2]",
             &[&strings, &ints, &empty],
-        ).await?;
-        let text_elements: Vec<Option<String>> = row.try_get(0)?;
-        let int_elements: Vec<Option<i32>> = row.try_get(1)?;
-        let empty_elements: Vec<Option<i32>> = row.try_get(2)?;
-        let subscript: String = row.try_get(3)?;
-        let found: bool = row.try_get(4)?;
-        let unknown: Option<bool> = row.try_get(5)?;
-        let any_empty: bool = row.try_get(6)?;
-        let null_element: Option<i32> = row.try_get(7)?;
-        if text_elements.iter().map(Option::as_deref).collect::<Vec<_>>() != strings
-            || int_elements != ints || !empty_elements.is_empty() || !subscript.is_empty() || !found
-            || unknown.is_some() || any_empty || null_element.is_some()
-        {
-            return Err("binary array roundtrip changed the input elements or the predicate result".into());
-        }
-        let mut encoded = (0..3).map(|index| row.try_get::<_, WireValue>(index).map(|value| value.0)).collect::<Result<Vec<_>, _>>()?;
-        let row = client.query_one(
-            r#"SELECT '[-1:1]={"a ",NULL,"null"}'::text[], ('[-1:1]={"a ",NULL,"null"}'::text[])[-1],
-                ('[-1:1]={"a ",NULL,"null"}'::text[])[0], ('[-1:1]={"a ",NULL,"null"}'::text[])[1]"#,
-            &[],
-        ).await?;
-        encoded.push(row.try_get::<_, WireValue>(0)?.0);
-        let lower: String = row.try_get(1)?;
-        let middle: Option<String> = row.try_get(2)?;
-        let upper: String = row.try_get(3)?;
-        if lower != "a " || middle.is_some() || upper != "null" {
-            return Err(format!("subscripts used the wrong array bounds: {lower:?}, {middle:?}, {upper:?}").into());
-        }
-        let arrays = client.query_one("SELECT ARRAY[$1, 'z', NULL]::text[], ARRAY[1, -2147483649, NULL], ARRAY[]::int4[]", &[&"a"]).await?;
-        let constructor_text: Vec<Option<String>> = arrays.try_get(0)?;
-        let constructor_ints: Vec<Option<i64>> = arrays.try_get(1)?;
-        let constructor_empty: Vec<Option<i32>> = arrays.try_get(2)?;
-        if constructor_text != [Some("a".into()), Some("z".into()), None]
-            || constructor_ints != [Some(1), Some(-2147483649), None]
-            || !constructor_empty.is_empty()
-        {
-            return Err("ARRAY constructors returned unexpected elements".into());
-        }
-        Ok::<_, Box<dyn std::error::Error>>(json!({"binary_values": encoded, "subscripts": [Some(lower), middle, Some(upper)]}))
-    }.await;
+        )
+        .await?;
+    let decoded = decode_array_roundtrip(&row)?;
+    if !array_text_matches(&decoded.text_elements, &strings)
+        || !array_scalars_match(&decoded, &ints)
+    {
+        return Err(
+            "binary array roundtrip changed the input elements or the predicate result".into(),
+        );
+    }
+    let encoded = (0..3)
+        .map(|index| row.try_get::<_, WireValue>(index).map(|value| value.0))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(encoded)
+}
+
+async fn wire_array_subscripts(
+    client: &tokio_postgres::Client,
+) -> Result<(Vec<u8>, String, Option<String>, String), Box<dyn std::error::Error>> {
+    let row = client.query_one(
+        r#"SELECT '[-1:1]={"a ",NULL,"null"}'::text[], ('[-1:1]={"a ",NULL,"null"}'::text[])[-1],
+            ('[-1:1]={"a ",NULL,"null"}'::text[])[0], ('[-1:1]={"a ",NULL,"null"}'::text[])[1]"#,
+        &[],
+    ).await?;
+    let encoded = row.try_get::<_, WireValue>(0)?.0;
+    let lower: String = row.try_get(1)?;
+    let middle: Option<String> = row.try_get(2)?;
+    let upper: String = row.try_get(3)?;
+    if lower != "a " || middle.is_some() || upper != "null" {
+        return Err(format!(
+            "subscripts used the wrong array bounds: {lower:?}, {middle:?}, {upper:?}"
+        )
+        .into());
+    }
+    Ok((encoded, lower, middle, upper))
+}
+
+async fn wire_array_constructors(
+    client: &tokio_postgres::Client,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let arrays = client
+        .query_one(
+            "SELECT ARRAY[$1, 'z', NULL]::text[], ARRAY[1, -2147483649, NULL], ARRAY[]::int4[]",
+            &[&"a"],
+        )
+        .await?;
+    let constructor_text: Vec<Option<String>> = arrays.try_get(0)?;
+    let constructor_ints: Vec<Option<i64>> = arrays.try_get(1)?;
+    let constructor_empty: Vec<Option<i32>> = arrays.try_get(2)?;
+    if constructor_text != [Some("a".into()), Some("z".into()), None]
+        || constructor_ints != [Some(1), Some(-2147483649), None]
+        || !constructor_empty.is_empty()
+    {
+        return Err("ARRAY constructors returned unexpected elements".into());
+    }
+    Ok(())
+}
+
+async fn wire_arrays(url: &str) -> Result<Value, String> {
+    let (client, connection) = connect_client(url).await?;
+    let result = async {
+        let mut encoded = wire_array_roundtrip(&client).await?;
+        let (subscript_encoded, lower, middle, upper) = wire_array_subscripts(&client).await?;
+        encoded.push(subscript_encoded);
+        wire_array_constructors(&client).await?;
+        Ok::<_, Box<dyn std::error::Error>>(
+            json!({"binary_values": encoded, "subscripts": [Some(lower), middle, Some(upper)]}),
+        )
+    }
+    .await;
     drop(client);
     connection.abort();
     result.map_err(|error| error.to_string())
 }
 
 async fn wire_values(url: &str) -> Result<Vec<Vec<u8>>, String> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls)
-        .await
-        .map_err(|error| error.to_string())?;
-    let connection = tokio::spawn(connection);
+    let (client, connection) = connect_client(url).await?;
     let result = async {
         let row = client
             .query_one(
@@ -431,52 +500,56 @@ async fn wire_values(url: &str) -> Result<Vec<Vec<u8>>, String> {
     result
 }
 
+async fn identity_connection(url: &str, physical_port: &str) -> Result<(i32, Value), String> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .map_err(|error| error.to_string())?;
+    let task = tokio::spawn(connection);
+    let result = async {
+        let row = client
+            .query_one(IDENTITY, &[])
+            .await
+            .map_err(|error| error.to_string())?;
+        let identity = read_identity(&row).map_err(|error| error.to_string())?;
+        let pid = identity[0]
+            .as_str()
+            .and_then(|pid| pid.parse::<i32>().ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| format!("invalid backend PID {identity}"))?;
+        if row.len() != 3 || identity[1] != "127.0.0.1" || identity[2] != physical_port {
+            return Err(format!(
+                "unexpected physical connection identity {identity}"
+            ));
+        }
+        let parameter = "a'; SELECT 42; --";
+        let bound = client
+            .query_typed_one(
+                "SELECT $1::text AS bound",
+                &[(&parameter, tokio_postgres::types::Type::TEXT)],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if bound
+            .try_get::<_, String>(0)
+            .map_err(|error| error.to_string())?
+            != parameter
+        {
+            return Err("typed Bind changed the parameter text".to_owned());
+        }
+        Ok((pid, identity))
+    }
+    .await;
+    drop(client);
+    let _ = task.await;
+    result
+}
+
 async fn identity_acceptance(url: &str, physical_port: &str) -> bool {
     let passed = report("wire.identity_pair", async {
         let mut ids = Vec::new();
         let mut rows = Vec::new();
         for _ in 0..2 {
-            let (client, connection) = tokio_postgres::connect(url, NoTls)
-                .await
-                .map_err(|error| error.to_string())?;
-            let task = tokio::spawn(connection);
-            let result = async {
-                let row = client
-                    .query_one(IDENTITY, &[])
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let identity = read_identity(&row).map_err(|error| error.to_string())?;
-                let pid = identity[0]
-                    .as_str()
-                    .and_then(|pid| pid.parse::<i32>().ok())
-                    .filter(|pid| *pid > 0)
-                    .ok_or_else(|| format!("invalid backend PID {identity}"))?;
-                if row.len() != 3 || identity[1] != "127.0.0.1" || identity[2] != physical_port {
-                    return Err(format!(
-                        "unexpected physical connection identity {identity}"
-                    ));
-                }
-                let parameter = "a'; SELECT 42; --";
-                let bound = client
-                    .query_typed_one(
-                        "SELECT $1::text AS bound",
-                        &[(&parameter, tokio_postgres::types::Type::TEXT)],
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if bound
-                    .try_get::<_, String>(0)
-                    .map_err(|error| error.to_string())?
-                    != parameter
-                {
-                    return Err("typed Bind changed the parameter text".to_owned());
-                }
-                Ok((pid, identity))
-            }
-            .await;
-            drop(client);
-            let _ = task.await;
-            let (pid, identity) = result?;
+            let (pid, identity) = identity_connection(url, physical_port).await?;
             ids.push(pid);
             rows.push(identity);
         }
@@ -500,69 +573,118 @@ async fn identity_acceptance(url: &str, physical_port: &str) -> bool {
     passed && dbx
 }
 
-async fn schema_path_acceptance(url: &str) -> bool {
-    let wire = report("wire.schema_path", async {
-        let (first, first_io) = tokio_postgres::connect(url, NoTls).await.map_err(|error| error.to_string())?;
-        let first_io = tokio::spawn(first_io);
-        let (second, second_io) = tokio_postgres::connect(url, NoTls).await.map_err(|error| error.to_string())?;
-        let second_io = tokio::spawn(second_io);
-        let result = async {
-            first.execute("SET search_path TO no_such_schema, \"$user\", pg_temp, pg_catalog", &[]).await?;
-            let row = first.query_one("SELECT current_schema(), current_schemas(false), (current_schemas(true))[1], 'public' = ANY(current_schemas(false))", &[]).await?;
-            let schema: String = row.try_get(0)?;
-            let visible: Vec<String> = row.try_get(1)?;
-            let implicit: String = row.try_get(2)?;
-            let has_public: bool = row.try_get(3)?;
-            let outside_path = first.query("SELECT id FROM dbx_compat_a", &[]).await.err().and_then(|error| error.code().map(|code| code.code().to_owned()));
-            let quoted = first.query("SELECT \"Id\" FROM public.dbx_compat_a", &[]).await.err().and_then(|error| error.code().map(|code| code.code().to_owned()));
-            let qualified: i32 = first.query_one("SELECT ID AS \"列\"\"名\" FROM public.dbx_compat_a WHERE id=1", &[]).await?.try_get("列\"名")?;
-            let second_visible: Vec<String> = second.query_one("SELECT current_schemas(false)", &[]).await?.try_get(0)?;
-            first.execute("RESET search_path", &[]).await?;
-            let restored: String = first.query_one("SHOW search_path", &[]).await?.try_get(0)?;
-            Ok::<_, tokio_postgres::Error>((schema, visible, implicit, has_public, outside_path, quoted, qualified, second_visible, restored))
-        }.await.map_err(|error| error.to_string());
-        drop(first);
-        drop(second);
-        let _ = first_io.await;
-        let _ = second_io.await;
-        let (schema, visible, implicit, has_public, outside_path, quoted, qualified, second_visible, restored) = result?;
-        if schema != "pg_catalog" || visible != ["pg_catalog"] || implicit != "pg_catalog" || has_public
-            || outside_path.as_deref() != Some("42P01") || quoted.as_deref() != Some("42703") || qualified != 1
-            || second_visible != ["public"] || restored != "\"$user\", public" {
-            return Err(format!("unexpected search_path behavior: {schema:?}, {visible:?}, {implicit:?}, {outside_path:?}, {quoted:?}, {qualified}, {second_visible:?}, {restored:?}"));
+fn validate_search_path(
+    schema: &str,
+    visible: &[String],
+    implicit: &str,
+    has_public: bool,
+    outside_path: Option<&str>,
+    quoted: Option<&str>,
+    qualified: i32,
+    second_visible: &[String],
+    restored: &str,
+) -> Result<(), String> {
+    if schema != "pg_catalog"
+        || visible != ["pg_catalog"]
+        || implicit != "pg_catalog"
+        || has_public
+        || outside_path != Some("42P01")
+        || quoted != Some("42703")
+        || qualified != 1
+        || second_visible != ["public"]
+        || restored != "\"$user\", public"
+    {
+        return Err(format!("unexpected search_path behavior: {schema:?}, {visible:?}, {implicit:?}, {outside_path:?}, {quoted:?}, {qualified}, {second_visible:?}, {restored:?}"));
+    }
+    Ok(())
+}
+
+async fn schema_path_wire(url: &str) -> Result<Value, String> {
+    let (first, first_io) = tokio_postgres::connect(url, NoTls)
+        .await
+        .map_err(|error| error.to_string())?;
+    let first_io = tokio::spawn(first_io);
+    let (second, second_io) = tokio_postgres::connect(url, NoTls)
+        .await
+        .map_err(|error| error.to_string())?;
+    let second_io = tokio::spawn(second_io);
+    let result = async {
+        first.execute("SET search_path TO no_such_schema, \"$user\", pg_temp, pg_catalog", &[]).await?;
+        let row = first.query_one("SELECT current_schema(), current_schemas(false), (current_schemas(true))[1], 'public' = ANY(current_schemas(false))", &[]).await?;
+        let schema: String = row.try_get(0)?;
+        let visible: Vec<String> = row.try_get(1)?;
+        let implicit: String = row.try_get(2)?;
+        let has_public: bool = row.try_get(3)?;
+        let outside_path = first.query("SELECT id FROM dbx_compat_a", &[]).await.err().and_then(|error| error.code().map(|code| code.code().to_owned()));
+        let quoted = first.query("SELECT \"Id\" FROM public.dbx_compat_a", &[]).await.err().and_then(|error| error.code().map(|code| code.code().to_owned()));
+        let qualified: i32 = first.query_one("SELECT ID AS \"列\"\"名\" FROM public.dbx_compat_a WHERE id=1", &[]).await?.try_get("列\"名")?;
+        let second_visible: Vec<String> = second.query_one("SELECT current_schemas(false)", &[]).await?.try_get(0)?;
+        first.execute("RESET search_path", &[]).await?;
+        let restored: String = first.query_one("SHOW search_path", &[]).await?.try_get(0)?;
+        Ok::<_, tokio_postgres::Error>((schema, visible, implicit, has_public, outside_path, quoted, qualified, second_visible, restored))
+    }.await.map_err(|error| error.to_string());
+    drop(first);
+    drop(second);
+    let _ = first_io.await;
+    let _ = second_io.await;
+    let (
+        schema,
+        visible,
+        implicit,
+        has_public,
+        outside_path,
+        quoted,
+        qualified,
+        second_visible,
+        restored,
+    ) = result?;
+    validate_search_path(
+        &schema,
+        &visible,
+        &implicit,
+        has_public,
+        outside_path.as_deref(),
+        quoted.as_deref(),
+        qualified,
+        &second_visible,
+        &restored,
+    )?;
+    Ok(json!({"set": visible, "isolated": second_visible, "reset": restored}))
+}
+
+async fn schema_path_dbx(url: &str) -> Result<Value, String> {
+    let pool = dbx::connect_with_max_connections(url, TIMEOUT, 1).await?;
+    let result = async {
+        let rows = dbx::execute_query_with_schema(
+            &pool,
+            "public",
+            "SELECT id, name FROM dbx_compat_a WHERE id <= 2 ORDER BY id",
+        )
+        .await?
+        .rows;
+        let path = dbx::execute_query(&pool, "SHOW search_path").await?.rows;
+        if rows
+            != vec![
+                vec![json!(1), json!("中文")],
+                vec![json!(2), json!("null")],
+                vec![json!(2), json!("null")],
+            ]
+            || path != vec![vec![json!("\"$user\", public")]]
+        {
+            return Err(format!(
+                "unexpected DBX rows or reset path: {rows:?}, {path:?}"
+            ));
         }
-        Ok(json!({"set": visible, "isolated": second_visible, "reset": restored}))
-    }).await;
-    let dbx = report("dbx.query_with_schema", async {
-        let pool = dbx::connect_with_max_connections(url, TIMEOUT, 1).await?;
-        let result = async {
-            let rows = dbx::execute_query_with_schema(
-                &pool,
-                "public",
-                "SELECT id, name FROM dbx_compat_a WHERE id <= 2 ORDER BY id",
-            )
-            .await?
-            .rows;
-            let path = dbx::execute_query(&pool, "SHOW search_path").await?.rows;
-            if rows
-                != vec![
-                    vec![json!(1), json!("中文")],
-                    vec![json!(2), json!("null")],
-                    vec![json!(2), json!("null")],
-                ]
-                || path != vec![vec![json!("\"$user\", public")]]
-            {
-                return Err(format!(
-                    "unexpected DBX rows or reset path: {rows:?}, {path:?}"
-                ));
-            }
-            Ok(json!({"rows": rows, "reset": path}))
-        }
-        .await;
-        pool.close();
-        result
-    })
+        Ok(json!({"rows": rows, "reset": path}))
+    }
     .await;
+    pool.close();
+    result
+}
+
+async fn schema_path_acceptance(url: &str) -> bool {
+    let wire = report("wire.schema_path", schema_path_wire(url)).await;
+    let dbx = report("dbx.query_with_schema", schema_path_dbx(url)).await;
     wire && dbx
 }
 

@@ -351,24 +351,29 @@ impl CatalogRelation {
     }
 
     fn name(self) -> &'static str {
-        match self {
-            Self::Database => "pg_database",
-            Self::Namespace => "pg_namespace",
-            Self::Class => "pg_class",
-            Self::Inherits => "pg_inherits",
-            Self::Description => "pg_description",
-            Self::Columns => "columns",
-            Self::TableConstraints => "table_constraints",
-            Self::KeyColumnUsage => "key_column_usage",
-            Self::Attribute => "pg_attribute",
-            Self::Type => "pg_type",
-            Self::Attrdef => "pg_attrdef",
-            Self::Index => "pg_index",
-            Self::Constraint => "pg_constraint",
-            Self::Depend => "pg_depend",
-            Self::Sequence => "pg_sequence",
-            Self::Enum => "pg_enum",
-        }
+        const NAMES: [&str; 16] = [
+            "pg_database",
+            "pg_namespace",
+            "pg_class",
+            "pg_inherits",
+            "pg_description",
+            "columns",
+            "table_constraints",
+            "key_column_usage",
+            "pg_attribute",
+            "pg_type",
+            "pg_attrdef",
+            "pg_index",
+            "pg_constraint",
+            "pg_depend",
+            "pg_sequence",
+            "pg_enum",
+        ];
+        RELATIONS
+            .iter()
+            .zip(NAMES)
+            .find_map(|(relation, name)| (*relation == self).then_some(name))
+            .unwrap_or("unknown")
     }
 
     fn schema(self) -> &'static str {
@@ -379,44 +384,7 @@ impl CatalogRelation {
     }
 
     pub(super) fn binding(self, database: &str) -> Relation {
-        let columns: &[_] = match self {
-            Self::Database => &[
-                ("oid", Type::Oid, 1),
-                ("datname", Type::Name, 2),
-                ("datallowconn", Type::Bool, 8),
-            ],
-            Self::Namespace => &[("oid", Type::Oid, 1), ("nspname", Type::Name, 2)],
-            Self::Class => &[
-                ("oid", Type::Oid, 1),
-                ("relname", Type::Name, 2),
-                ("relnamespace", Type::Oid, 3),
-                ("relhasindex", Type::Bool, 14),
-                ("relkind", Type::Char, 17),
-            ],
-            Self::Inherits => &[
-                ("inhrelid", Type::Oid, 1),
-                ("inhparent", Type::Oid, 2),
-                ("inhseqno", Type::Int4, 3),
-                ("inhdetachpending", Type::Bool, 4),
-            ],
-            Self::Description => &[
-                ("objoid", Type::Oid, 1),
-                ("classoid", Type::Oid, 2),
-                ("objsubid", Type::Int4, 3),
-                ("description", Type::Text, 4),
-            ],
-            Self::Columns => information_schema::COLUMNS,
-            Self::TableConstraints => information_schema::TABLE_CONSTRAINTS,
-            Self::KeyColumnUsage => information_schema::KEY_COLUMN_USAGE,
-            Self::Attribute => pg_catalog::ATTRIBUTE,
-            Self::Type => pg_catalog::TYPE,
-            Self::Attrdef => pg_catalog::ATTRDEF,
-            Self::Index => pg_catalog::INDEX,
-            Self::Constraint => pg_catalog::CONSTRAINT,
-            Self::Depend => pg_catalog::DEPEND,
-            Self::Sequence => pg_catalog::SEQUENCE,
-            Self::Enum => pg_catalog::ENUM,
-        };
+        let columns: &[(&str, Type, i16)] = catalog_columns(self);
         Relation {
             scope_depth: 0,
             name: vec![
@@ -451,54 +419,177 @@ impl CatalogRelation {
         snapshot: &CatalogSnapshot<'_>,
         budget: &mut Materialization,
     ) -> Result<Vec<Vec<Value>>, QueryError> {
-        match self {
-            Self::Database => {
-                let databases = layout::read_databases(snapshot.store.as_ref())?;
-                let mut identities = Vec::new();
-                for (id, name) in &databases {
-                    reserve_row(budget, 3, name.len())?;
-                    identities.push(PgObject::Database(*id));
-                }
-                let oids = snapshot.catalog.postgres_oids(&identities)?;
-                Ok(oids
-                    .into_iter()
-                    .zip(databases)
-                    .map(|(oid, (_, name))| {
-                        vec![
-                            Value::Int(i64::from(oid)),
-                            Value::Str(name),
-                            Value::Bool(true),
-                        ]
-                    })
-                    .collect())
-            }
-            Self::Namespace => SCHEMAS
-                .iter()
-                .map(|&(oid, schema)| {
-                    reserve_row(budget, 2, schema.len())?;
-                    Ok(vec![Value::Int(oid), Value::Str(schema.to_owned())])
-                })
-                .collect(),
-            Self::Class => class_rows(snapshot, budget),
-            // Infinity's catalog has no inheritance or partition relations.
-            Self::Inherits => Ok(Vec::new()),
-            Self::Description => description_rows(snapshot, budget),
-            Self::Columns => information_schema::column_rows(snapshot.tables()?, budget),
-            Self::Attribute => pg_catalog::attribute_rows(snapshot, &RELATIONS, budget),
-            Self::Type => pg_catalog::type_rows(budget),
-            Self::Attrdef => pg_catalog::default_rows(snapshot, budget),
-            Self::Index => pg_catalog::index_rows(snapshot, budget),
-            Self::Constraint => pg_catalog::constraint_rows(snapshot, budget),
-            Self::Depend => pg_catalog::dependency_rows(snapshot, budget),
-            Self::Sequence | Self::Enum => Ok(Vec::new()),
-            Self::TableConstraints | Self::KeyColumnUsage => information_schema::constraint_rows(
-                snapshot.tables()?,
-                self == Self::KeyColumnUsage,
-                budget,
-            ),
-        }
+        let reader = catalog_rows_reader(self);
+        reader(snapshot, budget)
     }
 }
+
+const DATABASE_COLUMNS: &[(&str, Type, i16)] = &[
+    ("oid", Type::Oid, 1),
+    ("datname", Type::Name, 2),
+    ("datallowconn", Type::Bool, 8),
+];
+const NAMESPACE_COLUMNS: &[(&str, Type, i16)] =
+    &[("oid", Type::Oid, 1), ("nspname", Type::Name, 2)];
+const CLASS_COLUMNS: &[(&str, Type, i16)] = &[
+    ("oid", Type::Oid, 1),
+    ("relname", Type::Name, 2),
+    ("relnamespace", Type::Oid, 3),
+    ("relhasindex", Type::Bool, 14),
+    ("relkind", Type::Char, 17),
+];
+const INHERITS_COLUMNS: &[(&str, Type, i16)] = &[
+    ("inhrelid", Type::Oid, 1),
+    ("inhparent", Type::Oid, 2),
+    ("inhseqno", Type::Int4, 3),
+    ("inhdetachpending", Type::Bool, 4),
+];
+const DESCRIPTION_COLUMNS: &[(&str, Type, i16)] = &[
+    ("objoid", Type::Oid, 1),
+    ("classoid", Type::Oid, 2),
+    ("objsubid", Type::Int4, 3),
+    ("description", Type::Text, 4),
+];
+
+type CatalogColumnList = &'static [(&'static str, Type, i16)];
+
+fn catalog_columns(relation: CatalogRelation) -> &'static [(&'static str, Type, i16)] {
+    let table: &[(CatalogRelation, CatalogColumnList)] = &[
+        (CatalogRelation::Database, DATABASE_COLUMNS),
+        (CatalogRelation::Namespace, NAMESPACE_COLUMNS),
+        (CatalogRelation::Class, CLASS_COLUMNS),
+        (CatalogRelation::Inherits, INHERITS_COLUMNS),
+        (CatalogRelation::Description, DESCRIPTION_COLUMNS),
+        (CatalogRelation::Columns, information_schema::COLUMNS),
+        (
+            CatalogRelation::TableConstraints,
+            information_schema::TABLE_CONSTRAINTS,
+        ),
+        (
+            CatalogRelation::KeyColumnUsage,
+            information_schema::KEY_COLUMN_USAGE,
+        ),
+        (CatalogRelation::Attribute, pg_catalog::ATTRIBUTE),
+        (CatalogRelation::Type, pg_catalog::TYPE),
+        (CatalogRelation::Attrdef, pg_catalog::ATTRDEF),
+        (CatalogRelation::Index, pg_catalog::INDEX),
+        (CatalogRelation::Constraint, pg_catalog::CONSTRAINT),
+        (CatalogRelation::Depend, pg_catalog::DEPEND),
+        (CatalogRelation::Sequence, pg_catalog::SEQUENCE),
+        (CatalogRelation::Enum, pg_catalog::ENUM),
+    ];
+    table
+        .iter()
+        .find_map(|(candidate, columns)| (*candidate == relation).then_some(*columns))
+        .unwrap_or(&[])
+}
+
+type CatalogRowsReader =
+    fn(&CatalogSnapshot<'_>, &mut Materialization) -> Result<Vec<Vec<Value>>, QueryError>;
+
+fn catalog_rows_reader(relation: CatalogRelation) -> CatalogRowsReader {
+    const TABLE: &[(CatalogRelation, CatalogRowsReader)] = &[
+        (CatalogRelation::Database, database_rows),
+        (CatalogRelation::Namespace, namespace_rows),
+        (CatalogRelation::Class, class_rows),
+        (CatalogRelation::Inherits, empty_rows),
+        (CatalogRelation::Description, description_rows),
+        (CatalogRelation::Columns, columns_rows),
+        (CatalogRelation::Attribute, attribute_rows_reader),
+        (CatalogRelation::Type, type_rows_reader),
+        (CatalogRelation::Attrdef, pg_catalog::default_rows),
+        (CatalogRelation::Index, pg_catalog::index_rows),
+        (CatalogRelation::Constraint, pg_catalog::constraint_rows),
+        (CatalogRelation::Depend, pg_catalog::dependency_rows),
+        (CatalogRelation::Sequence, empty_rows),
+        (CatalogRelation::Enum, empty_rows),
+        (CatalogRelation::TableConstraints, table_constraints_rows),
+        (CatalogRelation::KeyColumnUsage, key_column_usage_rows),
+    ];
+    TABLE
+        .iter()
+        .find_map(|(candidate, reader)| (*candidate == relation).then_some(*reader))
+        .unwrap_or(empty_rows)
+}
+
+fn empty_rows(
+    _snapshot: &CatalogSnapshot<'_>,
+    _budget: &mut Materialization,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    Ok(Vec::new())
+}
+
+fn database_rows(
+    snapshot: &CatalogSnapshot<'_>,
+    budget: &mut Materialization,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    let databases = layout::read_databases(snapshot.store.as_ref())?;
+    let mut identities = Vec::new();
+    for (id, name) in &databases {
+        reserve_row(budget, 3, name.len())?;
+        identities.push(PgObject::Database(*id));
+    }
+    let oids = snapshot.catalog.postgres_oids(&identities)?;
+    Ok(oids
+        .into_iter()
+        .zip(databases)
+        .map(|(oid, (_, name))| {
+            vec![
+                Value::Int(i64::from(oid)),
+                Value::Str(name),
+                Value::Bool(true),
+            ]
+        })
+        .collect())
+}
+
+fn namespace_rows(
+    _snapshot: &CatalogSnapshot<'_>,
+    budget: &mut Materialization,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    SCHEMAS
+        .iter()
+        .map(|&(oid, schema)| {
+            reserve_row(budget, 2, schema.len())?;
+            Ok(vec![Value::Int(oid), Value::Str(schema.to_owned())])
+        })
+        .collect()
+}
+
+fn columns_rows(
+    snapshot: &CatalogSnapshot<'_>,
+    budget: &mut Materialization,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    information_schema::column_rows(snapshot.tables()?, budget)
+}
+
+fn attribute_rows_reader(
+    snapshot: &CatalogSnapshot<'_>,
+    budget: &mut Materialization,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    pg_catalog::attribute_rows(snapshot, &RELATIONS, budget)
+}
+
+fn type_rows_reader(
+    _snapshot: &CatalogSnapshot<'_>,
+    budget: &mut Materialization,
+) -> Result<Vec<Vec<Value>>, QueryError> {
+    pg_catalog::type_rows(budget)
+}
+
+macro_rules! constraint_reader {
+    ($name:ident, $key_column:expr) => {
+        fn $name(
+            snapshot: &CatalogSnapshot<'_>,
+            budget: &mut Materialization,
+        ) -> Result<Vec<Vec<Value>>, QueryError> {
+            information_schema::constraint_rows(snapshot.tables()?, $key_column, budget)
+        }
+    };
+}
+
+constraint_reader!(table_constraints_rows, false);
+constraint_reader!(key_column_usage_rows, true);
 
 fn class_rows(
     snapshot: &CatalogSnapshot<'_>,

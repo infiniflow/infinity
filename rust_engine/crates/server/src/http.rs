@@ -74,11 +74,7 @@ impl HttpServer {
     }
 
     pub fn local_addr(&self) -> Result<String> {
-        Ok(self
-            .listener
-            .local_addr()
-            .map_err(|e| Error::io("<addr>", e))?
-            .to_string())
+        listener_local_addr(&self.listener)
     }
 
     /// Serves HTTP on the **caller's** runtime.
@@ -93,42 +89,43 @@ impl HttpServer {
             .expect("set the http listener non-blocking");
         let listener =
             tokio::net::TcpListener::from_std(self.listener).expect("adopt the http listener");
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let engine = Arc::clone(&self.engine);
-            let peer = Arc::clone(&self.peer);
+        let engine = Arc::clone(&self.engine);
+        let peer = Arc::clone(&self.peer);
+        accept_loop(listener, move |stream| {
+            let engine = Arc::clone(&engine);
+            let peer = Arc::clone(&peer);
             // Per connection, on the engine's runtime: one place owns every
             // task and its shutdown, so a connection cannot outlive it.
             executor::scheduler().spawn_task(async move {
                 let _ = handle_async(stream, engine, peer).await;
             });
-        }
+        })
+        .await;
+    }
+}
+
+pub(crate) async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    mut on_accept: impl FnMut(tokio::net::TcpStream),
+) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        on_accept(stream);
     }
 }
 
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // RFC 8259 forbids a raw U+0000..=U+001F in a string, and a `/query`
-            // answer can carry one: `SELECT '\u{1}'` returns the control
-            // character in a cell. Writing it through produced a body no client
-            // could parse.
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            _ => out.push(c),
-        }
-    }
-    out
+    common::json::escape_rfc(s)
+}
+
+pub(crate) fn listener_local_addr(listener: &std::net::TcpListener) -> Result<String> {
+    Ok(listener
+        .local_addr()
+        .map_err(|e| Error::io("<addr>", e))?
+        .to_string())
 }
 
 fn rows_json(columns: &[String], rows: &[Vec<String>]) -> String {
@@ -168,6 +165,10 @@ fn rows_json(columns: &[String], rows: &[Vec<String>]) -> String {
 /// Separate from `parse_json` so the route can tell "this body is not JSON"
 /// from "this JSON has no `sql` string" - `parse_json` now also fails on an
 /// unpaired surrogate, which is a malformed body rather than a missing field.
+fn table_index_parts(db: &str, table: &str, index: &str) -> Option<(String, String, String)> {
+    Some((ident(db)?, ident(table)?, ident(index)?))
+}
+
 fn sql_of(doc: Json) -> Option<String> {
     match doc {
         Json::Obj(fields) => {
@@ -208,290 +209,316 @@ impl Json {
         }
     }
     fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
+        if let Json::Str(s) = self {
+            Some(s)
+        } else {
+            None
         }
     }
     fn as_f64(&self) -> Option<f64> {
-        match self {
-            Json::Num(n) => n.parse().ok(),
-            _ => None,
+        if let Json::Num(n) = self {
+            n.parse().ok()
+        } else {
+            None
         }
     }
     fn as_arr(&self) -> Option<&[Json]> {
-        match self {
-            Json::Arr(a) => Some(a),
-            _ => None,
+        if let Json::Arr(a) = self {
+            Some(a)
+        } else {
+            None
         }
     }
     fn as_obj(&self) -> Option<&[(String, Json)]> {
-        match self {
-            Json::Obj(o) => Some(o),
-            _ => None,
+        if let Json::Obj(o) = self {
+            Some(o)
+        } else {
+            None
         }
     }
 }
 
 fn parse_json(text: &str) -> Option<Json> {
-    /// RFC 8259 whitespace: space, tab, line feed, carriage return. Not
-    /// `char::is_whitespace`, which also accepts vertical tab and form feed -
-    /// those are not JSON whitespace, so a body ending with `\x0b` would have
-    /// passed the end-of-input check.
-    fn skip(s: &[u8], i: &mut usize) {
-        while *i < s.len() && matches!(s[*i], b' ' | b'\t' | b'\n' | b'\r') {
-            *i += 1;
+    let mut parser = JsonParser {
+        s: text.as_bytes(),
+        i: 0,
+    };
+    let value = parser.value(0)?;
+    // The whole body has to be the document. Without this, `{"sql":"SELECT 1;"}junk`
+    // parsed as the object and the rest was silently ignored, so a malformed
+    // body reached the engine instead of being answered with `bad json`.
+    parser.skip();
+    if parser.i != parser.s.len() {
+        return None;
+    }
+    Some(value)
+}
+
+/// The deepest nesting `value` descends into before giving up.
+///
+/// `value` recurses per object member and array element; without a limit a
+/// body of tens of thousands of nested arrays in a field `sql_of` later
+/// ignores overflows the serving thread's stack, and a Rust stack overflow
+/// aborts the process instead of failing the request. 128 is far past
+/// anything the REST front-end uses and far below what a stack holds.
+const JSON_MAX_DEPTH: u32 = 128;
+
+struct JsonParser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    /// RFC 8259 whitespace: space, tab, line feed, carriage return.
+    fn skip(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
         }
     }
-    /// The deepest nesting `value` descends into before giving up.
-    ///
-    /// `value` recurses per object member and array element; without a limit a
-    /// body of tens of thousands of nested arrays in a field `sql_of` later
-    /// ignores overflows the serving thread's stack, and a Rust stack overflow
-    /// aborts the process instead of failing the request. 128 is far past
-    /// anything the REST front-end uses and far below what a stack holds.
-    const MAX_DEPTH: u32 = 128;
-    fn value(s: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
-        if depth > MAX_DEPTH {
+
+    fn value(&mut self, depth: u32) -> Option<Json> {
+        if depth > JSON_MAX_DEPTH {
             return None;
         }
-        skip(s, i);
-        if *i >= s.len() {
+        self.skip();
+        if self.i >= self.s.len() {
             return None;
         }
-        match s[*i] {
-            b'{' => {
-                *i += 1;
-                let mut out = Vec::new();
-                skip(s, i);
-                if *i < s.len() && s[*i] == b'}' {
-                    *i += 1;
-                    return Some(Json::Obj(out));
-                }
-                loop {
-                    skip(s, i);
-                    let key = string(s, i)?;
-                    skip(s, i);
-                    if *i >= s.len() || s[*i] != b':' {
-                        return None;
-                    }
-                    *i += 1;
-                    let v = value(s, i, depth + 1)?;
-                    out.push((key, v));
-                    skip(s, i);
-                    if *i < s.len() && s[*i] == b',' {
-                        *i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                skip(s, i);
-                if *i >= s.len() || s[*i] != b'}' {
-                    return None;
-                }
-                *i += 1;
-                Some(Json::Obj(out))
-            }
-            b'[' => {
-                *i += 1;
-                let mut out = Vec::new();
-                skip(s, i);
-                if *i < s.len() && s[*i] == b']' {
-                    *i += 1;
-                    return Some(Json::Arr(out));
-                }
-                loop {
-                    let v = value(s, i, depth + 1)?;
-                    out.push(v);
-                    skip(s, i);
-                    if *i < s.len() && s[*i] == b',' {
-                        *i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                skip(s, i);
-                if *i >= s.len() || s[*i] != b']' {
-                    return None;
-                }
-                *i += 1;
-                Some(Json::Arr(out))
-            }
-            b'"' => Some(Json::Str(string(s, i)?)),
-            b't' if s.len() >= *i + 4 && &s[*i..*i + 4] == b"true" => {
-                *i += 4;
+        match self.s[self.i] {
+            b'{' => self.object(depth),
+            b'[' => self.array(depth),
+            b'"' => Some(Json::Str(self.string()?)),
+            b't' if self.matches_literal(b"true") => {
+                self.i += 4;
                 Some(Json::Bool(true))
             }
-            b'f' if s.len() >= *i + 5 && &s[*i..*i + 5] == b"false" => {
-                *i += 5;
+            b'f' if self.matches_literal(b"false") => {
+                self.i += 5;
                 Some(Json::Bool(false))
             }
-            b'n' if s.len() >= *i + 4 && &s[*i..*i + 4] == b"null" => {
-                *i += 4;
+            b'n' if self.matches_literal(b"null") => {
+                self.i += 4;
                 Some(Json::Null)
             }
-            _ => {
-                let start = *i;
-                while *i < s.len()
-                    && matches!(s[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                {
-                    *i += 1;
-                }
-                let text = std::str::from_utf8(&s[start..*i]).ok()?;
-                // `parse::<f64>` is not a grammar check: it accepts `007` and
-                // `1.`, neither of which JSON allows, so a malformed body would
-                // reach `engine.execute` through the `/query` validation. The
-                // grammar is small enough to check directly.
-                if !is_json_number(text) {
-                    return None;
-                }
-                Some(Json::Num(text.to_string()))
-            }
+            _ => self.number(),
         }
     }
+
+    fn matches_literal(&self, lit: &[u8]) -> bool {
+        self.s
+            .get(self.i..self.i + lit.len())
+            .is_some_and(|got| got == lit)
+    }
+
+    fn object(&mut self, depth: u32) -> Option<Json> {
+        self.i += 1;
+        let mut out = Vec::new();
+        self.skip();
+        if self.skip_char_if(b'}') {
+            return Some(Json::Obj(out));
+        }
+        loop {
+            self.skip();
+            let key = self.string()?;
+            self.skip();
+            if self.i >= self.s.len() || self.s[self.i] != b':' {
+                return None;
+            }
+            self.i += 1;
+            let value = self.value(depth + 1)?;
+            out.push((key, value));
+            self.skip();
+            if self.skip_char_if(b',') {
+                continue;
+            }
+            break;
+        }
+        self.skip();
+        if !self.skip_char_if(b'}') {
+            return None;
+        }
+        Some(Json::Obj(out))
+    }
+
+    fn array(&mut self, depth: u32) -> Option<Json> {
+        self.i += 1;
+        let mut out = Vec::new();
+        self.skip();
+        if self.skip_char_if(b']') {
+            return Some(Json::Arr(out));
+        }
+        loop {
+            let value = self.value(depth + 1)?;
+            out.push(value);
+            self.skip();
+            if self.skip_char_if(b',') {
+                continue;
+            }
+            break;
+        }
+        self.skip();
+        if !self.skip_char_if(b']') {
+            return None;
+        }
+        Some(Json::Arr(out))
+    }
+
+    fn skip_char_if(&mut self, expected: u8) -> bool {
+        if self.i < self.s.len() && self.s[self.i] == expected {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn number(&mut self) -> Option<Json> {
+        let start = self.i;
+        while self.i < self.s.len()
+            && matches!(
+                self.s[self.i],
+                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+            )
+        {
+            self.i += 1;
+        }
+        let text = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+        // `parse::<f64>` is not a grammar check: it accepts `007` and
+        // `1.`, neither of which JSON allows, so a malformed body would
+        // reach `engine.execute` through the `/query` validation.
+        if !is_json_number(text) {
+            return None;
+        }
+        Some(Json::Num(text.to_string()))
+    }
+
     /// Reads the four hex digits of a `\uXXXX` escape and advances `i`.
-    fn hex4(s: &[u8], i: &mut usize) -> Option<u32> {
-        let digits = s.get(*i..*i + 4)?;
+    fn hex4(&mut self) -> Option<u32> {
+        let digits = self.s.get(self.i..self.i + 4)?;
         let mut cp = 0u32;
         for &d in digits {
             cp = (cp << 4) | u32::from((d as char).to_digit(16)? as u8);
         }
-        *i += 4;
+        self.i += 4;
         Some(cp)
     }
-    fn string(s: &[u8], i: &mut usize) -> Option<String> {
-        if *i >= s.len() || s[*i] != b'"' {
+
+    fn string(&mut self) -> Option<String> {
+        if self.i >= self.s.len() || self.s[self.i] != b'"' {
             return None;
         }
-        *i += 1;
+        self.i += 1;
         let mut out: Vec<u8> = Vec::new();
-        while *i < s.len() {
-            let c = s[*i];
-            *i += 1;
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            self.i += 1;
             match c {
                 b'"' => return String::from_utf8(out).ok(),
-                b'\\' => {
-                    if *i >= s.len() {
-                        return None;
-                    }
-                    let e = s[*i];
-                    *i += 1;
-                    match e {
-                        b'n' => out.push(b'\n'),
-                        b't' => out.push(b'\t'),
-                        b'r' => out.push(b'\r'),
-                        b'b' => out.push(8),
-                        b'f' => out.push(12),
-                        b'u' => {
-                            let cp = hex4(s, i)?;
-                            // A character below the BMP is escaped as a UTF-16
-                            // surrogate pair (`\ud83d\ude00` for U+1F600), and
-                            // neither half is a `char` on its own. Decoding them
-                            // one by one wrote two U+FFFD and stored `��` where
-                            // the client sent `😀`. RFC 8259 requires the pair;
-                            // an unpaired half is rejected rather than silently
-                            // replaced, so a bad escape never becomes data.
-                            let cp = match cp {
-                                0xD800..=0xDBFF => {
-                                    // High surrogate: the low half must follow
-                                    // immediately as another `\uXXXX` escape.
-                                    if s.get(*i..*i + 2)? != b"\\u" {
-                                        return None;
-                                    }
-                                    *i += 2;
-                                    let lo = hex4(s, i)?;
-                                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                                        return None;
-                                    }
-                                    0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                                }
-                                // A lone low surrogate is not a character.
-                                0xDC00..=0xDFFF => return None,
-                                cp => cp,
-                            };
-                            let ch = char::from_u32(cp)?;
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        // The escaping characters, which is all RFC 8259
-                        // allows. Anything else is not a JSON escape: copying
-                        // the byte through (the old `other => out.push(other)`)
-                        // turned `\q` into `q` and handed the caller a body
-                        // that was never valid.
-                        b'"' => out.push(b'"'),
-                        b'\\' => out.push(b'\\'),
-                        b'/' => out.push(b'/'),
-                        _ => return None,
-                    }
-                }
+                b'\\' => self.string_escape(&mut out)?,
                 // RFC 8259 requires U+0000..=U+001F inside a string to be an
-                // escape. Copying one through (`out.push(c)`) accepted a body
-                // that is not JSON, and `/query` then executed its SQL.
+                // escape.
                 c if c < 0x20 => return None,
                 _ => out.push(c),
             }
         }
         None
     }
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let v = value(bytes, &mut i, 0)?;
-    // The whole body has to be the document. Without this, `{"sql":"SELECT 1;"}junk`
-    // parsed as the object and the rest was silently ignored, so a malformed
-    // body reached the engine instead of being answered with `bad json`.
-    skip(bytes, &mut i);
-    if i != bytes.len() {
-        return None;
+
+    fn string_escape(&mut self, out: &mut Vec<u8>) -> Option<()> {
+        if self.i >= self.s.len() {
+            return None;
+        }
+        let e = self.s[self.i];
+        self.i += 1;
+        match e {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'u' => self.unicode_escape(out)?,
+            // The escaping characters, which is all RFC 8259 allows.
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            _ => return None,
+        }
+        Some(())
     }
-    Some(v)
+
+    fn unicode_escape(&mut self, out: &mut Vec<u8>) -> Option<()> {
+        let cp = self.hex4()?;
+        // A character below the BMP is escaped as a UTF-16 surrogate pair
+        // (`\ud83d\ude00` for U+1F600).
+        let cp = match cp {
+            0xD800..=0xDBFF => {
+                if self.s.get(self.i..self.i + 2)? != b"\\u" {
+                    return None;
+                }
+                self.i += 2;
+                let lo = self.hex4()?;
+                if !(0xDC00..=0xDFFF).contains(&lo) {
+                    return None;
+                }
+                0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+            }
+            0xDC00..=0xDFFF => return None,
+            cp => cp,
+        };
+        let ch = char::from_u32(cp)?;
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        Some(())
+    }
 }
 
-/// RFC 8259 number grammar: `-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`.
-///
-/// Written out rather than delegated to `str::parse::<f64>` so the caller can
-/// tell "not a number" from "a number JSON does not spell that way": the
-/// parser accepts `007`, `+1`, `1.` and `.5`, and a `/query` body carrying any
-/// of them in an unused field is malformed, not merely unusual.
 fn is_json_number(text: &str) -> bool {
     let b = text.as_bytes();
     let mut i = 0usize;
     if i < b.len() && b[i] == b'-' {
         i += 1;
     }
-    match b.get(i) {
-        // A leading zero stands alone; any other digit may open the integer.
-        Some(b'0') => i += 1,
-        Some(b'1'..=b'9') => {
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        _ => return false,
-    }
+    let Some(next) = consume_json_integer(b, i) else {
+        return false;
+    };
+    let mut i = next;
     if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
+        let Some(next) = consume_json_digits(b, i + 1) else {
             return false;
-        }
+        };
+        i = next;
     }
     if i < b.len() && matches!(b[i], b'e' | b'E') {
-        i += 1;
-        if i < b.len() && matches!(b[i], b'+' | b'-') {
-            i += 1;
-        }
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
+        let Some(next) = consume_json_exponent(b, i + 1) else {
             return false;
-        }
+        };
+        i = next;
     }
     i == b.len()
+}
+
+fn consume_json_integer(b: &[u8], i: usize) -> Option<usize> {
+    match b.get(i)? {
+        // A leading zero stands alone; any other digit may open the integer.
+        b'0' => Some(i + 1),
+        b'1'..=b'9' => consume_json_digits(b, i).or(Some(i + 1)),
+        _ => None,
+    }
+}
+
+fn consume_json_digits(b: &[u8], mut i: usize) -> Option<usize> {
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    (i > start).then_some(i)
+}
+
+fn consume_json_exponent(b: &[u8], mut i: usize) -> Option<usize> {
+    if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    consume_json_digits(b, i)
 }
 
 /// Restricts a list of identifiers to the ones we accept as names.
@@ -594,53 +621,55 @@ fn column_type_error(ty: &str) -> Option<(i64, String)> {
     None
 }
 
-/// `vector,4,float` (the REST spelling) -> `Embedding(float,4)`.
 fn type_to_sql(ty: &str) -> String {
     let parts: Vec<&str> = ty.split(',').map(|s| s.trim()).collect();
     let head = parts.first().copied().unwrap_or("").to_ascii_lowercase();
+    if let Some(sql) = scalar_type_sql(&head) {
+        return sql.to_string();
+    }
+    if let Some(sql) = vector_type_sql(&head, &parts) {
+        return sql;
+    }
     match head.as_str() {
-        "integer" => "INTEGER".into(),
-        "int" => "INTEGER".into(),
-        "tinyint" => "TINYINT".into(),
-        "smallint" => "SMALLINT".into(),
-        "bigint" => "BIGINT".into(),
-        "float" => "FLOAT".into(),
-        "double" => "DOUBLE".into(),
-        "varchar" => "VARCHAR".into(),
-        "boolean" => "BOOLEAN".into(),
-        "vector" => format!(
-            "Embedding({},{})",
-            parts.get(2).copied().unwrap_or("float"),
-            parts.get(1).copied().unwrap_or("0")
-        ),
-        "tensor" => format!(
-            "Tensor({},{})",
-            parts.get(2).copied().unwrap_or("float"),
-            parts.get(1).copied().unwrap_or("0")
-        ),
-        "tensorarray" => format!(
-            "TensorArray({},{})",
-            parts.get(2).copied().unwrap_or("float"),
-            parts.get(1).copied().unwrap_or("0")
-        ),
-        "multivector" => format!(
-            "MultiVector({},{})",
-            parts.get(2).copied().unwrap_or("float"),
-            parts.get(1).copied().unwrap_or("0")
-        ),
         "sparse" => format!(
             "Sparse({},{},{})",
             parts.get(2).copied().unwrap_or("float"),
             parts.get(3).copied().unwrap_or("int8"),
             parts.get(1).copied().unwrap_or("0")
         ),
-        "array" => {
-            let inner = parts[1..].join(",");
-            format!("Array({})", type_to_sql(&inner))
-        }
+        "array" => format!("Array({})", type_to_sql(&parts[1..].join(","))),
         "json" => "JSON".into(),
         _ => ty.to_ascii_uppercase(),
     }
+}
+
+fn scalar_type_sql(head: &str) -> Option<&'static str> {
+    Some(match head {
+        "integer" | "int" => "INTEGER",
+        "tinyint" => "TINYINT",
+        "smallint" => "SMALLINT",
+        "bigint" => "BIGINT",
+        "float" => "FLOAT",
+        "double" => "DOUBLE",
+        "varchar" => "VARCHAR",
+        "boolean" => "BOOLEAN",
+        _ => return None,
+    })
+}
+
+fn vector_type_sql(head: &str, parts: &[&str]) -> Option<String> {
+    let name = match head {
+        "vector" => "Embedding",
+        "tensor" => "Tensor",
+        "tensorarray" => "TensorArray",
+        "multivector" => "MultiVector",
+        _ => return None,
+    };
+    Some(format!(
+        "{name}({},{})",
+        parts.get(2).copied().unwrap_or("float"),
+        parts.get(1).copied().unwrap_or("0")
+    ))
 }
 
 /// A declared type whose cells are floating point.
@@ -648,113 +677,131 @@ fn is_float_type(upper_type: &str) -> bool {
     upper_type.starts_with("FLOAT") || upper_type.starts_with("DOUBLE")
 }
 
-/// Converts one JSON cell into the literal the executor takes, the job the
-/// reference's `InsertHandler` does when it builds a `ConstantExpr`
-/// (`http_server_impl.cpp:955-1350`). No SQL text is produced: the literal
-/// vector goes straight to `Engine::insert_literals_inner`.
-///
-/// `ty` is the target column's declared type, which only decides how an
-/// object/array is read (a `JSON` column keeps the JSON text, a `SPARSE` one
-/// takes `{index: value}` pairs).
-/// `Ok(None)` when the JSON number cannot be represented in the target column.
-///
-/// The old text path let the lexer apply this check: it read the cell text and
-/// failed with `bad int` on a value beyond `i64`. Building the literal
-/// directly means the check has to happen here, or the value is silently
-/// wrapped.
 fn insert_literal(v: &Json, ty: &str) -> std::result::Result<Literal, (u16, String)> {
     let up = ty.to_ascii_uppercase();
-    Ok(match v {
+    match v {
+        Json::Null | Json::Bool(_) | Json::Str(_) | Json::Num(_) => {
+            insert_scalar_literal(v, &up, ty)
+        }
+        Json::Arr(_) => Ok(insert_array_literal(v, &up)),
+        Json::Obj(_) => insert_object_literal(v, &up),
+    }
+}
+
+fn insert_scalar_literal(
+    v: &Json,
+    up: &str,
+    ty: &str,
+) -> std::result::Result<Literal, (u16, String)> {
+    let literal = match v {
         Json::Null => Literal::Null,
         // The reference records `kBoolean`; the literal form the insert path
         // and the reference's stored text agree on is `true`/`false`.
         Json::Bool(b) => Literal::Str(if *b { "true" } else { "false" }.into()),
-        Json::Num(n) => match n.parse::<i64>() {
-            Ok(i) => Literal::Int(i),
-            // Not an `i64`: a fraction/exponent (a float literal), or a u64 the
-            // wire allowed. A u64 above `i64::MAX` must not be cast to `i64` —
-            // `18446744073709551615` would land as `-1`. For a floating-point
-            // column the value survives as a float; anywhere else it cannot be
-            // represented, which is what the old text path reported (`bad int`).
-            Err(_) => match n.parse::<u64>() {
-                Ok(u) if is_float_type(&up) => Literal::Float(u as f64),
-                Ok(_) => {
-                    return Err(err_response(
-                        3013,
-                        &format!("parse error: bad int {n} for a column of type '{ty}'"),
-                    ))
-                }
-                Err(_) => Literal::Float(n.parse::<f64>().unwrap_or_default()),
-            },
-        },
+        Json::Num(n) => return insert_number_literal(n, up, ty),
         Json::Str(s) => Literal::Str(s.clone()),
-        // A `JSON` column stores the document's own text; any other array
-        // column keeps its elements as source text, which is what the
-        // encoder's `[a,b,c]` reader consumes for a dense vector or tensor.
-        Json::Arr(_) if up.starts_with("JSON") => Literal::Str(render_json(v)),
-        Json::Arr(items) => Literal::Array(items.iter().map(array_item_text).collect()),
-        Json::Obj(map) if up.starts_with("SPARSE") => Literal::Array(
-            map.iter()
-                .map(|(k, v)| match v {
-                    Json::Num(n) => format!("{k}:{n}"),
-                    Json::Str(s) => format!("{k}:{s}"),
-                    _ => format!("{k}:0"),
-                })
-                .collect(),
-        ),
-        // A JSON column stores the document's own text, whatever its shape.
-        // This arm has to come before the sparse/FDE ones: a JSON column takes
-        // an object just as it takes an array, and the fallback below is only
-        // meant for the object-as-function-expression case.
-        Json::Obj(_) if up.starts_with("JSON") => Literal::Str(render_json(v)),
-        Json::Obj(_)
-            if v.get("function")
-                .and_then(Json::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("fde")) =>
-        {
-            let invalid = || {
-                err_response(
-                    3013,
-                    "FDE expects a rectangular numeric tensor and an integer target dimension",
-                )
-            };
-            let rows = v
-                .get("tensor_data")
-                .and_then(Json::as_arr)
-                .ok_or_else(invalid)?;
-            let width = rows
-                .first()
-                .and_then(Json::as_arr)
-                .ok_or_else(invalid)?
-                .len();
-            let size = rows
-                .len()
-                .checked_mul(width)
-                .filter(|n| (1..=100_000).contains(n))
-                .ok_or_else(invalid)?;
-            let Some(Json::Num(target)) = v.get("target_dimension") else {
-                return Err(invalid());
-            };
-            let target = target.parse::<i64>().map_err(|_| invalid())?;
-            let mut data = Vec::with_capacity(size);
-            for row in rows {
-                let row = row
-                    .as_arr()
-                    .filter(|row| row.len() == width)
-                    .ok_or_else(invalid)?;
-                for value in row {
-                    data.push(value.as_f64().ok_or_else(invalid)?);
-                }
-            }
-            Literal::Vector(crate::encode_fde(&data, target).map_err(|e| engine_err(&e))?)
-        }
-        Json::Obj(_) => {
-            return Err(err_response(
+        _ => Literal::Null,
+    };
+    Ok(literal)
+}
+
+fn insert_number_literal(
+    n: &str,
+    up: &str,
+    ty: &str,
+) -> std::result::Result<Literal, (u16, String)> {
+    match n.parse::<i64>() {
+        Ok(i) => Ok(Literal::Int(i)),
+        // Not an `i64`: a fraction/exponent (a float literal), or a u64 the
+        // wire allowed. A u64 above `i64::MAX` must not be cast to `i64`.
+        Err(_) => match n.parse::<u64>() {
+            Ok(u) if is_float_type(up) => Ok(Literal::Float(u as f64)),
+            Ok(_) => Err(err_response(
                 3013,
-                "unsupported object value for this column",
-            ))
+                &format!("parse error: bad int {n} for a column of type '{ty}'"),
+            )),
+            Err(_) => Ok(Literal::Float(n.parse::<f64>().unwrap_or_default())),
+        },
+    }
+}
+
+fn insert_array_literal(v: &Json, up: &str) -> Literal {
+    // A `JSON` column stores the document's own text; any other array
+    // column keeps its elements as source text.
+    if up.starts_with("JSON") {
+        return Literal::Str(render_json(v));
+    }
+    let Json::Arr(items) = v else {
+        return Literal::Null;
+    };
+    Literal::Array(items.iter().map(array_item_text).collect())
+}
+
+fn insert_object_literal(v: &Json, up: &str) -> std::result::Result<Literal, (u16, String)> {
+    if up.starts_with("SPARSE") {
+        let Json::Obj(map) = v else {
+            return Ok(Literal::Null);
+        };
+        return Ok(Literal::Array(sparse_map_items(map)));
+    }
+    // A JSON column stores the document's own text, whatever its shape.
+    // This arm has to come before the FDE one.
+    if up.starts_with("JSON") {
+        return Ok(Literal::Str(render_json(v)));
+    }
+    if is_fde_object(v) {
+        return insert_fde_literal(v);
+    }
+    Err(err_response(
+        3013,
+        "unsupported object value for this column",
+    ))
+}
+
+fn is_fde_object(v: &Json) -> bool {
+    v.get("function")
+        .and_then(Json::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("fde"))
+}
+
+fn insert_fde_literal(v: &Json) -> std::result::Result<Literal, (u16, String)> {
+    let invalid = || {
+        err_response(
+            3013,
+            "FDE expects a rectangular numeric tensor and an integer target dimension",
+        )
+    };
+    let rows = v
+        .get("tensor_data")
+        .and_then(Json::as_arr)
+        .ok_or_else(invalid)?;
+    let width = rows
+        .first()
+        .and_then(Json::as_arr)
+        .ok_or_else(invalid)?
+        .len();
+    let size = rows
+        .len()
+        .checked_mul(width)
+        .filter(|n| (1..=100_000).contains(n))
+        .ok_or_else(invalid)?;
+    let Some(Json::Num(target)) = v.get("target_dimension") else {
+        return Err(invalid());
+    };
+    let target = target.parse::<i64>().map_err(|_| invalid())?;
+    let mut data = Vec::with_capacity(size);
+    for row in rows {
+        let row = row
+            .as_arr()
+            .filter(|row| row.len() == width)
+            .ok_or_else(invalid)?;
+        for value in row {
+            data.push(value.as_f64().ok_or_else(invalid)?);
         }
-    })
+    }
+    Ok(Literal::Vector(
+        crate::encode_fde(&data, target).map_err(|e| engine_err(&e))?,
+    ))
 }
 
 /// One element of a [`Literal::Array`], as the text the executor's array and
@@ -1252,333 +1299,23 @@ fn docs_select(
     db: &str,
     table: &str,
 ) -> std::result::Result<Statement, (u16, String)> {
-    let output: Vec<String> = body
-        .get("output")
-        .and_then(Json::as_arr)
-        .map(|a| {
-            a.iter()
-                .filter_map(Json::as_str)
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["*".to_string()]);
-    let named: Vec<String> = output.iter().map(|o| named_output(o)).collect();
-    // `SELECT … AS c2_sub … WHERE c2_sub = …`: the Thrift path substitutes the
-    // projection aliases into WHERE/HAVING (`SelectReq::to_sql`), so mirror it
-    // here — the engine itself resolves WHERE against table columns only.
-    let aliases: Vec<(String, String)> = named.iter().filter_map(|n| split_alias(n)).collect();
-
-    let err = |e: common::Error| err_response(3013, &e.to_string());
-    let mut items: Vec<SelectItem> = Vec::with_capacity(named.len());
-    let mut out_aliases: Vec<Option<String>> = Vec::with_capacity(named.len());
-    for n in &named {
-        // The REST DSL puts the alias in the projection text (`expr AS name`),
-        // so it is split off and re-attached after the item is parsed.
-        let (expr, alias) = match split_alias(n) {
-            Some((alias, expr)) => (expr, Some(alias)),
-            None => (n.clone(), None),
-        };
-        let (item, parsed_alias) = parser::parse_select_item(&expr).map_err(err)?;
-        items.push(item);
-        out_aliases.push(alias.or(parsed_alias));
-    }
-
-    let mut highlight = Vec::new();
-    if let Some(h) = body.get("highlight").and_then(Json::as_arr) {
-        highlight = h
-            .iter()
-            .filter_map(Json::as_str)
-            .map(str::to_string)
-            .collect();
-    }
-
-    let mut search = None;
-    if let Some(list) = body.get("search").and_then(Json::as_arr) {
-        let mut clause = SearchClause::default();
-        for e in list {
-            // A fusion entry travels **inside** the search array: the SDK
-            // appends `{fusion_method, topn, params}` there (`infinity_http.py`)
-            // and the reference reads it from the same place
-            // (`http_search_impl.cpp:800-813`). Reading only the top-level
-            // `fusion` key ignored every SDK request and silently degraded a
-            // multi-match query to a weighted sum.
-            if let Some(m) = e.get("fusion_method").and_then(Json::as_str) {
-                // The executor reads `fusion_params` (`fuse_matches` parses
-                // `topn=…`, per-child `weights`, `column_name` out of it), so
-                // the entry has to carry its own `topn` and parameter dict into
-                // that string. Dropping them answered the query with the
-                // default topn and no weights — the fusion still ran, but on
-                // different parameters than the client asked for.
-                let mut parts: Vec<String> = Vec::new();
-                let topn: i64 = match e.get("topn") {
-                    None => 0,
-                    Some(Json::Num(n)) => match n.parse::<f64>() {
-                        Ok(v) if v.fract() == 0.0 && v >= 1.0 => v as i64,
-                        _ => -1,
-                    },
-                    Some(_) => -1,
-                };
-                if topn != 0 {
-                    parts.push(format!("topn={topn}"));
-                }
-                parts.extend(fusion_param_pairs(e.get("params"))?);
-                let params = parts.join(";");
-                clause.fusions.push((m.to_string(), params.clone()));
-                clause.fusion = Some(m.to_string());
-                clause.fusion_params = Some(params);
-                continue;
-            }
-            let method = e.get("match_method").and_then(Json::as_str).unwrap_or("");
-            // An integer topn ≥ 1; anything else becomes -1 so the engine
-            // reports the reference's invalid-topn error.
-            let topn: i64 = match e.get("topn") {
-                None => 10,
-                Some(Json::Num(n)) => match n.parse::<f64>() {
-                    Ok(v) if v.fract() == 0.0 && v >= 1.0 => v as i64,
-                    _ => -1,
-                },
-                Some(_) => -1,
-            };
-            // `params` is a dict in the SDK, but tests also send the raw
-            // `topn=…` string (or a scalar); anything that is not a dict or a
-            // string must be rejected by the engine, so it becomes an unknown
-            // option.
-            let params = match e.get("params") {
-                None | Some(Json::Null) => String::new(),
-                Some(Json::Str(s)) => s.clone(),
-                Some(Json::Obj(o)) => o
-                    .iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "{k}={}",
-                            v.as_str()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| render_json(v))
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";"),
-                Some(_) => "__invalid_param__".to_string(),
-            };
-            let mut opts = format!("topn={topn}");
-            if !params.is_empty() {
-                opts = format!("{opts};{params}");
-            }
-            // Options are a single-quoted literal in the reference's request,
-            // so the text keeps its own quotes inside the string value.
-            let text_lit = |s: &str| ExprAst::Literal(Literal::Str(s.to_string()));
-            match method {
-                "dense" => {
-                    let field = e.get("fields").and_then(Json::as_str).unwrap_or("");
-                    let vec = e
-                        .get("query_vector")
-                        .map(|v| ExprAst::Literal(Literal::Array(json_array_items(v))))
-                        .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
-                    let elem = match e.get("element_type") {
-                        None => "float".to_string(),
-                        Some(Json::Str(s)) => s.clone(),
-                        Some(_) => "__invalid__".to_string(),
-                    };
-                    let metric = e.get("metric_type").and_then(Json::as_str).unwrap_or("l2");
-                    clause.matches.push(MatchClause {
-                        kind: "VECTOR".into(),
-                        column: field.to_string(),
-                        args: vec![
-                            vec,
-                            text_lit(&elem),
-                            text_lit(metric),
-                            ExprAst::Literal(Literal::Int(topn)),
-                            text_lit(&opts),
-                        ],
-                        filter: None,
-                    });
-                }
-                "text" => {
-                    let field = match e.get("fields") {
-                        None => "",
-                        Some(Json::Str(s)) => s,
-                        // A non-string field list is invalid; the engine will
-                        // report the unknown column.
-                        Some(_) => "__invalid__",
-                    };
-                    let text = e.get("matching_text").and_then(Json::as_str).unwrap_or("");
-                    clause.matches.push(MatchClause {
-                        kind: "TEXT".into(),
-                        column: field.to_string(),
-                        args: vec![text_lit(text), text_lit(&opts)],
-                        filter: None,
-                    });
-                }
-                "sparse" => {
-                    let field = e.get("fields").and_then(Json::as_str).unwrap_or("");
-                    let qv = e
-                        .get("query_vector")
-                        .map(|v| ExprAst::Literal(Literal::Array(sparse_query_items(v))))
-                        .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
-                    let metric = e.get("metric_type").and_then(Json::as_str).unwrap_or("ip");
-                    clause.matches.push(MatchClause {
-                        kind: "SPARSE".into(),
-                        column: field.to_string(),
-                        args: vec![
-                            qv,
-                            text_lit(metric),
-                            ExprAst::Literal(Literal::Int(topn)),
-                            text_lit(&opts),
-                        ],
-                        filter: None,
-                    });
-                }
-                "tensor" => {
-                    let field = e.get("field").and_then(Json::as_str).unwrap_or("");
-                    let vec = e
-                        .get("query_tensor")
-                        .map(|v| ExprAst::Literal(Literal::Array(json_array_items(v))))
-                        .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
-                    let elem = match e.get("element_type") {
-                        None => "float".to_string(),
-                        Some(Json::Str(s)) => s.clone(),
-                        Some(_) => "__invalid__".to_string(),
-                    };
-                    // `MATCH TENSOR (col, vec, 'elem', 'options')`: the row count
-                    // and the options share the trailing parameter string, so
-                    // `topn` is carried in the bag (`args[3]`).
-                    clause.matches.push(MatchClause {
-                        kind: "TENSOR".into(),
-                        column: field.to_string(),
-                        args: vec![vec, text_lit(&elem), text_lit("maxsim"), text_lit(&opts)],
-                        filter: None,
-                    });
-                }
-                _ => {}
-            }
-        }
-        if let Some(f) = body.get("fusion").and_then(Json::as_arr) {
-            for e in f {
-                let m = e
-                    .get("fusion_method")
-                    .and_then(Json::as_str)
-                    .unwrap_or("rrf");
-                // Same as the in-`search` form above: `topn` and the parameter
-                // dict belong in `fusion_params`, which is what the executor
-                // parses.
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(Json::Num(n)) = e.get("topn") {
-                    if let Ok(v) = n.parse::<f64>() {
-                        if v.fract() == 0.0 && v >= 1.0 {
-                            parts.push(format!("topn={}", v as i64));
-                        }
-                    }
-                }
-                parts.extend(fusion_param_pairs(e.get("params"))?);
-                let params = parts.join(";");
-                clause.fusions.push((m.to_string(), params.clone()));
-                clause.fusion_params = Some(params);
-            }
-            if let Some((m, _)) = clause.fusions.last() {
-                clause.fusion = Some(m.clone());
-            }
-        }
-        if !clause.matches.is_empty() {
-            // More than one match with no fusion is ambiguous, and the
-            // reference rejects it rather than picking a default
-            // (`search_expr.cpp:70-77`). A silent weighted sum would answer a
-            // query the client never asked.
-            if clause.matches.len() > 1 && clause.fusion.is_none() {
-                return Err(err_response(
-                    3075,
-                    "more than one match expression requires a fusion method",
-                ));
-            }
-            search = Some(Box::new(clause));
-        }
-    }
-
-    let where_pred = match body.get("filter").and_then(Json::as_str) {
-        Some(f) if !f.is_empty() => {
-            let f = crate::substitute_aliases(&rewrite_pseudo(f), &aliases);
-            Some(parser::parse_predicate(&f).map_err(err)?)
-        }
-        _ => None,
-    };
-
-    let mut group_by = Vec::new();
-    if let Some(g) = body.get("group_by") {
-        for c in str_list(g) {
-            group_by.push(parser::parse_expr(&rewrite_pseudo(&c)).map_err(err)?);
-        }
-    }
-
-    let having = match body.get("having") {
-        Some(h) => {
-            let preds = str_list(h);
-            if preds.is_empty() {
-                None
-            } else {
-                let mut acc: Option<Predicate> = None;
-                for p in preds {
-                    let p = crate::substitute_aliases(&rewrite_pseudo(&p), &aliases);
-                    let pred = parser::parse_predicate(&p).map_err(err)?;
-                    acc = Some(match acc {
-                        Some(a) => Predicate::Bool(Box::new(a), BoolOp::And, Box::new(pred)),
-                        None => pred,
-                    });
-                }
-                acc.map(Box::new)
-            }
-        }
-        None => None,
-    };
-
-    let mut order_by = Vec::new();
-    if let Some(s) = body.get("sort").and_then(Json::as_arr) {
-        for x in s {
-            // `[col, "asc"]` (thrift-like) or `{col: "asc"}` (the REST SDK)
-            let (col, dir) = if let Some(a) = x.as_arr() {
-                let col = a.first().and_then(Json::as_str).unwrap_or("");
-                let dir = a.get(1).and_then(Json::as_str).unwrap_or("asc");
-                (col, dir)
-            } else {
-                match x.as_obj().and_then(|o| o.first()) {
-                    Some((col, dir)) => (col.as_str(), dir.as_str().unwrap_or("asc")),
-                    None => continue,
-                }
-            };
-            let col = rewrite_pseudo(col);
-            let expr = parser::parse_expr(&col).map_err(err)?;
-            order_by.push(OrderKey {
-                column: col,
-                asc: !dir.eq_ignore_ascii_case("desc"),
-                expr: Some(expr),
-            });
-        }
-    }
-
-    let limit = body.get("limit").and_then(|l| {
-        l.as_f64()
-            .map(|n| n as i64)
-            .or_else(|| l.as_str().and_then(|s| s.parse().ok()))
-    });
-    let offset = body.get("offset").and_then(|o| {
-        o.as_f64()
-            .map(|n| n as i64)
-            .or_else(|| o.as_str().and_then(|s| s.parse().ok()))
-    });
-
-    // An offset without a limit means "every row after n": the REST request
-    // carries the two as independent fields, and the text path spelled out an
-    // unbounded LIMIT so the SQL grammar (which insists on one) accepted it.
-    // The tree has no such restriction, so the unbounded limit is written here.
-    let limit = limit.or_else(|| offset.map(|_| i64::MAX));
-    // `SEARCH` is the one clause the parser refuses to combine with `ORDER BY`
-    // (`parser.y:1546`); building the tree skips that reduction, so it is
-    // checked here.
+    let (items, out_aliases, aliases) = docs_projection(body)?;
+    let highlight = docs_highlight(body);
+    let search = docs_search(body)?;
+    let where_pred = docs_where(body, &aliases)?;
+    let group_by = docs_group_by(body)?;
+    let having = docs_having(body, &aliases)?;
+    let order_by = docs_order_by(body)?;
+    let (mut limit, offset) = docs_limit_offset(body);
+    // An offset without a limit means "every row after n".
+    limit = limit.or_else(|| offset.map(|_| i64::MAX));
+    // `SEARCH` cannot be combined with `ORDER BY` (`parser.y:1546`).
     if search.is_some() && !order_by.is_empty() {
         return Err(err_response(
             3013,
             "parse error: SEARCH cannot be combined with ORDER BY",
         ));
     }
-
     Ok(Statement::Select {
         items,
         from: Some(format!("{db}.{table}")),
@@ -1600,6 +1337,366 @@ fn docs_select(
     })
 }
 
+fn docs_parse_err(e: common::Error) -> (u16, String) {
+    err_response(3013, &e.to_string())
+}
+
+type DocsProjection = (Vec<SelectItem>, Vec<Option<String>>, Vec<(String, String)>);
+
+fn docs_projection(body: &Json) -> std::result::Result<DocsProjection, (u16, String)> {
+    let output: Vec<String> = body
+        .get("output")
+        .and_then(Json::as_arr)
+        .map(|a| {
+            a.iter()
+                .filter_map(Json::as_str)
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["*".to_string()]);
+    let named: Vec<String> = output.iter().map(|o| named_output(o)).collect();
+    // The Thrift path substitutes the projection aliases into WHERE/HAVING.
+    let aliases: Vec<(String, String)> = named.iter().filter_map(|n| split_alias(n)).collect();
+    let mut items = Vec::with_capacity(named.len());
+    let mut out_aliases = Vec::with_capacity(named.len());
+    for n in &named {
+        // The REST DSL puts the alias in the projection text (`expr AS name`).
+        let (expr, alias) = match split_alias(n) {
+            Some((alias, expr)) => (expr, Some(alias)),
+            None => (n.clone(), None),
+        };
+        let (item, parsed_alias) = parser::parse_select_item(&expr).map_err(docs_parse_err)?;
+        items.push(item);
+        out_aliases.push(alias.or(parsed_alias));
+    }
+    Ok((items, out_aliases, aliases))
+}
+
+fn docs_highlight(body: &Json) -> Vec<String> {
+    body.get("highlight")
+        .and_then(Json::as_arr)
+        .map(|h| {
+            h.iter()
+                .filter_map(Json::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn docs_search(body: &Json) -> std::result::Result<Option<Box<SearchClause>>, (u16, String)> {
+    let Some(list) = body.get("search").and_then(Json::as_arr) else {
+        return Ok(None);
+    };
+    let mut clause = SearchClause::default();
+    for e in list {
+        docs_search_entry(e, &mut clause)?;
+    }
+    docs_search_fusions(body, &mut clause)?;
+    if clause.matches.is_empty() {
+        return Ok(None);
+    }
+    // More than one match with no fusion is ambiguous.
+    if clause.matches.len() > 1 && clause.fusion.is_none() {
+        return Err(err_response(
+            3075,
+            "more than one match expression requires a fusion method",
+        ));
+    }
+    Ok(Some(Box::new(clause)))
+}
+
+fn fusion_parts(
+    e: &Json,
+    topn: Option<i64>,
+) -> std::result::Result<(Vec<String>, String), (u16, String)> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(topn) = topn {
+        parts.push(format!("topn={topn}"));
+    }
+    parts.extend(fusion_param_pairs(e.get("params"))?);
+    let params = parts.join(";");
+    Ok((parts, params))
+}
+
+fn docs_search_entry(
+    e: &Json,
+    clause: &mut SearchClause,
+) -> std::result::Result<(), (u16, String)> {
+    if let Some(m) = e.get("fusion_method").and_then(Json::as_str) {
+        // A fusion entry travels inside the search array.
+        let topn = docs_topn_value(e, 0);
+        let (_, params) = fusion_parts(e, (topn != 0).then_some(topn))?;
+        clause.fusions.push((m.to_string(), params.clone()));
+        clause.fusion = Some(m.to_string());
+        clause.fusion_params = Some(params);
+        return Ok(());
+    }
+    let method = e.get("match_method").and_then(Json::as_str).unwrap_or("");
+    let topn = docs_topn_value(e, 10);
+    let params = docs_match_params(e);
+    let mut opts = format!("topn={topn}");
+    if !params.is_empty() {
+        opts = format!("{opts};{params}");
+    }
+    if let Some(m) = build_search_match(method, e, topn, &opts) {
+        clause.matches.push(m);
+    }
+    Ok(())
+}
+
+fn docs_topn_value(e: &Json, default: i64) -> i64 {
+    match e.get("topn") {
+        None => default,
+        Some(Json::Num(n)) => match n.parse::<f64>() {
+            Ok(v) if v.fract() == 0.0 && v >= 1.0 => v as i64,
+            _ => -1,
+        },
+        Some(_) => -1,
+    }
+}
+
+fn docs_match_params(e: &Json) -> String {
+    match e.get("params") {
+        None | Some(Json::Null) => String::new(),
+        Some(Json::Str(s)) => s.clone(),
+        Some(Json::Obj(o)) => o
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k}={}",
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| render_json(v))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
+        Some(_) => "__invalid_param__".to_string(),
+    }
+}
+
+fn build_search_match(method: &str, e: &Json, topn: i64, opts: &str) -> Option<MatchClause> {
+    match method {
+        "dense" => Some(build_dense_match(e, topn, opts)),
+        "text" => Some(build_text_match(e, topn, opts)),
+        "sparse" => Some(build_sparse_match(e, topn, opts)),
+        "tensor" => Some(build_tensor_match(e, topn, opts)),
+        _ => None,
+    }
+}
+
+fn text_lit(s: &str) -> ExprAst {
+    ExprAst::Literal(Literal::Str(s.to_string()))
+}
+
+fn json_element_type(e: &Json) -> String {
+    match e.get("element_type") {
+        None => "float".to_string(),
+        Some(Json::Str(s)) => s.clone(),
+        Some(_) => "__invalid__".to_string(),
+    }
+}
+
+fn json_match_query(
+    e: &Json,
+    field_key: &str,
+    query_key: &str,
+    query_items: fn(&Json) -> Vec<String>,
+) -> (String, ExprAst) {
+    let field = e.get(field_key).and_then(Json::as_str).unwrap_or("");
+    let query = e
+        .get(query_key)
+        .map(|v| ExprAst::Literal(Literal::Array(query_items(v))))
+        .unwrap_or_else(|| ExprAst::Literal(Literal::Array(Vec::new())));
+    (field.to_string(), query)
+}
+
+fn build_dense_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
+    let (field, vec) = json_match_query(e, "fields", "query_vector", json_array_items);
+    let elem = json_element_type(e);
+    let metric = e.get("metric_type").and_then(Json::as_str).unwrap_or("l2");
+    MatchClause {
+        kind: "VECTOR".into(),
+        column: field,
+        args: vec![
+            vec,
+            text_lit(&elem),
+            text_lit(metric),
+            ExprAst::Literal(Literal::Int(topn)),
+            text_lit(opts),
+        ],
+        filter: None,
+    }
+}
+
+fn build_text_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
+    let field = match e.get("fields") {
+        None => "",
+        Some(Json::Str(s)) => s,
+        Some(_) => "__invalid__",
+    };
+    let text = e.get("matching_text").and_then(Json::as_str).unwrap_or("");
+    let _ = topn;
+    MatchClause {
+        kind: "TEXT".into(),
+        column: field.to_string(),
+        args: vec![text_lit(text), text_lit(opts)],
+        filter: None,
+    }
+}
+
+fn build_sparse_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
+    let (field, qv) = json_match_query(e, "fields", "query_vector", sparse_query_items);
+    let metric = e.get("metric_type").and_then(Json::as_str).unwrap_or("ip");
+    MatchClause {
+        kind: "SPARSE".into(),
+        column: field,
+        args: vec![
+            qv,
+            text_lit(metric),
+            ExprAst::Literal(Literal::Int(topn)),
+            text_lit(opts),
+        ],
+        filter: None,
+    }
+}
+
+fn build_tensor_match(e: &Json, topn: i64, opts: &str) -> MatchClause {
+    let _ = topn;
+    let (field, vec) = json_match_query(e, "field", "query_tensor", json_array_items);
+    let elem = json_element_type(e);
+    MatchClause {
+        kind: "TENSOR".into(),
+        column: field,
+        args: vec![vec, text_lit(&elem), text_lit("maxsim"), text_lit(opts)],
+        filter: None,
+    }
+}
+
+fn docs_search_fusions(
+    body: &Json,
+    clause: &mut SearchClause,
+) -> std::result::Result<(), (u16, String)> {
+    let Some(f) = body.get("fusion").and_then(Json::as_arr) else {
+        return Ok(());
+    };
+    for e in f {
+        let m = e
+            .get("fusion_method")
+            .and_then(Json::as_str)
+            .unwrap_or("rrf");
+        let (_, params) = fusion_parts(e, docs_fusion_topn(e))?;
+        clause.fusions.push((m.to_string(), params.clone()));
+        clause.fusion_params = Some(params);
+    }
+    if let Some((m, _)) = clause.fusions.last() {
+        clause.fusion = Some(m.clone());
+    }
+    Ok(())
+}
+
+fn docs_fusion_topn(e: &Json) -> Option<i64> {
+    if let Some(Json::Num(n)) = e.get("topn") {
+        if let Ok(v) = n.parse::<f64>() {
+            if v.fract() == 0.0 && v >= 1.0 {
+                return Some(v as i64);
+            }
+        }
+    }
+    None
+}
+
+fn docs_where(
+    body: &Json,
+    aliases: &[(String, String)],
+) -> std::result::Result<Option<Predicate>, (u16, String)> {
+    match body.get("filter").and_then(Json::as_str) {
+        Some(f) if !f.is_empty() => {
+            let f = crate::substitute_aliases(&rewrite_pseudo(f), aliases);
+            Ok(Some(parser::parse_predicate(&f).map_err(docs_parse_err)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn docs_group_by(body: &Json) -> std::result::Result<Vec<ExprAst>, (u16, String)> {
+    let mut group_by = Vec::new();
+    if let Some(g) = body.get("group_by") {
+        for c in str_list(g) {
+            group_by.push(parser::parse_expr(&rewrite_pseudo(&c)).map_err(docs_parse_err)?);
+        }
+    }
+    Ok(group_by)
+}
+
+fn docs_having(
+    body: &Json,
+    aliases: &[(String, String)],
+) -> std::result::Result<Option<Box<Predicate>>, (u16, String)> {
+    let Some(h) = body.get("having") else {
+        return Ok(None);
+    };
+    let preds = str_list(h);
+    if preds.is_empty() {
+        return Ok(None);
+    }
+    let mut acc: Option<Predicate> = None;
+    for p in preds {
+        let p = crate::substitute_aliases(&rewrite_pseudo(&p), aliases);
+        let pred = parser::parse_predicate(&p).map_err(docs_parse_err)?;
+        acc = Some(match acc {
+            Some(a) => Predicate::Bool(Box::new(a), BoolOp::And, Box::new(pred)),
+            None => pred,
+        });
+    }
+    Ok(acc.map(Box::new))
+}
+
+fn docs_order_by(body: &Json) -> std::result::Result<Vec<OrderKey>, (u16, String)> {
+    let mut order_by = Vec::new();
+    let Some(s) = body.get("sort").and_then(Json::as_arr) else {
+        return Ok(order_by);
+    };
+    for x in s {
+        let Some((col, dir)) = order_sort_pair(x) else {
+            continue;
+        };
+        let col = rewrite_pseudo(col);
+        let expr = parser::parse_expr(&col).map_err(docs_parse_err)?;
+        order_by.push(OrderKey {
+            column: col,
+            asc: !dir.eq_ignore_ascii_case("desc"),
+            expr: Some(expr),
+        });
+    }
+    Ok(order_by)
+}
+
+fn order_sort_pair(x: &Json) -> Option<(&str, &str)> {
+    if let Some(a) = x.as_arr() {
+        let col = a.first().and_then(Json::as_str).unwrap_or("");
+        let dir = a.get(1).and_then(Json::as_str).unwrap_or("asc");
+        return Some((col, dir));
+    }
+    let (col, dir) = x.as_obj().and_then(|o| o.first())?;
+    Some((col.as_str(), dir.as_str().unwrap_or("asc")))
+}
+
+fn docs_limit_offset(body: &Json) -> (Option<i64>, Option<i64>) {
+    let limit = json_int_like(body.get("limit"));
+    let offset = json_int_like(body.get("offset"));
+    (limit, offset)
+}
+
+fn json_int_like(v: Option<&Json>) -> Option<i64> {
+    v.and_then(|l| {
+        l.as_f64()
+            .map(|n| n as i64)
+            .or_else(|| l.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
 /// A JSON array as the `Literal::Array` items the executor's vector readers
 /// take. A tensor query is a list of sub-vectors, so nesting is preserved.
 fn json_array_items(v: &Json) -> Vec<String> {
@@ -1610,16 +1707,19 @@ fn json_array_items(v: &Json) -> Vec<String> {
 }
 
 /// A sparse query `{index: value}` as `index:value` items.
+fn sparse_map_items(map: &[(String, Json)]) -> Vec<String> {
+    map.iter()
+        .map(|(k, v)| match v {
+            Json::Num(n) => format!("{k}:{n}"),
+            Json::Str(s) => format!("{k}:{s}"),
+            _ => format!("{k}:0"),
+        })
+        .collect()
+}
+
 fn sparse_query_items(v: &Json) -> Vec<String> {
     match v {
-        Json::Obj(map) => map
-            .iter()
-            .map(|(k, v)| match v {
-                Json::Num(n) => format!("{k}:{n}"),
-                Json::Str(s) => format!("{k}:{s}"),
-                _ => format!("{k}:0"),
-            })
-            .collect(),
+        Json::Obj(map) => sparse_map_items(map),
         Json::Arr(_) => json_array_items(v)
             .into_iter()
             .map(|i| format!("{i}:1"))
@@ -1747,6 +1847,63 @@ pub fn route<'a>(
     Box::pin(route_inner(engine, peer, method, path, body))
 }
 
+fn table_route_parts(db: &str, table: &str) -> Option<(String, String)> {
+    Some((ident(db)?, ident(table)?))
+}
+
+macro_rules! route_table_fn {
+    (async fn $name:ident, $($rest:tt)*) => {
+        route_table_fn_inner!((async) fn $name, $($rest)*);
+    };
+    (fn $name:ident, $($rest:tt)*) => {
+        route_table_fn_inner!(() fn $name, $($rest)*);
+    };
+}
+macro_rules! route_table_fn_inner {
+    (($($async_kw:tt)?) fn $name:ident, $engine:ident, $db:ident, $table:ident $(, $doc:ident)?, $body:block) => {
+        $($async_kw)? fn $name(
+            $engine: &Arc<Engine>,
+            $db: &str,
+            $table: &str $(, $doc: &Json)?
+        ) -> (u16, String) {
+            let Some(($db, $table)) = table_route_parts($db, $table) else {
+                return (404, String::new());
+            };
+            $body
+        }
+    };
+}
+macro_rules! route_collection {
+    ($name:ident, $engine:ident, $peer:ident, $method:ident, $parts:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $peer: &PeerManager, $method: &str, $parts: &[&str], $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_snapshot_doc {
+    ($name:ident, $engine:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_index_doc {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $index:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $db: &str, $table: &str, $index: &str, $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_index_sync {
+    ($name:ident, $engine:ident, $db:ident, $table:ident, $index:ident, $body:block) => {
+        fn $name($engine: &Arc<Engine>, $db: &str, $table: &str, $index: &str) -> (u16, String) $body
+    };
+}
+macro_rules! route_table_parts_doc {
+    ($name:ident, $engine:ident, $parts:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $parts: &[&str], $doc: &Json) -> (u16, String) $body
+    };
+}
+macro_rules! route_database_doc {
+    ($name:ident, $engine:ident, $db:ident, $doc:ident, $body:block) => {
+        async fn $name($engine: &Arc<Engine>, $db: &str, $doc: &Json) -> (u16, String) $body
+    };
+}
+
 async fn route_inner(
     engine: &Arc<Engine>,
     peer: &PeerManager,
@@ -1758,60 +1915,70 @@ async fn route_inner(
         return (200, "ok".to_string());
     }
     if method == "POST" && path == "/query" {
-        // Two different faults, two different messages: a body that is not JSON
-        // at all (which now includes an unpaired surrogate, since `parse_json`
-        // rejects those) and a well-formed document without a string `sql`
-        // field. Reporting "missing sql" for the first sent the client looking
-        // for a field it had already sent.
-        let doc = match parse_json(body) {
-            Some(doc) => doc,
-            None => return (400, "{\"error\":\"bad json\"}".to_string()),
-        };
-        return match sql_of(doc) {
-            None => (400, "{\"error\":\"missing sql\"}".to_string()),
-            Some(sql) => match engine.execute(&sql).await {
-                Ok(results) => {
-                    let (cols, rows) = rows_of(results);
-                    (200, rows_json(&cols, &rows))
-                }
-                Err(e) => err_response(e.status_code(), &e.to_string()),
-            },
-        };
+        return route_query(engine, body).await;
     }
-
     if std::env::var_os("INF_DEBUG_SQL").is_some() {
         eprintln!("[HTTP] {method} {path} {body}");
     }
-    let doc = if body.trim().is_empty() {
-        Json::Obj(Vec::new())
-    } else {
-        match parse_json(body) {
-            Some(j) => j,
-            None => return (400, "{\"error\":\"bad json\"}".to_string()),
-        }
+    let doc = match decode_request_doc(body) {
+        Some(j) => j,
+        None => return bad_json_response(),
     };
+    let parts = request_path_parts(path);
+    route_resource(engine, peer, method, &parts, &doc).await
+}
+
+fn bad_json_response() -> (u16, String) {
+    (400, "{\"error\":\"bad json\"}".to_string())
+}
+
+async fn route_query(engine: &Arc<Engine>, body: &str) -> (u16, String) {
+    // Two different faults, two different messages: a body that is not JSON
+    // at all and a well-formed document without a string `sql` field.
+    let doc = match parse_json(body) {
+        Some(doc) => doc,
+        None => return bad_json_response(),
+    };
+    match sql_of(doc) {
+        None => (400, "{\"error\":\"missing sql\"}".to_string()),
+        Some(sql) => match engine.execute(&sql).await {
+            Ok(results) => {
+                let (cols, rows) = rows_of(results);
+                (200, rows_json(&cols, &rows))
+            }
+            Err(e) => err_response(e.status_code(), &e.to_string()),
+        },
+    }
+}
+
+fn decode_request_doc(body: &str) -> Option<Json> {
+    if body.trim().is_empty() {
+        Some(Json::Obj(Vec::new()))
+    } else {
+        parse_json(body)
+    }
+}
+
+fn request_path_parts(path: &str) -> Vec<&str> {
     let path_only = path.split('?').next().unwrap_or(path);
-    let parts: Vec<&str> = path_only
+    path_only
         .trim_matches('/')
         .split('/')
         .filter(|p| !p.is_empty())
-        .collect();
-
-    // The router is a task, so a statement must be awaited: `execute_blocking`
-    // parks the calling thread and a statement's completion can need the very
-    // worker it parked (verified by its own assertion, which the HTTP suite hit
-    // as `DROP TABLE` killed the connection).
-    //
-    match parts.first().copied() {
-        Some("databases") => route_databases(engine, peer, method, parts.as_slice(), &doc).await,
-        Some("configs") => route_configs(engine, peer, method, parts.as_slice(), &doc).await,
-        Some("variables") => route_variables(engine, peer, method, parts.as_slice(), &doc).await,
-        Some("snapshots") => route_snapshots(engine, peer, method, parts.as_slice(), &doc).await,
-        Some("instance") => route_instance(engine, peer, method, parts.as_slice(), &doc).await,
-        Some("admin") => route_admin(engine, peer, method, parts.as_slice(), &doc).await,
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
-    }
+        .collect()
 }
+
+route_collection!(route_resource, engine, peer, method, parts, doc, {
+    match parts.first().copied() {
+        Some("databases") => route_databases(engine, peer, method, parts, doc).await,
+        Some("configs") => route_configs(engine, peer, method, parts, doc).await,
+        Some("variables") => route_variables(engine, peer, method, parts, doc).await,
+        Some("snapshots") => route_snapshots(engine, peer, method, parts, doc).await,
+        Some("instance") => route_instance(engine, peer, method, parts, doc).await,
+        Some("admin") => route_admin(engine, peer, method, parts, doc).await,
+        _ => not_found(),
+    }
+});
 
 /// Runs statements the handler built itself.
 ///
@@ -1831,99 +1998,14 @@ async fn run_ast(
         .map_err(|e| engine_err(&e))
 }
 
-/// `/databases*`: the database-level routes, plus a dispatch into the
-/// router that owns the resource named by the segment after the table.
-async fn route_databases(
-    engine: &Arc<Engine>,
-    peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+// `/databases*`: the database-level routes, plus a dispatch into the
+// router that owns the resource named by the segment after the table.
+route_collection!(route_databases, engine, peer, method, parts, doc, {
     match (method, parts) {
-        ("GET", ["databases"]) => {
-            let names: Vec<String> = engine.catalog().list_databases().unwrap_or_default();
-            let list = names
-                .iter()
-                .map(|n| format!("\"{}\"", json_escape(n)))
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                200,
-                format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"databases\":[{list}]}}"),
-            )
-        }
-        ("POST", ["databases", db]) => {
-            let Some(db) = ident(db) else {
-                return (404, String::new());
-            };
-            let (ignore, replace) = match create_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            if replace {
-                let _ = engine
-                    .execute_parsed(
-                        vec![Statement::DropDatabase {
-                            name: db.clone(),
-                            if_exists: true,
-                        }],
-                        "",
-                    )
-                    .await;
-            }
-            let stmt = Statement::CreateDatabase {
-                name: db.clone(),
-                if_not_exists: ignore,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("DELETE", ["databases", db]) => {
-            let Some(db) = ident(db) else {
-                return (404, String::new());
-            };
-            let if_exists = match drop_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            match run_ast(
-                engine,
-                Statement::DropDatabase {
-                    name: db,
-                    if_exists,
-                },
-                "",
-            )
-            .await
-            {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("GET", ["databases", db]) => {
-            let Some(db) = ident(db) else {
-                return (404, String::new());
-            };
-            let exists = engine
-                .catalog()
-                .list_databases()
-                .unwrap_or_default()
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(&db));
-            if !exists {
-                return err_response(3021, &format!("database '{db}' does not exist"));
-            }
-            (
-                200,
-                format!(
-                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\"}}",
-                    json_escape(&db)
-                ),
-            )
-        }
+        ("GET", ["databases"]) => database_list_json(engine),
+        ("POST", ["databases", db]) => database_create_route(engine, db, doc).await,
+        ("DELETE", ["databases", db]) => database_delete_route(engine, db, doc).await,
+        ("GET", ["databases", db]) => database_get_route(engine, db),
         // Everything under `tables` belongs to one table; dispatch on the
         // segment after its name.
         (_, ["databases", _db, "tables", _table, "columns", ..]) => {
@@ -1938,444 +2020,155 @@ async fn route_databases(
         (_, ["databases", _db, "tables", _table, "segments", ..]) => {
             route_segments(engine, peer, method, parts, doc).await
         }
-        // The table and everything that hangs off it: the collection
-        // (`/tables`), the table itself, the singular `table` alias, and the
-        // table-scoped verbs (`meta`, `rename`, `compact`, `optimize`).
+        // The table and everything that hangs off it.
         (_, ["databases", _db, "tables", ..]) | (_, ["databases", _db, "table", ..]) => {
             route_tables(engine, peer, method, parts, doc).await
         }
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        _ => not_found(),
     }
+});
+
+fn database_list_json(engine: &Arc<Engine>) -> (u16, String) {
+    let names: Vec<String> = engine.catalog().list_databases().unwrap_or_default();
+    let list = join_json_strings(&names);
+    (
+        200,
+        format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"databases\":[{list}]}}"),
+    )
 }
 
-/// O
-#[allow(clippy::too_many_arguments)]
-async fn route_tables(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
-    match (method, parts) {
-        // ---- tables ----
-        ("POST", ["databases", db, "tables", table]) => {
-            let Some(db) = ident(db) else {
-                return err_response(3003, "invalid database name");
-            };
-            let Some(table) = ident(table) else {
-                return err_response(3004, "invalid table name");
-            };
-            let fields = doc.get("fields").and_then(Json::as_arr).unwrap_or(&[]);
-            if fields.is_empty() {
-                return err_response(3048, "no column defined");
-            }
-            let mut cols: Vec<parser::ColumnDef> = Vec::new();
-            for f in fields {
-                let name = f.get("name").and_then(Json::as_str).unwrap_or("");
-                let ty = f.get("type").and_then(Json::as_str).unwrap_or("varchar");
-                if name.is_empty() {
-                    return err_response(3042, "empty column name");
-                }
-                if safe_ident(name).is_none() {
-                    return err_response(3005, &format!("invalid column name '{name}'"));
-                }
-                if let Some((code, msg)) = column_type_error(ty) {
-                    return err_response(code, &msg);
-                }
-                let mut not_null = false;
-                if let Some(cs) = f.get("constraints").and_then(Json::as_arr) {
-                    for c in cs.iter().filter_map(Json::as_str) {
-                        if c.eq_ignore_ascii_case("not null") {
-                            not_null = true;
-                        }
-                    }
-                }
-                cols.push(
-                    match column_def(
-                        name,
-                        ty,
-                        f.get("comment").and_then(Json::as_str),
-                        f.get("default"),
-                        not_null,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => return e,
-                    },
-                );
-            }
-            let (ignore, replace) = match create_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let full = format!("{db}.{table}");
-            if replace {
-                let _ = run_ast(
-                    engine,
-                    Statement::DropTable {
-                        name: full.clone(),
-                        if_exists: true,
-                    },
-                    "",
-                )
-                .await;
-            }
-            // `ignore_if_exists` is carried into the statement and decided by
-            // the executor inside the DDL lock. Looking the name up here was a
-            // check outside that lock: a concurrent create could commit between
-            // the lookup and the statement and answer 3017 for an `Ignore`.
-            let stmt = Statement::CreateTable {
-                name: full,
-                columns: cols,
-                opts: Vec::new(),
-                if_not_exists: ignore,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("DELETE", ["databases", db, "tables", table]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let if_exists = match drop_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let stmt = Statement::DropTable {
-                name: format!("{db}.{table}"),
-                if_exists,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("GET", ["databases", db, "tables"]) => {
-            let Some(db) = ident(db) else {
-                return (404, String::new());
-            };
-            let prefix = format!("{db}.");
-            let tables: Vec<String> = engine
-                .catalog()
-                .list_tables()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.name.starts_with(&prefix))
-                .map(|t| t.name.trim_start_matches(&prefix).to_string())
-                .collect();
-            let names = tables
-                .iter()
-                .map(|t| format!("\"{}\"", json_escape(t)))
-                .collect::<Vec<_>>()
-                .join(",");
-            let objs = tables
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{{\"name\":\"{}\",\"table_name\":\"{}\"}}",
-                        json_escape(t),
-                        json_escape(t)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                200,
-                format!(
-                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"tables\":[{objs}],\"table_names\":[{names}]}}"
-                ),
+route_database_doc!(database_create_route, engine, db, doc, {
+    let Some(db) = ident(db) else {
+        return (404, String::new());
+    };
+    let (ignore, replace) = match create_option_sql(doc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if replace {
+        let _ = engine
+            .execute_parsed(
+                vec![Statement::DropDatabase {
+                    name: db.clone(),
+                    if_exists: true,
+                }],
+                "",
             )
+            .await;
+    }
+    let stmt = Statement::CreateDatabase {
+        name: db.clone(),
+        if_not_exists: ignore,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+route_database_doc!(database_delete_route, engine, db, doc, {
+    let Some(db) = ident(db) else {
+        return (404, String::new());
+    };
+    let if_exists = match drop_option_sql(doc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let stmt = Statement::DropDatabase {
+        name: db,
+        if_exists,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+fn database_get_route(engine: &Arc<Engine>, db: &str) -> (u16, String) {
+    let Some(db) = ident(db) else {
+        return (404, String::new());
+    };
+    let exists = engine
+        .catalog()
+        .list_databases()
+        .unwrap_or_default()
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(&db));
+    if !exists {
+        return err_response(3021, &format!("database '{db}' does not exist"));
+    }
+    (
+        200,
+        format!(
+            "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\"}}",
+            json_escape(&db)
+        ),
+    )
+}
+
+// O
+
+route_collection!(route_tables, engine, _peer, method, parts, doc, {
+    match method {
+        "POST" => route_tables_post(engine, parts, doc).await,
+        "DELETE" => route_tables_delete(engine, parts, doc).await,
+        "GET" => route_tables_get(engine, parts, doc).await,
+        "PUT" => route_tables_put(engine, parts, doc).await,
+        _ => not_found(),
+    }
+});
+
+fn not_found() -> (u16, String) {
+    (404, "{\"error\":\"not found\"}".to_string())
+}
+
+route_table_parts_doc!(route_tables_post, engine, parts, doc, {
+    match parts {
+        ["databases", db, "tables", table] => route_tables_create(engine, db, table, doc).await,
+        ["databases", db, "tables", table, "rename"] => {
+            route_tables_rename(engine, db, table, doc).await
         }
-        ("GET", ["databases", db, "tables", table]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            match engine.catalog().get_table_by_name(&full) {
-                Ok(Some(meta)) => {
-                    let rows = engine.row_count(&full).unwrap_or(0);
-                    // A table that has not been written to has no segment yet
-                    // (the reference reports 0 here too).
-                    // Only the count is reported, so the in-memory segment map
-                    // answers it: `show_segments_rows` would walk the mirror
-                    // tree and stat every file just to build cells this drops.
-                    let segments = engine.segments(&full).len();
-                    (
-                        200,
-                        format!(
-                            "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\",\"table_name\":\"{}\",\"storage_directory\":\"\",\"column_count\":{},\"segment_count\":{segments},\"row_count\":{rows}}}",
-                            json_escape(&db),
-                            json_escape(&table),
-                            meta.columns.len()
-                        ),
-                    )
-                }
-                _ => err_response(3022, &format!("table '{table}' does not exist")),
-            }
+        _ => not_found(),
+    }
+});
+
+route_table_parts_doc!(route_tables_delete, engine, parts, doc, {
+    if let ["databases", db, "tables", table] = parts {
+        let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+            return (404, String::new());
+        };
+        let if_exists = match drop_option_sql(doc) {
+            Err(e) => return e,
+            Ok(v) => v,
+        };
+        let stmt = Statement::DropTable {
+            name: format!("{db}.{table}"),
+            if_exists,
+        };
+        return run_ast(engine, stmt, "")
+            .await
+            .map_or_else(|e| e, |_| (200, ok_json()));
+    }
+    not_found()
+});
+
+route_table_parts_doc!(route_tables_get, engine, parts, doc, {
+    match parts {
+        ["databases", db, "tables"] => route_tables_list(engine, db),
+        ["databases", db, "tables", table, "meta"] => {
+            route_tables_meta(engine, db, table, doc).await
         }
-        ("GET", ["databases", db, "tables", table, "meta"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let explain = match doc.get("explain_type").and_then(Json::as_str) {
-                Some(t) => t.to_ascii_uppercase(),
-                None => "PHYSICAL".into(),
-            };
-            let output: Vec<String> = doc
-                .get("output")
-                .and_then(Json::as_arr)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Json::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["*".into()]);
-            // The inner SELECT is built from the request the client sent, so
-            // every clause explain can forward -- search, group_by, having,
-            // sort, limit, offset -- reaches the plan. Passing only `output`
-            // and `filter` silently explained a plain table scan, so a
-            // match_dense query explained without its KNN SCAN operator.
-            let mut inner_body = match doc {
-                Json::Obj(entries) => entries.clone(),
-                _ => Vec::new(),
-            };
-            inner_body.retain(|(k, _)| k != "output" && k != "explain_type");
-            inner_body.push((
-                "output".into(),
-                Json::Arr(output.into_iter().map(Json::Str).collect()),
-            ));
-            let inner = match docs_select(&Json::Obj(inner_body), &db, &table) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let kind = match explain.as_str() {
-                "LOGICAL" | "OPT" | "UNOPT" => parser::ExplainKind::Logical,
-                _ => parser::ExplainKind::Physical,
-            };
-            let stmt = Statement::Explain {
-                kind,
-                inner: Box::new(inner),
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(results) => {
-                    let (cols, rows) = rows_of(results);
-                    // A plan is one row per line, and the SDK joins every row
-                    // under its column name, so emit them all. Sending only
-                    // rows.first() truncated the plan to its header line, which
-                    // is why a match_dense explain never showed its KNN SCAN.
-                    let mut out: Vec<String> = Vec::with_capacity(rows.len());
-                    for row in &rows {
-                        let mut entry = String::new();
-                        for (i, v) in row.iter().enumerate() {
-                            let name = cols.get(i).cloned().unwrap_or_else(|| "explain".into());
-                            if i > 0 {
-                                entry.push(',');
-                            }
-                            entry.push_str(&format!(
-                                "{{\"{}\":\"{}\"}}",
-                                json_escape(&name),
-                                json_escape(v)
-                            ));
-                        }
-                        out.push(entry);
-                    }
-                    (
-                        200,
-                        format!(
-                            "{{\"error_code\":0,\"error_msg\":\"OK\",\"output\":[{}]}}",
-                            out.join(",")
-                        ),
-                    )
-                }
-                Err(e) => e,
-            }
+        ["databases", db, "tables", table] => route_tables_show(engine, db, table),
+        ["databases", db, "table", table] => route_tables_export(engine, db, table, doc).await,
+        _ => not_found(),
+    }
+});
+
+route_table_parts_doc!(route_tables_put, engine, parts, doc, {
+    match parts {
+        ["databases", db, "tables", table] => route_tables_import(engine, db, table, doc).await,
+        ["databases", db, "tables", table, "compact"] => {
+            route_tables_compact(engine, db, table).await
         }
-        // ---- import / export / rename / compact / optimize ----
-        ("PUT", ["databases", db, "tables", table]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let path_text = doc
-                .get("file_path")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string();
-            // `ImportHandler` lower-cases the type and accepts only the four it
-            // knows about; anything else is `kNotSupported` before the engine is
-            // even reached (the Thrift adapter rejects the same set client-side).
-            let file_type = doc
-                .get("file_type")
-                .and_then(Json::as_str)
-                .unwrap_or("csv")
-                .to_ascii_lowercase();
-            let format = match file_type.as_str() {
-                "csv" | "json" | "jsonl" | "fvecs" => file_type.to_ascii_uppercase(),
-                _ => return err_response(3032, &format!("Not supported file type {file_type}")),
-            };
-            let delim = doc.get("delimiter").and_then(Json::as_str).unwrap_or(",");
-            if format == "CSV" && delim.chars().count() != 1 {
-                return err_response(3032, &format!("Not supported delimiter: {delim}"));
-            }
-            let header = doc
-                .get("header")
-                .and_then(|v| match v {
-                    Json::Bool(b) => Some(*b),
-                    _ => None,
-                })
-                .unwrap_or(false);
-            let stmt = Statement::Copy {
-                table: format!("{db}.{table}"),
-                from: true,
-                path: path_text,
-                opts: vec![
-                    ("DELIMITER".into(), delim.to_string()),
-                    ("FORMAT".into(), format.clone()),
-                    ("HEADER".into(), header.to_string()),
-                ],
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("GET", ["databases", db, "table", table]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let file = doc
-                .get("file_path")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string();
-            let format = doc
-                .get("file_type")
-                .and_then(Json::as_str)
-                .unwrap_or("csv")
-                .to_ascii_uppercase();
-            let delim = doc.get("delimiter").and_then(Json::as_str).unwrap_or(",");
-            let header = doc
-                .get("header")
-                .and_then(|v| match v {
-                    Json::Bool(b) => Some(*b),
-                    _ => None,
-                })
-                .unwrap_or(false);
-            let num =
-                |key: &str| -> i64 { doc.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i64 };
-            let offset = num("offset");
-            // The SDK sends the projection it was given as `columns`; the
-            // Thrift `Export` path forwards the same list as a `COLUMNS`
-            // option, which `copy_to` applies. Without it a REST export of a
-            // subset wrote every column of the table.
-            let columns: Vec<String> = doc
-                .get("columns")
-                .and_then(Json::as_arr)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Json::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            // `limit` is the total number of rows, `row_limit` the size of one
-            // part: the reference writes the first `row_limit` rows to the file
-            // and the rest to `<file>.part1`, `.part2`, …
-            let total = (num("limit") > 0).then(|| num("limit"));
-            let part = (num("row_limit") > 0).then(|| num("row_limit"));
-            let mut written = 0i64;
-            let mut index = 0i64;
-            loop {
-                let remaining = total.map(|t| t - written);
-                if remaining.is_some_and(|r| r <= 0) {
-                    break;
-                }
-                let take = match (part, remaining) {
-                    (Some(p), Some(r)) => p.min(r),
-                    (Some(p), None) => p,
-                    (None, Some(r)) => r,
-                    (None, None) => 0,
-                };
-                let path = if index == 0 {
-                    file.clone()
-                } else {
-                    format!("{file}.part{index}")
-                };
-                let mut opts = vec![
-                    ("DELIMITER".into(), delim.to_string()),
-                    ("FORMAT".into(), format.clone()),
-                    ("HEADER".into(), header.to_string()),
-                    ("OFFSET".into(), (offset + written).to_string()),
-                ];
-                if take > 0 {
-                    opts.push(("LIMIT".into(), take.to_string()));
-                }
-                if !columns.is_empty() {
-                    opts.push(("COLUMNS".into(), columns.join(",")));
-                }
-                let stmt = Statement::Copy {
-                    table: format!("{db}.{table}"),
-                    from: false,
-                    path,
-                    opts,
-                };
-                let n = match run_ast(engine, stmt, "").await {
-                    Ok(results) => results
-                        .into_iter()
-                        .map(|r| match r {
-                            QueryResult::Inserted { count } => count as i64,
-                            _ => 0,
-                        })
-                        .max()
-                        .unwrap_or(0),
-                    Err(e) => return e,
-                };
-                written += n;
-                if n == 0 || part.is_none() {
-                    break;
-                }
-                index += 1;
-            }
-            (200, ok_json())
-        }
-        ("POST", ["databases", db, "tables", table, "rename"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let new_name = doc
-                .get("new_table_name")
-                .and_then(Json::as_str)
-                .unwrap_or("");
-            // Same check the SQL path applies to a rename target: `123` is a
-            // number, not a name.
-            let new_name = match crate::rename_target(new_name) {
-                Ok(n) => n,
-                Err(e) => return err_response(3013, &e),
-            };
-            let stmt = Statement::RenameTable {
-                table: format!("{db}.{table}"),
-                new_name,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("PUT", ["databases", db, "tables", table, "compact"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            // `COMPACT TABLE …` parses to the no-op `Statement::Utility`; the
-            // Thrift `Compact` request calls the engine entry point instead, and
-            // the REST front end has to do the same.
-            match engine.compact_table(&format!("{db}.{table}")).await {
-                Ok(()) => (200, ok_json()),
-                Err(e) => engine_err(&e),
-            }
-        }
-        ("PUT", ["databases", db, "tables", table, "optimize"]) => {
+        ["databases", db, "tables", table, "optimize"] => {
             let (Some(db), Some(table)) = (ident(db), ident(table)) else {
                 return (404, String::new());
             };
@@ -2385,652 +2178,1122 @@ async fn route_tables(
                 Err(e) => engine_err(&e),
             }
         }
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        _ => not_found(),
     }
-}
+});
 
-/// A
-#[allow(clippy::too_many_arguments)]
-async fn route_columns(
+async fn route_tables_create(
     engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
+    db: &str,
+    table: &str,
     doc: &Json,
 ) -> (u16, String) {
-    match (method, parts) {
-        ("POST", ["databases", db, "tables", table, "columns"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let fields = match doc.get("fields").and_then(Json::as_arr) {
-                Some(f) if !f.is_empty() => f,
-                _ => return err_response(3013, "syntax: no column definition"),
-            };
-            let mut cols = Vec::new();
-            for f in fields {
-                let name = f.get("name").and_then(Json::as_str).unwrap_or("");
-                let ty = f.get("type").and_then(Json::as_str).unwrap_or("varchar");
-                if safe_ident(name).is_none() {
-                    return err_response(3013, "syntax: invalid column name");
-                }
-                if let Some((code, msg)) = column_type_error(ty) {
-                    return err_response(code, &msg);
-                }
-                // `constraints: ["not null"]` is part of the column definition.
-                let not_null = f
-                    .get("constraints")
-                    .and_then(Json::as_arr)
-                    .map(|cs| {
-                        cs.iter().any(|c| {
-                            c.as_str()
-                                .map(|s| s.eq_ignore_ascii_case("not null") || s == "not_null")
-                                .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false);
-                cols.push(
-                    match column_def(
-                        name,
-                        ty,
-                        None,
-                        // A declared default must be applied to the rows already
-                        // stored.
-                        f.get("default"),
-                        not_null,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => return e,
-                    },
-                );
-            }
-            let stmt = Statement::AlterTableAdd {
-                table: format!("{db}.{table}"),
-                columns: cols,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("DELETE", ["databases", db, "tables", table, "columns"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let names: Vec<&str> = doc
-                .get("column_names")
-                .and_then(Json::as_arr)
-                .map(|a| a.iter().filter_map(Json::as_str).collect())
-                .unwrap_or_default();
-            let resp = ok_json();
-            for n in names {
-                if safe_ident(n).is_none() {
-                    return err_response(3003, "invalid column name");
-                }
-                let stmt = Statement::AlterTableDropColumn {
-                    table: format!("{db}.{table}"),
-                    column: n.to_ascii_lowercase(),
-                };
-                match run_ast(engine, stmt, "").await {
-                    Ok(_) => {}
-                    Err(e) => return e,
-                }
-            }
-            (200, resp)
-        }
-        ("GET", ["databases", db, "tables", table, "columns"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let stmt = Statement::ShowTableColumns {
-                table: format!("{db}.{table}"),
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(results) => {
-                    let (_, rows) = rows_of(results);
-                    let cols = rows
-                        .iter()
-                        .map(|r| {
-                            format!(
-                                "{{\"name\":\"{}\",\"type\":\"{}\",\"column_name\":\"{}\",\"column_type\":\"{}\",\"default\":{},\"comment\":{},\"constraints\":[]}}",
-                                json_escape(r.first().map(String::as_str).unwrap_or("")),
-                                json_escape(r.get(1).map(String::as_str).unwrap_or("")),
-                                json_escape(r.first().map(String::as_str).unwrap_or("")),
-                                json_escape(r.get(1).map(String::as_str).unwrap_or("")),
-                                match r.get(2).map(String::as_str).unwrap_or("") {
-                                    "" | "null" | "(empty)" => "null".to_string(),
-                                    d => format!("\"{}\"", json_escape(d)),
-                                },
-                                // SHOW renders an absent comment as "(empty)";
-                                // the SDK expects an empty string.
-                                match r.get(3).map(String::as_str).unwrap_or("") {
-                                    "" | "(empty)" => "\"\"".to_string(),
-                                    c => format!("\"{}\"", json_escape(c)),
-                                }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (
-                        200,
-                        format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"columns\":[{cols}]}}"),
-                    )
-                }
-                Err(e) => e,
-            }
-        }
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    let Some(db) = ident(db) else {
+        return err_response(3003, "invalid database name");
+    };
+    let Some(table) = ident(table) else {
+        return err_response(3004, "invalid table name");
+    };
+    let fields = doc.get("fields").and_then(Json::as_arr).unwrap_or(&[]);
+    if fields.is_empty() {
+        return err_response(3048, "no column defined");
     }
+    let cols = match parse_create_table_columns(fields) {
+        Ok(cols) => cols,
+        Err(e) => return e,
+    };
+    let (ignore, replace) = match create_option_sql(doc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let full = format!("{db}.{table}");
+    if replace {
+        let _ = run_ast(
+            engine,
+            Statement::DropTable {
+                name: full.clone(),
+                if_exists: true,
+            },
+            "",
+        )
+        .await;
+    }
+    let stmt = Statement::CreateTable {
+        name: full,
+        columns: cols,
+        opts: Vec::new(),
+        if_not_exists: ignore,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
 }
 
-/// A
-#[allow(clippy::too_many_arguments)]
-async fn route_indexes(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
-    match (method, parts) {
-        // ---- index ----
-        ("POST", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            // Identifiers are case-insensitive; the catalog keeps the
-            // canonical lower-case spelling (as the Thrift `CreateIndex` does).
-            let index = index.to_ascii_lowercase();
-            let full = format!("{db}.{table}");
-            let (ignore, _) = match create_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let comment = doc
-                .get("comment")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string();
-            // The REST body is `{fields: [target], index: {type, …params}}`.
-            let column = doc
-                .get("fields")
-                .and_then(Json::as_arr)
-                .and_then(|a| a.first())
-                .and_then(Json::as_str)
-                .or_else(|| doc.get("column_name").and_then(Json::as_str))
-                .unwrap_or("");
-            let info = doc.get("index").cloned().unwrap_or(Json::Null);
-            // A functional secondary index shares the SECONDARY kind (the Thrift
-            // `IndexType` enum maps 5 onto 4 as well); the expression in
-            // `fields` is what makes it functional.
-            let kind = match info.get("type").and_then(Json::as_str).unwrap_or("") {
-                k if k.eq_ignore_ascii_case("SECONDARYFUNCTIONAL") => "SECONDARY",
-                k => k,
-            };
-            let mut raw: Vec<(String, String)> = Vec::new();
-            if let Some(map) = info.as_obj() {
-                for (k, v) in map {
-                    if k.eq_ignore_ascii_case("type") {
-                        continue;
-                    }
-                    // The reference lower-cases parameter names *and* values at
-                    // the API boundary (`Infinity::CreateIndex`), so over REST
-                    // `ANALYZER='STANDARD'` means `analyzer='standard'` too.
-                    let value = v
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| render_json(v))
-                        .to_lowercase();
-                    raw.push((k.to_ascii_uppercase(), value));
-                }
-            }
-            // A tree, not a statement string: `index`, `column` and every
-            // option come from the request body. The target still gets the same
-            // validation the SQL parser applied when it read `(column)`.
-            let column = match crate::index_target(column) {
-                Ok(c) => c,
-                Err(e) => return err_response(3013, &e),
-            };
-            let stmt = Statement::CreateIndex {
-                name: index.clone(),
-                table: full.clone(),
-                column,
-                index_type: kind.to_string(),
-                opts: crate::index_params(&raw),
-                if_not_exists: ignore,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => {
-                    // `SHOW INDEX` reports this back, as in the reference.
-                    engine.set_index_comment(&full, &index, &comment);
-                    (200, ok_json())
-                }
-                Err(e) => e,
+fn parse_create_table_columns(
+    fields: &[Json],
+) -> std::result::Result<Vec<parser::ColumnDef>, (u16, String)> {
+    let mut cols = Vec::new();
+    for f in fields {
+        cols.push(parse_create_table_column(f)?);
+    }
+    Ok(cols)
+}
+
+fn parse_create_table_column(f: &Json) -> std::result::Result<parser::ColumnDef, (u16, String)> {
+    let name = f.get("name").and_then(Json::as_str).unwrap_or("");
+    let ty = f.get("type").and_then(Json::as_str).unwrap_or("varchar");
+    if name.is_empty() {
+        return Err(err_response(3042, "empty column name"));
+    }
+    if safe_ident(name).is_none() {
+        return Err(err_response(3005, &format!("invalid column name '{name}'")));
+    }
+    if let Some((code, msg)) = column_type_error(ty) {
+        return Err(err_response(code, &msg));
+    }
+    let not_null = column_not_null_create(f);
+    column_def(
+        name,
+        ty,
+        f.get("comment").and_then(Json::as_str),
+        f.get("default"),
+        not_null,
+    )
+}
+
+fn column_not_null_create(f: &Json) -> bool {
+    let mut not_null = false;
+    if let Some(cs) = f.get("constraints").and_then(Json::as_arr) {
+        for c in cs.iter().filter_map(Json::as_str) {
+            if c.eq_ignore_ascii_case("not null") {
+                not_null = true;
             }
         }
-        // `ALTER INDEX … SET (topk=…)` only tunes a runtime hint; accept it
-        // (after checking the index exists) without changing the mirror.
-        ("PUT", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(_db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
-            else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let exists = engine
-                .catalog()
-                .index_by_name(&full, &index)
-                .map(|i| i.is_some())
-                .unwrap_or(false);
-            if !exists {
-                return err_response(3023, &format!("index '{index}' does not exist"));
-            }
-            (200, ok_json())
-        }
-        ("DELETE", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
-            else {
-                return (404, String::new());
-            };
-            let drop_ignore = match drop_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let stmt = Statement::DropIndex {
-                name: index.clone(),
-                table: Some(format!("{db}.{table}")),
-                if_exists: drop_ignore,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        // `DumpIndex` flushes the memory index into on-disk chunks; the Thrift
-        // request of the same name calls the very same entry point.
-        ("PUT", ["databases", db, "tables", table, "indexes", index, "dump"]) => {
-            let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
-            else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            match engine.dump_index_transaction(&full, &index).await {
-                Ok(()) => (200, ok_json()),
-                Err(e) => engine_err(&e),
-            }
-        }
-        ("GET", ["databases", db, "tables", table, "indexes"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let names: Vec<String> = engine
-                .catalog()
-                .indexes_of_table(&full)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|i| i.name)
-                .collect();
-            let list = names
-                .iter()
-                .map(|n| format!("\"{}\"", json_escape(n)))
-                .collect::<Vec<_>>()
-                .join(",");
-            // The reference's `ListTableIndexesHandler` fills `index_name`,
-            // `index_type` and `index_column_names`; the list route used to
-            // emit only the first, which left the GUI's Indexes page with two
-            // blank columns.
-            let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
-            let objs = metas
-                .iter()
-                .map(|i| {
-                    format!(
-                        "{{\"index_name\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\"}}",
-                        json_escape(&i.name),
-                        json_escape(&i.index_type),
-                        json_escape(&i.column)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+    }
+    not_null
+}
+
+fn route_tables_list(engine: &Arc<Engine>, db: &str) -> (u16, String) {
+    let Some(db) = ident(db) else {
+        return (404, String::new());
+    };
+    let prefix = format!("{db}.");
+    let tables: Vec<String> = engine
+        .catalog()
+        .list_tables()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.name.starts_with(&prefix))
+        .map(|t| t.name.trim_start_matches(&prefix).to_string())
+        .collect();
+    let names = join_json_strings(&tables);
+    let objs = tables
+        .iter()
+        .map(|t| {
+            format!(
+                "{{\"name\":\"{}\",\"table_name\":\"{}\"}}",
+                json_escape(t),
+                json_escape(t)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    (
+        200,
+        format!(
+            "{{\"error_code\":0,\"error_msg\":\"OK\",\"tables\":[{objs}],\"table_names\":[{names}]}}"
+        ),
+    )
+}
+
+fn join_json_strings(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|n| format!("\"{}\"", json_escape(n)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+route_table_fn!(fn route_tables_show, engine, db, table, {
+    let full = format!("{db}.{table}");
+    match engine.catalog().get_table_by_name(&full) {
+        Ok(Some(meta)) => {
+            let rows = engine.row_count(&full).unwrap_or(0);
+            // Only the count is reported, so the in-memory segment map answers
+            // it: `show_segments_rows` would walk the mirror tree.
+            let segments = engine.segments(&full).len();
             (
                 200,
                 format!(
-                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"indexes\":[{objs}],\"index_names\":[{list}]}}"
+                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\",\"table_name\":\"{}\",\"storage_directory\":\"\",\"column_count\":{},\"segment_count\":{segments},\"row_count\":{rows}}}",
+                    json_escape(&db),
+                    json_escape(&table),
+                    meta.columns.len()
                 ),
             )
         }
-        ("GET", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let found = engine
-                .catalog()
-                .indexes_of_table(&full)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|i| i.name.eq_ignore_ascii_case(index));
-            match found {
-                Some(i) => {
-                    // The same three fields `ShowIndex` reports over Thrift:
-                    // they are what a caller uses to confirm the encoding,
-                    // build type and LSG config an index was created with.
-                    let info = engine.show_index_info(&full, &i.name);
-                    let (other, store_dir, seg_count) = match &info {
-                        Some(info) => (
-                            json_escape(&info.other_parameters),
-                            json_escape(&info.store_dir),
-                            info.segment_index_count.to_string(),
-                        ),
-                        None => (String::new(), String::new(), String::new()),
-                    };
-                    (
-                        200,
-                        format!(
-                            "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\",\"table_name\":\"{}\",\"index_name\":\"{}\",\"index_comment\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\",\"index_column_ids\":\"{}\",\"index_function_info\":\"\",\"other_parameters\":\"{}\",\"store_dir\":\"{}\",\"segment_index_count\":\"{}\"}}",
-                            json_escape(&db),
-                            json_escape(&table),
-                            json_escape(&i.name),
-                            json_escape(&engine.index_comment(&full, &i.name).unwrap_or_default()),
-                            json_escape(&i.index_type),
-                            json_escape(&i.column),
-                            json_escape(&column_id_of(engine, &full, &i.column)),
-                            other,
-                            store_dir,
-                            seg_count
-                        ),
-                    )
-                }
-                None => err_response(3023, &format!("index '{index}' does not exist")),
-            }
+        _ => err_response(3022, &format!("table '{table}' does not exist")),
+    }
+});
+
+route_table_fn!(async fn route_tables_meta, engine, db, table, doc, {
+    let stmt = match explain_statement_from_doc(doc, &db, &table) {
+        Ok(stmt) => stmt,
+        Err(e) => return e,
+    };
+    match run_ast(engine, stmt, "").await {
+        Ok(results) => render_explain_rows(results),
+        Err(e) => e,
+    }
+});
+
+fn explain_statement_from_doc(
+    doc: &Json,
+    db: &str,
+    table: &str,
+) -> std::result::Result<Statement, (u16, String)> {
+    let explain = match doc.get("explain_type").and_then(Json::as_str) {
+        Some(t) => t.to_ascii_uppercase(),
+        None => "PHYSICAL".into(),
+    };
+    let output: Vec<String> = doc
+        .get("output")
+        .and_then(Json::as_arr)
+        .map(|a| {
+            a.iter()
+                .filter_map(Json::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["*".into()]);
+    let mut inner_body = match doc {
+        Json::Obj(entries) => entries.clone(),
+        _ => Vec::new(),
+    };
+    inner_body.retain(|(k, _)| k != "output" && k != "explain_type");
+    inner_body.push((
+        "output".into(),
+        Json::Arr(output.into_iter().map(Json::Str).collect()),
+    ));
+    let inner = docs_select(&Json::Obj(inner_body), db, table)?;
+    let kind = match explain.as_str() {
+        "LOGICAL" | "OPT" | "UNOPT" => parser::ExplainKind::Logical,
+        _ => parser::ExplainKind::Physical,
+    };
+    Ok(Statement::Explain {
+        kind,
+        inner: Box::new(inner),
+    })
+}
+
+fn render_explain_rows(results: Vec<QueryResult>) -> (u16, String) {
+    let (cols, rows) = rows_of(results);
+    let mut out: Vec<String> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(explain_row_json(&cols, row));
+    }
+    (
+        200,
+        format!(
+            "{{\"error_code\":0,\"error_msg\":\"OK\",\"output\":[{}]}}",
+            out.join(",")
+        ),
+    )
+}
+
+fn explain_row_json(cols: &[String], row: &[String]) -> String {
+    let mut entry = String::new();
+    for (i, v) in row.iter().enumerate() {
+        let name = cols.get(i).cloned().unwrap_or_else(|| "explain".into());
+        if i > 0 {
+            entry.push(',');
         }
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        entry.push_str(&format!(
+            "{{\"{}\":\"{}\"}}",
+            json_escape(&name),
+            json_escape(v)
+        ));
+    }
+    entry
+}
+
+route_table_fn!(async fn route_tables_import, engine, db, table, doc, {
+    let path_text = doc
+        .get("file_path")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    let file_type = doc
+        .get("file_type")
+        .and_then(Json::as_str)
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    let format = match file_type.as_str() {
+        "csv" | "json" | "jsonl" | "fvecs" => file_type.to_ascii_uppercase(),
+        _ => return err_response(3032, &format!("Not supported file type {file_type}")),
+    };
+    let delim = doc.get("delimiter").and_then(Json::as_str).unwrap_or(",");
+    if format == "CSV" && delim.chars().count() != 1 {
+        return err_response(3032, &format!("Not supported delimiter: {delim}"));
+    }
+    let header = json_header_option(doc);
+    let stmt = Statement::Copy {
+        table: format!("{db}.{table}"),
+        from: true,
+        path: path_text,
+        opts: vec![
+            ("DELIMITER".into(), delim.to_string()),
+            ("FORMAT".into(), format.clone()),
+            ("HEADER".into(), header.to_string()),
+        ],
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+fn json_header_option(doc: &Json) -> bool {
+    doc.get("header")
+        .and_then(|v| match v {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+route_table_fn!(async fn route_tables_export, engine, db, table, doc, {
+    let opts = match parse_table_export_doc(doc) {
+        Ok(opts) => opts,
+        Err(e) => return e,
+    };
+    match run_table_export(engine, &format!("{db}.{table}"), &opts).await {
+        Ok(()) => (200, ok_json()),
+        Err(e) => e,
+    }
+});
+
+struct TableExportDoc {
+    file: String,
+    format: String,
+    delim: String,
+    header: bool,
+    offset: i64,
+    columns: Vec<String>,
+    total: Option<i64>,
+    part: Option<i64>,
+}
+
+fn parse_table_export_doc(doc: &Json) -> std::result::Result<TableExportDoc, (u16, String)> {
+    let file = doc
+        .get("file_path")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    let format = doc
+        .get("file_type")
+        .and_then(Json::as_str)
+        .unwrap_or("csv")
+        .to_ascii_uppercase();
+    let delim = doc
+        .get("delimiter")
+        .and_then(Json::as_str)
+        .unwrap_or(",")
+        .to_string();
+    let header = json_header_option(doc);
+    let num = |key: &str| -> i64 { doc.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i64 };
+    let offset = num("offset");
+    let columns: Vec<String> = doc
+        .get("columns")
+        .and_then(Json::as_arr)
+        .map(|list| {
+            list.iter()
+                .filter_map(Json::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = (num("limit") > 0).then(|| num("limit"));
+    let part = (num("row_limit") > 0).then(|| num("row_limit"));
+    Ok(TableExportDoc {
+        file,
+        format,
+        delim,
+        header,
+        offset,
+        columns,
+        total,
+        part,
+    })
+}
+
+async fn run_table_export(
+    engine: &Arc<Engine>,
+    table: &str,
+    opts: &TableExportDoc,
+) -> std::result::Result<(), (u16, String)> {
+    let mut written = 0i64;
+    let mut index = 0i64;
+    loop {
+        let remaining = opts.total.map(|t| t - written);
+        if remaining.is_some_and(|r| r <= 0) {
+            break;
+        }
+        let take = crate::export_part_rows(opts.part, remaining);
+        let stmt = Statement::Copy {
+            table: table.to_string(),
+            from: false,
+            path: crate::export_part_path(&opts.file, index),
+            opts: table_export_opts(opts, written, take),
+        };
+        let n = match run_ast(engine, stmt, "").await {
+            Ok(results) => crate::export_written_rows(results),
+            Err(e) => return Err(e),
+        };
+        written += n;
+        if n == 0 || opts.part.is_none() {
+            break;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn table_export_opts(opts: &TableExportDoc, written: i64, take: i64) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("DELIMITER".into(), opts.delim.clone()),
+        ("FORMAT".into(), opts.format.clone()),
+        ("HEADER".into(), opts.header.to_string()),
+        ("OFFSET".into(), (opts.offset + written).to_string()),
+    ];
+    if take > 0 {
+        out.push(("LIMIT".into(), take.to_string()));
+    }
+    if !opts.columns.is_empty() {
+        out.push(("COLUMNS".into(), opts.columns.join(",")));
+    }
+    out
+}
+
+route_table_fn!(async fn route_tables_rename, engine, db, table, doc, {
+    let new_name = doc
+        .get("new_table_name")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let new_name = match crate::rename_target(new_name) {
+        Ok(n) => n,
+        Err(e) => return err_response(3013, &e),
+    };
+    let stmt = Statement::RenameTable {
+        table: format!("{db}.{table}"),
+        new_name,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+route_table_fn!(async fn route_tables_compact, engine, db, table, {
+    match engine.compact_table(&format!("{db}.{table}")).await {
+        Ok(()) => (200, ok_json()),
+        Err(e) => engine_err(&e),
+    }
+});
+
+// A
+
+route_collection!(route_columns, engine, _peer, method, parts, doc, {
+    match (method, parts) {
+        ("POST", ["databases", db, "tables", table, "columns"]) => {
+            route_add_columns(engine, db, table, doc).await
+        }
+        ("DELETE", ["databases", db, "tables", table, "columns"]) => {
+            route_drop_columns(engine, db, table, doc).await
+        }
+        ("GET", ["databases", db, "tables", table, "columns"]) => {
+            route_list_columns(engine, db, table).await
+        }
+        _ => not_found(),
+    }
+});
+
+route_table_fn!(async fn route_add_columns, engine, db, table, doc, {
+    let cols = match parse_alter_columns(doc) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let stmt = Statement::AlterTableAdd {
+        table: format!("{db}.{table}"),
+        columns: cols,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+fn parse_alter_columns(doc: &Json) -> std::result::Result<Vec<parser::ColumnDef>, (u16, String)> {
+    let fields = match doc.get("fields").and_then(Json::as_arr) {
+        Some(f) if !f.is_empty() => f,
+        _ => return Err(err_response(3013, "syntax: no column definition")),
+    };
+    let mut cols = Vec::new();
+    for f in fields {
+        cols.push(parse_alter_column(f)?);
+    }
+    Ok(cols)
+}
+
+fn parse_alter_column(f: &Json) -> std::result::Result<parser::ColumnDef, (u16, String)> {
+    let name = f.get("name").and_then(Json::as_str).unwrap_or("");
+    let ty = f.get("type").and_then(Json::as_str).unwrap_or("varchar");
+    if safe_ident(name).is_none() {
+        return Err(err_response(3013, "syntax: invalid column name"));
+    }
+    if let Some((code, msg)) = column_type_error(ty) {
+        return Err(err_response(code, &msg));
+    }
+    let not_null = column_not_null_alter(f);
+    // A declared default must be applied to the rows already stored.
+    column_def(name, ty, None, f.get("default"), not_null)
+}
+
+fn column_not_null_alter(f: &Json) -> bool {
+    f.get("constraints")
+        .and_then(Json::as_arr)
+        .map(|cs| {
+            cs.iter().any(|c| {
+                c.as_str()
+                    .map(|s| s.eq_ignore_ascii_case("not null") || s == "not_null")
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+route_table_fn!(async fn route_drop_columns, engine, db, table, doc, {
+    let names: Vec<&str> = doc
+        .get("column_names")
+        .and_then(Json::as_arr)
+        .map(|a| a.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    for n in names {
+        if safe_ident(n).is_none() {
+            return err_response(3003, "invalid column name");
+        }
+        let stmt = Statement::AlterTableDropColumn {
+            table: format!("{db}.{table}"),
+            column: n.to_ascii_lowercase(),
+        };
+        if let Err(e) = run_ast(engine, stmt, "").await {
+            return e;
+        }
+    }
+    (200, ok_json())
+});
+
+route_table_fn!(async fn route_list_columns, engine, db, table, {
+    let stmt = Statement::ShowTableColumns {
+        table: format!("{db}.{table}"),
+    };
+    match run_ast(engine, stmt, "").await {
+        Ok(results) => {
+            let (_, rows) = rows_of(results);
+            let cols = rows
+                .iter()
+                .map(|r| column_row_json(r))
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                200,
+                format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"columns\":[{cols}]}}"),
+            )
+        }
+        Err(e) => e,
+    }
+});
+
+fn column_row_json(r: &[String]) -> String {
+    let name = r.first().map(String::as_str).unwrap_or("");
+    let ty = r.get(1).map(String::as_str).unwrap_or("");
+    let default = match r.get(2).map(String::as_str).unwrap_or("") {
+        "" | "null" | "(empty)" => "null".to_string(),
+        d => format!("\"{}\"", json_escape(d)),
+    };
+    // SHOW renders an absent comment as "(empty)"; the SDK expects an empty string.
+    let comment = match r.get(3).map(String::as_str).unwrap_or("") {
+        "" | "(empty)" => "\"\"".to_string(),
+        c => format!("\"{}\"", json_escape(c)),
+    };
+    format!(
+        "{{\"name\":\"{}\",\"type\":\"{}\",\"column_name\":\"{}\",\"column_type\":\"{}\",\"default\":{},\"comment\":{},\"constraints\":[]}}",
+        json_escape(name),
+        json_escape(ty),
+        json_escape(name),
+        json_escape(ty),
+        default,
+        comment
+    )
+}
+
+// A
+
+route_collection!(route_indexes, engine, _peer, method, parts, doc, {
+    match (method, parts) {
+        ("POST", ["databases", db, "tables", table, "indexes", index]) => {
+            route_create_index(engine, db, table, index, doc).await
+        }
+        ("PUT", ["databases", db, "tables", table, "indexes", index]) => {
+            route_alter_index(engine, db, table, index)
+        }
+        ("DELETE", ["databases", db, "tables", table, "indexes", index]) => {
+            route_drop_index(engine, db, table, index, doc).await
+        }
+        ("PUT", ["databases", db, "tables", table, "indexes", index, "dump"]) => {
+            route_dump_index(engine, db, table, index).await
+        }
+        ("GET", ["databases", db, "tables", table, "indexes"]) => {
+            route_list_indexes(engine, db, table)
+        }
+        ("GET", ["databases", db, "tables", table, "indexes", index]) => {
+            route_show_index(engine, db, table, index)
+        }
+        _ => not_found(),
+    }
+});
+
+route_table_index_doc!(route_create_index, engine, db, table, index, doc, {
+    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+        return (404, String::new());
+    };
+    // Identifiers are case-insensitive; the catalog keeps lower case.
+    let index = index.to_ascii_lowercase();
+    let full = format!("{db}.{table}");
+    let (ignore, _) = match create_option_sql(doc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let comment = doc.get("comment").and_then(Json::as_str).unwrap_or("");
+    let column = index_route_target(doc);
+    let info = doc.get("index").cloned().unwrap_or(Json::Null);
+    let kind = index_route_kind(&info);
+    let raw = index_route_params(&info);
+    let column = match crate::index_target(column) {
+        Ok(c) => c,
+        Err(e) => return err_response(3013, &e),
+    };
+    let stmt = Statement::CreateIndex {
+        name: index.clone(),
+        table: full.clone(),
+        column,
+        index_type: kind.to_string(),
+        opts: crate::index_params(&raw),
+        if_not_exists: ignore,
+    };
+    match run_ast(engine, stmt, "").await {
+        Ok(_) => {
+            // `SHOW INDEX` reports this back, as in the reference.
+            engine.set_index_comment(&full, &index, comment);
+            (200, ok_json())
+        }
+        Err(e) => e,
+    }
+});
+
+fn index_route_target(doc: &Json) -> &str {
+    doc.get("fields")
+        .and_then(Json::as_arr)
+        .and_then(|a| a.first())
+        .and_then(Json::as_str)
+        .or_else(|| doc.get("column_name").and_then(Json::as_str))
+        .unwrap_or("")
+}
+
+fn index_route_kind(info: &Json) -> &str {
+    let raw = info.get("type").and_then(Json::as_str).unwrap_or("");
+    if raw.eq_ignore_ascii_case("SECONDARYFUNCTIONAL") {
+        "SECONDARY"
+    } else {
+        raw
     }
 }
 
-/// A
-#[allow(clippy::too_many_arguments)]
-async fn route_docs(
+fn index_route_params(info: &Json) -> Vec<(String, String)> {
+    let mut raw = Vec::new();
+    let Some(map) = info.as_obj() else {
+        return raw;
+    };
+    for (k, v) in map {
+        if k.eq_ignore_ascii_case("type") {
+            continue;
+        }
+        // The reference lower-cases parameter names and values at the API boundary.
+        let value = v
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| render_json(v))
+            .to_lowercase();
+        raw.push((k.to_ascii_uppercase(), value));
+    }
+    raw
+}
+
+route_table_index_sync!(route_alter_index, engine, db, table, index, {
+    let Some((_db, table, index)) = table_index_parts(db, table, index) else {
+        return (404, String::new());
+    };
+    let full = format!("{db}.{table}");
+    let exists = engine
+        .catalog()
+        .index_by_name(&full, &index)
+        .map(|i| i.is_some())
+        .unwrap_or(false);
+    if !exists {
+        return err_response(3023, &format!("index '{index}' does not exist"));
+    }
+    (200, ok_json())
+});
+
+route_table_index_doc!(route_drop_index, engine, db, table, index, doc, {
+    let Some((db, table, index)) = table_index_parts(db, table, index) else {
+        return (404, String::new());
+    };
+    let drop_ignore = match drop_option_sql(doc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let stmt = Statement::DropIndex {
+        name: index.clone(),
+        table: Some(format!("{db}.{table}")),
+        if_exists: drop_ignore,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+async fn route_dump_index(
     engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
+    db: &str,
+    table: &str,
+    index: &str,
 ) -> (u16, String) {
-    match (method, parts) {
-        // ---- docs: insert / delete / update / search ----
-        ("POST", ["databases", db, "tables", table, "docs"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let rows = match &doc {
-                Json::Arr(rs) => rs.clone(),
-                Json::Obj(_) => vec![doc.clone()],
-                _ => Vec::new(),
-            };
-            if rows.is_empty() {
-                return err_response(3013, "insert without values");
-            }
-            // The reference rejects one INSERT batch above a block's worth of
-            // rows (the Thrift handler reports the same text).
-            if rows.len() > 8192 {
-                return err_response(3014, "Insert batch row limit shouldn't more than 8193");
-            }
-            let meta = match engine.catalog().get_table_by_name(&full) {
-                Ok(Some(meta)) => meta,
-                Ok(None) => {
-                    return err_response(3022, &format!("table '{full}' does not exist"));
-                }
-                Err(e) => return engine_err(&e),
-            };
-            let ty_of = |name: &str| -> String {
-                meta.columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(name))
-                    .and_then(|i| meta.types.get(i))
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let mut prepared: Vec<(Vec<String>, Vec<Literal>)> = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let Some(fields) = row.as_obj() else {
-                    return err_response(3013, "insert row must be an object");
-                };
-                // An empty row object is a syntax error in the reference, not a
-                // no-op: the SDK's `insert([{}])` must raise (3013).
-                if fields.is_empty() {
-                    return err_response(3013, "insert row must not be empty");
-                }
-                // Column names are case-insensitive. The SQL path got the
-                // canonical spelling from the lexer/lowercasing the parser
-                // applied; here the key is the client's, so lower-case it —
-                // `InsertHandler` does the same (`http_server_impl.cpp:950`) and
-                // reports a repeat that only appears after folding
-                // (`{"c1":1,"C1":2}`) as a duplicate column.
-                let mut seen = std::collections::HashSet::with_capacity(fields.len());
-                let mut cols: Vec<String> = Vec::with_capacity(fields.len());
-                let mut vals: Vec<Literal> = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    let key = k.to_ascii_lowercase();
-                    if !seen.insert(key.clone()) {
-                        return err_response(3068, &format!("Duplicated column name: {key}"));
-                    }
-                    vals.push(match insert_literal(v, &ty_of(&key)) {
-                        Ok(l) => l,
-                        Err(e) => return e,
-                    });
-                    cols.push(key);
-                }
-                prepared.push((cols, vals));
-            }
-            // One statement for the whole request (`InsertHandler` runs one
-            // `QueryStatement`), so the batch spends one transaction id. The
-            // scope has to wrap the awaited inserts: they suspend on the WAL
-            // and the allocator and resume on another worker, where a thread
-            // local would no longer hold the id.
-            let engine_ref = engine.clone();
-            let full_ref = full.clone();
-            let (n, failed) = executor::Engine::with_pending_txn(async move {
-                engine_ref.begin_statement();
-                // Rows that share a column list go in one call: the executor
-                // takes one column list per batch, and the Thrift `Insert` RPC
-                // groups the same way.
-                let mut n = 0i64;
-                let mut i = 0usize;
-                let mut failed = None;
-                while i < prepared.len() && failed.is_none() {
-                    let cols = prepared[i].0.clone();
-                    let mut batch: Vec<Vec<Literal>> = Vec::new();
-                    while i < prepared.len() && prepared[i].0 == cols {
-                        batch.push(std::mem::take(&mut prepared[i].1));
-                        i += 1;
-                    }
-                    match engine_ref
-                        .insert_literals_retrying(&full_ref, Some(&cols), batch)
-                        .await
-                    {
-                        Ok(QueryResult::Inserted { count }) => n += count as i64,
-                        Ok(_) => {}
-                        Err(e) => {
-                            failed = Some(engine_err(
-                                &e.with_write_progress(n as usize, prepared.len()),
-                            ));
-                        }
-                    }
-                }
-                engine_ref.end_statement();
-                (n, failed)
-            })
-            .await;
-            if let Some(e) = failed {
-                return e;
-            }
-            (
-                200,
-                format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"inserted_rows\":{n}}}"),
+    let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index)) else {
+        return (404, String::new());
+    };
+    let full = format!("{db}.{table}");
+    match engine.dump_index_transaction(&full, &index).await {
+        Ok(()) => (200, ok_json()),
+        Err(e) => engine_err(&e),
+    }
+}
+
+route_table_fn!(fn route_list_indexes, engine, db, table, {
+    let full = format!("{db}.{table}");
+    let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
+    let names: Vec<String> = metas.iter().map(|i| i.name.clone()).collect();
+    let list = join_json_strings(&names);
+    // The reference fills `index_name`, `index_type` and `index_column_names`.
+    let objs = metas
+        .iter()
+        .map(|i| {
+            format!(
+                "{{\"index_name\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\"}}",
+                json_escape(&i.name),
+                json_escape(&i.index_type),
+                json_escape(&i.column)
             )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    (
+        200,
+        format!(
+            "{{\"error_code\":0,\"error_msg\":\"OK\",\"indexes\":[{objs}],\"index_names\":[{list}]}}"
+        ),
+    )
+});
+
+route_table_index_sync!(route_show_index, engine, db, table, index, {
+    let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+        return (404, String::new());
+    };
+    let full = format!("{db}.{table}");
+    let found = engine
+        .catalog()
+        .indexes_of_table(&full)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|i| i.name.eq_ignore_ascii_case(index));
+    match found {
+        Some(i) => (200, index_info_json(engine, &full, &db, &table, &i)),
+        None => err_response(3023, &format!("index '{index}' does not exist")),
+    }
+});
+
+fn index_info_json(
+    engine: &Arc<Engine>,
+    full: &str,
+    db: &str,
+    table: &str,
+    i: &catalog::IndexMeta,
+) -> String {
+    let info = engine.show_index_info(full, &i.name);
+    let (other, store_dir, seg_count) = match &info {
+        Some(info) => (
+            json_escape(&info.other_parameters),
+            json_escape(&info.store_dir),
+            info.segment_index_count.to_string(),
+        ),
+        None => (String::new(), String::new(), String::new()),
+    };
+    format!(
+        "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\",\"table_name\":\"{}\",\"index_name\":\"{}\",\"index_comment\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\",\"index_column_ids\":\"{}\",\"index_function_info\":\"\",\"other_parameters\":\"{}\",\"store_dir\":\"{}\",\"segment_index_count\":\"{}\"}}",
+        json_escape(db),
+        json_escape(table),
+        json_escape(&i.name),
+        json_escape(&engine.index_comment(full, &i.name).unwrap_or_default()),
+        json_escape(&i.index_type),
+        json_escape(&i.column),
+        json_escape(&column_id_of(engine, full, &i.column)),
+        other,
+        store_dir,
+        seg_count
+    )
+}
+
+// A
+
+route_collection!(route_docs, engine, _peer, method, parts, doc, {
+    match (method, parts) {
+        ("POST", ["databases", db, "tables", table, "docs"]) => {
+            route_docs_insert(engine, db, table, doc).await
         }
         ("DELETE", ["databases", db, "tables", table, "docs"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
-            let where_pred = match parse_filter(filter) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let stmt = Statement::Delete {
-                table: format!("{db}.{table}"),
-                where_pred,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(results) => (
-                    200,
-                    format!(
-                        "{{\"error_code\":0,\"error_msg\":\"OK\",\"deleted_rows\":{}}}",
-                        count_of(results)
-                    ),
-                ),
-                Err(e) => e,
-            }
+            route_docs_delete(engine, db, table, doc).await
         }
         ("PUT", ["databases", db, "tables", table, "docs"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
-            let Some(update) = doc.get("update").and_then(Json::as_obj) else {
-                return err_response(3013, "update needs values");
-            };
-            // An empty `SET` list was a syntax error in the text path, and the
-            // executor's Update arm would otherwise delete and re-insert every
-            // matching row, giving them new row ids for no change.
-            if update.is_empty() {
-                return err_response(3013, "update needs values");
-            }
-            let full = format!("{db}.{table}");
-            let types = column_types(engine, &full);
-            let mut assignments = Vec::with_capacity(update.len());
-            for (k, v) in update {
-                let ty = types
-                    .iter()
-                    .find(|(c, _)| c.eq_ignore_ascii_case(k))
-                    .map(|(_, t)| t.clone())
-                    .unwrap_or_default();
-                let lit = match insert_literal(v, &ty) {
-                    Ok(l) => l,
-                    Err(e) => return e,
-                };
-                assignments.push((k.to_ascii_lowercase(), ExprAst::Literal(lit)));
-            }
-            let where_pred = match parse_filter(filter) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let stmt = Statement::Update {
-                table: full,
-                assignments,
-                where_pred,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
+            route_docs_update(engine, db, table, doc).await
         }
         ("GET", ["databases", db, "tables", table, "docs"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let types = column_types(engine, &full);
-            let stmt = match docs_select(doc, &db, &table) {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            let selected = stmt.clone();
-            match run_ast(engine, stmt, "").await {
-                Ok(results) => {
-                    let (cols, rows) = rows_of(results);
-                    let out_types: Vec<String> = cols
-                        .iter()
-                        .map(|c| {
-                            types
-                                .iter()
-                                .find(|(n, _)| n.eq_ignore_ascii_case(c))
-                                .map(|(_, t)| t.clone())
-                                .unwrap_or_else(|| expr_result_type(c))
-                        })
-                        .collect();
-                    let mut extra = String::new();
-                    if let Some(opt) = doc.get("option") {
-                        if opt
-                            .get("total_hits_count")
-                            .and_then(|v| match v {
-                                Json::Bool(b) => Some(*b),
-                                _ => None,
-                            })
-                            .unwrap_or(false)
-                        {
-                            // Count the rows the query would return without
-                            // LIMIT/OFFSET/ORDER BY: the same statement with the
-                            // projection replaced by `count(*)` and the tail
-                            // dropped. It is rebuilt from the AST rather than by
-                            // editing SQL text, so nothing the request carried
-                            // reaches the parser twice.
-                            let mut counting = selected.clone();
-                            if let Statement::Select {
-                                items,
-                                aliases,
-                                order_by,
-                                limit,
-                                offset,
-                                limit_expr,
-                                offset_expr,
-                                ..
-                            } = &mut counting
-                            {
-                                // `count(*)` parses to an aggregate with **no**
-                                // arguments (the star is a flag, not an arg).
-                                *items = vec![SelectItem::Aggregate(parser::SelectAgg {
-                                    func: parser::AggFunc::Count,
-                                    args: Vec::new(),
-                                    arg_exprs: Vec::new(),
-                                    distinct: false,
-                                })];
-                                *aliases = vec![Some("n".into())];
-                                order_by.clear();
-                                *limit = None;
-                                *offset = None;
-                                *limit_expr = None;
-                                *offset_expr = None;
-                            }
-                            let total = match run_ast(engine, counting, "").await {
-                                Ok(rs) => {
-                                    let (_, rows) = rows_of(rs);
-                                    rows.first()
-                                        .and_then(|r| r.first())
-                                        .and_then(|v| v.parse::<i64>().ok())
-                                        .unwrap_or(0)
-                                }
-                                Err(_) => 0,
-                            };
-                            extra = format!(",\"total_hits_count\":{total}");
-                        }
-                    }
-                    (
-                        200,
-                        format!(
-                            "{{\"error_code\":0,\"error_msg\":\"OK\",\"output\":{}{extra}}}",
-                            output_json(&cols, &out_types, &rows)
-                        ),
-                    )
+            route_docs_search(engine, db, table, doc).await
+        }
+        _ => not_found(),
+    }
+});
+
+route_table_fn!(async fn route_docs_insert, engine, db, table, doc, {
+    let full = format!("{db}.{table}");
+    let rows = docs_insert_rows(doc);
+    if rows.is_empty() {
+        return err_response(3013, "insert without values");
+    }
+    // The reference rejects one INSERT batch above a block's worth of rows.
+    if rows.len() > 8192 {
+        return err_response(3014, "Insert batch row limit shouldn't more than 8193");
+    }
+    let meta = match engine.catalog().get_table_by_name(&full) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return err_response(3022, &format!("table '{full}' does not exist")),
+        Err(e) => return engine_err(&e),
+    };
+    let prepared = match prepare_docs_insert(&meta, &rows) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match execute_docs_insert(engine, &full, prepared).await {
+        Ok(n) => (
+            200,
+            format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"inserted_rows\":{n}}}"),
+        ),
+        Err(e) => e,
+    }
+});
+
+fn docs_insert_rows(doc: &Json) -> Vec<Json> {
+    match doc {
+        Json::Arr(rs) => rs.clone(),
+        Json::Obj(_) => vec![doc.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn meta_column_type(meta: &catalog::TableMeta, name: &str) -> String {
+    meta.columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(name))
+        .and_then(|i| meta.types.get(i))
+        .cloned()
+        .unwrap_or_default()
+}
+
+type DocsInsertRows = Vec<(Vec<String>, Vec<Literal>)>;
+
+fn prepare_docs_insert(
+    meta: &catalog::TableMeta,
+    rows: &[Json],
+) -> std::result::Result<DocsInsertRows, (u16, String)> {
+    let mut prepared = Vec::with_capacity(rows.len());
+    for row in rows {
+        prepared.push(prepare_docs_insert_row(meta, row)?);
+    }
+    Ok(prepared)
+}
+
+fn prepare_docs_insert_row(
+    meta: &catalog::TableMeta,
+    row: &Json,
+) -> std::result::Result<(Vec<String>, Vec<Literal>), (u16, String)> {
+    let Some(fields) = row.as_obj() else {
+        return Err(err_response(3013, "insert row must be an object"));
+    };
+    // An empty row object is a syntax error in the reference, not a no-op.
+    if fields.is_empty() {
+        return Err(err_response(3013, "insert row must not be empty"));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(fields.len());
+    let mut cols = Vec::with_capacity(fields.len());
+    let mut vals = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        let key = k.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(err_response(
+                3068,
+                &format!("Duplicated column name: {key}"),
+            ));
+        }
+        vals.push(insert_literal(v, &meta_column_type(meta, &key))?);
+        cols.push(key);
+    }
+    Ok((cols, vals))
+}
+
+async fn execute_docs_insert(
+    engine: &Arc<Engine>,
+    full: &str,
+    mut prepared: Vec<(Vec<String>, Vec<Literal>)>,
+) -> std::result::Result<i64, (u16, String)> {
+    // One statement for the whole request (`InsertHandler` runs one
+    // `QueryStatement`), so the batch spends one transaction id. The
+    // scope has to wrap the awaited inserts.
+    let engine_ref = engine.clone();
+    let full_ref = full.to_string();
+    let (n, failed) = executor::Engine::with_pending_txn(async move {
+        engine_ref.begin_statement();
+        let mut n = 0i64;
+        let mut i = 0usize;
+        let mut failed = None;
+        while i < prepared.len() && failed.is_none() {
+            let cols = prepared[i].0.clone();
+            let mut batch: Vec<Vec<Literal>> = Vec::new();
+            while i < prepared.len() && prepared[i].0 == cols {
+                batch.push(std::mem::take(&mut prepared[i].1));
+                i += 1;
+            }
+            match engine_ref
+                .insert_literals_retrying(&full_ref, Some(&cols), batch)
+                .await
+            {
+                Ok(QueryResult::Inserted { count }) => n += count as i64,
+                Ok(_) => {}
+                Err(e) => {
+                    failed = Some(engine_err(
+                        &e.with_write_progress(n as usize, prepared.len()),
+                    ));
                 }
-                Err(e) => e,
             }
         }
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        engine_ref.end_statement();
+        (n, failed)
+    })
+    .await;
+    if let Some(e) = failed {
+        return Err(e);
     }
+    Ok(n)
+}
+
+route_table_fn!(async fn route_docs_delete, engine, db, table, doc, {
+    let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
+    let where_pred = match parse_filter(filter) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let stmt = Statement::Delete {
+        table: format!("{db}.{table}"),
+        where_pred,
+    };
+    match run_ast(engine, stmt, "").await {
+        Ok(results) => (
+            200,
+            format!(
+                "{{\"error_code\":0,\"error_msg\":\"OK\",\"deleted_rows\":{}}}",
+                count_of(results)
+            ),
+        ),
+        Err(e) => e,
+    }
+});
+
+route_table_fn!(async fn route_docs_update, engine, db, table, doc, {
+    let filter = doc.get("filter").and_then(Json::as_str).unwrap_or("");
+    let Some(update) = doc.get("update").and_then(Json::as_obj) else {
+        return err_response(3013, "update needs values");
+    };
+    // An empty `SET` list was a syntax error in the text path.
+    if update.is_empty() {
+        return err_response(3013, "update needs values");
+    }
+    let full = format!("{db}.{table}");
+    let types = column_types(engine, &full);
+    let assignments = match docs_update_assignments(update, &types) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let where_pred = match parse_filter(filter) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let stmt = Statement::Update {
+        table: full,
+        assignments,
+        where_pred,
+    };
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+});
+
+fn docs_update_assignments(
+    update: &[(String, Json)],
+    types: &[(String, String)],
+) -> std::result::Result<Vec<(String, ExprAst)>, (u16, String)> {
+    let mut assignments = Vec::with_capacity(update.len());
+    for (k, v) in update {
+        let ty = types
+            .iter()
+            .find(|(c, _)| c.eq_ignore_ascii_case(k))
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
+        let lit = insert_literal(v, &ty)?;
+        assignments.push((k.to_ascii_lowercase(), ExprAst::Literal(lit)));
+    }
+    Ok(assignments)
+}
+
+route_table_fn!(async fn route_docs_search, engine, db, table, doc, {
+    let full = format!("{db}.{table}");
+    let types = column_types(engine, &full);
+    let stmt = match docs_select(doc, &db, &table) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let selected = stmt.clone();
+    match run_ast(engine, stmt, "").await {
+        Ok(results) => {
+            let (cols, rows) = rows_of(results);
+            let out_types = docs_output_types(&types, &cols);
+            let extra = match docs_total_hits_extra(engine, doc, &selected).await {
+                Some(total) => format!(",\"total_hits_count\":{total}"),
+                None => String::new(),
+            };
+            (
+                200,
+                format!(
+                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"output\":{}{extra}}}",
+                    output_json(&cols, &out_types, &rows)
+                ),
+            )
+        }
+        Err(e) => e,
+    }
+});
+
+fn docs_output_types(types: &[(String, String)], cols: &[String]) -> Vec<String> {
+    cols.iter()
+        .map(|c| {
+            types
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(c))
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| expr_result_type(c))
+        })
+        .collect()
+}
+
+fn total_hits_requested(doc: &Json) -> bool {
+    doc.get("option")
+        .and_then(|opt| opt.get("total_hits_count"))
+        .and_then(|v| match v {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+async fn docs_total_hits_extra(
+    engine: &Arc<Engine>,
+    doc: &Json,
+    selected: &Statement,
+) -> Option<i64> {
+    if !total_hits_requested(doc) {
+        return None;
+    }
+    // Count the rows the query would return without LIMIT/OFFSET/ORDER BY.
+    let counting = counting_statement(selected);
+    let total = match run_ast(engine, counting, "").await {
+        Ok(rs) => {
+            let (_, rows) = rows_of(rs);
+            rows.first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0)
+        }
+        Err(_) => 0,
+    };
+    Some(total)
+}
+
+fn counting_statement(selected: &Statement) -> Statement {
+    let mut counting = selected.clone();
+    if let Statement::Select {
+        items,
+        aliases,
+        order_by,
+        limit,
+        offset,
+        limit_expr,
+        offset_expr,
+        ..
+    } = &mut counting
+    {
+        // `count(*)` parses to an aggregate with no arguments.
+        *items = vec![SelectItem::Aggregate(parser::SelectAgg {
+            func: parser::AggFunc::Count,
+            args: Vec::new(),
+            arg_exprs: Vec::new(),
+            distinct: false,
+        })];
+        *aliases = vec![Some("n".into())];
+        order_by.clear();
+        *limit = None;
+        *offset = None;
+        *limit_expr = None;
+        *offset_expr = None;
+    }
+    counting
+}
+
+fn json_rows(rows: &[Vec<String>], columns: &[&str]) -> String {
+    rows.iter()
+        .map(|row| {
+            let fields: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("\"{}\":\"{}\"", json_escape(columns[i]), json_escape(v)))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A
@@ -3052,24 +3315,7 @@ async fn route_segments(
             let rows =
                 crate::show_segments_rows(std::sync::Arc::clone(engine), format!("{db}.{table}"))
                     .await;
-            let items = rows
-                .iter()
-                .map(|row| {
-                    let fields: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            format!(
-                                "\"{}\":\"{}\"",
-                                json_escape(SHOW_SEGMENTS_COLUMNS[i]),
-                                json_escape(v)
-                            )
-                        })
-                        .collect();
-                    format!("{{{}}}", fields.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let items = json_rows(&rows, &SHOW_SEGMENTS_COLUMNS);
             (
                 200,
                 format!(
@@ -3093,24 +3339,7 @@ async fn route_segments(
                 segment,
             )
             .await;
-            let items = rows
-                .iter()
-                .map(|row| {
-                    let fields: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            format!(
-                                "\"{}\":\"{}\"",
-                                json_escape(SHOW_BLOCKS_COLUMNS[i]),
-                                json_escape(v)
-                            )
-                        })
-                        .collect();
-                    format!("{{{}}}", fields.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let items = json_rows(&rows, &SHOW_BLOCKS_COLUMNS);
             (
                 200,
                 format!(
@@ -3123,13 +3352,7 @@ async fn route_segments(
     }
 }
 
-async fn route_configs(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_configs, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("GET", ["configs"]) => (200, configs_json(engine)),
         ("GET", ["configs", name]) => match engine.config_get(name) {
@@ -3177,15 +3400,9 @@ async fn route_configs(
         // `{"error_code":0,"<name>":"<value>",…}` — not a list.
         _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
-}
+});
 
-async fn route_variables(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_variables, engine, _peer, method, parts, doc, {
     match (method, parts) {
         ("GET", ["variables", scope]) if variables_scope(scope).is_some() => {
             let scope = variables_scope(scope).expect("checked above");
@@ -3248,227 +3465,265 @@ async fn route_variables(
         //      `Create*SnapshotHandler`, http_server_impl.cpp:3491-3860) ----
         _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
-}
+});
 
-async fn route_snapshots(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    doc: &Json,
-) -> (u16, String) {
+route_collection!(route_snapshots, engine, _peer, method, parts, doc, {
     match (method, parts) {
-        ("GET", ["snapshots"]) => match engine.snapshot_names() {
-            Ok(names) => {
-                let items = names
-                    .iter()
-                    .map(|n| format!("{{\"name\":\"{}\"}}", json_escape(n)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                (
-                    200,
-                    format!("{{\"error_code\":0,\"error_msg\":\"\",\"snapshots\":[{items}]}}"),
-                )
-            }
-            Err(e) => engine_err(&e),
-        },
-        ("GET", ["snapshots", name]) => match engine.snapshot_names() {
-            Ok(names) if names.iter().any(|n| n == name) => (
-                200,
-                format!(
-                    "{{\"error_code\":0,\"error_msg\":\"\",\"snapshot\":{{\"name\":\"{}\"}}}}",
-                    json_escape(name)
-                ),
-            ),
-            Ok(_) => err_response(3037, &format!("snapshot '{name}' does not exist")),
-            Err(e) => engine_err(&e),
-        },
-        ("POST", ["snapshots"]) => {
-            let db = doc
-                .get("db_name")
-                .and_then(Json::as_str)
-                .unwrap_or("default_db");
-            let table = doc
-                .get("table_name")
-                .and_then(Json::as_str)
-                .unwrap_or_default();
-            let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
-                return err_response(3037, "snapshot_name is required");
-            };
-            let (Some(db), Some(table)) = (safe_ident(db), safe_ident(table)) else {
-                return err_response(3037, "invalid table name");
-            };
-            let stmt = Statement::CreateSnapshot {
-                name: snapshot.to_string(),
-                table: format!("{db}.{table}"),
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("POST", ["snapshots", "restore"]) => {
-            let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
-                return err_response(3037, "snapshot_name is required");
-            };
-            match run_ast(
-                engine,
-                Statement::RestoreSnapshot {
-                    name: snapshot.to_string(),
-                },
-                "",
-            )
-            .await
-            {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("POST", ["snapshots", "system"]) => {
-            let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
-                return err_response(3037, "snapshot_name is required");
-            };
-            match run_ast(
-                engine,
-                Statement::CreateSystemSnapshot {
-                    name: snapshot.to_string(),
-                },
-                "",
-            )
-            .await
-            {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
+        ("GET", ["snapshots"]) => snapshot_list_json(engine),
+        ("GET", ["snapshots", name]) => snapshot_show_json(engine, name),
+        ("POST", ["snapshots"]) => snapshot_create_table_route(engine, doc).await,
+        ("POST", ["snapshots", "restore"]) => snapshot_restore_route(engine, doc).await,
+        ("POST", ["snapshots", "system"]) => snapshot_create_system_route(engine, doc).await,
         ("POST", ["snapshots", "system", "restore"]) => {
-            let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
-                return err_response(3037, "snapshot_name is required");
-            };
-            match run_ast(
-                engine,
-                Statement::RestoreSystemSnapshot {
-                    name: snapshot.to_string(),
-                },
-                "",
-            )
-            .await
-            {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
+            snapshot_restore_system_route(engine, doc).await
         }
-        ("POST", ["snapshots", "database"]) => {
-            let db = doc
-                .get("db_name")
-                .and_then(Json::as_str)
-                .unwrap_or("default_db");
-            let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
-                return err_response(3037, "snapshot_name is required");
-            };
-            let Some(db) = safe_ident(db) else {
-                return err_response(3003, "invalid database name");
-            };
-            let stmt = Statement::CreateDatabaseSnapshot {
-                name: snapshot.to_string(),
-                database: db.to_string(),
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
+        ("POST", ["snapshots", "database"]) => snapshot_create_database_route(engine, doc).await,
         ("POST", ["snapshots", "database", "restore"]) => {
-            let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
-                return err_response(3037, "snapshot_name is required");
-            };
-            match run_ast(
-                engine,
-                Statement::RestoreDatabaseSnapshot {
-                    name: snapshot.to_string(),
-                },
-                "",
-            )
-            .await
-            {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
+            snapshot_restore_database_route(engine, doc).await
         }
         ("DELETE", ["snapshots", name]) => {
-            let stmt = Statement::DropSnapshot {
-                name: name.to_string(),
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
+            run_snapshot_stmt(
+                engine,
+                Statement::DropSnapshot {
+                    name: name.to_string(),
+                },
+            )
+            .await
         }
-        // ---- instance (`*Handler` in http_server_impl.cpp:2917-3465) ----
-        // Each row shape below is the `SHOW …` statement the C++ handler runs:
-        // `SHOW BUFFER` (path, status, size, buffered_type, type), `SHOW
-        // PROFILES`, `SHOW MEMINDEX`, `SHOW QUERIES`, `SHOW QUERY <id>`, `SHOW
-        // TRANSACTIONS`, `SHOW TRANSACTION <id>`, `SHOW OBJECTS`, `SHOW FILES`,
-        // `SHOW MEMORY` (`physical_show_impl.cpp:160-240`).
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        _ => not_found(),
+    }
+});
+
+fn snapshot_list_json(engine: &Arc<Engine>) -> (u16, String) {
+    match engine.snapshot_names() {
+        Ok(names) => {
+            let items = names
+                .iter()
+                .map(|n| format!("{{\"name\":\"{}\"}}", json_escape(n)))
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                200,
+                format!("{{\"error_code\":0,\"error_msg\":\"\",\"snapshots\":[{items}]}}"),
+            )
+        }
+        Err(e) => engine_err(&e),
     }
 }
 
-async fn route_instance(
-    engine: &Arc<Engine>,
-    _peer: &PeerManager,
-    method: &str,
-    parts: &[&str],
-    _doc: &Json,
-) -> (u16, String) {
-    match (method, parts) {
-        ("POST", ["instance", "flush"]) => match engine.flush().await {
+fn snapshot_show_json(engine: &Arc<Engine>, name: &str) -> (u16, String) {
+    match engine.snapshot_names() {
+        Ok(names) if names.iter().any(|n| n == name) => (
+            200,
+            format!(
+                "{{\"error_code\":0,\"error_msg\":\"\",\"snapshot\":{{\"name\":\"{}\"}}}}",
+                json_escape(name)
+            ),
+        ),
+        Ok(_) => err_response(3037, &format!("snapshot '{name}' does not exist")),
+        Err(e) => engine_err(&e),
+    }
+}
+
+fn snapshot_required(doc: &Json) -> std::result::Result<String, (u16, String)> {
+    doc.get("snapshot_name")
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| err_response(3037, "snapshot_name is required"))
+}
+
+async fn run_snapshot_stmt(engine: &Arc<Engine>, stmt: Statement) -> (u16, String) {
+    run_ast(engine, stmt, "")
+        .await
+        .map_or_else(|e| e, |_| (200, ok_json()))
+}
+
+route_snapshot_doc!(snapshot_create_table_route, engine, doc, {
+    let db = doc
+        .get("db_name")
+        .and_then(Json::as_str)
+        .unwrap_or("default_db");
+    let table = doc
+        .get("table_name")
+        .and_then(Json::as_str)
+        .unwrap_or_default();
+    let snapshot = match snapshot_required(doc) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let (Some(db), Some(table)) = (safe_ident(db), safe_ident(table)) else {
+        return err_response(3037, "invalid table name");
+    };
+    let stmt = Statement::CreateSnapshot {
+        name: snapshot,
+        table: format!("{db}.{table}"),
+    };
+    run_snapshot_stmt(engine, stmt).await
+});
+
+route_snapshot_doc!(snapshot_restore_route, engine, doc, {
+    let snapshot = match snapshot_required(doc) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    run_snapshot_stmt(engine, Statement::RestoreSnapshot { name: snapshot }).await
+});
+
+route_snapshot_doc!(snapshot_create_system_route, engine, doc, {
+    let snapshot = match snapshot_required(doc) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    run_snapshot_stmt(engine, Statement::CreateSystemSnapshot { name: snapshot }).await
+});
+
+route_snapshot_doc!(snapshot_restore_system_route, engine, doc, {
+    let snapshot = match snapshot_required(doc) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    run_snapshot_stmt(engine, Statement::RestoreSystemSnapshot { name: snapshot }).await
+});
+
+route_snapshot_doc!(snapshot_create_database_route, engine, doc, {
+    let db = doc
+        .get("db_name")
+        .and_then(Json::as_str)
+        .unwrap_or("default_db");
+    let snapshot = match snapshot_required(doc) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let Some(db) = safe_ident(db) else {
+        return err_response(3003, "invalid database name");
+    };
+    let stmt = Statement::CreateDatabaseSnapshot {
+        name: snapshot,
+        database: db.to_string(),
+    };
+    run_snapshot_stmt(engine, stmt).await
+});
+
+route_snapshot_doc!(snapshot_restore_database_route, engine, doc, {
+    let snapshot = match snapshot_required(doc) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    run_snapshot_stmt(
+        engine,
+        Statement::RestoreDatabaseSnapshot { name: snapshot },
+    )
+    .await
+});
+
+route_collection!(route_instance, engine, _peer, method, parts, _doc, {
+    match method {
+        "POST" if parts == ["instance", "flush"] => match engine.flush().await {
             Ok(()) => (200, ok_json()),
             Err(e) => engine_err(&e),
         },
-        ("GET", ["instance", "buffer"]) => (
+        "GET" => route_instance_get(engine, parts),
+        _ => not_found(),
+    }
+});
+
+fn route_instance_get(engine: &Arc<Engine>, parts: &[&str]) -> (u16, String) {
+    if parts.first() != Some(&"instance") {
+        return not_found();
+    }
+    let rest = &parts[1..];
+    if let Some(result) = route_instance_get_item(engine, rest) {
+        return result;
+    }
+    route_instance_get_simple(engine, rest)
+}
+
+fn route_instance_get_item(engine: &Arc<Engine>, rest: &[&str]) -> Option<(u16, String)> {
+    match rest.first().copied()? {
+        "queries" => Some(instance_queries_route(engine, &rest[1..])),
+        "transactions" => Some(instance_transactions_route(engine, &rest[1..])),
+        "objects" => Some(instance_objects_route(engine, &rest[1..])),
+        "memory" => Some(instance_memory_route(&rest[1..])),
+        "logs" if rest.len() == 1 => Some(not_supported(
+            "GET /instance/logs",
+            "a textual rendering of `WalCmd` (the typed WAL stores the command \
+             payload, but `wal_entry.rs` has no `ToString`, so the `text` column \
+             of SHOW LOGS cannot be filled)",
+        )),
+        _ => None,
+    }
+}
+
+fn route_instance_get_simple(engine: &Arc<Engine>, rest: &[&str]) -> (u16, String) {
+    match rest {
+        ["buffer"] => instance_buffer_json(engine),
+        ["profiles"] => instance_profiles_json(engine),
+        ["memindex"] => instance_memindex_json(engine),
+        ["files"] => (
             200,
-            format!("{{\"error_code\":0,\"buffer\":[{}]}}", buffer_rows(engine)),
+            format!("{{\"error_code\":0,\"files\":[{}]}}", file_rows(engine)),
         ),
-        ("GET", ["instance", "profiles"]) => (
+        _ => not_found(),
+    }
+}
+
+fn instance_buffer_json(engine: &Engine) -> (u16, String) {
+    (
+        200,
+        format!("{{\"error_code\":0,\"buffer\":[{}]}}", buffer_rows(engine)),
+    )
+}
+
+fn instance_profiles_json(engine: &Engine) -> (u16, String) {
+    (
+        200,
+        format!(
+            "{{\"error_code\":0,\"profiles\":[{}]}}",
+            profile_rows(engine)
+        ),
+    )
+}
+
+fn instance_memindex_json(engine: &Engine) -> (u16, String) {
+    (
+        200,
+        format!(
+            "{{\"error_code\":0,\"index\":[{}]}}",
+            memory_index_rows(engine)
+        ),
+    )
+}
+
+fn instance_queries_route(engine: &Engine, tail: &[&str]) -> (u16, String) {
+    match tail {
+        [] => (
             200,
-            format!(
-                "{{\"error_code\":0,\"profiles\":[{}]}}",
-                profile_rows(engine)
-            ),
+            format!("{{\"error_code\":0,\"queries\":[{}]}}", query_rows(engine)),
         ),
-        ("GET", ["instance", "memindex"]) => (
-            200,
-            format!("{{\"error_code\":0,\"index\":[{}]}}", memory_index_rows(engine)),
-        ),
-        ("GET", ["instance", "queries"]) => (
-            200,
-            format!(
-                "{{\"error_code\":0,\"queries\":[{}]}}",
-                query_rows(engine)
-            ),
-        ),
-        ("GET", ["instance", "queries", id]) => match id.parse::<u64>() {
+        [id] => match id.parse::<u64>() {
             Ok(id) => match engine.query_profile(id) {
                 Some(row) => (
                     200,
-                    format!(
-                        "{{\"error_code\":0,\"query\":{}}}",
-                        query_row_json(&row)
-                    ),
+                    format!("{{\"error_code\":0,\"query\":{}}}", query_row_json(&row)),
                 ),
                 None => err_response(3088, &format!("query {id} does not exist")),
             },
             Err(_) => err_response(3014, &format!("invalid query id '{id}'")),
         },
-        ("GET", ["instance", "transactions"]) => (
+        _ => not_found(),
+    }
+}
+
+fn instance_transactions_route(engine: &Engine, tail: &[&str]) -> (u16, String) {
+    match tail {
+        [] => (
             200,
             format!(
                 "{{\"error_code\":0,\"transactions\":[{}]}}",
                 transaction_rows(engine)
             ),
         ),
-        ("GET", ["instance", "transactions", id]) => match id.parse::<u64>() {
+        [id] => match id.parse::<u64>() {
             Ok(id) => match engine.transaction_detail(id) {
                 Some(info) => (
                     200,
@@ -3482,59 +3737,47 @@ async fn route_instance(
             },
             Err(_) => err_response(3014, &format!("invalid transaction id '{id}'")),
         },
-        // `ShowObjectsHandler` reads the persistence manager's object table in
-        // the reference; this engine has no persistence manager, and the objects
-        // it actually keeps resident are the buffered blocks, so the same rows as
-        // `/instance/buffer` are served here.
-        ("GET", ["instance", "objects"]) => (
+        _ => not_found(),
+    }
+}
+
+fn instance_objects_route(engine: &Engine, tail: &[&str]) -> (u16, String) {
+    if tail.is_empty() {
+        // `ShowObjectsHandler` reads the persistence manager's object table;
+        // this engine keeps the buffered blocks resident, so report those.
+        return (
             200,
             format!("{{\"error_code\":0,\"objects\":[{}]}}", buffer_rows(engine)),
-        ),
-        // The C++ route takes `{object_name}` as one path segment; a buffered
-        // block's path has several, so the remaining segments are joined back
-        // together and matched as a path suffix (`data/db_1/tbl_0/seg_0/blk_0`)
-        // when they are not the absolute path.
-        ("GET", ["instance", "objects", tail @ ..]) if !tail.is_empty() => {
-            let name = tail.join("/");
-            let found = engine.buffer_object(&name).or_else(|| {
-                engine
-                    .buffer_objects()
-                    .into_iter()
-                    .find(|row| row.object_path.to_string_lossy().ends_with(&name))
-            });
-            match found {
-                Some(row) => (
-                    200,
-                    format!(
-                        "{{\"error_code\":0,\"object\":{}}}",
-                        buffer_row_json(
-                            &row.object_path.to_string_lossy(),
-                            row.buffered_status.as_str(),
-                            row.object_size,
-                            row.buffered_type.as_str(),
-                            row.file_type.as_str(),
-                        )
-                    ),
-                ),
-                None => err_response(3088, &format!("object '{name}' does not exist")),
-            }
-        }
-        ("GET", ["instance", "files"]) => (
+        );
+    }
+    let name = tail.join("/");
+    let found = engine.buffer_object(&name).or_else(|| {
+        engine
+            .buffer_objects()
+            .into_iter()
+            .find(|row| row.object_path.to_string_lossy().ends_with(&name))
+    });
+    match found {
+        Some(row) => (
             200,
-            format!("{{\"error_code\":0,\"files\":[{}]}}", file_rows(engine)),
+            format!(
+                "{{\"error_code\":0,\"object\":{}}}",
+                buffer_row_json(
+                    &row.object_path.to_string_lossy(),
+                    row.buffered_status.as_str(),
+                    row.object_size,
+                    row.buffered_type.as_str(),
+                    row.file_type.as_str(),
+                )
+            ),
         ),
-        // `SHOW LOGS` is the **WAL** dump in the reference (transaction_id,
-        // commit_ts, command_type, command_text), not a log-file listing.
-        ("GET", ["instance", "logs"]) => not_supported(
-            "GET /instance/logs",
-            "a textual rendering of `WalCmd` (the typed WAL stores the command \
-             payload, but `wal_entry.rs` has no `ToString`, so the `text` column \
-             of SHOW LOGS cannot be filled)",
-        ),
-        // `SHOW MEMORY`: `GlobalResourceUsage`'s two counters. The reference
-        // prints "Not activate" when its `INFINITY_STATS` build flag is off; the
-        // port always keeps the counters, so the real numbers are reported.
-        ("GET", ["instance", "memory"]) => {
+        None => err_response(3088, &format!("object '{name}' does not exist")),
+    }
+}
+
+fn instance_memory_route(tail: &[&str]) -> (u16, String) {
+    match tail {
+        [] => {
             let usage = executor::global_resource_usage::GlobalResourceUsage::instance();
             (
                 200,
@@ -3545,22 +3788,17 @@ async fn route_instance(
                 ),
             )
         }
-        // `ShowMemoryObjectsHandler` / `ShowMemoryAllocationsHandler` enumerate
-        // the per-object allocator (C++ `NewCatalog`'s memory tracker). This
-        // port has no allocator hook: `GlobalResourceUsage` keeps two totals
-        // and no per-object map, so there are no rows to serve.
-        ("GET", ["instance", "memory", "objects"]) => not_supported(
+        ["objects"] => not_supported(
             "GET /instance/memory/objects",
             "a per-object allocator tracker (the port only keeps \
              GlobalResourceUsage's two totals, with no per-object map)",
         ),
-        ("GET", ["instance", "memory", "allocations"]) => not_supported(
+        ["allocations"] => not_supported(
             "GET /instance/memory/allocations",
             "a per-allocation tracker (the port only keeps \
              GlobalResourceUsage's two totals, with no allocation records)",
         ),
-        // ---- admin (`Admin*Handler`, http_server_impl.cpp:3861-4240) ----
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        _ => not_found(),
     }
 }
 
@@ -3572,101 +3810,113 @@ async fn route_admin(
     doc: &Json,
 ) -> (u16, String) {
     match (method, parts) {
-        ("GET", ["admin", "nodes"]) => {
-            let nodes = peer
-                .list_nodes()
-                .iter()
-                .map(node_json)
-                .collect::<Vec<_>>()
-                .join(",");
-            (200, format!("{{\"error_code\":0,\"nodes\":[{nodes}]}}"))
-        }
-        ("GET", ["admin", "node", "current"]) => match peer.this_node() {
-            Some(node) => (
-                200,
-                format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node)),
-            ),
-            None => err_response(3037, "node is not initialized"),
-        },
-        ("POST", ["admin", "node", "current"]) => {
-            let Some(role) = doc.get("role").and_then(Json::as_str) else {
-                return err_response(3037, "Field 'role' is required");
-            };
-            let Some(role) = parse_role(role) else {
-                return err_response(3037, &format!("Invalid node role {role}"));
-            };
-            match peer.change_role(role) {
-                Ok(_) => (200, ok_json()),
-                Err(e) => err_response(e.code(), &e.to_string()),
-            }
-        }
-        ("GET", ["admin", "node", name]) => {
-            let found = peer
-                .list_nodes()
-                .into_iter()
-                .find(|n| n.node_name() == *name);
-            match found {
-                Some(node) => (
-                    200,
-                    format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node)),
-                ),
-                None => err_response(3037, &format!("node '{name}' does not exist")),
-            }
-        }
-        ("DELETE", ["admin", "node", name]) => match peer.terminate_peer(name) {
-            Ok(_) => (
-                200,
-                format!(
-                    "{{\"error_code\":0,\"message\":\"Node {} removed successfully.\"}}",
-                    json_escape(name)
-                ),
-            ),
-            Err(e) => err_response(e.code(), &e.to_string()),
-        },
+        ("GET", ["admin", "nodes"]) => admin_nodes_json(peer),
+        ("GET", ["admin", "node", "current"]) => admin_current_node_json(peer),
+        ("POST", ["admin", "node", "current"]) => admin_change_role_route(peer, doc),
+        ("GET", ["admin", "node", name]) => admin_node_json(peer, name),
+        ("DELETE", ["admin", "node", name]) => admin_delete_node_route(peer, name),
         ("GET", ["admin", "configs"]) => (200, configs_json(engine)),
-        // `AdminShowNodeVariablesHandler` / `AdminShowNodeVariableHandler` read
-        // the same variable table as the `/variables/*` routes.
         ("GET", ["admin", "variables"]) => {
-            let vars = engine.variables(executor::Scope::Global);
-            let body = vars
-                .iter()
-                .map(|(name, value)| {
-                    format!("\"{}\":\"{}\"", json_escape(name), json_escape(value))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (200, format!("{{\"error_code\":0,{body}}}"))
+            (200, globals_json(engine.variables(executor::Scope::Global)))
         }
-        ("GET", ["admin", "variables", name]) => {
-            match engine.show_variable(name, executor::Scope::Global) {
-                Ok(QueryResult::Rows { rows, .. }) => {
-                    let value = rows
-                        .row(0)
-                        .and_then(|r| r.first().map(|v| v.to_slt_string()))
-                        .unwrap_or_default();
-                    (
-                        200,
-                        format!(
-                            "{{\"error_code\":0,\"{}\":\"{}\"}}",
-                            json_escape(name),
-                            json_escape(&value)
-                        ),
-                    )
-                }
-                Ok(_) => err_response(3088, &format!("variable '{name}' does not exist")),
-                Err(e) => engine_err(&e),
-            }
-        }
-        // `AdminShowLogsHandler` lists the node's log **files** (index,
-        // filename, type) from the log directory. This engine logs to stderr
-        // through `tracing` and keeps no log-file directory or index, so there
-        // is no row to serve.
+        ("GET", ["admin", "variables", name]) => admin_variable_json(engine, name),
+        // `AdminShowLogsHandler` lists log files; this engine logs to stderr.
         ("GET", ["admin", "logs"]) => not_supported(
             "GET /admin/logs",
             "a log-file directory/index (the engine logs to stderr; C++ \
              AdminShowLogs lists the files under the node's log dir)",
         ),
-        _ => (404, "{\"error\":\"not found\"}".to_string()),
+        _ => not_found(),
+    }
+}
+
+fn admin_nodes_json(peer: &PeerManager) -> (u16, String) {
+    let nodes = peer
+        .list_nodes()
+        .iter()
+        .map(node_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    (200, format!("{{\"error_code\":0,\"nodes\":[{nodes}]}}"))
+}
+
+fn admin_current_node_json(peer: &PeerManager) -> (u16, String) {
+    match peer.this_node() {
+        Some(node) => (
+            200,
+            format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node)),
+        ),
+        None => err_response(3037, "node is not initialized"),
+    }
+}
+
+fn admin_change_role_route(peer: &PeerManager, doc: &Json) -> (u16, String) {
+    let Some(role) = doc.get("role").and_then(Json::as_str) else {
+        return err_response(3037, "Field 'role' is required");
+    };
+    let Some(role) = parse_role(role) else {
+        return err_response(3037, &format!("Invalid node role {role}"));
+    };
+    match peer.change_role(role) {
+        Ok(_) => (200, ok_json()),
+        Err(e) => err_response(e.code(), &e.to_string()),
+    }
+}
+
+fn admin_node_json(peer: &PeerManager, name: &str) -> (u16, String) {
+    let found = peer
+        .list_nodes()
+        .into_iter()
+        .find(|n| n.node_name() == name);
+    match found {
+        Some(node) => (
+            200,
+            format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node)),
+        ),
+        None => err_response(3037, &format!("node '{name}' does not exist")),
+    }
+}
+
+fn admin_delete_node_route(peer: &PeerManager, name: &str) -> (u16, String) {
+    match peer.terminate_peer(name) {
+        Ok(_) => (
+            200,
+            format!(
+                "{{\"error_code\":0,\"message\":\"Node {} removed successfully.\"}}",
+                json_escape(name)
+            ),
+        ),
+        Err(e) => err_response(e.code(), &e.to_string()),
+    }
+}
+
+fn globals_json(vars: Vec<(String, String)>) -> String {
+    let body = vars
+        .iter()
+        .map(|(name, value)| format!("\"{}\":\"{}\"", json_escape(name), json_escape(value)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"error_code\":0,{body}}}")
+}
+
+fn admin_variable_json(engine: &Arc<Engine>, name: &str) -> (u16, String) {
+    match engine.show_variable(name, executor::Scope::Global) {
+        Ok(QueryResult::Rows { rows, .. }) => {
+            let value = rows
+                .row(0)
+                .and_then(|r| r.first().map(|v| v.to_slt_string()))
+                .unwrap_or_default();
+            (
+                200,
+                format!(
+                    "{{\"error_code\":0,\"{}\":\"{}\"}}",
+                    json_escape(name),
+                    json_escape(&value)
+                ),
+            )
+        }
+        Ok(_) => err_response(3088, &format!("variable '{name}' does not exist")),
+        Err(e) => engine_err(&e),
     }
 }
 
@@ -3682,18 +3932,7 @@ fn variables_scope(scope: &str) -> Option<executor::Scope> {
 /// The one field of a `SET /variables/<scope>` body, with its value spelled the
 /// way the reference reads it (`simdjson` string / number / bool).
 fn single_variable(doc: &Json) -> Option<(String, String)> {
-    let obj = doc.as_obj()?;
-    if obj.len() != 1 {
-        return None;
-    }
-    let (name, value) = &obj[0];
-    let value = match value {
-        Json::Str(s) => s.clone(),
-        Json::Num(n) => n.clone(),
-        Json::Bool(b) => b.to_string(),
-        _ => return None,
-    };
-    Some((name.clone(), value))
+    single_field(doc)
 }
 
 /// One `SHOW BUFFER` row (`physical_show_buffer_impl.cpp`).
@@ -3845,23 +4084,44 @@ async fn handle_async(
     engine: Arc<Engine>,
     peer: Arc<PeerManager>,
 ) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
-    // Same bound as the synchronous reader (plan §6.2.1): a client that never
-    // sends the terminator cannot grow this buffer without limit.
-    const MAX_HEADER_BYTES: usize = 64 * 1024;
-    let header_end = loop {
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| Error::io("<http>", e))?;
+    let Some(header_end) = read_http_head(&mut stream, &mut buf, &mut tmp).await? else {
+        return Ok(());
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let request_line = head.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let Some(content_length) = read_content_length(&mut stream, &head).await? else {
+        return Ok(());
+    };
+    read_http_body(&mut stream, &mut buf, &mut tmp, header_end, content_length).await?;
+    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+    let (status, resp_body) = route_with_panic(&engine, &peer, &method, &path, &body).await;
+    write_http_response(&mut stream, status, &resp_body).await
+}
+
+/// Same bound as the synchronous reader: a client that never sends the
+/// terminator cannot grow this buffer without limit.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+async fn read_http_head(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8; 1024],
+) -> Result<Option<usize>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    loop {
+        let n = stream.read(tmp).await.map_err(|e| Error::io("<http>", e))?;
         if n == 0 {
-            return Ok(());
+            return Ok(None);
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            break pos + 4;
+        if let Some(pos) = find_subslice(buf, b"\r\n\r\n") {
+            return Ok(Some(pos + 4));
         }
         if buf.len() > MAX_HEADER_BYTES {
             let _ = stream
@@ -3869,71 +4129,87 @@ async fn handle_async(
                     b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
-            return Ok(());
+            return Ok(None);
         }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let request_line = head.lines().next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").to_string();
-    // A body is bounded like the header is: the reader below grows `buf` by
-    // whatever the client claims, so one connection could otherwise ask the
-    // server to allocate until it dies. A `Content-Length` that does not parse
-    // is a malformed request, not a zero-length body.
-    const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-    let content_length = match head.lines().find_map(|l| {
+    }
+}
+
+async fn read_content_length(
+    stream: &mut tokio::net::TcpStream,
+    head: &str,
+) -> Result<Option<usize>> {
+    use tokio::io::AsyncWriteExt;
+    let raw = head.lines().find_map(|l| {
         let l = l.to_ascii_lowercase();
         l.strip_prefix("content-length:")
             .map(|v| v.trim().to_string())
-    }) {
-        None => 0,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) if n <= MAX_BODY_BYTES => n,
-            Ok(_) => {
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                return Ok(());
-            }
-            Err(_) => {
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                return Ok(());
-            }
-        },
+    });
+    let Some(v) = raw else {
+        return Ok(Some(0));
     };
+    match v.parse::<usize>() {
+        Ok(n) if n <= MAX_BODY_BYTES => Ok(Some(n)),
+        Ok(_) => {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            Ok(None)
+        }
+        Err(_) => {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            Ok(None)
+        }
+    }
+}
+
+async fn read_http_body(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8; 1024],
+    header_end: usize,
+    content_length: usize,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
     while buf.len() < header_end + content_length {
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| Error::io("<http>", e))?;
+        let n = stream.read(tmp).await.map_err(|e| Error::io("<http>", e))?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+    Ok(())
+}
 
+async fn route_with_panic(
+    engine: &Arc<Engine>,
+    peer: &PeerManager,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
     // The per-request panic boundary: a panic in any route answers as a 500
-    // envelope for this request, so the connection loop and the process keep
-    // serving. Restarting after a panic is the deployment's decision.
-    let (status, resp_body) = match executor::panic_guard::guard_async(route(
-        &engine, &peer, &method, &path, &body,
-    ))
-    .await
-    {
+    // envelope for this request, so the connection loop keeps serving.
+    match executor::panic_guard::guard_async(route(engine, peer, method, path, body)).await {
         Ok(out) => out,
         Err(payload) => {
             let e = executor::panic_guard::to_error(payload);
             err_response(e.status_code(), &e.to_string())
         }
-    };
+    }
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    resp_body: &str,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     let reason = if status == 200 { "OK" } else { "Error" };
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3954,1729 +4230,5 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    /// A fusion entry arrives **inside** the search array, which is how the SDK
-    /// sends it; the top-level `fusion` key is only a fallback.
-    ///
-    /// Reading only the top-level key ignored every SDK request, so a
-    /// two-match query answered as a weighted sum with the default topn
-    /// instead of the fusion the client asked for — and answered 200.
-    #[test]
-    fn a_search_array_fusion_entry_is_honoured() {
-        let body = parse_json(
-            r#"{"search":[
-                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
-                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
-                 {"fusion_method":"rrf","topn":2}
-               ]}"#,
-        )
-        .unwrap();
-        let Statement::Select { search, .. } = docs_select(&body, "db", "t").unwrap() else {
-            panic!("expected a SELECT");
-        };
-        let clause = search.expect("the search clause must survive");
-        assert_eq!(clause.matches.len(), 2, "two matches, not three");
-        assert_eq!(clause.fusion.as_deref(), Some("rrf"));
-        assert_eq!(clause.fusion_params.as_deref(), Some("topn=2"));
-        assert_eq!(clause.fusions, [("rrf".to_string(), "topn=2".to_string())]);
-    }
-
-    /// `output: ["_row_id"]` is answered as `ROW_ID`, like the reference.
-    ///
-    /// The reference rewrites the four REST pseudo-columns to their function
-    /// spelling before planning (`https://.../http_search_impl.cpp:656`), and
-    /// the result column carries the **function's** name. Treating `_row_id` as
-    /// a plain column made REST answer `_row_id` where Thrift answers `ROW_ID`
-    /// for the same query.
-    #[test]
-    fn the_rest_row_id_output_is_planned_as_the_row_id_function() {
-        let body = parse_json(r#"{"output":["_row_id","c1"]}"#).unwrap();
-        let Statement::Select { items, .. } = docs_select(&body, "db", "t").unwrap() else {
-            panic!("expected a SELECT");
-        };
-        let first = format!("{:?}", items[0]);
-        assert!(
-            first.contains("row_id") && !first.contains("_row_id"),
-            "the projection must be the function, got {first}"
-        );
-        // The other three keep their mapping.
-        for (alias, func) in [
-            ("_score", "score"),
-            ("_distance", "distance"),
-            ("_similarity", "similarity"),
-        ] {
-            let body = parse_json(&format!(r#"{{"output":["{alias}"]}}"#)).unwrap();
-            let Statement::Select { items, .. } = docs_select(&body, "db", "t").unwrap() else {
-                panic!("expected a SELECT");
-            };
-            let text = format!("{:?}", items[0]);
-            assert!(text.contains(func), "{alias} -> {text}");
-        }
-    }
-
-    /// A fusion `params` value that is not a key/value set is rejected.
-    ///
-    /// The executor reads only `key=value` tokens and silently skips anything
-    /// else, so a scalar `params` (or an array) used to run the query with
-    /// default fusion settings and answer rows. The REST layer has to refuse it,
-    /// as it refuses every other malformed search field.
-    #[test]
-    fn a_non_object_fusion_params_is_rejected() {
-        for bad in ["7", "[1,2]", "true"] {
-            let body = parse_json(&format!(
-                r#"{{"search":[
-                     {{"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3}},
-                     {{"match_method":"text","fields":"c2","matching_text":"x","topn":4}},
-                     {{"fusion_method":"rrf","topn":2,"params":{bad}}}
-                   ]}}"#
-            ))
-            .unwrap();
-            assert!(
-                docs_select(&body, "db", "t").is_err(),
-                "params = {bad} must be rejected"
-            );
-        }
-        // An object and an empty object are both fine.
-        let body = parse_json(
-            r#"{"search":[
-                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
-                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
-                 {"fusion_method":"weighted_sum","topn":2,"params":{"weights":"0.6,0.4"}}
-               ]}"#,
-        )
-        .unwrap();
-        let Statement::Select { search, .. } = docs_select(&body, "db", "t").unwrap() else {
-            panic!("expected a SELECT");
-        };
-        let clause = search.expect("search clause");
-        assert!(
-            clause
-                .fusion_params
-                .as_deref()
-                .unwrap_or_default()
-                .contains("weights=0.6,0.4"),
-            "{:?}",
-            clause.fusion_params
-        );
-    }
-
-    /// Two matches without a fusion are ambiguous; the reference rejects the
-    /// request instead of picking a default (`search_expr.cpp:70-77`).
-    #[test]
-    fn two_matches_without_fusion_are_rejected() {
-        let body = parse_json(
-            r#"{"search":[
-                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
-                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4}
-               ]}"#,
-        )
-        .unwrap();
-        let err = docs_select(&body, "db", "t").expect_err("must be rejected");
-        // `err_response` answers HTTP 500 and puts the engine code in the body.
-        assert!(
-            err.1.contains("\"error_code\":3075"),
-            "unexpected error body: {}",
-            err.1
-        );
-    }
-
-    /// A standalone node, the same registry `Server::bind` installs.
-    fn leader() -> PeerManager {
-        PeerManager::new("leader", "127.0.0.1", 23820)
-    }
-
-    /// The two legal JSON spellings of one string must decode to the same
-    /// bytes. A character above the BMP arrives as a UTF-16 surrogate pair
-    /// (`\ud83d\ude00`); decoding the halves one at a time gave two U+FFFD and
-    /// stored `��` for `😀`, so a REST import silently corrupted every such
-    /// row while still answering 200.
-    #[test]
-    fn json_escapes_decode_utf16_surrogate_pairs() {
-        let direct = parse_json("{\"body\":\"A\u{1F600}B\"}").unwrap();
-        let escaped = parse_json("{\"body\":\"A\\ud83d\\ude00B\"}").unwrap();
-        let text = |j: &Json| j.get("body").and_then(Json::as_str).unwrap().to_string();
-        assert_eq!(text(&escaped), "A\u{1F600}B");
-        assert_eq!(text(&escaped), text(&direct));
-        // A pair at the very start and the end of the string, and back to back.
-        assert_eq!(
-            text(&parse_json("{\"body\":\"\\ud83d\\ude00\\ud83d\\ude01\"}").unwrap()),
-            "\u{1F600}\u{1F601}"
-        );
-        // A BMP escape still works, including one that is itself a two-byte char.
-        assert_eq!(
-            text(&parse_json("{\"body\":\"\\u00e9\\u4e2d\"}").unwrap()),
-            "é中"
-        );
-    }
-
-    /// `/query` has to decode the same escapes the REST routes do. Its own
-    /// hand-rolled scanner copied the byte after a backslash verbatim, so
-    /// `\u00fa` (what Python's `json.dumps` emits for `ú` by default) reached
-    /// the parser as `u00fa` - every non-ASCII character in a bulk import lost
-    /// its backslash and the row grew by up to 12 characters per code point.
-    #[test]
-    fn the_query_route_decodes_unicode_escapes() {
-        // The exact byte sequence a default `json.dumps({"sql": ...})` sends.
-        let body = "{\"sql\":\"SELECT 'Arkt\\u00far' AS x;\"}";
-        assert_eq!(
-            sql_of(parse_json(body).expect("json")).as_deref(),
-            Some("SELECT 'Arktúr' AS x;")
-        );
-        // A non-BMP character arrives as a surrogate pair inside the SQL text.
-        let body = "{\"sql\":\"SELECT '\\ud83d\\ude00';\"}";
-        assert_eq!(
-            sql_of(parse_json(body).expect("json")).as_deref(),
-            Some("SELECT '😀';")
-        );
-        // Ordinary escapes still work, and a missing field is still None.
-        let body = "{\"sql\":\"a\\nb\"}";
-        assert_eq!(
-            sql_of(parse_json(body).expect("json")).as_deref(),
-            Some("a\nb")
-        );
-        assert!(sql_of(parse_json("{}").expect("json")).is_none());
-        assert!(parse_json("not json").is_none());
-
-        // The document must be the whole body: trailing content is malformed,
-        // trailing whitespace is not.
-        assert!(
-            parse_json("{\"body\":\"x\"}junk").is_none(),
-            "trailing content must be rejected"
-        );
-        assert!(
-            parse_json("{\"body\":\"x\"}  \n\t").is_some(),
-            "trailing whitespace is still a valid body"
-        );
-        // A raw control byte inside a string is not JSON: RFC 8259 requires
-        // U+0000..=U+001F to be escaped. Accepting one let `/query` run SQL
-        // from a body that no reader would have accepted.
-        assert!(
-            parse_json("{\"a\":\"x\u{1}y\"}").is_none(),
-            "a raw control byte must be rejected"
-        );
-        // The escaped spelling is still fine.
-        assert!(parse_json("{\"a\":\"x\\u0001y\"}").is_some());
-
-        // Unknown escape letters are rejected: `\q` is not a JSON escape, and
-        // copying the byte through turned it into a plain `q`.
-        assert!(
-            parse_json("{\"body\":\"a\\q\"}").is_none(),
-            "an unknown escape must be rejected"
-        );
-        assert_eq!(
-            sql_of(parse_json("{\"body\":\"a\\\\b\\/c\\\"d\"}").expect("json")).as_deref(),
-            None,
-            "a valid body with the three escaping characters still parses"
-        );
-
-        // Numbers follow the JSON grammar: `007` and `1.` are not JSON.
-        assert!(parse_json("{\"n\":007}").is_none(), "leading zero");
-        assert!(parse_json("{\"n\":1.}").is_none(), "trailing dot");
-        assert!(parse_json("{\"n\":+1}").is_none(), "leading plus");
-        assert!(parse_json("{\"n\":-1.5e-3}").is_some(), "a normal number");
-        assert!(parse_json("{\"n\":0}").is_some(), "zero is fine");
-
-        // Nesting is bounded: a body deep enough to overflow the parser's
-        // stack is rejected instead of aborting the process.
-        let deep = format!("{{\"unused\":{}{}}}", "[".repeat(200), "]".repeat(200));
-        assert!(parse_json(&deep).is_none(), "deep nesting must be rejected");
-        let shallow = format!(
-            "{{\"unused\":{}{},\"sql\":\"SELECT 1;\"}}",
-            "[".repeat(8),
-            "]".repeat(8)
-        );
-        assert!(
-            sql_of(parse_json(&shallow).expect("json")).is_some(),
-            "ordinary nesting still parses"
-        );
-
-        // Only RFC 8259 whitespace counts: vertical tab and form feed are not
-        // JSON whitespace, so they are trailing content and must be rejected.
-        assert!(
-            parse_json("{\"body\":\"x\"}\u{0b}").is_none(),
-            "vertical tab is not JSON whitespace"
-        );
-        assert!(
-            parse_json("{\"body\":\"x\"}\u{0c}").is_none(),
-            "form feed is not JSON whitespace"
-        );
-
-        // The route tells the two faults apart: a body `parse_json` rejects is
-        // "bad json", a well-formed one without a `sql` string is "missing sql".
-        // An unpaired surrogate belongs to the first case even though a `sql`
-        // field is present.
-        assert!(
-            parse_json("{\"sql\":\"SELECT '\\ud83d';\"}").is_none(),
-            "an unpaired surrogate is malformed JSON, not a missing field"
-        );
-        assert!(sql_of(parse_json("{}").expect("json")).is_none());
-    }
-
-    /// A surrogate half with no partner is not a character. Rejecting the body
-    /// keeps the bad escape out of the store instead of writing U+FFFD where
-    /// the client meant something else.
-    #[test]
-    fn json_escapes_reject_unpaired_surrogates() {
-        assert!(parse_json("{\"body\":\"\\ud83d\"}").is_none(), "lone high");
-        assert!(parse_json("{\"body\":\"\\ude00\"}").is_none(), "lone low");
-        assert!(
-            parse_json("{\"body\":\"\\ud83dX\"}").is_none(),
-            "high followed by a plain byte"
-        );
-        assert!(
-            parse_json("{\"body\":\"\\ud83d\\ud83d\"}").is_none(),
-            "two high halves"
-        );
-        assert!(
-            parse_json("{\"body\":\"\\ud83d\\u0041\"}").is_none(),
-            "high followed by a BMP escape"
-        );
-        // A truncated escape is not an escape either.
-        assert!(parse_json("{\"body\":\"\\ud83\"}").is_none(), "short hex");
-    }
-
-    /// `rows_json` must emit valid JSON for any cell, including the control
-    /// characters a `SELECT` can hand back. A raw U+0001 in a string makes the
-    /// whole response unparseable.
-    #[test]
-    fn json_escape_covers_the_control_characters() {
-        let cell = "a\u{1}b\u{1f}c\td".to_string();
-        let body = rows_json(&["c".to_string()], &[vec![cell.clone()]]);
-        assert!(
-            !body.contains('\u{1}') && !body.contains('\u{1f}'),
-            "a raw control character reached the body"
-        );
-        // The reader rejects a raw control character, so parsing the answer is
-        // the check that the escaping is complete.
-        let parsed = parse_json(&body).expect("the answer is valid JSON");
-        let row = match &parsed {
-            Json::Obj(fields) => fields
-                .iter()
-                .find(|(k, _)| k == "rows")
-                .map(|(_, v)| v.clone())
-                .expect("rows"),
-            _ => panic!("object"),
-        };
-        assert_eq!(
-            row,
-            Json::Arr(vec![Json::Arr(vec![Json::Str(cell)])]),
-            "the cell survives the round trip"
-        );
-    }
-
-    #[tokio::test]
-    async fn route_query_and_health() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine
-            .execute("CREATE TABLE t (id INT, name VARCHAR);")
-            .await
-            .unwrap();
-        engine
-            .execute("INSERT INTO t VALUES (1, 'a');")
-            .await
-            .unwrap();
-
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/query",
-            "{\"sql\":\"SELECT * FROM t;\"}",
-        ))
-        .await;
-        assert_eq!(s, 200);
-        assert!(b.contains("\"columns\":[\"id\",\"name\"]"), "{b}");
-        assert!(b.contains("[\"1\",\"a\"]"), "{b}");
-
-        assert_eq!(
-            (route(&engine, &peer, "GET", "/health", "")).await,
-            (200, "ok".to_string())
-        );
-        assert_eq!((route(&engine, &peer, "POST", "/query", "{}")).await.0, 400);
-        assert_eq!((route(&engine, &peer, "GET", "/nope", "")).await.0, 404);
-    }
-
-    /// `DELETE …/tables/t2/indexes/ft_a` drops `t2`'s index only: `t1`'s
-    /// index of the same name keeps answering `MATCH TEXT`.
-    #[tokio::test]
-    async fn drop_index_drops_from_the_table_in_the_path() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        for sql in [
-            "CREATE TABLE t1 (id INTEGER, doc VARCHAR);",
-            "CREATE TABLE t2 (id INTEGER, doc VARCHAR);",
-            "INSERT INTO t1 VALUES (1, 'red apple');",
-            "CREATE INDEX ft_a ON t1 (doc) USING FULLTEXT;",
-            "CREATE INDEX ft_a ON t2 (doc) USING FULLTEXT;",
-        ] {
-            engine.execute(sql).await.unwrap();
-        }
-        let path = "/databases/default_db/tables/t2/indexes/ft_a";
-        let (s, b) = route(&engine, &peer, "DELETE", path, "{}").await;
-        assert_eq!(s, 200, "{b}");
-        assert!(engine.show_index_info("default_db.t1", "ft_a").is_some());
-        assert!(engine.show_index_info("default_db.t2", "ft_a").is_none());
-        engine
-            .execute("SELECT id FROM t1 SEARCH MATCH TEXT ('doc', 'apple', 'topn=10');")
-            .await
-            .expect("t1 keeps its fulltext index");
-        // The same request again: `t2` has no `ft_a`, whatever `t1` has.
-        let (s, b) = route(&engine, &peer, "DELETE", path, "{}").await;
-        assert_ne!(s, 200, "{b}");
-        assert!(engine.show_index_info("default_db.t1", "ft_a").is_some());
-    }
-
-    /// A panicking statement answers as an error envelope for that request, and
-    /// the next request on the same engine still succeeds (`/query` is the only
-    /// route that runs caller-supplied SQL text).
-    #[tokio::test]
-    async fn a_panicking_query_answers_and_the_front_end_keeps_serving() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
-        engine.execute("INSERT INTO t VALUES (1);").await.unwrap();
-        let body = "{\"sql\":\"SELECT * FROM t;\"}";
-
-        engine.arm_injected_panic();
-        let (s, b) = (route(&engine, &peer, "POST", "/query", body)).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("injected panic"), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "POST", "/query", body)).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"rows\""), "{b}");
-    }
-
-    /// `/configs` (`ShowConfigsHandler`, `ShowConfigHandler`,
-    /// `SetConfigHandler` in `src/network/http_server_impl.cpp`).
-    #[tokio::test]
-    async fn http_config_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-
-        let (s, b) = (route(&engine, &peer, "GET", "/configs", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.starts_with("{\"cache_result_capacity\":"), "{b}");
-        assert!(b.contains("\"log_level\":\"info\""), "{b}");
-        assert!(b.contains("\"error_code\":0"), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/configs/log_level", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert_eq!(b, "{\"log_level\":\"info\",\"error_code\":0}");
-
-        for (value, status) in [("+1", 200), ("9223372036854775808", 500)] {
-            let body = format!(r#"{{"compact_interval":"{value}"}}"#);
-            let (s, b) = route(&engine, &peer, "POST", "/configs", &body).await;
-            assert_eq!(s, status, "{b}");
-            let (s, b) = route(&engine, &peer, "GET", "/configs/compact_interval", "").await;
-            assert_eq!(s, 200, "{b}");
-            assert_eq!(b, "{\"compact_interval\":1,\"error_code\":0}");
-        }
-
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/configs",
-            "{\"log_level\":\"debug\"}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (_, b) = (route(&engine, &peer, "GET", "/configs/log_level", "")).await;
-        assert!(b.contains("\"debug\""), "{b}");
-
-        // Unknown knob: the reference's InvalidConfig (1008).
-        let (s, b) = (route(&engine, &peer, "GET", "/configs/nope", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("\"error_code\":1008"), "{b}");
-        // Two fields is "No config will be set" (3076).
-        let (s, b) = (route(&engine, &peer, "POST", "/configs", "{\"a\":1,\"b\":2}")).await;
-        assert!(s != 200, "{b}");
-        assert!(b.contains("\"error_code\":3076"), "{b}");
-    }
-
-    /// `/snapshots*` (`ListSnapshotsHandler`, `ShowSnapshotHandler`,
-    /// `CreateTableSnapshotHandler`, `RestoreTableSnapshotHandler`,
-    /// `DropSnapshotHandler`).
-    #[tokio::test]
-    async fn http_snapshot_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
-        engine.execute("INSERT INTO t VALUES (1);").await.unwrap();
-
-        let (s, b) = (route(&engine, &peer, "GET", "/snapshots", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"snapshots\":[]"), "{b}");
-
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/snapshots",
-            "{\"db_name\":\"default_db\",\"table_name\":\"t\",\"snapshot_name\":\"snap0\"}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":0"), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/snapshots", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("{\"name\":\"snap0\"}"), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/snapshots/snap0", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"snapshot\":{\"name\":\"snap0\"}"), "{b}");
-
-        // Restoring into an existing table fails (DROP TABLE first), so the
-        // restore path is exercised after dropping it.
-        engine.execute("DROP TABLE t;").await.unwrap();
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/snapshots/restore",
-            "{\"snapshot_name\":\"snap0\"}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert_eq!(
-            engine.execute("SELECT * FROM t;").await.unwrap().len(),
-            1,
-            "the restored table serves its rows"
-        );
-
-        // Database and system snapshots share the engine's snapshot store.
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/snapshots/database",
-            "{\"db_name\":\"default_db\",\"snapshot_name\":\"dbsnap\"}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/snapshots/system",
-            "{\"snapshot_name\":\"sysnap\"}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-
-        let (s, b) = (route(&engine, &peer, "DELETE", "/snapshots/snap0", "")).await;
-        assert_eq!(s, 200, "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/snapshots/snap0", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("does not exist"), "{b}");
-    }
-
-    /// `/instance/*`: every route the engine can answer serves real rows.
-    #[tokio::test]
-    async fn http_instance_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
-        engine.execute("INSERT INTO t VALUES (1);").await.unwrap();
-
-        let (s, b) = (route(&engine, &peer, "POST", "/instance/flush", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":0"), "{b}");
-
-        // The checkpoint wrote the block mirror; reading it back maps the
-        // block, so the buffer/objects routes must list the mapping the test
-        // itself touched.
-        (engine.read_blocks_pruned("t", &[], &[])).await.unwrap();
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/buffer", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":0"), "{b}");
-        assert!(b.contains("\"buffer\":[{\"path\":\""), "{b}");
-        assert!(b.contains("/seg_0/blk_0\""), "{b}");
-        assert!(b.contains("\"status\":\"Loaded\""), "{b}");
-        assert!(b.contains("\"buffered_type\":\"Mmap\""), "{b}");
-        assert!(b.contains("\"type\":\"data\""), "{b}");
-        assert!(!b.contains("\"size\":0,"), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/objects", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"objects\":[{\"path\":\""), "{b}");
-        assert!(b.contains("/seg_0/blk_0\""), "{b}");
-
-        // The object is addressable by its path suffix (the C++ route takes one
-        // path segment, a block path has several).
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "GET",
-            "/instance/objects/data/db_1/tbl_0/seg_0/blk_0",
-            "",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"object\":{\"path\":\""), "{b}");
-        assert!(b.contains("\"status\":\"Loaded\""), "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/objects/data/nope", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("\"error_code\":3088"), "{b}");
-
-        // Files: the block mirror and the catalog are on disk, with sizes.
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/files", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.starts_with("{\"error_code\":0,\"files\":["), "{b}");
-        assert!(b.contains("/blk_0/"), "{b}");
-        assert!(b.contains("\"object_name\":\""), "{b}");
-
-        // No index / query / transaction exists yet: an empty list, not an error.
-        for (path, key) in [
-            ("/instance/memindex", "index"),
-            ("/instance/queries", "queries"),
-            ("/instance/transactions", "transactions"),
-            ("/instance/profiles", "profiles"),
-        ] {
-            let (s, b) = (route(&engine, &peer, "GET", path, "")).await;
-            assert_eq!(s, 200, "{path}: {b}");
-            assert!(b.contains(&format!("\"{key}\":[")), "{path}: {b}");
-        }
-
-        // With profiling on, a finished statement is in the history and is
-        // addressable through `SHOW QUERY <id>`.
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "SET",
-            "/variables/global",
-            "{\"profile\":true}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        engine.execute("SELECT 1;").await.unwrap();
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/profiles", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"query_kind\":\"SELECT\""), "{b}");
-        assert!(b.contains("\"query_text\":\"SELECT 1;\""), "{b}");
-        let select_id = engine
-            .profiles()
-            .iter()
-            .find(|p| p.query_kind == "SELECT")
-            .expect("the SELECT is in the profile history")
-            .query_id;
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "GET",
-            &format!("/instance/queries/{select_id}"),
-            "",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains(&format!("\"query_id\":{select_id}")), "{b}");
-        assert!(b.contains("\"query_kind\":\"SELECT\""), "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/queries/999", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("\"error_code\":3088"), "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/transactions/1", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("\"error_code\":3088"), "{b}");
-
-        // Memory: the port's two real counters.
-        let (s, b) = (route(&engine, &peer, "GET", "/instance/memory", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"memory_objects\":\""), "{b}");
-        assert!(b.contains("\"memory_allocation\":\""), "{b}");
-
-        // The three routes with no data source keep 501 / 3032, and say what is
-        // missing.
-        for path in [
-            "/instance/logs",
-            "/instance/memory/objects",
-            "/instance/memory/allocations",
-        ] {
-            let (s, b) = (route(&engine, &peer, "GET", path, "")).await;
-            assert_eq!(s, 501, "{path}: {b}");
-            assert!(b.contains("\"error_code\":3032"), "{path}: {b}");
-            assert!(b.contains("not supported in this build"), "{path}: {b}");
-            assert!(b.contains("needs "), "{path}: {b}");
-        }
-    }
-
-    /// `/variables/*`: the listing is the reference's flat object, one name is
-    /// its own `{"<name>":"<value>"}` body, and SET follows the engine's rules.
-    #[tokio::test]
-    async fn http_variable_routes_serve_the_engine_table() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-
-        let (s, b) = (route(&engine, &peer, "GET", "/variables/global", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(
-            b.starts_with("{\"error_code\":0,\"active_txn_count\":\"0\""),
-            "{b}"
-        );
-        assert!(b.contains("\"schedule_policy\":\"round robin\""), "{b}");
-        // A live counter, not a constant: the engine has an RSS and open files.
-        assert!(b.contains("\"system_memory_usage\":\""), "{b}");
-        assert!(!b.contains("\"system_memory_usage\":\"0\""), "{b}");
-        assert!(!b.contains("\"open_file_count\":\"0\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/variables/global/query_count", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert_eq!(b.matches("query_count").count(), 1, "{b}");
-        assert!(b.starts_with("{\"error_code\":0,\"query_count\":\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/variables/session", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"connected_timestamp\":\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/variables/session/query_count", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.starts_with("{\"error_code\":0,\"query_count\":\""), "{b}");
-
-        // An unknown name is the reference's "No system variable" error.
-        let (s, b) = (route(&engine, &peer, "GET", "/variables/global/nope", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("No system variable: nope"), "{b}");
-
-        // SET profile works, SET a read-only variable is 3076.
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "SET",
-            "/variables/global",
-            "{\"profile\":true}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (_, b) = (route(&engine, &peer, "GET", "/variables/global/profile", "")).await;
-        assert!(b.contains("\"profile\":\"true\""), "{b}");
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "SET",
-            "/variables/global",
-            "{\"query_count\":9}",
-        ))
-        .await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("\"error_code\":3076"), "{b}");
-        // Two fields is "No variable will be set".
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "SET",
-            "/variables/global",
-            "{\"a\":1,\"b\":2}",
-        ))
-        .await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("No variable will be set"), "{b}");
-        // Session variables are read-only.
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "SET",
-            "/variables/session",
-            "{\"query_count\":1}",
-        ))
-        .await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("\"error_code\":3076"), "{b}");
-    }
-
-    /// `/admin/*` (`AdminShowCurrentNodeHandler`, `AdminListAllNodesHandler`,
-    /// `AdminShowNodeByNameHandler`, `AdminSetNodeRoleHandler`,
-    /// `AdminRemoveNodeHandler`, `AdminShowNodeConfigsHandler`).
-    #[tokio::test]
-    async fn http_admin_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/nodes", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.starts_with("{\"error_code\":0,\"nodes\":[{"), "{b}");
-        assert!(b.contains("\"name\":\"leader\""), "{b}");
-        assert!(b.contains("\"role\":\"leader\""), "{b}");
-        assert!(b.contains("\"status\":\"alive\""), "{b}");
-        assert!(b.contains("\"address\":\"127.0.0.1:23820\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/node/current", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.starts_with("{\"error_code\":0,\"node\":{"), "{b}");
-        assert!(b.contains("\"role\":\"leader\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/node/leader", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"name\":\"leader\""), "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/node/ghost", "")).await;
-        assert_eq!(s, 500, "{b}");
-
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/admin/node/current",
-            "{\"role\":\"admin\"}",
-        ))
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (_, b) = (route(&engine, &peer, "GET", "/admin/node/current", "")).await;
-        assert!(b.contains("\"role\":\"admin\""), "{b}");
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/admin/node/current",
-            "{\"role\":\"nope\"}",
-        ))
-        .await;
-        assert_eq!(s, 500, "{b}");
-        let (s, b) = (route(&engine, &peer, "POST", "/admin/node/current", "{}")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("Field 'role' is required"), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/configs", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"log_level\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "DELETE", "/admin/node/leader", "")).await;
-        assert!(s == 200 || s == 500, "{b}");
-        assert!(b.contains("\"error_code\":"), "{b}");
-
-        // The node's variables are the engine's global table.
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/variables", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(
-            b.starts_with("{\"error_code\":0,\"active_txn_count\":\"0\""),
-            "{b}"
-        );
-        assert!(b.contains("\"schedule_policy\":\"round robin\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/variables/query_count", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.starts_with("{\"error_code\":0,\"query_count\":\""), "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/variables/nope", "")).await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("No system variable: nope"), "{b}");
-
-        // No log-file directory exists, so the log listing keeps 3032.
-        let (s, b) = (route(&engine, &peer, "GET", "/admin/logs", "")).await;
-        assert_eq!(s, 501, "{b}");
-        assert!(b.contains("\"error_code\":3032"), "{b}");
-        assert!(b.contains("needs "), "{b}");
-    }
-
-    /// `GET /segments` / `GET /segments/{id}/blocks` reuse the real
-    /// `SHOW SEGMENTS` / `SHOW BLOCKS` metadata (`ShowSegmentsListHandler`,
-    /// `ShowBlocksListHandler`).
-    /// A request field that reaches the engine as a **fragment** (a `filter`,
-    /// a projection, a sort key) must not be able to carry a second statement.
-    ///
-    /// These routes used to render the request to SQL text and hand it to
-    /// `Engine::execute`, which parses `;`-separated statements: `filter` was
-    /// `c1 = 1; DROP TABLE victim;` and the drop ran.
-    #[tokio::test]
-    async fn a_request_fragment_cannot_run_a_second_statement() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        for t in ["host", "victim"] {
-            engine
-                .execute(&format!("CREATE TABLE {t} (c1 INT, c2 VARCHAR);"))
-                .await
-                .unwrap();
-        }
-        engine
-            .execute("INSERT INTO host VALUES (1, 'a'), (2, 'b');")
-            .await
-            .unwrap();
-
-        let victim_alive = |engine: &Engine| {
-            engine
-                .catalog()
-                .get_table_by_name("default_db.victim")
-                .unwrap()
-                .is_some()
-        };
-
-        // Each of the three `filter` routes, plus the projection/group/sort
-        // fragments of the query DSL.
-        for (method, path, body) in [
-            (
-                "GET",
-                "/databases/default_db/tables/host/docs",
-                "{\"output\":[\"c1\"],\"filter\":\"c1 = 1; DROP TABLE victim;\"}",
-            ),
-            (
-                "DELETE",
-                "/databases/default_db/tables/host/docs",
-                "{\"filter\":\"c1 = 1; DROP TABLE victim;\"}",
-            ),
-            (
-                "PUT",
-                "/databases/default_db/tables/host/docs",
-                "{\"update\":{\"c1\":2},\"filter\":\"c1 = 1; DROP TABLE victim;\"}",
-            ),
-            (
-                "GET",
-                "/databases/default_db/tables/host/docs",
-                "{\"output\":[\"c1\"],\"group_by\":\"c1; DROP TABLE victim;\"}",
-            ),
-            (
-                "GET",
-                "/databases/default_db/tables/host/docs",
-                "{\"output\":[\"c1\"],\"sort\":[[\"c1; DROP TABLE victim;\",\"asc\"]]}",
-            ),
-            (
-                "GET",
-                "/databases/default_db/tables/host/meta",
-                "{\"output\":[\"c1\"],\"filter\":\"c1 = 1; DROP TABLE victim;\"}",
-            ),
-        ] {
-            let (status, body) = (route(&engine, &peer, method, path, body)).await;
-            assert_ne!(
-                status, 200,
-                "{method} {path} accepted the injection: {body}"
-            );
-            assert!(
-                victim_alive(&engine),
-                "{method} {path} dropped the other table: {body}"
-            );
-        }
-
-        // A plain filter still works.
-        let (status, body) = (route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/tables/host/docs",
-            "{\"output\":[\"c1\"],\"filter\":\"c1 = 2\"}",
-        ))
-        .await;
-        assert_eq!(status, 200, "{body}");
-        assert!(body.contains("\"c1\":2"), "{body}");
-
-        // A table name carrying a `;` is a name, not statement text.
-        let (status, _) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/databases/default_db/tables/host%3B%20DROP%20TABLE%20victim/docs",
-            "[{\"c1\":1}]",
-        ))
-        .await;
-        assert_ne!(status, 200);
-        assert!(victim_alive(&engine), "an insert dropped the other table");
-
-        // Index names, import/export paths and delimiters are request fields
-        // too; each used to be interpolated into statement text. A name that
-        // carries `;` is a name now, so the request may legitimately succeed —
-        // what must never happen is the second statement running.
-        // An export writes a file: keep it inside the test's tempdir so the
-        // probe does not leave a fixture in the source tree.
-        let export_body = format!(
-            "{{\"file_path\":\"{}\",\"file_type\":\"csv\"}}",
-            dir.path().join("a.csv; DROP TABLE victim;").display()
-        );
-        for (method, path, body) in [
-            (
-                "POST",
-                "/databases/default_db/tables/host/indexes/idx%3B%20DROP%20TABLE%20victim",
-                "{\"fields\":[\"c1\"],\"index\":{\"type\":\"secondary\"}}",
-            ),
-            (
-                "POST",
-                "/databases/default_db/tables/host/indexes/idx",
-                "{\"fields\":[\"c1; DROP TABLE victim;\"],\"index\":{\"type\":\"secondary\"}}",
-            ),
-            (
-                "POST",
-                "/databases/default_db/tables/host/indexes/idx",
-                "{\"fields\":[\"c1\"],\"index\":{\"type\":\"secondary\",\"x\":\"1; DROP TABLE victim;\"}}",
-            ),
-            (
-                "DELETE",
-                "/databases/default_db/tables/host/indexes/idx%3B%20DROP%20TABLE%20victim",
-                "",
-            ),
-            (
-                "PUT",
-                "/databases/default_db/tables/host",
-                "{\"file_path\":\"a.csv; DROP TABLE victim;\",\"file_type\":\"csv\"}",
-            ),
-            (
-                "PUT",
-                "/databases/default_db/tables/host",
-                "{\"file_path\":\"a.csv\",\"file_type\":\"csv; DROP TABLE victim;\"}",
-            ),
-            (
-                "GET",
-                "/databases/default_db/table/host",
-                export_body.as_str(),
-            ),
-        ] {
-            let (status, body) = (route(&engine, &peer, method, path, body)).await;
-            assert!(
-                victim_alive(&engine),
-                "{method} {path} dropped the other table ({status}): {body}"
-            );
-        }
-    }
-
-    /// The REST mutation and query DSL must keep the semantics the statement
-    /// text gave it: an empty filter is "all rows" but a blank one is an error,
-    /// a literal that looks like a pseudo-column stays a literal, and an offset
-    /// without a limit still returns the rows after it.
-    #[tokio::test]
-    async fn rest_dsl_keeps_the_text_path_semantics() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        let route_of = async |method: &str, path: &str, body: &str| {
-            route(&engine, &peer, method, path, body).await
-        };
-        engine
-            .execute(
-                "CREATE TABLE dsl (c1 INT, label VARCHAR); \
-                 INSERT INTO dsl VALUES (1, '_score'), (2, 'score()'), (3, 'plain');",
-            )
-            .await
-            .unwrap();
-        let rows = async |sql: &str| -> Vec<Vec<String>> {
-            engine
-                .execute(sql)
-                .await
-                .unwrap()
-                .into_iter()
-                .find_map(|r| match r {
-                    QueryResult::Rows { .. } => Some(r.rows_text()),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        };
-
-        // A whitespace-only filter is not "match everything".
-        let (s, b) = route_of(
-            "DELETE",
-            "/databases/default_db/tables/dsl/docs",
-            "{\"filter\":\"   \"}",
-        )
-        .await;
-        assert_ne!(s, 200, "a blank filter must not delete every row: {b}");
-        assert_eq!(
-            rows("SELECT c1 FROM dsl;").await.len(),
-            3,
-            "rows were deleted"
-        );
-
-        // A string literal that spells a pseudo-column keeps its value:
-        // rewriting the text before parsing would turn `'_score'` into
-        // `'score()'` and delete the wrong row.
-        let (s, b) = route_of(
-            "DELETE",
-            "/databases/default_db/tables/dsl/docs",
-            "{\"filter\":\"label = '_score'\"}",
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert_eq!(
-            rows("SELECT c1 FROM dsl;").await,
-            vec![vec!["2".to_string()], vec!["3".to_string()]],
-            "the wrong row was deleted"
-        );
-
-        // An offset without a limit returns every row after it. Two rows are
-        // left at this point, so `offset: 1` yields exactly the second one.
-        let (s, b) = route_of(
-            "GET",
-            "/databases/default_db/tables/dsl/docs",
-            "{\"output\":[\"c1\"],\"offset\":1}",
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"c1\":3"), "the row after the offset: {b}");
-        assert!(!b.contains("\"c1\":2"), "the skipped row came back: {b}");
-    }
-
-    /// The request path builds the insert literal itself, so it has to keep the
-    /// checks the SQL lexer used to apply: column names are case-insensitive,
-    /// a u64 above `i64::MAX` is not silently wrapped to `-1`, and a malformed
-    /// column type is rejected instead of reaching a `parts[1]` index.
-    #[tokio::test]
-    async fn docs_group_failure_reports_request_progress_without_resume_offset() {
-        let scratch = std::path::Path::new(".scratch/http-write-progress");
-        std::fs::create_dir_all(scratch).unwrap();
-        let dir = tempfile::tempdir_in(scratch).unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
-        let peer = leader();
-        let (_, body) = route(
-            &engine,
-            &peer,
-            "POST",
-            "/databases/default_db/tables/t/docs",
-            r#"[{"id":1},{"id":2,"missing":3}]"#,
-        )
-        .await;
-        assert!(
-            body.contains("1 of 2 request rows completed successfully"),
-            "{body}"
-        );
-        assert!(
-            body.contains("reconcile the request before retrying"),
-            "{body}"
-        );
-        assert!(!body.contains("resubmit from row"), "{body}");
-        assert_eq!(engine.row_count("t").unwrap(), 1);
-        assert!(body.contains("\"error_code\":3013"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn rest_insert_and_ddl_keep_the_parser_checks() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        let insert = async |table: &str, body: &str| {
-            route(
-                &engine,
-                &peer,
-                "POST",
-                &format!("/databases/default_db/tables/{table}/docs"),
-                body,
-            )
-            .await
-        };
-
-        // 1. An upper-cased column names the same column (the reference
-        //    lower-cases every key before it builds the row).
-        engine.execute("CREATE TABLE up (c1 INT);").await.unwrap();
-        let (s, b) = insert("up", "[{\"C1\":1}]").await;
-        assert_eq!(s, 200, "{b}");
-        let rows = engine
-            .execute("SELECT c1 FROM up;")
-            .await
-            .unwrap()
-            .into_iter()
-            .find_map(|r| match r {
-                QueryResult::Rows { rows, .. } => Some(rows),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(rows.len(), 1, "the row was stored under the canonical name");
-
-        // A repeat that only appears after folding is a duplicate column.
-        let (s, b) = insert("up", "[{\"c1\":1,\"C1\":2}]").await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("Duplicated column name"), "{b}");
-
-        // 2. A u64 beyond `i64::MAX` keeps its value on a DOUBLE column and is
-        //    refused on an integer one (the text path reported `bad int`).
-        engine
-            .execute("CREATE TABLE big (d DOUBLE, i BIGINT);")
-            .await
-            .unwrap();
-        let (s, b) = insert("big", "[{\"d\":18446744073709551615}]").await;
-        assert_eq!(s, 200, "{b}");
-        engine
-            .execute("CREATE TABLE bigi (i BIGINT);")
-            .await
-            .unwrap();
-        let (s, b) = insert("bigi", "[{\"i\":18446744073709551615}]").await;
-        assert_ne!(s, 200, "an out-of-range integer must not be stored: {b}");
-
-        // 3. A malformed type is a request error, never a panic.
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "POST",
-            "/databases/default_db/tables/sp",
-            "{\"fields\":[{\"name\":\"c1\",\"type\":\"SPARSE(\"}]}",
-        )
-        .await;
-        assert_eq!(s, 500, "{b}");
-        assert!(b.contains("isn't supported"), "{b}");
-    }
-
-    #[tokio::test]
-    async fn http_segment_and_block_routes_report_real_metadata() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
-        engine.execute("INSERT INTO t VALUES (1);").await.unwrap();
-        // A `COPY` seals its segment, so the table ends up with two segments.
-        let csv = dir.path().join("one_row.csv");
-        std::fs::write(&csv, "2\n").unwrap();
-        engine
-            .execute(&format!(
-                "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
-                csv.display()
-            ))
-            .await
-            .unwrap();
-        engine.flush().await.unwrap();
-
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/tables/t/segments",
-            "",
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert!(
-            b.starts_with("{\"error_code\":0,\"table_name\":\"t\",\"segments\":[{"),
-            "{b}"
-        );
-        // Two real segments, each holding its own row.
-        assert_eq!(b.matches("\"row_count\":\"1\"").count(), 2, "{b}");
-        assert!(!b.contains("\"segment_id\":0"), "no synthetic segment: {b}");
-
-        // The mirror writes each segment into its own directory, so the two
-        // one-row segments have one block each.
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/tables/t/segments/1/blocks",
-            "",
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        assert!(
-            b.starts_with("{\"error_code\":0,\"segment_id\":1,\"blocks\":[{"),
-            "{b}"
-        );
-        assert!(b.contains("\"row_count\":\"1\""), "{b}");
-        assert!(b.contains("\"size\":\""), "{b}");
-    }
-
-    /// A REST export must honour the `columns` projection the SDK sends: the
-    /// Thrift `Export` path forwards the same list as a `COLUMNS` option, but
-    /// the REST route used to ignore the field and write every column.
-    /// The GUI's Indexes page renders `index_type` and `index_column_names`
-    /// from the list route; the route used to answer only `index_name`.
-    #[tokio::test]
-    async fn rest_index_list_reports_type_and_columns() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine
-            .execute(
-                "CREATE TABLE idx (c1 INT, c2 VARCHAR); \
-                 CREATE INDEX idx_c1 ON idx (c1) USING SECONDARY;",
-            )
-            .await
-            .unwrap();
-
-        let (status, body) = route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/tables/idx/indexes",
-            "",
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        assert!(body.contains("\"index_name\":\"idx_c1\""), "{body}");
-        assert!(body.contains("\"index_type\":\"SECONDARY\""), "{body}");
-        assert!(body.contains("\"index_column_names\":\"c1\""), "{body}");
-    }
-
-    #[tokio::test]
-    async fn rest_export_honours_the_columns_projection() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        engine
-            .execute(
-                "CREATE TABLE proj (a INT, b INT, c INT); \
-                 INSERT INTO proj VALUES (1, 2, 3), (4, 5, 6);",
-            )
-            .await
-            .unwrap();
-
-        let path = dir.path().join("subset.csv");
-        let body = format!(
-            "{{\"file_path\":\"{}\",\"file_type\":\"csv\",\"columns\":[\"a\",\"c\"]}}",
-            path.display()
-        );
-        let (status, text) = route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/table/proj",
-            &body,
-        )
-        .await;
-        assert_eq!(status, 200, "{text}");
-        let written = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            written.lines().collect::<Vec<_>>(),
-            vec!["1,3", "4,6"],
-            "the projection was ignored: {written}"
-        );
-
-        // Without the field every column is exported, as before.
-        let all = dir.path().join("all.csv");
-        let body = format!(
-            "{{\"file_path\":\"{}\",\"file_type\":\"csv\"}}",
-            all.display()
-        );
-        let (status, text) = route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/table/proj",
-            &body,
-        )
-        .await;
-        assert_eq!(status, 200, "{text}");
-        let written = std::fs::read_to_string(&all).unwrap();
-        assert_eq!(
-            written.lines().collect::<Vec<_>>(),
-            vec!["1,2,3", "4,5,6"],
-            "{written}"
-        );
-    }
-
-    #[tokio::test]
-    async fn http_over_socket() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
-        engine.execute("INSERT INTO t VALUES (42);").await.unwrap();
-        let server = HttpServer::bind("127.0.0.1:0", engine).unwrap();
-        let addr = server.local_addr().unwrap();
-        // A task on this test's runtime: it owns the listener, so it is
-        // `Send + 'static`, and the test outlives it.
-        tokio::spawn(server.serve());
-
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // An async client: the server's serve loop is a task on this same
-        // runtime, so a blocking read here would leave it nothing to be polled
-        // on. `read_to_string` finishes when the server closes after one
-        // response.
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let body = "{\"sql\":\"SELECT * FROM t;\"}";
-        let req = format!(
-            "POST /query HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream.write_all(req.as_bytes()).await.unwrap();
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp).await.unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert!(resp.contains("[\"42\"]"), "{resp}");
-    }
-
-    /// `/databases*` and `/databases/:db/tables*`
-    /// (`CreateDatabaseHandler`, `ListDatabaseHandler`, `DropDatabaseHandler`,
-    /// `CreateTableHandler`, `ListTableHandler`, `ShowTableHandler`,
-    /// `DropTableHandler` in `src/network/http_server_impl.cpp`).
-    ///
-    /// These arms had no test: the suite covered `/query`, `/configs`,
-    /// `/snapshots`, `/instance`, `/variables` and `/admin`, so a change to the
-    /// catalog path or to an error code would only show up in the SDK suite.
-    #[tokio::test]
-    async fn http_database_and_table_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-
-        let (s, b) = (route(&engine, &peer, "GET", "/databases", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"default_db\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "POST", "/databases/mydb", "{}")).await;
-        assert_eq!(s, 200, "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/databases/mydb", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"mydb\""), "{b}");
-
-        // A name that is not an identifier never reaches the engine: the route
-        // answers 404 with an empty body, like every other unroutable path.
-        let (s, b) = (route(&engine, &peer, "POST", "/databases/1bad", "{}")).await;
-        assert_eq!(s, 404, "{b}");
-        assert!(b.is_empty(), "{b}");
-
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "POST",
-            "/databases/default_db/tables/t",
-            r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"}]}"#,
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", "/databases/default_db/tables", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"t\""), "{b}");
-        let (s, b) = (route(&engine, &peer, "GET", "/databases/default_db/tables/t", "")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"table_name\":\"t\""), "{b}");
-        assert!(b.contains("\"column_count\":2"), "{b}");
-
-        // `explain_type` defaults to PHYSICAL.
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "GET",
-            "/databases/default_db/tables/t/meta",
-            "{}",
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-
-        let (s, b) = (route(
-            &engine,
-            &peer,
-            "POST",
-            "/databases/default_db/tables/t",
-            "{}",
-        ))
-        .await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3048"), "{b}");
-
-        let (s, _) = route(
-            &engine,
-            &peer,
-            "DELETE",
-            "/databases/default_db/tables/t",
-            "",
-        )
-        .await;
-        assert_eq!(s, 200);
-        let (s, b) = (route(&engine, &peer, "DELETE", "/databases/mydb", "")).await;
-        assert_eq!(s, 200, "{b}");
-    }
-
-    /// `/databases/:db/tables/:t/docs` with GET / POST / PUT / DELETE: the REST
-    /// shape of Select, Insert, Update and Delete.
-    #[tokio::test]
-    async fn http_document_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        let base = "/databases/default_db/tables/t/docs";
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "POST",
-            "/databases/default_db/tables/t",
-            r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"}]}"#,
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-
-        // A batch is an array of objects; one object is one row.
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "POST",
-            base,
-            r#"[{"id":1,"name":"a"},{"id":2,"name":"b"}]"#,
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (s, b) = (route(&engine, &peer, "POST", base, r#"{"id":3,"name":"c"}"#)).await;
-        assert_eq!(s, 200, "{b}");
-
-        let (s, b) = (route(&engine, &peer, "GET", base, "{}")).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"a\"") && b.contains("\"c\""), "{b}");
-
-        // The filter is SQL text and reaches the planner as one predicate.
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "PUT",
-            base,
-            r#"{"filter":"id = 2","update":{"name":"z"}}"#,
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (_, b) = (route(&engine, &peer, "GET", base, r#"{"offset":0,"limit":10}"#)).await;
-        assert!(b.contains("\"z\""), "{b}");
-
-        let (s, b) = (route(&engine, &peer, "DELETE", base, r#"{"filter":"id = 1"}"#)).await;
-        assert_eq!(s, 200, "{b}");
-        let (_, b) = (route(&engine, &peer, "GET", base, "{}")).await;
-        assert!(!b.contains("\"a\""), "{b}");
-
-        // Errors keep their engine codes on this path too.
-        let (s, b) = (route(&engine, &peer, "PUT", base, r#"{"filter":"id = 2"}"#)).await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3013"), "{b}");
-        let (s, _) = (route(&engine, &peer, "POST", "/nope", "")).await;
-        assert_eq!(s, 404);
-    }
-
-    /// `/databases/:db/tables/:t/columns` and `/…/:t/indexes*`
-    /// (`AddColumnsHandler`, `DropColumnsHandler`, `ShowColumnsHandler`,
-    /// `CreateIndexHandler`, `ShowIndexHandler`, `AlterIndexHandler`,
-    /// `DropIndexHandler`).
-    #[tokio::test]
-    async fn http_column_and_index_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        let table = "/databases/default_db/tables/t";
-        let create = r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"}]}"#;
-        assert_eq!(route(&engine, &peer, "POST", table, create).await.0, 200);
-        let docs = format!("{table}/docs");
-        assert_eq!(
-            route(&engine, &peer, "POST", &docs, r#"[{"id":1,"name":"a"}]"#)
-                .await
-                .0,
-            200
-        );
-
-        let columns = format!("{table}/columns");
-        let (s, b) = route(&engine, &peer, "GET", &columns, "").await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"name\""), "{b}");
-
-        let add = r#"{"fields":[{"name":"extra","type":"int"}]}"#;
-        assert_eq!(
-            route(&engine, &peer, "POST", &columns, add).await.0,
-            200,
-            "add a column"
-        );
-        let (_, b) = route(&engine, &peer, "GET", &columns, "").await;
-        assert!(b.contains("\"extra\""), "{b}");
-
-        // A definition without `fields` is the reference's syntax error (3013).
-        let (s, b) = route(&engine, &peer, "POST", &columns, "{}").await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3013"), "{b}");
-
-        let drop_ok = r#"{"column_names":["extra"]}"#;
-        assert_eq!(
-            route(&engine, &peer, "DELETE", &columns, drop_ok).await.0,
-            200
-        );
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "DELETE",
-            &columns,
-            r#"{"column_names":["1bad"]}"#,
-        )
-        .await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3003"), "{b}");
-
-        let index = format!("{table}/indexes/i");
-        let create_index = r#"{"fields":["name"],"index":{"type":"secondary"}}"#;
-        let (s, b) = route(&engine, &peer, "POST", &index, create_index).await;
-        assert_eq!(s, 200, "{b}");
-        let (s, b) = route(&engine, &peer, "GET", &format!("{table}/indexes"), "").await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"i\""), "{b}");
-        let (s, b) = route(&engine, &peer, "GET", &index, "").await;
-        assert_eq!(s, 200, "{b}");
-
-        // `ALTER INDEX … SET` only tunes a hint; it still requires the index.
-        assert_eq!(route(&engine, &peer, "PUT", &index, "{}").await.0, 200);
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "PUT",
-            &format!("{table}/indexes/nope"),
-            "{}",
-        )
-        .await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3023"), "{b}");
-
-        assert_eq!(route(&engine, &peer, "DELETE", &index, "").await.0, 200);
-        let (s, b) = route(&engine, &peer, "GET", &index, "").await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3023"), "{b}");
-    }
-
-    /// Search through `GET …/docs`, plus `RenameTableHandler`,
-    /// `CompactTableHandler` and `OptimizeIndexesHandler`.
-    #[tokio::test]
-    async fn http_search_and_maintenance_routes() {
-        let dir = tempdir().unwrap();
-        let engine = Arc::new(
-            Engine::open_async(dir.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        let peer = leader();
-        let table = "/databases/default_db/tables/s";
-        let create = r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"},
-                         {"name":"v","type":"vector,4,float"}]}"#;
-        let (s, b) = route(&engine, &peer, "POST", table, create).await;
-        assert_eq!(s, 200, "{b}");
-        let docs = format!("{table}/docs");
-        let rows = r#"[{"id":1,"name":"apple","v":[1.0,0.0,0.0,0.0]},
-                       {"id":2,"name":"banana","v":[0.0,1.0,0.0,0.0]}]"#;
-        let (s, b) = route(&engine, &peer, "POST", &docs, rows).await;
-        assert_eq!(s, 200, "{b}");
-
-        // `MATCH TEXT` needs the full-text index to exist first.
-        let ft = r#"{"fields":["name"],"index":{"type":"fulltext"}}"#;
-        let (s, b) = route(&engine, &peer, "POST", &format!("{table}/indexes/ft"), ft).await;
-        assert_eq!(s, 200, "{b}");
-        let text = r#"{"search":[{"match_method":"text","fields":"name",
-                       "matching_text":"apple","topn":2}]}"#;
-        let (s, b) = route(&engine, &peer, "GET", &docs, text).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"apple\""), "{b}");
-
-        // Dense search answers through the scan when the column has no index.
-        let dense = r#"{"search":[{"match_method":"dense","fields":"v",
-                        "query_vector":[0.0,1.0,0.0,0.0],"topn":2}]}"#;
-        let (s, b) = route(&engine, &peer, "GET", &docs, dense).await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"banana\""), "{b}");
-
-        let (s, b) = route(&engine, &peer, "GET", &format!("{table}/meta"), dense).await;
-        assert_eq!(s, 200, "{b}");
-        let response = parse_json(&b).unwrap();
-        let plan = response.get("output").and_then(Json::as_arr).unwrap();
-        assert!(
-            plan.iter().skip(1).any(|row| {
-                row.get("Physical Plan")
-                    .and_then(Json::as_str)
-                    .is_some_and(|line| line.contains("KNN SCAN"))
-            }),
-            "{b}"
-        );
-
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "POST",
-            &format!("{table}/rename"),
-            r#"{"new_table_name":"s2"}"#,
-        )
-        .await;
-        assert_eq!(s, 200, "{b}");
-        let (s, b) = route(&engine, &peer, "GET", "/databases/default_db/tables", "").await;
-        assert_eq!(s, 200, "{b}");
-        assert!(b.contains("\"s2\"") && !b.contains("\"s\""), "{b}");
-
-        let renamed = "/databases/default_db/tables/s2";
-        assert_eq!(
-            route(&engine, &peer, "PUT", &format!("{renamed}/compact"), "")
-                .await
-                .0,
-            200
-        );
-        assert_eq!(
-            route(&engine, &peer, "PUT", &format!("{renamed}/optimize"), "")
-                .await
-                .0,
-            200
-        );
-
-        // The rename target gets the identifier check the SQL path applies.
-        let (s, b) = route(
-            &engine,
-            &peer,
-            "POST",
-            &format!("{renamed}/rename"),
-            r#"{"new_table_name":"123"}"#,
-        )
-        .await;
-        assert_ne!(s, 200, "{b}");
-        assert!(b.contains("\"error_code\":3013"), "{b}");
-    }
-}
+#[path = "http_tests_ut.rs"]
+mod tests;

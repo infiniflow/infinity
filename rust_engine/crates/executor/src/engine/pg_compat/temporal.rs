@@ -211,32 +211,47 @@ fn zone_offset(text: &str) -> Option<i64> {
 
 fn format(data_type: Type, value: i64) -> Option<String> {
     match data_type {
-        Type::Date if value == i64::from(i32::MIN) => Some("-infinity".into()),
-        Type::Date if value == i64::from(i32::MAX) => Some("infinity".into()),
-        Type::Date if valid_finite(data_type, value) => {
-            let (date, suffix) = format_date(value)?;
-            Some(date + suffix)
-        }
+        Type::Date => format_date_value(value),
         Type::Time => (0..=MICROS_PER_DAY)
             .contains(&value)
             .then(|| format_clock(value)),
-        Type::Timestamp | Type::TimestampTz => match value {
-            i64::MIN => Some("-infinity".into()),
-            i64::MAX => Some("infinity".into()),
-            _ if valid_finite(data_type, value) => {
-                let (date, suffix) = format_date(value.div_euclid(MICROS_PER_DAY))?;
-                let time = format_clock(value.rem_euclid(MICROS_PER_DAY));
-                let zone = if data_type == Type::TimestampTz {
-                    "+00"
-                } else {
-                    ""
-                };
-                Some(format!("{date} {time}{zone}{suffix}"))
-            }
-            _ => None,
-        },
+        Type::Timestamp | Type::TimestampTz => format_timestamp(data_type, value),
         _ => None,
     }
+}
+
+fn format_date_value(value: i64) -> Option<String> {
+    if value == i64::from(i32::MIN) {
+        return Some("-infinity".into());
+    }
+    if value == i64::from(i32::MAX) {
+        return Some("infinity".into());
+    }
+    if !valid_finite(Type::Date, value) {
+        return None;
+    }
+    let (date, suffix) = format_date(value)?;
+    Some(date + suffix)
+}
+
+fn format_timestamp(data_type: Type, value: i64) -> Option<String> {
+    if value == i64::MIN {
+        return Some("-infinity".into());
+    }
+    if value == i64::MAX {
+        return Some("infinity".into());
+    }
+    if !valid_finite(data_type, value) {
+        return None;
+    }
+    let (date, suffix) = format_date(value.div_euclid(MICROS_PER_DAY))?;
+    let time = format_clock(value.rem_euclid(MICROS_PER_DAY));
+    let zone = if data_type == Type::TimestampTz {
+        "+00"
+    } else {
+        ""
+    };
+    Some(format!("{date} {time}{zone}{suffix}"))
 }
 
 fn format_date(days: i64) -> Option<(String, &'static str)> {
@@ -266,80 +281,5 @@ fn format_clock(value: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_temporal_ranges_and_rounds_at_the_declared_precision() {
-        assert!(canonical_text(Type::Time, "12:00:00+bogus").is_none());
-        assert_eq!(
-            canonical_text(Type::Time, "12:00:00+05").as_deref(),
-            Some("12:00:00")
-        );
-        assert_eq!(
-            canonical_text(Type::Time, "00:00:00.0000005").as_deref(),
-            Some("00:00:00")
-        );
-        assert_eq!(
-            canonical_text(Type::Time, "00:00:00.0000026").as_deref(),
-            Some("00:00:00.000003")
-        );
-        assert_eq!(
-            canonical_text(Type::Time, "00:00:00.0001255").as_deref(),
-            Some("00:00:00.000125")
-        );
-        assert_eq!(
-            canonical_text(Type::Time, "00:00:00.0001256").as_deref(),
-            Some("00:00:00.000126")
-        );
-        assert!(canonical_text(Type::Date, "4714-01-01 BC").is_none());
-        assert!(from_binary(Type::Timestamp, &(PG_TIMESTAMP_MIN - 1).to_be_bytes()).is_none());
-        assert_eq!(
-            cast_precision(Type::Time, "12:34:56.789", 0).unwrap(),
-            "12:34:57"
-        );
-    }
-
-    #[test]
-    fn dates_and_timestamps_use_the_postgres_epoch_and_preserve_precision() {
-        for (kind, input, wire, canonical) in [
-            (
-                Type::Date,
-                "1999-12-31",
-                (-1_i32).to_be_bytes().to_vec(),
-                "1999-12-31",
-            ),
-            (
-                Type::Time,
-                "00:00:00.000001",
-                1_i64.to_be_bytes().to_vec(),
-                "00:00:00.000001",
-            ),
-            (
-                Type::Timestamp,
-                "1999-12-31 23:59:59.999999",
-                (-1_i64).to_be_bytes().to_vec(),
-                "1999-12-31 23:59:59.999999",
-            ),
-            (
-                Type::TimestampTz,
-                "1999-12-31 19:00:00-05",
-                0_i64.to_be_bytes().to_vec(),
-                "2000-01-01 00:00:00+00",
-            ),
-        ] {
-            assert_eq!(temporal_binary(kind, input).unwrap(), wire);
-            assert_eq!(from_binary(kind, &wire).as_deref(), Some(canonical));
-        }
-        assert!(canonical_text(Type::Date, "2025-02-29").is_none());
-        assert_eq!(
-            canonical_text(Type::Time, "24:00").as_deref(),
-            Some("24:00:00")
-        );
-        assert_eq!(
-            canonical_text(Type::Date, "0001-01-01 BC").as_deref(),
-            Some("0001-01-01 BC")
-        );
-        assert!(canonical_text(Type::TimestampTz, "2000-01-01 00:00:00+1€").is_none());
-    }
-}
+#[path = "temporal_tests_ut.rs"]
+mod tests;

@@ -71,53 +71,9 @@ pub enum LogicalType {
 }
 
 impl LogicalType {
-    /// Infallible discriminant -> variant (unknown -> `Invalid`), for callers
-    /// outside this crate that rebuild a `DataType` from the catalog JSON.
-    pub fn from_discriminant(v: i8) -> Self {
-        Self::from_i8(v).unwrap_or(Self::Invalid)
-    }
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Boolean,
-            1 => Self::TinyInt,
-            2 => Self::SmallInt,
-            3 => Self::Integer,
-            4 => Self::BigInt,
-            5 => Self::HugeInt,
-            6 => Self::Decimal,
-            7 => Self::Float,
-            8 => Self::Double,
-            9 => Self::Varchar,
-            10 => Self::Date,
-            11 => Self::Time,
-            12 => Self::DateTime,
-            13 => Self::Timestamp,
-            14 => Self::Interval,
-            15 => Self::Array,
-            16 => Self::Tuple,
-            17 => Self::Point,
-            18 => Self::Line,
-            19 => Self::LineSeg,
-            20 => Self::Box,
-            21 => Self::Circle,
-            22 => Self::Uuid,
-            23 => Self::Embedding,
-            24 => Self::RowId,
-            25 => Self::Mixed,
-            26 => Self::Null,
-            27 => Self::Missing,
-            28 => Self::Tensor,
-            29 => Self::TensorArray,
-            30 => Self::Sparse,
-            31 => Self::EmptyArray,
-            32 => Self::Float16,
-            33 => Self::BFloat16,
-            34 => Self::MultiVector,
-            35 => Self::Json,
-            36 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad LogicalType {v}"))),
-        })
-    }
+    // Infallible discriminant -> variant (unknown -> Invalid).
+    discriminant_ctor!();
+    repr_enum_from!(from_i8, i8, "LogicalType", 0 => Boolean, 1 => TinyInt, 2 => SmallInt, 3 => Integer, 4 => BigInt, 5 => HugeInt, 6 => Decimal, 7 => Float, 8 => Double, 9 => Varchar, 10 => Date, 11 => Time, 12 => DateTime, 13 => Timestamp, 14 => Interval, 15 => Array, 16 => Tuple, 17 => Point, 18 => Line, 19 => LineSeg, 20 => Box, 21 => Circle, 22 => Uuid, 23 => Embedding, 24 => RowId, 25 => Mixed, 26 => Null, 27 => Missing, 28 => Tensor, 29 => TensorArray, 30 => Sparse, 31 => EmptyArray, 32 => Float16, 33 => BFloat16, 34 => MultiVector, 35 => Json, 36 => Invalid);
 }
 
 /// `EmbeddingDataType` (`parser/type/complex/embedding_type.h:33`, `int8_t`).
@@ -138,25 +94,8 @@ pub enum EmbeddingDataType {
 }
 
 impl EmbeddingDataType {
-    pub fn from_discriminant(v: i8) -> Self {
-        Self::from_i8(v).unwrap_or(Self::Invalid)
-    }
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Bit,
-            1 => Self::Int8,
-            2 => Self::Int16,
-            3 => Self::Int32,
-            4 => Self::Int64,
-            5 => Self::Float,
-            6 => Self::Double,
-            7 => Self::UInt8,
-            8 => Self::Float16,
-            9 => Self::BFloat16,
-            10 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad EmbeddingDataType {v}"))),
-        })
-    }
+    discriminant_ctor!();
+    repr_enum_from!(from_i8, i8, "EmbeddingDataType", 0 => Bit, 1 => Int8, 2 => Int16, 3 => Int32, 4 => Int64, 5 => Float, 6 => Double, 7 => UInt8, 8 => Float16, 9 => BFloat16, 10 => Invalid);
 }
 
 /// `SparseStoreType` (`parser/type/info/sparse_info.h:29`, `int8_t`).
@@ -169,17 +108,8 @@ pub enum SparseStoreType {
 }
 
 impl SparseStoreType {
-    pub fn from_discriminant(v: i8) -> Self {
-        Self::from_i8(v).unwrap_or(Self::Invalid)
-    }
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Sort,
-            1 => Self::Sorted,
-            2 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad SparseStoreType {v}"))),
-        })
-    }
+    discriminant_ctor!();
+    repr_enum_from!(from_i8, i8, "SparseStoreType", 0 => Sort, 1 => Sorted, 2 => Invalid);
 }
 
 /// `ConstraintType` (`parser/definition/column_def.h:37`, `char`).
@@ -194,16 +124,7 @@ pub enum ConstraintType {
 }
 
 impl ConstraintType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Null,
-            1 => Self::NotNull,
-            2 => Self::PrimaryKey,
-            3 => Self::Unique,
-            4 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad ConstraintType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "ConstraintType", 0 => Null, 1 => NotNull, 2 => PrimaryKey, 3 => Unique, 4 => Invalid);
 }
 
 /// `LiteralType` (`parser/expr/constant_expr.h:34`, `int32_t`).
@@ -231,29 +152,7 @@ pub enum LiteralType {
 }
 
 impl LiteralType {
-    fn from_i32(v: i32) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Boolean,
-            1 => Self::Double,
-            2 => Self::String,
-            3 => Self::Integer,
-            4 => Self::Null,
-            5 => Self::Date,
-            6 => Self::Time,
-            7 => Self::DateTime,
-            8 => Self::Timestamp,
-            9 => Self::IntegerArray,
-            10 => Self::DoubleArray,
-            11 => Self::SubArrayArray,
-            12 => Self::Interval,
-            13 => Self::LongSparseArray,
-            14 => Self::DoubleSparseArray,
-            15 => Self::EmptyArray,
-            16 => Self::CurlyBracketsArray,
-            17 => Self::Json,
-            _ => return Err(Error::Storage(format!("bad LiteralType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i32, i32, "LiteralType", 0 => Boolean, 1 => Double, 2 => String, 3 => Integer, 4 => Null, 5 => Date, 6 => Time, 7 => DateTime, 8 => Timestamp, 9 => IntegerArray, 10 => DoubleArray, 11 => SubArrayArray, 12 => Interval, 13 => LongSparseArray, 14 => DoubleSparseArray, 15 => EmptyArray, 16 => CurlyBracketsArray, 17 => Json);
 }
 
 // ---------------------------------------------------------------------------
@@ -421,27 +320,7 @@ impl DataType {
 
     pub(crate) fn read_adv(r: &mut Reader<'_>) -> Result<Self> {
         let logical_type = LogicalType::from_i8(r.u8()? as i8)?;
-        let type_info = match logical_type {
-            LogicalType::Array => TypeInfo::Array(Box::new(Self::read_adv(r)?)),
-            LogicalType::Decimal => TypeInfo::Decimal {
-                precision: r.i64()?,
-                scale: r.i64()?,
-            },
-            LogicalType::Tensor
-            | LogicalType::TensorArray
-            | LogicalType::MultiVector
-            | LogicalType::Embedding => TypeInfo::Embedding {
-                element_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
-                dimension: r.i32()?,
-            },
-            LogicalType::Sparse => TypeInfo::Sparse {
-                data_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
-                index_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
-                dimension: r.i64()?,
-                store_type: SparseStoreType::from_i8(r.u8()? as i8)?,
-            },
-            _ => TypeInfo::None,
-        };
+        let type_info = read_type_info(&logical_type, r)?;
         Ok(Self {
             logical_type,
             type_info,
@@ -452,6 +331,38 @@ impl DataType {
 // ---------------------------------------------------------------------------
 // ConstantExpr (only the literals a column default can be)
 // ---------------------------------------------------------------------------
+
+fn read_type_info(logical_type: &LogicalType, r: &mut Reader<'_>) -> Result<TypeInfo> {
+    match logical_type {
+        LogicalType::Array => Ok(TypeInfo::Array(Box::new(DataType::read_adv(r)?))),
+        LogicalType::Decimal => Ok(TypeInfo::Decimal {
+            precision: r.i64()?,
+            scale: r.i64()?,
+        }),
+        LogicalType::Tensor
+        | LogicalType::TensorArray
+        | LogicalType::MultiVector
+        | LogicalType::Embedding => read_embedding_type_info(r),
+        LogicalType::Sparse => read_sparse_type_info(r),
+        _ => Ok(TypeInfo::None),
+    }
+}
+
+fn read_embedding_type_info(r: &mut Reader<'_>) -> Result<TypeInfo> {
+    Ok(TypeInfo::Embedding {
+        element_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
+        dimension: r.i32()?,
+    })
+}
+
+fn read_sparse_type_info(r: &mut Reader<'_>) -> Result<TypeInfo> {
+    Ok(TypeInfo::Sparse {
+        data_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
+        index_type: EmbeddingDataType::from_i8(r.u8()? as i8)?,
+        dimension: r.i64()?,
+        store_type: SparseStoreType::from_i8(r.u8()? as i8)?,
+    })
+}
 
 /// `ConstantExpr` (`parser/expr/constant_expr.cpp:247`).
 #[derive(Clone, Debug, PartialEq)]
@@ -601,135 +512,5 @@ impl TableDef {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn table() -> TableDef {
-        TableDef {
-            schema_name: "default_db".into(),
-            table_name: "wdldl".into(),
-            table_comment: String::new(),
-            columns: vec![
-                ColumnDef {
-                    id: 0,
-                    column_type: DataType::new(LogicalType::Integer),
-                    name: "id".into(),
-                    constraints: vec![],
-                    comment: String::new(),
-                    default_expr: ConstantExpr::Null,
-                    build_bloom_filter: false,
-                },
-                ColumnDef {
-                    id: 1,
-                    column_type: DataType::new(LogicalType::Varchar),
-                    name: "name".into(),
-                    constraints: vec![],
-                    comment: String::new(),
-                    default_expr: ConstantExpr::Null,
-                    build_bloom_filter: false,
-                },
-                ColumnDef {
-                    id: 2,
-                    column_type: DataType {
-                        logical_type: LogicalType::Embedding,
-                        type_info: TypeInfo::Embedding {
-                            element_type: EmbeddingDataType::Float,
-                            dimension: 4,
-                        },
-                    },
-                    name: "v".into(),
-                    constraints: vec![],
-                    comment: String::new(),
-                    default_expr: ConstantExpr::Null,
-                    build_bloom_filter: false,
-                },
-                ColumnDef {
-                    id: 3,
-                    column_type: DataType {
-                        logical_type: LogicalType::Sparse,
-                        type_info: TypeInfo::Sparse {
-                            data_type: EmbeddingDataType::Float,
-                            index_type: EmbeddingDataType::Int32,
-                            dimension: 8,
-                            store_type: SparseStoreType::Sort,
-                        },
-                    },
-                    name: "s".into(),
-                    constraints: vec![],
-                    comment: String::new(),
-                    default_expr: ConstantExpr::Null,
-                    build_bloom_filter: false,
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn roundtrips_every_column_type() {
-        let t = table();
-        let mut bytes = Vec::new();
-        t.write_adv(&mut bytes);
-        let mut r = Reader::new(&bytes);
-        assert_eq!(TableDef::read_adv(&mut r).unwrap(), t);
-    }
-
-    #[test]
-    fn header_prefix_matches_the_captured_reference() {
-        // `db_name/db_id/table_id` are written by `WalCmdCreateTableV2` before
-        // the `TableDef`; the TableDef itself starts with the schema name.
-        let t = table();
-        let mut bytes = Vec::new();
-        t.write_adv(&mut bytes);
-        // schema "default_db" -> 0a000000 64656661756c745f6462
-        assert_eq!(&bytes[..14], &hex("0a00000064656661756c745f6462")[..]);
-        // then "wdldl" -> 050000 00 77646c646c
-        assert_eq!(&bytes[14..23], &hex("0500000077646c646c")[..]);
-        // empty table comment + 4 columns
-        assert_eq!(&bytes[23..31], &hex("0000000004000000")[..]);
-    }
-
-    #[test]
-    fn whole_table_def_matches_the_reference_bytes() {
-        // Captured from the reference's `WalCmdCreateTableV2`
-        // (`wal.log`, CREATE TABLE wdldl(id int, name varchar,
-        //  v vector,4,float, s sparse,8,float,int)). The command payload is
-        // [db_name][db_id][table_id][TableDef]; this decodes the TableDef with
-        // our reader and re-encodes it, asserting the exact bytes back.
-        let payload = hex(
-            "0a00000064656661756c745f6462010000003101000000300a00000064656661756c745f6462\
-             0500000077646c646c000000000400000000000000000000000302000000696400000000000000000\
-             400000000010000000000000009040000006e616d6500000000000000000400000000020000000000\
-             000017050400000001000000760000000000000000040000000003000000000000001e0503080000\
-             000000000000010000007300000000000000000400000000",
-        );
-        let mut r = Reader::new(&payload);
-        let _db = r.string().unwrap();
-        let _db_id = r.string().unwrap();
-        let _table_id = r.string().unwrap();
-        let tstart = r.pos;
-        let td = TableDef::read_adv(&mut r).unwrap();
-        let consumed = &payload[tstart..r.pos];
-        let mut re = Vec::new();
-        td.write_adv(&mut re);
-        assert_eq!(re, consumed, "the TableDef bytes differ from the reference");
-
-        // Sanity: the decoded table matches what the schema says.
-        assert_eq!(td.table_name, "wdldl");
-        let names: Vec<_> = td.columns.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["id", "name", "v", "s"]);
-        assert_eq!(td.columns[0].column_type.logical_type, LogicalType::Integer);
-        assert_eq!(td.columns[1].column_type.logical_type, LogicalType::Varchar);
-        assert_eq!(
-            td.columns[2].column_type.logical_type,
-            LogicalType::Embedding
-        );
-        assert_eq!(td.columns[3].column_type.logical_type, LogicalType::Sparse);
-    }
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-}
+#[path = "ddl_def_tests_ut.rs"]
+mod tests;

@@ -127,35 +127,9 @@ impl Engine {
             .postgres_relations(session_id, statement, connection)
             .await?;
         let (native, locator) = lower_write(prepared, &database, &relations, values, connection)?;
-        let update = match (statement, &native, relations.as_slice()) {
-            (ast::Statement::Update(update), Statement::Update { assignments, .. }, [binding]) => {
-                let assignments = update
-                    .assignments
-                    .iter()
-                    .zip(assignments)
-                    .map(|(assignment, (name, _))| {
-                        let target = binding
-                            .columns
-                            .iter()
-                            .find(|column| column.name == *name && !column.is_system_column())
-                            .ok_or_else(|| {
-                                QueryError::new("42703", format!("column {name:?} does not exist"))
-                            })?;
-                        Ok((assignment.value.clone(), target.clone()))
-                    })
-                    .collect::<Result<_, QueryError>>()?;
-                Some(UpdateExpressions {
-                    assignments,
-                    relations,
-                    database,
-                    connection: connection.cloned(),
-                    parameter_types: prepared.parameters.clone(),
-                    parameters: values.to_vec(),
-                    materialization: RefCell::new(Materialization::new(EXECUTION_BYTES)),
-                })
-            }
-            _ => None,
-        };
+        let update = update_expressions(
+            statement, &native, relations, database, connection, prepared, values,
+        )?;
         let request = async {
             // Both branches hold this future across an await, and the native
             // execution chain is large enough to overflow a debug stack.
@@ -181,31 +155,90 @@ impl Engine {
         )
         .await;
         let results = observed.unwrap_or_else(|payload| Err(crate::panic_guard::to_error(payload)));
-        let results = match (results, progress) {
-            (Ok(results), _) => results,
-            (
-                Err(common::Error::TxnConflict(reason) | common::Error::TxnConflictNoRetry(reason)),
-                txn::WalProgress::BeforeAppend,
-            ) => {
-                return Err(QueryError::new("40001", reason));
-            }
-            (Err(error), txn::WalProgress::BeforeAppend) => return Err(error.into()),
-            (Err(error), _) => {
-                common::log_warn!("PG autocommit failed after WAL admission: {error}");
-                return Err(QueryError::new(
-                    "40003",
-                    "statement completion unknown; check the database state before retrying",
-                ));
-            }
-        };
-        let [result] = <[QueryResult; 1]>::try_from(results).map_err(|_| {
-            QueryError::new(
-                "40003",
-                "unexpected autocommit result; check the database state before retrying",
-            )
-        })?;
+        let result = autocommit_result(results, progress)?;
         Ok(result)
     }
+}
+
+fn update_expressions(
+    statement: &ast::Statement,
+    native: &Statement,
+    relations: Vec<Relation>,
+    database: String,
+    connection: Option<&ConnectionInfo>,
+    prepared: &PreparedStatement,
+    values: &[Value],
+) -> Result<Option<UpdateExpressions>, QueryError> {
+    let ast::Statement::Update(update) = statement else {
+        return Ok(None);
+    };
+    let Statement::Update { assignments, .. } = native else {
+        return Ok(None);
+    };
+    let [binding] = relations.as_slice() else {
+        return Ok(None);
+    };
+    let assignments = update_assignments(&update.assignments, assignments, binding)?;
+    Ok(Some(UpdateExpressions {
+        assignments,
+        relations,
+        database,
+        connection: connection.cloned(),
+        parameter_types: prepared.parameters.clone(),
+        parameters: values.to_vec(),
+        materialization: RefCell::new(Materialization::new(EXECUTION_BYTES)),
+    }))
+}
+
+fn update_assignments(
+    ast_assignments: &[ast::Assignment],
+    native_assignments: &[(String, parser::ExprAst)],
+    binding: &Relation,
+) -> Result<Vec<(ast::Expr, ResultColumn)>, QueryError> {
+    ast_assignments
+        .iter()
+        .zip(native_assignments)
+        .map(|(assignment, (name, _))| {
+            let target = binding
+                .columns
+                .iter()
+                .find(|column| column.name == *name && !column.is_system_column())
+                .ok_or_else(|| {
+                    QueryError::new("42703", format!("column {name:?} does not exist"))
+                })?;
+            Ok((assignment.value.clone(), target.clone()))
+        })
+        .collect()
+}
+
+fn autocommit_result(
+    results: Result<Vec<QueryResult>, common::Error>,
+    progress: txn::WalProgress,
+) -> Result<QueryResult, QueryError> {
+    let results = match (results, progress) {
+        (Ok(results), _) => results,
+        (
+            Err(common::Error::TxnConflict(reason) | common::Error::TxnConflictNoRetry(reason)),
+            txn::WalProgress::BeforeAppend,
+        ) => {
+            return Err(QueryError::new("40001", reason));
+        }
+        (Err(error), txn::WalProgress::BeforeAppend) => return Err(error.into()),
+        (Err(error), _) => {
+            common::log_warn!("PG autocommit failed after WAL admission: {error}");
+            return Err(QueryError::new(
+                "40003",
+                "statement completion unknown; check the database state before retrying",
+            ));
+        }
+    };
+    let [result] = <[QueryResult; 1]>::try_from(results).map_err(|_| {
+        QueryError::new(
+            "40003",
+            "unexpected autocommit result; check the database state before retrying",
+        )
+    })?;
+    Ok(result)
 }
 
 /// The write commands offered by the single-statement autocommit listener.
@@ -265,10 +298,7 @@ fn lower_write(
     if values.len() != prepared.parameters.len() {
         return Err(super::BindError::Count.into());
     }
-    if relations
-        .iter()
-        .any(|relation| CatalogRelation::from_binding(relation).is_some())
-    {
+    if ctalog_relation_in_scope(relations) {
         return Err(QueryError::new(
             "25006",
             "PostgreSQL catalog relations are read-only",
@@ -286,47 +316,83 @@ fn lower_write(
         materialization: &memory,
     };
     let public = connection.is_none_or(ConnectionInfo::public_visible);
+    let lower = WriteLower {
+        scalars: &scalars,
+        database,
+        public,
+    };
     match statement {
         ast::Statement::CreateTable(create) => {
             Ok((create_table(create, connection, &scalars)?, None))
         }
-        ast::Statement::Insert(insert) => {
-            let (target, _) =
-                write_target(statement)?.ok_or_else(|| unsupported("INSERT target"))?;
-            Ok((
-                insert_values(insert, native_name(database, target, public)?, &scalars)?,
-                None,
-            ))
-        }
-        ast::Statement::Update(update) => {
-            let (target, _) =
-                write_target(statement)?.ok_or_else(|| unsupported("UPDATE target"))?;
-            update_rows(update, native_name(database, target, public)?, &scalars)
-        }
-        ast::Statement::Delete(delete) => {
-            let (target, _) =
-                write_target(statement)?.ok_or_else(|| unsupported("DELETE target"))?;
-            if delete.using.is_some()
-                || delete.returning.is_some()
-                || delete.output.is_some()
-                || delete.limit.is_some()
-                || !delete.tables.is_empty()
-                || !delete.order_by.is_empty()
-                || !delete.optimizer_hints.is_empty()
-            {
-                return Err(unsupported("DELETE clause"));
-            }
-            let (where_pred, locator) = locator::split_filter(delete.selection.as_ref(), &scalars)?;
-            Ok((
-                Statement::Delete {
-                    table: native_name(database, target, public)?,
-                    where_pred,
-                },
-                locator,
-            ))
-        }
+        ast::Statement::Insert(insert) => lower.lower_insert(statement, insert),
+        ast::Statement::Update(update) => lower.lower_update(statement, update),
+        ast::Statement::Delete(delete) => lower.lower_delete(statement, delete),
         _ => Err(unsupported("write command")),
     }
+}
+
+fn ctalog_relation_in_scope(relations: &[Relation]) -> bool {
+    relations
+        .iter()
+        .any(|relation| CatalogRelation::from_binding(relation).is_some())
+}
+
+struct WriteLower<'a, 'b> {
+    scalars: &'a Scalars<'b>,
+    database: &'a str,
+    public: bool,
+}
+
+impl WriteLower<'_, '_> {
+    fn target(&self, statement: &ast::Statement, kind: &str) -> Result<String, QueryError> {
+        let (target, _) = write_target(statement)?.ok_or_else(|| unsupported(kind))?;
+        native_name(self.database, target, self.public)
+    }
+
+    fn lower_insert(
+        &self,
+        statement: &ast::Statement,
+        insert: &ast::Insert,
+    ) -> Result<(Statement, Option<RowLocator>), QueryError> {
+        let table = self.target(statement, "INSERT target")?;
+        Ok((insert_values(insert, table, self.scalars)?, None))
+    }
+
+    fn lower_update(
+        &self,
+        statement: &ast::Statement,
+        update: &ast::Update,
+    ) -> Result<(Statement, Option<RowLocator>), QueryError> {
+        let table = self.target(statement, "UPDATE target")?;
+        update_rows(update, table, self.scalars)
+    }
+
+    fn lower_delete(
+        &self,
+        statement: &ast::Statement,
+        delete: &ast::Delete,
+    ) -> Result<(Statement, Option<RowLocator>), QueryError> {
+        let table = self.target(statement, "DELETE target")?;
+        if unsupported_delete_clause(delete) {
+            return Err(unsupported("DELETE clause"));
+        }
+        let (where_pred, locator) = locator::split_filter(delete.selection.as_ref(), self.scalars)?;
+        Ok((Statement::Delete { table, where_pred }, locator))
+    }
+}
+
+fn unsupported_delete_clause(delete: &ast::Delete) -> bool {
+    [
+        delete.using.is_some(),
+        delete.returning.is_some(),
+        delete.output.is_some(),
+        delete.limit.is_some(),
+        !delete.tables.is_empty(),
+        !delete.order_by.is_empty(),
+        !delete.optimizer_hints.is_empty(),
+    ]
+    .contains(&true)
 }
 
 fn create_table(
@@ -351,42 +417,7 @@ fn create_table(
     let name = native_name(scalars.database, &create.name, public)?;
     let mut columns = Vec::new();
     for column in &create.columns {
-        let name = parser::postgres::identifier(&column.name);
-        if !native_identifier(&name) {
-            return Err(unsupported("column name"));
-        }
-        if columns
-            .iter()
-            .any(|defined: &ColumnDef| defined.name == name)
-        {
-            return Err(QueryError::new(
-                "42701",
-                format!("column {name:?} specified more than once"),
-            ));
-        }
-        let descriptor = describe_type(&column.data_type, &name, true)?;
-        let (ty, type_text) = native_type(&descriptor)?;
-        let mut default = None;
-        let mut not_null = false;
-        for option in &column.options {
-            match &option.option {
-                ast::ColumnOption::Null if !not_null => {}
-                ast::ColumnOption::NotNull => not_null = true,
-                ast::ColumnOption::Default(expr) if default.is_none() => {
-                    default = Some(constant(expr, &descriptor, scalars)?)
-                }
-                _ => return Err(unsupported("column constraint or default")),
-            }
-        }
-        columns.push(ColumnDef {
-            name,
-            ty,
-            type_text: type_text.to_owned(),
-            default,
-            not_null,
-            comment: None,
-            sparse_store: None,
-        });
+        columns.push(create_table_column(column, scalars)?);
     }
     Ok(Statement::CreateTable {
         name,
@@ -396,36 +427,100 @@ fn create_table(
     })
 }
 
+fn create_table_column(
+    column: &ast::ColumnDef,
+    scalars: &Scalars<'_>,
+) -> Result<ColumnDef, QueryError> {
+    let name = parser::postgres::identifier(&column.name);
+    if !native_identifier(&name) {
+        return Err(unsupported("column name"));
+    }
+    let descriptor = describe_type(&column.data_type, &name, true)?;
+    let (ty, type_text) = native_type(&descriptor)?;
+    let (default, not_null) = column_defaults(column, &descriptor, scalars)?;
+    Ok(ColumnDef {
+        name,
+        ty,
+        type_text: type_text.to_owned(),
+        default,
+        not_null,
+        comment: None,
+        sparse_store: None,
+    })
+}
+
+fn column_defaults(
+    column: &ast::ColumnDef,
+    descriptor: &ResultColumn,
+    scalars: &Scalars<'_>,
+) -> Result<(Option<Literal>, bool), QueryError> {
+    let mut default = None;
+    let mut not_null = false;
+    for option in &column.options {
+        match &option.option {
+            ast::ColumnOption::Null if !not_null => {}
+            ast::ColumnOption::NotNull => not_null = true,
+            ast::ColumnOption::Default(expr) if default.is_none() => {
+                default = Some(constant(expr, descriptor, scalars)?)
+            }
+            _ => return Err(unsupported("column constraint or default")),
+        }
+    }
+    Ok((default, not_null))
+}
+
 fn insert_values(
     insert: &ast::Insert,
     table: String,
     scalars: &Scalars<'_>,
 ) -> Result<Statement, QueryError> {
-    if !insert.into
-        || insert.on.is_some()
-        || insert.returning.is_some()
-        || insert.table_alias.is_some()
-        || insert.output.is_some()
-        || insert.overwrite
-        || insert.or.is_some()
-        || insert.ignore
-        || !insert.optimizer_hints.is_empty()
-        || !insert.assignments.is_empty()
-        || insert.partitioned.is_some()
-        || !insert.after_columns.is_empty()
-        || insert.has_table_keyword
-        || insert.replace_into
-        || insert.priority.is_some()
-        || insert.insert_alias.is_some()
-        || insert.settings.is_some()
-        || insert.format_clause.is_some()
-        || insert.multi_table_insert_type.is_some()
-        || !insert.multi_table_into_clauses.is_empty()
-        || !insert.multi_table_when_clauses.is_empty()
-        || insert.multi_table_else_clause.is_some()
-    {
+    if unsupported_insert_clause(insert) {
         return Err(unsupported("INSERT clause"));
     }
+    let values = insert_values_source(insert)?;
+    let names = insert_names(insert)?;
+    let [binding] = scalars.relations else {
+        return Err(QueryError::new("42P01", "INSERT target not found"));
+    };
+    let columns = insert_targets(&names, binding)?;
+    let rows = insert_rows(values, &columns, scalars)?;
+    let columns = (!names.is_empty()).then_some(names);
+    Ok(Statement::Insert {
+        table,
+        columns,
+        rows,
+    })
+}
+
+fn unsupported_insert_clause(insert: &ast::Insert) -> bool {
+    [
+        !insert.into,
+        insert.on.is_some(),
+        insert.returning.is_some(),
+        insert.table_alias.is_some(),
+        insert.output.is_some(),
+        insert.overwrite,
+        insert.or.is_some(),
+        insert.ignore,
+        !insert.optimizer_hints.is_empty(),
+        !insert.assignments.is_empty(),
+        insert.partitioned.is_some(),
+        !insert.after_columns.is_empty(),
+        insert.has_table_keyword,
+        insert.replace_into,
+        insert.priority.is_some(),
+        insert.insert_alias.is_some(),
+        insert.settings.is_some(),
+        insert.format_clause.is_some(),
+        insert.multi_table_insert_type.is_some(),
+        !insert.multi_table_into_clauses.is_empty(),
+        !insert.multi_table_when_clauses.is_empty(),
+        insert.multi_table_else_clause.is_some(),
+    ]
+    .contains(&true)
+}
+
+fn insert_values_source(insert: &ast::Insert) -> Result<&ast::Values, QueryError> {
     let source = insert
         .source
         .as_deref()
@@ -433,54 +528,73 @@ fn insert_values(
     let ast::SetExpr::Values(values) = source.body.as_ref() else {
         return Err(unsupported("INSERT without VALUES"));
     };
-    if values.explicit_row
-        || values.value_keyword
-        || source.with.is_some()
-        || source.order_by.is_some()
-        || source.limit_clause.is_some()
-        || !source.locks.is_empty()
-        || source.fetch.is_some()
-        || source.for_clause.is_some()
-        || source.settings.is_some()
-        || source.format_clause.is_some()
-        || !source.pipe_operators.is_empty()
-    {
+    if unsupported_insert_source(source, values) {
         return Err(unsupported("INSERT source clause"));
     }
+    Ok(values)
+}
+
+fn unsupported_insert_source(source: &ast::Query, values: &ast::Values) -> bool {
+    [
+        values.explicit_row,
+        values.value_keyword,
+        source.with.is_some(),
+        source.order_by.is_some(),
+        source.limit_clause.is_some(),
+        !source.locks.is_empty(),
+        source.fetch.is_some(),
+        source.for_clause.is_some(),
+        source.settings.is_some(),
+        source.format_clause.is_some(),
+        !source.pipe_operators.is_empty(),
+    ]
+    .contains(&true)
+}
+
+fn insert_names(insert: &ast::Insert) -> Result<Vec<String>, QueryError> {
     let names = insert
         .columns
         .iter()
         .map(target_column)
         .collect::<Result<Vec<_>, _>>()?;
-    if names.iter().collect::<HashSet<_>>().len() != names.len() {
+    let unique: HashSet<&String> = names.iter().collect();
+    if unique.len() != names.len() {
         return Err(QueryError::new(
             "42701",
             "an INSERT target column was specified more than once",
         ));
     }
-    let [binding] = scalars.relations else {
-        return Err(QueryError::new("42P01", "INSERT target not found"));
-    };
-    let columns = if names.is_empty() {
-        binding
+    Ok(names)
+}
+
+fn insert_targets<'a>(
+    names: &[String],
+    binding: &'a Relation,
+) -> Result<Vec<&'a ResultColumn>, QueryError> {
+    if names.is_empty() {
+        return Ok(binding
             .columns
             .iter()
             .filter(|column| !column.is_system_column())
-            .collect::<Vec<_>>()
-    } else {
-        names
-            .iter()
-            .map(|name| {
-                binding
-                    .columns
-                    .iter()
-                    .find(|column| column.name == *name && !column.is_system_column())
-                    .ok_or_else(|| {
-                        QueryError::new("42703", format!("column {name:?} does not exist"))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
+            .collect());
+    }
+    names
+        .iter()
+        .map(|name| {
+            binding
+                .columns
+                .iter()
+                .find(|column| column.name == *name && !column.is_system_column())
+                .ok_or_else(|| QueryError::new("42703", format!("column {name:?} does not exist")))
+        })
+        .collect()
+}
+
+fn insert_rows(
+    values: &ast::Values,
+    columns: &[&ResultColumn],
+    scalars: &Scalars<'_>,
+) -> Result<Vec<Vec<Literal>>, QueryError> {
     let mut rows = Vec::new();
     for row in &values.rows {
         if row.len() != columns.len() {
@@ -491,17 +605,12 @@ fn insert_values(
         }
         rows.push(
             row.iter()
-                .zip(&columns)
+                .zip(columns)
                 .map(|(expr, target)| constant(expr, target, scalars))
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
-    let columns = (!names.is_empty()).then_some(names);
-    Ok(Statement::Insert {
-        table,
-        columns,
-        rows,
-    })
+    Ok(rows)
 }
 
 fn update_rows(
@@ -509,44 +618,13 @@ fn update_rows(
     table: String,
     scalars: &Scalars<'_>,
 ) -> Result<(Statement, Option<RowLocator>), QueryError> {
-    if update.from.is_some()
-        || update.returning.is_some()
-        || update.output.is_some()
-        || update.or.is_some()
-        || update.limit.is_some()
-        || !update.order_by.is_empty()
-        || !update.optimizer_hints.is_empty()
-    {
+    if unsupported_update_clause(update) {
         return Err(unsupported("UPDATE clause"));
     }
     let [binding] = scalars.relations else {
         return Err(QueryError::new("42P01", "UPDATE target not found"));
     };
-    let mut assignments = Vec::new();
-    for assignment in &update.assignments {
-        let ast::AssignmentTarget::ColumnName(name) = &assignment.target else {
-            return Err(unsupported("UPDATE assignment target"));
-        };
-        let name = target_column(name)?;
-        let target = binding
-            .columns
-            .iter()
-            .find(|column| column.name == name && !column.is_system_column())
-            .ok_or_else(|| QueryError::new("42703", format!("column {name:?} does not exist")))?;
-        if assignments.iter().any(|(column, _)| column == &name) {
-            return Err(QueryError::new(
-                "42701",
-                format!("column {name:?} specified more than once"),
-            ));
-        }
-        let expr = if let Some(value) = scalars.constant(&assignment.value)? {
-            let source = scalars.describe(&assignment.value)?.data_type;
-            parser::ExprAst::Literal(write_literal(scalars.cast_value(value, source, target)?))
-        } else {
-            lower_expr(&assignment.value, scalars)?
-        };
-        assignments.push((name, expr));
-    }
+    let assignments = update_assignments_ast(update, binding, scalars)?;
     let (where_pred, locator) = locator::split_filter(update.selection.as_ref(), scalars)?;
     Ok((
         Statement::Update {
@@ -556,6 +634,65 @@ fn update_rows(
         },
         locator,
     ))
+}
+
+fn unsupported_update_clause(update: &ast::Update) -> bool {
+    [
+        update.from.is_some(),
+        update.returning.is_some(),
+        update.output.is_some(),
+        update.or.is_some(),
+        update.limit.is_some(),
+        !update.order_by.is_empty(),
+        !update.optimizer_hints.is_empty(),
+    ]
+    .contains(&true)
+}
+
+fn update_assignments_ast(
+    update: &ast::Update,
+    binding: &Relation,
+    scalars: &Scalars<'_>,
+) -> Result<Vec<(String, parser::ExprAst)>, QueryError> {
+    let mut assignments: Vec<(String, parser::ExprAst)> = Vec::new();
+    for assignment in &update.assignments {
+        let ast::AssignmentTarget::ColumnName(name) = &assignment.target else {
+            return Err(unsupported("UPDATE assignment target"));
+        };
+        let name = target_column(name)?;
+        let target = update_target(binding, &name)?;
+        if assignments.iter().any(|(column, _)| column == &name) {
+            return Err(QueryError::new(
+                "42701",
+                format!("column {name:?} specified more than once"),
+            ));
+        }
+        let expr = update_value(&assignment.value, target, scalars)?;
+        assignments.push((name, expr));
+    }
+    Ok(assignments)
+}
+
+fn update_target<'a>(binding: &'a Relation, name: &str) -> Result<&'a ResultColumn, QueryError> {
+    binding
+        .columns
+        .iter()
+        .find(|column| column.name == name && !column.is_system_column())
+        .ok_or_else(|| QueryError::new("42703", format!("column {name:?} does not exist")))
+}
+
+fn update_value(
+    expr: &ast::Expr,
+    target: &ResultColumn,
+    scalars: &Scalars<'_>,
+) -> Result<parser::ExprAst, QueryError> {
+    let Some(value) = scalars.constant(expr)? else {
+        return lower_expr(expr, scalars);
+    };
+    let source = scalars.describe(expr)?.data_type;
+    Ok(parser::ExprAst::Literal(write_literal(
+        scalars.cast_value(value, source, target)?,
+    )))
 }
 
 fn native_name(database: &str, name: &ast::ObjectName, public: bool) -> Result<String, QueryError> {
@@ -590,7 +727,7 @@ fn constant(
     Ok(write_literal(scalars.cast_value(value, source, target)?))
 }
 
-fn write_literal(value: Value) -> Literal {
+pub(super) fn write_literal(value: Value) -> Literal {
     match value {
         Value::Null => Literal::Null,
         Value::Int(value) => Literal::Int(value),
@@ -618,185 +755,10 @@ fn native_type(column: &ResultColumn) -> Result<(LogicalType, &'static str), Que
 }
 
 fn unsupported(feature: &str) -> QueryError {
-    QueryError::new(
-        "0A000",
-        format!("unsupported PostgreSQL autocommit {feature}"),
-    )
+    let message = format!("unsupported PostgreSQL autocommit {feature}");
+    QueryError::new("0A000", message)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use storage::{WalCmd, WalManager};
-
-    #[tokio::test]
-    async fn postgres_update_refuses_a_stale_column_layout_before_wal_submission() {
-        let scratch =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
-        tokio::fs::create_dir_all(&scratch).await.unwrap();
-        let directory = tempfile::Builder::new()
-            .prefix("pg-stale-update-")
-            .tempdir_in(scratch)
-            .unwrap();
-        let engine = Arc::new(
-            Engine::open_async(directory.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        engine.execute("CREATE TABLE shape (unused INT, id INT, src INT, dst INT); INSERT INTO shape VALUES (9, 1, 10, 100)").await.unwrap();
-        let session = engine.open_session("default_db");
-        let sql = "UPDATE shape SET dst = src + 1 WHERE id = 1";
-        let connection = ConnectionInfo::new(
-            "127.0.0.1:5432".parse().unwrap(),
-            1,
-            String::new(),
-            "postgres".into(),
-        )
-        .with_autocommit_writes(true);
-        let prepared = engine
-            .prepare_postgres(session, sql.to_owned(), &[], Some(&connection))
-            .await
-            .unwrap();
-        let relations = engine
-            .postgres_relations(
-                session,
-                prepared.statement.as_deref().unwrap(),
-                Some(&connection),
-            )
-            .await
-            .unwrap();
-
-        engine
-            .execute("ALTER TABLE shape DROP COLUMN unused")
-            .await
-            .unwrap();
-        let wal = directory.path().join("wal/wal.log");
-        let entries = WalManager::read_all(&wal).await.unwrap().len();
-        let stale = UpdateExpressions {
-            assignments: Vec::new(),
-            relations,
-            database: "default_db".into(),
-            connection: Some(connection.clone()),
-            parameter_types: Vec::new(),
-            parameters: Vec::new(),
-            materialization: RefCell::new(Materialization::new(EXECUTION_BYTES)),
-        };
-        let result = PG_UPDATE_EXPRESSIONS
-            .scope(stale, engine.execute(sql))
-            .await;
-        assert!(matches!(result, Err(common::Error::TxnConflictNoRetry(_))));
-        assert_eq!(WalManager::read_all(&wal).await.unwrap().len(), entries);
-        assert_eq!(
-            engine.execute("SELECT dst FROM shape").await.unwrap()[0].rows_text(),
-            [["100"]]
-        );
-
-        engine
-            .execute_postgres_write(session, &prepared, &[], Some(&connection))
-            .await
-            .unwrap();
-        assert_eq!(
-            engine.execute("SELECT dst FROM shape").await.unwrap()[0].rows_text(),
-            [["11"]]
-        );
-    }
-
-    #[tokio::test]
-    async fn each_postgres_write_statement_has_its_own_wal_entry() {
-        let scratch =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let dir = tempfile::Builder::new()
-            .prefix("pg-statement-wal-")
-            .tempdir_in(scratch)
-            .unwrap();
-        let wal = dir.path().join("wal/wal.log");
-
-        {
-            let engine = Arc::new(
-                Engine::open_async(dir.path(), Default::default())
-                    .await
-                    .unwrap(),
-            );
-            engine
-                .execute("CREATE TABLE sample (id INT, note VARCHAR NOT NULL)")
-                .await
-                .unwrap();
-            let session = engine.open_session("default_db");
-            let connection = ConnectionInfo::new(
-                "127.0.0.1:5432".parse().unwrap(),
-                1,
-                String::new(),
-                "postgres".into(),
-            )
-            .with_autocommit_writes(true);
-            let write = async |sql: &str| {
-                let prepared = engine
-                    .prepare_postgres(session, sql.to_owned(), &[], Some(&connection))
-                    .await?;
-                engine
-                    .execute_postgres_write(session, &prepared, &[], Some(&connection))
-                    .await
-            };
-
-            let start = WalManager::read_all(&wal).await.unwrap().len();
-            assert!(matches!(
-                write("INSERT INTO sample VALUES (1, 'a'), (2, 'b')")
-                    .await
-                    .unwrap(),
-                QueryResult::Inserted { count: 2 }
-            ));
-            let after_insert = WalManager::read_all(&wal).await.unwrap();
-            let [insert] = &after_insert[start..] else {
-                panic!("expected one INSERT WAL entry");
-            };
-            assert!(
-                matches!(insert.cmds.as_slice(), [WalCmd::Append { row_ranges, .. }] if row_ranges.iter().map(|(_, n)| n).sum::<u64>() == 2)
-            );
-
-            let overflow = write("UPDATE sample SET id = id + 2147483646 WHERE id <= 2")
-                .await
-                .unwrap_err();
-            assert_eq!(overflow.code, "22003");
-            assert_eq!(WalManager::read_all(&wal).await.unwrap().len(), start + 1);
-
-            assert!(matches!(
-                write("UPDATE sample SET id = id + 10 WHERE id <= 2")
-                    .await
-                    .unwrap(),
-                QueryResult::Updated { count: 2 }
-            ));
-            let after_update = WalManager::read_all(&wal).await.unwrap();
-            let [insert, update] = &after_update[start..] else {
-                panic!("expected separate INSERT and UPDATE WAL entries");
-            };
-            assert_ne!(insert.txn_id, update.txn_id);
-            assert!(insert.commit_ts < update.commit_ts);
-            assert!(
-                matches!(update.cmds.as_slice(), [WalCmd::Delete { row_ids, .. }, WalCmd::Append { row_ranges, .. }]
-                if row_ids.len() == 2 && row_ranges.iter().map(|(_, n)| n).sum::<u64>() == 2)
-            );
-
-            assert!(write("INSERT INTO sample VALUES (90, 'c'), (91, NULL)")
-                .await
-                .is_err());
-            assert_eq!(WalManager::read_all(&wal).await.unwrap().len(), start + 2);
-            assert_eq!(engine.row_count("sample").unwrap(), 2);
-        }
-
-        let reopened = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        let result = reopened
-            .execute("SELECT id FROM sample ORDER BY id")
-            .await
-            .unwrap();
-        let [QueryResult::Rows { rows, .. }] = result.as_slice() else {
-            panic!("expected rows after reopening");
-        };
-        assert_eq!(
-            rows.rows(),
-            vec![vec![Value::Int(11)], vec![Value::Int(12)]]
-        );
-    }
-}
+#[path = "write_tests_ut.rs"]
+mod tests;

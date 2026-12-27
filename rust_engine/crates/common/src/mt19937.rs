@@ -74,7 +74,9 @@ impl Mt19937 {
             let mut draw = || 2.0 * (self.next_u32() as f32 / 4_294_967_296.0f32) - 1.0;
             let x = draw();
             let y = draw();
-            let r2 = x * x + y * y;
+            // The reference compiler contracts `x * x + y * y` to an FMA on
+            // `x`; the projection matrix in the SMVE chunk depends on it.
+            let r2 = x.mul_add(x, y * y);
             if r2 > 1.0 || r2 == 0.0 {
                 continue;
             }

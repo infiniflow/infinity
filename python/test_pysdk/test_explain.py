@@ -3,10 +3,10 @@ import polars as pl
 import pytest
 from infinity.common import ConflictType
 from infinity.errors import ErrorCode
-from infinity.infinity_http import infinity_http
 from infinity.table import ExplainType
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.mark.usefixtures("http")

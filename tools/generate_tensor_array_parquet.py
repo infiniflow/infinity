@@ -1,36 +1,25 @@
-import argparse
-import os
+"""Generate the tensor-array parquet import/export fixture."""
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
+from generate_util import parquet as parquet_util
+from generate_util import slt as slt_util
+from generate_util.cli import run_generate
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
-    parquet_dir = "./test/data/parquet"
-    import_slt_dir = "./test/sql/dml/import"
-
-    table_name = "parquet_tensor_array_table"
-    table_name1 = "parquet_tensor_array_table1"
-    table_name_err = "parquet_tensor_array_table_err"
-    parquet_filename = "gen_tensor_array.parquet"
-    parquet_filename1 = "gen_tensor_array1.parquet"
-    parquet_path = parquet_dir + "/" + parquet_filename
-    import_slt_path = import_slt_dir + "/test_import_gen_parquet_tensor_array.slt"
-    copy_path = copy_dir + "/" + parquet_filename
-    copy_path1 = copy_dir + "/tmp/" + parquet_filename1
-
-    os.makedirs(parquet_dir, exist_ok=True)
-    os.makedirs(import_slt_dir, exist_ok=True)
-    if (
-        os.path.exists(parquet_path)
-        and os.path.exists(import_slt_path)
-        and not generate_if_exists
-    ):
-        print(
-            f"File {parquet_path} and {import_slt_path} already existed. Skip Generating."
-        )
+    case = parquet_util.prepare_parquet_case(
+        generate_if_exists, copy_dir, "tensor_array"
+    )
+    if case is None:
         return
+    table_name = case.table_name
+    table_name1 = case.table_name1
+    table_name_err = case.table_name_err
+    parquet_path = case.parquet_path
+    import_slt_path = case.import_slt_path
+    copy_path = case.copy_path
+    copy_path1 = case.copy_path1
 
     row_n = 10
     dim = 5
@@ -54,126 +43,41 @@ def generate(generate_if_exists: bool, copy_dir: str):
             tensor_array.append(tensor)
         data.append(tensor_array)
 
-    col1 = pa.array(range(row_n), type=pa.int32())
-    col2 = pa.array(data, type=pa.list_(pa.list_(pa.list_(pa.int32(), dim))))
-    table = pa.table({"c1": col1, "c2": col2})
-
-    with pq.ParquetWriter(parquet_path, table.schema) as writer:
-        writer.write_table(table)
+    parquet_util.write_two_column_parquet(
+        parquet_path, data, pa.list_(pa.list_(pa.list_(pa.int32(), dim)))
+    )
 
     # t = pq.read_table(parquet_path)
     # print(t)
-    with open(import_slt_path, "w") as slt_file:
-
-        def write_query():
-            for row_id in range(row_n):
-                slt_file.write(f"{row_id} [")
-                for i in range(len(data[row_id])):
+    def write_rows(slt_file):
+        for row_id in range(row_n):
+            slt_file.write(f"{row_id} [")
+            for i in range(len(data[row_id])):
+                slt_file.write("[")
+                for j in range(len(data[row_id][i])):
                     slt_file.write("[")
-                    for j in range(len(data[row_id][i])):
-                        slt_file.write("[")
-                        for k in range(dim):
-                            slt_file.write(f"{data[row_id][i][j][k]}")
-                            if k != dim - 1:
-                                slt_file.write(",")
-                        slt_file.write("]")
-                        if j != len(data[row_id][i]) - 1:
-                            slt_file.write(",")
+                    parquet_util.write_int_list(slt_file, data[row_id][i][j])
                     slt_file.write("]")
-                    if i != len(data[row_id]) - 1:
+                    if j != len(data[row_id][i]) - 1:
                         slt_file.write(",")
-                slt_file.write("]\n")
-            slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
+                slt_file.write("]")
+                if i != len(data[row_id]) - 1:
+                    slt_file.write(",")
+            slt_file.write("]\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} (c1 INT, c2 TENSORARRAY(INT, {dim}));\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COPY {table_name} FROM '{copy_path}' WITH (FORMAT PARQUET);\n")
-        slt_file.write("\n")
-
-        slt_file.write("query I\n")
-        slt_file.write(f"SELECT * FROM {table_name};\n")
-        slt_file.write("----\n")
-        write_query()
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"COPY {table_name} TO '{copy_path1}' WITH (FORMAT PARQUET);\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name1};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name1} (c1 INT, c2 TENSORARRAY(INT, {dim}));\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"COPY {table_name1} FROM '{copy_path1}' WITH (FORMAT PARQUET);\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("query II\n")
-        slt_file.write(f"SELECT * FROM {table_name1};\n")
-        slt_file.write("----\n")
-        write_query()
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name1};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
-
-        # import with incompactible schema
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name_err};\n")
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name_err} (c1 INT, c2 TENSORARRAY(INT, {dim + 1}));\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement error\n")
-        slt_file.write(
-            f"COPY {table_name_err} FROM '{copy_path}' WITH (FORMAT PARQUET);\n"
-        )
-        slt_file.write("\n")
-
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name_err};\n")
-        slt_file.write("\n")
+    slt_util.write_parquet_import_slt(
+        import_slt_path,
+        table_name=table_name,
+        table_name1=table_name1,
+        table_name_err=table_name_err,
+        copy_path=copy_path,
+        copy_path1=copy_path1,
+        column_def=f"c2 TENSORARRAY(INT, {dim})",
+        column_def_err=f"c2 TENSORARRAY(INT, {dim + 1})",
+        write_rows=write_rows,
+    )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate parquet data for test")
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

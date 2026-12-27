@@ -37,6 +37,60 @@ pub fn kmeans_l2(
     partition_num: usize,
     iteration_max: usize,
 ) -> Result<Vec<f32>> {
+    validate_kmeans_inputs(dimension, vectors.len(), vector_count, partition_num)?;
+    let iteration_max = iteration_max.max(1);
+    let max_num = 256 * partition_num;
+    let (training, training_num) =
+        sample_training_vectors(vectors, vector_count, dimension, max_num);
+    let mut centroids = seed_centroids(&training, training_num, dimension, partition_num);
+
+    let mut partition_id = vec![0u32; training_num];
+    let mut previous_total = f32::MAX;
+    let threads = super::plaid_kmeans_threads();
+    for _ in 0..iteration_max {
+        // Assign every training vector to its nearest centroid.
+        //
+        // This is the whole cost of the iteration - `training_num` vectors
+        // against `partition_num` centroids - and one thread walked all of it.
+        // The assignments are independent, so the rows are split evenly and
+        // each thread sums its own distance; the per-thread sums are then added
+        // in a fixed order so the result does not depend on thread arrival.
+        let total_distance = assign_all_rows(
+            &training,
+            dimension,
+            partition_num,
+            &centroids,
+            &mut partition_id,
+            training_num,
+            threads,
+        );
+        let mut counts = vec![0u32; partition_num];
+        for &p in &partition_id {
+            counts[p as usize] += 1;
+        }
+        update_centroids_means(
+            &training,
+            dimension,
+            partition_num,
+            &partition_id,
+            &counts,
+            &mut centroids,
+        );
+        split_empty_partitions(&mut counts, &mut centroids, partition_num, dimension);
+        if total_distance >= previous_total {
+            break;
+        }
+        previous_total = total_distance;
+    }
+    Ok(centroids)
+}
+
+fn validate_kmeans_inputs(
+    dimension: usize,
+    buffer_len: usize,
+    vector_count: usize,
+    partition_num: usize,
+) -> Result<()> {
     if dimension == 0 || vector_count == 0 {
         return Err(Error::Invalid(
             "GetKMeansCentroids: dimension and vector_count must be positive".into(),
@@ -47,144 +101,154 @@ pub fn kmeans_l2(
             "GetKMeansCentroids: partition_num cannot exceed vector_count".into(),
         ));
     }
-    if vectors.len() < vector_count * dimension {
+    if buffer_len < vector_count * dimension {
         return Err(Error::Invalid(
             "GetKMeansCentroids: vector buffer too short".into(),
         ));
     }
-    let iteration_max = iteration_max.max(1);
-    let max_num = 256 * partition_num;
-    let (training, training_num) = if vector_count > max_num {
-        let ids = random_permutation(vector_count, max_num);
-        let mut sampled = Vec::with_capacity(max_num * dimension);
-        for id in ids {
-            let id = id as usize;
-            sampled.extend_from_slice(&vectors[id * dimension..(id + 1) * dimension]);
-        }
-        (sampled, max_num)
-    } else {
-        (vectors[..vector_count * dimension].to_vec(), vector_count)
-    };
+    Ok(())
+}
 
+fn sample_training_vectors(
+    vectors: &[f32],
+    vector_count: usize,
+    dimension: usize,
+    max_num: usize,
+) -> (Vec<f32>, usize) {
+    if vector_count <= max_num {
+        return (vectors[..vector_count * dimension].to_vec(), vector_count);
+    }
+    let ids = random_permutation(vector_count, max_num);
+    let mut sampled = Vec::with_capacity(max_num * dimension);
+    for id in ids {
+        let id = id as usize;
+        sampled.extend_from_slice(&vectors[id * dimension..(id + 1) * dimension]);
+    }
+    (sampled, max_num)
+}
+
+fn seed_centroids(
+    training: &[f32],
+    training_num: usize,
+    dimension: usize,
+    partition_num: usize,
+) -> Vec<f32> {
     let seed_ids = random_permutation(training_num, partition_num);
     let mut centroids = Vec::with_capacity(partition_num * dimension);
     for id in seed_ids {
         let id = id as usize;
         centroids.extend_from_slice(&training[id * dimension..(id + 1) * dimension]);
     }
+    centroids
+}
 
-    let mut partition_id = vec![0u32; training_num];
-    let mut previous_total = f32::MAX;
-    let threads = std::env::var("INF_KMEANS_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        });
-    for _ in 0..iteration_max {
-        // Assign every training vector to its nearest centroid.
-        //
-        // This is the whole cost of the iteration - `training_num` vectors
-        // against `partition_num` centroids - and one thread walked all of it.
-        // The assignments are independent, so the rows are split evenly and
-        // each thread sums its own distance; the per-thread sums are then added
-        // in a fixed order so the result does not depend on thread arrival.
-        let total_distance = if threads <= 1 || training_num < 4096 {
-            assign_rows(
-                &training,
-                dimension,
-                partition_num,
-                &centroids,
-                &mut partition_id,
-                0,
-            )
-        } else {
-            let chunk = training_num.div_ceil(threads);
-            let mut sums = vec![0f32; threads];
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                let mut rest: &mut [u32] = &mut partition_id;
-                for (t, slot) in sums.iter_mut().enumerate() {
-                    let start = t * chunk;
-                    let end = (start + chunk).min(training_num);
-                    if start >= end {
-                        *slot = 0.0;
-                        continue;
-                    }
-                    // Take the next slice off the front: `rest` has already
-                    // lost the previous chunks, so the offset inside it is
-                    // always zero.
-                    let (mine, tail) = rest.split_at_mut(end - start);
-                    rest = tail;
-                    let training = &training;
-                    let centroids = &centroids;
-                    handles.push(scope.spawn(move || {
-                        *slot =
-                            assign_rows(training, dimension, partition_num, centroids, mine, start);
-                    }));
-                }
-                for h in handles {
-                    h.join().unwrap();
-                }
-            });
-            sums.iter().sum::<f32>()
-        };
-        let mut counts = vec![0u32; partition_num];
-        for &p in &partition_id {
-            counts[p as usize] += 1;
-        }
-
-        // Recompute centroids as the mean of their members.
-        let mut sums = vec![0f32; partition_num * dimension];
-        for (i, &p) in partition_id.iter().enumerate() {
-            let at = p as usize * dimension;
-            for d in 0..dimension {
-                sums[at + d] += training[i * dimension + d];
-            }
-        }
-        for k in 0..partition_num {
-            if counts[k] > 0 {
-                let inv = 1.0f32 / counts[k] as f32;
-                for d in 0..dimension {
-                    centroids[k * dimension + d] = sums[k * dimension + d] * inv;
-                }
-            }
-        }
-
-        // A vacant partition splits the largest one.
-        for i in 0..partition_num {
-            if counts[i] != 0 {
+#[allow(clippy::too_many_arguments)]
+fn assign_all_rows(
+    training: &[f32],
+    dimension: usize,
+    partition_num: usize,
+    centroids: &[f32],
+    partition_id: &mut [u32],
+    training_num: usize,
+    threads: usize,
+) -> f32 {
+    if threads <= 1 || training_num < 4096 {
+        return assign_rows(
+            training,
+            dimension,
+            partition_num,
+            centroids,
+            partition_id,
+            0,
+        );
+    }
+    let chunk = training_num.div_ceil(threads);
+    let mut sums = vec![0f32; threads];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        let mut rest: &mut [u32] = partition_id;
+        for (t, slot) in sums.iter_mut().enumerate() {
+            let start = t * chunk;
+            let end = (start + chunk).min(training_num);
+            if start >= end {
+                *slot = 0.0;
                 continue;
             }
-            let mut max_id = 0usize;
-            let mut max_count = 0u32;
-            for (j, &c) in counts.iter().enumerate() {
-                if c > max_count {
-                    max_id = j;
-                    max_count = c;
-                }
-            }
-            counts[i] = max_count / 2;
-            counts[max_id] -= counts[i];
-            let src = centroids[max_id * dimension..(max_id + 1) * dimension].to_vec();
-            centroids[i * dimension..(i + 1) * dimension].copy_from_slice(&src);
-            const EPSILON: f32 = 1.0 / 1024.0;
-            let plus = 1.0 + EPSILON;
-            let minus = 1.0 - EPSILON;
-            for d in 0..dimension {
-                centroids[i * dimension + d] *= if d & 1 == 1 { plus } else { minus };
-                centroids[max_id * dimension + d] *= if d & 1 == 1 { minus } else { plus };
-            }
+            // Take the next slice off the front: `rest` has already
+            // lost the previous chunks, so the offset inside it is
+            // always zero.
+            let (mine, tail) = rest.split_at_mut(end - start);
+            rest = tail;
+            let training = &training;
+            let centroids = &centroids;
+            handles.push(scope.spawn(move || {
+                *slot = assign_rows(training, dimension, partition_num, centroids, mine, start);
+            }));
         }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    sums.iter().sum::<f32>()
+}
 
-        if total_distance >= previous_total {
-            break;
+fn update_centroids_means(
+    training: &[f32],
+    dimension: usize,
+    partition_num: usize,
+    partition_id: &[u32],
+    counts: &[u32],
+    centroids: &mut [f32],
+) {
+    // Recompute centroids as the mean of their members.
+    let mut sums = vec![0f32; partition_num * dimension];
+    for (i, &p) in partition_id.iter().enumerate() {
+        let at = p as usize * dimension;
+        for d in 0..dimension {
+            sums[at + d] += training[i * dimension + d];
         }
-        previous_total = total_distance;
     }
-    Ok(centroids)
+    for k in 0..partition_num {
+        if counts[k] > 0 {
+            let inv = 1.0f32 / counts[k] as f32;
+            for d in 0..dimension {
+                centroids[k * dimension + d] = sums[k * dimension + d] * inv;
+            }
+        }
+    }
+}
+
+fn split_empty_partitions(
+    counts: &mut [u32],
+    centroids: &mut [f32],
+    partition_num: usize,
+    dimension: usize,
+) {
+    // A vacant partition splits the largest one.
+    for i in 0..partition_num {
+        if counts[i] != 0 {
+            continue;
+        }
+        let mut max_id = 0usize;
+        let mut max_count = 0u32;
+        for (j, &c) in counts.iter().enumerate() {
+            if c > max_count {
+                max_id = j;
+                max_count = c;
+            }
+        }
+        counts[i] = max_count / 2;
+        counts[max_id] -= counts[i];
+        let src = centroids[max_id * dimension..(max_id + 1) * dimension].to_vec();
+        centroids[i * dimension..(i + 1) * dimension].copy_from_slice(&src);
+        const EPSILON: f32 = 1.0 / 1024.0;
+        let plus = 1.0 + EPSILON;
+        let minus = 1.0 - EPSILON;
+        for d in 0..dimension {
+            centroids[i * dimension + d] *= if d & 1 == 1 { plus } else { minus };
+            centroids[max_id * dimension + d] *= if d & 1 == 1 { minus } else { plus };
+        }
+    }
 }
 
 /// Assigns the training rows in `slots` to their nearest centroid, returning
@@ -306,6 +370,71 @@ pub struct PlaidGlobalCentroids {
     quantizer: Option<PlaidQuantizer>,
 }
 
+fn read_global_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
+    super::read_u32_le_at(bytes, at, "PlaidGlobalCentroids::Load: truncated")
+}
+
+fn read_global_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
+    super::read_f32_le_at(bytes, at, "PlaidGlobalCentroids::Load: truncated")
+}
+
+fn read_global_header(
+    bytes: &[u8],
+    at: &mut usize,
+    embedding_dimension: u32,
+    nbits: u32,
+) -> Result<u32> {
+    let stored_dim = read_global_u32(bytes, at)?;
+    let stored_nbits = read_global_u32(bytes, at)?;
+    if stored_dim != embedding_dimension || stored_nbits != nbits {
+        return Err(Error::Invalid(
+            "PlaidGlobalCentroids::Load: header mismatch".into(),
+        ));
+    }
+    read_global_u32(bytes, at)
+}
+
+fn read_global_quantizer_flag(bytes: &[u8], at: &mut usize) -> Result<bool> {
+    let flag = *bytes
+        .get(*at)
+        .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?;
+    *at += 1;
+    Ok(flag != 0)
+}
+
+fn read_global_float_arrays(
+    bytes: &[u8],
+    at: &mut usize,
+    count: usize,
+    n_centroids: usize,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let centroids_data = (0..count)
+        .map(|_| read_global_f32(bytes, at))
+        .collect::<Result<_>>()?;
+    let centroid_norms = (0..n_centroids)
+        .map(|_| read_global_f32(bytes, at))
+        .collect::<Result<_>>()?;
+    Ok((centroids_data, centroid_norms))
+}
+
+fn read_global_quantizer(
+    this: &mut PlaidGlobalCentroids,
+    bytes: &[u8],
+    at: &mut usize,
+) -> Result<()> {
+    let quantizer = this.quantizer.as_ref().ok_or_else(|| {
+        Error::Invalid(
+            "PlaidGlobalCentroids::Load: file has quantizer but instance was created without one"
+                .into(),
+        )
+    })?;
+    let (loaded, used) =
+        PlaidQuantizer::from_bytes(quantizer.nbits(), quantizer.embedding_dim(), &bytes[*at..])?;
+    *at += used;
+    this.quantizer = Some(loaded);
+    Ok(())
+}
+
 impl PlaidGlobalCentroids {
     /// C++: `PlaidGlobalCentroids::PlaidGlobalCentroids`.
     pub fn new(embedding_dimension: u32, nbits: u32, colbertsar_mode: bool) -> Result<Self> {
@@ -425,6 +554,22 @@ impl PlaidGlobalCentroids {
         self.quantizer.as_mut()
     }
 
+    fn nearest_centroid_of(&self, embedding: &[f32]) -> u32 {
+        let dim = self.embedding_dimension as usize;
+        let mut max_neg = f32::MIN;
+        let mut nearest = 0u32;
+        for k in 0..self.n_centroids as usize {
+            let c = &self.centroids_data[k * dim..(k + 1) * dim];
+            let dot: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
+            let neg = dot + self.centroid_norms_neg_half[k];
+            if neg > max_neg {
+                max_neg = neg;
+                nearest = k as u32;
+            }
+        }
+        nearest
+    }
+
     /// C++: `PlaidGlobalCentroids::FindNearestCentroid`.
     pub fn find_nearest_centroid(&self, embedding: &[f32]) -> Result<u32> {
         if self.n_centroids == 0 {
@@ -438,18 +583,7 @@ impl PlaidGlobalCentroids {
                 "PlaidGlobalCentroids::FindNearestCentroid: buffer too short".into(),
             ));
         }
-        let mut max_neg = f32::MIN;
-        let mut nearest = 0u32;
-        for k in 0..self.n_centroids as usize {
-            let c = &self.centroids_data[k * dim..(k + 1) * dim];
-            let dot: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
-            let neg = dot + self.centroid_norms_neg_half[k];
-            if neg > max_neg {
-                max_neg = neg;
-                nearest = k as u32;
-            }
-        }
-        Ok(nearest)
+        Ok(self.nearest_centroid_of(embedding))
     }
 
     /// C++: `PlaidGlobalCentroids::FindNearestCentroids`.
@@ -472,18 +606,7 @@ impl PlaidGlobalCentroids {
         }
         for i in 0..n_embeddings {
             let emb = &embeddings[i * dim..(i + 1) * dim];
-            let mut max_neg = f32::MIN;
-            let mut nearest = 0u32;
-            for k in 0..self.n_centroids as usize {
-                let c = &self.centroids_data[k * dim..(k + 1) * dim];
-                let dot: f32 = emb.iter().zip(c).map(|(a, b)| a * b).sum();
-                let neg = dot + self.centroid_norms_neg_half[k];
-                if neg > max_neg {
-                    max_neg = neg;
-                    nearest = k as u32;
-                }
-            }
-            centroid_ids[i] = nearest;
+            centroid_ids[i] = self.nearest_centroid_of(emb);
         }
         Ok(())
     }
@@ -543,21 +666,14 @@ impl PlaidGlobalCentroids {
 
     /// C++: `PlaidGlobalCentroids::Save` / `SaveToPtr`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.embedding_dimension.to_le_bytes());
-        out.extend_from_slice(&self.nbits.to_le_bytes());
-        out.extend_from_slice(&self.n_centroids.to_le_bytes());
-        out.push(u8::from(self.quantizer.is_some()));
-        for v in &self.centroids_data {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in &self.centroid_norms_neg_half {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        if let Some(q) = &self.quantizer {
-            out.extend_from_slice(&q.to_bytes());
-        }
-        out
+        super::serialize_plaid_centroids(
+            self.embedding_dimension,
+            self.nbits,
+            self.n_centroids,
+            &self.centroids_data,
+            &self.centroid_norms_neg_half,
+            self.quantizer.as_ref(),
+        )
     }
 
     /// C++: `PlaidGlobalCentroids::Load` / `LoadFromPtr`.
@@ -569,64 +685,21 @@ impl PlaidGlobalCentroids {
     ) -> Result<(Self, usize)> {
         let mut this = Self::new(embedding_dimension, nbits, colbertsar_mode)?;
         let mut at = 0usize;
-        let read_u32 = |at: &mut usize| -> Result<u32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?;
-            *at += 4;
-            Ok(u32::from_le_bytes(v.try_into().unwrap()))
-        };
-        let stored_dim = read_u32(&mut at)?;
-        let stored_nbits = read_u32(&mut at)?;
-        if stored_dim != embedding_dimension || stored_nbits != nbits {
-            return Err(Error::Invalid(
-                "PlaidGlobalCentroids::Load: header mismatch".into(),
-            ));
-        }
-        this.n_centroids = read_u32(&mut at)?;
-        let has_quantizer = *bytes
-            .get(at)
-            .ok_or_else(|| Error::Invalid("PlaidGlobalCentroids::Load: truncated".into()))?
-            != 0;
-        at += 1;
+        let n_centroids = read_global_header(bytes, &mut at, embedding_dimension, nbits)?;
+        this.n_centroids = n_centroids;
+        let has_quantizer = read_global_quantizer_flag(bytes, &mut at)?;
         let count = this.n_centroids as usize * embedding_dimension as usize;
-        this.centroids_data = (0..count)
-            .map(|_| {
-                let v = bytes.get(at..at + 4).ok_or_else(|| {
-                    Error::Invalid("PlaidGlobalCentroids::Load: truncated".into())
-                })?;
-                at += 4;
-                Ok(f32::from_le_bytes(v.try_into().unwrap()))
-            })
-            .collect::<Result<_>>()?;
-        this.centroid_norms_neg_half = (0..this.n_centroids as usize)
-            .map(|_| {
-                let v = bytes.get(at..at + 4).ok_or_else(|| {
-                    Error::Invalid("PlaidGlobalCentroids::Load: truncated".into())
-                })?;
-                at += 4;
-                Ok(f32::from_le_bytes(v.try_into().unwrap()))
-            })
-            .collect::<Result<_>>()?;
+        let (centroids_data, centroid_norms) =
+            read_global_float_arrays(bytes, &mut at, count, this.n_centroids as usize)?;
+        this.centroids_data = centroids_data;
+        this.centroid_norms_neg_half = centroid_norms;
         if has_quantizer {
-            let quantizer = this.quantizer.as_ref().ok_or_else(|| {
-                Error::Invalid(
-                    "PlaidGlobalCentroids::Load: file has quantizer but instance was created without one"
-                        .into(),
-                )
-            })?;
-            let (loaded, used) = PlaidQuantizer::from_bytes(
-                quantizer.nbits(),
-                quantizer.embedding_dim(),
-                &bytes[at..],
-            )?;
-            at += used;
-            this.quantizer = Some(loaded);
+            read_global_quantizer(&mut this, bytes, &mut at)?;
         }
         Ok((this, at))
     }
 
-    /// C++: `PlaidGlobalCentroids::MemUsage`.
+    /// C++: `PlaidGlobalCentroids::MemUsage`.    /// C++: `PlaidGlobalCentroids::MemUsage`.
     pub fn mem_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.centroids_data.len() * 4
@@ -636,96 +709,5 @@ impl PlaidGlobalCentroids {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn seeded_data(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-        let mut state = seed.max(1);
-        (0..n * dim)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-            })
-            .collect()
-    }
-
-    #[test]
-    fn trains_centroids_and_assigns_nearest() {
-        let dim = 8u32;
-        let data = seeded_data(512, dim as usize, 42);
-        let mut c = PlaidGlobalCentroids::new(dim, 4, false).unwrap();
-        c.train(8, &data, 512, 4).unwrap();
-        assert_eq!(c.n_centroids(), 8);
-        assert_eq!(c.centroids_data().len(), 8 * dim as usize);
-        assert!(c.quantizer().unwrap().is_trained());
-
-        let mut ids = vec![0u32; 512];
-        c.find_nearest_centroids(&data, 512, &mut ids).unwrap();
-        // The nearest-centroid assignment must reproduce the k-means means.
-        let mut counts = [0usize; 8];
-        for &id in &ids {
-            counts[id as usize] += 1;
-        }
-        assert_eq!(counts.iter().sum::<usize>(), 512);
-        assert!(counts.iter().all(|&n| n > 0));
-        assert_eq!(
-            c.find_nearest_centroid(&data[..dim as usize]).unwrap(),
-            ids[0]
-        );
-    }
-
-    #[test]
-    fn residuals_reconstruct_the_embedding() {
-        let dim = 4u32;
-        let data = seeded_data(64, dim as usize, 7);
-        let mut c = PlaidGlobalCentroids::new(dim, 4, false).unwrap();
-        c.train(8, &data, 64, 2).unwrap();
-        let ids = [0u32, 1, 2, 3];
-        let mut residuals = vec![0f32; 4 * dim as usize];
-        c.compute_residuals(&data, 4, &ids, &mut residuals).unwrap();
-        for i in 0..4 {
-            let cid = ids[i] as usize;
-            for d in 0..dim as usize {
-                let centroid = c.centroids_data()[cid * dim as usize + d];
-                assert!(
-                    (residuals[i * dim as usize + d] - (data[i * dim as usize + d] - centroid))
-                        .abs()
-                        < 1e-6
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn save_and_load_roundtrip() {
-        let dim = 8u32;
-        let data = seeded_data(256, dim as usize, 11);
-        let mut c = PlaidGlobalCentroids::new(dim, 4, false).unwrap();
-        c.train(8, &data, 256, 2).unwrap();
-        let bytes = c.to_bytes();
-        let (loaded, used) = PlaidGlobalCentroids::from_bytes(dim, 4, false, &bytes).unwrap();
-        assert_eq!(used, bytes.len());
-        assert_eq!(loaded.n_centroids(), c.n_centroids());
-        assert_eq!(loaded.centroids_data(), c.centroids_data());
-        assert_eq!(
-            loaded.centroid_norms_neg_half(),
-            c.centroid_norms_neg_half()
-        );
-        assert_eq!(
-            loaded.quantizer().unwrap().bucket_weights(),
-            c.quantizer().unwrap().bucket_weights()
-        );
-    }
-
-    #[test]
-    fn colbertsar_mode_has_no_quantizer() {
-        let dim = 8u32;
-        let data = seeded_data(64, dim as usize, 3);
-        let mut c = PlaidGlobalCentroids::new(dim, 4, true).unwrap();
-        c.train(8, &data, 64, 2).unwrap();
-        assert!(c.quantizer().is_none());
-        assert!(c.is_trained());
-    }
-}
+#[path = "centroids_tests_ut.rs"]
+mod tests;

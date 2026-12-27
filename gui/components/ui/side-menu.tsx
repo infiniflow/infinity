@@ -24,9 +24,7 @@ function ChevronRightIcon(props: React.SVGProps<SVGSVGElement>) {
       <path d="m9 18 6-6-6-6" />
     </svg>
   );
-}
-
-export interface SubItem {
+}export interface SubItem {
   key: string;
   label: string;
 }

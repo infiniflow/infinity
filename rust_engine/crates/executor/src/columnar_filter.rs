@@ -34,27 +34,34 @@ use parser::CmpOp;
 
 use crate::columnar::{Batch, ColumnData};
 
-/// The mask `expr` produces over `batch`, or `None` when this module does not
-/// evaluate that shape.
-///
-/// `column` maps a schema position to the index of the batch column carrying it.
-pub(crate) fn predicate_mask(
-    expr: &Expr,
-    batch: &Batch,
-    column: &dyn Fn(usize) -> Option<usize>,
-) -> Option<Vec<Option<bool>>> {
-    evaluate_mask(expr, batch, column, false)
+macro_rules! mask_entry {
+    ($(#[$meta:meta])* $name:ident, $allow_literal_like:expr) => {
+        $(#[$meta])*
+        pub(crate) fn $name(
+            expr: &Expr,
+            batch: &Batch,
+            column: &dyn Fn(usize) -> Option<usize>,
+        ) -> Option<Vec<Option<bool>>> {
+            evaluate_mask(expr, batch, column, $allow_literal_like)
+        }
+    };
 }
 
-/// Keep LIKE masks confined to SELECT scans: allowing them in vector search
-/// can replace exact scoring with approximate index search and change top-k.
-pub(crate) fn select_predicate_mask(
-    expr: &Expr,
-    batch: &Batch,
-    column: &dyn Fn(usize) -> Option<usize>,
-) -> Option<Vec<Option<bool>>> {
-    evaluate_mask(expr, batch, column, true)
-}
+mask_entry!(
+    /// The mask `expr` produces over `batch`, or `None` when this module does not
+    /// evaluate that shape.
+    ///
+    /// `column` maps a schema position to the index of the batch column carrying it.
+    predicate_mask,
+    false
+);
+
+mask_entry!(
+    /// Keep LIKE masks confined to SELECT scans: allowing them in vector search
+    /// can replace exact scoring with approximate index search and change top-k.
+    select_predicate_mask,
+    true
+);
 
 fn evaluate_mask(
     expr: &Expr,
@@ -63,40 +70,9 @@ fn evaluate_mask(
     allow_literal_like: bool,
 ) -> Option<Vec<Option<bool>>> {
     match expr {
-        Expr::Cmp(a, op, b) => {
-            let (pos, op, value) = column_const(a, *op, b)?;
-            batch.data[column(pos)?].cmp_mask(op, value)
-        }
+        Expr::Cmp(a, op, b) => cmp_column_mask(a, *op, b, batch, column),
         Expr::Like(value, pattern, escape, negated) if allow_literal_like => {
-            let (Expr::Column(pos), Expr::Literal(Value::Str(pattern))) =
-                (value.as_ref(), pattern.as_ref())
-            else {
-                return None;
-            };
-            let literal = LiteralLike::parse(pattern, escape.unwrap_or('\\'))?;
-            let ColumnData::Utf8 { text, valid } = &batch.data[column(*pos)?] else {
-                return None;
-            };
-            debug_assert_eq!(text.len(), batch.row_count);
-            Some(
-                (0..text.len())
-                    .map(|row| {
-                        valid
-                            .get(row)
-                            .then(|| literal.matches(text.get(row)) != *negated)
-                    })
-                    .collect(),
-            )
-        }
-        Expr::And(a, b) => {
-            let left = evaluate_mask(a, batch, column, allow_literal_like)?;
-            let right = evaluate_mask(b, batch, column, allow_literal_like)?;
-            Some(and_mask(&left, &right))
-        }
-        Expr::Or(a, b) => {
-            let left = evaluate_mask(a, batch, column, allow_literal_like)?;
-            let right = evaluate_mask(b, batch, column, allow_literal_like)?;
-            Some(or_mask(&left, &right))
+            literal_like_mask(value, pattern, *escape, *negated, batch, column)
         }
         Expr::Not(a) => Some(not_mask(&evaluate_mask(
             a,
@@ -104,66 +80,137 @@ fn evaluate_mask(
             column,
             allow_literal_like,
         )?)),
-        Expr::IsNull(a, neg) => {
-            let Expr::Column(pos) = **a else {
-                return None;
-            };
-            let nulls = batch.data[column(pos)?].null_mask();
-            Some(
-                nulls
-                    .into_iter()
-                    .map(|is_null| Some(is_null != *neg))
-                    .collect(),
-            )
-        }
-        Expr::In(a, values, negated) => {
-            let Expr::Column(pos) = **a else {
-                return None;
-            };
-            let data = &batch.data[column(pos)?];
-            let nulls = data.null_mask();
-            let has_null_literal = values
-                .iter()
-                .any(|v| matches!(v, Expr::Literal(Value::Null)));
-            let mut matched = vec![false; batch.row_count];
-            for value in values {
-                let Expr::Literal(value) = value else {
-                    return None;
-                };
-                if matches!(value, Value::Null) {
-                    continue;
-                }
-                // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
-                // falls back to the row path, which applies the implicit coercion.
-                let equal = data.cmp_mask(CmpOp::Eq, value)?;
-                for (hit, bit) in matched.iter_mut().zip(equal) {
-                    *hit |= bit == Some(true);
-                }
-            }
-            // Same three-valued rules as `Expr::eval`: a NULL cell is unknown, a
-            // match decides regardless of NULLs in the list, and no match with a
-            // NULL in the list is unknown.
-            Some(
-                (0..batch.row_count)
-                    .map(|row| {
-                        if nulls[row] {
-                            None
-                        } else if matched[row] {
-                            Some(!*negated)
-                        } else if has_null_literal {
-                            None
-                        } else {
-                            Some(*negated)
-                        }
-                    })
-                    .collect(),
-            )
-        }
+        Expr::IsNull(a, neg) => is_null_mask(a, *neg, batch, column),
+        Expr::In(a, values, negated) => in_list_mask(a, values, *negated, batch, column),
+        Expr::And(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, and_mask),
+        Expr::Or(a, b) => combine_expr_masks(a, b, batch, column, allow_literal_like, or_mask),
         // A bare boolean column: `WHERE flag` (NULL is "not true", not false).
         Expr::Column(pos) => batch.data[column(*pos)?].bool_mask(),
         Expr::Literal(Value::Bool(value)) => Some(vec![Some(*value); batch.row_count]),
         _ => None,
     }
+}
+
+type MaskCombine = fn(&[Option<bool>], &[Option<bool>]) -> Vec<Option<bool>>;
+
+fn combine_expr_masks(
+    a: &Expr,
+    b: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+    allow_literal_like: bool,
+    combine: MaskCombine,
+) -> Option<Vec<Option<bool>>> {
+    let left = evaluate_mask(a, batch, column, allow_literal_like)?;
+    let right = evaluate_mask(b, batch, column, allow_literal_like)?;
+    Some(combine(&left, &right))
+}
+
+fn cmp_column_mask(
+    a: &Expr,
+    op: CmpOp,
+    b: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let (pos, op, value) = column_const(a, op, b)?;
+    batch.data[column(pos)?].cmp_mask(op, value)
+}
+
+fn column_position(a: &Expr, column: &dyn Fn(usize) -> Option<usize>) -> Option<usize> {
+    let Expr::Column(pos) = a else {
+        return None;
+    };
+    column(*pos)
+}
+
+fn literal_like_mask(
+    value: &Expr,
+    pattern: &Expr,
+    escape: Option<char>,
+    negated: bool,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let Expr::Literal(Value::Str(pattern)) = pattern else {
+        return None;
+    };
+    let literal = LiteralLike::parse(pattern, escape.unwrap_or('\\'))?;
+    let ColumnData::Utf8 { text, valid } = &batch.data[column_position(value, column)?] else {
+        return None;
+    };
+    debug_assert_eq!(text.len(), batch.row_count);
+    Some(
+        (0..text.len())
+            .map(|row| {
+                valid
+                    .get(row)
+                    .then(|| literal.matches(text.get(row)) != negated)
+            })
+            .collect(),
+    )
+}
+
+fn is_null_mask(
+    a: &Expr,
+    neg: bool,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let nulls = batch.data[column_position(a, column)?].null_mask();
+    Some(
+        nulls
+            .into_iter()
+            .map(|is_null| Some(is_null != neg))
+            .collect(),
+    )
+}
+
+fn in_list_mask(
+    a: &Expr,
+    values: &[Expr],
+    negated: bool,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    let data = &batch.data[column_position(a, column)?];
+    let nulls = data.null_mask();
+    let has_null_literal = values
+        .iter()
+        .any(|v| matches!(v, Expr::Literal(Value::Null)));
+    let mut matched = vec![false; batch.row_count];
+    for value in values {
+        let Expr::Literal(value) = value else {
+            return None;
+        };
+        if matches!(value, Value::Null) {
+            continue;
+        }
+        // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
+        // falls back to the row path, which applies the implicit coercion.
+        let equal = data.cmp_mask(CmpOp::Eq, value)?;
+        for (hit, bit) in matched.iter_mut().zip(equal) {
+            *hit |= bit == Some(true);
+        }
+    }
+    // Same three-valued rules as `Expr::eval`: a NULL cell is unknown, a
+    // match decides regardless of NULLs in the list, and no match with a
+    // NULL in the list is unknown.
+    Some(
+        (0..batch.row_count)
+            .map(|row| {
+                if nulls[row] {
+                    None
+                } else if matched[row] {
+                    Some(!negated)
+                } else if has_null_literal {
+                    None
+                } else {
+                    Some(negated)
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The rows kept by a three-valued mask: `Some(true)` only.
@@ -192,28 +239,30 @@ fn flip(op: CmpOp) -> CmpOp {
     }
 }
 
-/// `a AND b`: `false` absorbs, `true AND true` is `true`, everything else unknown.
-fn and_mask(a: &[Option<bool>], b: &[Option<bool>]) -> Vec<Option<bool>> {
+fn combine_mask(
+    a: &[Option<bool>],
+    b: &[Option<bool>],
+    absorbing: bool,
+    both: bool,
+) -> Vec<Option<bool>> {
     a.iter()
         .zip(b)
         .map(|(x, y)| match (x, y) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
+            (Some(v), _) | (_, Some(v)) if *v == absorbing => Some(absorbing),
+            (Some(_), Some(_)) => Some(both),
             _ => None,
         })
         .collect()
 }
 
+/// `a AND b`: `false` absorbs, `true AND true` is `true`, everything else unknown.
+fn and_mask(a: &[Option<bool>], b: &[Option<bool>]) -> Vec<Option<bool>> {
+    combine_mask(a, b, false, true)
+}
+
 /// `a OR b`: `true` absorbs, `false OR false` is `false`, everything else unknown.
 fn or_mask(a: &[Option<bool>], b: &[Option<bool>]) -> Vec<Option<bool>> {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| match (x, y) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), Some(false)) => Some(false),
-            _ => None,
-        })
-        .collect()
+    combine_mask(a, b, true, false)
 }
 
 /// `NOT a`: unknown stays unknown.
@@ -222,304 +271,5 @@ fn not_mask(a: &[Option<bool>]) -> Vec<Option<bool>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every shape the module claims to answer, checked against the row path it
-    /// replaces. The rows include a NULL in each interesting role: a compared
-    /// cell, a boolean predicate cell, and a cell `IS NULL` looks at.
-    fn rows() -> Vec<Vec<Value>> {
-        vec![
-            vec![
-                Value::Int(1),
-                Value::Str("a".into()),
-                Value::Bool(true),
-                Value::Null,
-            ],
-            vec![
-                Value::Int(2),
-                Value::Str("b".into()),
-                Value::Bool(false),
-                Value::Int(5),
-            ],
-            vec![
-                Value::Int(3),
-                Value::Str("c".into()),
-                Value::Null,
-                Value::Int(6),
-            ],
-        ]
-    }
-
-    fn col(expr: Expr) -> Box<Expr> {
-        Box::new(expr)
-    }
-
-    fn cases() -> Vec<Expr> {
-        vec![
-            // Equality and every comparison, against a matching and a missing key.
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Eq,
-                col(Expr::Literal(Value::Int(2))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Ne,
-                col(Expr::Literal(Value::Int(2))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Gt,
-                col(Expr::Literal(Value::Int(1))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Ge,
-                col(Expr::Literal(Value::Int(3))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Lt,
-                col(Expr::Literal(Value::Int(3))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Le,
-                col(Expr::Literal(Value::Int(1))),
-            ),
-            // The literal on the left flips the operator.
-            Expr::Cmp(
-                col(Expr::Literal(Value::Int(2))),
-                CmpOp::Lt,
-                col(Expr::Column(0)),
-            ),
-            // Text, and the implicit numeric coercion `'2'` carries.
-            Expr::Cmp(
-                col(Expr::Column(1)),
-                CmpOp::Eq,
-                col(Expr::Literal(Value::Str("b".into()))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(1)),
-                CmpOp::Gt,
-                col(Expr::Literal(Value::Str("a".into()))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(0)),
-                CmpOp::Eq,
-                col(Expr::Literal(Value::Str("2".into()))),
-            ),
-            // A NULL cell makes the comparison unknown, not false.
-            Expr::Cmp(
-                col(Expr::Column(3)),
-                CmpOp::Gt,
-                col(Expr::Literal(Value::Int(5))),
-            ),
-            Expr::Cmp(
-                col(Expr::Column(3)),
-                CmpOp::Eq,
-                col(Expr::Literal(Value::Null)),
-            ),
-            // Null tests, both polarities.
-            Expr::IsNull(col(Expr::Column(3)), false),
-            Expr::IsNull(col(Expr::Column(3)), true),
-            // A boolean column used as the predicate, with a NULL cell.
-            Expr::Column(2),
-            Expr::Cmp(
-                col(Expr::Column(2)),
-                CmpOp::Eq,
-                col(Expr::Literal(Value::Bool(true))),
-            ),
-            // IN / NOT IN over a numeric and a text column, a NULL cell, and a
-            // NULL in the list.
-            Expr::In(
-                col(Expr::Column(0)),
-                vec![Expr::Literal(Value::Int(1)), Expr::Literal(Value::Int(3))],
-                false,
-            ),
-            Expr::In(
-                col(Expr::Column(0)),
-                vec![Expr::Literal(Value::Int(1)), Expr::Literal(Value::Int(3))],
-                true,
-            ),
-            Expr::In(
-                col(Expr::Column(0)),
-                vec![Expr::Literal(Value::Int(2)), Expr::Literal(Value::Null)],
-                false,
-            ),
-            Expr::In(
-                col(Expr::Column(1)),
-                vec![
-                    Expr::Literal(Value::Str("a".into())),
-                    Expr::Literal(Value::Str("c".into())),
-                ],
-                false,
-            ),
-            Expr::In(
-                col(Expr::Column(3)),
-                vec![Expr::Literal(Value::Int(5))],
-                false,
-            ),
-            // Combinations, including NOT over an unknown.
-            Expr::And(
-                col(Expr::Cmp(
-                    col(Expr::Column(0)),
-                    CmpOp::Gt,
-                    col(Expr::Literal(Value::Int(1))),
-                )),
-                col(Expr::IsNull(col(Expr::Column(3)), false)),
-            ),
-            Expr::Or(
-                col(Expr::Cmp(
-                    col(Expr::Column(0)),
-                    CmpOp::Eq,
-                    col(Expr::Literal(Value::Int(1))),
-                )),
-                col(Expr::Cmp(
-                    col(Expr::Column(1)),
-                    CmpOp::Eq,
-                    col(Expr::Literal(Value::Str("c".into()))),
-                )),
-            ),
-            Expr::Not(col(Expr::Cmp(
-                col(Expr::Column(3)),
-                CmpOp::Gt,
-                col(Expr::Literal(Value::Int(4))),
-            ))),
-            Expr::Not(col(Expr::Column(2))),
-            // Fully unknown: every row is excluded, and `NOT` of it stays unknown.
-            Expr::And(
-                col(Expr::Cmp(
-                    col(Expr::Column(3)),
-                    CmpOp::Eq,
-                    col(Expr::Literal(Value::Null)),
-                )),
-                col(Expr::Literal(Value::Bool(true))),
-            ),
-        ]
-    }
-
-    /// The mask agrees with `Expr::eval_predicate` row for row, and `matches`
-    /// keeps exactly the rows the row path keeps.
-    #[test]
-    fn every_mask_agrees_with_the_row_path() {
-        let rows = rows();
-        let batch = Batch::from_rows(rows.clone());
-        let column = |pos: usize| (pos < batch.data.len()).then_some(pos);
-        for expr in cases() {
-            let Some(mask) = predicate_mask(&expr, &batch, &column) else {
-                panic!("{expr:?} should be evaluated column-wise");
-            };
-            let kept = matches(&mask);
-            for (r, row) in rows.iter().enumerate() {
-                assert_eq!(
-                    kept[r],
-                    expr.eval_predicate(row),
-                    "row {r} of {expr:?}: kept={} mask={:?} row={row:?}",
-                    kept[r],
-                    mask[r]
-                );
-            }
-        }
-    }
-
-    /// The trap a `Vec<bool>` mask cannot express: `NOT (c > 4)` on a NULL `c`
-    /// is unknown, so the row stays out - `!false` would let it in.
-    #[test]
-    fn not_over_an_unknown_cell_keeps_the_row_out() {
-        let rows = rows();
-        let batch = Batch::from_rows(rows.clone());
-        let column = |pos: usize| (pos < batch.data.len()).then_some(pos);
-        let expr = Expr::Not(col(Expr::Cmp(
-            col(Expr::Column(3)),
-            CmpOp::Gt,
-            col(Expr::Literal(Value::Int(4))),
-        )));
-        let mask = predicate_mask(&expr, &batch, &column).expect("evaluated column-wise");
-        assert_eq!(mask[0], None, "NULL c is unknown, not false");
-        assert!(!matches(&mask)[0], "the row must stay out");
-    }
-
-    #[test]
-    fn literal_like_preserves_nulls_and_negation_only_in_select_masks() {
-        let batch = Batch::from_rows(vec![
-            vec![Value::Str("查找 Café".into())],
-            vec![Value::Str("查找 café".into())],
-            vec![Value::Null],
-        ]);
-        let expr = Expr::Like(
-            col(Expr::Column(0)),
-            col(Expr::Literal(Value::Str("%Café%".into()))),
-            None,
-            true,
-        );
-        let expr = Expr::And(col(expr), col(Expr::Literal(Value::Bool(true))));
-        assert_eq!(
-            select_predicate_mask(&expr, &batch, &Some),
-            Some(vec![Some(false), Some(true), None])
-        );
-        assert!(predicate_mask(&expr, &batch, &Some).is_none());
-    }
-
-    #[test]
-    fn simple_like_select_masks_agree_with_row_evaluation() {
-        let rows = vec![
-            vec![Value::Str("abc".into())],
-            vec![Value::Str("prefix abc suffix".into())],
-            vec![Value::Str("ABC".into())],
-            vec![Value::Str("".into())],
-            vec![Value::Null],
-        ];
-        let batch = Batch::from_rows(rows.clone());
-        for pattern in ["%abc%", "abc%", "%abc", "abc", "%", "%%", ""] {
-            for negated in [false, true] {
-                let expr = Expr::Like(
-                    col(Expr::Column(0)),
-                    col(Expr::Literal(Value::Str(pattern.into()))),
-                    None,
-                    negated,
-                );
-                let mask = select_predicate_mask(&expr, &batch, &Some).expect(pattern);
-                for (row, bit) in rows.iter().zip(mask) {
-                    let expected = match expr.eval(row) {
-                        Value::Bool(value) => Some(value),
-                        Value::Null => None,
-                        other => panic!("unexpected LIKE result: {other:?}"),
-                    };
-                    assert_eq!(bit, expected, "pattern {pattern:?}, row {row:?}");
-                }
-            }
-        }
-    }
-
-    /// A shape the module does not evaluate hands the caller the row path.
-    #[test]
-    fn complex_like_and_missing_columns_fall_back() {
-        let batch = Batch::from_rows(rows());
-        let column = |pos: usize| (pos < batch.data.len()).then_some(pos);
-        let like = Expr::Like(
-            col(Expr::Column(1)),
-            col(Expr::Literal(Value::Str("a_%".into()))),
-            None,
-            false,
-        );
-        assert!(select_predicate_mask(&like, &batch, &column).is_none());
-        // A column the batch does not carry is not guessed at either.
-        let cmp = Expr::Cmp(
-            col(Expr::Column(9)),
-            CmpOp::Eq,
-            col(Expr::Literal(Value::Int(1))),
-        );
-        assert!(predicate_mask(&cmp, &batch, &column).is_none());
-        // IN only evaluates literal lists; an expression in the list falls back.
-        let dynamic_in = Expr::In(col(Expr::Column(0)), vec![Expr::Column(0)], false);
-        assert!(predicate_mask(&dynamic_in, &batch, &column).is_none());
-        // Empty IN list: a valid row is false (or true under NOT IN), NULL unknown.
-        let empty = Expr::In(col(Expr::Column(3)), vec![], false);
-        assert_eq!(
-            predicate_mask(&empty, &batch, &column),
-            Some(vec![None, Some(false), Some(false)])
-        );
-    }
-}
+#[path = "columnar_filter_tests_ut.rs"]
+mod tests;

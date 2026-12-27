@@ -116,37 +116,37 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             _ => match (self.as_f64(), other.as_f64()) {
                 (Some(a), Some(b)) => a.partial_cmp(&b),
-                _ => match (self, other) {
-                    (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-                    // booleans compare against their textual form too
-                    (Value::Bool(b), Value::Str(s2)) => Some(b.to_string().cmp(s2)),
-                    (Value::Str(s2), Value::Bool(b)) => Some(s2.cmp(&b.to_string())),
-                    // Embeddings keep their old text-facing comparison
-                    // behaviour rather than becoming universally incomparable.
-                    (Value::Embedding { .. }, Value::Embedding { .. }) => {
-                        Some(self.to_slt_string().cmp(&other.to_slt_string()))
-                    }
-                    (Value::Embedding { .. }, Value::Str(b)) => Some(self.to_slt_string().cmp(b)),
-                    (Value::Str(a), Value::Embedding { .. }) => Some(a.cmp(&other.to_slt_string())),
-                    (Value::Embedding { .. }, Value::Bool(b)) => {
-                        Some(self.to_slt_string().cmp(&b.to_string()))
-                    }
-                    (Value::Bool(b), Value::Embedding { .. }) => {
-                        Some(b.to_string().cmp(&other.to_slt_string()))
-                    }
-                    // implicit numeric coercion: number vs numeric string
-                    (Value::Str(a), other2) => match (a.trim().parse::<f64>(), other2.as_f64()) {
-                        (Ok(f), Some(g)) => f.partial_cmp(&g),
-                        _ => None,
-                    },
-                    (other2, Value::Str(b)) => match (other2.as_f64(), b.trim().parse::<f64>()) {
-                        (Some(f), Ok(g)) => f.partial_cmp(&g),
-                        _ => None,
-                    },
-                    _ => None,
-                },
+                _ => partial_cmp_text(self, other),
             },
         }
+    }
+}
+
+fn partial_cmp_text(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+        (Value::Bool(flag), Value::Str(s2)) => Some(flag.to_string().cmp(s2)),
+        (Value::Str(s2), Value::Bool(flag)) => Some(s2.cmp(&flag.to_string())),
+        (Value::Embedding { .. }, other @ Value::Embedding { .. }) => {
+            Some(a.to_slt_string().cmp(&other.to_slt_string()))
+        }
+        (Value::Embedding { .. }, Value::Str(b)) => Some(a.to_slt_string().cmp(b)),
+        (Value::Str(a), other @ Value::Embedding { .. }) => Some(a.cmp(&other.to_slt_string())),
+        (Value::Bool(flag), other @ Value::Embedding { .. }) => {
+            Some(flag.to_string().cmp(&other.to_slt_string()))
+        }
+        (other @ Value::Embedding { .. }, Value::Bool(flag)) => {
+            Some(other.to_slt_string().cmp(&flag.to_string()))
+        }
+        (Value::Str(a), other2) => match (a.trim().parse::<f64>(), other2.as_f64()) {
+            (Ok(f), Some(g)) => f.partial_cmp(&g),
+            _ => None,
+        },
+        (other2, Value::Str(b)) => match (other2.as_f64(), b.trim().parse::<f64>()) {
+            (Some(f), Ok(g)) => f.partial_cmp(&g),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -187,118 +187,12 @@ impl Expr {
         match self {
             Expr::Column(i) => row.get(*i).cloned().unwrap_or(Value::Null),
             Expr::Literal(v) => v.clone(),
-            Expr::Cmp(a, op, b) => {
-                let x = a.eval(row);
-                let y = b.eval(row);
-                match x.partial_cmp_value(&y) {
-                    Some(ord) => {
-                        let r = match op {
-                            CmpOp::Eq => ord == Ordering::Equal,
-                            CmpOp::Ne => ord != Ordering::Equal,
-                            CmpOp::Lt => ord == Ordering::Less,
-                            CmpOp::Le => ord != Ordering::Greater,
-                            CmpOp::Gt => ord == Ordering::Greater,
-                            CmpOp::Ge => ord != Ordering::Less,
-                        };
-                        Value::Bool(r)
-                    }
-                    // A NULL operand makes the comparison unknown (falsy in WHERE).
-                    None => Value::Null,
-                }
-            }
+            Expr::Cmp(a, op, b) => eval_cmp(a.eval(row), *op, b.eval(row)),
             // three-valued logic: NULL propagates unless the result is forced
-            Expr::And(a, b) => {
-                let (x, y) = (a.eval(row), b.eval(row));
-                match (x, y) {
-                    (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
-                    (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-                    _ => Value::Null,
-                }
-            }
-            Expr::Or(a, b) => {
-                let (x, y) = (a.eval(row), b.eval(row));
-                match (x, y) {
-                    (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
-                    (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-                    _ => Value::Null,
-                }
-            }
-            Expr::Not(a) => match a.eval(row) {
-                Value::Bool(b) => Value::Bool(!b),
-                _ => Value::Null,
-            },
-            Expr::IsNull(a, neg) => {
-                let is_null = matches!(a.eval(row), Value::Null);
-                Value::Bool(is_null != *neg)
-            }
-            Expr::Like(a, pat, esc, neg) => {
-                // Three-valued logic: a NULL on either side makes the result
-                // UNKNOWN, as it does for a comparison. Coercing it to the text
-                // `"null"` instead made `s LIKE 'null'` match the NULL row and
-                // `s NOT LIKE 'null'` call that same row a match, so the two
-                // predicates disagreed with `IS NULL` about one row.
-                let value = a.eval(row);
-                let pattern_value = pat.eval(row);
-                if matches!(value, Value::Null) || matches!(pattern_value, Value::Null) {
-                    return Value::Null;
-                }
-                let text = match value {
-                    Value::Str(s) => s,
-                    other => other.to_slt_string(),
-                };
-                let pattern = match pattern_value {
-                    Value::Str(s) => s,
-                    other => other.to_slt_string(),
-                };
-                // Infinity escapes with `\` unless ESCAPE says otherwise
-                let e = esc.unwrap_or('\\');
-                Value::Bool(like_match(&text, &pattern, e) != *neg)
-            }
-            Expr::In(a, vals, neg) => {
-                let x = a.eval(row);
-                if matches!(x, Value::Null) {
-                    return Value::Null;
-                }
-                let evaluated: Vec<Value> = vals.iter().map(|v| v.eval(row)).collect();
-                // Compare with implicit numeric coercion (`'90.5' IN (90.5)`).
-                let found = evaluated
-                    .iter()
-                    .any(|v| x.partial_cmp_value(v) == Some(std::cmp::Ordering::Equal));
-                if found {
-                    // a match decides the answer regardless of NULLs in the list
-                    return Value::Bool(!*neg);
-                }
-                if evaluated.iter().any(|v| matches!(v, Value::Null)) {
-                    return Value::Null; // no match + a NULL => unknown
-                }
-                Value::Bool(*neg)
-            }
-            Expr::Binary(a, op, b) => {
-                let x = a.eval(row);
-                let y = b.eval(row);
-                eval_binary(&x, *op, &y)
-            }
-            Expr::Func { name, args } => eval_func(name, args, row),
-            Expr::FullText(i, q, opts) => {
-                let text = match row.get(*i) {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(other) => other.to_slt_string(),
-                    None => String::new(),
-                };
-                Value::Bool(fulltext_match(&text, q, opts))
-            }
-            Expr::Regex(i, pat) => {
-                let text = match row.get(*i) {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(other) => other.to_slt_string(),
-                    None => String::new(),
-                };
-                let pattern = match pat.eval(row) {
-                    Value::Str(s) => s,
-                    other => other.to_slt_string(),
-                };
-                Value::Bool(regex::is_match(&text, &pattern))
-            }
+            Expr::And(a, b) => sql_and(a.eval(row), b.eval(row)),
+            Expr::Or(a, b) => sql_or(a.eval(row), b.eval(row)),
+            Expr::Binary(a, op, b) => eval_binary(&a.eval(row), *op, &b.eval(row)),
+            other => eval_other_expr(other, row),
         }
     }
 
@@ -306,6 +200,101 @@ impl Expr {
     pub fn eval_predicate(&self, row: &[Value]) -> bool {
         matches!(self.eval(row), Value::Bool(true))
     }
+}
+
+fn eval_other_expr(expr: &Expr, row: &[Value]) -> Value {
+    match expr {
+        Expr::Not(a) => match a.eval(row) {
+            Value::Bool(b) => Value::Bool(!b),
+            _ => Value::Null,
+        },
+        Expr::IsNull(a, neg) => {
+            let is_null = matches!(a.eval(row), Value::Null);
+            Value::Bool(is_null != *neg)
+        }
+        Expr::Like(a, pat, esc, neg) => eval_like_expr(a.eval(row), pat.eval(row), *esc, *neg),
+        Expr::In(a, vals, neg) => eval_in_expr(a.eval(row), vals, *neg, row),
+        Expr::Func { name, args } => eval_func(name, args, row),
+        Expr::FullText(i, q, opts) => {
+            Value::Bool(fulltext_match(&match_cell_text(row, *i), q, opts))
+        }
+        Expr::Regex(i, pat) => {
+            let text = match_cell_text(row, *i);
+            let pattern = match pat.eval(row) {
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
+            };
+            Value::Bool(regex::is_match(&text, &pattern))
+        }
+        _ => Value::Null,
+    }
+}
+
+fn match_cell_text(row: &[Value], i: usize) -> String {
+    match row.get(i) {
+        Some(Value::Str(s)) => s.clone(),
+        Some(other) => other.to_slt_string(),
+        None => String::new(),
+    }
+}
+
+fn eval_cmp(x: Value, op: CmpOp, y: Value) -> Value {
+    match x.partial_cmp_value(&y) {
+        Some(ord) => Value::Bool(op.matches(ord)),
+        // A NULL operand makes the comparison unknown (falsy in WHERE).
+        None => Value::Null,
+    }
+}
+
+fn sql_bool_op(x: Value, y: Value, dominant: bool) -> Value {
+    match (x, y) {
+        (Value::Bool(value), _) | (_, Value::Bool(value)) if value == dominant => {
+            Value::Bool(dominant)
+        }
+        (Value::Bool(x), Value::Bool(y)) if x == y => Value::Bool(x),
+        _ => Value::Null,
+    }
+}
+
+pub fn sql_and(x: Value, y: Value) -> Value {
+    sql_bool_op(x, y, false)
+}
+
+pub fn sql_or(x: Value, y: Value) -> Value {
+    sql_bool_op(x, y, true)
+}
+
+fn eval_like_expr(value: Value, pattern_value: Value, esc: Option<char>, neg: bool) -> Value {
+    if matches!(value, Value::Null) || matches!(pattern_value, Value::Null) {
+        return Value::Null;
+    }
+    let text = match value {
+        Value::Str(s) => s,
+        other => other.to_slt_string(),
+    };
+    let pattern = match pattern_value {
+        Value::Str(s) => s,
+        other => other.to_slt_string(),
+    };
+    let e = esc.unwrap_or('\\');
+    Value::Bool(like_match(&text, &pattern, e) != neg)
+}
+
+fn eval_in_expr(x: Value, vals: &[Expr], neg: bool, row: &[Value]) -> Value {
+    if matches!(x, Value::Null) {
+        return Value::Null;
+    }
+    let evaluated: Vec<Value> = vals.iter().map(|v| v.eval(row)).collect();
+    let found = evaluated
+        .iter()
+        .any(|v| x.partial_cmp_value(v) == Some(Ordering::Equal));
+    if found {
+        return Value::Bool(!neg);
+    }
+    if evaluated.iter().any(|v| matches!(v, Value::Null)) {
+        return Value::Null;
+    }
+    Value::Bool(neg)
 }
 
 /// Evaluates `a <op> b` with numeric promotion; NULL propagates.
@@ -349,15 +338,19 @@ struct Dt {
     has_time: bool,
 }
 
-fn parse_dt(s: &str) -> Option<Dt> {
-    let s = s.trim();
-    let (dp, tp) = if let Some((a, b)) = s.split_once(' ') {
+fn split_date_time(s: &str) -> (Option<&str>, Option<&str>) {
+    if let Some((a, b)) = s.split_once(' ') {
         (Some(a), Some(b))
     } else if s.contains(':') {
         (None, Some(s))
     } else {
         (Some(s), None)
-    };
+    }
+}
+
+fn parse_dt(s: &str) -> Option<Dt> {
+    let s = s.trim();
+    let (dp, tp) = split_date_time(s);
     let (y, mo, d) = match dp {
         Some(dp) => {
             let p: Vec<&str> = dp.split('-').collect();
@@ -401,7 +394,9 @@ impl Dt {
     }
 
     fn add_days(&mut self, n: i64) {
-        let (y, m, d) = civil_from_days(days_from_civil(self.y, self.mo, self.d) + n);
+        let (y, m, d) = common::datetime::civil_from_days(
+            common::datetime::days_from_civil(self.y, self.mo, self.d) + n,
+        );
         self.y = y;
         self.mo = m;
         self.d = d;
@@ -475,29 +470,34 @@ fn eval_binary(a: &Value, op: BinOp, b: &Value) -> Value {
             return v;
         }
     }
-    let (x, y) = match (a, b) {
-        (Value::Int(x), Value::Int(y)) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => {
-            let v = match op {
-                BinOp::Add => x.wrapping_add(*y),
-                BinOp::Sub => x.wrapping_sub(*y),
-                _ => x.wrapping_mul(*y),
-            };
-            return Value::Int(v);
+    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        if let Some(v) = eval_int_binary(*x, op, *y) {
+            return v;
         }
-        (Value::Int(x), Value::Int(y)) if op == BinOp::Mod => {
-            // `i64::MIN % -1` overflows the remainder; the reference answers
-            // NULL (`modulo_impl.cpp:30-38`).
-            return match *y {
-                0 => Value::Null,
-                -1 => x.checked_rem(-1).map(Value::Int).unwrap_or(Value::Null),
-                _ => Value::Int(x % y),
-            };
-        }
-        _ => match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => (x, y),
-            _ => return Value::Null,
-        },
+    }
+    let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) else {
+        return Value::Null;
     };
+    eval_float_binary(x, op, y)
+}
+
+fn eval_int_binary(x: i64, op: BinOp, y: i64) -> Option<Value> {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul => Some(Value::Int(match op {
+            BinOp::Add => x.wrapping_add(y),
+            BinOp::Sub => x.wrapping_sub(y),
+            _ => x.wrapping_mul(y),
+        })),
+        BinOp::Mod => Some(match y {
+            0 => Value::Null,
+            -1 => x.checked_rem(-1).map(Value::Int).unwrap_or(Value::Null),
+            _ => Value::Int(x % y),
+        }),
+        _ => None,
+    }
+}
+
+fn eval_float_binary(x: f64, op: BinOp, y: f64) -> Value {
     Value::Float(match op {
         BinOp::Add => x + y,
         BinOp::Sub => x - y,
@@ -529,106 +529,115 @@ fn leading_number(s: &str) -> Option<&str> {
         i += 1;
     }
     let digits_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
+    i = scan_digits(bytes, i);
     if i == digits_start {
         return None;
     }
     if i < bytes.len() && bytes[i] == b'.' {
         let j = i + 1;
-        let mut k = j;
-        while k < bytes.len() && bytes[k].is_ascii_digit() {
-            k += 1;
-        }
+        let k = scan_digits(bytes, j);
         if k > j {
             i = k;
         }
     }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let mut k = i + 1;
-        if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
-            k += 1;
-        }
-        let d0 = k;
-        while k < bytes.len() && bytes[k].is_ascii_digit() {
-            k += 1;
-        }
-        if k > d0 {
-            i = k;
-        }
+    if let Some(k) = exponent_end(bytes, i) {
+        i = k;
     }
     Some(&t[..i])
+}
+
+fn scan_digits(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn exponent_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if i >= bytes.len() || (bytes[i] != b'e' && bytes[i] != b'E') {
+        return None;
+    }
+    let mut k = i + 1;
+    if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
+        k += 1;
+    }
+    let d0 = k;
+    k = scan_digits(bytes, k);
+    (k > d0).then_some(k)
+}
+
+fn cast_as_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Float(f) => Some(*f as i64),
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Str(s) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| leading_number(s).and_then(|p| p.parse::<i64>().ok())),
+        Value::Null | Value::Embedding { .. } => None,
+    }
+}
+
+fn cast_as_int_round(v: &Value) -> Option<i64> {
+    match v {
+        Value::Float(f) => Some(f.round_ties_even() as i64),
+        other => cast_as_int(other),
+    }
+}
+
+fn cast_as_float(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(f) => Some(*f),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Str(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .or_else(|| leading_number(s).and_then(|p| p.parse::<f64>().ok())),
+        Value::Null | Value::Embedding { .. } => None,
+    }
+}
+
+fn cast_bool_value(v: &Value) -> Value {
+    match v {
+        Value::Bool(b) => Value::Bool(*b),
+        Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Value::Bool(true),
+            "false" | "0" => Value::Bool(false),
+            _ => Value::Null,
+        },
+        Value::Int(i) => Value::Bool(*i != 0),
+        _ => Value::Null,
+    }
 }
 
 fn cast_value(v: &Value, ty: &str) -> Value {
     if matches!(v, Value::Null) {
         return Value::Null;
     }
-    let as_int = |v: &Value| -> Option<i64> {
-        match v {
-            Value::Int(i) => Some(*i),
-            Value::Float(f) => Some(*f as i64),
-            Value::Bool(b) => Some(i64::from(*b)),
-            Value::Str(s) => s
-                .trim()
-                .parse::<i64>()
-                .ok()
-                .or_else(|| leading_number(s).and_then(|p| p.parse::<i64>().ok())),
-            Value::Null | Value::Embedding { .. } => None,
-        }
-    };
-    // C++ casts a floating value to a 32/64-bit integer with `std::nearbyint`
-    // (round half to even); only the narrow integer casts truncate.
-    let as_int_round = |v: &Value| -> Option<i64> {
-        match v {
-            Value::Float(f) => Some(f.round_ties_even() as i64),
-            other => as_int(other),
-        }
-    };
-    let as_float = |v: &Value| -> Option<f64> {
-        match v {
-            Value::Int(i) => Some(*i as f64),
-            Value::Float(f) => Some(*f),
-            Value::Bool(b) => Some(f64::from(u8::from(*b))),
-            Value::Str(s) => s
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .or_else(|| leading_number(s).and_then(|p| p.parse::<f64>().ok())),
-            Value::Null | Value::Embedding { .. } => None,
-        }
-    };
     match ty {
-        "TINYINT" => as_int(v)
+        "TINYINT" => cast_as_int(v)
             .and_then(|i| i8::try_from(i).ok())
             .map(|i| Value::Int(i as i64))
             .unwrap_or(Value::Null),
-        "SMALLINT" => as_int(v)
+        "SMALLINT" => cast_as_int(v)
             .and_then(|i| i16::try_from(i).ok())
             .map(|i| Value::Int(i as i64))
             .unwrap_or(Value::Null),
-        "INT" | "INTEGER" => as_int_round(v)
+        "INT" | "INTEGER" => cast_as_int_round(v)
             .and_then(|i| i32::try_from(i).ok())
             .map(|i| Value::Int(i as i64))
             .unwrap_or(Value::Null),
-        "BIGINT" => as_int_round(v).map(Value::Int).unwrap_or(Value::Null),
-        "FLOAT" | "REAL" => match as_float(v) {
+        "BIGINT" => cast_as_int_round(v).map(Value::Int).unwrap_or(Value::Null),
+        "FLOAT" | "REAL" => match cast_as_float(v) {
             Some(f) => Value::Float((f as f32) as f64),
             None => Value::Null,
         },
-        "DOUBLE" => as_float(v).map(Value::Float).unwrap_or(Value::Null),
-        "BOOL" | "BOOLEAN" => match v {
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => Value::Bool(true),
-                "false" | "0" => Value::Bool(false),
-                _ => Value::Null,
-            },
-            Value::Int(i) => Value::Bool(*i != 0),
-            _ => Value::Null,
-        },
-        // JSON: re-serialise compactly with sorted keys.
+        "DOUBLE" => cast_as_float(v).map(Value::Float).unwrap_or(Value::Null),
+        "BOOL" | "BOOLEAN" => cast_bool_value(v),
         "JSON" => match v.text_cow() {
             Some(s) => match crate::json::parse(&s) {
                 Some(j) => Value::Str(j.compact()),
@@ -636,7 +645,6 @@ fn cast_value(v: &Value, ty: &str) -> Value {
             },
             None => v.clone(),
         },
-        // VARCHAR / TEXT / STRING and anything else: render as text.
         _ => Value::Str(v.to_slt_string()),
     }
 }
@@ -655,13 +663,7 @@ struct DtFields {
 fn dt_fields(s: &str) -> DtFields {
     let mut f = DtFields::default();
     let s = s.trim();
-    let (date_part, time_part) = if let Some((a, b)) = s.split_once(' ') {
-        (Some(a), Some(b))
-    } else if s.contains(':') {
-        (None, Some(s))
-    } else {
-        (Some(s), None)
-    };
+    let (date_part, time_part) = split_date_time(s);
     if let Some(d) = date_part {
         // a leading '-' denotes a BC year
         let (neg, dd) = match d.strip_prefix('-') {
@@ -686,102 +688,112 @@ fn dt_fields(s: &str) -> DtFields {
     f
 }
 
-/// Days since 1970-01-01 (Howard Hinnant's civil algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
 /// Evaluates a date/time component function.
 fn dt_component(s: &str, field: &str) -> Value {
     let f = dt_fields(s);
     let int = |o: Option<i64>| o.map(Value::Int).unwrap_or(Value::Null);
+    if let Some(v) = dt_simple_component(field, &f) {
+        return int(v);
+    }
     match field {
-        "YEAR" => int(f.year),
-        "MONTH" | "MON" => int(f.month),
-        "DAY" | "DAYOFMONTH" => int(f.day),
-        "HOUR" => int(f.hour.or(Some(0))),
-        "MINUTE" => int(f.minute.or(Some(0))),
-        "SECOND" => int(f.second.or(Some(0))),
         "QUARTER" => int(f.month.map(|m| (m - 1) / 3 + 1)),
         "ERA" => int(f.year.map(|y| i64::from(y > 0))),
-        "CENTURY" => int(f.year.map(|y| {
-            if y > 0 {
-                (y - 1) / 100 + 1
-            } else {
-                -((-y) / 100 + 1)
-            }
-        })),
-        "EPOCH" => match (f.year, f.month, f.day) {
-            (Some(y), Some(m), Some(d)) => {
-                let days = days_from_civil(y, m, d);
-                if f.hour.is_some() {
-                    Value::Int(
-                        days * 86400
-                            + f.hour.unwrap_or(0) * 3600
-                            + f.minute.unwrap_or(0) * 60
-                            + f.second.unwrap_or(0),
-                    )
-                } else {
-                    Value::Int(days)
-                }
-            }
-            _ => Value::Null,
-        },
-        "WEEKOFYEAR" | "WEEK" => match (f.year, f.month, f.day) {
-            (Some(y), Some(m), Some(d)) => Value::Int(iso_week(y, m, d)),
-            _ => Value::Null,
-        },
-        "DAYOFYEAR" => match (f.year, f.month, f.day) {
-            (Some(y), Some(m), Some(d)) => {
-                Value::Int(days_from_civil(y, m, d) - days_from_civil(y, 1, 1) + 1)
-            }
-            _ => Value::Null,
-        },
-        // weekday: 0 = Sunday … 6 = Saturday
-        "WEEKDAY" => match (f.year, f.month, f.day) {
-            (Some(y), Some(m), Some(d)) => Value::Int((days_from_civil(y, m, d) + 4).rem_euclid(7)),
-            _ => Value::Null,
-        },
-        // day of week: ISO-8601, 1 = Monday … 7 = Sunday
-        "DAYOFWEEK" => match (f.year, f.month, f.day) {
-            (Some(y), Some(m), Some(d)) => {
-                Value::Int((days_from_civil(y, m, d) + 3).rem_euclid(7) + 1)
-            }
-            _ => Value::Null,
-        },
+        "CENTURY" => int(f.year.map(century_of)),
+        "EPOCH" => dt_epoch(&f),
+        "WEEKOFYEAR" | "WEEK" => dt_week(&f),
+        "DAYOFYEAR" => dt_dayofyear(&f),
+        "WEEKDAY" => dt_weekday(&f),
+        "DAYOFWEEK" => dt_dayofweek(&f),
         _ => Value::Null,
+    }
+}
+
+fn dt_simple_component(field: &str, f: &DtFields) -> Option<Option<i64>> {
+    Some(match field {
+        "YEAR" => f.year,
+        "MONTH" | "MON" => f.month,
+        "DAY" | "DAYOFMONTH" => f.day,
+        "HOUR" => f.hour.or(Some(0)),
+        "MINUTE" => f.minute.or(Some(0)),
+        "SECOND" => f.second.or(Some(0)),
+        _ => return None,
+    })
+}
+
+fn century_of(y: i64) -> i64 {
+    if y > 0 {
+        (y - 1) / 100 + 1
+    } else {
+        -((-y) / 100 + 1)
+    }
+}
+
+fn dt_ymd(f: &DtFields) -> Option<(i64, i64, i64)> {
+    Some((f.year?, f.month?, f.day?))
+}
+
+fn dt_epoch(f: &DtFields) -> Value {
+    let Some((y, m, d)) = dt_ymd(f) else {
+        return Value::Null;
+    };
+    let days = common::datetime::days_from_civil(y, m, d);
+    if f.hour.is_some() {
+        Value::Int(
+            days * 86400
+                + f.hour.unwrap_or(0) * 3600
+                + f.minute.unwrap_or(0) * 60
+                + f.second.unwrap_or(0),
+        )
+    } else {
+        Value::Int(days)
+    }
+}
+
+fn dt_week(f: &DtFields) -> Value {
+    match dt_ymd(f) {
+        Some((y, m, d)) => Value::Int(iso_week(y, m, d)),
+        None => Value::Null,
+    }
+}
+
+fn dt_dayofyear(f: &DtFields) -> Value {
+    match dt_ymd(f) {
+        Some((y, m, d)) => Value::Int(
+            common::datetime::days_from_civil(y, m, d) - common::datetime::days_from_civil(y, 1, 1)
+                + 1,
+        ),
+        None => Value::Null,
+    }
+}
+
+fn dt_weekday(f: &DtFields) -> Value {
+    match dt_ymd(f) {
+        Some((y, m, d)) => {
+            Value::Int((common::datetime::days_from_civil(y, m, d) + 4).rem_euclid(7))
+        }
+        None => Value::Null,
+    }
+}
+
+fn dt_dayofweek(f: &DtFields) -> Value {
+    match dt_ymd(f) {
+        Some((y, m, d)) => {
+            Value::Int((common::datetime::days_from_civil(y, m, d) + 3).rem_euclid(7) + 1)
+        }
+        None => Value::Null,
     }
 }
 
 /// ISO-8601 week number.
 fn iso_week(y: i64, m: i64, d: i64) -> i64 {
-    let days = days_from_civil(y, m, d);
+    let days = common::datetime::days_from_civil(y, m, d);
     // ISO weekdays: Monday = 1 … Sunday = 7 (1970-01-01 was a Thursday = 4).
     let dow = (days.rem_euclid(7)) + 4;
     let dow = if dow > 7 { dow - 7 } else { dow };
     let thursday = days - (dow - 4);
-    let (ty, _, _) = civil_from_days(thursday);
-    let jan1 = days_from_civil(ty, 1, 1);
+    let (ty, _, _) = common::datetime::civil_from_days(thursday);
+    let jan1 = common::datetime::days_from_civil(ty, 1, 1);
     (thursday - jan1) / 7 + 1
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// Tokenises text into lowercase word tokens.
@@ -951,43 +963,40 @@ pub fn like_match(text: &str, pattern: &str, escape: char) -> bool {
     like_match_pattern(text, pattern, escape, false)
 }
 
-/// Evaluates a general LIKE pattern after the caller has checked for a
-/// literal fast path. ILIKE folds literals only after recognizing escapes.
-pub fn like_match_pattern(text: &str, pattern: &str, escape: char, insensitive: bool) -> bool {
-    #[derive(Clone, Copy)]
-    enum Token {
-        Any,
-        One,
-        Literal(char),
-    }
+#[derive(Clone, Copy)]
+enum LikeToken {
+    Any,
+    One,
+    Literal(char),
+}
 
+fn like_tokens(pattern: &str, escape: char, insensitive: bool) -> Vec<LikeToken> {
     let mut tokens = Vec::new();
     let mut it = pattern.chars();
     while let Some(c) = it.next() {
         let token = match c {
-            c if c == escape => Token::Literal(it.next().unwrap_or(c)),
-            '%' => Token::Any,
-            '_' => Token::One,
-            c => Token::Literal(c),
+            c if c == escape => LikeToken::Literal(it.next().unwrap_or(c)),
+            '%' => LikeToken::Any,
+            '_' => LikeToken::One,
+            c => LikeToken::Literal(c),
         };
         match token {
-            Token::Literal(c) if insensitive => tokens.extend(c.to_lowercase().map(Token::Literal)),
+            LikeToken::Literal(c) if insensitive => {
+                tokens.extend(c.to_lowercase().map(LikeToken::Literal))
+            }
             token => tokens.push(token),
         }
     }
-    let folded;
-    let text = if insensitive {
-        folded = fold_like(text);
-        folded.as_str()
-    } else {
-        text
-    };
+    tokens
+}
+
+fn like_dp_match(text: &str, tokens: &[LikeToken]) -> bool {
     // Each column matches one pattern prefix. Keep the previous row's
     // diagonal before overwriting its cell with the current row.
     let mut matches = vec![false; tokens.len() + 1];
     matches[0] = true;
     for (index, token) in tokens.iter().enumerate() {
-        matches[index + 1] = matches[index] && matches!(token, Token::Any);
+        matches[index + 1] = matches[index] && matches!(token, LikeToken::Any);
     }
     for c in text.chars() {
         let mut diagonal = matches[0];
@@ -995,14 +1004,28 @@ pub fn like_match_pattern(text: &str, pattern: &str, escape: char, insensitive: 
         for (index, token) in tokens.iter().enumerate() {
             let above = matches[index + 1];
             matches[index + 1] = match token {
-                Token::Any => above || matches[index],
-                Token::One => diagonal,
-                Token::Literal(literal) => diagonal && c == *literal,
+                LikeToken::Any => above || matches[index],
+                LikeToken::One => diagonal,
+                LikeToken::Literal(literal) => diagonal && c == *literal,
             };
             diagonal = above;
         }
     }
     matches[tokens.len()]
+}
+
+/// Evaluates a general LIKE pattern after the caller has checked for a
+/// literal fast path. ILIKE folds literals only after recognizing escapes.
+pub fn like_match_pattern(text: &str, pattern: &str, escape: char, insensitive: bool) -> bool {
+    let tokens = like_tokens(pattern, escape, insensitive);
+    let folded;
+    let text = if insensitive {
+        folded = fold_like(text);
+        folded.as_str()
+    } else {
+        text
+    };
+    like_dp_match(text, &tokens)
 }
 
 /// Evaluates a scalar function. The name must be one of the functions registered
@@ -1035,35 +1058,31 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
     Value::Null
 }
 
+fn eval_arg(args: &[Expr], row: &[Value], index: usize) -> Value {
+    args.get(index).map(|e| e.eval(row)).unwrap_or(Value::Null)
+}
+
+fn arg_getters<'a>(
+    args: &'a [Expr],
+    row: &'a [Value],
+) -> (impl Fn() -> Value + 'a, impl Fn() -> Value + 'a) {
+    (
+        move || eval_arg(args, row, 0),
+        move || eval_arg(args, row, 1),
+    )
+}
+
 /// The numeric family: one arm per name, each NULL on a non-numeric argument.
 fn eval_numeric_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "POW" | "POWER" => match (a0().as_f64(), a1().as_f64()) {
             (Some(x), Some(y)) => Value::Float(x.powf(y)),
             _ => Value::Null,
         },
-        "SQRT" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.sqrt()))
-            .unwrap_or(Value::Null),
-        "LN" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.ln()))
-            .unwrap_or(Value::Null),
-        "LOG10" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.log10()))
-            .unwrap_or(Value::Null),
-        "LOG2" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.log2()))
-            .unwrap_or(Value::Null),
-        "EXP" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.exp()))
-            .unwrap_or(Value::Null),
+        "SQRT" | "LN" | "LOG10" | "LOG2" | "EXP" | "CEIL" | "CEILING" | "FLOOR" => {
+            eval_math_unary(name, a0())
+        }
         // `abs(i64::MIN)` has no representable result; the reference answers
         // NULL (`abs_impl.cpp:30-37`) instead of panicking on the negation.
         "ABS" => match a0() {
@@ -1071,118 +1090,72 @@ fn eval_numeric_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> 
             Value::Float(f) => Value::Float(f.abs()),
             _ => Value::Null,
         },
-        "CEIL" | "CEILING" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.ceil()))
-            .unwrap_or(Value::Null),
-        "FLOOR" => a0()
-            .as_f64()
-            .map(|v| Value::Float(v.floor()))
-            .unwrap_or(Value::Null),
-        "ROUND" => {
-            let x = a0();
-            // 1-argument ROUND preserves the argument's type; 2-argument ROUND
-            // returns a float, rounded to `n` decimal places (negative `n`
-            // rounds to tens/hundreds/…).
-            if args.len() < 2 {
-                return Some(match x {
-                    Value::Int(i) => Value::Int(i),
-                    Value::Float(f) => Value::Float(f.round()),
-                    _ => Value::Null,
-                });
-            }
-            let xf = match &x {
-                Value::Float(f) => *f,
-                Value::Int(i) => *i as f64,
-                _ => return Some(Value::Null),
-            };
-            let n = match a1() {
-                Value::Int(i) => i,
-                Value::Float(f) => f as i64,
-                _ => 0,
-            };
-            let m = 10f64.powi(n as i32);
-            Value::Float((xf * m).round() / m)
-        }
-        "TRUNC" | "TRUNCATE" => {
-            let Some(xf) = a0().as_f64() else {
-                return Some(Value::Null);
-            };
-            let n = match a1() {
-                Value::Int(i) => i,
-                Value::Float(f) => f as i64,
-                _ => 0,
-            };
-            // Match the reference's `snprintf("%.*f", n, value)`: format the
-            // stored float directly instead of `trunc(x*10^n)/10^n`, which
-            // turns a binary32 value like 2.1 (2.0999999…) into 2.09.
-            Value::Str(format!("{xf:.prec$}", prec = n.max(0) as usize))
-        }
-        // 1-based position of a substring, or 0 when absent
+        "ROUND" => eval_round_func(args, a0(), a1),
+        "TRUNC" | "TRUNCATE" => eval_trunc_func(a0(), a1),
         _ => return None,
     })
 }
 
+fn eval_math_unary(name: &str, value: Value) -> Value {
+    let Some(x) = value.as_f64() else {
+        return Value::Null;
+    };
+    Value::Float(match name {
+        "SQRT" => x.sqrt(),
+        "LN" => x.ln(),
+        "LOG10" => x.log10(),
+        "LOG2" => x.log2(),
+        "EXP" => x.exp(),
+        "CEIL" | "CEILING" => x.ceil(),
+        _ => x.floor(),
+    })
+}
+
+fn eval_round_func(args: &[Expr], x: Value, a1: impl Fn() -> Value) -> Value {
+    // 1-argument ROUND preserves the argument's type; 2-argument ROUND returns
+    // a float, rounded to `n` decimal places.
+    if args.len() < 2 {
+        return match x {
+            Value::Int(i) => Value::Int(i),
+            Value::Float(f) => Value::Float(f.round()),
+            _ => Value::Null,
+        };
+    }
+    let xf = match &x {
+        Value::Float(f) => *f,
+        Value::Int(i) => *i as f64,
+        _ => return Value::Null,
+    };
+    let n = match a1() {
+        Value::Int(i) => i,
+        Value::Float(f) => f as i64,
+        _ => 0,
+    };
+    let m = 10f64.powi(n as i32);
+    Value::Float((xf * m).round() / m)
+}
+
+fn eval_trunc_func(x: Value, a1: impl Fn() -> Value) -> Value {
+    let Some(xf) = x.as_f64() else {
+        return Value::Null;
+    };
+    let n = match a1() {
+        Value::Int(i) => i,
+        Value::Float(f) => f as i64,
+        _ => 0,
+    };
+    // Match the reference's `snprintf("%.*f", n, value)`.
+    Value::Str(format!("{xf:.prec$}", prec = n.max(0) as usize))
+}
+
 /// The string family. Every arm answers NULL for a non-string argument.
 fn eval_string_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
-        "CHAR_POSITION" | "STRPOS" | "INSTR" => match (a0().text_cow(), a1().text_cow()) {
-            (Some(hay), Some(needle)) => match hay.find(needle.as_ref()) {
-                Some(i) => Value::Int(hay[..i].chars().count() as i64 + 1),
-                None => Value::Int(0),
-            },
-            _ => Value::Null,
-        },
-        "UPPER" => match a0().text_cow() {
-            Some(s) => Value::Str(s.to_uppercase()),
-            None => Value::Null,
-        },
-        "LOWER" => match a0().text_cow() {
-            Some(s) => Value::Str(s.to_lowercase()),
-            None => Value::Null,
-        },
-        "LENGTH" | "CHAR_LENGTH" | "LEN" => match a0().text_cow() {
-            Some(s) => Value::Int(s.chars().count() as i64),
-            None => Value::Null,
-        },
-        "REVERSE" => match a0().text_cow() {
-            Some(s) => Value::Str(s.chars().rev().collect()),
-            None => Value::Null,
-        },
-        "TRIM" => match a0().text_cow() {
-            Some(s) => Value::Str(s.trim().to_string()),
-            None => Value::Null,
-        },
-        "LTRIM" => match a0().text_cow() {
-            Some(s) => Value::Str(s.trim_start().to_string()),
-            None => Value::Null,
-        },
-        "RTRIM" => match a0().text_cow() {
-            Some(s) => Value::Str(s.trim_end().to_string()),
-            None => Value::Null,
-        },
-        "SUBSTRING" | "SUBSTR" => match a0().text_cow() {
-            Some(s) => {
-                let chars: Vec<char> = s.chars().collect();
-                let start = match a1() {
-                    Value::Int(i) if i >= 0 => i as usize,
-                    Value::Int(i) => chars.len().saturating_sub((-i) as usize),
-                    _ => 0,
-                };
-                let len = match args.get(2).map(|e| e.eval(row)) {
-                    Some(Value::Int(i)) if i >= 0 => Some(i as usize),
-                    _ => None,
-                };
-                let end = len
-                    .map(|l| (start + l).min(chars.len()))
-                    .unwrap_or(chars.len());
-                let start = start.min(chars.len());
-                Value::Str(chars[start..end].iter().collect())
-            }
-            _ => Value::Null,
-        },
+        "CHAR_POSITION" | "STRPOS" | "INSTR" => string_position_value(a0(), a1()),
+        "UPPER" | "LOWER" | "LENGTH" | "CHAR_LENGTH" | "LEN" | "REVERSE" | "TRIM" | "LTRIM"
+        | "RTRIM" => string_unary_value(name, a0()),
+        "SUBSTRING" | "SUBSTR" => substring_value(a0(), a1(), args.get(2).map(|e| e.eval(row))),
         "MD5" => match a0() {
             Value::Str(s) => Value::Str(md5::md5_hex(&s)),
             other => Value::Str(md5::md5_hex(&other.to_slt_string())),
@@ -1191,10 +1164,55 @@ fn eval_string_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
     })
 }
 
+fn string_position_value(hay: Value, needle: Value) -> Value {
+    match (hay.text_cow(), needle.text_cow()) {
+        (Some(hay), Some(needle)) => match hay.find(needle.as_ref()) {
+            Some(i) => Value::Int(hay[..i].chars().count() as i64 + 1),
+            None => Value::Int(0),
+        },
+        _ => Value::Null,
+    }
+}
+
+fn string_unary_value(name: &str, value: Value) -> Value {
+    let Some(s) = value.text_cow() else {
+        return Value::Null;
+    };
+    match name {
+        "UPPER" => Value::Str(s.to_uppercase()),
+        "LOWER" => Value::Str(s.to_lowercase()),
+        "LENGTH" | "CHAR_LENGTH" | "LEN" => Value::Int(s.chars().count() as i64),
+        "REVERSE" => Value::Str(s.chars().rev().collect()),
+        "TRIM" => Value::Str(s.trim().to_string()),
+        "LTRIM" => Value::Str(s.trim_start().to_string()),
+        _ => Value::Str(s.trim_end().to_string()),
+    }
+}
+
+fn substring_value(value: Value, start_arg: Value, len_arg: Option<Value>) -> Value {
+    let Some(s) = value.text_cow() else {
+        return Value::Null;
+    };
+    let chars: Vec<char> = s.chars().collect();
+    let start = match start_arg {
+        Value::Int(i) if i >= 0 => i as usize,
+        Value::Int(i) => chars.len().saturating_sub((-i) as usize),
+        _ => 0,
+    };
+    let len = match len_arg {
+        Some(Value::Int(i)) if i >= 0 => Some(i as usize),
+        _ => None,
+    };
+    let end = len
+        .map(|l| (start + l).min(chars.len()))
+        .unwrap_or(chars.len());
+    let start = start.min(chars.len());
+    Value::Str(chars[start..end].iter().collect())
+}
+
 /// The four LIKE spellings, which differ only in case folding and negation.
 fn eval_like_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "LIKE" | "NOT_LIKE" | "ILIKE" | "NOT_ILIKE" => {
             let text = match a0() {
@@ -1223,8 +1241,7 @@ fn eval_like_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
 
 /// The JSON family: extract, contains and parse.
 fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "JSON_EXTRACT"
         | "JSON_EXTRACT_STRING"
@@ -1275,61 +1292,89 @@ fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
 
 /// The date/time family, including both EXTRACT spellings.
 fn eval_datetime_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
-    Some(match name {
-        "INTERVAL" => match a0() {
-            Value::Str(s) => {
-                let (n, unit) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
-                match n.parse::<i64>() {
-                    Ok(v) => Value::Str(format!("{INTERVAL_TAG}{v} {unit}")),
-                    Err(_) => Value::Null,
-                }
+    let (a0, a1) = arg_getters(args, row);
+    if name == "INTERVAL" {
+        return Some(datetime_interval_value(a0()));
+    }
+    if name == "EXTRACT" {
+        return Some(datetime_extract_value(a0(), a1()));
+    }
+    if let Some(field) = name.strip_prefix("EXTRACT_") {
+        let src = match a0() {
+            Value::Str(s) => s,
+            other => other.to_slt_string(),
+        };
+        return Some(dt_component(&src, field));
+    }
+    if DATETIME_FIELD_NAMES.contains(&name) {
+        let s = match a0() {
+            Value::Str(s) => s,
+            _ => return Some(Value::Null),
+        };
+        return Some(dt_component(&s, &name.to_ascii_uppercase()));
+    }
+    if name == "DATEPART" || name == "DATE_PART" {
+        let field = match a0() {
+            Value::Str(s) => s,
+            _ => return Some(Value::Null),
+        };
+        let val = match a1() {
+            Value::Str(s) => s,
+            _ => return Some(Value::Null),
+        };
+        return Some(dt_component(&val, &field.to_ascii_uppercase()));
+    }
+    current_clock_value(name)
+}
+
+const DATETIME_FIELD_NAMES: &[&str] = &[
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "QUARTER",
+    "ERA",
+    "CENTURY",
+    "EPOCH",
+    "WEEKOFYEAR",
+    "WEEK",
+    "DAYOFMONTH",
+    "DAYOFYEAR",
+    "WEEKDAY",
+    "DAYOFWEEK",
+];
+
+fn datetime_interval_value(value: Value) -> Value {
+    match value {
+        Value::Str(s) => {
+            let (n, unit) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
+            match n.parse::<i64>() {
+                Ok(v) => Value::Str(format!("{INTERVAL_TAG}{v} {unit}")),
+                Err(_) => Value::Null,
             }
-            _ => Value::Null,
-        },
-        "EXTRACT" => {
-            let field = match a0() {
-                Value::Str(s) => s.to_ascii_uppercase(),
-                _ => return Some(Value::Null),
-            };
-            let src = match a1() {
-                Value::Str(s) => s,
-                other => other.to_slt_string(),
-            };
-            dt_component(&src, &field)
         }
-        // The parser rewrites `EXTRACT(<field> FROM x)` to `extract_<field>(x)`.
-        n if n.starts_with("EXTRACT_") => {
-            let field = &n["EXTRACT_".len()..];
-            let src = match a0() {
-                Value::Str(s) => s,
-                other => other.to_slt_string(),
-            };
-            dt_component(&src, field)
-        }
-        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "QUARTER" | "ERA" | "CENTURY"
-        | "EPOCH" | "WEEKOFYEAR" | "WEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "WEEKDAY"
-        | "DAYOFWEEK" => {
-            let s = match a0() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
-            };
-            dt_component(&s, &name.to_ascii_uppercase())
-        }
-        "DATEPART" | "DATE_PART" => {
-            let field = match a0() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
-            };
-            let val = match a1() {
-                Value::Str(s) => s,
-                _ => return Some(Value::Null),
-            };
-            dt_component(&val, &field.to_ascii_uppercase())
-        }
-        // `CurrentDate`/`CurrentTime`/`CurrentTimestamp`: the wall clock shifted
-        // by `[general] time_zone_bias` (`config->hour_offset_` in C++).
+        _ => Value::Null,
+    }
+}
+
+fn datetime_extract_value(field_value: Value, source: Value) -> Value {
+    let field = match field_value {
+        Value::Str(s) => s.to_ascii_uppercase(),
+        _ => return Value::Null,
+    };
+    let src = match source {
+        Value::Str(s) => s,
+        other => other.to_slt_string(),
+    };
+    dt_component(&src, &field)
+}
+
+fn current_clock_value(name: &str) -> Option<Value> {
+    // `CurrentDate`/`CurrentTime`/`CurrentTimestamp`: the wall clock shifted
+    // by `[general] time_zone_bias` (`config->hour_offset_` in C++).
+    Some(match name {
         "CURRENT_DATE" => Value::Str(common::datetime::local_now_text().0),
         "CURRENT_TIME" => Value::Str(common::datetime::local_now_text().1),
         "CURRENT_TIMESTAMP" => Value::Str(common::datetime::local_now_text().2),
@@ -1339,8 +1384,7 @@ fn eval_datetime_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value>
 
 /// Type-inspection predicates and CAST.
 fn eval_predicate_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
-    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
-    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let (a0, a1) = arg_getters(args, row);
     Some(match name {
         "ISNAN" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_nan())),
         "ISINF" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_infinite())),
@@ -1379,31 +1423,12 @@ pub fn aggregate(func: AggFunc, cols: &[usize], distinct: bool, rows: &[Vec<Valu
     if cols.is_empty() {
         return Value::Int(0);
     }
-    let mut tuples: Vec<Vec<Value>> = Vec::new();
-    for r in rows {
-        let mut t = Vec::with_capacity(cols.len());
-        let mut ok = true;
-        for &c in cols {
-            match r.get(c) {
-                Some(v) => t.push(v.clone()),
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            tuples.push(t);
-        }
-    }
-    if distinct {
-        // Values may hold floats (not `Hash`), so dedupe on their text form.
-        let mut seen = std::collections::HashSet::new();
-        tuples.retain(|t| {
-            let key: Vec<String> = t.iter().map(|v| v.to_slt_string()).collect();
-            seen.insert(key)
-        });
-    }
+    let tuples = aggregate_tuples(cols, rows);
+    let tuples = if distinct {
+        dedupe_aggregate_tuples(tuples)
+    } else {
+        tuples
+    };
     let vals: Vec<&Value> = if cols.len() == 1 {
         tuples
             .iter()
@@ -1424,900 +1449,96 @@ pub fn aggregate(func: AggFunc, cols: &[usize], distinct: bool, rows: &[Vec<Valu
             };
             Value::Int(n as i64)
         }
-        AggFunc::Sum | AggFunc::Avg => {
-            let mut sum = 0f64;
-            let mut all_int = true;
-            for v in &vals {
-                match v {
-                    Value::Int(i) => sum += *i as f64,
-                    Value::Float(f) => {
-                        sum += *f;
-                        all_int = false;
-                    }
-                    _ => {}
-                }
-            }
-            if vals.is_empty() {
-                // SUM/AVG over no non-NULL values is NULL, not zero.
-                return Value::Null;
-            }
-            match func {
-                AggFunc::Sum if all_int => Value::Int(sum as i64),
-                _ => Value::Float(
-                    sum / if func == AggFunc::Avg {
-                        vals.len() as f64
-                    } else {
-                        1.0
-                    },
-                ),
-            }
-        }
+        AggFunc::Sum | AggFunc::Avg => aggregate_sum_avg(func, &vals),
         AggFunc::Min | AggFunc::Max | AggFunc::First | AggFunc::Last => {
-            if matches!(func, AggFunc::First) {
-                return vals.first().map(|v| (*v).clone()).unwrap_or(Value::Null);
-            }
-            if matches!(func, AggFunc::Last) {
-                return vals.last().map(|v| (*v).clone()).unwrap_or(Value::Null);
-            }
-            let mut best: Option<&Value> = None;
-            for v in vals {
-                best = Some(match best {
-                    None => v,
-                    Some(b) => match v.partial_cmp_value(b) {
-                        Some(std::cmp::Ordering::Less) if func == AggFunc::Min => v,
-                        Some(std::cmp::Ordering::Greater) if func == AggFunc::Max => v,
-                        _ => b,
-                    },
-                });
-            }
-            best.cloned().unwrap_or(Value::Null)
+            aggregate_extreme(func, &vals)
         }
     }
+}
+
+fn aggregate_tuples(cols: &[usize], rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
+    let mut tuples: Vec<Vec<Value>> = Vec::new();
+    for r in rows {
+        let mut t = Vec::with_capacity(cols.len());
+        let mut ok = true;
+        for &c in cols {
+            match r.get(c) {
+                Some(v) => t.push(v.clone()),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            tuples.push(t);
+        }
+    }
+    tuples
+}
+
+fn dedupe_aggregate_tuples(tuples: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    // Values may hold floats (not `Hash`), so dedupe on their text form.
+    let mut seen = std::collections::HashSet::new();
+    tuples
+        .into_iter()
+        .filter(|t| {
+            let key: Vec<String> = t.iter().map(|v| v.to_slt_string()).collect();
+            seen.insert(key)
+        })
+        .collect()
+}
+
+fn aggregate_sum_avg(func: AggFunc, vals: &[&Value]) -> Value {
+    let mut sum = 0f64;
+    let mut all_int = true;
+    for v in vals {
+        match v {
+            Value::Int(i) => sum += *i as f64,
+            Value::Float(f) => {
+                sum += *f;
+                all_int = false;
+            }
+            _ => {}
+        }
+    }
+    if vals.is_empty() {
+        // SUM/AVG over no non-NULL values is NULL, not zero.
+        return Value::Null;
+    }
+    match func {
+        AggFunc::Sum if all_int => Value::Int(sum as i64),
+        _ => Value::Float(
+            sum / if func == AggFunc::Avg {
+                vals.len() as f64
+            } else {
+                1.0
+            },
+        ),
+    }
+}
+
+fn aggregate_extreme(func: AggFunc, vals: &[&Value]) -> Value {
+    if matches!(func, AggFunc::First) {
+        return vals.first().map(|v| (*v).clone()).unwrap_or(Value::Null);
+    }
+    if matches!(func, AggFunc::Last) {
+        return vals.last().map(|v| (*v).clone()).unwrap_or(Value::Null);
+    }
+    let mut best: Option<&Value> = None;
+    for v in vals {
+        best = Some(match best {
+            None => v,
+            Some(b) => match v.partial_cmp_value(b) {
+                Some(std::cmp::Ordering::Less) if func == AggFunc::Min => v,
+                Some(std::cmp::Ordering::Greater) if func == AggFunc::Max => v,
+                _ => b,
+            },
+        });
+    }
+    best.cloned().unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row() -> Vec<Value> {
-        vec![Value::Int(1), Value::Str("alice".into()), Value::Float(2.5)]
-    }
-
-    #[test]
-    fn column_and_literal() {
-        assert_eq!(Expr::Column(1).eval(&row()), Value::Str("alice".into()));
-        assert_eq!(Expr::Literal(Value::Int(9)).eval(&row()), Value::Int(9));
-    }
-
-    #[test]
-    fn cast_parses_leading_numeric_prefix() {
-        // A string that starts with digits casts to that prefix; a leading
-        // non-digit yields NULL, as the C++ engine does.
-        assert_eq!(
-            cast_value(&Value::Str("300test".into()), "INT"),
-            Value::Int(300)
-        );
-        assert_eq!(
-            cast_value(&Value::Str("100".into()), "INT"),
-            Value::Int(100)
-        );
-        assert_eq!(cast_value(&Value::Str("Hi200".into()), "INT"), Value::Null);
-        assert_eq!(cast_value(&Value::Str("hello".into()), "INT"), Value::Null);
-        assert_eq!(
-            cast_value(&Value::Str("3.5x".into()), "DOUBLE"),
-            Value::Float(3.5)
-        );
-    }
-
-    #[test]
-    fn sum_over_empty_is_null() {
-        // SUM/AVG over no non-NULL rows is NULL (COUNT is 0).
-        assert_eq!(aggregate(AggFunc::Sum, &[0], false, &[]), Value::Null);
-        assert_eq!(aggregate(AggFunc::Avg, &[0], false, &[]), Value::Null);
-        assert_eq!(aggregate(AggFunc::Count, &[0], false, &[]), Value::Int(0));
-        assert_eq!(aggregate(AggFunc::Min, &[0], false, &[]), Value::Null);
-    }
-
-    #[test]
-    fn interval_arithmetic_and_extract() {
-        let f = |name: &str, args: Vec<Expr>| Expr::Func {
-            name: name.into(),
-            args,
-        };
-        let iv = |spec: &str| f("INTERVAL", vec![Expr::Literal(Value::Str(spec.into()))]);
-        let r: Vec<Value> = vec![];
-        // date + year + month
-        let e = Expr::Binary(
-            Box::new(Expr::Binary(
-                Box::new(Expr::Literal(Value::Str("1970-01-01".into()))),
-                BinOp::Add,
-                Box::new(iv("-100 YEAR")),
-            )),
-            BinOp::Add,
-            Box::new(iv("10 MONTH")),
-        );
-        assert_eq!(e.eval(&r), Value::Str("1870-11-01".into()));
-        // month addition clamps to the last valid day
-        let e2 = Expr::Binary(
-            Box::new(Expr::Literal(Value::Str("2022-01-31".into()))),
-            BinOp::Add,
-            Box::new(iv("1 MONTH")),
-        );
-        assert_eq!(e2.eval(&r), Value::Str("2022-02-28".into()));
-        // timestamp - hours
-        let e3 = Expr::Binary(
-            Box::new(Expr::Literal(Value::Str("6570-12-31 00:00:00".into()))),
-            BinOp::Sub,
-            Box::new(iv("12 HOURS")),
-        );
-        assert_eq!(e3.eval(&r), Value::Str("6570-12-30 12:00:00".into()));
-        // EXTRACT reads the field
-        let ex = f(
-            "EXTRACT",
-            vec![
-                Expr::Literal(Value::Str("hour".into())),
-                Expr::Literal(Value::Str("12:34:56".into())),
-            ],
-        );
-        assert_eq!(ex.eval(&r), Value::Int(12));
-    }
-
-    #[test]
-    fn round_and_trunc_arity() {
-        let f = |name: &str, args: Vec<Expr>| Expr::Func {
-            name: name.into(),
-            args,
-        };
-        let r = vec![Value::Int(125), Value::Null, Value::Null];
-        // 1-arg ROUND preserves the type; 2-arg ROUND yields a float
-        assert_eq!(f("ROUND", vec![Expr::Column(0)]).eval(&r), Value::Int(125));
-        assert_eq!(
-            f(
-                "ROUND",
-                vec![Expr::Column(0), Expr::Literal(Value::Int(-1))]
-            )
-            .eval(&r),
-            Value::Float(130.0)
-        );
-        assert_eq!(
-            f(
-                "ROUND",
-                vec![
-                    Expr::Literal(Value::Float(125.555)),
-                    Expr::Literal(Value::Int(2))
-                ]
-            )
-            .eval(&r),
-            Value::Float(125.56)
-        );
-        // TRUNC renders exactly `n` decimals
-        assert_eq!(
-            f(
-                "TRUNC",
-                vec![
-                    Expr::Literal(Value::Float(2.4)),
-                    Expr::Literal(Value::Int(12))
-                ]
-            )
-            .eval(&r),
-            Value::Str("2.400000000000".into())
-        );
-        assert_eq!(
-            f(
-                "TRUNC",
-                vec![
-                    Expr::Literal(Value::Float(-2.5)),
-                    Expr::Literal(Value::Int(2))
-                ]
-            )
-            .eval(&r),
-            Value::Str("-2.50".into())
-        );
-        // A binary32 FLOAT column value widened to f64 formats like the
-        // reference's `snprintf("%.2f", 2.1f)` -> "2.10", not "2.09".
-        assert_eq!(
-            f(
-                "TRUNC",
-                vec![
-                    Expr::Literal(Value::Float((2.1f32) as f64)),
-                    Expr::Literal(Value::Int(2))
-                ]
-            )
-            .eval(&r),
-            Value::Str("2.10".into())
-        );
-    }
-
-    #[test]
-    fn comparisons() {
-        let r = row();
-        let gt = Expr::Cmp(
-            Box::new(Expr::Column(0)),
-            CmpOp::Gt,
-            Box::new(Expr::Literal(Value::Int(0))),
-        );
-        assert_eq!(gt.eval(&r), Value::Bool(true));
-        let le = Expr::Cmp(
-            Box::new(Expr::Column(2)),
-            CmpOp::Le,
-            Box::new(Expr::Literal(Value::Float(2.5))),
-        );
-        assert_eq!(le.eval(&r), Value::Bool(true));
-        // mixed int/float compare
-        let eq = Expr::Cmp(
-            Box::new(Expr::Column(0)),
-            CmpOp::Eq,
-            Box::new(Expr::Literal(Value::Float(1.0))),
-        );
-        assert_eq!(eq.eval(&r), Value::Bool(true));
-        // string
-        let se = Expr::Cmp(
-            Box::new(Expr::Column(1)),
-            CmpOp::Eq,
-            Box::new(Expr::Literal(Value::Str("alice".into()))),
-        );
-        assert!(se.eval_predicate(&r));
-    }
-
-    #[test]
-    fn null_comparison_is_unknown() {
-        let e = Expr::Cmp(
-            Box::new(Expr::Literal(Value::Null)),
-            CmpOp::Eq,
-            Box::new(Expr::Literal(Value::Int(1))),
-        );
-        // three-valued logic: the comparison is unknown, hence falsy in a predicate
-        assert_eq!(e.eval(&[]), Value::Null);
-        assert!(!e.eval_predicate(&[]));
-    }
-
-    #[test]
-    fn aggregates() {
-        use AggFunc::*;
-        let rows = vec![
-            vec![Value::Int(1), Value::Str("a".into())],
-            vec![Value::Int(2), Value::Str("b".into())],
-            vec![Value::Int(3), Value::Null],
-        ];
-        assert_eq!(aggregate(Count, &[], false, &rows), Value::Int(3));
-        assert_eq!(aggregate(Count, &[1], false, &rows), Value::Int(2));
-        assert_eq!(aggregate(Sum, &[0], false, &rows), Value::Int(6));
-        assert_eq!(aggregate(Avg, &[0], false, &rows), Value::Float(2.0));
-        assert_eq!(aggregate(Min, &[0], false, &rows), Value::Int(1));
-        assert_eq!(aggregate(Max, &[0], false, &rows), Value::Int(3));
-        assert_eq!(aggregate(Max, &[1], false, &rows), Value::Str("b".into()));
-        assert_eq!(aggregate(First, &[0], false, &rows), Value::Int(1));
-        assert_eq!(aggregate(Last, &[0], false, &rows), Value::Int(3));
-        // DISTINCT over a multi-column tuple
-        let dup = vec![
-            vec![Value::Int(1), Value::Int(9)],
-            vec![Value::Int(1), Value::Int(9)],
-            vec![Value::Int(2), Value::Int(9)],
-        ];
-        assert_eq!(aggregate(Count, &[0, 1], true, &dup), Value::Int(2));
-        assert_eq!(aggregate(Count, &[0, 1], false, &dup), Value::Int(3));
-    }
-
-    #[test]
-    fn scalar_functions() {
-        let row = vec![Value::Float(2.25), Value::Str("Ab".into())];
-        let f = |name: &str, args: Vec<Expr>| Expr::Func {
-            name: name.into(),
-            args,
-        };
-        assert_eq!(
-            f("ROUND", vec![Expr::Column(0), Expr::Literal(Value::Int(1))]).eval(&row),
-            Value::Float(2.3)
-        );
-        assert_eq!(
-            f("SQRT", vec![Expr::Literal(Value::Float(9.0))]).eval(&row),
-            Value::Float(3.0)
-        );
-        assert_eq!(
-            f("UPPER", vec![Expr::Column(1)]).eval(&row),
-            Value::Str("AB".into())
-        );
-        assert_eq!(f("LENGTH", vec![Expr::Column(1)]).eval(&row), Value::Int(2));
-        assert_eq!(f("NOPE", vec![Expr::Column(0)]).eval(&row), Value::Null);
-    }
-
-    #[test]
-    fn literal_like_matches_expected_strings() {
-        for (pattern, text, expected) in [
-            ("abc%", "abcXYZ", true),
-            ("abc%", "XYZabc", false),
-            ("%abc", "XYZabc", true),
-            ("%abc", "abcXYZ", false),
-            ("%abc%", "XabcY", true),
-            ("%abc%", "XABCY", false),
-            ("abc", "abc", true),
-            ("abc", "abcXYZ", false),
-            ("", "", true),
-            ("", "abc", false),
-            ("%", "", true),
-            ("%", "abc", true),
-            ("%%", "", true),
-            ("%%", "abc", true),
-        ] {
-            let literal = LiteralLike::parse(pattern, '\\').expect(pattern);
-            assert_eq!(literal.matches(text), expected, "{text:?} LIKE {pattern:?}");
-        }
-        assert!(LiteralLike::parse("%", '%').is_none());
-    }
-
-    #[test]
-    fn like_with_escape() {
-        assert!(like_match("cat%", "cat\\%", '\\'));
-        assert!(!like_match("cat", "cat\\%", '\\'));
-        assert!(like_match("hello_world", "hello\\_%", '\\'));
-        assert!(like_match("hello_x", "hello#_%", '#'));
-        assert!(like_match("hello world", "hello wor%", '\\'));
-        assert!(!like_match("abc", "A_C", 'a')); // LIKE is case-sensitive
-    }
-
-    /// A NULL operand makes LIKE UNKNOWN rather than matching the text "null".
-    ///
-    /// Coercing NULL to its render form made `s LIKE 'null'` select the NULL
-    /// row while `s IS NULL` selected it too — two predicates that disagree
-    /// about one row — and `s NOT LIKE 'null'` called that row a match.
-    #[test]
-    fn like_propagates_null() {
-        let like = |value: Value, pattern: &str| {
-            Expr::Like(
-                Box::new(Expr::Literal(value)),
-                Box::new(Expr::Literal(Value::Str(pattern.into()))),
-                None,
-                false,
-            )
-            .eval(&[])
-        };
-        assert_eq!(like(Value::Null, "null"), Value::Null);
-        assert_eq!(like(Value::Null, "%"), Value::Null);
-        assert_eq!(like(Value::Str("a".into()), "null"), Value::Bool(false));
-        // NOT LIKE must not turn an unknown into a match either.
-        assert_eq!(
-            Expr::Like(
-                Box::new(Expr::Literal(Value::Null)),
-                Box::new(Expr::Literal(Value::Str("null".into()))),
-                None,
-                true,
-            )
-            .eval(&[]),
-            Value::Null
-        );
-    }
-
-    #[test]
-    fn json_extract_functions() {
-        use crate::json::extract_typed;
-        let doc = r#"{"year":2020,"score":1,"f":1.5,"name":"a","tags":["x","y"],"n":null}"#;
-        assert_eq!(
-            extract_typed(doc, "$.year", "json_extract_int"),
-            Value::Int(2020)
-        );
-        assert_eq!(
-            extract_typed(doc, "$.score", "json_extract_double"),
-            Value::Float(1.0)
-        );
-        // a JSON float is not an int
-        assert_eq!(extract_typed(doc, "$.f", "json_extract_int"), Value::Null);
-        assert_eq!(
-            extract_typed(doc, "$.f", "json_extract_double"),
-            Value::Float(1.5)
-        );
-        assert_eq!(
-            extract_typed(doc, "$.name", "json_extract_string"),
-            Value::Str("a".into())
-        );
-        assert_eq!(
-            extract_typed(doc, "$.tags[1]", "json_extract"),
-            Value::Str("\"y\"".into())
-        );
-        assert_eq!(
-            extract_typed(doc, "$.n", "json_extract_isnull"),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            extract_typed(doc, "$.missing", "json_exists_path"),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            extract_typed(doc, "$.tags", "json_extract"),
-            Value::Str("[\"x\",\"y\"]".into())
-        );
-    }
-
-    /// JSON functions see an embedding as its rendered `[a,b,c]` text.
-    #[test]
-    fn json_functions_read_embedding_values_as_rendered_text() {
-        let emb = Value::Embedding {
-            dimension: 3,
-            element_type: 6,
-            bytes: [1.0f32, 2.0, 3.0]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
-        };
-        assert_eq!(emb.to_slt_string(), "[1,2,3]");
-        let row = vec![emb.clone()];
-        let extract_int = Expr::Func {
-            name: "JSON_EXTRACT_INT".into(),
-            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[1]".into()))],
-        };
-        assert_eq!(extract_int.eval(&row), Value::Int(2));
-        let extract = Expr::Func {
-            name: "JSON_EXTRACT".into(),
-            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[2]".into()))],
-        };
-        assert_eq!(extract.eval(&row), Value::Int(3));
-        let exists = Expr::Func {
-            name: "JSON_EXISTS_PATH".into(),
-            args: vec![Expr::Column(0), Expr::Literal(Value::Str("$[0]".into()))],
-        };
-        assert_eq!(exists.eval(&row), Value::Bool(true));
-        let contains = Expr::Func {
-            name: "JSON_CONTAINS".into(),
-            args: vec![Expr::Column(0), Expr::Literal(Value::Str("2".into()))],
-        };
-        assert_eq!(contains.eval(&row), Value::Bool(true));
-        // An embedding target compares as the JSON array `[1,2,3]`.
-        let contains_target = Expr::Func {
-            name: "JSON_CONTAINS".into(),
-            args: vec![
-                Expr::Literal(Value::Str("[[1,2,3]]".into())),
-                Expr::Column(0),
-            ],
-        };
-        assert_eq!(contains_target.eval(&row), Value::Bool(true));
-        let parse = Expr::Func {
-            name: "PARSE_JSON".into(),
-            args: vec![Expr::Column(0)],
-        };
-        assert_eq!(parse.eval(&row), Value::Str("[1,2,3]".into()));
-        assert_eq!(cast_value(&emb, "JSON"), Value::Str("[1,2,3]".into()));
-        assert_eq!(cast_value(&emb, "VARCHAR"), Value::Str("[1,2,3]".into()));
-    }
-
-    /// C++ `DEFAULT_VECTOR_SIZE`.
-    const EXPR_VECTOR_SIZE: i64 = 8192;
-
-    // C++: src/unit_test/executor/expression/new_expression_evaluator_ut.cpp:add_bigint_constant_1
-    #[test]
-    fn expression_evaluator_add_bigint_constant_1() {
-        let expr = Expr::Binary(
-            Box::new(Expr::Column(0)),
-            BinOp::Add,
-            Box::new(Expr::Literal(Value::Int(1))),
-        );
-        // An empty block produces no rows.
-        let empty: Vec<Vec<Value>> = Vec::new();
-        let out: Vec<Value> = empty.iter().map(|row| expr.eval(row)).collect();
-        assert!(out.is_empty());
-
-        let column: Vec<Vec<Value>> = (0..EXPR_VECTOR_SIZE).map(|i| vec![Value::Int(i)]).collect();
-        let out: Vec<i64> = column
-            .iter()
-            .map(|row| match expr.eval(row) {
-                Value::Int(v) => v,
-                other => panic!("expected BigInt, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(out.len(), EXPR_VECTOR_SIZE as usize);
-        for (i, value) in out.iter().enumerate() {
-            assert_eq!(*value, i as i64 + 1);
-        }
-    }
-
-    // C++: src/unit_test/executor/expression/new_expression_evaluator_ut.cpp:subtract_constant_8192_bigint
-    #[test]
-    fn expression_evaluator_subtract_constant_8192_bigint() {
-        let expr = Expr::Binary(
-            Box::new(Expr::Literal(Value::Int(8192))),
-            BinOp::Sub,
-            Box::new(Expr::Column(0)),
-        );
-        let empty: Vec<Vec<Value>> = Vec::new();
-        let out: Vec<Value> = empty.iter().map(|row| expr.eval(row)).collect();
-        assert!(out.is_empty());
-
-        let column: Vec<Vec<Value>> = (0..EXPR_VECTOR_SIZE).map(|i| vec![Value::Int(i)]).collect();
-        let out: Vec<i64> = column
-            .iter()
-            .map(|row| match expr.eval(row) {
-                Value::Int(v) => v,
-                other => panic!("expected BigInt, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(out.len(), EXPR_VECTOR_SIZE as usize);
-        for (i, value) in out.iter().enumerate() {
-            assert_eq!(*value, EXPR_VECTOR_SIZE - i as i64);
-        }
-    }
-
-    /// `abs(i64::MIN)` and `i64::MIN % -1` answer NULL, not a panic.
-    ///
-    /// Both have no representable result in `i64`; the reference returns a
-    /// failed (NULL) value (`abs_impl.cpp:30-37`, `modulo_impl.cpp:30-38`).
-    /// The port used the checked operators, so the statement panicked and
-    /// `panic_guard` turned it into an internal error.
-    #[test]
-    fn integer_overflow_edges_answer_null() {
-        let abs = Expr::Func {
-            name: "ABS".into(),
-            args: vec![Expr::Literal(Value::Int(i64::MIN))],
-        };
-        assert_eq!(abs.eval(&[]), Value::Null);
-        // An ordinary negative still works.
-        assert_eq!(
-            Expr::Func {
-                name: "ABS".into(),
-                args: vec![Expr::Literal(Value::Int(-5))]
-            }
-            .eval(&[]),
-            Value::Int(5)
-        );
-
-        let rem = Expr::Binary(
-            Box::new(Expr::Literal(Value::Int(i64::MIN))),
-            BinOp::Mod,
-            Box::new(Expr::Literal(Value::Int(-1))),
-        );
-        assert_eq!(rem.eval(&[]), Value::Null);
-        // Divide-by-zero was already NULL and stays so.
-        assert_eq!(
-            Expr::Binary(
-                Box::new(Expr::Literal(Value::Int(7))),
-                BinOp::Mod,
-                Box::new(Expr::Literal(Value::Int(0)))
-            )
-            .eval(&[]),
-            Value::Null
-        );
-    }
-
-    /// Calls `func(name, args...)` with literal arguments.
-    fn call(name: &str, args: &[Value]) -> Value {
-        Expr::Func {
-            name: name.into(),
-            args: args.iter().map(|v| Expr::Literal(v.clone())).collect(),
-        }
-        .eval(&[])
-    }
-
-    /// `CurrentDate`/`CurrentTime`/`CurrentTimestamp` answer the wall clock as
-    /// text at the configured bias; the shape is fixed even though the value is
-    /// not.
-    #[test]
-    fn current_time_functions_answer_shaped_text() {
-        let date = call("CURRENT_DATE", &[]);
-        let Value::Str(date) = &date else {
-            panic!("current_date must be a string, got {date:?}");
-        };
-        assert_eq!(date.len(), 10, "{date}");
-        assert_eq!(&date[4..5], "-");
-
-        let time = call("CURRENT_TIME", &[]);
-        let Value::Str(time) = &time else {
-            panic!("current_time must be a string, got {time:?}");
-        };
-        assert_eq!(time.len(), 8, "{time}");
-        assert_eq!(&time[2..3], ":");
-
-        let ts = call("CURRENT_TIMESTAMP", &[]);
-        let Value::Str(ts) = &ts else {
-            panic!("current_timestamp must be a string, got {ts:?}");
-        };
-        assert_eq!(ts.len(), 19, "{ts}");
-        assert_eq!(&ts[10..11], " ");
-        assert_eq!(&ts[4..5], "-");
-        assert_eq!(&ts[13..14], ":");
-    }
-
-    /// The numeric functions the reference registers for every scalar type:
-    /// each one answers NULL on a non-numeric argument rather than coercing it.
-    #[test]
-    fn numeric_scalar_functions() {
-        let cases = [
-            ("LN", 1.0f64, 1.0f64.ln()),
-            ("LOG10", 10.0, 1.0),
-            ("LOG2", 2.0, 1.0),
-            ("EXP", 1.0, 1.0f64.exp()),
-        ];
-        for (name, input, expected) in cases {
-            assert_eq!(
-                call(name, &[Value::Float(input)]),
-                Value::Float(expected),
-                "{name}"
-            );
-            // A string is not a number here; the reference yields NULL.
-            assert_eq!(call(name, &[Value::Str("1".into())]), Value::Null, "{name}");
-        }
-        for (name, expected) in [("CEIL", 2.0), ("CEILING", 2.0), ("FLOOR", 1.0)] {
-            assert_eq!(
-                call(name, &[Value::Float(1.2)]),
-                Value::Float(expected),
-                "{name}"
-            );
-            assert_eq!(call(name, &[Value::Null]), Value::Null, "{name}");
-        }
-        assert_eq!(
-            call("POW", &[Value::Int(2), Value::Int(10)]),
-            Value::Float(1024.0)
-        );
-        assert_eq!(
-            call("POWER", &[Value::Float(4.0), Value::Float(0.5)]),
-            Value::Float(2.0)
-        );
-        // A non-numeric operand makes the whole call NULL, not a partial answer.
-        assert_eq!(call("POW", &[Value::Int(2), Value::Null]), Value::Null);
-    }
-
-    /// `EXTRACT(<field> FROM x)` arrives as `extract_<field>(x)` after the
-    /// parser rewrite; both spellings must answer the same component.
-    #[test]
-    fn extract_has_two_spellings() {
-        assert_eq!(
-            call(
-                "EXTRACT",
-                &[Value::Str("year".into()), Value::Str("2020-03-04".into())]
-            ),
-            Value::Int(2020)
-        );
-        assert_eq!(
-            call("EXTRACT_YEAR", &[Value::Str("2020-03-04".into())]),
-            Value::Int(2020)
-        );
-        // A non-string source is rendered the way SELECT renders it.
-        assert_eq!(call("EXTRACT_YEAR", &[Value::Int(2020)]), Value::Int(2020));
-        // A field name the calendar does not have is NULL.
-        assert_eq!(
-            call(
-                "EXTRACT",
-                &[Value::Str("nope".into()), Value::Str("2020-03-04".into())]
-            ),
-            Value::Null
-        );
-        assert_eq!(call("EXTRACT_YEAR", &[Value::Null]), Value::Null);
-    }
-
-    /// INTERVAL only accepts `"<n> <unit>"`; anything else is NULL rather than a
-    /// half-built tagged string.
-    #[test]
-    fn interval_requires_a_number() {
-        assert_eq!(
-            call("INTERVAL", &[Value::Str("10 DAY".into())]),
-            Value::Str(format!("{INTERVAL_TAG}10 DAY"))
-        );
-        assert_eq!(
-            call("INTERVAL", &[Value::Str("ten DAY".into())]),
-            Value::Null
-        );
-        assert_eq!(call("INTERVAL", &[Value::Int(10)]), Value::Null);
-    }
-
-    /// The string functions: each one is NULL on a non-string argument, so a
-    /// numeric column never renders into a string by accident.
-    #[test]
-    fn string_scalar_functions() {
-        assert_eq!(
-            call("LOWER", &[Value::Str("AbC".into())]),
-            Value::Str("abc".into())
-        );
-        assert_eq!(call("LOWER", &[Value::Null]), Value::Null);
-        for (name, expected) in [
-            ("REVERSE", "cba"),
-            ("TRIM", "a b"),
-            ("LTRIM", "a b  "),
-            ("RTRIM", "  a b"),
-        ] {
-            let input = match name {
-                "TRIM" => "  a b  ",
-                "LTRIM" => "  a b  ",
-                "RTRIM" => "  a b  ",
-                _ => "abc",
-            };
-            assert_eq!(
-                call(name, &[Value::Str(input.into())]),
-                Value::Str(expected.into()),
-                "{name}"
-            );
-        }
-        // CHAR_POSITION is 1-based and answers 0 for "absent", not NULL.
-        assert_eq!(
-            call(
-                "CHAR_POSITION",
-                &[Value::Str("héllo".into()), Value::Str("llo".into())]
-            ),
-            Value::Int(3),
-            "positions count characters, not bytes"
-        );
-        assert_eq!(
-            call(
-                "STRPOS",
-                &[Value::Str("abc".into()), Value::Str("z".into())]
-            ),
-            Value::Int(0)
-        );
-        assert_eq!(
-            call("INSTR", &[Value::Str("abc".into()), Value::Int(1)]),
-            Value::Null
-        );
-        assert_eq!(
-            call("MD5", &[Value::Str("abc".into())]),
-            Value::Str("900150983cd24fb0d6963f7d28e17f72".into())
-        );
-        // MD5 renders a non-string the way SELECT does.
-        assert_eq!(
-            call("MD5", &[Value::Int(1)]),
-            Value::Str("c4ca4238a0b923820dcc509a6f75849b".into())
-        );
-    }
-
-    /// SUBSTRING is the reference's three-argument form: a zero-based start and
-    /// a length, clamped at the end of the string (`substring_impl.cpp:84-87`
-    /// registers only `(varchar, bigint, bigint)`).
-    #[test]
-    fn substring_positions() {
-        let s = |start: i64, len: i64| {
-            call(
-                "SUBSTRING",
-                &[
-                    Value::Str("abcdef".into()),
-                    Value::Int(start),
-                    Value::Int(len),
-                ],
-            )
-        };
-        assert_eq!(s(0, 2), Value::Str("ab".into()));
-        assert_eq!(s(2, 100), Value::Str("cdef".into()));
-        assert_eq!(s(4, 100), Value::Str("ef".into()));
-        assert_eq!(s(100, 2), Value::Str("".into()));
-        assert_eq!(s(2, 0), Value::Str("".into()));
-        assert_eq!(call("SUBSTR", &[Value::Int(1), Value::Int(0)]), Value::Null);
-    }
-
-    /// The four LIKE spellings differ only in case sensitivity and negation;
-    /// the test pins all four, because a swap here silently changes a filter.
-    #[test]
-    fn like_spellings() {
-        assert_eq!(
-            call("LIKE", &[Value::Str("abc".into()), Value::Str("a%".into())]),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            call(
-                "NOT_LIKE",
-                &[Value::Str("abc".into()), Value::Str("a%".into())]
-            ),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            call(
-                "ILIKE",
-                &[Value::Str("ABC".into()), Value::Str("a%".into())]
-            ),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            call(
-                "NOT_ILIKE",
-                &[Value::Str("ABC".into()), Value::Str("a%".into())]
-            ),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            call("LIKE", &[Value::Str("ABC".into()), Value::Str("a%".into())]),
-            Value::Bool(false)
-        );
-    }
-
-    #[test]
-    fn json_contains_forms() {
-        // `JsonManager::json_contains` (`json_manager_impl.cpp:444`) returns
-        // false unless the document itself is an array, and then compares the
-        // token against the top-level elements only.
-        let doc = Value::Str("[1,2,\"x\"]".into());
-        assert_eq!(
-            call("JSON_CONTAINS", &[doc.clone(), Value::Int(2)]),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            call("JSON_CONTAINS", &[doc.clone(), Value::Int(3)]),
-            Value::Bool(false)
-        );
-        // An object is not an array, so it contains nothing.
-        assert_eq!(
-            call(
-                "JSON_CONTAINS",
-                &[Value::Str(r#"{"a":1}"#.into()), Value::Int(1)]
-            ),
-            Value::Bool(false)
-        );
-        // Three arguments navigate to the path first; there an array *does*
-        // match element-wise.
-        let nested = Value::Str(r#"{"b":[1,2]}"#.into());
-        assert_eq!(
-            call(
-                "JSON_CONTAINS",
-                &[nested.clone(), Value::Str("$.b".into()), Value::Int(1)]
-            ),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            call(
-                "JSON_CONTAINS",
-                &[nested, Value::Str("$.b".into()), Value::Int(9)]
-            ),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            call("JSON_CONTAINS", &[Value::Null, Value::Int(1)]),
-            Value::Null
-        );
-    }
-
-    /// The predicate helpers never coerce: `ISNAN(1)` is false because 1 is not a
-    /// float, and IS_NULL is the only one that reads NULL as true.
-    #[test]
-    fn predicate_helpers() {
-        assert_eq!(call("ISNAN", &[Value::Float(f64::NAN)]), Value::Bool(true));
-        assert_eq!(call("ISNAN", &[Value::Int(1)]), Value::Bool(false));
-        assert_eq!(
-            call("ISINF", &[Value::Float(f64::INFINITY)]),
-            Value::Bool(true)
-        );
-        assert_eq!(call("ISINF", &[Value::Float(1.0)]), Value::Bool(false));
-        assert_eq!(call("ISFINITE", &[Value::Float(1.0)]), Value::Bool(true));
-        assert_eq!(call("ISFINITE", &[Value::Int(1)]), Value::Bool(true));
-        assert_eq!(
-            call("ISFINITE", &[Value::Float(f64::NAN)]),
-            Value::Bool(false)
-        );
-        assert_eq!(call("IS_NULL", &[Value::Null]), Value::Bool(true));
-        assert_eq!(call("IS_NULL", &[Value::Int(0)]), Value::Bool(false));
-        assert_eq!(call("IS_NOT_NULL", &[Value::Null]), Value::Bool(false));
-        assert_eq!(call("IS_NOT_NULL", &[Value::Int(0)]), Value::Bool(true));
-    }
-
-    #[test]
-    fn date_part_and_parse_json() {
-        assert_eq!(
-            call(
-                "DATEPART",
-                &[Value::Str("month".into()), Value::Str("2020-03-04".into())]
-            ),
-            Value::Int(3)
-        );
-        assert_eq!(
-            call("DATE_PART", &[Value::Null, Value::Str("2020-03-04".into())]),
-            Value::Null
-        );
-        // PARSE_JSON normalises the document and NULLs a malformed one.
-        assert_eq!(
-            call("PARSE_JSON", &[Value::Str(r#"{ "a" : 1 }"#.into())]),
-            Value::Str(r#"{"a":1}"#.into())
-        );
-        assert_eq!(
-            call("PARSE_JSON", &[Value::Str("{oops".into())]),
-            Value::Null
-        );
-        assert_eq!(call("PARSE_JSON", &[Value::Int(1)]), Value::Null);
-    }
-
-    #[test]
-    fn cast_and_unknown_names() {
-        assert_eq!(
-            call("CAST", &[Value::Str("42".into()), Value::Str("int".into())]),
-            Value::Int(42)
-        );
-        // A missing type argument is NULL, not "cast to the default type".
-        assert_eq!(call("CAST", &[Value::Str("42".into())]), Value::Null);
-        assert_eq!(
-            call("CAST", &[Value::Str("42".into()), Value::Null]),
-            Value::Null
-        );
-        // `registry::func` rejects unknown names, so this arm is only reachable
-        // through a hand-built expression; it must answer NULL, not panic.
-        assert_eq!(call("NO_SUCH_FUNCTION", &[Value::Int(1)]), Value::Null);
-    }
-}
+#[path = "lib_tests_ut.rs"]
+mod tests;

@@ -82,59 +82,45 @@ pub fn write_range(
 /// its ancestors), not a numeric range. Section A is written sorted by key and
 /// rows are read back through it (`FileIndex::slot_of`), so a chunk can hold any
 /// closed set of partitions - children included - without renumbering anything.
+pub(super) fn write_partition_chunk(
+    index: &SpannIndex,
+    segment: u32,
+    keys: &[PartitionKey],
+    full: bool,
+) -> Result<Vec<u8>, SpannError> {
+    let mut out: Vec<u8> = Vec::new();
+    sections_keys(index, segment, keys, full, &mut out)?;
+    Ok(out)
+}
+
 pub fn write_keys(
     index: &SpannIndex,
     segment: u32,
     keys: &[PartitionKey],
 ) -> Result<Vec<u8>, SpannError> {
-    let mut out: Vec<u8> = Vec::new();
-    sections_keys(index, segment, keys, true, &mut out)?;
-    Ok(out)
+    write_partition_chunk(index, segment, keys, true)
 }
 
-/// The chunk for a **dirty set** (§5.4): the partitions a checkpoint rewrote,
-/// with edges to partitions it did not touch left **dangling**.
+/// The chunk for a **dirty set** (§5.4) streamed into `path`; returns its
+/// length in bytes. The partitions a checkpoint rewrote are written with edges
+/// to partitions it did not touch left **dangling**.
 ///
 /// A delta chunk is not a tree on its own - a leaf's parent may live in the
 /// chunk that is already published - so it is only readable through
 /// [`super::ChunkChain`], which resolves a key against the newest chunk that
-/// names it. Every other invariant is `write_keys`': keys stay as the tree
+/// names it. Every other invariant is [`write_keys`]': keys stay as the tree
 /// allocated them, and the byte layout is the same, so a full-set write through
 /// this entry point is byte-identical to [`write_keys`].
-pub fn write_dirty(
-    index: &SpannIndex,
-    segment: u32,
-    keys: &[PartitionKey],
-) -> Result<Vec<u8>, SpannError> {
-    let mut out: Vec<u8> = Vec::new();
-    sections_keys(index, segment, keys, false, &mut out)?;
-    Ok(out)
-}
-
-/// [`write_dirty`] streamed into `path`; returns its length in bytes.
 pub fn write_dirty_to(
     index: &SpannIndex,
     path: impl AsRef<std::path::Path>,
     segment: u32,
     keys: &[PartitionKey],
 ) -> Result<u64, SpannError> {
-    let mut failure: Option<SpannError> = None;
-    let mut produce = |sink: &mut dyn std::io::Write| -> std::io::Result<()> {
-        let mut out = sink;
-        match sections_keys(index, segment, keys, false, &mut out) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                failure = Some(e);
-                Err(std::io::Error::other("chunk section failed"))
-            }
-        }
-    };
-    let len = crate::chunk_store::write_streaming_file(path, true, &mut produce)
-        .map_err(|e| SpannError::Corrupt(format!("write chunk: {e}")))?;
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(len)
+    stream_chunk(path, |out| {
+        let mut out = out;
+        sections_keys(index, segment, keys, false, &mut out)
+    })
 }
 
 /// The chunk for `index`, streamed into `path`; returns its length in bytes.
@@ -149,18 +135,22 @@ pub fn write_to(
     path: impl AsRef<std::path::Path>,
     segment: u32,
 ) -> Result<u64, SpannError> {
+    stream_chunk(path, |out| {
+        let mut out = out;
+        sections(index, segment, &mut out)
+    })
+}
+
+fn stream_chunk(
+    path: impl AsRef<std::path::Path>,
+    mut produce_sections: impl FnMut(&mut dyn Write) -> Result<(), SpannError>,
+) -> Result<u64, SpannError> {
     let mut failure: Option<SpannError> = None;
     let mut produce = |sink: &mut dyn std::io::Write| -> std::io::Result<()> {
-        // `&mut dyn Write` is itself `Write` (and sized), which is what the
-        // section builder is generic over: re-borrowing costs nothing and keeps
-        // every helper in this file off a `?Sized` bound.
         let mut out = sink;
-        match sections(index, segment, &mut out) {
+        match produce_sections(&mut out) {
             Ok(()) => Ok(()),
             Err(e) => {
-                // The section builder is fallible (`encode = none`, an id from
-                // another segment); hand its error back rather than wrapping it
-                // as an IO failure the caller cannot read.
                 failure = Some(e);
                 Err(std::io::Error::other("chunk section failed"))
             }
@@ -233,6 +223,32 @@ fn sections_keys<W: Write>(
     closed: bool,
     out: &mut W,
 ) -> Result<(), SpannError> {
+    let input = prepare_sections(index, keys)?;
+    let dims = index.dim();
+    let code_bytes = code_bytes(dims);
+    let layout = sections_layout(&input, dims, code_bytes);
+    write_section_header(out, index.opts(), segment, dims, &input, &layout)?;
+    let mut pos = HEADER_LEN;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut crcs = [0u32; SECTION_COUNT];
+    write_sections_first(
+        out, &mut pos, &mut buf, &mut crcs, &input, &layout, closed, segment, code_bytes,
+    )?;
+    write_sections_second(out, &mut pos, &mut buf, &mut crcs, &input, &layout, segment)?;
+    Ok(())
+}
+
+struct SectionsInput<'a> {
+    sorted: Vec<PartitionKey>,
+    parts: Vec<&'a Partition>,
+    member_keys: std::collections::HashSet<PartitionKey>,
+    row_ids: Vec<u64>,
+}
+
+fn prepare_sections<'a>(
+    index: &'a SpannIndex,
+    keys: &[PartitionKey],
+) -> Result<SectionsInput<'a>, SpannError> {
     let opts = index.opts();
     if opts.encode != Encode::Rabitq {
         // Section E is reserved; the format only ships the production encoding.
@@ -241,14 +257,13 @@ fn sections_keys<W: Write>(
             "a chunk stores rabitq codes only".to_string(),
         ));
     }
-    let dims = index.dim();
-    let all = index.partitions();
     if keys.is_empty() {
         return Err(SpannError::InvalidOption(
             "keys",
             "a chunk needs at least one partition".to_string(),
         ));
     }
+    let all = index.partitions();
     // Sorted, because section A's key column is what the reader binary searches.
     let mut sorted: Vec<PartitionKey> = keys.to_vec();
     sorted.sort_unstable();
@@ -274,17 +289,29 @@ fn sections_keys<W: Write>(
         ids.sort_unstable();
         ids
     };
-    let code_bytes = code_bytes(dims);
+    Ok(SectionsInput {
+        sorted,
+        parts,
+        member_keys,
+        row_ids,
+    })
+}
+
+struct SectionsLayout {
+    table: [(u64, u64); SECTION_COUNT],
+    page_offsets: Vec<usize>,
+    page_data: Vec<usize>,
+}
+
+fn sections_layout(input: &SectionsInput<'_>, dims: usize, code_bytes: usize) -> SectionsLayout {
+    let parts = &input.parts;
+    let row_ids = &input.row_ids;
     // One slot is row_off + norm + raw_norm + sum + error + code (§6.2).
     let slot_bytes = 4 + 4 * 4 + code_bytes;
-    // Where each partition's page starts inside section D, and how many bytes of
-    // it are payload. A page is padded *up to* the alignment so the next one
-    // starts aligned, which means the last page carries no trailing padding -
-    // the in-memory writer never emitted it, and the checksum covers the bytes.
     let mut page_offsets = Vec::with_capacity(parts.len());
     let mut page_data = Vec::with_capacity(parts.len());
     let mut running = 0usize;
-    for part in &parts {
+    for part in parts {
         page_offsets.push(running);
         let data = part.members.len() * slot_bytes;
         page_data.push(data);
@@ -294,7 +321,6 @@ fn sections_keys<W: Write>(
         (Some(off), Some(data)) => off + data,
         _ => 0,
     };
-
     let mut lens = [0u64; SECTION_COUNT];
     lens[Section::Meta as usize] = (parts.len() * META_ENTRY) as u64;
     lens[Section::Centroids as usize] = (parts.len() * dims * 4) as u64;
@@ -319,7 +345,21 @@ fn sections_keys<W: Write>(
         table[i] = (at as u64, *len);
         at += *len as usize;
     }
+    SectionsLayout {
+        table,
+        page_offsets,
+        page_data,
+    }
+}
 
+fn write_section_header<W: Write>(
+    out: &mut W,
+    opts: &index::spann::Options,
+    segment: u32,
+    dims: usize,
+    input: &SectionsInput<'_>,
+    layout: &SectionsLayout,
+) -> Result<(), SpannError> {
     let mut header = [0u8; HEADER_LEN];
     header[0..8].copy_from_slice(&MAGIC);
     header[8..10].copy_from_slice(&expected_version(opts.metric).to_le_bytes());
@@ -337,34 +377,40 @@ fn sections_keys<W: Write>(
     header[18] = 1; // rot_algo: 1 = block-diagonal RHT
     header[19] = 0;
     header[20..28].copy_from_slice(&opts.seed.to_le_bytes());
-    header[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+    header[28..32].copy_from_slice(&(input.parts.len() as u32).to_le_bytes());
     header[32..36].copy_from_slice(&segment.to_le_bytes());
     // Bytes 136..160 are reserved; 136..140 name the **subtree base**: the DFS
-    // key of this chunk's first partition. A whole-tree chunk writes 0 (its keys
-    // are 0..partitions), and a subtree chunk written by a manifest-aware dump
-    // names its base so the segment can resolve `global key -> (chunk, local)`.
-    header[136..140].copy_from_slice(&sorted[0].to_le_bytes());
-    for (i, (offset, len)) in table.iter().enumerate() {
+    // key of this chunk's first partition.
+    header[136..140].copy_from_slice(&input.sorted[0].to_le_bytes());
+    for (i, (offset, len)) in layout.table.iter().enumerate() {
         let at = SECTION_TABLE_AT + i * 16;
         header[at..at + 8].copy_from_slice(&offset.to_le_bytes());
         header[at + 8..at + 16].copy_from_slice(&len.to_le_bytes());
     }
     out.write_all(&header)
-        .map_err(|e| SpannError::Corrupt(format!("write header: {e}")))?;
-    let mut pos = HEADER_LEN;
+        .map_err(|e| SpannError::Corrupt(format!("write header: {e}")))
+}
 
-    let mut crcs = [0u32; SECTION_COUNT];
-    let mut buf: Vec<u8> = Vec::new();
-
-    pad_to(out, &mut pos, table[Section::Meta as usize].0 as usize)?;
-    // A: metadata. The per-partition offsets into B/C/D are running counters, so
-    // this section is written exactly as the in-memory form built it.
+#[allow(clippy::too_many_arguments)]
+fn write_sections_first<W: Write>(
+    out: &mut W,
+    pos: &mut usize,
+    buf: &mut Vec<u8>,
+    crcs: &mut [u32; SECTION_COUNT],
+    input: &SectionsInput<'_>,
+    layout: &SectionsLayout,
+    closed: bool,
+    segment: u32,
+    code_bytes: usize,
+) -> Result<(), SpannError> {
+    pad_to(out, pos, layout.table[Section::Meta as usize].0 as usize)?;
+    // A: metadata. The per-partition offsets into B/C/D are running counters.
     let mut crc = Crc32c::new();
     let mut centroids_off = 0usize;
     let mut children_off = 0usize;
     let mut entry = [0u8; META_ENTRY];
-    for (i, part) in parts.iter().enumerate() {
-        let slots_off = page_offsets[i];
+    for (i, part) in input.parts.iter().enumerate() {
+        let slots_off = layout.page_offsets[i];
         entry[0..4].copy_from_slice(&part.key.to_le_bytes());
         entry[4..6].copy_from_slice(&(part.level as u16).to_le_bytes());
         entry[6..8].copy_from_slice(&(part.members.len() as u16).to_le_bytes());
@@ -373,29 +419,37 @@ fn sections_keys<W: Write>(
         entry[16..20].copy_from_slice(&(slots_off as u32).to_le_bytes());
         entry[20..24].copy_from_slice(&(children_off as u32).to_le_bytes());
         entry[24..26].copy_from_slice(&(part.children.len() as u16).to_le_bytes());
-        put(out, &mut crc, &mut pos, &entry)?;
+        put(out, &mut crc, pos, &entry)?;
         centroids_off += part.centroid.len() * 4;
         children_off += part.children.len();
     }
     crcs[Section::Meta as usize] = crc.finish();
 
-    pad_to(out, &mut pos, table[Section::Centroids as usize].0 as usize)?;
+    pad_to(
+        out,
+        pos,
+        layout.table[Section::Centroids as usize].0 as usize,
+    )?;
     // B: centroids.
     let mut crc = Crc32c::new();
-    for part in &parts {
+    for part in &input.parts {
         buf.clear();
         buf.reserve(part.centroid.len() * 4);
         for x in &part.centroid {
             buf.extend_from_slice(&x.to_le_bytes());
         }
-        put(out, &mut crc, &mut pos, &buf)?;
+        put(out, &mut crc, pos, buf)?;
     }
     crcs[Section::Centroids as usize] = crc.finish();
 
-    pad_to(out, &mut pos, table[Section::Children as usize].0 as usize)?;
+    pad_to(
+        out,
+        pos,
+        layout.table[Section::Children as usize].0 as usize,
+    )?;
     // C: child keys.
     let mut crc = Crc32c::new();
-    for part in &parts {
+    for part in &input.parts {
         buf.clear();
         buf.reserve(part.children.len() * 4);
         for child in &part.children {
@@ -403,7 +457,7 @@ fn sections_keys<W: Write>(
             // partition outside the set would make the reader resolve a key the
             // chunk does not hold. A delta leaves those edges dangling on
             // purpose - its chain resolves them.
-            if closed && !member_keys.contains(child) {
+            if closed && !input.member_keys.contains(child) {
                 return Err(SpannError::InvalidOption(
                     "keys",
                     format!("child key {child} is not in the chunk's key set"),
@@ -411,85 +465,53 @@ fn sections_keys<W: Write>(
             }
             buf.extend_from_slice(&child.to_le_bytes());
         }
-        put(out, &mut crc, &mut pos, &buf)?;
+        put(out, &mut crc, pos, buf)?;
     }
     crcs[Section::Children as usize] = crc.finish();
+    let _ = (segment, code_bytes);
+    Ok(())
+}
 
-    pad_to(out, &mut pos, table[Section::Slots as usize].0 as usize)?;
-    // D: one aligned slot page per partition. This is the bulk of the file, so
-    // it goes out group by group rather than being assembled first.
+#[allow(clippy::too_many_arguments)]
+fn write_sections_second<W: Write>(
+    out: &mut W,
+    pos: &mut usize,
+    buf: &mut Vec<u8>,
+    crcs: &mut [u32; SECTION_COUNT],
+    input: &SectionsInput<'_>,
+    layout: &SectionsLayout,
+    segment: u32,
+) -> Result<(), SpannError> {
+    pad_to(out, pos, layout.table[Section::Slots as usize].0 as usize)?;
+    // D: one aligned slot page per partition.
     let mut crc = Crc32c::new();
-    for (i, part) in parts.iter().enumerate() {
-        let mut n = 0usize;
-        for member in &part.members {
-            // A leaf's member is a row; a branch's "members" are its child keys
-            // (`build_subtree` builds it from the two centroids), so only a leaf
-            // carries a row offset here. Both fit in 4 bytes, which is why the
-            // column is `u32` for every level (§6.2).
-            let word = if part.is_leaf() {
-                segment_offset(member.id, segment)?
-            } else {
-                u32::try_from(member.id).map_err(|_| {
-                    SpannError::Corrupt(format!("child key {:#x} does not fit in u32", member.id))
-                })?
-            };
-            buf.clear();
-            buf.extend_from_slice(&word.to_le_bytes());
-            put(out, &mut crc, &mut pos, &buf)?;
-            n += 4;
-        }
-        for group in 0..4 {
-            buf.clear();
-            buf.reserve(part.members.len() * 4);
-            for member in &part.members {
-                let x = match group {
-                    0 => member.code.norm,
-                    1 => member.code.raw_norm,
-                    2 => member.code.sum,
-                    _ => member.code.error,
-                };
-                buf.extend_from_slice(&x.to_le_bytes());
-            }
-            put(out, &mut crc, &mut pos, &buf)?;
-            n += part.members.len() * 4;
-        }
-        for member in &part.members {
-            debug_assert_eq!(member.code.bits.len(), code_bytes);
-            put(out, &mut crc, &mut pos, &member.code.bits)?;
-            n += member.code.bits.len();
-        }
+    for (i, part) in input.parts.iter().enumerate() {
+        write_slot_page(out, pos, buf, &mut crc, part, segment)?;
         // Pad up to the alignment so the next page starts aligned; the final
         // page ends the section and carries no padding.
-        let pad = if i + 1 < parts.len() {
+        let pad = if i + 1 < input.parts.len() {
+            let n = layout.page_data[i];
             align_up(n, SLOT_ALIGN) - n
         } else {
             0
         };
-        if pad > 0 {
-            const ZEROS: [u8; SLOT_ALIGN] = [0; SLOT_ALIGN];
-            let mut left = pad;
-            while left > 0 {
-                let take = left.min(SLOT_ALIGN);
-                put(out, &mut crc, &mut pos, &ZEROS[..take])?;
-                left -= take;
-            }
-        }
+        write_zero_padding(out, pos, buf, &mut crc, pad)?;
     }
     crcs[Section::Slots as usize] = crc.finish();
 
     // E: full vectors, reserved (empty for rabitq).
     crcs[Section::Vectors as usize] = Crc32c::new().finish();
 
-    pad_to(out, &mut pos, table[Section::RowIds as usize].0 as usize)?;
+    pad_to(out, pos, layout.table[Section::RowIds as usize].0 as usize)?;
     // F: row ids, in blocks so a 50M-row file does not need 400 MB at once.
     let mut crc = Crc32c::new();
-    for chunk in row_ids.chunks(4096) {
+    for chunk in input.row_ids.chunks(4096) {
         buf.clear();
         buf.reserve(chunk.len() * 4);
         for id in chunk {
             buf.extend_from_slice(&segment_offset(*id, segment)?.to_le_bytes());
         }
-        put(out, &mut crc, &mut pos, &buf)?;
+        put(out, &mut crc, pos, buf)?;
     }
     crcs[Section::RowIds as usize] = crc.finish();
 
@@ -500,6 +522,63 @@ fn sections_keys<W: Write>(
         trailer[at..at + 4].copy_from_slice(&crc.to_le_bytes());
     }
     out.write_all(&trailer)
-        .map_err(|e| SpannError::Corrupt(format!("write trailer: {e}")))?;
+        .map_err(|e| SpannError::Corrupt(format!("write trailer: {e}")))
+}
+
+fn write_slot_page<W: Write>(
+    out: &mut W,
+    pos: &mut usize,
+    buf: &mut Vec<u8>,
+    crc: &mut Crc32c,
+    part: &Partition,
+    segment: u32,
+) -> Result<(), SpannError> {
+    for member in &part.members {
+        // A leaf's member is a row; a branch's "members" are its child keys, so
+        // only a leaf carries a row offset here.
+        let word = if part.is_leaf() {
+            segment_offset(member.id, segment)?
+        } else {
+            u32::try_from(member.id).map_err(|_| {
+                SpannError::Corrupt(format!("child key {:#x} does not fit in u32", member.id))
+            })?
+        };
+        buf.clear();
+        buf.extend_from_slice(&word.to_le_bytes());
+        put(out, crc, pos, buf)?;
+    }
+    for group in 0..4 {
+        buf.clear();
+        buf.reserve(part.members.len() * 4);
+        for member in &part.members {
+            let x = match group {
+                0 => member.code.norm,
+                1 => member.code.raw_norm,
+                2 => member.code.sum,
+                _ => member.code.error,
+            };
+            buf.extend_from_slice(&x.to_le_bytes());
+        }
+        put(out, crc, pos, buf)?;
+    }
+    for member in &part.members {
+        put(out, crc, pos, &member.code.bits)?;
+    }
+    Ok(())
+}
+
+fn write_zero_padding<W: Write>(
+    out: &mut W,
+    pos: &mut usize,
+    _buf: &mut Vec<u8>,
+    crc: &mut Crc32c,
+    mut left: usize,
+) -> Result<(), SpannError> {
+    const ZEROS: [u8; SLOT_ALIGN] = [0; SLOT_ALIGN];
+    while left > 0 {
+        let take = left.min(SLOT_ALIGN);
+        put(out, crc, pos, &ZEROS[..take])?;
+        left -= take;
+    }
     Ok(())
 }

@@ -16,11 +16,11 @@ import os
 
 import infinity
 import pytest
-from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
 from infinity.remote_thrift.client import ThriftInfinityClient
 
 from common import common_values
+from python.parallel_test.connection_pool import ConnectionPool
 
 
 def pytest_configure():

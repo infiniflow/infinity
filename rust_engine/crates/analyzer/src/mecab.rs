@@ -121,91 +121,114 @@ pub(crate) fn inflate(reader: &mut InflateBits<'_>) -> Result<Vec<u8>, String> {
             .bits(2)
             .ok_or_else(|| "truncated deflate stream".to_string())?;
         match kind {
-            0 => {
-                reader.align();
-                let header = reader
-                    .data
-                    .get(reader.pos..reader.pos + 4)
-                    .ok_or_else(|| "truncated stored block".to_string())?;
-                let len = u16::from_le_bytes([header[0], header[1]]);
-                let nlen = u16::from_le_bytes([header[2], header[3]]);
-                if len != !nlen {
-                    return Err("stored block length mismatch".to_string());
-                }
-                reader.pos += 4;
-                let body = reader
-                    .data
-                    .get(reader.pos..reader.pos + usize::from(len))
-                    .ok_or_else(|| "truncated stored block".to_string())?;
-                out.extend_from_slice(body);
-                reader.pos += usize::from(len);
-            }
-            1 => {
-                let mut lengths = [0u8; 288];
-                lengths[..144].fill(8);
-                lengths[144..256].fill(9);
-                lengths[256..280].fill(7);
-                lengths[280..].fill(8);
-                let lit = InflateHuffman::new(&lengths)
-                    .ok_or_else(|| "invalid fixed literal table".to_string())?;
-                let dist = InflateHuffman::new(&[5u8; 30])
-                    .ok_or_else(|| "invalid fixed distance table".to_string())?;
-                inflate_codes(reader, &mut out, &lit, &dist)?;
-            }
-            2 => {
-                let nlen = reader.bits(5).unwrap_or(0) as usize + 257;
-                let ndist = reader.bits(5).unwrap_or(0) as usize + 1;
-                let ncode = reader.bits(4).unwrap_or(0) as usize + 4;
-                const ORDER: [usize; 19] = [
-                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-                ];
-                let mut code_lengths = [0u8; 19];
-                for &slot in ORDER.iter().take(ncode) {
-                    code_lengths[slot] = reader.bits(3).unwrap_or(0) as u8;
-                }
-                let code_table = InflateHuffman::new(&code_lengths)
-                    .ok_or_else(|| "invalid code-length table".to_string())?;
-                let mut lengths = vec![0u8; nlen + ndist];
-                let mut index = 0usize;
-                while index < lengths.len() {
-                    let symbol = code_table
-                        .decode(reader)
-                        .ok_or_else(|| "invalid code-length symbol".to_string())?;
-                    match symbol {
-                        0..=15 => {
-                            lengths[index] = symbol as u8;
-                            index += 1;
-                        }
-                        16 => {
-                            let previous = if index == 0 { 0 } else { lengths[index - 1] };
-                            let repeat = 3 + reader.bits(2).unwrap_or(0) as usize;
-                            for _ in 0..repeat {
-                                if index < lengths.len() {
-                                    lengths[index] = previous;
-                                    index += 1;
-                                }
-                            }
-                        }
-                        17 => {
-                            let repeat = 3 + reader.bits(3).unwrap_or(0) as usize;
-                            index = (index + repeat).min(lengths.len());
-                        }
-                        _ => {
-                            let repeat = 11 + reader.bits(7).unwrap_or(0) as usize;
-                            index = (index + repeat).min(lengths.len());
-                        }
-                    }
-                }
-                let lit = InflateHuffman::new(&lengths[..nlen])
-                    .ok_or_else(|| "invalid literal table".to_string())?;
-                let dist = InflateHuffman::new(&lengths[nlen..])
-                    .ok_or_else(|| "invalid distance table".to_string())?;
-                inflate_codes(reader, &mut out, &lit, &dist)?;
-            }
+            0 => inflate_stored_block(reader, &mut out)?,
+            1 => inflate_fixed_block(reader, &mut out)?,
+            2 => inflate_dynamic_block(reader, &mut out)?,
             _ => return Err("invalid deflate block type".to_string()),
         }
         if last == 1 {
             return Ok(out);
+        }
+    }
+}
+
+fn inflate_stored_block(reader: &mut InflateBits<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    reader.align();
+    let header = reader
+        .data
+        .get(reader.pos..reader.pos + 4)
+        .ok_or_else(|| "truncated stored block".to_string())?;
+    let len = u16::from_le_bytes([header[0], header[1]]);
+    let nlen = u16::from_le_bytes([header[2], header[3]]);
+    if len != !nlen {
+        return Err("stored block length mismatch".to_string());
+    }
+    reader.pos += 4;
+    let body = reader
+        .data
+        .get(reader.pos..reader.pos + usize::from(len))
+        .ok_or_else(|| "truncated stored block".to_string())?;
+    out.extend_from_slice(body);
+    reader.pos += usize::from(len);
+    Ok(())
+}
+
+fn inflate_fixed_block(reader: &mut InflateBits<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    let mut lengths = [0u8; 288];
+    lengths[..144].fill(8);
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    lengths[280..].fill(8);
+    let lit =
+        InflateHuffman::new(&lengths).ok_or_else(|| "invalid fixed literal table".to_string())?;
+    let dist = InflateHuffman::new(&[5u8; 30])
+        .ok_or_else(|| "invalid fixed distance table".to_string())?;
+    inflate_codes(reader, out, &lit, &dist)
+}
+
+fn inflate_dynamic_block(reader: &mut InflateBits<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    let (lit, dist) = inflate_dynamic_tables(reader)?;
+    inflate_codes(reader, out, &lit, &dist)
+}
+
+fn inflate_dynamic_tables(
+    reader: &mut InflateBits<'_>,
+) -> Result<(InflateHuffman, InflateHuffman), String> {
+    let nlen = reader.bits(5).unwrap_or(0) as usize + 257;
+    let ndist = reader.bits(5).unwrap_or(0) as usize + 1;
+    let ncode = reader.bits(4).unwrap_or(0) as usize + 4;
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut code_lengths = [0u8; 19];
+    for &slot in ORDER.iter().take(ncode) {
+        code_lengths[slot] = reader.bits(3).unwrap_or(0) as u8;
+    }
+    let code_table = InflateHuffman::new(&code_lengths)
+        .ok_or_else(|| "invalid code-length table".to_string())?;
+    let mut lengths = vec![0u8; nlen + ndist];
+    let mut index = 0usize;
+    while index < lengths.len() {
+        let symbol = code_table
+            .decode(reader)
+            .ok_or_else(|| "invalid code-length symbol".to_string())?;
+        apply_code_length_symbol(symbol, reader, &mut lengths, &mut index);
+    }
+    let lit =
+        InflateHuffman::new(&lengths[..nlen]).ok_or_else(|| "invalid literal table".to_string())?;
+    let dist = InflateHuffman::new(&lengths[nlen..])
+        .ok_or_else(|| "invalid distance table".to_string())?;
+    Ok((lit, dist))
+}
+
+fn apply_code_length_symbol(
+    symbol: u16,
+    reader: &mut InflateBits<'_>,
+    lengths: &mut [u8],
+    index: &mut usize,
+) {
+    match symbol {
+        0..=15 => {
+            lengths[*index] = symbol as u8;
+            *index += 1;
+        }
+        16 => {
+            let previous = if *index == 0 { 0 } else { lengths[*index - 1] };
+            let repeat = 3 + reader.bits(2).unwrap_or(0) as usize;
+            for _ in 0..repeat {
+                if *index < lengths.len() {
+                    lengths[*index] = previous;
+                    *index += 1;
+                }
+            }
+        }
+        17 => {
+            let repeat = 3 + reader.bits(3).unwrap_or(0) as usize;
+            *index = (*index + repeat).min(lengths.len());
+        }
+        _ => {
+            let repeat = 11 + reader.bits(7).unwrap_or(0) as usize;
+            *index = (*index + repeat).min(lengths.len());
         }
     }
 }
@@ -236,6 +259,42 @@ pub(crate) struct MecabToken {
     pub(crate) posid: u16,
     pub(crate) wcost: i16,
     pub(crate) feature: u32,
+}
+
+fn validate_jma_header(data: &[u8], path: &Path) -> Result<(usize, usize), String> {
+    if data.len() < JMA_DICT_BLOCK_SIZE {
+        return Err(format!("dictionary file {} is broken", path.display()));
+    }
+    let version = mecab_u32(data, 0)?;
+    if version != JMA_DICT_VERSION {
+        return Err(format!(
+            "dictionary file {} has unsupported version {version}",
+            path.display()
+        ));
+    }
+    let file_count = mecab_u32(data, 4)? as usize;
+    let total_size = mecab_u32(data, 8)? as usize;
+    if file_count == 0 || data.len() < JMA_DICT_BLOCK_SIZE * 2 {
+        return Err(format!("dictionary file {} is broken", path.display()));
+    }
+    Ok((file_count, total_size))
+}
+
+fn extract_jma_files(raw: &[u8], file_count: usize) -> Result<HashMap<String, &[u8]>, String> {
+    let mut content = JMA_DICT_BLOCK_SIZE * file_count;
+    let mut files: HashMap<String, &[u8]> = HashMap::new();
+    for index in 0..file_count {
+        let head = &raw[index * JMA_DICT_BLOCK_SIZE..(index + 1) * JMA_DICT_BLOCK_SIZE];
+        let name_len = head.iter().position(|&b| b == 0).unwrap_or(500);
+        let name = String::from_utf8_lossy(&head[..name_len]).into_owned();
+        let length = u32::from_le_bytes([head[500], head[501], head[502], head[503]]) as usize;
+        let body = raw
+            .get(content..content + length)
+            .ok_or_else(|| "broken dictionary archive".to_string())?;
+        files.insert(name, body);
+        content += length.div_ceil(JMA_DICT_BLOCK_SIZE) * JMA_DICT_BLOCK_SIZE;
+    }
+    Ok(files)
 }
 
 /// C++ `MeCab::Dictionary` — a Darts double array plus the token and feature
@@ -482,21 +541,7 @@ impl MecabEngine {
     pub(crate) fn from_jma_archive(path: &Path) -> Result<Self, String> {
         let data = std::fs::read(path)
             .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        if data.len() < JMA_DICT_BLOCK_SIZE {
-            return Err(format!("dictionary file {} is broken", path.display()));
-        }
-        let version = mecab_u32(&data, 0)?;
-        if version != JMA_DICT_VERSION {
-            return Err(format!(
-                "dictionary file {} has unsupported version {version}",
-                path.display()
-            ));
-        }
-        let file_count = mecab_u32(&data, 4)? as usize;
-        let total_size = mecab_u32(&data, 8)? as usize;
-        if file_count == 0 || data.len() < JMA_DICT_BLOCK_SIZE * 2 {
-            return Err(format!("dictionary file {} is broken", path.display()));
-        }
+        let (file_count, total_size) = validate_jma_header(&data, path)?;
         let raw = zlib_decompress(&data[JMA_DICT_BLOCK_SIZE..])?;
         if raw.len() != total_size {
             return Err(format!(
@@ -504,19 +549,7 @@ impl MecabEngine {
                 raw.len()
             ));
         }
-        let mut content = JMA_DICT_BLOCK_SIZE * file_count;
-        let mut files: HashMap<String, &[u8]> = HashMap::new();
-        for index in 0..file_count {
-            let head = &raw[index * JMA_DICT_BLOCK_SIZE..(index + 1) * JMA_DICT_BLOCK_SIZE];
-            let name_len = head.iter().position(|&b| b == 0).unwrap_or(500);
-            let name = String::from_utf8_lossy(&head[..name_len]).into_owned();
-            let length = u32::from_le_bytes([head[500], head[501], head[502], head[503]]) as usize;
-            let body = raw
-                .get(content..content + length)
-                .ok_or_else(|| "broken dictionary archive".to_string())?;
-            files.insert(name, body);
-            content += length.div_ceil(JMA_DICT_BLOCK_SIZE) * JMA_DICT_BLOCK_SIZE;
-        }
+        let files = extract_jma_files(&raw, file_count)?;
         let get = |name: &str| -> Result<&[u8], String> {
             files
                 .get(name)
@@ -533,10 +566,7 @@ impl MecabEngine {
 
     /// C++ `MeCab::Tokenizer::open` over a plain dictionary directory.
     pub(crate) fn from_dir(dir: &Path) -> Result<Self, String> {
-        let read = |name: &str| -> Result<Vec<u8>, String> {
-            let path = dir.join(name);
-            std::fs::read(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))
-        };
+        let read = |name: &str| crate::read_resource_file(dir, name);
         Self::from_files(
             &read("sys.dic")?,
             &read("unk.dic")?,
@@ -872,30 +902,45 @@ impl JapaneseAnalyzer {
     /// token stream: spaces are filtered by `iterateNode`, alphabet runs are
     /// lower-cased, and stemming is never initialised for this family.
     pub fn analyze(&self, input: &str) -> Vec<Term> {
-        let mut terms = Vec::new();
-        let mut offset = 0u32;
-        for morpheme in self.engine.tokenize(input) {
-            let token = &input[morpheme.start..morpheme.start + morpheme.length];
-            if token.is_empty() || token.len() >= MAX_TUPLE_LENGTH || is_mecab_space(token) {
-                continue;
-            }
-            let text = if morpheme.posid == JAPANESE_ALPHA_POS {
-                token.to_ascii_lowercase()
-            } else {
-                token.to_string()
-            };
-            terms.push(Term {
-                text,
-                word_offset: offset,
-                char_offset: 0,
-                end_offset: 0,
-                is_index: true,
-                payload: 0,
-            });
-            offset += 1;
-        }
-        terms
+        let engine = self.engine.as_ref();
+        mecab_terms(
+            input,
+            engine,
+            |morpheme| morpheme.posid == JAPANESE_ALPHA_POS,
+            is_mecab_space,
+        )
     }
+}
+
+fn mecab_terms(
+    input: &str,
+    engine: &MecabEngine,
+    is_alpha: impl Fn(&MecabMorpheme) -> bool,
+    is_space: impl Fn(&str) -> bool,
+) -> Vec<Term> {
+    let mut terms = Vec::new();
+    let mut offset = 0u32;
+    for morpheme in engine.tokenize(input) {
+        let token = &input[morpheme.start..morpheme.start + morpheme.length];
+        if token.is_empty() || token.len() >= MAX_TUPLE_LENGTH || is_space(token) {
+            continue;
+        }
+        let text = if is_alpha(&morpheme) {
+            token.to_ascii_lowercase()
+        } else {
+            token.to_string()
+        };
+        terms.push(Term {
+            text,
+            word_offset: offset,
+            char_offset: 0,
+            end_offset: 0,
+            is_index: true,
+            payload: 0,
+        });
+        offset += 1;
+    }
+    terms
 }
 
 /// C++ `KoreanAnalyzer` (`korean_analyzer.cppm`) over `mecab/ko-dic`.
@@ -925,28 +970,12 @@ impl KoreanAnalyzer {
     }
 
     pub fn analyze(&self, input: &str) -> Vec<Term> {
-        let mut terms = Vec::new();
-        let mut offset = 0u32;
-        for morpheme in self.engine.tokenize(input) {
-            let token = &input[morpheme.start..morpheme.start + morpheme.length];
-            if token.is_empty() || token.len() >= MAX_TUPLE_LENGTH {
-                continue;
-            }
-            let text = if Self::is_alpha(&self.engine, &morpheme) {
-                token.to_ascii_lowercase()
-            } else {
-                token.to_string()
-            };
-            terms.push(Term {
-                text,
-                word_offset: offset,
-                char_offset: 0,
-                end_offset: 0,
-                is_index: true,
-                payload: 0,
-            });
-            offset += 1;
-        }
-        terms
+        let engine = self.engine.as_ref();
+        mecab_terms(
+            input,
+            engine,
+            |morpheme| KoreanAnalyzer::is_alpha(engine, morpheme),
+            |_| false,
+        )
     }
 }

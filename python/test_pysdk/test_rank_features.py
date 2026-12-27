@@ -5,9 +5,9 @@ import pytest
 from infinity import index
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
-from infinity.infinity_http import infinity_http
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.fixture(scope="class")

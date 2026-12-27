@@ -240,6 +240,16 @@ impl CacheItem {
     }
 }
 
+fn version_at<T>(
+    map: &HashMap<String, BTreeMap<u64, Arc<T>>>,
+    name: &str,
+    begin_ts: u64,
+) -> Option<Arc<T>> {
+    map.get(name)
+        .and_then(|versions| versions.range(..begin_ts).next_back())
+        .map(|(_, c)| Arc::clone(c))
+}
+
 fn db_name_key(name: &str) -> String {
     format!("db|{name}")
 }
@@ -404,18 +414,18 @@ impl MetaCache {
     /// C++ `MetaCache::GetDb`: the newest version committed strictly before
     /// `begin_ts`.
     pub fn get_db(&mut self, db_name: &str, begin_ts: u64) -> Option<Arc<MetaDbCache>> {
-        self.db_requests += 1;
         let name = db_name_key(db_name);
-        let found = self
-            .dbs
-            .get(&name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone());
+        self.db_requests += 1;
+        let found = self.db_version(&name, begin_ts);
         if let Some(c) = &found {
             self.db_hits += 1;
             self.touch(MetaCacheType::Db, &name, c.commit_ts());
         }
         found
+    }
+
+    fn db_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaDbCache>> {
+        version_at(&self.dbs, name, begin_ts)
     }
 
     /// C++ `MetaCache::GetTable`.
@@ -427,16 +437,16 @@ impl MetaCache {
     ) -> Option<Arc<MetaTableCache>> {
         self.table_requests += 1;
         let name = table_name_key(db_id, table_name);
-        let found = self
-            .tables
-            .get(&name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone());
+        let found = self.table_version(&name, begin_ts);
         if let Some(c) = &found {
             self.table_hits += 1;
             self.touch(MetaCacheType::Table, &name, c.commit_ts());
         }
         found
+    }
+
+    fn table_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaTableCache>> {
+        version_at(&self.tables, name, begin_ts)
     }
 
     /// C++ `MetaCache::GetIndex`.
@@ -449,16 +459,16 @@ impl MetaCache {
     ) -> Option<Arc<MetaIndexCache>> {
         self.index_requests += 1;
         let name = index_name_key(db_id, table_id, index_name);
-        let found = self
-            .indexes
-            .get(&name)
-            .and_then(|versions| versions.range(..begin_ts).next_back())
-            .map(|(_, c)| c.clone());
+        let found = self.index_version(&name, begin_ts);
         if let Some(c) = &found {
             self.index_hits += 1;
             self.touch(MetaCacheType::Index, &name, c.commit_ts());
         }
         found
+    }
+
+    fn index_version(&self, name: &str, begin_ts: u64) -> Option<Arc<MetaIndexCache>> {
+        version_at(&self.indexes, name, begin_ts)
     }
 
     /// C++ `MetaCache::EraseAndCommitKV`: drop the map entries but leave the
@@ -527,18 +537,5 @@ pub enum CacheItemArg {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lookup_is_strictly_before_the_begin_timestamp() {
-        let mut cache = MetaCache::new(2);
-        cache.put_or_erase(CacheItemArg::Db(Arc::new(MetaDbCache::new(
-            "db1", 0, 4, "k4", false,
-        ))));
-        assert!(cache.get_db("db1", 4).is_none());
-        assert_eq!(cache.get_db("db1", 5).unwrap().commit_ts(), 4);
-        assert_eq!(cache.status(MetaCacheType::Db).requests, 2);
-        assert_eq!(cache.misses(MetaCacheType::Db), 1);
-    }
-}
+#[path = "meta_cache_tests_ut.rs"]
+mod tests;

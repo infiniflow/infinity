@@ -74,20 +74,9 @@ impl LinScan {
             let Some(list) = self.inverted.get(index as usize) else {
                 continue;
             };
-            for posting in list {
-                *scores.entry(posting.doc_id).or_insert(0.0) += value * posting.val;
-            }
+            accumulate_postings(list, value, &mut scores);
         }
-        let mut hits: Vec<(u32, f32)> = scores
-            .into_iter()
-            .filter(|(_, score)| *score >= 0.0)
-            .collect();
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(top_k.min(self.row_num as usize));
-        (
-            hits.iter().map(|(id, _)| *id).collect(),
-            hits.iter().map(|(_, score)| *score).collect(),
-        )
+        rank_linscan_hits(scores, top_k, self.row_num)
     }
 
     /// C++: `SearchKnn(query, top_k, budget)` — candidates in posting order
@@ -120,23 +109,12 @@ impl LinScan {
                 continue;
             };
             used += list.len() as i64;
-            for posting in list {
-                *scores.entry(posting.doc_id).or_insert(0.0) += value * posting.val;
-            }
+            accumulate_postings(list, value, &mut scores);
         }
-        let mut hits: Vec<(u32, f32)> = scores
-            .into_iter()
-            .filter(|(_, score)| *score >= 0.0)
-            .collect();
         // `HeapResultHandler` keeps the best `top_k`; `EndWithoutSort` only
         // skips the final ordering, so select by score before truncating.
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(top_k.min(self.row_num as usize));
-        (
-            hits.iter().map(|(id, _)| *id).collect(),
-            hits.iter().map(|(_, score)| *score).collect(),
-            used,
-        )
+        let (ids, values) = rank_linscan_hits(scores, top_k, self.row_num);
+        (ids, values, used)
     }
 
     /// C++: `LinScan::Save`.
@@ -158,195 +136,83 @@ impl LinScan {
     /// C++: `LinScan::Load` (`ReadAdv`'s duplicate/ordering checks included).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut at = 0usize;
-        let read_u32 = |at: &mut usize| -> Result<u32> {
-            let v = bytes
-                .get(*at..*at + 4)
-                .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
-            *at += 4;
-            Ok(u32::from_le_bytes(v.try_into().unwrap()))
-        };
-        let read_u64 = |at: &mut usize| -> Result<u64> {
-            let v = bytes
-                .get(*at..*at + 8)
-                .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?;
-            *at += 8;
-            Ok(u64::from_le_bytes(v.try_into().unwrap()))
-        };
-        let row_num = read_u32(&mut at)?;
-        let terms = read_u64(&mut at)? as usize;
+        let row_num = read_linscan_u32(bytes, &mut at)?;
+        let terms = read_linscan_u64(bytes, &mut at)? as usize;
         let mut scan = Self::new(terms);
         scan.row_num = row_num;
         for _ in 0..terms {
-            let index = read_u32(&mut at)? as usize;
-            let count = read_u64(&mut at)? as usize;
-            let mut list = Vec::with_capacity(count);
-            for j in 0..count {
-                let doc_id = read_u32(&mut at)?;
-                let val = f32::from_le_bytes(
-                    bytes
-                        .get(at..at + 4)
-                        .ok_or_else(|| Error::Invalid("LinScan: truncated".into()))?
-                        .try_into()
-                        .unwrap(),
-                );
-                at += 4;
-                if j > 0 && doc_id <= list.last().map(|p: &Posting| p.doc_id).unwrap_or(0) {
-                    return Err(Error::Invalid(
-                        "LinScan: duplicate doc_id in posting list".into(),
-                    ));
-                }
-                list.push(Posting { doc_id, val });
-            }
-            if scan.inverted[index].is_empty() {
-                scan.inverted[index] = list;
-            } else if !list.is_empty() {
-                return Err(Error::Invalid(
-                    "LinScan: duplicate term in inverted index".into(),
-                ));
-            }
+            let index = read_linscan_u32(bytes, &mut at)? as usize;
+            let count = read_linscan_u64(bytes, &mut at)? as usize;
+            let list = read_linscan_list(bytes, &mut at, count)?;
+            insert_linscan_term(&mut scan, index, list)?;
         }
         Ok(scan)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// C++: `SparseTestUtil::GenerateDataset` (deterministic stand-in for the
-    /// reference's `std::random_device` seeding).
-    fn generate_dataset(nrow: usize, ncol: usize, sparsity: f32) -> Vec<Vec<(u32, f32)>> {
-        let nnz = (nrow as f32 * ncol as f32 * sparsity) as usize;
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        // Row boundaries: sorted random cut points, cap per row at ncol.
-        let mut bounds: Vec<usize> = (0..nrow)
-            .map(|_| (next() % (nnz as u64 + 1)) as usize)
-            .collect();
-        bounds.sort_unstable();
-        bounds.push(nnz);
-        let mut rows = Vec::with_capacity(nrow);
-        for i in 0..nrow {
-            let start = bounds[i];
-            let end = bounds[i + 1].min(start + ncol);
-            let mut used = std::collections::HashSet::new();
-            let mut row = Vec::new();
-            for j in start..end {
-                let index = (next() % ncol as u64) as u32;
-                if !used.insert(index) {
-                    continue;
-                }
-                let value = ((next() % 20_000) as f32 / 1000.0) - 10.0;
-                if value != 0.0 {
-                    row.push((index, value));
-                }
-                let _ = j;
-            }
-            rows.push(row);
-        }
-        rows
-    }
-
-    fn groundtruth(
-        dataset: &[Vec<(u32, f32)>],
-        query: &[(u32, f32)],
-        topk: usize,
-    ) -> (Vec<u32>, Vec<f32>) {
-        let mut hits: Vec<(u32, f32)> = dataset
-            .iter()
-            .enumerate()
-            .map(|(row, vec)| {
-                let map: std::collections::HashMap<u32, f32> = vec.iter().copied().collect();
-                let score: f32 = query
-                    .iter()
-                    .map(|(i, qv)| map.get(i).copied().unwrap_or(0.0) * qv)
-                    .sum();
-                (row as u32, score)
-            })
-            .filter(|(_, score)| *score > 0.0)
-            .collect();
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(topk);
-        (
-            hits.iter().map(|(id, _)| *id).collect(),
-            hits.iter().map(|(_, s)| *s).collect(),
-        )
-    }
-
-    /// C++: `LinScanAlgTest.accurate_scan`.
-    #[test]
-    fn accurate_scan() {
-        let nrow = 1000;
-        let ncol = 10_000;
-        let dataset = generate_dataset(nrow, ncol, 0.01);
-        let queries = generate_dataset(50, ncol, 0.01);
-        let mut index = LinScan::new(ncol);
-        for (row, vec) in dataset.iter().enumerate() {
-            index.insert(vec, row as u32).unwrap();
-        }
-        for query in &queries {
-            let (indices, scores) = index.search_bf(query, 10);
-            let (gt_indices, gt_scores) = groundtruth(&dataset, query, 10);
-            let n = indices.len().min(gt_indices.len());
-            for i in 0..n {
-                if gt_scores[i] == 0.0 {
-                    break;
-                }
-                assert_eq!(indices[i], gt_indices[i], "rank {i}");
-                assert!(
-                    (scores[i] - gt_scores[i]).abs() <= 1e-6,
-                    "{} vs {}",
-                    scores[i],
-                    gt_scores[i]
-                );
-            }
-        }
-    }
-
-    /// C++: `LinScanAlgTest.approximate_scan`.
-    #[test]
-    fn approximate_scan() {
-        let nrow = 1000;
-        let ncol = 10_000;
-        let dataset = generate_dataset(nrow, ncol, 0.01);
-        let queries = generate_dataset(50, ncol, 0.01);
-        let mut index = LinScan::new(ncol);
-        for (row, vec) in dataset.iter().enumerate() {
-            index.insert(vec, row as u32).unwrap();
-        }
-        let budget = (nrow as f32 * ncol as f32 * 0.01 * 0.01) as i64;
-        let mut hit = 0usize;
-        let mut total = 0usize;
-        for query in &queries {
-            let (candidates, _, _) = index.search_knn(query, 30, budget);
-            let (gt_indices, gt_scores) = groundtruth(&dataset, query, 10);
-            let gt_set: std::collections::HashSet<u32> = gt_indices
-                .iter()
-                .zip(&gt_scores)
-                .take_while(|(_, s)| **s != 0.0)
-                .map(|(id, _)| *id)
-                .collect();
-            total += gt_set.len();
-            hit += candidates.iter().filter(|id| gt_set.contains(id)).count();
-        }
-        assert!(hit as f32 >= total as f32 * 0.9, "hit {hit} of {total}");
-    }
-
-    #[test]
-    fn save_and_load_roundtrip() {
-        let mut index = LinScan::new(16);
-        index.insert(&[(1, 2.0), (3, -1.0)], 0).unwrap();
-        index.insert(&[(1, 0.5), (7, 4.0)], 1).unwrap();
-        let bytes = index.to_bytes();
-        let loaded = LinScan::from_bytes(&bytes).unwrap();
-        assert_eq!(loaded.row_num(), 2);
-        let (ids, scores) = loaded.search_bf(&[(1, 1.0)], 2);
-        assert_eq!(ids, vec![0, 1]);
-        assert_eq!(scores, vec![2.0, 0.5]);
+fn accumulate_postings(list: &[Posting], value: f32, scores: &mut HashMap<u32, f32>) {
+    for posting in list {
+        *scores.entry(posting.doc_id).or_insert(0.0) += value * posting.val;
     }
 }
+
+fn rank_linscan_hits(
+    scores: HashMap<u32, f32>,
+    top_k: usize,
+    row_num: u32,
+) -> (Vec<u32>, Vec<f32>) {
+    let mut hits: Vec<(u32, f32)> = scores
+        .into_iter()
+        .filter(|(_, score)| *score >= 0.0)
+        .collect();
+    common::utility::sort_desc_f32_then_id(&mut hits);
+    hits.truncate(top_k.min(row_num as usize));
+    (
+        hits.iter().map(|(id, _)| *id).collect(),
+        hits.iter().map(|(_, score)| *score).collect(),
+    )
+}
+
+fn read_linscan_u32(bytes: &[u8], at: &mut usize) -> Result<u32> {
+    crate::plaid::read_u32_le_at(bytes, at, "LinScan: truncated")
+}
+
+fn read_linscan_u64(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    crate::plaid::read_u64_le_at(bytes, at, "LinScan: truncated")
+}
+
+fn read_linscan_f32(bytes: &[u8], at: &mut usize) -> Result<f32> {
+    crate::plaid::read_f32_le_at(bytes, at, "LinScan: truncated")
+}
+
+fn read_linscan_list(bytes: &[u8], at: &mut usize, count: usize) -> Result<Vec<Posting>> {
+    let mut list = Vec::with_capacity(count);
+    for j in 0..count {
+        let doc_id = read_linscan_u32(bytes, at)?;
+        let val = read_linscan_f32(bytes, at)?;
+        if j > 0 && doc_id <= list.last().map(|p: &Posting| p.doc_id).unwrap_or(0) {
+            return Err(Error::Invalid(
+                "LinScan: duplicate doc_id in posting list".into(),
+            ));
+        }
+        list.push(Posting { doc_id, val });
+    }
+    Ok(list)
+}
+
+fn insert_linscan_term(scan: &mut LinScan, index: usize, list: Vec<Posting>) -> Result<()> {
+    if scan.inverted[index].is_empty() {
+        scan.inverted[index] = list;
+        return Ok(());
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Invalid(
+        "LinScan: duplicate term in inverted index".into(),
+    ))
+}
+
+#[cfg(test)]
+#[path = "linscan_tests_ut.rs"]
+mod tests;

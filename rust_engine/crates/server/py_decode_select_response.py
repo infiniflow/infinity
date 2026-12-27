@@ -4,26 +4,15 @@ generated Python codec. Run:
     cargo run -q -p server --bin emit-select-response | python3 py_decode_select_response.py
 """
 
-import os
 import sys
 
-REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-sys.path.append(
-    os.path.join(REPO, "python", "infinity_sdk", "infinity", "remote_thrift")
-)
-
-from infinity_thrift_rpc import InfinityService as S
-from thrift.protocol import TBinaryProtocol
-from thrift.transport import TTransport
+from _thrift_decode import InfinityService, read_message
 
 
 def main():
-    data = sys.stdin.buffer.read()
-    proto = TBinaryProtocol.TBinaryProtocol(TTransport.TMemoryBuffer(data))
-    name, _mtype, _seq = proto.readMessageBegin()
-    res = S.Select_result()
-    res.read(proto)
-    proto.readMessageEnd()
+    name, _mtype, _seq, res = read_message(
+        sys.stdin.buffer.read(), InfinityService.Select_result
+    )
     r = res.success
     defs = [d.name for d in r.column_defs]
     fields = [(f.column_name, list(f.bitmasks)) for f in r.column_fields]

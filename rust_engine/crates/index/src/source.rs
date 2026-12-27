@@ -31,11 +31,18 @@
 
 /// Random read access to the vectors being indexed.
 pub trait VectorSource: Send + Sync {
+    /// Row ids in source order.
+    fn ids(&self) -> &[u64];
+
     /// Number of rows.
-    fn len(&self) -> usize;
+    fn len(&self) -> usize {
+        self.ids().len()
+    }
 
     /// Row id the index will store for position `index`.
-    fn id(&self, index: usize) -> u64;
+    fn id(&self, index: usize) -> u64 {
+        self.ids()[index]
+    }
 
     /// Vector at position `index`; must be `dims()` long.
     ///
@@ -99,12 +106,8 @@ impl Memory {
 }
 
 impl VectorSource for Memory {
-    fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    fn id(&self, index: usize) -> u64 {
-        self.ids[index]
+    fn ids(&self) -> &[u64] {
+        &self.ids
     }
 
     fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {
@@ -125,12 +128,8 @@ impl<'a> NormalizedSource<'a> {
 }
 
 impl VectorSource for NormalizedSource<'_> {
-    fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    fn id(&self, index: usize) -> u64 {
-        self.inner.id(index)
+    fn ids(&self) -> &[u64] {
+        self.inner.ids()
     }
 
     fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {
@@ -148,22 +147,5 @@ impl VectorSource for NormalizedSource<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flattens_and_answers_by_position() {
-        let src = Memory::new(vec![(7u64, vec![1.0, 2.0]), (9, vec![3.0, 4.0])]);
-        assert_eq!(src.len(), 2);
-        assert_eq!(src.id(0), 7);
-        assert_eq!(src.vector(1).as_ref(), &[3.0, 4.0]);
-        assert_eq!(src.dims(), 2);
-    }
-
-    #[test]
-    fn an_empty_source_is_empty() {
-        let src = Memory::new(Vec::new());
-        assert!(src.is_empty());
-        assert_eq!(src.dims(), 0);
-    }
-}
+#[path = "source_tests_ut.rs"]
+mod tests;

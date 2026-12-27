@@ -7,9 +7,9 @@ from threading import Thread
 
 import pandas
 import pytest
+from connection_pool import ConnectionPool
 from infinity import index
 from infinity.common import ConflictType, InfinityException, SparseVector
-from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
 from test_sdkbase import TestSdk
 from util import RtnThread

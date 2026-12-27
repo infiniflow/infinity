@@ -53,6 +53,13 @@ func Connect(uri URI) (*InfinityConnection, error) {
 	}
 }
 
+func (c *InfinityConnection) ensureConnected() error {
+	if !c.isConnected {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
 // InfinityConnection represents a connection to Infinity server
 type InfinityConnection struct {
 	uri         URI
@@ -262,21 +269,14 @@ func (c *InfinityConnection) SetSessionID(sessionID int64) {
 
 // CreateDatabase creates a new database
 func (c *InfinityConnection) CreateDatabase(dbName string, conflictType ConflictType, comment string) (*Database, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to CreateConflict
-	var createConflict thriftapi.CreateConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		createConflict = thriftapi.CreateConflict_Ignore
-	case ConflictTypeError:
-		createConflict = thriftapi.CreateConflict_Error
-	case ConflictTypeReplace:
-		createConflict = thriftapi.CreateConflict_Replace
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type")
+	createConflict, err := toCreateConflict(conflictType)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -290,21 +290,9 @@ func (c *InfinityConnection) CreateDatabase(dbName string, conflictType Conflict
 	req.DbComment = comment
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.CreateDatabase(ctx, req)
+	_, err = callThriftMethod("create database", c.client.CreateDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create database: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Database{conn: c, dbName: dbName}, nil
@@ -312,39 +300,21 @@ func (c *InfinityConnection) CreateDatabase(dbName string, conflictType Conflict
 
 // ListDatabases lists all databases
 func (c *InfinityConnection) ListDatabases() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
 	req := thriftapi.NewListDatabaseRequest()
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.ListDatabase(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list databases: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list databases: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("list databases", c.client.ListDatabase, req)
 }
 
 // ShowDatabase shows details of a specific database
 func (c *InfinityConnection) ShowDatabase(dbName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -352,42 +322,19 @@ func (c *InfinityConnection) ShowDatabase(dbName string) (interface{}, error) {
 	req.DbName = dbName
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.ShowDatabase(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show database: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show database", c.client.ShowDatabase, req)
 }
 
 // DropDatabase drops a database
 func (c *InfinityConnection) DropDatabase(dbName string, conflictType ConflictType) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to DropConflict
-	var dropConflict thriftapi.DropConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		dropConflict = thriftapi.DropConflict_Ignore
-	case ConflictTypeError:
-		dropConflict = thriftapi.DropConflict_Error
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type for drop")
+	dropConflict, err := toDropConflict(conflictType, "Invalid conflict type for drop")
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -398,31 +345,13 @@ func (c *InfinityConnection) DropDatabase(dbName string, conflictType ConflictTy
 		ConflictType: dropConflict,
 	}
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.DropDatabase(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop database: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("drop database", c.client.DropDatabase, req)
 }
 
 // GetDatabase gets a database object
 func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create get database request
@@ -431,21 +360,9 @@ func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
 	req.SessionID = c.GetSessionID()
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.GetDatabase(ctx, req)
+	_, err := callThriftMethod("get database", c.client.GetDatabase, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to get database: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to get database: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Database{conn: c, dbName: dbName}, nil
@@ -453,39 +370,21 @@ func (c *InfinityConnection) GetDatabase(dbName string) (*Database, error) {
 
 // ShowCurrentNode shows current node information
 func (c *InfinityConnection) ShowCurrentNode() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
 	req := thriftapi.NewShowCurrentNodeRequest()
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.ShowCurrentNode(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show current node: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show current node: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show current node", c.client.ShowCurrentNode, req)
 }
 
 // CreateDatabaseSnapshot creates a snapshot of a database
 func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -494,64 +393,29 @@ func (c *InfinityConnection) CreateDatabaseSnapshot(snapshotName string, dbName 
 	req.DbName = dbName
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.CreateDatabaseSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create database snapshot: %v", err),
-		)
-	}
+	return callThriftMethod("create database snapshot", c.client.CreateDatabaseSnapshot, req)
+}
 
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create database snapshot: %s", resp.ErrorMsg),
-		)
+func (c *InfinityConnection) restoreSnapshot(snapshotName, scope, label string) (interface{}, error) {
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
-
-	return resp, nil
+	req := thriftapi.NewRestoreSnapshotRequest()
+	req.SessionID = c.GetSessionID()
+	req.SnapshotName = snapshotName
+	req.Scope = scope
+	return callThriftMethod(label, c.client.RestoreSnapshot, req)
 }
 
 // RestoreDatabaseSnapshot restores a database from a snapshot
 func (c *InfinityConnection) RestoreDatabaseSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-
-	// Create request
-	req := thriftapi.NewRestoreSnapshotRequest()
-	req.SessionID = c.GetSessionID()
-	req.SnapshotName = snapshotName
-	req.Scope = "database"
-
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.RestoreSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to restore database snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to restore database snapshot: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return c.restoreSnapshot(snapshotName, "database", "restore database snapshot")
 }
 
 // CreateSystemSnapshot creates a system-wide snapshot
 func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -559,95 +423,31 @@ func (c *InfinityConnection) CreateSystemSnapshot(snapshotName string) (interfac
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.CreateSystemSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create system snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create system snapshot: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("create system snapshot", c.client.CreateSystemSnapshot, req)
 }
 
 // RestoreSystemSnapshot restores the system from a snapshot
 func (c *InfinityConnection) RestoreSystemSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-
-	// Create request
-	req := thriftapi.NewRestoreSnapshotRequest()
-	req.SessionID = c.GetSessionID()
-	req.SnapshotName = snapshotName
-	req.Scope = "system"
-
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.RestoreSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to restore system snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to restore system snapshot: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return c.restoreSnapshot(snapshotName, "system", "restore system snapshot")
 }
 
 // ListSnapshots lists all snapshots
 func (c *InfinityConnection) ListSnapshots() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
 	req := thriftapi.NewListSnapshotsRequest()
 	req.SessionID = c.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.ListSnapshots(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list snapshots: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list snapshots: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("list snapshots", c.client.ListSnapshots, req)
 }
 
 // ShowSnapshot shows details of a specific snapshot
 func (c *InfinityConnection) ShowSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -655,31 +455,13 @@ func (c *InfinityConnection) ShowSnapshot(snapshotName string) (interface{}, err
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.ShowSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show snapshot: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show snapshot", c.client.ShowSnapshot, req)
 }
 
 // DropSnapshot drops a snapshot
 func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -687,52 +469,37 @@ func (c *InfinityConnection) DropSnapshot(snapshotName string) (interface{}, err
 	req.SessionID = c.GetSessionID()
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.DropSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop snapshot: %v", err),
-		)
-	}
+	return callThriftMethod("drop snapshot", c.client.DropSnapshot, req)
+}
 
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop snapshot: %s", resp.ErrorMsg),
-		)
+func (c *InfinityConnection) ensureConnectedNoop() error {
+	if err := c.ensureConnected(); err != nil {
+		return err
 	}
+	// TODO: Implement thrift call
+	return nil
+}
 
-	return resp, nil
+func (c *InfinityConnection) connectedNoop() (interface{}, error) {
+	if err := c.ensureConnectedNoop(); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // Cleanup performs cleanup operations
 func (c *InfinityConnection) Cleanup() (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-	// TODO: Implement thrift call
-	return nil, nil
+	return c.connectedNoop()
 }
 
 // Optimize optimizes a table
 func (c *InfinityConnection) Optimize(dbName string, tableName string) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-	// TODO: Implement thrift call
-	return nil, nil
+	return c.connectedNoop()
 }
 
 // TestCommand executes a test command
 func (c *InfinityConnection) TestCommand(commandContent string) error {
-	if !c.isConnected {
-		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-	// TODO: Implement thrift call
-	return nil
+	return c.ensureConnectedNoop()
 }
 
 // FlushData flushes data to disk
@@ -769,17 +536,13 @@ func (c *InfinityConnection) FlushData() error {
 
 // FlushCatalog flushes catalog to disk
 func (c *InfinityConnection) FlushCatalog() error {
-	if !c.isConnected {
-		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-	// TODO: Implement thrift call
-	return nil
+	return c.ensureConnectedNoop()
 }
 
 // SetConfig sets a configuration value
 func (c *InfinityConnection) SetConfig(configName string, configValue interface{}) (interface{}, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert configValue to thrift ConfigValue
@@ -797,31 +560,13 @@ func (c *InfinityConnection) SetConfig(configName string, configValue interface{
 	req.ConfigName = configName
 	req.ConfigValue = thriftConfigValue
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.SetConfig(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to set config: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to set config: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("set config", c.client.SetConfig, req)
 }
 
 // ShowConfig shows a configuration value
 func (c *InfinityConnection) ShowConfig(configName string) (*ConfigResponse, error) {
-	if !c.isConnected {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := c.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -830,21 +575,9 @@ func (c *InfinityConnection) ShowConfig(configName string) (*ConfigResponse, err
 	req.ConfigName = configName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := c.client.ShowConfig(ctx, req)
+	resp, err := callThriftMethod("show config", c.client.ShowConfig, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show config: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show config: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Extract config value from thrift ConfigValue

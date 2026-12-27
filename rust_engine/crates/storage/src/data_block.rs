@@ -40,6 +40,12 @@ pub struct RowIdT {
 
 impl RowIdT {
     pub fn new(segment_id: u32, segment_offset: u32) -> Self {
+        Self::from((segment_id, segment_offset))
+    }
+}
+
+impl From<(u32, u32)> for RowIdT {
+    fn from((segment_id, segment_offset): (u32, u32)) -> Self {
         Self {
             segment_id,
             segment_offset,
@@ -243,13 +249,17 @@ impl<T: Clone + Default> ColumnVector<T> {
         *self = other.clone();
     }
 
-    /// C++ `ColumnVector::Initialize(other, start_idx, end_idx)`.
-    pub fn initialize_slice(&mut self, other: &Self, start: usize, end: usize) {
+    fn initialize_from(
+        &mut self,
+        other: &Self,
+        capacity: usize,
+        rows: impl Iterator<Item = usize>,
+    ) {
         self.vector_type = ColumnVectorType::Flat;
-        self.capacity = end.saturating_sub(start);
+        self.capacity = capacity;
         self.data.clear();
         self.validity.clear();
-        for row in start..end {
+        for row in rows {
             self.data.push(other.get(row).cloned().unwrap_or_default());
             self.validity.push(other.get(row).is_some());
         }
@@ -257,18 +267,14 @@ impl<T: Clone + Default> ColumnVector<T> {
         self.constant = None;
     }
 
+    /// C++ `ColumnVector::Initialize(other, start_idx, end_idx)`.
+    pub fn initialize_slice(&mut self, other: &Self, start: usize, end: usize) {
+        self.initialize_from(other, end.saturating_sub(start), start..end);
+    }
+
     /// C++ `ColumnVector::Initialize(other, const Selection &)`.
     pub fn initialize_selection(&mut self, other: &Self, selection: &[usize]) {
-        self.vector_type = ColumnVectorType::Flat;
-        self.capacity = selection.len();
-        self.data.clear();
-        self.validity.clear();
-        for &row in selection {
-            self.data.push(other.get(row).cloned().unwrap_or_default());
-            self.validity.push(other.get(row).is_some());
-        }
-        self.size = self.data.len();
-        self.constant = None;
+        self.initialize_from(other, selection.len(), selection.iter().copied());
     }
 }
 
@@ -326,6 +332,11 @@ impl<T: Clone + Default> ColumnVector<T> {
         if row >= self.size() {
             return Err("index out of range".to_string());
         }
+        self.write_slot(row, value);
+        Ok(())
+    }
+
+    fn write_slot(&mut self, row: usize, value: Option<T>) {
         match value {
             Some(v) => {
                 self.data[row] = v;
@@ -336,7 +347,6 @@ impl<T: Clone + Default> ColumnVector<T> {
                 self.validity[row] = false;
             }
         }
-        Ok(())
     }
 
     /// C++ `ColumnVector::SetValue`: grows the flat vector as needed (used by
@@ -346,16 +356,7 @@ impl<T: Clone + Default> ColumnVector<T> {
             self.data.resize_with(row + 1, T::default);
             self.validity.resize(row + 1, false);
         }
-        match value {
-            Some(v) => {
-                self.data[row] = v;
-                self.validity[row] = true;
-            }
-            None => {
-                self.data[row] = T::default();
-                self.validity[row] = false;
-            }
-        }
+        self.write_slot(row, value);
         self.size = self.data.len();
     }
 }
@@ -395,9 +396,170 @@ pub enum Column {
     RowId(ColumnVector<RowIdT>),
 }
 
+macro_rules! column_uniform {
+    ($column:expr, |$c:ident| $body:expr) => {
+        match $column {
+            Column::Int($c) => $body,
+            Column::Float($c) => $body,
+            Column::Bool($c) => $body,
+            Column::Str($c) => $body,
+            Column::Bytes($c) => $body,
+            Column::TinyInt($c) => $body,
+            Column::SmallInt($c) => $body,
+            Column::Int32($c) => $body,
+            Column::HugeInt($c) => $body,
+            Column::Float32($c) => $body,
+            Column::Decimal($c) => $body,
+            Column::Date($c) => $body,
+            Column::Time($c) => $body,
+            Column::DateTime($c) => $body,
+            Column::Timestamp($c) => $body,
+            Column::Interval($c) => $body,
+            Column::Uuid($c) => $body,
+            Column::Embedding($c) => $body,
+            Column::Array($c) => $body,
+            Column::Mixed($c) => $body,
+            Column::Json($c) => $body,
+            Column::RowId($c) => $body,
+        }
+    };
+}
+
+macro_rules! logical_type_column_new {
+    ($ty:expr) => {
+        match $ty {
+            LogicalType::Boolean => Some(Column::Bool(ColumnVector::new())),
+            LogicalType::TinyInt => Some(Column::TinyInt(ColumnVector::new())),
+            LogicalType::SmallInt => Some(Column::SmallInt(ColumnVector::new())),
+            LogicalType::Integer => Some(Column::Int32(ColumnVector::new())),
+            LogicalType::BigInt => Some(Column::Int(ColumnVector::new())),
+            LogicalType::HugeInt => Some(Column::HugeInt(ColumnVector::new())),
+            LogicalType::Float => Some(Column::Float32(ColumnVector::new())),
+            LogicalType::Double => Some(Column::Float(ColumnVector::new())),
+            LogicalType::Decimal => Some(Column::Decimal(ColumnVector::new())),
+            LogicalType::Varchar => Some(Column::Str(ColumnVector::new())),
+            LogicalType::Date => Some(Column::Date(ColumnVector::new())),
+            LogicalType::Time => Some(Column::Time(ColumnVector::new())),
+            LogicalType::DateTime => Some(Column::DateTime(ColumnVector::new())),
+            LogicalType::Timestamp => Some(Column::Timestamp(ColumnVector::new())),
+            LogicalType::Interval => Some(Column::Interval(ColumnVector::new())),
+            LogicalType::Uuid => Some(Column::Uuid(ColumnVector::new())),
+            LogicalType::Array => Some(Column::Array(ColumnVector::new())),
+            LogicalType::Embedding(_) => Some(Column::Embedding(ColumnVector::new())),
+            LogicalType::Mixed => Some(Column::Mixed(ColumnVector::new())),
+            LogicalType::Json => Some(Column::Json(ColumnVector::new())),
+            LogicalType::RowID => Some(Column::RowId(ColumnVector::new())),
+            _ => None,
+        }
+    };
+}
+
+macro_rules! push_typed_block_value {
+    ($column:expr, $value:expr) => {{
+        match ($column, $value) {
+            (Column::Bool(c), BlockValue::Bool(v)) => c.push(Some(v)),
+            (Column::TinyInt(c), BlockValue::TinyInt(v)) => c.push(Some(v)),
+            (Column::SmallInt(c), BlockValue::SmallInt(v)) => c.push(Some(v)),
+            (Column::Int(c), BlockValue::Int(v)) => c.push(Some(v)),
+            (Column::Int32(c), BlockValue::Int32(v)) => c.push(Some(v)),
+            (Column::HugeInt(c), BlockValue::HugeInt(v)) => c.push(Some(v)),
+            (Column::Float32(c), BlockValue::Float(v)) => c.push(Some(v)),
+            (Column::Float(c), BlockValue::Double(v)) => c.push(Some(v)),
+            (Column::Decimal(c), BlockValue::Decimal(v)) => c.push(Some(v)),
+            (Column::Str(c), BlockValue::Str(v)) => c.push(Some(v)),
+            (Column::Date(c), BlockValue::Date(v)) => c.push(Some(v)),
+            (Column::Time(c), BlockValue::Time(v)) => c.push(Some(v)),
+            (Column::DateTime(c), BlockValue::DateTime(v)) => c.push(Some(v)),
+            (Column::Timestamp(c), BlockValue::Timestamp(v)) => c.push(Some(v)),
+            (Column::Interval(c), BlockValue::Interval(v)) => c.push(Some(v)),
+            (Column::Uuid(c), BlockValue::Uuid(v)) => c.push(Some(v)),
+            (Column::Embedding(c), BlockValue::Embedding(v)) => c.push(Some(v)),
+            (Column::Array(c), BlockValue::Array(v)) => c.push(Some(v)),
+            (Column::Mixed(c), BlockValue::Mixed(v)) => c.push(Some(v)),
+            (Column::Json(c), BlockValue::Json(v)) => c.push(Some(v)),
+            (Column::RowId(c), BlockValue::RowId(v)) => c.push(Some(v)),
+            _ => return Err("value type does not match column".to_string()),
+        }
+        Ok(())
+    }};
+}
+
+macro_rules! set_typed_block_value {
+    ($column:expr, $value:expr, $row:expr) => {{
+        match ($column, $value) {
+            (Column::Bool(c), BlockValue::Bool(v)) => c.set_value($row, Some(v)),
+            (Column::TinyInt(c), BlockValue::TinyInt(v)) => c.set_value($row, Some(v)),
+            (Column::SmallInt(c), BlockValue::SmallInt(v)) => c.set_value($row, Some(v)),
+            (Column::Int(c), BlockValue::Int(v)) => c.set_value($row, Some(v)),
+            (Column::Int32(c), BlockValue::Int32(v)) => c.set_value($row, Some(v)),
+            (Column::HugeInt(c), BlockValue::HugeInt(v)) => c.set_value($row, Some(v)),
+            (Column::Float32(c), BlockValue::Float(v)) => c.set_value($row, Some(v)),
+            (Column::Float(c), BlockValue::Double(v)) => c.set_value($row, Some(v)),
+            (Column::Decimal(c), BlockValue::Decimal(v)) => c.set_value($row, Some(v)),
+            (Column::Str(c), BlockValue::Str(v)) => c.set_value($row, Some(v)),
+            (Column::Date(c), BlockValue::Date(v)) => c.set_value($row, Some(v)),
+            (Column::Time(c), BlockValue::Time(v)) => c.set_value($row, Some(v)),
+            (Column::DateTime(c), BlockValue::DateTime(v)) => c.set_value($row, Some(v)),
+            (Column::Timestamp(c), BlockValue::Timestamp(v)) => c.set_value($row, Some(v)),
+            (Column::Interval(c), BlockValue::Interval(v)) => c.set_value($row, Some(v)),
+            (Column::Uuid(c), BlockValue::Uuid(v)) => c.set_value($row, Some(v)),
+            (Column::Embedding(c), BlockValue::Embedding(v)) => c.set_value($row, Some(v)),
+            (Column::Array(c), BlockValue::Array(v)) => c.set_value($row, Some(v)),
+            (Column::Mixed(c), BlockValue::Mixed(v)) => c.set_value($row, Some(v)),
+            (Column::Json(c), BlockValue::Json(v)) => c.set_value($row, Some(v)),
+            (Column::RowId(c), BlockValue::RowId(v)) => c.set_value($row, Some(v)),
+            _ => Err("value type does not match column".to_string()),
+        }
+    }};
+}
+
+pub fn render_value_list<T: ToString>(values: &[T]) -> String {
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+macro_rules! column_tag {
+    ($this:expr, $($variant:ident => $tag:expr),+ $(,)?) => {
+        match $this {
+            $(Column::$variant(_) => $tag,)+
+            _ => 0,
+        }
+    };
+}
+
 impl Column {
+    fn is_low_column(&self) -> bool {
+        matches!(
+            self,
+            Column::Int(_)
+                | Column::Float(_)
+                | Column::Bool(_)
+                | Column::Str(_)
+                | Column::Bytes(_)
+                | Column::TinyInt(_)
+                | Column::SmallInt(_)
+                | Column::Int32(_)
+                | Column::HugeInt(_)
+                | Column::Float32(_)
+                | Column::Decimal(_)
+        )
+    }
+
     /// The C++ logical type this column stores.
     pub fn logical_type(&self) -> LogicalType {
+        if self.is_low_column() {
+            return self.logical_type_low();
+        }
+        self.logical_type_high()
+    }
+
+    fn logical_type_low(&self) -> LogicalType {
         match self {
             Column::Int(_) => LogicalType::BigInt,
             Column::Float(_) => LogicalType::Double,
@@ -410,6 +572,12 @@ impl Column {
             Column::HugeInt(_) => LogicalType::HugeInt,
             Column::Float32(_) => LogicalType::Float,
             Column::Decimal(_) => LogicalType::Decimal,
+            _ => unreachable!(),
+        }
+    }
+
+    fn logical_type_high(&self) -> LogicalType {
+        match self {
             Column::Date(_) => LogicalType::Date,
             Column::Time(_) => LogicalType::Time,
             Column::DateTime(_) => LogicalType::DateTime,
@@ -421,34 +589,12 @@ impl Column {
             Column::Mixed(_) => LogicalType::Mixed,
             Column::Json(_) => LogicalType::Json,
             Column::RowId(_) => LogicalType::RowID,
+            _ => unreachable!(),
         }
     }
 
     pub fn len(&self) -> usize {
-        match self {
-            Column::Int(c) => c.len(),
-            Column::Float(c) => c.len(),
-            Column::Bool(c) => c.len(),
-            Column::Str(c) => c.len(),
-            Column::Bytes(c) => c.len(),
-            Column::TinyInt(c) => c.len(),
-            Column::SmallInt(c) => c.len(),
-            Column::Int32(c) => c.len(),
-            Column::HugeInt(c) => c.len(),
-            Column::Float32(c) => c.len(),
-            Column::Decimal(c) => c.len(),
-            Column::Date(c) => c.len(),
-            Column::Time(c) => c.len(),
-            Column::DateTime(c) => c.len(),
-            Column::Timestamp(c) => c.len(),
-            Column::Interval(c) => c.len(),
-            Column::Uuid(c) => c.len(),
-            Column::Embedding(c) => c.len(),
-            Column::Array(c) => c.len(),
-            Column::Mixed(c) => c.len(),
-            Column::Json(c) => c.len(),
-            Column::RowId(c) => c.len(),
-        }
+        column_uniform!(self, |c| c.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -456,230 +602,53 @@ impl Column {
     }
 
     pub fn null_count(&self) -> usize {
-        match self {
-            Column::Int(c) => c.null_count(),
-            Column::Float(c) => c.null_count(),
-            Column::Bool(c) => c.null_count(),
-            Column::Str(c) => c.null_count(),
-            Column::Bytes(c) => c.null_count(),
-            Column::TinyInt(c) => c.null_count(),
-            Column::SmallInt(c) => c.null_count(),
-            Column::Int32(c) => c.null_count(),
-            Column::HugeInt(c) => c.null_count(),
-            Column::Float32(c) => c.null_count(),
-            Column::Decimal(c) => c.null_count(),
-            Column::Date(c) => c.null_count(),
-            Column::Time(c) => c.null_count(),
-            Column::DateTime(c) => c.null_count(),
-            Column::Timestamp(c) => c.null_count(),
-            Column::Interval(c) => c.null_count(),
-            Column::Uuid(c) => c.null_count(),
-            Column::Embedding(c) => c.null_count(),
-            Column::Array(c) => c.null_count(),
-            Column::Mixed(c) => c.null_count(),
-            Column::Json(c) => c.null_count(),
-            Column::RowId(c) => c.null_count(),
-        }
+        column_uniform!(self, |c| c.null_count())
     }
 
     pub fn clear(&mut self) {
-        match self {
-            Column::Int(c) => c.clear(),
-            Column::Float(c) => c.clear(),
-            Column::Bool(c) => c.clear(),
-            Column::Str(c) => c.clear(),
-            Column::Bytes(c) => c.clear(),
-            Column::TinyInt(c) => c.clear(),
-            Column::SmallInt(c) => c.clear(),
-            Column::Int32(c) => c.clear(),
-            Column::HugeInt(c) => c.clear(),
-            Column::Float32(c) => c.clear(),
-            Column::Decimal(c) => c.clear(),
-            Column::Date(c) => c.clear(),
-            Column::Time(c) => c.clear(),
-            Column::DateTime(c) => c.clear(),
-            Column::Timestamp(c) => c.clear(),
-            Column::Interval(c) => c.clear(),
-            Column::Uuid(c) => c.clear(),
-            Column::Embedding(c) => c.clear(),
-            Column::Array(c) => c.clear(),
-            Column::Mixed(c) => c.clear(),
-            Column::Json(c) => c.clear(),
-            Column::RowId(c) => c.clear(),
-        }
+        column_uniform!(self, |c| c.clear())
     }
 
     /// C++ `ColumnVectorType` of the underlying vector.
     pub fn vector_type(&self) -> ColumnVectorType {
-        match self {
-            Column::Int(c) => c.vector_type(),
-            Column::Float(c) => c.vector_type(),
-            Column::Bool(c) => c.vector_type(),
-            Column::Str(c) => c.vector_type(),
-            Column::Bytes(c) => c.vector_type(),
-            Column::TinyInt(c) => c.vector_type(),
-            Column::SmallInt(c) => c.vector_type(),
-            Column::Int32(c) => c.vector_type(),
-            Column::HugeInt(c) => c.vector_type(),
-            Column::Float32(c) => c.vector_type(),
-            Column::Decimal(c) => c.vector_type(),
-            Column::Date(c) => c.vector_type(),
-            Column::Time(c) => c.vector_type(),
-            Column::DateTime(c) => c.vector_type(),
-            Column::Timestamp(c) => c.vector_type(),
-            Column::Interval(c) => c.vector_type(),
-            Column::Uuid(c) => c.vector_type(),
-            Column::Embedding(c) => c.vector_type(),
-            Column::Array(c) => c.vector_type(),
-            Column::Mixed(c) => c.vector_type(),
-            Column::Json(c) => c.vector_type(),
-            Column::RowId(c) => c.vector_type(),
-        }
+        column_uniform!(self, |c| c.vector_type())
     }
 
     /// C++ `ColumnVector::Size()`: the number of rows.
     pub fn size(&self) -> usize {
-        match self {
-            Column::Int(c) => c.size(),
-            Column::Float(c) => c.size(),
-            Column::Bool(c) => c.size(),
-            Column::Str(c) => c.size(),
-            Column::Bytes(c) => c.size(),
-            Column::TinyInt(c) => c.size(),
-            Column::SmallInt(c) => c.size(),
-            Column::Int32(c) => c.size(),
-            Column::HugeInt(c) => c.size(),
-            Column::Float32(c) => c.size(),
-            Column::Decimal(c) => c.size(),
-            Column::Date(c) => c.size(),
-            Column::Time(c) => c.size(),
-            Column::DateTime(c) => c.size(),
-            Column::Timestamp(c) => c.size(),
-            Column::Interval(c) => c.size(),
-            Column::Uuid(c) => c.size(),
-            Column::Embedding(c) => c.size(),
-            Column::Array(c) => c.size(),
-            Column::Mixed(c) => c.size(),
-            Column::Json(c) => c.size(),
-            Column::RowId(c) => c.size(),
-        }
+        column_uniform!(self, |c| c.size())
     }
 
     /// C++ `ColumnVector::capacity()`.
     pub fn capacity(&self) -> usize {
-        match self {
-            Column::Int(c) => c.capacity(),
-            Column::Float(c) => c.capacity(),
-            Column::Bool(c) => c.capacity(),
-            Column::Str(c) => c.capacity(),
-            Column::Bytes(c) => c.capacity(),
-            Column::TinyInt(c) => c.capacity(),
-            Column::SmallInt(c) => c.capacity(),
-            Column::Int32(c) => c.capacity(),
-            Column::HugeInt(c) => c.capacity(),
-            Column::Float32(c) => c.capacity(),
-            Column::Decimal(c) => c.capacity(),
-            Column::Date(c) => c.capacity(),
-            Column::Time(c) => c.capacity(),
-            Column::DateTime(c) => c.capacity(),
-            Column::Timestamp(c) => c.capacity(),
-            Column::Interval(c) => c.capacity(),
-            Column::Uuid(c) => c.capacity(),
-            Column::Embedding(c) => c.capacity(),
-            Column::Array(c) => c.capacity(),
-            Column::Mixed(c) => c.capacity(),
-            Column::Json(c) => c.capacity(),
-            Column::RowId(c) => c.capacity(),
-        }
+        column_uniform!(self, |c| c.capacity())
     }
 
     /// C++ `ColumnVector::Initialize(vector_type, capacity)`.
     pub fn initialize(&mut self, vector_type: ColumnVectorType, capacity: usize) {
-        match self {
-            Column::Int(c) => c.initialize(vector_type, capacity),
-            Column::Float(c) => c.initialize(vector_type, capacity),
-            Column::Bool(c) => c.initialize(vector_type, capacity),
-            Column::Str(c) => c.initialize(vector_type, capacity),
-            Column::Bytes(c) => c.initialize(vector_type, capacity),
-            Column::TinyInt(c) => c.initialize(vector_type, capacity),
-            Column::SmallInt(c) => c.initialize(vector_type, capacity),
-            Column::Int32(c) => c.initialize(vector_type, capacity),
-            Column::HugeInt(c) => c.initialize(vector_type, capacity),
-            Column::Float32(c) => c.initialize(vector_type, capacity),
-            Column::Decimal(c) => c.initialize(vector_type, capacity),
-            Column::Date(c) => c.initialize(vector_type, capacity),
-            Column::Time(c) => c.initialize(vector_type, capacity),
-            Column::DateTime(c) => c.initialize(vector_type, capacity),
-            Column::Timestamp(c) => c.initialize(vector_type, capacity),
-            Column::Interval(c) => c.initialize(vector_type, capacity),
-            Column::Uuid(c) => c.initialize(vector_type, capacity),
-            Column::Embedding(c) => c.initialize(vector_type, capacity),
-            Column::Array(c) => c.initialize(vector_type, capacity),
-            Column::Mixed(c) => c.initialize(vector_type, capacity),
-            Column::Json(c) => c.initialize(vector_type, capacity),
-            Column::RowId(c) => c.initialize(vector_type, capacity),
-        }
+        column_uniform!(self, |c| c.initialize(vector_type, capacity))
     }
 
     /// C++ `ColumnVector::Reset`.
     pub fn reset(&mut self) {
-        match self {
-            Column::Int(c) => c.reset(),
-            Column::Float(c) => c.reset(),
-            Column::Bool(c) => c.reset(),
-            Column::Str(c) => c.reset(),
-            Column::Bytes(c) => c.reset(),
-            Column::TinyInt(c) => c.reset(),
-            Column::SmallInt(c) => c.reset(),
-            Column::Int32(c) => c.reset(),
-            Column::HugeInt(c) => c.reset(),
-            Column::Float32(c) => c.reset(),
-            Column::Decimal(c) => c.reset(),
-            Column::Date(c) => c.reset(),
-            Column::Time(c) => c.reset(),
-            Column::DateTime(c) => c.reset(),
-            Column::Timestamp(c) => c.reset(),
-            Column::Interval(c) => c.reset(),
-            Column::Uuid(c) => c.reset(),
-            Column::Embedding(c) => c.reset(),
-            Column::Array(c) => c.reset(),
-            Column::Mixed(c) => c.reset(),
-            Column::Json(c) => c.reset(),
-            Column::RowId(c) => c.reset(),
-        }
+        column_uniform!(self, |c| c.reset())
     }
 
     /// C++ `ColumnVector::Make(DataType)`: an uninitialized column of the
     /// given logical type (`None` for types without a typed column here).
     pub fn new(logical_type: LogicalType) -> Option<Self> {
-        Some(match logical_type {
-            LogicalType::Boolean => Column::Bool(ColumnVector::new()),
-            LogicalType::TinyInt => Column::TinyInt(ColumnVector::new()),
-            LogicalType::SmallInt => Column::SmallInt(ColumnVector::new()),
-            LogicalType::Integer => Column::Int32(ColumnVector::new()),
-            LogicalType::BigInt => Column::Int(ColumnVector::new()),
-            LogicalType::HugeInt => Column::HugeInt(ColumnVector::new()),
-            LogicalType::Float => Column::Float32(ColumnVector::new()),
-            LogicalType::Double => Column::Float(ColumnVector::new()),
-            LogicalType::Decimal => Column::Decimal(ColumnVector::new()),
-            LogicalType::Varchar => Column::Str(ColumnVector::new()),
-            LogicalType::Date => Column::Date(ColumnVector::new()),
-            LogicalType::Time => Column::Time(ColumnVector::new()),
-            LogicalType::DateTime => Column::DateTime(ColumnVector::new()),
-            LogicalType::Timestamp => Column::Timestamp(ColumnVector::new()),
-            LogicalType::Interval => Column::Interval(ColumnVector::new()),
-            LogicalType::Uuid => Column::Uuid(ColumnVector::new()),
-            LogicalType::Array => Column::Array(ColumnVector::new()),
-            LogicalType::Embedding(_) => Column::Embedding(ColumnVector::new()),
-            LogicalType::Mixed => Column::Mixed(ColumnVector::new()),
-            LogicalType::Json => Column::Json(ColumnVector::new()),
-            LogicalType::RowID => Column::RowId(ColumnVector::new()),
-            _ => return None,
-        })
+        logical_type_column_new!(logical_type)
     }
 
     /// The rendered text of a slot (`None` for NULL).
     pub fn value_text(&self, row: usize) -> Option<String> {
+        if self.is_low_column() {
+            return self.value_text_low(row);
+        }
+        self.value_text_high(row)
+    }
+
+    fn value_text_low(&self, row: usize) -> Option<String> {
         match self {
             Column::Int(c) => c.get(row).map(|v| v.to_string()),
             Column::Float(c) => c.get(row).map(|v| v.to_string()),
@@ -692,6 +661,12 @@ impl Column {
             Column::HugeInt(c) => c.get(row).map(|v| v.to_string()),
             Column::Float32(c) => c.get(row).map(|v| v.to_string()),
             Column::Decimal(c) => c.get(row).map(|v| format!("{}e-{}", v.value, v.scale)),
+            _ => unreachable!(),
+        }
+    }
+
+    fn value_text_high(&self, row: usize) -> Option<String> {
+        match self {
             Column::Date(c) => c.get(row).map(|v| v.value.to_string()),
             Column::Time(c) => c.get(row).map(|v| v.value.to_string()),
             Column::DateTime(c) => c.get(row).map(|v| format!("{} {}", v.date, v.time)),
@@ -700,34 +675,26 @@ impl Column {
             Column::Uuid(c) => c
                 .get(row)
                 .map(|v| v.iter().map(|b| format!("{b:02x}")).collect::<String>()),
-            Column::Embedding(c) => c.get(row).map(|v| {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }),
-            Column::Array(c) => c.get(row).map(|v| {
-                format!(
-                    "[{}]",
-                    v.iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }),
+            Column::Embedding(c) => c.get(row).map(|v| render_value_list(v)),
+            Column::Array(c) => c.get(row).map(|v| render_value_list(v)),
             Column::Mixed(c) => c.get(row).map(|v| v.text()),
             Column::Json(c) => c.get(row).map(|v| v.compact()),
             Column::RowId(c) => c
                 .get(row)
                 .map(|v| format!("{},{}", v.segment_id, v.segment_offset)),
+            _ => unreachable!(),
         }
     }
 
     /// Approximate heap bytes held by this column.
     pub fn mem_used(&self) -> usize {
+        if self.is_low_column() {
+            return self.mem_used_low();
+        }
+        self.mem_used_high()
+    }
+
+    fn mem_used_low(&self) -> usize {
         match self {
             Column::Int(v) => v.values().len() * 8 + v.validity().len(),
             Column::Float(v) => v.values().len() * 8 + v.validity().len(),
@@ -744,6 +711,12 @@ impl Column {
             Column::HugeInt(v) => v.values().len() * 16 + v.validity().len(),
             Column::Float32(v) => v.values().len() * 4 + v.validity().len(),
             Column::Decimal(v) => v.values().len() * 16 + v.validity().len(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn mem_used_high(&self) -> usize {
+        match self {
             Column::Date(v) => v.values().len() * 4 + v.validity().len(),
             Column::Time(v) => v.values().len() * 4 + v.validity().len(),
             Column::DateTime(v) => v.values().len() * 8 + v.validity().len(),
@@ -767,6 +740,7 @@ impl Column {
                     + v.validity().len()
             }
             Column::RowId(v) => v.values().len() * 8 + v.validity().len(),
+            _ => unreachable!(),
         }
     }
 
@@ -795,121 +769,43 @@ impl Column {
     /// Appends one typed slot (`BlockValue::Null` appends a NULL).
     pub fn push_block_value(&mut self, value: BlockValue) -> Result<(), String> {
         if value == BlockValue::Null {
-            match self {
-                Column::Bool(c) => c.push(None),
-                Column::TinyInt(c) => c.push(None),
-                Column::SmallInt(c) => c.push(None),
-                Column::Int(c) => c.push(None),
-                Column::Int32(c) => c.push(None),
-                Column::HugeInt(c) => c.push(None),
-                Column::Float32(c) => c.push(None),
-                Column::Float(c) => c.push(None),
-                Column::Decimal(c) => c.push(None),
-                Column::Str(c) => c.push(None),
-                Column::Date(c) => c.push(None),
-                Column::Time(c) => c.push(None),
-                Column::DateTime(c) => c.push(None),
-                Column::Timestamp(c) => c.push(None),
-                Column::Interval(c) => c.push(None),
-                Column::Uuid(c) => c.push(None),
-                Column::Embedding(c) => c.push(None),
-                Column::Array(c) => c.push(None),
-                Column::Mixed(c) => c.push(None),
-                Column::Json(c) => c.push(None),
-                Column::Bytes(c) => c.push(None),
-                Column::RowId(c) => c.push(None),
-            }
+            column_uniform!(self, |c| c.push(None));
             return Ok(());
         }
-        match (self, value) {
-            (Column::Bool(c), BlockValue::Bool(v)) => c.push(Some(v)),
-            (Column::TinyInt(c), BlockValue::TinyInt(v)) => c.push(Some(v)),
-            (Column::SmallInt(c), BlockValue::SmallInt(v)) => c.push(Some(v)),
-            (Column::Int(c), BlockValue::Int(v)) => c.push(Some(v)),
-            (Column::Int32(c), BlockValue::Int32(v)) => c.push(Some(v)),
-            (Column::HugeInt(c), BlockValue::HugeInt(v)) => c.push(Some(v)),
-            (Column::Float32(c), BlockValue::Float(v)) => c.push(Some(v)),
-            (Column::Float(c), BlockValue::Double(v)) => c.push(Some(v)),
-            (Column::Decimal(c), BlockValue::Decimal(v)) => c.push(Some(v)),
-            (Column::Str(c), BlockValue::Str(v)) => c.push(Some(v)),
-            (Column::Date(c), BlockValue::Date(v)) => c.push(Some(v)),
-            (Column::Time(c), BlockValue::Time(v)) => c.push(Some(v)),
-            (Column::DateTime(c), BlockValue::DateTime(v)) => c.push(Some(v)),
-            (Column::Timestamp(c), BlockValue::Timestamp(v)) => c.push(Some(v)),
-            (Column::Interval(c), BlockValue::Interval(v)) => c.push(Some(v)),
-            (Column::Uuid(c), BlockValue::Uuid(v)) => c.push(Some(v)),
-            (Column::Embedding(c), BlockValue::Embedding(v)) => c.push(Some(v)),
-            (Column::Array(c), BlockValue::Array(v)) => c.push(Some(v)),
-            (Column::Mixed(c), BlockValue::Mixed(v)) => c.push(Some(v)),
-            (Column::Json(c), BlockValue::Json(v)) => c.push(Some(v)),
-            (Column::RowId(c), BlockValue::RowId(v)) => c.push(Some(v)),
-            _ => return Err("value type does not match column".to_string()),
-        }
-        Ok(())
+        push_typed_block_value!(self, value)
     }
 
     /// C++ `ColumnVector::SetValueByIndex`: overwrites an already-appended
     /// slot. The row must be inside the written region.
     pub fn set_value(&mut self, row: usize, value: BlockValue) -> Result<(), String> {
-        macro_rules! set {
-            ($vector:expr, $slot:expr) => {
-                $vector.set_value(row, $slot)
-            };
-        }
         if value == BlockValue::Null {
-            return match self {
-                Column::Bool(c) => set!(c, None),
-                Column::TinyInt(c) => set!(c, None),
-                Column::SmallInt(c) => set!(c, None),
-                Column::Int(c) => set!(c, None),
-                Column::Int32(c) => set!(c, None),
-                Column::HugeInt(c) => set!(c, None),
-                Column::Float32(c) => set!(c, None),
-                Column::Float(c) => set!(c, None),
-                Column::Decimal(c) => set!(c, None),
-                Column::Str(c) => set!(c, None),
-                Column::Date(c) => set!(c, None),
-                Column::Time(c) => set!(c, None),
-                Column::DateTime(c) => set!(c, None),
-                Column::Timestamp(c) => set!(c, None),
-                Column::Interval(c) => set!(c, None),
-                Column::Uuid(c) => set!(c, None),
-                Column::Embedding(c) => set!(c, None),
-                Column::Array(c) => set!(c, None),
-                Column::Mixed(c) => set!(c, None),
-                Column::Json(c) => set!(c, None),
-                Column::Bytes(c) => set!(c, None),
-                Column::RowId(c) => set!(c, None),
-            };
+            return column_uniform!(self, |c| c.set_value(row, None));
         }
-        match (self, value) {
-            (Column::Bool(c), BlockValue::Bool(v)) => set!(c, Some(v)),
-            (Column::TinyInt(c), BlockValue::TinyInt(v)) => set!(c, Some(v)),
-            (Column::SmallInt(c), BlockValue::SmallInt(v)) => set!(c, Some(v)),
-            (Column::Int(c), BlockValue::Int(v)) => set!(c, Some(v)),
-            (Column::Int32(c), BlockValue::Int32(v)) => set!(c, Some(v)),
-            (Column::HugeInt(c), BlockValue::HugeInt(v)) => set!(c, Some(v)),
-            (Column::Float32(c), BlockValue::Float(v)) => set!(c, Some(v)),
-            (Column::Float(c), BlockValue::Double(v)) => set!(c, Some(v)),
-            (Column::Decimal(c), BlockValue::Decimal(v)) => set!(c, Some(v)),
-            (Column::Str(c), BlockValue::Str(v)) => set!(c, Some(v)),
-            (Column::Date(c), BlockValue::Date(v)) => set!(c, Some(v)),
-            (Column::Time(c), BlockValue::Time(v)) => set!(c, Some(v)),
-            (Column::DateTime(c), BlockValue::DateTime(v)) => set!(c, Some(v)),
-            (Column::Timestamp(c), BlockValue::Timestamp(v)) => set!(c, Some(v)),
-            (Column::Interval(c), BlockValue::Interval(v)) => set!(c, Some(v)),
-            (Column::Uuid(c), BlockValue::Uuid(v)) => set!(c, Some(v)),
-            (Column::Embedding(c), BlockValue::Embedding(v)) => set!(c, Some(v)),
-            (Column::Array(c), BlockValue::Array(v)) => set!(c, Some(v)),
-            (Column::Mixed(c), BlockValue::Mixed(v)) => set!(c, Some(v)),
-            (Column::Json(c), BlockValue::Json(v)) => set!(c, Some(v)),
-            (Column::RowId(c), BlockValue::RowId(v)) => set!(c, Some(v)),
-            _ => Err("value type does not match column".to_string()),
-        }
+        set_typed_block_value!(self, value, row)
     }
 
     /// C++ `ColumnVector::GetValueByIndex`: the typed slot (`None` for NULL).
     pub fn get_value_by_index(&self, row: usize) -> Option<BlockValue> {
+        if matches!(
+            self,
+            Column::Bool(_)
+                | Column::TinyInt(_)
+                | Column::SmallInt(_)
+                | Column::Int(_)
+                | Column::Int32(_)
+                | Column::HugeInt(_)
+                | Column::Float32(_)
+                | Column::Float(_)
+                | Column::Decimal(_)
+                | Column::Str(_)
+                | Column::RowId(_)
+        ) {
+            return self.get_value_by_index_low(row);
+        }
+        self.get_value_by_index_high(row)
+    }
+
+    fn get_value_by_index_low(&self, row: usize) -> Option<BlockValue> {
         match self {
             Column::Bool(c) => c.get(row).copied().map(BlockValue::Bool),
             Column::TinyInt(c) => c.get(row).copied().map(BlockValue::TinyInt),
@@ -922,6 +818,12 @@ impl Column {
             Column::Decimal(c) => c.get(row).copied().map(BlockValue::Decimal),
             Column::Str(c) => c.get(row).cloned().map(BlockValue::Str),
             Column::RowId(c) => c.get(row).copied().map(BlockValue::RowId),
+            _ => unreachable!(),
+        }
+    }
+
+    fn get_value_by_index_high(&self, row: usize) -> Option<BlockValue> {
+        match self {
             Column::Date(c) => c.get(row).copied().map(BlockValue::Date),
             Column::Time(c) => c.get(row).copied().map(BlockValue::Time),
             Column::DateTime(c) => c.get(row).copied().map(BlockValue::DateTime),
@@ -936,35 +838,40 @@ impl Column {
                 .get(row)
                 .cloned()
                 .map(|v| BlockValue::Str(String::from_utf8_lossy(&v).into_owned())),
+            _ => unreachable!(),
         }
     }
 
     /// The `u8` discriminator used by [`Self::write_adv`].
     fn tag(&self) -> u8 {
-        match self {
-            Column::Bool(_) => 1,
-            Column::TinyInt(_) => 2,
-            Column::SmallInt(_) => 3,
-            Column::Int32(_) => 4,
-            Column::Int(_) => 5,
-            Column::Float32(_) => 6,
-            Column::Float(_) => 7,
-            Column::Str(_) => 8,
-            Column::Decimal(_) => 9,
-            Column::Date(_) => 10,
-            Column::Time(_) => 11,
-            Column::DateTime(_) => 12,
-            Column::Timestamp(_) => 13,
-            Column::Interval(_) => 14,
-            Column::Uuid(_) => 15,
-            Column::RowId(_) => 16,
-            Column::HugeInt(_) => 17,
-            Column::Bytes(_) => 18,
-            Column::Embedding(_) => 19,
-            Column::Array(_) => 20,
-            Column::Mixed(_) => 21,
-            Column::Json(_) => 22,
+        if matches!(
+            self,
+            Column::Bool(_)
+                | Column::TinyInt(_)
+                | Column::SmallInt(_)
+                | Column::Int32(_)
+                | Column::Int(_)
+                | Column::Float32(_)
+                | Column::Float(_)
+                | Column::Str(_)
+                | Column::Decimal(_)
+                | Column::Date(_)
+                | Column::Time(_)
+        ) {
+            return self.tag_low();
         }
+        self.tag_high()
+    }
+
+    fn tag_low(&self) -> u8 {
+        column_tag!(self, Bool => 1, TinyInt => 2, SmallInt => 3, Int32 => 4, Int => 5,
+            Float32 => 6, Float => 7, Str => 8, Decimal => 9, Date => 10, Time => 11)
+    }
+
+    fn tag_high(&self) -> u8 {
+        column_tag!(self, DateTime => 12, Timestamp => 13, Interval => 14, Uuid => 15,
+            RowId => 16, HugeInt => 17, Bytes => 18, Embedding => 19, Array => 20,
+            Mixed => 21, Json => 22)
     }
 
     /// C++ `ColumnVector::GetSizeInBytes`: the exact byte count
@@ -992,32 +899,31 @@ impl Column {
             Column::Interval(_) => value_rows * 5,
             Column::Uuid(_) => value_rows * 16,
             Column::Decimal(_) => value_rows * 20,
-            Column::Str(c) => {
-                if constant {
-                    c.get(0).map_or(4, |v| v.len() + 4)
-                } else {
-                    c.values().iter().map(|v| v.len() + 4).sum()
-                }
-            }
-            Column::Bytes(c) => {
-                if constant {
-                    c.get(0).map_or(4, |v| v.len() + 4)
-                } else {
-                    c.values().iter().map(|v| v.len() + 4).sum()
-                }
-            }
-            Column::Json(c) => {
-                if constant {
-                    c.get(0).map_or(4, |v| v.compact().len() + 4)
-                } else {
-                    c.values().iter().map(|v| v.compact().len() + 4).sum()
-                }
+            Column::Str(_) | Column::Bytes(_) | Column::Json(_) => {
+                self.variable_payload_size(constant)
             }
             Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_) => {
                 unreachable!("rejected by check_serializable")
             }
         };
         Ok(1 + 1 + 4 + rows.div_ceil(8) + payload)
+    }
+
+    fn variable_payload_size(&self, constant: bool) -> usize {
+        if !constant {
+            return match self {
+                Column::Str(c) => c.values().iter().map(|v| v.len() + 4).sum(),
+                Column::Bytes(c) => c.values().iter().map(|v| v.len() + 4).sum(),
+                Column::Json(c) => c.values().iter().map(|v| v.compact().len() + 4).sum(),
+                _ => 0,
+            };
+        }
+        match self {
+            Column::Str(c) => c.get(0).map_or(4, |v| v.len() + 4),
+            Column::Bytes(c) => c.get(0).map_or(4, |v| v.len() + 4),
+            Column::Json(c) => c.get(0).map_or(4, |v| v.compact().len() + 4),
+            _ => 0,
+        }
     }
 
     fn check_serializable(&self) -> Result<(), String> {
@@ -1045,30 +951,7 @@ impl Column {
 
     /// Whether the row holds a value (the C++ null bitmap bit).
     fn row_is_valid(&self, row: usize) -> bool {
-        match self {
-            Column::Bool(c) => c.get(row).is_some(),
-            Column::TinyInt(c) => c.get(row).is_some(),
-            Column::SmallInt(c) => c.get(row).is_some(),
-            Column::Int32(c) => c.get(row).is_some(),
-            Column::Int(c) => c.get(row).is_some(),
-            Column::HugeInt(c) => c.get(row).is_some(),
-            Column::Float32(c) => c.get(row).is_some(),
-            Column::Float(c) => c.get(row).is_some(),
-            Column::Decimal(c) => c.get(row).is_some(),
-            Column::Str(c) => c.get(row).is_some(),
-            Column::Bytes(c) => c.get(row).is_some(),
-            Column::Date(c) => c.get(row).is_some(),
-            Column::Time(c) => c.get(row).is_some(),
-            Column::DateTime(c) => c.get(row).is_some(),
-            Column::Timestamp(c) => c.get(row).is_some(),
-            Column::Interval(c) => c.get(row).is_some(),
-            Column::Uuid(c) => c.get(row).is_some(),
-            Column::Embedding(c) => c.get(row).is_some(),
-            Column::Array(c) => c.get(row).is_some(),
-            Column::Mixed(c) => c.get(row).is_some(),
-            Column::Json(c) => c.get(row).is_some(),
-            Column::RowId(c) => c.get(row).is_some(),
-        }
+        column_uniform!(self, |c| c.get(row).is_some())
     }
 
     /// C++ `ColumnVector::WriteAdv`: appends the frame to `out`.
@@ -1078,22 +961,7 @@ impl Column {
         let rows = self.size();
         let constant = self.vector_type() == ColumnVectorType::Constant;
         let value_rows = if constant { 1 } else { rows };
-        // Reserve a sensible size up front: the branches below append row by
-        // row, and without this a 5000-row batch grows the buffer through many
-        // reallocations (each copying everything written so far). A dense
-        // fixed-width column is the common case; strings reserve only their
-        // slot array and let the heap grow.
-        let fixed_width = match self {
-            Column::Bool(_) | Column::TinyInt(_) => 1,
-            Column::SmallInt(_) => 2,
-            Column::Int32(_) | Column::Float32(_) | Column::Date(_) | Column::Time(_) => 4,
-            Column::Int(_) | Column::Float(_) | Column::Decimal(_) => 8,
-            Column::DateTime(_) | Column::Timestamp(_) | Column::RowId(_) => 8,
-            Column::Interval(_) => 5,
-            Column::Uuid(_) => 16,
-            Column::Str(_) | Column::Bytes(_) | Column::Json(_) => 8,
-            Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_) => 8,
-        };
+        let fixed_width = self.serialized_fixed_width();
         out.reserve(9 + rows.div_ceil(8) + value_rows * fixed_width);
         out.push(self.tag());
         out.push(u8::from(constant));
@@ -1106,33 +974,99 @@ impl Column {
                 out[bitmap_at + row / 8] |= 1 << (row % 8);
             }
         }
+        self.write_adv_payload(out, value_rows);
+        debug_assert_eq!(out.len() - start, self.get_size_in_bytes()?);
+        Ok(())
+    }
 
-        macro_rules! write_pod {
-            ($c:expr, $conv:expr, $w:expr) => {{
-                // Fixed-width: write one contiguous block instead of one
-                // `extend_from_slice` per row.
-                let at = out.len();
-                out.resize(at + value_rows * $w, 0);
-                for row in 0..value_rows {
-                    let bytes = $conv(value_at($c, row));
-                    out[at + row * $w..at + (row + 1) * $w].copy_from_slice(&bytes);
-                }
-            }};
-        }
+    fn serialized_fixed_width(&self) -> usize {
         match self {
-            Column::Bool(c) => write_pod!(c, |v: bool| [u8::from(v)], 1),
-            Column::TinyInt(c) => write_pod!(c, |v: i8| v.to_le_bytes(), 1),
-            Column::SmallInt(c) => write_pod!(c, |v: i16| v.to_le_bytes(), 2),
-            Column::Int32(c) => write_pod!(c, |v: i32| v.to_le_bytes(), 4),
-            Column::Int(c) => write_pod!(c, |v: i64| v.to_le_bytes(), 8),
-            Column::Float32(c) => write_pod!(c, |v: f32| v.to_bits().to_le_bytes(), 4),
-            Column::Float(c) => write_pod!(c, |v: f64| v.to_bits().to_le_bytes(), 8),
+            Column::Bool(_) | Column::TinyInt(_) => 1,
+            Column::SmallInt(_) => 2,
+            Column::Int32(_) | Column::Float32(_) | Column::Date(_) | Column::Time(_) => 4,
+            Column::Int(_) | Column::Float(_) | Column::Decimal(_) => 8,
+            Column::DateTime(_) | Column::Timestamp(_) | Column::RowId(_) => 8,
+            Column::Interval(_) => 5,
+            Column::Uuid(_) => 16,
+            Column::Str(_) | Column::Bytes(_) | Column::Json(_) => 8,
+            Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_) => 8,
+        }
+    }
+
+    fn write_adv_payload(&self, out: &mut Vec<u8>, value_rows: usize) {
+        if matches!(
+            self,
+            Column::Str(_) | Column::Bytes(_) | Column::Json(_) | Column::Decimal(_)
+        ) {
+            return self.write_adv_length_prefixed(out, value_rows);
+        }
+        if matches!(
+            self,
+            Column::DateTime(_)
+                | Column::Timestamp(_)
+                | Column::Interval(_)
+                | Column::Uuid(_)
+                | Column::RowId(_)
+        ) {
+            return self.write_adv_fixed_fields(out, value_rows);
+        }
+        if matches!(
+            self,
+            Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_)
+        ) {
+            unreachable!("rejected by check_serializable");
+        }
+        self.write_adv_pod(out, value_rows);
+    }
+
+    fn write_adv_pod(&self, out: &mut Vec<u8>, value_rows: usize) {
+        match self {
+            Column::Bool(c) => Self::write_pod_values(c, out, value_rows, |v: bool| [u8::from(v)]),
+            Column::TinyInt(c) => {
+                Self::write_pod_values(c, out, value_rows, |v: i8| v.to_le_bytes())
+            }
+            Column::SmallInt(c) => {
+                Self::write_pod_values(c, out, value_rows, |v: i16| v.to_le_bytes())
+            }
+            Column::Int32(c) => {
+                Self::write_pod_values(c, out, value_rows, |v: i32| v.to_le_bytes())
+            }
+            Column::Int(c) => Self::write_pod_values(c, out, value_rows, |v: i64| v.to_le_bytes()),
+            Column::Float32(c) => {
+                Self::write_pod_values(c, out, value_rows, |v: f32| v.to_bits().to_le_bytes())
+            }
+            Column::Float(c) => {
+                Self::write_pod_values(c, out, value_rows, |v: f64| v.to_bits().to_le_bytes())
+            }
+            Column::Date(c) => Self::write_pod_values(c, out, value_rows, |v: ::common::DateT| {
+                v.value.to_le_bytes()
+            }),
+            Column::Time(c) => Self::write_pod_values(c, out, value_rows, |v: ::common::TimeT| {
+                v.value.to_le_bytes()
+            }),
+            _ => unreachable!("handled by another payload writer"),
+        }
+    }
+
+    fn write_pod_values<T: Clone + Default, const W: usize>(
+        c: &ColumnVector<T>,
+        out: &mut Vec<u8>,
+        value_rows: usize,
+        encode: impl Fn(T) -> [u8; W],
+    ) {
+        let at = out.len();
+        out.resize(at + value_rows * W, 0);
+        for row in 0..value_rows {
+            let bytes = encode(value_at(c, row));
+            out[at + row * W..at + (row + 1) * W].copy_from_slice(&bytes);
+        }
+    }
+
+    fn write_adv_length_prefixed(&self, out: &mut Vec<u8>, value_rows: usize) {
+        match self {
             Column::Str(c) => {
                 for row in 0..value_rows {
                     let value = value_at(c, row);
-                    // One grown-by-exactly reservation per value instead of two
-                    // `extend_from_slice` calls: the second used to re-check
-                    // (and possibly realloc) capacity for every row.
                     let bytes = value.as_bytes();
                     let at = out.len();
                     out.resize(at + 4 + bytes.len(), 0);
@@ -1163,21 +1097,30 @@ impl Column {
                     out.extend_from_slice(&value.scale.to_le_bytes());
                 }
             }
-            Column::Date(c) => write_pod!(c, |v: ::common::DateT| v.value.to_le_bytes(), 4),
-            Column::Time(c) => write_pod!(c, |v: ::common::TimeT| v.value.to_le_bytes(), 4),
+            _ => unreachable!("handled by another payload writer"),
+        }
+    }
+
+    fn write_date_time_fields<T: Clone + Default>(
+        out: &mut Vec<u8>,
+        c: &ColumnVector<T>,
+        value_rows: usize,
+        parts: impl Fn(&T) -> (i32, i32),
+    ) {
+        for row in 0..value_rows {
+            let (date, time) = parts(&value_at(c, row));
+            out.extend_from_slice(&date.to_le_bytes());
+            out.extend_from_slice(&time.to_le_bytes());
+        }
+    }
+
+    fn write_adv_fixed_fields(&self, out: &mut Vec<u8>, value_rows: usize) {
+        match self {
             Column::DateTime(c) => {
-                for row in 0..value_rows {
-                    let value = value_at(c, row);
-                    out.extend_from_slice(&value.date.to_le_bytes());
-                    out.extend_from_slice(&value.time.to_le_bytes());
-                }
+                Self::write_date_time_fields(out, c, value_rows, |v| (v.date, v.time));
             }
             Column::Timestamp(c) => {
-                for row in 0..value_rows {
-                    let value = value_at(c, row);
-                    out.extend_from_slice(&value.date.to_le_bytes());
-                    out.extend_from_slice(&value.time.to_le_bytes());
-                }
+                Self::write_date_time_fields(out, c, value_rows, |v| (v.date, v.time));
             }
             Column::Interval(c) => {
                 for row in 0..value_rows {
@@ -1198,17 +1141,112 @@ impl Column {
                     out.extend_from_slice(&value.segment_offset.to_le_bytes());
                 }
             }
-            Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_) => {
-                unreachable!("rejected by check_serializable")
-            }
+            _ => unreachable!("handled by another payload writer"),
         }
-        debug_assert_eq!(out.len() - start, self.get_size_in_bytes()?);
-        Ok(())
     }
 
     /// C++ `ColumnVector::ReadAdv`: parses one frame written by
     /// [`Self::write_adv`]; returns the column and the consumed byte count.
     pub fn read_adv(input: &[u8]) -> Option<(Column, usize)> {
+        let mut frame = ReadFrame::parse(input)?;
+        let mut column = column_from_tag(frame.tag)?;
+        column.initialize(
+            if frame.constant {
+                ColumnVectorType::Constant
+            } else {
+                ColumnVectorType::Flat
+            },
+            DEFAULT_VECTOR_SIZE,
+        );
+        read_adv_payload(&mut frame, &mut column)?;
+        if frame.constant {
+            make_constant_column(&mut frame, &mut column)?;
+        }
+        Some((column, frame.cursor.pos))
+    }
+}
+
+fn parse_text_numeric(text: &str, logical_type: LogicalType) -> Option<BlockValue> {
+    Some(match logical_type {
+        LogicalType::TinyInt => BlockValue::TinyInt(text.trim().parse().ok()?),
+        LogicalType::SmallInt => BlockValue::SmallInt(text.trim().parse().ok()?),
+        LogicalType::Integer => BlockValue::Int32(text.trim().parse().ok()?),
+        LogicalType::BigInt => BlockValue::Int(text.trim().parse().ok()?),
+        LogicalType::HugeInt => BlockValue::HugeInt(text.trim().parse().ok()?),
+        LogicalType::Float => BlockValue::Float(text.trim().parse().ok()?),
+        LogicalType::Double => BlockValue::Double(text.trim().parse().ok()?),
+        _ => return None,
+    })
+}
+
+fn parse_text_textual(text: &str, logical_type: LogicalType) -> Option<BlockValue> {
+    Some(match logical_type {
+        LogicalType::Boolean => BlockValue::Bool(match text.trim() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return None,
+        }),
+        LogicalType::Varchar => BlockValue::Str(text.to_string()),
+        LogicalType::Json => BlockValue::Json(::common::json::parse(text)?),
+        _ => return None,
+    })
+}
+
+fn parse_text_temporal(text: &str, logical_type: LogicalType) -> Option<BlockValue> {
+    Some(match logical_type {
+        LogicalType::Date => {
+            let mut date = ::common::DateT::default();
+            date.from_string(text).ok()?;
+            BlockValue::Date(date)
+        }
+        LogicalType::Time => BlockValue::Time(parse_time_text(text)?),
+        LogicalType::DateTime => BlockValue::DateTime(parse_datetime_text(text)?),
+        LogicalType::Timestamp => BlockValue::Timestamp(parse_timestamp_text(text)?),
+        _ => return None,
+    })
+}
+
+fn column_from_tag(tag: u8) -> Option<Column> {
+    match tag {
+        1 => Some(Column::Bool(ColumnVector::new())),
+        2 => Some(Column::TinyInt(ColumnVector::new())),
+        3 => Some(Column::SmallInt(ColumnVector::new())),
+        4 => Some(Column::Int32(ColumnVector::new())),
+        5 => Some(Column::Int(ColumnVector::new())),
+        6 => Some(Column::Float32(ColumnVector::new())),
+        7 => Some(Column::Float(ColumnVector::new())),
+        8 => Some(Column::Str(ColumnVector::new())),
+        9 => Some(Column::Decimal(ColumnVector::new())),
+        10 => Some(Column::Date(ColumnVector::new())),
+        11 => Some(Column::Time(ColumnVector::new())),
+        _ => column_from_tag_high(tag),
+    }
+}
+
+fn column_from_tag_high(tag: u8) -> Option<Column> {
+    match tag {
+        12 => Some(Column::DateTime(ColumnVector::new())),
+        13 => Some(Column::Timestamp(ColumnVector::new())),
+        14 => Some(Column::Interval(ColumnVector::new())),
+        15 => Some(Column::Uuid(ColumnVector::new())),
+        16 => Some(Column::RowId(ColumnVector::new())),
+        18 => Some(Column::Bytes(ColumnVector::new())),
+        22 => Some(Column::Json(ColumnVector::new())),
+        _ => None,
+    }
+}
+
+struct ReadFrame<'a> {
+    cursor: Cursor<'a>,
+    tag: u8,
+    bitmap: Vec<u8>,
+    constant: bool,
+    rows: usize,
+    value_rows: usize,
+}
+
+impl<'a> ReadFrame<'a> {
+    fn parse(input: &'a [u8]) -> Option<Self> {
         let mut cursor = Cursor { buf: input, pos: 0 };
         let tag = cursor.u8()?;
         let constant = match cursor.u8()? {
@@ -1218,198 +1256,240 @@ impl Column {
         };
         let rows = cursor.u32()? as usize;
         let bitmap = cursor.take(rows.div_ceil(8))?.to_vec();
-        let valid = |row: usize| {
-            bitmap
-                .get(row / 8)
-                .is_some_and(|byte| byte & (1 << (row % 8)) != 0)
-        };
-        let mut column = match tag {
-            1 => Column::Bool(ColumnVector::new()),
-            2 => Column::TinyInt(ColumnVector::new()),
-            3 => Column::SmallInt(ColumnVector::new()),
-            4 => Column::Int32(ColumnVector::new()),
-            5 => Column::Int(ColumnVector::new()),
-            6 => Column::Float32(ColumnVector::new()),
-            7 => Column::Float(ColumnVector::new()),
-            8 => Column::Str(ColumnVector::new()),
-            9 => Column::Decimal(ColumnVector::new()),
-            10 => Column::Date(ColumnVector::new()),
-            11 => Column::Time(ColumnVector::new()),
-            12 => Column::DateTime(ColumnVector::new()),
-            13 => Column::Timestamp(ColumnVector::new()),
-            14 => Column::Interval(ColumnVector::new()),
-            15 => Column::Uuid(ColumnVector::new()),
-            16 => Column::RowId(ColumnVector::new()),
-            18 => Column::Bytes(ColumnVector::new()),
-            22 => Column::Json(ColumnVector::new()),
-            _ => return None,
-        };
-        column.initialize(
-            if constant {
-                ColumnVectorType::Constant
-            } else {
-                ColumnVectorType::Flat
-            },
-            DEFAULT_VECTOR_SIZE,
-        );
-        let value_rows = if constant { 1 } else { rows };
-        macro_rules! read_pod {
-            ($c:expr, $t:ty) => {
-                for row in 0..value_rows {
-                    let bytes = cursor.take(std::mem::size_of::<$t>())?;
-                    let value = <$t>::from_le_bytes(bytes.try_into().ok()?);
-                    $c.push(valid(row).then_some(value));
-                }
-            };
-        }
-        match &mut column {
-            Column::Bool(c) => {
-                for row in 0..value_rows {
-                    let value = cursor.u8()? != 0;
-                    c.push(valid(row).then_some(value));
-                }
-            }
-            Column::TinyInt(c) => read_pod!(c, i8),
-            Column::SmallInt(c) => read_pod!(c, i16),
-            Column::Int32(c) => read_pod!(c, i32),
-            Column::Int(c) => read_pod!(c, i64),
-            Column::Float32(c) => {
-                for row in 0..value_rows {
-                    let bits = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(f32::from_bits(bits)));
-                }
-            }
-            Column::Float(c) => {
-                for row in 0..value_rows {
-                    let bits = u64::from_le_bytes(cursor.take(8)?.try_into().ok()?);
-                    c.push(valid(row).then_some(f64::from_bits(bits)));
-                }
-            }
-            Column::Str(c) => {
-                for row in 0..value_rows {
-                    let len = cursor.u32()? as usize;
-                    let text = String::from_utf8(cursor.take(len)?.to_vec()).ok()?;
-                    c.push(valid(row).then_some(text));
-                }
-            }
-            Column::Bytes(c) => {
-                for row in 0..value_rows {
-                    let len = cursor.u32()? as usize;
-                    c.push(valid(row).then_some(cursor.take(len)?.to_vec()));
-                }
-            }
-            Column::Json(c) => {
-                for row in 0..value_rows {
-                    let len = cursor.u32()? as usize;
-                    let text = std::str::from_utf8(cursor.take(len)?).ok()?;
-                    let value = ::common::json::parse(text)?;
-                    c.push(valid(row).then_some(value));
-                }
-            }
-            Column::Decimal(c) => {
-                for row in 0..value_rows {
-                    let value = i128::from_le_bytes(cursor.take(16)?.try_into().ok()?);
-                    let scale = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(::common::DecimalT::new(value, scale)));
-                }
-            }
-            Column::Date(c) => {
-                for row in 0..value_rows {
-                    let value = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(::common::DateT::new(value)));
-                }
-            }
-            Column::Time(c) => {
-                for row in 0..value_rows {
-                    let value = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(::common::TimeT::new(value)));
-                }
-            }
-            Column::DateTime(c) => {
-                for row in 0..value_rows {
-                    let date = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    let time = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(::common::DateTimeT::new(date, time)));
-                }
-            }
-            Column::Timestamp(c) => {
-                for row in 0..value_rows {
-                    let date = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    let time = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(::common::TimestampT::new(date, time)));
-                }
-            }
-            Column::Interval(c) => {
-                for row in 0..value_rows {
-                    let value = i32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    let unit = match cursor.u8()? {
-                        1 => ::common::TimeUnit::Year,
-                        2 => ::common::TimeUnit::Month,
-                        3 => ::common::TimeUnit::Day,
-                        4 => ::common::TimeUnit::Hour,
-                        5 => ::common::TimeUnit::Minute,
-                        6 => ::common::TimeUnit::Second,
-                        _ => ::common::TimeUnit::Invalid,
-                    };
-                    c.push(valid(row).then_some(::common::IntervalT::with_unit(value, unit)));
-                }
-            }
-            Column::Uuid(c) => {
-                for row in 0..value_rows {
-                    let mut value = [0u8; 16];
-                    value.copy_from_slice(cursor.take(16)?);
-                    c.push(valid(row).then_some(value));
-                }
-            }
-            Column::RowId(c) => {
-                for row in 0..value_rows {
-                    let segment_id = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    let segment_offset = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-                    c.push(valid(row).then_some(RowIdT::new(segment_id, segment_offset)));
-                }
-            }
-            Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_) => {
-                return None
-            }
-        }
-        if constant {
-            // `push` fills a flat tail; rebuild the constant vector from its
-            // single stored row.
-            macro_rules! to_constant {
-                ($c:expr) => {{
-                    let value = $c.values().first().cloned().filter(|_| valid(0));
-                    $c.clear();
-                    $c.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-                    $c.set_value(0, value).ok()?;
-                    $c.finalize(rows);
-                }};
-            }
-            match &mut column {
-                Column::Bool(c) => to_constant!(c),
-                Column::TinyInt(c) => to_constant!(c),
-                Column::SmallInt(c) => to_constant!(c),
-                Column::Int32(c) => to_constant!(c),
-                Column::Int(c) => to_constant!(c),
-                Column::Float32(c) => to_constant!(c),
-                Column::Float(c) => to_constant!(c),
-                Column::Str(c) => to_constant!(c),
-                Column::Bytes(c) => to_constant!(c),
-                Column::Decimal(c) => to_constant!(c),
-                Column::Date(c) => to_constant!(c),
-                Column::Time(c) => to_constant!(c),
-                Column::DateTime(c) => to_constant!(c),
-                Column::Timestamp(c) => to_constant!(c),
-                Column::Interval(c) => to_constant!(c),
-                Column::Uuid(c) => to_constant!(c),
-                Column::Json(c) => to_constant!(c),
-                Column::RowId(c) => to_constant!(c),
-                Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_) => {
-                    return None
-                }
-            }
-        }
-        Some((column, cursor.pos))
+        Some(ReadFrame {
+            cursor,
+            tag,
+            bitmap,
+            constant,
+            rows,
+            value_rows: if constant { 1 } else { rows },
+        })
     }
+
+    fn valid(&self, row: usize) -> bool {
+        common::utility::bitmap_bit(&self.bitmap, row)
+    }
+}
+
+fn make_constant_column(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    let rows = frame.rows;
+    let valid0 = frame.valid(0);
+    column_uniform!(column, |c| {
+        let value = c.values().first().cloned().filter(|_| valid0);
+        c.clear();
+        c.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
+        c.set_value(0, value).ok()?;
+        c.finalize(rows);
+        Some(())
+    })
+}
+
+fn read_adv_payload(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    if matches!(column, Column::Bool(_)) {
+        return read_bool_vector(frame, column);
+    }
+    if matches!(
+        column,
+        Column::TinyInt(_) | Column::SmallInt(_) | Column::Int32(_) | Column::Int(_)
+    ) {
+        return read_signed_vectors(frame, column);
+    }
+    if matches!(column, Column::Float32(_) | Column::Float(_)) {
+        return read_float_vectors(frame, column);
+    }
+    if matches!(column, Column::Str(_) | Column::Bytes(_) | Column::Json(_)) {
+        return read_text_vectors(frame, column);
+    }
+    if matches!(column, Column::Decimal(_)) {
+        return read_decimal_vector(frame, column);
+    }
+    if matches!(
+        column,
+        Column::Date(_) | Column::Time(_) | Column::DateTime(_) | Column::Timestamp(_)
+    ) {
+        return read_temporal_vectors(frame, column);
+    }
+    if matches!(column, Column::Interval(_)) {
+        return read_interval_vector(frame, column);
+    }
+    if matches!(column, Column::Uuid(_)) {
+        return read_uuid_vector(frame, column);
+    }
+    if matches!(column, Column::RowId(_)) {
+        return read_rowid_vectors(frame, column);
+    }
+    if matches!(
+        column,
+        Column::HugeInt(_) | Column::Embedding(_) | Column::Array(_) | Column::Mixed(_)
+    ) {
+        return None;
+    }
+    unreachable!("unknown column variant")
+}
+
+fn read_pod_vector<T: Clone + Default, const N: usize>(
+    frame: &mut ReadFrame<'_>,
+    c: &mut ColumnVector<T>,
+    decode: impl Fn([u8; N]) -> T,
+) -> Option<()> {
+    for row in 0..frame.value_rows {
+        let mut bytes = [0u8; N];
+        bytes.copy_from_slice(frame.cursor.take(N)?);
+        let value = decode(bytes);
+        c.push(frame.valid(row).then_some(value));
+    }
+    Some(())
+}
+
+fn read_pair_vector<T: Clone + Default>(
+    frame: &mut ReadFrame<'_>,
+    c: &mut ColumnVector<T>,
+    decode: impl Fn(i32, i32) -> T,
+) -> Option<()> {
+    for row in 0..frame.value_rows {
+        let first = i32::from_le_bytes(frame.cursor.take(4)?.try_into().ok()?);
+        let second = i32::from_le_bytes(frame.cursor.take(4)?.try_into().ok()?);
+        c.push(frame.valid(row).then_some(decode(first, second)));
+    }
+    Some(())
+}
+
+fn read_bool_vector(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    let Column::Bool(c) = column else {
+        return None;
+    };
+    for row in 0..frame.value_rows {
+        let value = frame.cursor.u8()? != 0;
+        c.push(frame.valid(row).then_some(value));
+    }
+    Some(())
+}
+
+fn read_signed_vectors(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    match column {
+        Column::TinyInt(c) => read_pod_vector(frame, c, i8::from_le_bytes),
+        Column::SmallInt(c) => read_pod_vector(frame, c, i16::from_le_bytes),
+        Column::Int32(c) => read_pod_vector(frame, c, i32::from_le_bytes),
+        Column::Int(c) => read_pod_vector(frame, c, i64::from_le_bytes),
+        _ => unreachable!(),
+    }
+}
+
+fn read_float_vectors(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    match column {
+        Column::Float32(c) => {
+            read_pod_vector(frame, c, |b: [u8; 4]| f32::from_bits(u32::from_le_bytes(b)))
+        }
+        Column::Float(c) => {
+            read_pod_vector(frame, c, |b: [u8; 8]| f64::from_bits(u64::from_le_bytes(b)))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn read_len_prefixed_vector<T: Clone + Default>(
+    frame: &mut ReadFrame<'_>,
+    c: &mut ColumnVector<T>,
+    decode: impl Fn(Vec<u8>) -> Option<T>,
+) -> Option<()> {
+    for row in 0..frame.value_rows {
+        let len = frame.cursor.u32()? as usize;
+        let bytes = frame.cursor.take(len)?.to_vec();
+        let value = decode(bytes)?;
+        c.push(frame.valid(row).then_some(value));
+    }
+    Some(())
+}
+
+fn read_text_vectors(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    match column {
+        Column::Str(c) => read_len_prefixed_vector(frame, c, |b| String::from_utf8(b).ok()),
+        Column::Bytes(c) => read_len_prefixed_vector(frame, c, Some),
+        Column::Json(c) => read_len_prefixed_vector(frame, c, |b| {
+            let text = std::str::from_utf8(&b).ok()?;
+            ::common::json::parse(text)
+        }),
+        _ => unreachable!(),
+    }
+}
+
+fn read_decimal_vector(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    let Column::Decimal(c) = column else {
+        return None;
+    };
+    for row in 0..frame.value_rows {
+        let value = i128::from_le_bytes(frame.cursor.take(16)?.try_into().ok()?);
+        let scale = u32::from_le_bytes(frame.cursor.take(4)?.try_into().ok()?);
+        c.push(
+            frame
+                .valid(row)
+                .then_some(::common::DecimalT::new(value, scale)),
+        );
+    }
+    Some(())
+}
+
+fn read_temporal_vectors(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    match column {
+        Column::Date(c) => read_pod_vector(frame, c, |b: [u8; 4]| {
+            ::common::DateT::new(i32::from_le_bytes(b))
+        }),
+        Column::Time(c) => read_pod_vector(frame, c, |b: [u8; 4]| {
+            ::common::TimeT::new(i32::from_le_bytes(b))
+        }),
+        Column::DateTime(c) => read_pair_vector(frame, c, ::common::DateTimeT::new),
+        Column::Timestamp(c) => read_pair_vector(frame, c, ::common::TimestampT::new),
+        _ => unreachable!(),
+    }
+}
+
+fn interval_unit_from_tag(tag: u8) -> ::common::TimeUnit {
+    match tag {
+        1 => ::common::TimeUnit::Year,
+        2 => ::common::TimeUnit::Month,
+        3 => ::common::TimeUnit::Day,
+        4 => ::common::TimeUnit::Hour,
+        5 => ::common::TimeUnit::Minute,
+        6 => ::common::TimeUnit::Second,
+        _ => ::common::TimeUnit::Invalid,
+    }
+}
+
+fn read_interval_vector(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    let Column::Interval(c) = column else {
+        return None;
+    };
+    for row in 0..frame.value_rows {
+        let value = i32::from_le_bytes(frame.cursor.take(4)?.try_into().ok()?);
+        let unit = interval_unit_from_tag(frame.cursor.u8()?);
+        c.push(
+            frame
+                .valid(row)
+                .then_some(::common::IntervalT::with_unit(value, unit)),
+        );
+    }
+    Some(())
+}
+
+fn read_uuid_vector(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    let Column::Uuid(c) = column else {
+        return None;
+    };
+    for row in 0..frame.value_rows {
+        let mut value = [0u8; 16];
+        value.copy_from_slice(frame.cursor.take(16)?);
+        c.push(frame.valid(row).then_some(value));
+    }
+    Some(())
+}
+
+fn read_rowid_vectors(frame: &mut ReadFrame<'_>, column: &mut Column) -> Option<()> {
+    let Column::RowId(c) = column else {
+        return None;
+    };
+    read_pair_vector(frame, c, |segment_id, segment_offset| {
+        RowIdT::new(segment_id as u32, segment_offset as u32)
+    })
 }
 
 /// The value at `row`, or the placeholder written for a NULL slot.
@@ -1434,10 +1514,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
+        common::utility::take_slice(self.buf, &mut self.pos, len)
     }
 }
 
@@ -1475,52 +1552,25 @@ impl BlockValue {
     /// logical type. `None` for text that does not parse or for types without
     /// a text form here.
     pub fn parse_text(text: &str, logical_type: LogicalType) -> Option<BlockValue> {
-        Some(match logical_type {
-            LogicalType::Boolean => BlockValue::Bool(match text.trim() {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                _ => return None,
-            }),
-            LogicalType::TinyInt => BlockValue::TinyInt(text.trim().parse().ok()?),
-            LogicalType::SmallInt => BlockValue::SmallInt(text.trim().parse().ok()?),
-            LogicalType::Integer => BlockValue::Int32(text.trim().parse().ok()?),
-            LogicalType::BigInt => BlockValue::Int(text.trim().parse().ok()?),
-            LogicalType::HugeInt => BlockValue::HugeInt(text.trim().parse().ok()?),
-            LogicalType::Float => BlockValue::Float(text.trim().parse().ok()?),
-            LogicalType::Double => BlockValue::Double(text.trim().parse().ok()?),
-            LogicalType::Varchar => BlockValue::Str(text.to_string()),
-            LogicalType::Json => BlockValue::Json(::common::json::parse(text)?),
-            LogicalType::Date => {
-                let mut date = ::common::DateT::default();
-                date.from_string(text).ok()?;
-                BlockValue::Date(date)
-            }
-            LogicalType::Time => BlockValue::Time(parse_time_text(text)?),
-            LogicalType::DateTime => BlockValue::DateTime(parse_datetime_text(text)?),
-            LogicalType::Timestamp => BlockValue::Timestamp(parse_timestamp_text(text)?),
-            _ => return None,
-        })
+        parse_text_numeric(text, logical_type)
+            .or_else(|| parse_text_textual(text, logical_type))
+            .or_else(|| parse_text_temporal(text, logical_type))
     }
 }
 
 /// C++ `TimeType::ConvertFromString` (`HH:MM:SS`): seconds since midnight.
 fn parse_time_text(text: &str) -> Option<::common::TimeT> {
-    let mut parts = text.trim().split(':');
-    let hour: i32 = parts.next()?.trim().parse().ok()?;
-    let minute: i32 = parts.next()?.trim().parse().ok()?;
-    let second: i32 = parts.next()?.trim().parse().ok()?;
-    if parts.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+    if text.trim().split(':').count() > 3 {
         return None;
     }
-    if !(0..=59).contains(&second) {
+    let (hour, minute, second) = ::common::types::parse_hms_components(text, false)?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
     Some(::common::TimeT::new(hour * 3600 + minute * 60 + second))
 }
 
-/// C++ `DateTimeType::FromString`: `YYYY-MM-DD HH:MM:SS`, with the time part
-/// optional and defaulting to midnight.
-fn parse_datetime_text(text: &str) -> Option<::common::DateTimeT> {
+fn parse_date_time_parts(text: &str) -> Option<(i32, i32)> {
     let (date_text, time_text) = split_datetime_text(text)?;
     let mut date = ::common::DateT::default();
     date.from_string(date_text).ok()?;
@@ -1528,19 +1578,20 @@ fn parse_datetime_text(text: &str) -> Option<::common::DateTimeT> {
         Some(t) => parse_time_text(t)?,
         None => ::common::TimeT::new(0),
     };
-    Some(::common::DateTimeT::new(date.value, time.value))
+    Some((date.value, time.value))
+}
+
+/// C++ `DateTimeType::FromString`: `YYYY-MM-DD HH:MM:SS`, with the time part
+/// optional and defaulting to midnight.
+fn parse_datetime_text(text: &str) -> Option<::common::DateTimeT> {
+    let (date, time) = parse_date_time_parts(text)?;
+    Some(::common::DateTimeT::new(date, time))
 }
 
 /// C++ `TimestampType::FromString`: the same `YYYY-MM-DD HH:MM:SS` layout.
 fn parse_timestamp_text(text: &str) -> Option<::common::TimestampT> {
-    let (date_text, time_text) = split_datetime_text(text)?;
-    let mut date = ::common::DateT::default();
-    date.from_string(date_text).ok()?;
-    let time = match time_text {
-        Some(t) => parse_time_text(t)?,
-        None => ::common::TimeT::new(0),
-    };
-    Some(::common::TimestampT::new(date.value, time.value))
+    let (date, time) = parse_date_time_parts(text)?;
+    Some(::common::TimestampT::new(date, time))
 }
 
 fn split_datetime_text(text: &str) -> Option<(&str, Option<&str>)> {
@@ -1769,1203 +1820,13 @@ impl DataBlock {
 /// every supported column type appends and reads back in one row block. The
 /// geo columns of the reference test are excluded by scope.
 #[cfg(test)]
-mod data_block_reference_suite {
-    use super::*;
-    use ::common::{DateT, DateTimeT, DecimalT, IntervalT, MixedT, TimeT, TimestampT};
-
-    fn columns() -> Vec<Column> {
-        vec![
-            Column::Bool(ColumnVector::new()),
-            Column::TinyInt(ColumnVector::new()),
-            Column::SmallInt(ColumnVector::new()),
-            Column::Int32(ColumnVector::new()),
-            Column::Int(ColumnVector::new()),
-            Column::HugeInt(ColumnVector::new()),
-            Column::Float32(ColumnVector::new()),
-            Column::Float(ColumnVector::new()),
-            Column::Decimal(ColumnVector::new()),
-            Column::Str(ColumnVector::new()),
-            Column::Date(ColumnVector::new()),
-            Column::Time(ColumnVector::new()),
-            Column::DateTime(ColumnVector::new()),
-            Column::Timestamp(ColumnVector::new()),
-            Column::Interval(ColumnVector::new()),
-            Column::Array(ColumnVector::new()),
-            Column::Uuid(ColumnVector::new()),
-            Column::Embedding(ColumnVector::new()),
-            Column::Mixed(ColumnVector::new()),
-        ]
-    }
-
-    fn row(i: i64) -> Vec<BlockValue> {
-        vec![
-            BlockValue::Bool(i % 2 == 0),
-            BlockValue::TinyInt(i as i8),
-            BlockValue::SmallInt(i as i16),
-            BlockValue::Int32(i as i32),
-            BlockValue::Int(i),
-            BlockValue::HugeInt(i as i128),
-            BlockValue::Float(i as f32),
-            BlockValue::Double(i as f64),
-            BlockValue::Decimal(DecimalT::new(i as i128, 0)),
-            BlockValue::Str(format!("str_{i}")),
-            BlockValue::Date(DateT::new(i as i32)),
-            BlockValue::Time(TimeT::new(i as i32)),
-            BlockValue::DateTime(DateTimeT::new(i as i32, i as i32)),
-            BlockValue::Timestamp(TimestampT::new(i as i32, i as i32)),
-            BlockValue::Interval(IntervalT::new(i as i32)),
-            BlockValue::Array(vec![i, i + 1]),
-            BlockValue::Uuid([i as u8; 16]),
-            BlockValue::Embedding(vec![i as f32; 32]),
-            BlockValue::Mixed(MixedT::new(format!("mixed_{i}"))),
-        ]
-    }
-
-    #[test]
-    fn all_types_append_and_read_back() {
-        let mut block = DataBlock::new(columns(), DEFAULT_VECTOR_SIZE);
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            for (column, value) in row(i).into_iter().enumerate() {
-                block.append_value(column, value).unwrap();
-            }
-            block.finalize();
-        }
-        assert_eq!(block.row_count(), DEFAULT_VECTOR_SIZE);
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            for (column, value) in row(i).into_iter().enumerate() {
-                assert_eq!(
-                    block.get_value(column, i as usize),
-                    Some(value),
-                    "col {column}"
-                );
-            }
-        }
-        block.reset();
-        assert_eq!(block.row_count(), 0);
-        assert!(block.mem_used() == 0);
-    }
-
-    #[test]
-    fn nulls_and_type_mismatches() {
-        let mut block = DataBlock::new(columns(), 4);
-        block.append_value(0, BlockValue::Null).unwrap();
-        block.append_value(1, BlockValue::Null).unwrap();
-        block.finalize();
-        assert_eq!(block.get_value(0, 0), None);
-        assert_eq!(
-            block.append_value(2, BlockValue::Str("bad".into())),
-            Err("value type does not match column 2".to_string())
-        );
-    }
-
-    /// C++ `DataBlockTest.test2` (`storage/definition/data_block_ut.cpp:150`):
-    /// an out-of-range column and a full block both reject `AppendValue`;
-    /// `Finalize` fixes the row count and `FillRowIDVector(block_id = 1)`
-    /// yields `block_id * DEFAULT_BLOCK_CAPACITY + offset` offsets with an
-    /// invalid segment id.
-    #[test]
-    fn append_rejects_bad_column_and_overflow_then_fills_row_ids() {
-        let mut block =
-            DataBlock::new(vec![Column::Bool(ColumnVector::new())], DEFAULT_VECTOR_SIZE);
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            block.append_value(0, BlockValue::Bool(i % 2 == 0)).unwrap();
-        }
-        assert!(block.append_value(1, BlockValue::Bool(true)).is_err());
-        assert!(block.append_value(0, BlockValue::Bool(true)).is_err());
-
-        assert!(!block.is_finalized());
-        block.finalize();
-        assert!(block.is_finalized());
-        assert_eq!(block.row_count(), DEFAULT_VECTOR_SIZE);
-
-        let mut row_ids = Vec::with_capacity(DEFAULT_VECTOR_SIZE);
-        block.fill_row_id_vector(&mut row_ids, 1);
-        assert_eq!(row_ids.len(), DEFAULT_VECTOR_SIZE);
-        for (row_id, id) in row_ids.iter().enumerate() {
-            assert_eq!(
-                id.segment_offset as usize,
-                row_id + crate::format::DEFAULT_BLOCK_CAPACITY
-            );
-            assert_eq!(id.segment_id, u32::MAX);
-        }
-    }
-
-    /// C++ `DataBlockTest.test3` (`storage/definition/data_block_ut.cpp:183`):
-    /// `SetValue` on an invalid column, and on a valid column but an
-    /// unwritten row, is an error; appended TinyInt cells read back.
-    #[test]
-    fn set_value_rejects_bad_column_and_row() {
-        let mut block = DataBlock::new(
-            vec![Column::TinyInt(ColumnVector::new())],
-            DEFAULT_VECTOR_SIZE,
-        );
-        assert!(block.set_value(1, 0, BlockValue::TinyInt(1)).is_err());
-        assert!(block.set_value(0, 1, BlockValue::TinyInt(1)).is_err());
-
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            block.append_value(0, BlockValue::TinyInt(i as i8)).unwrap();
-        }
-        block.finalize();
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            assert_eq!(
-                block.get_value(0, i),
-                Some(BlockValue::TinyInt(i as i8)),
-                "row {i}"
-            );
-        }
-        // An in-range row can be overwritten.
-        block.set_value(0, 3, BlockValue::TinyInt(42)).unwrap();
-        assert_eq!(block.get_value(0, 3), Some(BlockValue::TinyInt(42)));
-    }
-
-    /// C++ `DataBlockTest.ReadWrite` (`storage/definition/data_block_ut.cpp:226`):
-    /// a two-column block round-trips through `DataBlock::WriteAdv` /
-    /// `ReadAdv`, consuming exactly `GetSizeInBytes()` bytes and comparing
-    /// equal.
-    #[test]
-    fn data_block_write_adv_read_adv_roundtrip() {
-        let mut block = DataBlock::new(
-            vec![
-                Column::Bool(ColumnVector::new()),
-                Column::TinyInt(ColumnVector::new()),
-            ],
-            DEFAULT_VECTOR_SIZE,
-        );
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            block.append_value(0, BlockValue::Bool(i % 2 == 0)).unwrap();
-            block.append_value(1, BlockValue::TinyInt(i as i8)).unwrap();
-        }
-        block.finalize();
-
-        let exp_size = block.get_size_in_bytes().unwrap();
-        let mut buf = Vec::with_capacity(exp_size);
-        block.write_adv(&mut buf).unwrap();
-        assert_eq!(buf.len(), exp_size);
-
-        let (copy, consumed) = DataBlock::read_adv(&buf).expect("read back");
-        assert_eq!(consumed, exp_size);
-        assert_eq!(copy.row_count(), block.row_count());
-        assert_eq!(copy.column_count(), block.column_count());
-        for (i, (left, right)) in copy.columns().iter().zip(block.columns()).enumerate() {
-            assert_eq!(left, right, "column {i}");
-        }
-    }
-}
+#[path = "data_block_data_block_reference_suite_ut.rs"]
+mod data_block_reference_suite;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// C++ `column_vector_ut.cpp`: append values and NULLs, read them back.
-    #[test]
-    fn column_vector_keeps_values_and_nulls() {
-        let mut c = ColumnVector::with_capacity(4);
-        c.push(Some(1i64));
-        c.push(None);
-        c.push(Some(3));
-        assert_eq!(c.len(), 3);
-        assert_eq!(c.get(0), Some(&1));
-        assert_eq!(c.get(1), None);
-        assert_eq!(c.get(2), Some(&3));
-        assert_eq!(c.null_count(), 1);
-        assert_eq!(c.validity(), &[true, false, true]);
-        assert_eq!(c.get(9), None);
-    }
-
-    /// C++ `DataBlock::AppendRow` / `GetValue`: rows span every column and
-    /// NULLs are per-slot.
-    #[test]
-    fn data_block_appends_aligned_rows() {
-        let columns = vec![
-            Column::Int(ColumnVector::new()),
-            Column::Str(ColumnVector::new()),
-            Column::Float(ColumnVector::new()),
-        ];
-        let mut block = DataBlock::new(columns, 4);
-        for (i, (id, name, score)) in [
-            ("1", Some("alice"), "1.5"),
-            ("2", None, "2.5"),
-            ("3", Some("carol"), "3.5"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            block.push_slot(0, Some(id));
-            block.push_slot(1, name);
-            block.push_slot(2, Some(score));
-            block.finalize();
-            assert_eq!(block.row_count(), i + 1);
-        }
-        assert_eq!(block.row_count(), 3);
-        assert_eq!(block.column_count(), 3);
-        assert_eq!(block.value_text(0, 1).as_deref(), Some("2"));
-        assert_eq!(block.value_text(1, 1), None);
-        assert_eq!(block.value_text(2, 2).as_deref(), Some("3.5"));
-        assert!(block.mem_used() > 0);
-        block.reset();
-        assert_eq!(block.row_count(), 0);
-        assert_eq!(block.column(0).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn block_reports_the_declared_logical_types() {
-        let columns = [
-            Column::Int(ColumnVector::new()),
-            Column::Float(ColumnVector::new()),
-            Column::Bool(ColumnVector::new()),
-            Column::Str(ColumnVector::new()),
-        ];
-        let types: Vec<LogicalType> = columns.iter().map(Column::logical_type).collect();
-        assert_eq!(
-            types,
-            vec![
-                LogicalType::BigInt,
-                LogicalType::Double,
-                LogicalType::Boolean,
-                LogicalType::Varchar
-            ]
-        );
-    }
-}
+#[path = "data_block_tests_ut.rs"]
+mod tests;
 
 #[cfg(test)]
-mod reference_suite {
-    //! Ports of `src/unit_test/storage/column_vector/column_vector_integer_ut.cpp`
-    //! (`ColumnVectorIntegerTest`), generically over the integer widths.
-
-    use super::*;
-    use std::fmt::Debug;
-
-    /// Builds a flat column vector from owned values (test helper).
-    fn cv<T: Clone + Default>(values: Vec<T>) -> ColumnVector<T> {
-        let mut v = ColumnVector::new();
-        v.initialize_flat();
-        for value in values {
-            v.push(Some(value));
-        }
-        v
-    }
-
-    fn flat_suite<T>(conv: impl Fn(i64) -> T)
-    where
-        T: Clone + Default + PartialEq + Debug,
-    {
-        let mut v = ColumnVector::<T>::new();
-        v.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert!(v.set_vector_type(ColumnVectorType::Flat).is_err());
-        assert!(v.set_value(3, Some(conv(3))).is_err());
-
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            v.append_value(Some(conv(i))).unwrap();
-            assert_eq!(v.get_value_by_index(i as usize), Some(&conv(i)));
-            assert!(v.get_value_by_index(i as usize + 1).is_none());
-        }
-
-        let mut clone = ColumnVector::<T>::new();
-        clone.shallow_copy(&v);
-        assert_eq!(clone.size(), v.size());
-        assert_eq!(clone.capacity(), v.capacity());
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            assert_eq!(clone.get(i as usize), Some(&conv(i)));
-        }
-
-        v.reset();
-        assert_eq!(v.capacity(), 0);
-        assert_eq!(v.size(), 0);
-        v.initialize_flat();
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-    }
-
-    fn constant_suite<T>(conv: impl Fn(i64) -> T)
-    where
-        T: Clone + Default + PartialEq + Debug,
-    {
-        let mut v = ColumnVector::<T>::new();
-        v.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert!(v.set_vector_type(ColumnVectorType::Constant).is_err());
-
-        v.append_value(Some(conv(0))).unwrap();
-        assert!(v.append_value(Some(conv(0))).is_err());
-        assert_eq!(v.get_value_by_index(0), Some(&conv(0)));
-        assert!(v.get_value_by_index(1).is_none());
-
-        v.reset();
-        assert_eq!(v.capacity(), 0);
-        assert_eq!(v.size(), 0);
-        v.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-    }
-
-    fn select_suite<T>(conv: impl Fn(i64) -> T)
-    where
-        T: Clone + Default + PartialEq + Debug,
-    {
-        let mut v = ColumnVector::<T>::new();
-        v.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            v.append_value(Some(conv(i))).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            assert_eq!(v.get(i as usize), Some(&conv(i)));
-        }
-        let selection: Vec<usize> = (0..DEFAULT_VECTOR_SIZE / 2).map(|i| i * 2).collect();
-        let mut target = ColumnVector::<T>::new();
-        target.initialize_selection(&v, &selection);
-        assert_eq!(target.size(), DEFAULT_VECTOR_SIZE / 2);
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 / 2 {
-            assert_eq!(target.get(i as usize), Some(&conv(2 * i)));
-        }
-    }
-
-    fn slice_suite<T>(conv: impl Fn(i64) -> T)
-    where
-        T: Clone + Default + PartialEq + Debug,
-    {
-        let mut v = ColumnVector::<T>::new();
-        v.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            v.append_value(Some(conv(i))).unwrap();
-        }
-        let start = DEFAULT_VECTOR_SIZE / 4;
-        let end = 3 * DEFAULT_VECTOR_SIZE / 4;
-        let mut target = ColumnVector::<T>::new();
-        target.initialize_slice(&v, start, end);
-        assert_eq!(target.size(), DEFAULT_VECTOR_SIZE / 2);
-        for i in 0..(end - start) as i64 {
-            assert_eq!(target.get(i as usize), Some(&conv(start as i64 + i)));
-        }
-    }
-
-    // C++: ColumnVectorIntegerTest, tinyint.
-    #[test]
-    fn tinyint_flat_constant_select_slice() {
-        flat_suite(|i| i as i8);
-        constant_suite(|i| i as i8);
-        select_suite(|i| i as i8);
-        slice_suite(|i| i as i8);
-    }
-
-    // C++: ColumnVectorIntegerTest, smallint.
-    #[test]
-    fn smallint_flat_constant_select_slice() {
-        flat_suite(|i| i as i16);
-        constant_suite(|i| i as i16);
-        select_suite(|i| i as i16);
-        slice_suite(|i| i as i16);
-    }
-
-    // C++: ColumnVectorIntegerTest, int.
-    #[test]
-    fn int_flat_constant_select_slice() {
-        flat_suite(|i| i as i32);
-        constant_suite(|i| i as i32);
-        select_suite(|i| i as i32);
-        slice_suite(|i| i as i32);
-    }
-
-    // C++: ColumnVectorIntegerTest, bigint.
-    #[test]
-    fn bigint_flat_constant_select_slice() {
-        flat_suite(|i| i);
-        constant_suite(|i| i);
-        select_suite(|i| i);
-        slice_suite(|i| i);
-    }
-
-    // C++: `ColumnVectorIntegerTest.flat_hugeint`. The reference stores
-    // `HugeIntT(0, i)`; the Rust block model represents HugeInt as `i128`, so
-    // the numeric value is identical.
-    #[test]
-    fn flat_hugeint() {
-        flat_suite(|i| i as i128);
-
-        // Tail of the reference `flat_hugeint`: for every source row, write it
-        // into a constant vector via `SetValueByIndex(0)`, `Finalize(1)`, read
-        // it back, then `Reset`.
-        let mut source = ColumnVector::<i128>::new();
-        source.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            source.append_value(Some(i as i128)).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            let mut constant = ColumnVector::<i128>::new();
-            constant.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-            constant
-                .set_value(0, source.get(i as usize).cloned())
-                .unwrap();
-            constant.finalize(1);
-            assert_eq!(constant.get(0), Some(&(i as i128)));
-            constant.reset();
-        }
-    }
-
-    // C++: `ColumnVectorIntegerTest.contant_hugeint` (reference spelling).
-    #[test]
-    fn contant_hugeint() {
-        constant_suite(|i| i as i128);
-    }
-
-    // C++: `ColumnVectorIntegerTest.hugeint_column_vector_select`.
-    #[test]
-    fn hugeint_column_vector_select() {
-        select_suite(|i| i as i128);
-    }
-
-    // C++: `ColumnVectorIntegerTest.hugeint_column_slice_init`.
-    #[test]
-    fn hugeint_column_slice_init() {
-        slice_suite(|i| i as i128);
-    }
-
-    // C++: `column_vector_date_time_ut.cpp`, date.
-    #[test]
-    fn date_flat_constant_select_slice() {
-        flat_suite(|i| ::common::DateT::new(i as i32));
-        constant_suite(|i| ::common::DateT::new(i as i32));
-        select_suite(|i| ::common::DateT::new(i as i32));
-        slice_suite(|i| ::common::DateT::new(i as i32));
-    }
-
-    // C++: `column_vector_date_time_ut.cpp`, time.
-    #[test]
-    fn time_flat_constant_select_slice() {
-        flat_suite(|i| ::common::TimeT::new(i as i32));
-        constant_suite(|i| ::common::TimeT::new(i as i32));
-        select_suite(|i| ::common::TimeT::new(i as i32));
-        slice_suite(|i| ::common::TimeT::new(i as i32));
-    }
-
-    // C++: `column_vector_date_time_ut.cpp`, datetime.
-    #[test]
-    fn datetime_flat_constant_select_slice() {
-        flat_suite(|i| ::common::DateTimeT::new(i as i32, i as i32));
-        constant_suite(|i| ::common::DateTimeT::new(i as i32, i as i32));
-        select_suite(|i| ::common::DateTimeT::new(i as i32, i as i32));
-        slice_suite(|i| ::common::DateTimeT::new(i as i32, i as i32));
-    }
-
-    // C++: `column_vector_date_time_ut.cpp`, timestamp.
-    #[test]
-    fn timestamp_flat_constant_select_slice() {
-        flat_suite(|i| ::common::TimestampT::new(i as i32, i as i32));
-        constant_suite(|i| ::common::TimestampT::new(i as i32, i as i32));
-        select_suite(|i| ::common::TimestampT::new(i as i32, i as i32));
-        slice_suite(|i| ::common::TimestampT::new(i as i32, i as i32));
-    }
-
-    // C++: `column_vector_date_time_ut.cpp`, interval.
-    #[test]
-    fn interval_flat_constant_select_slice() {
-        flat_suite(|i| ::common::IntervalT::new(i as i32));
-        constant_suite(|i| ::common::IntervalT::new(i as i32));
-        select_suite(|i| ::common::IntervalT::new(i as i32));
-        slice_suite(|i| ::common::IntervalT::new(i as i32));
-    }
-
-    /// C++: `flat_interval`'s constant tail: `SetValueByIndex(0, …)` then
-    /// `Finalize(1)` for every source row.
-    #[test]
-    fn interval_constant_set_value_before_finalize() {
-        let mut source = ColumnVector::<::common::IntervalT>::new();
-        source.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            source
-                .append_value(Some(::common::IntervalT::new(i as i32)))
-                .unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            let mut c = ColumnVector::new();
-            c.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-            c.set_value(0, source.get(i as usize).cloned()).unwrap();
-            c.finalize(1);
-            assert_eq!(c.get(0), Some(&::common::IntervalT::new(i as i32)));
-            c.reset();
-        }
-    }
-
-    // C++: `column_vector_bool_ut.cpp` (flat/constant/select/slice).
-    #[test]
-    fn bool_flat_constant_select_slice() {
-        let conv = |i: i64| i % 2 == 0;
-        flat_suite(conv);
-        constant_suite(conv);
-        select_suite(conv);
-        slice_suite(conv);
-    }
-
-    // C++: `column_vector_float_ut.cpp`, float.
-    #[test]
-    fn float_flat_constant_select_slice() {
-        flat_suite(|i| i as f32);
-        constant_suite(|i| i as f32);
-        select_suite(|i| i as f32);
-        slice_suite(|i| i as f32);
-    }
-
-    // C++: `column_vector_float_ut.cpp`, double.
-    #[test]
-    fn double_flat_constant_select_slice() {
-        flat_suite(|i| i as f64);
-        constant_suite(|i| i as f64);
-        select_suite(|i| i as f64);
-        slice_suite(|i| i as f64);
-    }
-
-    // C++: `column_vector_uuid_ut.cpp`.
-    #[test]
-    fn uuid_flat_constant_select_slice() {
-        let conv = |i: i64| {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            bytes
-        };
-        flat_suite(conv);
-        constant_suite(conv);
-        select_suite(conv);
-        slice_suite(conv);
-    }
-
-    // C++: `column_vector_embedding_ut.cpp`.
-    #[test]
-    fn embedding_flat_constant_select_slice() {
-        let conv = |i: i64| vec![i as f32, (i * 2) as f32, (i * 3) as f32];
-        flat_suite(conv);
-        constant_suite(conv);
-        select_suite(conv);
-        slice_suite(conv);
-    }
-
-    // C++: `column_vector_decimal_ut_nimpl.cpp` (flat/constant/select/slice).
-    #[test]
-    fn decimal_flat_constant_select_slice() {
-        flat_suite(|i| ::common::DecimalT::new(i as i128, 0));
-        constant_suite(|i| ::common::DecimalT::new(i as i128, 0));
-        select_suite(|i| ::common::DecimalT::new(i as i128, 0));
-        slice_suite(|i| ::common::DecimalT::new(i as i128, 0));
-    }
-
-    /// C++: `column_vector_varchar_ut.cpp` — the inline/out-of-line buffer
-    /// distinction does not exist here (a row owns its `String`), so the four
-    /// structural cases carry over directly.
-    #[test]
-    fn varchar_flat_constant_select_slice() {
-        let conv = |i: i64| format!("v{i}");
-        flat_suite(conv);
-        constant_suite(conv);
-        select_suite(conv);
-        slice_suite(conv);
-    }
-    // C++: `expression_executor_select_ut.cpp::test1` — the selector call is
-    // `#if 0` in the reference; only the boolean input vector is asserted.
-    #[test]
-    fn expression_select_alternating_input() {
-        let mut v = ColumnVector::<bool>::new();
-        v.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            v.append_value(Some(i % 2 == 0)).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            assert_eq!(v.get(i), Some(&(i % 2 == 0)));
-        }
-    }
-
-    // C++: `expression_executor_select_ut.cpp::test2` (all true).
-    #[test]
-    fn expression_select_all_true_input() {
-        let mut v = ColumnVector::<bool>::new();
-        v.initialize_flat();
-        for _ in 0..DEFAULT_VECTOR_SIZE {
-            v.append_value(Some(true)).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            assert_eq!(v.get(i), Some(&true));
-        }
-    }
-
-    // C++: `expression_executor_select_ut.cpp::test3` (all false).
-    #[test]
-    fn expression_select_all_false_input() {
-        let mut v = ColumnVector::<bool>::new();
-        v.initialize_flat();
-        for _ in 0..DEFAULT_VECTOR_SIZE {
-            v.append_value(Some(false)).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE {
-            assert_eq!(v.get(i), Some(&false));
-        }
-    }
-    /// C++: `column_vector/value_ut.cpp::ValueStringTest/test_tostring` — the
-    /// scalar value renderings (the JSON case has no `Column` variant; JSON is
-    /// stored as text and rendered verbatim).
-    #[test]
-    #[allow(clippy::approx_constant)]
-    fn value_to_string_matches_the_reference() {
-        let cases: Vec<(Column, &str)> = vec![
-            (Column::Bool(cv(vec![true])), "true"),
-            (Column::Bool(cv(vec![false])), "false"),
-            (Column::TinyInt(cv(vec![127])), "127"),
-            (Column::TinyInt(cv(vec![-128])), "-128"),
-            (Column::SmallInt(cv(vec![32767])), "32767"),
-            (Column::SmallInt(cv(vec![-32768])), "-32768"),
-            (Column::Int32(cv(vec![2147483647])), "2147483647"),
-            (Column::Int32(cv(vec![-2147483648])), "-2147483648"),
-            (Column::Int(cv(vec![i64::MAX])), "9223372036854775807"),
-            (Column::Int(cv(vec![i64::MIN])), "-9223372036854775808"),
-            (Column::Float32(cv(vec![3.14159f32])), "3.14159"),
-            (Column::Float(cv(vec![-2.71828f64])), "-2.71828"),
-            (
-                Column::Float(cv(vec![3.141592653589793f64])),
-                "3.141592653589793",
-            ),
-            (
-                Column::Str(cv(vec!["Hello, World!".to_string()])),
-                "Hello, World!",
-            ),
-            (Column::Str(cv(vec![String::new()])), ""),
-        ];
-        for (column, want) in cases {
-            assert_eq!(column.value_text(0).as_deref(), Some(want));
-        }
-    }
-
-    /// C++: `value_ut.cpp::ValueStringTest/test_stringtovalue` — text parses
-    /// into the declared scalar type, including a parsed JSON document.
-    #[test]
-    #[allow(clippy::approx_constant)]
-    fn string_to_value_roundtrips_the_scalar_types() {
-        use ::common::{DateT, DateTimeT, TimeT, TimestampT};
-
-        let parse = |text: &str, ty: LogicalType| {
-            BlockValue::parse_text(text, ty).unwrap_or_else(|| panic!("{text} does not parse"))
-        };
-        assert_eq!(parse("true", LogicalType::Boolean), BlockValue::Bool(true));
-        assert_eq!(
-            parse("false", LogicalType::Boolean),
-            BlockValue::Bool(false)
-        );
-
-        assert_eq!(parse("127", LogicalType::TinyInt), BlockValue::TinyInt(127));
-        assert_eq!(
-            parse("-128", LogicalType::TinyInt),
-            BlockValue::TinyInt(-128)
-        );
-        assert_eq!(
-            parse("32767", LogicalType::SmallInt),
-            BlockValue::SmallInt(32767)
-        );
-        assert_eq!(
-            parse("-32768", LogicalType::SmallInt),
-            BlockValue::SmallInt(-32768)
-        );
-        assert_eq!(
-            parse("2147483647", LogicalType::Integer),
-            BlockValue::Int32(2147483647)
-        );
-        assert_eq!(
-            parse("-2147483648", LogicalType::Integer),
-            BlockValue::Int32(-2147483648)
-        );
-        assert_eq!(
-            parse("9223372036854775807", LogicalType::BigInt),
-            BlockValue::Int(i64::MAX)
-        );
-        assert_eq!(
-            parse("-9223372036854775808", LogicalType::BigInt),
-            BlockValue::Int(i64::MIN)
-        );
-
-        assert_eq!(
-            parse("3.14159", LogicalType::Float),
-            BlockValue::Float(3.14159)
-        );
-        assert_eq!(
-            parse("-2.71828", LogicalType::Float),
-            BlockValue::Float(-2.71828)
-        );
-        assert_eq!(
-            parse("3.141592653589793", LogicalType::Double),
-            BlockValue::Double(3.141592653589793)
-        );
-        assert_eq!(
-            parse("-2.718281828459045", LogicalType::Double),
-            BlockValue::Double(-2.718281828459045)
-        );
-
-        assert_eq!(
-            parse("Hello, World!", LogicalType::Varchar),
-            BlockValue::Str("Hello, World!".to_string())
-        );
-        assert_eq!(
-            parse("", LogicalType::Varchar),
-            BlockValue::Str(String::new())
-        );
-
-        // JSON: the reference compares the parsed value with
-        // `Value::MakeJson(JsonManager::to_bson(nlohmann::json::parse(...)))`.
-        {
-            let text = "{\"key\": \"value\", \"number\": 42}";
-            let expected = ::common::json::parse(text).unwrap();
-            assert_eq!(
-                parse(text, LogicalType::Json),
-                BlockValue::Json(expected.clone())
-            );
-            let mut column = Column::new(LogicalType::Json).unwrap();
-            column.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-            column
-                .push_block_value(BlockValue::Json(expected.clone()))
-                .unwrap();
-            assert_eq!(
-                column.get_value_by_index(0),
-                Some(BlockValue::Json(expected.clone()))
-            );
-            assert_eq!(column.value_text(0), Some(expected.compact()));
-            assert_eq!(
-                column.get_value_by_index(1),
-                None,
-                "unwritten JSON row stays NULL"
-            );
-        }
-
-        let mut date = DateT::default();
-        date.from_string("2023-12-25").unwrap();
-        assert_eq!(
-            parse("2023-12-25", LogicalType::Date),
-            BlockValue::Date(date)
-        );
-
-        // `TimeType` keeps seconds since midnight.
-        assert_eq!(
-            parse("14:30:45", LogicalType::Time),
-            BlockValue::Time(TimeT::new(14 * 3600 + 30 * 60 + 45))
-        );
-
-        let mut datetime = DateT::default();
-        datetime.from_string("2023-12-25").unwrap();
-        let time = TimeT::new(14 * 3600 + 30 * 60 + 45);
-        assert_eq!(
-            parse("2023-12-25 14:30:45", LogicalType::DateTime),
-            BlockValue::DateTime(DateTimeT::new(datetime.value, time.value))
-        );
-        assert_eq!(
-            parse("2023-12-25 14:30:45", LogicalType::Timestamp),
-            BlockValue::Timestamp(TimestampT::new(datetime.value, time.value))
-        );
-
-        // The column decoder path stores the same parsed values.
-        let mut column = Column::new(LogicalType::Time).unwrap();
-        column.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        column.push_text(Some("14:30:45"));
-        assert_eq!(
-            column.push_block_value(BlockValue::Null),
-            Ok(()),
-            "NULL stays appendable"
-        );
-        assert_eq!(column.value_text(0).as_deref(), Some("52245"));
-        assert_eq!(column.value_text(1), None);
-    }
-
-    // ---------------------------------------------------------------------
-    // `src/unit_test/storage/column_vector/column_vector_row_ut.cpp`
-    // ---------------------------------------------------------------------
-
-    /// C++: `ColumnVectorRowTest.flat_row`.
-    #[test]
-    fn row_flat() {
-        assert_eq!(std::mem::size_of::<RowIdT>(), 8);
-        let mut v = ColumnVector::<RowIdT>::new();
-        v.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Flat).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Flat);
-        assert_eq!(
-            Column::RowId(ColumnVector::new()).logical_type(),
-            LogicalType::RowID
-        );
-        assert_eq!(v.null_count(), 0);
-
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            v.append_value(Some(RowIdT::new(i, i))).unwrap();
-            let vx = v.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, i);
-            assert_eq!(vx.segment_offset, i);
-            assert!(v.get_value_by_index(i as usize + 1).is_none());
-        }
-
-        // C++ `ShallowCopy` shares the buffer; the Rust port copies it.
-        let mut clone = ColumnVector::<RowIdT>::new();
-        clone.shallow_copy(&v);
-        assert_eq!(clone.size(), v.size());
-        assert_eq!(clone.capacity(), v.capacity());
-        assert_eq!(clone.vector_type(), v.vector_type());
-        assert_eq!(clone.null_count(), v.null_count());
-        assert_eq!(clone.values(), v.values());
-        assert_eq!(clone.validity(), v.validity());
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            let vx = v.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, i);
-            assert_eq!(vx.segment_offset, i);
-        }
-
-        v.reset();
-        assert_eq!(v.capacity(), 0);
-        assert_eq!(v.size(), 0);
-        assert_eq!(v.vector_type(), ColumnVectorType::Invalid);
-        assert!(v.values().is_empty());
-
-        // Second half: re-initialize and append through the pointer path
-        // (`AppendByPtr` == `push`/`append_value` for a flat vector).
-        v.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Flat).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Flat);
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            v.append_value(Some(RowIdT::new(i, i))).unwrap();
-            let vx = v.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, i);
-            assert_eq!(vx.segment_offset, i);
-            assert!(v.get_value_by_index(i as usize + 1).is_none());
-        }
-
-        // Constant tail: SetValueByIndex(0, ...) then Finalize(1) per row.
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            let mut c = ColumnVector::<RowIdT>::new();
-            c.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-            c.set_value(0, v.get_value_by_index(i as usize).cloned())
-                .unwrap();
-            c.finalize(1);
-            let vx = c.get_value_by_index(0).unwrap();
-            assert_eq!(vx.segment_id, i);
-            assert_eq!(vx.segment_offset, i);
-            c.reset();
-        }
-    }
-
-    /// C++: `ColumnVectorRowTest.contant_row`.
-    #[test]
-    fn row_constant() {
-        let mut v = ColumnVector::<RowIdT>::new();
-        v.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Constant).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.size(), 0);
-        assert_eq!(v.vector_type(), ColumnVectorType::Constant);
-        assert_eq!(v.null_count(), 0);
-
-        v.append_value(Some(RowIdT::new(0, 0))).unwrap();
-        assert_eq!(v.get_value_by_index(0), Some(&RowIdT::new(0, 0)));
-        assert!(v.get_value_by_index(1).is_none());
-
-        v.reset();
-        assert_eq!(v.capacity(), 0);
-        assert_eq!(v.size(), 0);
-        assert_eq!(v.vector_type(), ColumnVectorType::Invalid);
-
-        v.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Constant).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Constant);
-
-        v.append_value(Some(RowIdT::new(0, 0))).unwrap();
-        assert_eq!(v.get_value_by_index(0), Some(&RowIdT::new(0, 0)));
-        assert!(v.get_value_by_index(1).is_none());
-    }
-
-    /// C++: `ColumnVectorRowTest.row_column_vector_select`.
-    #[test]
-    fn row_column_vector_select() {
-        let mut v = ColumnVector::<RowIdT>::new();
-        v.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            v.append_value(Some(RowIdT::new(i, i))).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            let vx = v.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, i);
-            assert_eq!(vx.segment_offset, i);
-        }
-
-        let selection: Vec<usize> = (0..DEFAULT_VECTOR_SIZE / 2).map(|i| i * 2).collect();
-        let mut target = ColumnVector::<RowIdT>::new();
-        target.initialize_selection(&v, &selection);
-        assert_eq!(target.size(), DEFAULT_VECTOR_SIZE / 2);
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 / 2 {
-            let vx = target.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, 2 * i);
-            assert_eq!(vx.segment_offset, 2 * i);
-        }
-    }
-
-    /// C++: `ColumnVectorRowTest.row_column_slice_init`.
-    #[test]
-    fn row_column_slice_init() {
-        let mut v = ColumnVector::<RowIdT>::new();
-        v.initialize_flat();
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            v.append_value(Some(RowIdT::new(i, i))).unwrap();
-        }
-        for i in 0..DEFAULT_VECTOR_SIZE as u32 {
-            let vx = v.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, i);
-            assert_eq!(vx.segment_offset, i);
-        }
-
-        let start = DEFAULT_VECTOR_SIZE / 4;
-        let end = 3 * DEFAULT_VECTOR_SIZE / 4;
-        let count = end - start;
-        let mut target = ColumnVector::<RowIdT>::new();
-        target.initialize_slice(&v, start, end);
-        assert_eq!(target.size(), DEFAULT_VECTOR_SIZE / 2);
-        assert_eq!(count, DEFAULT_VECTOR_SIZE / 2);
-        // The reference test inspects the source vector here; the target is
-        // the vector under test, so assert both.
-        for i in 0..count as u32 {
-            let source = v.get_value_by_index(i as usize).unwrap();
-            assert_eq!(source.segment_id, i);
-            assert_eq!(source.segment_offset, i);
-            let vx = target.get_value_by_index(i as usize).unwrap();
-            assert_eq!(vx.segment_id, start as u32 + i);
-            assert_eq!(vx.segment_offset, start as u32 + i);
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // `src/unit_test/storage/column_vector/column_vector_varchar_ut.cpp`
-    //
-    // The reference distinguishes an inline (<= 16 byte) payload from an
-    // out-of-line one; a Rust `String` owns its bytes, so the four structural
-    // cases reduce to the same API assertions with the reference's payloads.
-    // ---------------------------------------------------------------------
-
-    /// The flat / select / slice / constant body shared by the three varchar
-    /// cases (`flat_inline_varchar` is covered by
-    /// `varchar_flat_constant_select_slice`; these use the longer payloads).
-    fn varchar_flat_suite(payload: impl Fn(i64) -> String) {
-        let mut v = ColumnVector::<String>::new();
-        v.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Flat).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Flat);
-        assert_eq!(
-            Column::Str(ColumnVector::new()).logical_type(),
-            LogicalType::Varchar
-        );
-        assert_eq!(v.null_count(), 0);
-
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            let s = payload(i);
-            v.append_value(Some(s.clone())).unwrap();
-            assert_eq!(v.get_value_by_index(i as usize), Some(&s));
-            assert!(v.get_value_by_index(i as usize + 1).is_none());
-        }
-
-        // C++ `ShallowCopy` shares the buffer; the Rust port copies it.
-        let mut clone = ColumnVector::<String>::new();
-        clone.shallow_copy(&v);
-        assert_eq!(clone.size(), v.size());
-        assert_eq!(clone.capacity(), v.capacity());
-        assert_eq!(clone.vector_type(), v.vector_type());
-        assert_eq!(clone.null_count(), v.null_count());
-        assert_eq!(clone.values(), v.values());
-        assert_eq!(clone.validity(), v.validity());
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            assert_eq!(v.get(i as usize), Some(&payload(i)));
-        }
-
-        v.reset();
-        assert_eq!(v.capacity(), 0);
-        assert_eq!(v.size(), 0);
-        assert_eq!(v.vector_type(), ColumnVectorType::Invalid);
-        assert!(v.values().is_empty());
-
-        // Second half: re-initialize, then append through
-        // `AppendByStringView` (the same `push` path).
-        v.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Flat).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Flat);
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            let s = payload(i);
-            v.append_value(Some(s.clone())).unwrap();
-            assert_eq!(v.get_value_by_index(i as usize), Some(&s));
-            assert!(v.get_value_by_index(i as usize + 1).is_none());
-        }
-
-        // Constant tail: SetValueByIndex(0, ...) then Finalize(1) per row.
-        for i in 0..DEFAULT_VECTOR_SIZE as i64 {
-            let s = payload(i);
-            let mut c = ColumnVector::<String>::new();
-            c.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-            c.set_value(0, v.get_value_by_index(i as usize).cloned())
-                .unwrap();
-            c.finalize(1);
-            assert_eq!(c.get_value_by_index(0), Some(&s));
-            c.reset();
-        }
-    }
-
-    /// C++: `ColumnVectorVarcharTest.flat_not_inline_varchar`.
-    #[test]
-    fn varchar_flat_not_inline() {
-        varchar_flat_suite(|i| format!("hellohellohello{i}"));
-    }
-
-    /// C++: `ColumnVectorVarcharTest.flat_mixed_inline_varchar`.
-    #[test]
-    fn varchar_flat_mixed_inline() {
-        varchar_flat_suite(|i| format!("Professional{i}"));
-    }
-
-    /// C++: `ColumnVectorVarcharTest.constant_not_inline_varchar`.
-    #[test]
-    fn varchar_constant_not_inline() {
-        let payload = |i: i64| format!("hellohellohello{i}");
-        let mut v = ColumnVector::<String>::new();
-        v.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Constant).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Constant);
-        assert_eq!(v.null_count(), 0);
-
-        let s = payload(0);
-        v.append_value(Some(s.clone())).unwrap();
-        assert!(v.append_value(Some(s.clone())).is_err());
-        assert_eq!(v.get_value_by_index(0), Some(&s));
-        assert!(v.get_value_by_index(1).is_none());
-        assert_eq!(v.get_value_by_index(0), Some(&s));
-
-        v.reset();
-        assert_eq!(v.capacity(), 0);
-        assert_eq!(v.size(), 0);
-        assert_eq!(v.vector_type(), ColumnVectorType::Invalid);
-
-        v.initialize(ColumnVectorType::Constant, DEFAULT_VECTOR_SIZE);
-        assert!(v.set_vector_type(ColumnVectorType::Constant).is_err());
-        assert_eq!(v.capacity(), DEFAULT_VECTOR_SIZE);
-        assert_eq!(v.size(), 0);
-        assert!(v.get_value_by_index(0).is_none());
-        assert_eq!(v.vector_type(), ColumnVectorType::Constant);
-
-        let s = payload(0);
-        v.append_value(Some(s.clone())).unwrap();
-        assert!(v.append_value(Some(s.clone())).is_err());
-        assert_eq!(v.get_value_by_index(0), Some(&s));
-        assert!(v.get_value_by_index(1).is_none());
-    }
-
-    // ---------------------------------------------------------------------
-    // `src/unit_test/storage/column_vector/column_vector_ut.cpp`
-    // ---------------------------------------------------------------------
-
-    /// C++: `ColumnVectorTest.ReadWrite` — every supported flat column
-    /// serializes to exactly `GetSizeInBytes()` bytes and reads back equal.
-    #[test]
-    fn column_vector_read_write_roundtrips() {
-        let vector_size = DEFAULT_VECTOR_SIZE / 3;
-        let mut columns: Vec<Column> = Vec::new();
-
-        let mut boolean = Column::new(LogicalType::Boolean).unwrap();
-        boolean.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            boolean
-                .push_block_value(BlockValue::Bool(i % 2 == 0))
-                .unwrap();
-        }
-        columns.push(boolean);
-
-        let mut tinyint = Column::new(LogicalType::TinyInt).unwrap();
-        tinyint.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            tinyint
-                .push_block_value(BlockValue::TinyInt(i as i8))
-                .unwrap();
-        }
-        columns.push(tinyint);
-
-        let mut smallint = Column::new(LogicalType::SmallInt).unwrap();
-        smallint.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            smallint
-                .push_block_value(BlockValue::SmallInt(i as i16))
-                .unwrap();
-        }
-        columns.push(smallint);
-
-        let mut integer = Column::new(LogicalType::Integer).unwrap();
-        integer.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            integer
-                .push_block_value(BlockValue::Int32(i as i32))
-                .unwrap();
-        }
-        columns.push(integer);
-
-        let mut bigint = Column::new(LogicalType::BigInt).unwrap();
-        bigint.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            bigint.push_block_value(BlockValue::Int(i as i64)).unwrap();
-        }
-        columns.push(bigint);
-
-        let mut float = Column::new(LogicalType::Float).unwrap();
-        float.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            float
-                .push_block_value(BlockValue::Float(i as f32 + 0.5))
-                .unwrap();
-        }
-        columns.push(float);
-
-        let mut double = Column::new(LogicalType::Double).unwrap();
-        double.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            double
-                .push_block_value(BlockValue::Double(i as f64 + 0.5))
-                .unwrap();
-        }
-        columns.push(double);
-
-        let mut varchar = Column::new(LogicalType::Varchar).unwrap();
-        varchar.initialize(ColumnVectorType::Flat, DEFAULT_VECTOR_SIZE);
-        for i in 0..vector_size {
-            let ch = (b'a' + (i % 26) as u8) as char;
-            varchar
-                .push_block_value(BlockValue::Str(ch.to_string().repeat(i)))
-                .unwrap();
-        }
-        columns.push(varchar);
-
-        for column in &columns {
-            let expected = column.get_size_in_bytes().unwrap();
-            let mut buf = Vec::with_capacity(expected);
-            column.write_adv(&mut buf).unwrap();
-            assert_eq!(buf.len(), expected);
-
-            let (read, consumed) = Column::read_adv(&buf).unwrap();
-            assert_eq!(consumed, expected);
-            assert_eq!(&read, column);
-        }
-    }
-}
+#[path = "data_block_reference_suite_ut.rs"]
+mod reference_suite;

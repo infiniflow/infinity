@@ -48,9 +48,10 @@ pub enum FieldType {
 
 impl FieldType {
     pub fn width(self) -> usize {
-        match self {
-            FieldType::U32 => 4,
-            FieldType::U16 => 2,
+        if self == FieldType::U32 {
+            4
+        } else {
+            2
         }
     }
 }
@@ -144,9 +145,10 @@ impl Row {
     }
 
     fn write_u16(&mut self, at: usize, value: u16) {
-        match &mut self.slots {
-            RowData::U16(v) => v[at] = value,
-            RowData::U32(_) => panic!("push_back_u16 on a u32 row"),
+        if let RowData::U16(v) = &mut self.slots {
+            v[at] = value;
+        } else {
+            panic!("push_back_u16 on a u32 row");
         }
     }
 }
@@ -154,6 +156,14 @@ impl Row {
 /// Compact column-major posting storage (`PostingBuffer`,
 /// `posting_buffer.cppm:17-79`): `rows` rows of `capacity` slots, where each row
 /// holds values of its own width. Growth is `0 -> 2 -> 16 -> 128`.
+fn delta_base(prev: u32) -> u32 {
+    if prev == u32::MAX {
+        0
+    } else {
+        prev
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PostingBuffer {
     pub(crate) rows: Vec<Row>,
@@ -267,16 +277,16 @@ impl PostingBuffer {
 
     pub fn row_u32(&self, row: usize) -> &[u32] {
         match &self.rows[row].slots {
-            RowData::U32(v) => &v[..usize::from(self.size)],
+            RowData::U32(v) => v.get(..usize::from(self.size)).expect("row fits capacity"),
             RowData::U16(_) => panic!("row_u32 on a u16 row"),
         }
     }
 
     pub fn row_u16(&self, row: usize) -> &[u16] {
-        match &self.rows[row].slots {
-            RowData::U16(v) => &v[..usize::from(self.size)],
-            RowData::U32(_) => panic!("row_u16 on a u32 row"),
-        }
+        let RowData::U16(v) = &self.rows[row].slots else {
+            panic!("row_u16 on a u32 row");
+        };
+        v.get(..usize::from(self.size)).expect("row fits capacity")
     }
 
     pub fn get_size_in_bytes(&self) -> usize {
@@ -598,8 +608,11 @@ impl ReaderState {
         }
     }
 
-    /// `PostingByteSliceReader::Decode<u32>`: `None` is the C++ `false`.
-    pub fn decode_u32(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u32>> {
+    fn decode_preamble(
+        &mut self,
+        slice: &PostingByteSlice,
+        count: usize,
+    ) -> Option<(usize, PostingField)> {
         if count == 0 {
             return None;
         }
@@ -607,15 +620,30 @@ impl ReaderState {
         if self.tell >= flush_len && !self.is_valid_posting_buffer(slice) {
             return None;
         }
-        let field = *slice.fields.get(self.location_cursor);
+        Some((flush_len, *slice.fields.get(self.location_cursor)))
+    }
+
+    fn buffered_values<T>(
+        &mut self,
+        slice: &PostingByteSlice,
+        count: usize,
+        location: usize,
+        read: impl FnOnce(usize) -> Vec<T>,
+    ) -> Option<Vec<T>> {
+        if slice.buffer_size() > count {
+            return None;
+        }
+        self.posting_buffer_cursor += 1;
+        Some(read(location))
+    }
+
+    /// `PostingByteSliceReader::Decode<u32>`: `None` is the C++ `false`.
+    pub fn decode_u32(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u32>> {
+        let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
-            let buffer_size = slice.buffer_size();
-            if buffer_size > count {
-                return None;
-            }
-            let values = slice.buffer.row_u32(field.location).to_vec();
-            self.posting_buffer_cursor += 1;
-            values
+            self.buffered_values(slice, count, field.location, |location| {
+                slice.buffer.row_u32(location).to_vec()
+            })?
         } else {
             if field.ty != FieldType::U32 {
                 panic!("decode_u32 on a u16 row");
@@ -637,23 +665,11 @@ impl ReaderState {
     }
 
     /// `PostingByteSliceReader::Decode<u16>`: `None` is the C++ `false`.
-    pub fn decode_u16(&mut self, slice: &PostingByteSlice, count: usize) -> Option<Vec<u16>> {
-        if count == 0 {
-            return None;
-        }
-        let flush_len = slice.flush_info.get_flush_length() as usize;
-        if self.tell >= flush_len && !self.is_valid_posting_buffer(slice) {
-            return None;
-        }
-        let field = *slice.fields.get(self.location_cursor);
+    pub fn decode_u16(&mut self, count: usize, slice: &PostingByteSlice) -> Option<Vec<u16>> {
+        let (flush_len, field) = self.decode_preamble(slice, count)?;
         let values = if self.tell >= flush_len {
-            let buffer_size = slice.buffer_size();
-            if buffer_size > count {
-                return None;
-            }
-            let values = slice.buffer.row_u16(field.location).to_vec();
-            self.posting_buffer_cursor += 1;
-            values
+            let read = |location: usize| slice.buffer.row_u16(location).to_vec();
+            self.buffered_values(slice, count, field.location, read)?
         } else {
             if field.ty != FieldType::U16 {
                 panic!("decode_u16 on a u32 row");
@@ -770,6 +786,13 @@ impl SkipListWriter {
         }
     }
 
+    fn assert_increasing(prev: u32, value: u32, label: &str, prev_label: &str) {
+        assert!(
+            prev == u32::MAX || value > prev,
+            "AddItem failed, {label}: {value}, {prev_label}: {prev}"
+        );
+    }
+
     /// `AddItem(u32 delta_value1)`.
     pub fn add_item_1(&mut self, value_delta: u32) {
         if self.last_value1 == u32::MAX {
@@ -782,16 +805,8 @@ impl SkipListWriter {
 
     /// `AddItem(u32 key, u32 value1)`: the key is delta-coded, the value is not.
     pub fn add_item_2(&mut self, key: u32, value1: u32) {
-        assert!(
-            self.last_key == u32::MAX || key > self.last_key,
-            "AddItem failed, key: {key}, last_key: {}",
-            self.last_key
-        );
-        let last_key = if self.last_key == u32::MAX {
-            0
-        } else {
-            self.last_key
-        };
+        Self::assert_increasing(self.last_key, key, "key", "last_key");
+        let last_key = delta_base(self.last_key);
         self.slice.push_back_u32(0, key - last_key);
         self.slice.push_back_u32(1, value1);
         self.last_key = key;
@@ -800,32 +815,28 @@ impl SkipListWriter {
 
     /// `AddItem(u32 key, u32 value1, u32 value2)`: both counters delta-coded.
     pub fn add_item_3(&mut self, key: u32, value1: u32, value2: u32) {
-        assert!(
-            self.last_key == u32::MAX || key > self.last_key,
-            "AddItem failed, key: {key}, last_key: {}",
-            self.last_key
-        );
-        assert!(
-            self.last_value1 == u32::MAX || value1 > self.last_value1,
-            "AddItem failed, value1: {value1}, last_value1: {}",
-            self.last_value1
-        );
-        let last_key = if self.last_key == u32::MAX {
-            0
-        } else {
-            self.last_key
-        };
-        let last_value1 = if self.last_value1 == u32::MAX {
-            0
-        } else {
-            self.last_value1
-        };
+        self.assert_item_pair(key, value1, "key", "last_key", "value1", "last_value1");
+        let last_key = delta_base(self.last_key);
+        let last_value1 = delta_base(self.last_value1);
         self.slice.push_back_u32(0, key - last_key);
         self.slice.push_back_u32(1, value1 - last_value1);
         self.slice.push_back_u32(2, value2);
         self.last_key = key;
         self.last_value1 = value1;
         self.after_add();
+    }
+
+    fn assert_item_pair(
+        &self,
+        key: u32,
+        value1: u32,
+        key_label: &str,
+        key_prev_label: &str,
+        value_label: &str,
+        value_prev_label: &str,
+    ) {
+        Self::assert_increasing(self.last_key, key, key_label, key_prev_label);
+        Self::assert_increasing(self.last_value1, value1, value_label, value_prev_label);
     }
 
     /// `AddItem(doc_id, total_tf, block_max_tf, block_max_percentage,
@@ -838,26 +849,16 @@ impl SkipListWriter {
         block_max_percentage: u16,
         item_size: u32,
     ) {
-        assert!(
-            self.last_key == u32::MAX || doc_id > self.last_key,
-            "AddItem failed, last_doc_id: {doc_id}, last_key: {}",
-            self.last_key
+        self.assert_item_pair(
+            doc_id,
+            total_tf,
+            "last_doc_id",
+            "last_key",
+            "total_tf",
+            "last_value1",
         );
-        assert!(
-            self.last_value1 == u32::MAX || total_tf > self.last_value1,
-            "AddItem failed, total_tf: {total_tf}, last_value1: {}",
-            self.last_value1
-        );
-        let last_key = if self.last_key == u32::MAX {
-            0
-        } else {
-            self.last_key
-        };
-        let last_value1 = if self.last_value1 == u32::MAX {
-            0
-        } else {
-            self.last_value1
-        };
+        let last_key = delta_base(self.last_key);
+        let last_value1 = delta_base(self.last_value1);
         self.slice.push_back_u32(0, doc_id - last_key);
         self.slice.push_back_u32(1, total_tf - last_value1);
         self.slice.push_back_u32(2, block_max_tf);
@@ -911,6 +912,63 @@ struct Loaded {
     pub(crate) block_max_tf: Vec<u32>,
     pub(crate) block_max_pct: Vec<u16>,
     pub(crate) offsets: Vec<u32>,
+}
+
+fn load_buffer_from_bytes(
+    data: &[u8],
+    pos: &mut usize,
+    end: usize,
+    has_tf: bool,
+    has_block_max: bool,
+) -> Option<Loaded> {
+    if *pos >= end {
+        return None;
+    }
+    let docs = read_u32_field(data, pos)?;
+    let mut out = Loaded {
+        docs,
+        ..Loaded::default()
+    };
+    if has_tf {
+        out.ttf = read_u32_field(data, pos)?;
+    }
+    if has_block_max {
+        out.block_max_tf = read_u32_field(data, pos)?;
+        out.block_max_pct = read_u16_field(data, pos, SKIP_LIST_BUFFER_SIZE)?;
+    }
+    out.offsets = read_u32_field(data, pos)?;
+    Some(out)
+}
+
+fn load_buffer_from_posting(
+    slice: &mut PostingByteSlice,
+    state: &mut ReaderState,
+    has_tf: bool,
+    has_block_max: bool,
+) -> Option<Loaded> {
+    let flush_count = slice.total_count();
+    let decode_count = if slice.is_posting_buffer_valid() {
+        SKIP_LIST_BUFFER_SIZE
+    } else {
+        flush_count
+    };
+    if decode_count == 0 {
+        return None;
+    }
+    let docs = state.decode_u32(slice, decode_count)?;
+    let mut out = Loaded {
+        docs,
+        ..Loaded::default()
+    };
+    if has_tf {
+        out.ttf = state.decode_u32(slice, decode_count)?;
+    }
+    if has_block_max {
+        out.block_max_tf = state.decode_u32(slice, decode_count)?;
+        out.block_max_pct = state.decode_u16(decode_count, slice)?;
+    }
+    out.offsets = state.decode_u32(slice, decode_count)?;
+    Some(out)
 }
 
 /// `SkipListReader` (`skiplist_reader.cppm:21-99`,
@@ -1028,76 +1086,18 @@ impl SkipListReader {
         let loaded = match &mut self.source {
             Source::None => return false,
             Source::Bytes { data, pos, end } => {
-                if *pos >= *end {
-                    return false;
+                let loaded = load_buffer_from_bytes(data, pos, *end, has_tf, has_block_max);
+                match loaded {
+                    Some(loaded) => loaded,
+                    None => return false,
                 }
-                let Some(docs) = read_u32_field(data, pos) else {
-                    return false;
-                };
-                let mut out = Loaded {
-                    docs,
-                    ..Loaded::default()
-                };
-                if has_tf {
-                    let Some(ttf) = read_u32_field(data, pos) else {
-                        return false;
-                    };
-                    out.ttf = ttf;
-                }
-                if has_block_max {
-                    let Some(bm) = read_u32_field(data, pos) else {
-                        return false;
-                    };
-                    let Some(pct) = read_u16_field(data, pos, SKIP_LIST_BUFFER_SIZE) else {
-                        return false;
-                    };
-                    out.block_max_tf = bm;
-                    out.block_max_pct = pct;
-                }
-                let Some(offsets) = read_u32_field(data, pos) else {
-                    return false;
-                };
-                out.offsets = offsets;
-                out
             }
             Source::Posting { slice, state } => {
-                let flush_count = slice.total_count();
-                let decode_count = if slice.is_posting_buffer_valid() {
-                    SKIP_LIST_BUFFER_SIZE
-                } else {
-                    flush_count
-                };
-                if decode_count == 0 {
-                    return false;
+                let loaded = load_buffer_from_posting(slice, state, has_tf, has_block_max);
+                match loaded {
+                    Some(loaded) => loaded,
+                    None => return false,
                 }
-                let Some(docs) = state.decode_u32(slice, decode_count) else {
-                    return false;
-                };
-                let mut out = Loaded {
-                    docs,
-                    ..Loaded::default()
-                };
-                if has_tf {
-                    let Some(ttf) = state.decode_u32(slice, decode_count) else {
-                        return false;
-                    };
-                    out.ttf = ttf;
-                }
-                if has_block_max {
-                    let Some(bm) = state.decode_u32(slice, decode_count) else {
-                        return false;
-                    };
-                    let Some(pct) = state.decode_u16(slice, decode_count) else {
-                        return false;
-                    };
-                    out.block_max_tf = bm;
-                    out.block_max_pct = pct;
-                }
-                let Some(offsets) = state.decode_u32(slice, decode_count) else {
-                    return false;
-                };
-                out.offsets = offsets;
-                out
             }
         };
         let doc_num = loaded.docs.len();
@@ -1199,20 +1199,24 @@ impl SkipListReader {
         None
     }
 
-    pub fn get_last_value_in_buffer(&self) -> u32 {
-        let mut last = self.current_offset;
-        for value in &self.offset_buffer[self.current_cursor..self.num_in_buffer] {
+    fn extend_last(base: u32, values: &[u32]) -> u32 {
+        let mut last = base;
+        for value in values {
             last = last.wrapping_add(*value);
         }
         last
     }
 
+    pub fn get_last_value_in_buffer(&self) -> u32 {
+        Self::extend_last(
+            self.current_offset,
+            &self.offset_buffer[self.current_cursor..self.num_in_buffer],
+        )
+    }
+
     pub fn get_last_key_in_buffer(&self) -> u32 {
-        let mut last = self.current_doc_id;
-        for value in &self.doc_id_buffer[self.current_cursor..self.num_in_buffer] {
-            last = last.wrapping_add(*value);
-        }
-        last
+        let slice = &self.doc_id_buffer[self.current_cursor..self.num_in_buffer];
+        Self::extend_last(self.current_doc_id, slice)
     }
 
     pub fn get_skipped_item_count(&self) -> i32 {
@@ -1236,675 +1240,10 @@ impl SkipListReader {
     }
 
     pub fn get_block_max_info(&self) -> (u32, u16) {
-        (
-            self.current_block_max_tf,
-            self.current_block_max_tf_percentage,
-        )
+        self.block_max_info()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn new(seed: u64) -> Self {
-            Self(seed)
-        }
-
-        fn next(&mut self) -> u32 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (self.0 >> 33) as u32
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // PostingBufferTest (posting_buffer_ut.cpp)
-    // -----------------------------------------------------------------------
-
-    fn check_posting_buffer(
-        values: &[u32],
-        row_num: usize,
-        col_num: usize,
-        existing: Option<&mut PostingBuffer>,
-        expected_capacity: Option<u8>,
-    ) {
-        let mut owned;
-        let buffer = match existing {
-            Some(buffer) => buffer,
-            None => {
-                owned = PostingBuffer::new();
-                owned.init(&u32_fields(row_num));
-                &mut owned
-            }
-        };
-        assert_eq!(expected_capacity.unwrap_or(0), buffer.capacity());
-        assert_eq!(0, buffer.size());
-        assert_eq!(row_num, buffer.row_count());
-        for c in 0..col_num {
-            for r in 0..row_num {
-                assert!(buffer.push_back_u32(r, values[c + r * col_num]));
-            }
-            buffer.end_push_back();
-            assert_eq!((c + 1) as u8, buffer.size());
-            let want = expected_capacity.unwrap_or_else(|| PostingBuffer::allocate_plan(c as u8));
-            assert_eq!(want, buffer.capacity());
-        }
-        assert_eq!(row_num, buffer.row_count());
-        assert_eq!(col_num as u8, buffer.size());
-        for r in 0..row_num {
-            let row = buffer.row_u32(r);
-            for c in 0..col_num {
-                assert_eq!(values[c + r * col_num], row[c]);
-            }
-        }
-    }
-
-    #[test]
-    fn posting_buffer_test1() {
-        let mut buffer = PostingBuffer::new();
-        buffer.init(&u32_fields(1));
-        assert_eq!(0, buffer.capacity());
-        assert_eq!(0, buffer.size());
-        assert!(buffer.push_back_u32(0, 100));
-        buffer.end_push_back();
-        assert_eq!(2, buffer.capacity());
-        assert_eq!(1, buffer.size());
-    }
-
-    #[test]
-    fn posting_buffer_test2() {
-        let values = [100, 101, 102, 200, 201, 202];
-        check_posting_buffer(&values, 2, 3, None, None);
-    }
-
-    #[test]
-    fn posting_buffer_test3() {
-        let mut rng = Rng::new(7);
-        let mut values = [0u32; 128 * 8];
-        for c in 0..128 {
-            for r in 0..8 {
-                values[c + r * 128] = rng.next();
-            }
-        }
-        let mut buffer = PostingBuffer::new();
-        buffer.init(&u32_fields(8));
-        check_posting_buffer(&values, 8, 128, Some(&mut buffer), None);
-        buffer.clear();
-        check_posting_buffer(&values, 8, 128, Some(&mut buffer), Some(128));
-    }
-
-    #[test]
-    fn posting_buffer_test4() {
-        {
-            let mut buffer = PostingBuffer::new();
-            buffer.init(&u32_fields(2));
-            assert!(buffer.push_back_u32(0, 100));
-            buffer.end_push_back();
-            assert!(buffer.push_back_u32(0, 200));
-        }
-        {
-            let mut buffer = PostingBuffer::new();
-            buffer.init(&u32_fields(1));
-            for col in 0..128u32 {
-                assert!(buffer.push_back_u32(0, col));
-                buffer.end_push_back();
-            }
-            assert!(!buffer.push_back_u32(0, 128));
-        }
-    }
-
-    #[test]
-    fn posting_buffer_test5() {
-        let mut buffer = PostingBuffer::new();
-        buffer.init(&u32_fields(2));
-        assert!(buffer.push_back_u32(0, 100));
-        assert_eq!(0, buffer.size());
-        assert!(buffer.push_back_u32(1, 200));
-        buffer.end_push_back();
-        assert_eq!(1, buffer.size());
-    }
-
-    #[test]
-    fn posting_buffer_test6() {
-        let mut buffer = PostingBuffer::new();
-        buffer.init(&u32_fields(3));
-        assert_eq!(0, buffer.capacity());
-        assert_eq!(0, buffer.size());
-        assert!(buffer.push_back_u32(2, 100));
-        assert_eq!(2, buffer.capacity());
-        assert_eq!(0, buffer.size());
-        assert!(buffer.push_back_u32(0, 100));
-        assert_eq!(2, buffer.capacity());
-        assert_eq!(0, buffer.size());
-        assert!(buffer.push_back_u32(1, 100));
-        buffer.end_push_back();
-        assert_eq!(2, buffer.capacity());
-        assert_eq!(1, buffer.size());
-    }
-
-    #[test]
-    fn posting_buffer_test7() {
-        let mut buffer = PostingBuffer::new();
-        buffer.init(&u32_fields(1));
-        buffer.push_back_u32(0, 100);
-        buffer.end_push_back();
-        assert_eq!(1, buffer.size());
-        assert_eq!(2, buffer.capacity());
-        buffer.clear();
-        assert_eq!(0, buffer.size());
-        assert_eq!(2, buffer.capacity());
-    }
-
-    #[test]
-    fn posting_buffer_test8() {
-        let mut fields = PostingFields::new();
-        for (i, ty) in [
-            FieldType::U32,
-            FieldType::U32,
-            FieldType::U16,
-            FieldType::U16,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            fields.add(PostingField {
-                location: i,
-                offset: i * 2,
-                ty,
-            });
-        }
-        let mut buffer = PostingBuffer::new();
-        buffer.init(&fields);
-        assert_eq!(0, buffer.capacity());
-        assert_eq!(0, buffer.size());
-        for i in 0..128u32 {
-            assert!(buffer.push_back_u32(0, i));
-            assert!(buffer.push_back_u32(1, i));
-            assert!(buffer.push_back_u16(2, i as u16));
-            assert!(buffer.push_back_u16(3, i as u16));
-            buffer.end_push_back();
-        }
-        assert_eq!(128, buffer.capacity());
-        assert_eq!(128, buffer.size());
-        for i in 0..128usize {
-            assert_eq!(i as u32, buffer.row_u32(0)[i]);
-            assert_eq!(i as u32, buffer.row_u32(1)[i]);
-            assert_eq!(i as u16, buffer.row_u16(2)[i]);
-            assert_eq!(i as u16, buffer.row_u16(3)[i]);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // PostingByteSliceTest (posting_byte_slice_ut.cpp)
-    // -----------------------------------------------------------------------
-
-    /// `NO_TERM_FREQUENCY`: doc id (`u32`) and doc payload (`u16`).
-    fn doc_payload_fields() -> PostingFields {
-        let mut fields = PostingFields::new();
-        fields.add(PostingField {
-            location: 0,
-            offset: 0,
-            ty: FieldType::U32,
-        });
-        fields.add(PostingField {
-            location: 1,
-            offset: 4,
-            ty: FieldType::U16,
-        });
-        fields
-    }
-
-    #[test]
-    fn posting_byte_slice_test1() {
-        let mut slice = PostingByteSlice::new();
-        slice.init(&doc_payload_fields());
-        slice.push_back_u32(0, 1);
-        slice.push_back_u16(1, 2);
-        slice.end_push_back();
-        assert!(slice.flush_info.is_valid_posting_buffer());
-        slice.push_back_u32(0, 2);
-        slice.push_back_u16(1, 3);
-        slice.end_push_back();
-
-        let mut reader = ReaderState::default();
-        reader.open();
-        assert_eq!(
-            reader.decode_u32(&slice, MAX_DOC_PER_RECORD),
-            Some(vec![1, 2])
-        );
-        assert_eq!(
-            reader.decode_u16(&slice, MAX_DOC_PER_RECORD),
-            Some(vec![2, 3])
-        );
-    }
-
-    #[test]
-    fn posting_byte_slice_test2() {
-        let mut slice = PostingByteSlice::new();
-        slice.init(&doc_payload_fields());
-        slice.push_back_u32(0, 1);
-        slice.push_back_u16(1, 2);
-        slice.end_push_back();
-        slice.flush();
-        assert!(!slice.flush_info.is_valid_posting_buffer());
-        assert_eq!(1, slice.flush_info.get_flush_count());
-        assert_eq!(0, slice.buffer_size());
-        assert_eq!(0, slice.flush());
-    }
-
-    #[test]
-    fn posting_byte_slice_test3() {
-        let mut slice = PostingByteSlice::new();
-        slice.init(&doc_payload_fields());
-        let decode_len = 5;
-        let count = 11;
-        for i in 0..count {
-            slice.push_back_u32(0, i);
-            slice.push_back_u16(1, (i * 2) as u16);
-            slice.end_push_back();
-            if slice.need_flush(decode_len) {
-                slice.flush();
-            }
-        }
-        let snapshot = slice.snapshot();
-        assert_eq!(snapshot.total_count(), slice.total_count());
-        assert!(Arc::ptr_eq(&snapshot.bytes, &slice.bytes));
-
-        let mut reader = ReaderState::default();
-        reader.open();
-        let mut buffer = Vec::new();
-        let mut payload = Vec::new();
-        for _ in 0..3 {
-            buffer.extend(reader.decode_u32(&slice, decode_len).unwrap());
-            payload.extend(reader.decode_u16(&slice, decode_len).unwrap());
-        }
-        for i in 0..count {
-            assert_eq!(i, buffer[i as usize]);
-            assert_eq!(i * 2, u32::from(payload[i as usize]));
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // PostingByteSliceReaderTest (posting_byte_slice_reader_ut.cpp)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn posting_byte_slice_reader_test1() {
-        let fields = u32_fields(1);
-
-        // empty posting buffer
-        {
-            let mut slice = PostingByteSlice::new();
-            slice.init(&fields);
-            let mut reader = ReaderState::default();
-            reader.open();
-            assert!(reader.decode_u32(&slice, MAX_DOC_PER_RECORD).is_none());
-        }
-        // only has short buffer
-        {
-            let mut slice = PostingByteSlice::new();
-            slice.init(&fields);
-            slice.push_back_u32(0, 1);
-            slice.end_push_back();
-            let mut reader = ReaderState::default();
-            reader.open();
-            assert!(reader.decode_u32(&slice, 0).is_none());
-        }
-        // only has flushed byte slice
-        {
-            let mut slice = PostingByteSlice::new();
-            slice.init(&fields);
-            slice.push_back_u32(0, 1);
-            slice.end_push_back();
-            slice.flush();
-            let mut reader = ReaderState::default();
-            reader.open();
-            assert!(reader.decode_u32(&slice, 0).is_none());
-        }
-        // has both
-        {
-            let mut slice = PostingByteSlice::new();
-            slice.init(&fields);
-            slice.push_back_u32(0, 1);
-            slice.end_push_back();
-            slice.flush();
-            slice.push_back_u32(0, 1);
-            slice.end_push_back();
-            let mut reader = ReaderState::default();
-            reader.open();
-            assert!(reader.decode_u32(&slice, 0).is_none());
-        }
-    }
-
-    fn create_reader(doc_count: u32, flush_count: usize) -> (PostingByteSlice, ReaderState) {
-        let mut slice = PostingByteSlice::new();
-        slice.init(&doc_payload_fields());
-        for i in 0..doc_count {
-            slice.push_back_u32(0, i);
-            slice.push_back_u16(1, (i * 2) as u16);
-            slice.end_push_back();
-            if slice.need_flush(flush_count) {
-                slice.flush();
-            }
-        }
-        let mut reader = ReaderState::default();
-        reader.open();
-        (slice, reader)
-    }
-
-    #[test]
-    fn posting_byte_slice_reader_test2() {
-        let flush_size = 5usize;
-        let (slice, mut reader) = create_reader(33, flush_size);
-
-        for block in 0..6usize {
-            let doc = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
-            assert_eq!(flush_size, doc.len());
-            assert_eq!((block * flush_size + 4) as u32, doc[4]);
-            let payload = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
-            assert_eq!(flush_size, payload.len());
-            assert_eq!(((block * flush_size + 4) * 2) as u16, payload[4]);
-        }
-        let doc = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
-        assert_eq!(3, doc.len());
-        assert_eq!(32, doc[2]);
-        let payload = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
-        assert_eq!(3, payload.len());
-        assert_eq!(64, payload[2]);
-    }
-
-    fn check_decode(doc_count: usize, flush_count: usize) {
-        let (slice, mut reader) = create_reader(doc_count as u32, flush_count);
-        let doc_id: Vec<u32> = (0..doc_count as u32).collect();
-        let payload: Vec<u16> = (0..doc_count).map(|i| (i * 2) as u16).collect();
-        let mut doc_buffer = Vec::with_capacity(doc_count * 2);
-        let mut payload_buffer = Vec::with_capacity(doc_count * 2);
-
-        let mut i = 0;
-        while i < doc_count / flush_count {
-            let docs = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
-            assert_eq!(docs.len(), flush_count);
-            doc_buffer.extend(docs);
-            let payloads = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
-            assert_eq!(payloads.len(), flush_count);
-            payload_buffer.extend(payloads);
-            i += 1;
-        }
-        if !doc_count.is_multiple_of(flush_count) {
-            let docs = reader.decode_u32(&slice, MAX_DOC_PER_RECORD).unwrap();
-            assert_eq!(docs.len(), doc_count % flush_count);
-            doc_buffer.extend(docs);
-            let payloads = reader.decode_u16(&slice, MAX_DOC_PER_RECORD).unwrap();
-            assert_eq!(payloads.len(), doc_count % flush_count);
-            payload_buffer.extend(payloads);
-        }
-        assert!(reader.decode_u32(&slice, MAX_DOC_PER_RECORD).is_none());
-        assert!(reader.decode_u16(&slice, MAX_DOC_PER_RECORD).is_none());
-
-        assert_eq!(doc_buffer, doc_id);
-        assert_eq!(payload_buffer, payload);
-    }
-
-    #[test]
-    fn posting_byte_slice_reader_test3() {
-        check_decode(10, 5);
-        check_decode(513, 128);
-    }
-
-    // -----------------------------------------------------------------------
-    // SkipListWriterTest (skiplist_writer_ut.cpp)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn skiplist_writer_test1() {
-        let format = SkipListFormat {
-            fields: u32_fields(1),
-            has_tf_list: false,
-            has_block_max: false,
-        };
-        let mut writer = SkipListWriter::new();
-        writer.init(&format);
-        let delta = 10u32;
-        let mut expected = Vec::new();
-        let mut now = 0u32;
-        for _ in 0..SKIP_LIST_BUFFER_SIZE + 2 {
-            writer.add_item_1(delta);
-            now += delta;
-            expected.push(now);
-        }
-        assert!(!writer.bytes().is_empty());
-
-        let mut reader = ReaderState::default();
-        reader.open();
-        let first = reader
-            .decode_u32(writer.slice(), SKIP_LIST_BUFFER_SIZE)
-            .unwrap();
-        let mut buffer = first;
-        buffer.extend(reader.decode_u32(writer.slice(), 2).unwrap());
-        assert_eq!(buffer, expected);
-    }
-
-    #[test]
-    fn skiplist_writer_test2() {
-        let format = SkipListFormat {
-            fields: u32_fields(2),
-            has_tf_list: false,
-            has_block_max: false,
-        };
-        let mut writer = SkipListWriter::new();
-        writer.init(&format);
-        let delta = 10u32;
-
-        let mut expected_keys = Vec::new();
-        let mut expected_values = Vec::new();
-        let mut now_key = 0u32;
-        let mut now_value = 0u32;
-        writer.add_item_2(now_key, now_value);
-        expected_keys.push(now_key);
-        expected_values.push(now_value);
-        for _ in 0..SKIP_LIST_BUFFER_SIZE + 2 {
-            now_key += delta;
-            now_value += delta - 1;
-            writer.add_item_2(now_key, now_value);
-            expected_keys.push(now_key);
-            expected_values.push(now_value);
-        }
-
-        let mut reader = ReaderState::default();
-        reader.open();
-        let keys1 = reader
-            .decode_u32(writer.slice(), SKIP_LIST_BUFFER_SIZE)
-            .unwrap();
-        let values1 = reader
-            .decode_u32(writer.slice(), SKIP_LIST_BUFFER_SIZE)
-            .unwrap();
-        let keys2 = reader.decode_u32(writer.slice(), 3).unwrap();
-        let values2 = reader.decode_u32(writer.slice(), 3).unwrap();
-        let mut read_key = 0u32;
-        let mut read_values = Vec::new();
-        read_values.extend(values1);
-        read_values.extend(values2);
-        for (i, (delta_key, value)) in keys1
-            .iter()
-            .chain(keys2.iter())
-            .zip(&read_values)
-            .enumerate()
-        {
-            read_key += delta_key;
-            assert_eq!(read_key, expected_keys[i]);
-            assert_eq!(*value, expected_values[i]);
-        }
-    }
-
-    #[test]
-    fn skiplist_writer_test3() {
-        let format = SkipListFormat {
-            fields: u32_fields(3),
-            has_tf_list: false,
-            has_block_max: false,
-        };
-        let mut writer = SkipListWriter::new();
-        writer.init(&format);
-        let delta = 10u32;
-
-        let mut expected_keys = Vec::new();
-        let mut expected_values1 = Vec::new();
-        let mut expected_values2 = Vec::new();
-        let mut now_key = 0u32;
-        let mut now_value1 = 0u32;
-        let mut now_value2 = 0u32;
-        writer.add_item_3(now_key, now_value1, now_value2);
-        expected_keys.push(now_key);
-        expected_values1.push(now_value1);
-        expected_values2.push(now_value2);
-        for _ in 0..SKIP_LIST_BUFFER_SIZE + 2 {
-            now_key += delta;
-            now_value1 += delta - 1;
-            now_value2 += delta - 2;
-            writer.add_item_3(now_key, now_value1, now_value2);
-            expected_keys.push(now_key);
-            expected_values1.push(now_value1);
-            expected_values2.push(now_value2);
-        }
-
-        let mut reader = ReaderState::default();
-        reader.open();
-        let keys1 = reader
-            .decode_u32(writer.slice(), SKIP_LIST_BUFFER_SIZE)
-            .unwrap();
-        let vals1_1 = reader
-            .decode_u32(writer.slice(), SKIP_LIST_BUFFER_SIZE)
-            .unwrap();
-        let vals2_1 = reader
-            .decode_u32(writer.slice(), SKIP_LIST_BUFFER_SIZE)
-            .unwrap();
-        let keys2 = reader.decode_u32(writer.slice(), 3).unwrap();
-        let vals1_2 = reader.decode_u32(writer.slice(), 3).unwrap();
-        let vals2_2 = reader.decode_u32(writer.slice(), 3).unwrap();
-
-        let mut read_key = 0u32;
-        let mut read_value1 = 0u32;
-        let mut i = 0usize;
-        for (delta_key, (dv1, value2)) in keys1.iter().chain(keys2.iter()).zip(
-            vals1_1
-                .iter()
-                .chain(vals1_2.iter())
-                .zip(vals2_1.iter().chain(vals2_2.iter())),
-        ) {
-            read_key += delta_key;
-            read_value1 += dv1;
-            assert_eq!(read_key, expected_keys[i]);
-            assert_eq!(read_value1, expected_values1[i]);
-            assert_eq!(*value2, expected_values2[i]);
-            i += 1;
-        }
-        assert_eq!(expected_keys.len(), i);
-    }
-
-    // -----------------------------------------------------------------------
-    // SkiplistReaderTest (skiplist_reader_ut.cpp)
-    // -----------------------------------------------------------------------
-
-    fn init_skiplist_writer(
-        doc_num: usize,
-    ) -> (SkipListWriter, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
-        let mut fields = PostingFields::new();
-        for i in 0..3 {
-            fields.add(PostingField {
-                location: i,
-                offset: i * 4,
-                ty: FieldType::U32,
-            });
-        }
-        let format = SkipListFormat {
-            fields,
-            has_tf_list: true,
-            has_block_max: false,
-        };
-        let mut writer = SkipListWriter::new();
-        writer.init(&format);
-
-        let mut doc_ids = Vec::new();
-        let mut tfs = Vec::new();
-        let mut deltas = Vec::new();
-        let mut offsets = Vec::new();
-        let mut now_offset = 0u32;
-        for i in 0..doc_num {
-            let doc_id = i as u32;
-            let tf = (i * 10) as u32;
-            let delta = (i * 100) as u32;
-            doc_ids.push(doc_id);
-            tfs.push(tf);
-            deltas.push(delta);
-            offsets.push(now_offset);
-            now_offset += delta;
-            writer.add_item_3(doc_id, tf, delta);
-        }
-        writer.flush();
-        (writer, doc_ids, tfs, deltas, offsets)
-    }
-
-    fn check_skips(
-        reader: &mut SkipListReader,
-        queries: &[u32],
-        doc_ids: &[u32],
-        deltas: &[u32],
-        offsets: &[u32],
-    ) {
-        for &query in queries {
-            let result = reader.skip_to(query).expect("skip_to");
-            assert_eq!(result.doc_id, doc_ids[query as usize]);
-            assert_eq!(result.offset, offsets[query as usize]);
-            assert_eq!(result.delta, deltas[query as usize]);
-        }
-    }
-
-    #[test]
-    fn skiplist_reader_byte_slice() {
-        let (writer, doc_ids, _tfs, deltas, offsets) =
-            init_skiplist_writer(SKIP_LIST_BUFFER_SIZE + 2);
-        let format = SkipListFormat::for_doc(true, false);
-        let total = writer.bytes().len();
-        let queries: Vec<u32> = (0..doc_ids.len() as u32).collect();
-        let step_queries: Vec<u32> = (0..doc_ids.len() as u32).step_by(3).collect();
-        let mut varying = Vec::new();
-        let mut q = 0u32;
-        while (q as usize) < doc_ids.len() {
-            varying.push(q);
-            q += q % 7 + 1;
-        }
-
-        for queries in [&queries, &step_queries, &varying] {
-            let mut reader = SkipListReader::new(&format);
-            reader.load_byte_slice(writer.bytes(), 0, total);
-            check_skips(&mut reader, queries, &doc_ids, &deltas, &offsets);
-        }
-    }
-
-    #[test]
-    fn skiplist_reader_posting_byte_slice() {
-        let (writer, doc_ids, _tfs, deltas, offsets) =
-            init_skiplist_writer(SKIP_LIST_BUFFER_SIZE + 2);
-        let format = SkipListFormat::for_doc(true, false);
-        let queries: Vec<u32> = (0..doc_ids.len() as u32).collect();
-        let step_queries: Vec<u32> = (0..doc_ids.len() as u32).step_by(3).collect();
-        let mut varying = Vec::new();
-        let mut q = 0u32;
-        while (q as usize) < doc_ids.len() {
-            varying.push(q);
-            q += q % 7 + 1;
-        }
-
-        for queries in [&queries, &step_queries, &varying] {
-            let mut reader = SkipListReader::new(&format);
-            reader.load_posting_byte_slice(writer.slice());
-            check_skips(&mut reader, queries, &doc_ids, &deltas, &offsets);
-        }
-    }
-}
+#[path = "posting_slice_tests_ut.rs"]
+mod tests;

@@ -1,8 +1,9 @@
-import argparse
 import csv
-import os
 import random
 from collections import defaultdict
+
+from generate_util.cli import prepare_dirs_and_skip, run_generate
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -16,16 +17,9 @@ def generate(generate_if_exists: bool, copy_dir: str):
     copy_path = copy_dir + "/test_big_groupby.csv"
     copy_path2 = copy_dir + "/test_big_groupby2.csv"
 
-    os.makedirs(data_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if (
-        os.path.exists(data_path)
-        and os.path.exists(slt_path)
-        and not generate_if_exists
+    if prepare_dirs_and_skip(
+        data_dir, slt_dir, data_path, slt_path, generate_if_exists
     ):
-        print(
-            f"File {slt_path} and {data_path} already existed exists. Skip Generating."
-        )
         return
 
     row_n = 100000
@@ -44,20 +38,15 @@ def generate(generate_if_exists: bool, copy_dir: str):
                 groupby_c2[c2].append(c1)
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
 
         for c_path in [copy_path, copy_path2]:
-            slt_file.write("statement ok\n")
-            slt_file.write(
-                f"COPY {table_name} FROM '{c_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
+            write_ok(
+                slt_file,
+                f"COPY {table_name} FROM '{c_path}' WITH ( DELIMITER ',', FORMAT CSV );\n",
             )
-            slt_file.write("\n")
 
         slt_file.write("query III rowsort\n")
         slt_file.write(f"SELECT c2, COUNT(*), SUM(c1) FROM {table_name} GROUP BY c2;\n")
@@ -79,26 +68,8 @@ def generate(generate_if_exists: bool, copy_dir: str):
         slt_file.writelines(select_res)
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate groupby data for test")
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

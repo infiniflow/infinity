@@ -89,7 +89,7 @@ pub(crate) mod engine;
 pub(crate) mod index_chunk;
 pub(crate) mod misc;
 pub(crate) mod patch;
-pub(crate) mod value_shape;
+pub mod value_shape;
 pub(crate) mod vector_column;
 
 pub use chunk::encode_fulltext_chunk;

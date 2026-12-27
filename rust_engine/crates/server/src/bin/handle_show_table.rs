@@ -17,7 +17,6 @@
 //!   cargo run -q -p infinity-server --bin handle-show-table < call.bin > reply.bin
 use std::io::Write;
 
-use executor::Engine;
 use server::{read_show_table_call, write_show_table_response};
 
 fn main() {
@@ -25,11 +24,7 @@ fn main() {
 }
 
 async fn run() {
-    let dir = std::env::temp_dir().join(format!("infinity-show-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let engine = Engine::open_async(&dir, Default::default())
-        .await
-        .expect("open engine");
+    let engine = server::open_temp_engine("show").await;
     let (seq, db, table, _sid) =
         read_show_table_call(&mut std::io::stdin()).expect("decode ShowTable");
     let _ = engine

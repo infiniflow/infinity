@@ -16,77 +16,12 @@ pub fn visit_array(
     mut visit: impl FnMut(i32, Option<&str>) -> Result<(), QueryError>,
 ) -> Result<ArrayShape, QueryError> {
     if data_type == Type::Int2Vector {
-        let mut length = 0_i32;
-        for value in value.split_ascii_whitespace() {
-            visit(length, Some(value))?;
-            length = length.checked_add(1).ok_or_else(invalid_array)?;
-        }
-        return Ok(ArrayShape {
-            lower_bound: 0,
-            length,
-        });
+        return visit_int2_vector(value, &mut visit);
     }
     let (contents, lower_bound, expected) = array_parts(value)?;
     let mut length = 0_i32;
     if !contents.trim_ascii().is_empty() {
-        let mut chars = contents.chars().peekable();
-        let mut field = String::new();
-        loop {
-            while chars.peek().is_some_and(char::is_ascii_whitespace) {
-                chars.next();
-            }
-            field.clear();
-            let quoted = chars.next_if_eq(&'"').is_some();
-            let mut escaped = false;
-            let mut unquoted_end = 0;
-            if quoted {
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => field.push(chars.next().ok_or_else(invalid_array)?),
-                        Some(ch) => field.push(ch),
-                        None => return Err(invalid_array()),
-                    }
-                }
-                while chars.peek().is_some_and(char::is_ascii_whitespace) {
-                    chars.next();
-                }
-            } else {
-                while let Some(ch) = chars.next_if(|ch| *ch != ',') {
-                    match ch {
-                        '"' | '{' | '}' => return Err(invalid_array()),
-                        '\\' => {
-                            escaped = true;
-                            field.push(chars.next().ok_or_else(invalid_array)?);
-                            unquoted_end = field.len();
-                        }
-                        other => {
-                            field.push(other);
-                            if !other.is_ascii_whitespace() {
-                                unquoted_end = field.len();
-                            }
-                        }
-                    }
-                }
-                field.truncate(unquoted_end);
-                if field.is_empty() {
-                    return Err(invalid_array());
-                }
-            }
-            if expected.is_some_and(|expected| length >= expected) {
-                return Err(invalid_array());
-            }
-            let index = lower_bound.checked_add(length).ok_or_else(invalid_array)?;
-            let value = (quoted || escaped || !field.eq_ignore_ascii_case("null"))
-                .then_some(field.as_str());
-            visit(index, value)?;
-            length = length.checked_add(1).ok_or_else(invalid_array)?;
-            match chars.next() {
-                None => break,
-                Some(',') => {}
-                _ => return Err(invalid_array()),
-            }
-        }
+        length = visit_array_contents(contents, lower_bound, expected, &mut visit)?;
     }
     if expected.is_some_and(|expected| expected != length) {
         return Err(invalid_array());
@@ -95,6 +30,110 @@ pub fn visit_array(
         lower_bound,
         length,
     })
+}
+
+fn visit_int2_vector(
+    value: &str,
+    visit: &mut impl FnMut(i32, Option<&str>) -> Result<(), QueryError>,
+) -> Result<ArrayShape, QueryError> {
+    let mut length = 0_i32;
+    for value in value.split_ascii_whitespace() {
+        visit(length, Some(value))?;
+        length = length.checked_add(1).ok_or_else(invalid_array)?;
+    }
+    Ok(ArrayShape {
+        lower_bound: 0,
+        length,
+    })
+}
+
+fn visit_array_contents(
+    contents: &str,
+    lower_bound: i32,
+    expected: Option<i32>,
+    visit: &mut impl FnMut(i32, Option<&str>) -> Result<(), QueryError>,
+) -> Result<i32, QueryError> {
+    let mut chars = contents.chars().peekable();
+    let mut length = 0_i32;
+    loop {
+        skip_whitespace(&mut chars);
+        let (field, quoted, escaped) = read_array_field(&mut chars)?;
+        if expected.is_some_and(|expected| length >= expected) {
+            return Err(invalid_array());
+        }
+        let index = lower_bound.checked_add(length).ok_or_else(invalid_array)?;
+        let value =
+            (quoted || escaped || !field.eq_ignore_ascii_case("null")).then_some(field.as_str());
+        visit(index, value)?;
+        length = length.checked_add(1).ok_or_else(invalid_array)?;
+        match chars.next() {
+            None => return Ok(length),
+            Some(',') => {}
+            _ => return Err(invalid_array()),
+        }
+    }
+}
+
+fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.peek().is_some_and(char::is_ascii_whitespace) {
+        chars.next();
+    }
+}
+
+fn read_array_field(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<(String, bool, bool), QueryError> {
+    let quoted = chars.next_if_eq(&'"').is_some();
+    if quoted {
+        let field = read_quoted_field(chars)?;
+        skip_whitespace(chars);
+        return Ok((field, true, false));
+    }
+    let (field, escaped) = read_unquoted_field(chars)?;
+    Ok((field, false, escaped))
+}
+
+fn read_quoted_field(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<String, QueryError> {
+    let mut field = String::new();
+    loop {
+        match chars.next() {
+            Some('"') => return Ok(field),
+            Some('\\') => field.push(chars.next().ok_or_else(invalid_array)?),
+            Some(ch) => field.push(ch),
+            None => return Err(invalid_array()),
+        }
+    }
+}
+
+fn read_unquoted_field(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<(String, bool), QueryError> {
+    let mut field = String::new();
+    let mut escaped = false;
+    let mut unquoted_end = 0;
+    while let Some(ch) = chars.next_if(|ch| *ch != ',') {
+        match ch {
+            '"' | '{' | '}' => return Err(invalid_array()),
+            '\\' => {
+                escaped = true;
+                field.push(chars.next().ok_or_else(invalid_array)?);
+                unquoted_end = field.len();
+            }
+            other => {
+                field.push(other);
+                if !other.is_ascii_whitespace() {
+                    unquoted_end = field.len();
+                }
+            }
+        }
+    }
+    field.truncate(unquoted_end);
+    if field.is_empty() {
+        return Err(invalid_array());
+    }
+    Ok((field, escaped))
 }
 
 fn array_parts(input: &str) -> Result<(&str, i32, Option<i32>), QueryError> {

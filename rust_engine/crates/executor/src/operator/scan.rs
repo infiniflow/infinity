@@ -63,6 +63,21 @@ pub struct TableScan {
 }
 
 impl TableScan {
+    async fn open_text_index(
+        &self,
+        engine: &Engine,
+        column: &str,
+    ) -> Result<(
+        crate::engine::state::SharedTextIndex,
+        crate::engine::text_index::TextTokenizer,
+    )> {
+        let tokenizer = engine.index_tokenizer(&self.table, column);
+        let index = engine
+            .text_index_for(&self.table, column, tokenizer.clone())
+            .await?;
+        Ok((index, tokenizer))
+    }
+
     /// Schema column indices this scan actually needs (its pruned `columns`
     /// plus any columns read by `candidate`). `None` means all schema columns
     /// are needed (or a non-schema column is present).
@@ -121,7 +136,6 @@ impl TableScan {
             // The secondary filter reads its index, which is keyed by the storage row
             // id, so an index scan carries the ids as well; the full-text filter has
             // always needed them for the same reason.
-            let needs_ids = self.candidate.is_some();
             // Only a plain full scan of the node is cacheable: an override or an
             // index filter answers a *predicate*, not the node's rows.
             let cacheable = self.override_rows.is_none() && self.candidate.is_none();
@@ -130,101 +144,13 @@ impl TableScan {
             } else {
                 None
             };
-            let (mut rows, row_ids) = match self.override_rows.take() {
-                Some(rows) => (rows, None),
-                None if needs_ids => {
-                    // Ask the indexes for the matching rows **before** reading
-                    // them. The filter's evaluator is exact over row ids, so a
-                    // disjunction (`filter_text(a) OR num > 2`) costs its two
-                    // sides instead of the whole table: the full-text side is a
-                    // posting set and the other side is a key range when its
-                    // column is indexed, or a scan of that one column when it is
-                    // not.
-                    //
-                    // A shape the row-set pass cannot answer exactly returns
-                    // `None`, and this falls back to reading every row - the
-                    // same answer, only slower.
-                    let preselected = match (&self.candidate, &self.index_positions) {
-                        (Some(candidate), Some(positions)) => {
-                            engine
-                                .index_filter_row_ids(&self.table, candidate, positions)
-                                .await
-                        }
-                        _ => None,
-                    };
-                    let (rows, ids) = match preselected {
-                        // Only the rows the indexes named: the filter then
-                        // confirms them, and nothing else is decoded.
-                        Some(ids) => {
-                            let rows = engine.fetch_rows_by_ids_wanted(
-                                &self.table,
-                                &ids,
-                                wanted.as_deref(),
-                            )?;
-                            (rows, ids.iter().map(|id| *id as usize).collect::<Vec<_>>())
-                        }
-                        None => {
-                            let pairs = engine
-                                .fetch_rows_with_ids_wanted(&self.table, &[], wanted.as_deref())
-                                .await?;
-                            let ids: Vec<usize> = pairs.iter().map(|(id, _)| *id).collect();
-                            (pairs.into_iter().map(|(_, row)| row).collect(), ids)
-                        }
-                    };
-                    (rows, Some(ids))
-                }
-                None => (
-                    engine
-                        .fetch_rows_pruned_wanted(&self.table, &self.prune, wanted.as_deref())
-                        .await?,
-                    None,
-                ),
-            };
+            let (mut rows, row_ids) = self.fetch_scan_rows(engine, wanted.as_deref()).await?;
             // The index filter refers to the pre-`LazyLoad` scan layout, so it maps
             // back onto the unpruned row before the rows compact.
             if let (Some(candidate), Some(positions)) = (&self.candidate, &self.index_positions) {
-                let mut fulltext_indexes = std::collections::BTreeMap::new();
-                if row_ids.is_some() {
-                    for (column_id, column, index_name) in &self.fulltext_index_columns {
-                        let (index, tokenizer) = match index_name {
-                            Some(index_name) => {
-                                let options = format!("index={index_name}");
-                                match engine.fulltext_filter_record(
-                                    &self.table,
-                                    column,
-                                    &options,
-                                )? {
-                                    Some((record_id, tokenizer)) => {
-                                        engine
-                                            .text_index_with_tokenizer_of_id(
-                                                &self.table,
-                                                record_id,
-                                                column,
-                                                tokenizer,
-                                            )
-                                            .await?
-                                    }
-                                    None => {
-                                        let tokenizer = engine.index_tokenizer(&self.table, column);
-                                        let index = engine
-                                            .text_index_for(&self.table, column, tokenizer.clone())
-                                            .await?;
-                                        (index, tokenizer)
-                                    }
-                                }
-                            }
-                            None => {
-                                let tokenizer = engine.index_tokenizer(&self.table, column);
-                                let index = engine
-                                    .text_index_for(&self.table, column, tokenizer.clone())
-                                    .await?;
-                                (index, tokenizer)
-                            }
-                        };
-                        fulltext_indexes
-                            .insert((*column_id, index_name.clone()), (index, tokenizer));
-                    }
-                }
+                let fulltext_indexes = self
+                    .open_fulltext_indexes(engine, row_ids.is_some())
+                    .await?;
                 // Only threshold scoring needs a pre-held guard: `score` is
                 // synchronous, while other filters keep their `try_read` path.
                 // Logical keys can name the same cached index (the default
@@ -271,6 +197,110 @@ impl TableScan {
             }
             Ok(rows)
         })
+    }
+
+    async fn fetch_scan_rows(
+        &mut self,
+        engine: &Engine,
+        wanted: Option<&[usize]>,
+    ) -> Result<(Vec<Vec<Value>>, Option<Vec<usize>>)> {
+        // A full-text index filter answers from the column's inverted index,
+        // which is keyed by the storage row id (C++ `IndexFilterEvaluatorFulltext`
+        // queries the `ColumnIndexReader`), so the scan needs the ids alongside
+        // the rows.
+        // The secondary filter reads its index, which is keyed by the storage row
+        // id, so an index scan carries the ids as well; the full-text filter has
+        // always needed them for the same reason.
+        let needs_ids = self.candidate.is_some();
+        let (rows, row_ids) = match self.override_rows.take() {
+            Some(rows) => (rows, None),
+            None if needs_ids => {
+                // Ask the indexes for the matching rows **before** reading
+                // them. The filter's evaluator is exact over row ids, so a
+                // disjunction (`filter_text(a) OR num > 2`) costs its two
+                // sides instead of the whole table: the full-text side is a
+                // posting set and the other side is a key range when its
+                // column is indexed, or a scan of that one column when it is
+                // not.
+                //
+                // A shape the row-set pass cannot answer exactly returns
+                // `None`, and this falls back to reading every row - the
+                // same answer, only slower.
+                let preselected = match (&self.candidate, &self.index_positions) {
+                    (Some(candidate), Some(positions)) => {
+                        engine
+                            .index_filter_row_ids(&self.table, candidate, positions)
+                            .await
+                    }
+                    _ => None,
+                };
+                let (rows, ids) = match preselected {
+                    // Only the rows the indexes named: the filter then
+                    // confirms them, and nothing else is decoded.
+                    Some(ids) => {
+                        let rows = engine.fetch_rows_by_ids_wanted(&self.table, &ids, wanted)?;
+                        (rows, ids.iter().map(|id| *id as usize).collect::<Vec<_>>())
+                    }
+                    None => {
+                        let pairs = engine
+                            .fetch_rows_with_ids_wanted(&self.table, &[], wanted)
+                            .await?;
+                        let ids: Vec<usize> = pairs.iter().map(|(id, _)| *id).collect();
+                        (pairs.into_iter().map(|(_, row)| row).collect(), ids)
+                    }
+                };
+                (rows, Some(ids))
+            }
+            None => (
+                engine
+                    .fetch_rows_pruned_wanted(&self.table, &self.prune, wanted)
+                    .await?,
+                None,
+            ),
+        };
+        Ok((rows, row_ids))
+    }
+
+    async fn open_fulltext_indexes(
+        &self,
+        engine: &Engine,
+        collect: bool,
+    ) -> Result<
+        std::collections::BTreeMap<
+            (usize, Option<String>),
+            (
+                crate::engine::state::SharedTextIndex,
+                crate::engine::text_index::TextTokenizer,
+            ),
+        >,
+    > {
+        let mut fulltext_indexes = std::collections::BTreeMap::new();
+        if !collect {
+            return Ok(fulltext_indexes);
+        }
+        for (column_id, column, index_name) in &self.fulltext_index_columns {
+            let (index, tokenizer) = match index_name {
+                Some(index_name) => {
+                    let options = format!("index={index_name}");
+                    match engine.fulltext_filter_record(&self.table, column, &options)? {
+                        Some((record_id, tokenizer)) => {
+                            engine
+                                .text_index_with_tokenizer_of_id(
+                                    &self.table,
+                                    record_id,
+                                    column,
+                                    tokenizer,
+                                )
+                                .await?
+                        }
+                        None => self.open_text_index(engine, column).await?,
+                    }
+                }
+                None => self.open_text_index(engine, column).await?,
+            };
+            fulltext_indexes.insert((*column_id, index_name.clone()), (index, tokenizer));
+        }
+        Ok(fulltext_indexes)
     }
 }
 
@@ -484,171 +514,5 @@ impl ChunkSource for PhysicalSource<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use expression::Value;
-
-    async fn engine() -> (tempfile::TempDir, Engine) {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        (dir, engine)
-    }
-
-    #[tokio::test]
-    async fn a_values_source_hands_out_chunks_and_completes() {
-        let (_dir, engine) = engine().await;
-        let rows = (0..5).map(|i| vec![Value::Int(i)]).collect();
-        let spec = SourceSpec::Values {
-            columns: vec!["a".into()],
-            rows,
-        };
-        let mut source = PhysicalSource::new(&engine, spec, 2);
-        let mut state = SourceState::default();
-        { source.next(&mut state) }.await.unwrap();
-        assert_eq!(state.data_blocks.len(), 1);
-        assert_eq!(state.data_blocks[0].row_count(), 2);
-        assert!(!state.complete);
-        { source.next(&mut state) }.await.unwrap();
-        { source.next(&mut state) }.await.unwrap();
-        assert_eq!(state.data_blocks[0].row_count(), 1);
-        assert!(state.complete);
-        assert_eq!(source.columns(), &["a".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn an_empty_values_source_is_remembered_as_empty() {
-        let (_dir, engine) = engine().await;
-        let spec = SourceSpec::Values {
-            columns: vec!["a".into()],
-            rows: Vec::new(),
-        };
-        let mut source = PhysicalSource::new(&engine, spec, 4);
-        let mut state = SourceState::default();
-        { source.next(&mut state) }.await.unwrap();
-        assert!(state.empty_source);
-        assert!(state.complete);
-        assert!(state.data_blocks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_table_scan_reads_the_table_and_aligns_the_pruned_layout() {
-        let (_dir, engine) = engine().await;
-        engine
-            .execute("CREATE TABLE s (a INT, b INT);")
-            .await
-            .unwrap();
-        engine
-            .execute("INSERT INTO s VALUES (1, 10), (2, 20);")
-            .await
-            .unwrap();
-        let scan = TableScan {
-            table: "default_db.s".into(),
-            columns: vec!["b".into()],
-            source_columns: Some(vec!["a".into(), "b".into()]),
-            override_rows: None,
-            candidate: None,
-            index_positions: None,
-            index_columns: None,
-            fulltext_index_columns: Vec::new(),
-            fulltext_substring: false,
-            prune: Vec::new(),
-        };
-        let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
-        assert_eq!(
-            { source.collect() }.await.unwrap(),
-            vec![vec![Value::Int(10)], vec![Value::Int(20)]]
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unmatchable_scan_yields_no_row() {
-        let (_dir, engine) = engine().await;
-        engine.execute("CREATE TABLE s (a INT);").await.unwrap();
-        engine.execute("INSERT INTO s VALUES (1);").await.unwrap();
-        let scan = TableScan {
-            table: "default_db.s".into(),
-            columns: vec!["a".into()],
-            source_columns: None,
-            override_rows: Some(vec![vec![Value::Int(1)]]),
-            candidate: None,
-            index_positions: None,
-            index_columns: None,
-            fulltext_index_columns: Vec::new(),
-            fulltext_substring: false,
-            prune: Vec::new(),
-        };
-        let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
-        source.set_unmatchable(true);
-        assert!({ source.collect() }.await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_override_supplies_the_rows_instead_of_the_table() {
-        let (_dir, engine) = engine().await;
-        engine.execute("CREATE TABLE s (a INT);").await.unwrap();
-        engine.execute("INSERT INTO s VALUES (1);").await.unwrap();
-        let scan = TableScan {
-            table: "default_db.s".into(),
-            columns: vec!["a".into()],
-            source_columns: None,
-            override_rows: Some(vec![vec![Value::Int(42)]]),
-            candidate: None,
-            index_positions: None,
-            index_columns: None,
-            fulltext_index_columns: Vec::new(),
-            fulltext_substring: false,
-            prune: Vec::new(),
-        };
-        let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
-        assert_eq!(
-            { source.collect() }.await.unwrap(),
-            vec![vec![Value::Int(42)]]
-        );
-    }
-
-    #[tokio::test]
-    async fn table_scan_wanted_schema_columns_excludes_unneeded_columns() {
-        let (_dir, engine) = engine().await;
-        engine
-            .execute("CREATE TABLE s (a INT, b INT, c VARCHAR);")
-            .await
-            .unwrap();
-        engine
-            .execute("INSERT INTO s VALUES (1, 10, 'x'), (2, 20, 'y');")
-            .await
-            .unwrap();
-        engine.execute("FLUSH DATA;").await.unwrap();
-        let scan = TableScan {
-            table: "default_db.s".into(),
-            columns: vec!["b".into()],
-            source_columns: Some(vec!["a".into(), "b".into(), "c".into()]),
-            override_rows: None,
-            candidate: None,
-            index_positions: None,
-            index_columns: None,
-            fulltext_index_columns: Vec::new(),
-            fulltext_substring: false,
-            prune: Vec::new(),
-        };
-        assert_eq!(scan.wanted_schema_columns(&engine), Some(vec![1]));
-        let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
-        assert_eq!(
-            { source.collect() }.await.unwrap(),
-            vec![vec![Value::Int(10)], vec![Value::Int(20)]]
-        );
-
-        let res = engine
-            .execute("SELECT b FROM s WHERE a > 1 ORDER BY b LIMIT 1;")
-            .await
-            .unwrap();
-        match &res[0] {
-            crate::QueryResult::Rows { columns, rows, .. } => {
-                assert_eq!(columns, &vec!["b".to_string()]);
-                assert_eq!(rows.rows(), vec![vec![Value::Int(20)]]);
-            }
-            other => panic!("expected rows, got {other:?}"),
-        }
-    }
-}
+#[path = "scan_tests_ut.rs"]
+mod tests;

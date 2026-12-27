@@ -194,30 +194,14 @@ fn configured_path(text: &str, key: &str) -> Option<PathBuf> {
 /// startup checkpoint) awaits instead of parking a thread, and the Thrift front
 /// end is awaited in place rather than entered through a `block_on_runtime`.
 async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Result<()> {
-    let text = match path {
-        Some(path) => std::fs::read_to_string(path).map_err(|e| common::Error::Io {
-            path: PathBuf::from(path),
-            source: e,
-        })?,
-        None => String::new(),
-    };
+    let text = read_config_text(path)?;
     let persistence =
         toml_value(&text, "persistence_dir").unwrap_or_else(|| "/var/infinity/persistence".into());
     let root = Path::new(&persistence)
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/var/infinity"));
-    let root_to_create = root.clone();
-    executor::scheduler()
-        .spawn_blocking(move || {
-            for sub in ["catalog", "persistence", "wal", "log", "tmp"] {
-                let path = root_to_create.join(sub);
-                storage::format::create_dir_all_synced(&path)
-                    .map_err(|e| common::Error::io(path, e))?;
-            }
-            Ok::<(), common::Error>(())
-        })
-        .await?;
+    create_server_dirs(root.clone()).await?;
     let host = toml_value(&text, "server_address").unwrap_or_else(|| "0.0.0.0".into());
     let client_port = toml_value(&text, "client_port").unwrap_or_else(|| "23817".into());
     let http_port = toml_value(&text, "http_port").unwrap_or_else(|| "23820".into());
@@ -226,75 +210,30 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         std::env::var("INFINITY_HTTP_BIND").unwrap_or_else(|_| format!("{host}:{http_port}"));
     // `storage_type = "minio"`: the C++-format data files live in the bucket and
     // are downloaded before recovery, then kept in sync at every checkpoint.
-    let storage_type = toml_value(&text, "storage_type").unwrap_or_default();
-    let object_store = if storage_type.eq_ignore_ascii_case("minio") {
-        let endpoint = toml_value(&text, "url").unwrap_or_default();
-        let bucket = toml_value(&text, "bucket_name").unwrap_or_default();
-        let https = toml_value(&text, "enable_https").unwrap_or_default();
-        if endpoint.is_empty() || bucket.is_empty() {
-            eprintln!("object store: url/bucket_name missing; keeping data local");
-            None
-        } else {
-            let client = storage::s3::S3Client::new(storage::s3::S3Config {
-                endpoint,
-                bucket,
-                access_key: toml_value(&text, "access_key").unwrap_or_default(),
-                secret_key: toml_value(&text, "secret_key").unwrap_or_default(),
-                https: https.eq_ignore_ascii_case("true"),
-            });
-            match client.ensure_bucket() {
-                Ok(()) => Some(Arc::new(client)),
-                Err(e) => {
-                    common::log_warn!("object store: {e}; keeping data local");
-                    None
-                }
-            }
-        }
-    } else {
-        None
-    };
+    let object_store = object_store_from_config(&text).await;
     if let Some(client) = &object_store {
         // Every tree the checkpoints upload has to come back, not only the
         // C++-format `data/`: the catalog holds the tables, so restoring `data/`
         // alone opens an empty engine in which the block files have nothing to
         // belong to.
-        for (dir, prefix) in [("data", "data"), ("catalog", "catalog")] {
-            let root = root.join(dir);
-            let result = storage::s3::restore_tree(client, &root, prefix).await;
-            match result {
-                Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
-                Ok(_) => {}
-                Err(e) => common::log_error!("object store: restoring {prefix} failed: {e}"),
-            }
-        }
+        restore_object_trees(client, &root).await;
     }
-    // `[storage] persistence_format = "reference"`: publish the data files the
-    // way the reference's `PersistenceManager` does (`pm|object|` records plus
-    // one packed object under `persistence_dir`), and materialise them again on
-    // open. That is the layout a bucket holds, so a directory written this way
-    // is what the other engine reads from its object store.
-    let object_dir = if toml_value(&text, "persistence_format")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("reference")
-    {
-        Some(root.join("persistence"))
-    } else {
-        None
-    };
-    // `[storage] snapshot_dir`: one directory per snapshot name
-    // (`Config::SnapshotDir()`).
-    let snapshot_dir = configured_path(&text, "snapshot_dir");
-    let options = executor::EngineOptions {
-        object_dir,
-        snapshot_dir,
-        catalog_dir: configured_path(&text, "catalog_dir"),
-        ..Default::default()
-    };
+    let options = serve_engine_options(&text, &root);
     let engine = Arc::new(Engine::open_async(&root, options).await?);
     if let Some(client) = object_store {
         engine.set_object_store(client);
     }
     configure_server(&engine, &text, maintenance).await?;
+    serve_frontends(addr, http_addr, host, &text, engine).await
+}
+
+async fn serve_frontends(
+    addr: String,
+    http_addr: String,
+    host: String,
+    text: &str,
+    engine: Arc<Engine>,
+) -> common::Result<()> {
     // The reference starts both front ends on the same storage
     // (`infinity_main.cpp`: `http_server.Start(...)` next to `StartThriftServer()`).
     // All three front ends share **one** runtime (the engine's), so the process
@@ -314,10 +253,114 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // (`pg_server.Run()` on `[network] postgres_port`). A port already taken by
     // a real PostgreSQL must not take the engine down, so a failed bind only
     // disables this front end.
-    let pg_port = toml_value(&text, "postgres_port").unwrap_or_else(|| "5432".into());
+    let pg_port = toml_value(text, "postgres_port").unwrap_or_else(|| "5432".into());
     let pg_addr = std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| format!("{host}:{pg_port}"));
-    let pg_writes = toml_value(&text, "postgres_autocommit_writes").as_deref() == Some("true");
-    match server::pg::PgServer::bind(&pg_addr, engine.clone()) {
+    let pg_writes = toml_value(text, "postgres_autocommit_writes").as_deref() == Some("true");
+    start_postgres(&pg_addr, pg_writes, &engine).await?;
+    let server = server::Server::bind_with_engine(&addr, engine.clone())?;
+    let serving_addr = server.local_addr()?;
+    println!("serving on {serving_addr}");
+    common::log_info!("serving on {serving_addr}");
+    serve_until_shutdown(server, engine).await;
+    Ok(())
+}
+
+fn read_config_text(path: Option<&str>) -> common::Result<String> {
+    match path {
+        Some(path) => std::fs::read_to_string(path).map_err(|e| common::Error::Io {
+            path: PathBuf::from(path),
+            source: e,
+        }),
+        None => Ok(String::new()),
+    }
+}
+
+async fn create_server_dirs(root: PathBuf) -> common::Result<()> {
+    executor::scheduler()
+        .spawn_blocking(move || {
+            for sub in ["catalog", "persistence", "wal", "log", "tmp"] {
+                let path = root.join(sub);
+                storage::format::create_dir_all_synced(&path)
+                    .map_err(|e| common::Error::io(path, e))?;
+            }
+            Ok::<(), common::Error>(())
+        })
+        .await
+}
+
+async fn object_store_from_config(text: &str) -> Option<Arc<storage::s3::S3Client>> {
+    if !toml_value(text, "storage_type")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("minio")
+    {
+        return None;
+    }
+    let endpoint = toml_value(text, "url").unwrap_or_default();
+    let bucket = toml_value(text, "bucket_name").unwrap_or_default();
+    let https = toml_value(text, "enable_https").unwrap_or_default();
+    if endpoint.is_empty() || bucket.is_empty() {
+        eprintln!("object store: url/bucket_name missing; keeping data local");
+        return None;
+    }
+    let client = storage::s3::S3Client::new(storage::s3::S3Config {
+        endpoint,
+        bucket,
+        access_key: toml_value(text, "access_key").unwrap_or_default(),
+        secret_key: toml_value(text, "secret_key").unwrap_or_default(),
+        https: https.eq_ignore_ascii_case("true"),
+    });
+    match client.ensure_bucket() {
+        Ok(()) => Some(Arc::new(client)),
+        Err(e) => {
+            common::log_warn!("object store: {e}; keeping data local");
+            None
+        }
+    }
+}
+
+async fn restore_object_trees(client: &storage::s3::S3Client, root: &Path) {
+    for (dir, prefix) in [("data", "data"), ("catalog", "catalog")] {
+        let root = root.join(dir);
+        let result = storage::s3::restore_tree(client, &root, prefix).await;
+        match result {
+            Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
+            Ok(_) => {}
+            Err(e) => common::log_error!("object store: restoring {prefix} failed: {e}"),
+        }
+    }
+}
+
+fn serve_engine_options(text: &str, root: &Path) -> executor::EngineOptions {
+    // `[storage] persistence_format = "reference"`: publish the data files the
+    // way the reference's `PersistenceManager` does (`pm|object|` records plus
+    // one packed object under `persistence_dir`), and materialise them again on
+    // open. That is the layout a bucket holds, so a directory written this way
+    // is what the other engine reads from its object store.
+    let object_dir = if toml_value(text, "persistence_format")
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("reference")
+    {
+        Some(root.join("persistence"))
+    } else {
+        None
+    };
+    // `[storage] snapshot_dir`: one directory per snapshot name
+    // (`Config::SnapshotDir()`).
+    let snapshot_dir = configured_path(text, "snapshot_dir");
+    executor::EngineOptions {
+        object_dir,
+        snapshot_dir,
+        catalog_dir: configured_path(text, "catalog_dir"),
+        ..Default::default()
+    }
+}
+
+async fn start_postgres(
+    pg_addr: &str,
+    pg_writes: bool,
+    engine: &Arc<Engine>,
+) -> common::Result<()> {
+    match server::pg::PgServer::bind(pg_addr, engine.clone()) {
         Ok(pg) => {
             let pg = pg.with_autocommit_writes(pg_writes);
             let pg_addr = pg.local_addr()?;
@@ -327,11 +370,6 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         }
         Err(e) => common::log_warn!("postgres front end disabled: {e}"),
     }
-    let server = server::Server::bind_with_engine(&addr, engine.clone())?;
-    let serving_addr = server.local_addr()?;
-    println!("serving on {serving_addr}");
-    common::log_info!("serving on {serving_addr}");
-    serve_until_shutdown(server, engine).await;
     Ok(())
 }
 
@@ -426,6 +464,9 @@ async fn configure_server(
     // validation, so this is the single source `SHOW CONFIGS` also reports.
     let capacity = usize::try_from(resolved.mem_index_capacity()).unwrap_or(usize::MAX);
     engine.set_memindex_capacity(capacity);
+    engine.set_memindex_memory_quota(
+        usize::try_from(resolved.memindex_memory_quota()).unwrap_or(usize::MAX),
+    );
     // `[storage] flush_dumps_mem_index` — `FLUSH DATA` also dumps every memory
     // index into its chunk. Off by default: the reference's flush is a bare
     // checkpoint, and the cross-engine byte gates compare directories after
@@ -530,8 +571,23 @@ fn knn_sql(table: &str, query: &[f32], topk: usize, ef: u64) -> String {
     )
 }
 
-/// Reads an `fvecs` file: per record a `i32` dimension then that many `f32`.
-fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
+trait LeVec: Sized {
+    fn from_le_bytes(bytes: [u8; 4]) -> Self;
+}
+
+impl LeVec for f32 {
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        f32::from_le_bytes(bytes)
+    }
+}
+
+impl LeVec for i32 {
+    fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        i32::from_le_bytes(bytes)
+    }
+}
+
+fn read_vecs<T: LeVec>(path: &str) -> common::Result<Vec<Vec<T>>> {
     let bytes = std::fs::read(path).map_err(|e| common::Error::Io {
         path: PathBuf::from(path),
         source: e,
@@ -546,7 +602,7 @@ fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
         }
         let mut row = Vec::with_capacity(dim);
         for i in 0..dim {
-            row.push(f32::from_le_bytes(
+            row.push(T::from_le_bytes(
                 bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap(),
             ));
         }
@@ -556,30 +612,14 @@ fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
     Ok(out)
 }
 
+/// Reads an `fvecs` file: per record a `i32` dimension then that many `f32`.
+fn read_fvecs(path: &str) -> common::Result<Vec<Vec<f32>>> {
+    read_vecs(path)
+}
+
 /// Reads an `ivecs` file (the SIFT ground truth): `i32` dimension then `i32`s.
 fn read_ivecs(path: &str) -> common::Result<Vec<Vec<i32>>> {
-    let bytes = std::fs::read(path).map_err(|e| common::Error::Io {
-        path: PathBuf::from(path),
-        source: e,
-    })?;
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at + 4 <= bytes.len() {
-        let dim = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        at += 4;
-        if at + 4 * dim > bytes.len() {
-            break;
-        }
-        let mut row = Vec::with_capacity(dim);
-        for i in 0..dim {
-            row.push(i32::from_le_bytes(
-                bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap(),
-            ));
-        }
-        at += 4 * dim;
-        out.push(row);
-    }
-    Ok(out)
+    read_vecs(path)
 }
 
 /// `[general] cpu_limit` from the `-f/--config` file, resolved before the
@@ -749,350 +789,376 @@ fn stored_table_name(catalog: &Catalog, requested: &str, created: &str) -> Strin
 async fn run(args: &[String]) -> common::Result<()> {
     let cmd = args[0].as_str();
     let dir = PathBuf::from(&args[1]);
-    match cmd {
-        "create-table" => {
-            let name = args.get(2).cloned().unwrap_or_else(|| "t".into());
-            let cols_csv = args.get(3).cloned().unwrap_or_else(|| "c0".into());
-            let columns: Vec<String> = cols_csv
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let c = open_catalog(dir.clone()).await?;
-            let t = c.create_table(&name, &columns)?;
-            c.flush()?;
-            let stored = stored_table_name(&c, &name, &t.name);
-            println!(
-                "created table id={} name={stored} columns={:?}",
-                t.id, t.columns
-            );
-            Ok(())
-        }
-        "list-tables" => {
-            let c = open_catalog(dir.clone()).await?;
-            for t in c.list_tables()? {
-                println!("{} {} {:?}", t.id, t.name, t.columns);
-            }
-            Ok(())
-        }
-        "put" => {
-            let k = args.get(2).cloned().unwrap_or_else(|| "k".into());
-            let v = args.get(3).cloned().unwrap_or_else(|| "v".into());
-            let (m, _) = open_txn(dir.clone()).await?;
-            let mut t = m.begin();
-            t.put(k.clone().into_bytes(), v.clone().into_bytes());
-            let ts = m.commit(t).await?;
-            m.flush().await?;
-            println!("committed {k}={v} at ts={ts}");
-            Ok(())
-        }
-        "get" => {
-            let k = args.get(2).cloned().unwrap_or_else(|| "k".into());
-            let (_, store) = open_txn(dir.clone()).await?;
-            match store.get(k.as_bytes())? {
-                Some(v) => println!("{k}={}", String::from_utf8_lossy(&v)),
-                None => println!("{k}=(none)"),
-            }
-            Ok(())
-        }
-        "recover" => {
-            let (m, store) = open_txn(dir.clone()).await?;
-            let n = m.recover(0).await?;
-            println!("replayed {n} WAL record(s)");
-            for (k, v) in store.scan_prefix(b"")? {
-                println!(
-                    "{}={}",
-                    String::from_utf8_lossy(&k),
-                    String::from_utf8_lossy(&v)
-                );
-            }
-            Ok(())
-        }
-        "dump-catalog" => {
-            // Raw `key<tab>hex` for every pair in the catalog store. The
-            // reference's `SHOW CATALOG 'all'` renders a binary value through
-            // the Postgres text protocol, which turns the `fast_rough_filter`
-            // records into an empty string; the byte gate needs the actual
-            // bytes, and this command is the one place that yields them.
-            let store = storage::open_store(&catalog_dir(&dir))?;
-            let filter = args.get(2).cloned();
-            for (k, v) in store.scan_prefix(b"")? {
-                let key = String::from_utf8_lossy(&k);
-                if let Some(f) = &filter {
-                    if !key.contains(f.as_str()) {
-                        continue;
-                    }
-                }
-                let mut hex = String::with_capacity(v.len() * 2);
-                for b in &v {
-                    use std::fmt::Write;
-                    let _ = write!(hex, "{b:02x}");
-                }
-                println!("{key}\t{hex}");
-            }
-            Ok(())
-        }
-        "query" => {
-            let sql = args[2..].join(" ");
-            let e = Arc::new(Engine::open_async(&dir, Default::default()).await?);
-            e.install_engine_handle();
-            for r in e.execute(&sql).await? {
-                print_result(&r);
-            }
-            let t_flush = Instant::now();
-            e.flush().await?;
-            if std::env::var_os("INFINITY_PROFILE_IMPORT").is_some() {
-                eprintln!("flush profile: {:?}", t_flush.elapsed());
-            }
-            Ok(())
-        }
-        "serve" => {
-            // Extension: `infinity serve <dir> [host:port] [-f <path>]` — the
-            // engine opened with the settings from `-f`, or its defaults when
-            // there is none, plus both front ends (what the old
-            // `infinity-server` binary did).
-            //
-            // The config has to be threaded through: this arm used to pass an
-            // empty string to `configure_server`, so `-f` was accepted by the
-            // argument parser and then silently ignored - every `[wal]`,
-            // `[buffer]` and `[storage]` setting was lost on this entry point,
-            // while the no-subcommand form honoured it.
-            //
-            // The address comes from the positionals rather than `args[2]`, so
-            // `-f` written before `host:port` is not read as the address.
-            let (positionals, config_path) = parse_serve_subcommand(&args[1..]);
-            let addr = positionals
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "0.0.0.0:23817".into());
-            let http_addr =
-                std::env::var("INFINITY_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:23820".into());
-            let text = match config_path {
-                Some(path) => std::fs::read_to_string(&path).map_err(|e| common::Error::Io {
-                    path: PathBuf::from(&path),
-                    source: e,
-                })?,
-                None => String::new(),
-            };
-            let options = executor::EngineOptions {
-                snapshot_dir: configured_path(&text, "snapshot_dir"),
-                catalog_dir: configured_path(&text, "catalog_dir"),
-                ..Default::default()
-            };
-            let engine = std::sync::Arc::new(executor::Engine::open_async(&dir, options).await?);
-            configure_server(&engine, &text, false).await?;
-            let http = server::http::HttpServer::bind(&http_addr, engine.clone())?;
-            println!("http listening on {}", http.local_addr()?);
-            executor::scheduler().spawn_task(http.serve());
-
-            // A PostgreSQL bind failure leaves the Thrift and HTTP front ends usable.
-            let pg_addr =
-                std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| "0.0.0.0:5432".into());
-            match server::pg::PgServer::bind(&pg_addr, engine.clone()) {
-                Ok(pg) => {
-                    println!("pg listening on {}", pg.local_addr()?);
-                    executor::scheduler().spawn_task(pg.serve());
-                }
-                Err(e) => println!("pg disabled, cannot bind {pg_addr}: {e:?}"),
-            }
-
-            let server = server::Server::bind_with_engine(&addr, engine.clone())?;
-            println!("serving on {}", server.local_addr()?);
-            serve_until_shutdown(server, engine).await;
-            Ok(())
-        }
-        "bench" => {
-            let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
-            let e = Engine::open_async(&dir, Default::default()).await?;
-            // Gate E runs the driver twice over the same directory and compares
-            // the two runs, so each one must start from an empty table: without
-            // the drop, the second run selects twice as many rows.
-            let _ = e.execute("DROP TABLE IF EXISTS t;").await;
-            let _ = e.execute("CREATE TABLE t (id INT, name VARCHAR);").await;
-            let t0 = Instant::now();
-            let mut i = 0;
-            while i < n {
-                let batch = (n - i).min(100); // batched durable commits
-                let vals: Vec<String> = (0..batch)
-                    .map(|j| {
-                        let id = i + j;
-                        format!("({id}, 'v{id}')")
-                    })
-                    .collect();
-                e.execute(&format!("INSERT INTO t VALUES {};", vals.join(", ")))
-                    .await?;
-                i += batch;
-            }
-            let ins = t0.elapsed();
-            let t1 = Instant::now();
-            let r = e.execute("SELECT * FROM t;").await?;
-            let sel = t1.elapsed();
-            e.flush().await?;
-            let rows = match &r[0] {
-                QueryResult::Rows { rows, .. } => rows.len(),
-                _ => 0,
-            };
-            println!(
-                "insert: {n} rows in {:?} ({:.0} rows/s)",
-                ins,
-                n as f64 / ins.as_secs_f64()
-            );
-            println!("select: {rows} rows in {:?}", sel);
-            // Machine-readable lines consumed by
-            // `tools/ci_tools/check_benchmark_result.py` (Gate E).
-            println!("Total cost : {:.6} s", ins.as_secs_f64());
-            println!("Total cost : {:.6} s", sel.as_secs_f64());
-            Ok(())
-        }
-        // `infinity knn-bench <dir> <query.fvecs> <groundtruth.ivecs> <ef> [topk] [table]`:
-        // the query half of the CI benchmark (`knn_query_benchmark`), run in
-        // process so the numbers are the engine's and not the wire's. The table
-        // defaults to `sift`; pass `gist` for the 960-dimension GIST table.
-        "write-bench" => {
-            // `infinity write-bench <dir> [rows] [batch] [lang] [shapes]`.
-            // In-process on purpose: a wire client's rate is min(engine,
-            // client), and the question here is the engine's.
-            let rows: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20_000);
-            let batch: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
-            let lang = args.get(4).cloned().unwrap_or_else(|| "en".into());
-            let shapes = args.get(5).cloned().unwrap_or_else(|| "all-shapes".into());
-            write_bench::run(&dir, rows, batch.max(1), &lang, &shapes).await
-        }
-        "knn-bench" => {
-            let query_path = args
-                .get(2)
-                .cloned()
-                .unwrap_or_else(|| "sift_query.fvecs".into());
-            let truth_path = args.get(3).cloned().unwrap_or_default();
-            let ef: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(200);
-            let topk: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(100);
-            let table = args.get(6).map(String::as_str).unwrap_or("sift");
-            let queries = read_fvecs(&query_path)?;
-            let truth = if truth_path.is_empty() {
-                Vec::new()
-            } else {
-                read_ivecs(&truth_path)?
-            };
-            let e = Engine::open_async(&dir, Default::default()).await?;
-            // `knn_query_benchmark` runs two warm-up loops before it times.
-            let warm = queries.iter().take(5);
-            for q in warm {
-                let _ = e.execute(&knn_sql(table, q, topk, ef)).await?;
-            }
-            let mut latencies = Vec::with_capacity(queries.len());
-            let mut hits = 0usize;
-            let mut total = 0usize;
-            for (qi, q) in queries.iter().enumerate() {
-                let t0 = Instant::now();
-                let out = e.execute(&knn_sql(table, q, topk, ef)).await?;
-                latencies.push(t0.elapsed().as_secs_f64());
-                if let Some(want) = truth.get(qi) {
-                    let mut got: Vec<u64> = Vec::new();
-                    if let Some(QueryResult::Rows { rows, .. }) = out.first() {
-                        for row in rows {
-                            if let Some(v) = row.first() {
-                                if let Ok(id) = v.to_slt_string().parse::<u64>() {
-                                    got.push(id);
-                                }
-                            }
-                        }
-                    }
-                    let want: std::collections::HashSet<u64> =
-                        want.iter().map(|id| *id as u64).collect();
-                    hits += got.iter().filter(|id| want.contains(id)).count();
-                    total += want.len();
-                }
-            }
-            let mut sorted = latencies.clone();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let sum: f64 = latencies.iter().sum();
-            let recall = if total > 0 {
-                hits as f64 / total as f64
-            } else {
-                0.0
-            };
-            println!("knn-bench: {} queries, topk {topk}, ef {ef}", queries.len());
-            println!("Total cost : {sum:.6} s");
-            println!("qps: {:.2}", queries.len() as f64 / sum);
-            println!("lat p50: {:.3} ms", sorted[sorted.len() / 2] * 1000.0);
-            println!(
-                "lat p95: {:.3} ms",
-                sorted[(sorted.len() as f64 * 0.95) as usize] * 1000.0
-            );
-            println!("recall@{topk}: {recall:.4}");
-            Ok(())
-        }
-        "import-csv" => {
-            let table = args.get(2).cloned().unwrap_or_else(|| "t".into());
-            let file = args.get(3).cloned().unwrap_or_default();
-            if file.is_empty() {
-                return Err(common::Error::Invalid(
-                    "import-csv needs a file path".into(),
-                ));
-            }
-            let text = std::fs::read_to_string(&file).map_err(|e| common::Error::io(&file, e))?;
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            let header: Vec<String> = lines
-                .next()
-                .ok_or_else(|| common::Error::Invalid("empty csv".into()))?
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-            let e = Engine::open_async(&dir, Default::default()).await?;
-            // create the table if it does not exist (all columns VARCHAR)
-            let cols: Vec<String> = header.iter().map(|c| format!("{c} VARCHAR")).collect();
-            let _ = e
-                .execute(&format!("CREATE TABLE {table} ({});", cols.join(", ")))
-                .await;
-
-            let mut total = 0usize;
-            let mut batch: Vec<String> = Vec::new();
-            // An async closure: every batch is a statement the engine awaits.
-            let flush = async |e: &Engine, batch: &mut Vec<String>| -> common::Result<usize> {
-                if batch.is_empty() {
-                    return Ok(0);
-                }
-                let sql = format!("INSERT INTO {table} VALUES {};", batch.join(", "));
-                let n = batch.len();
-                e.execute(&sql).await?;
-                batch.clear();
-                Ok(n)
-            };
-            for line in lines {
-                let vals: Vec<String> = line
-                    .split(',')
-                    .map(|v| format!("'{}'", v.trim().replace('\'', "''")))
-                    .collect();
-                batch.push(format!("({})", vals.join(", ")));
-                if batch.len() >= 100 {
-                    total += flush(&e, &mut batch).await?;
-                }
-            }
-            total += flush(&e, &mut batch).await?;
-            e.flush().await?;
-            println!("imported {total} row(s) into {table} from {file}");
-            Ok(())
-        }
-        // `infinity fulltext-bench <dir> <mode> <corpus.jsonl> [batch]`: the
-        // reference's `fulltext_benchmark` (insert/import/merge/query).
-        "fulltext-bench" => {
-            let mode = args.get(2).cloned().unwrap_or_else(|| "query".into());
-            let corpus = args.get(3).cloned().unwrap_or_default();
-            if corpus.is_empty() {
-                return Err(common::Error::Invalid(
-                    "fulltext-bench needs a corpus.jsonl path".into(),
-                ));
-            }
-            let batch: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
-            fulltext_bench::run(&dir, &mode, &corpus, batch).await
-        }
-        "conformance" => {
-            let slt_dir = dir.to_string_lossy().to_string();
-            run_conformance(&slt_dir).await
-        }
-        "smoke" => run_smoke(&dir).await,
-        _ => usage(),
+    if let Some(result) = run_catalog_command(cmd, &dir, args).await {
+        return result;
     }
+    if let Some(result) = run_engine_command(cmd, &dir, args).await {
+        return result;
+    }
+    usage()
+}
+
+async fn run_catalog_command(cmd: &str, dir: &Path, args: &[String]) -> Option<common::Result<()>> {
+    Some(match cmd {
+        "create-table" => cmd_create_table(dir, args).await,
+        "list-tables" => cmd_list_tables(dir).await,
+        "put" => cmd_put(dir, args).await,
+        "get" => cmd_get(dir, args).await,
+        "recover" => cmd_recover(dir).await,
+        "dump-catalog" => cmd_dump_catalog(dir, args),
+        _ => return None,
+    })
+}
+
+async fn cmd_create_table(dir: &Path, args: &[String]) -> common::Result<()> {
+    let name = args.get(2).cloned().unwrap_or_else(|| "t".into());
+    let cols_csv = args.get(3).cloned().unwrap_or_else(|| "c0".into());
+    let columns: Vec<String> = cols_csv
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let c = open_catalog(dir.to_path_buf()).await?;
+    let t = c.create_table(&name, &columns)?;
+    c.flush()?;
+    let stored = stored_table_name(&c, &name, &t.name);
+    println!(
+        "created table id={} name={stored} columns={:?}",
+        t.id, t.columns
+    );
+    Ok(())
+}
+
+async fn cmd_list_tables(dir: &Path) -> common::Result<()> {
+    let c = open_catalog(dir.to_path_buf()).await?;
+    for t in c.list_tables()? {
+        println!("{} {} {:?}", t.id, t.name, t.columns);
+    }
+    Ok(())
+}
+
+async fn cmd_put(dir: &Path, args: &[String]) -> common::Result<()> {
+    let k = args.get(2).cloned().unwrap_or_else(|| "k".into());
+    let v = args.get(3).cloned().unwrap_or_else(|| "v".into());
+    let (m, _) = open_txn(dir.to_path_buf()).await?;
+    let mut t = m.begin();
+    t.put(k.clone().into_bytes(), v.clone().into_bytes());
+    let ts = m.commit(t).await?;
+    m.flush().await?;
+    println!("committed {k}={v} at ts={ts}");
+    Ok(())
+}
+
+async fn cmd_get(dir: &Path, args: &[String]) -> common::Result<()> {
+    let k = args.get(2).cloned().unwrap_or_else(|| "k".into());
+    let (_, store) = open_txn(dir.to_path_buf()).await?;
+    match store.get(k.as_bytes())? {
+        Some(v) => println!("{k}={}", String::from_utf8_lossy(&v)),
+        None => println!("{k}=(none)"),
+    }
+    Ok(())
+}
+
+async fn cmd_recover(dir: &Path) -> common::Result<()> {
+    let (m, store) = open_txn(dir.to_path_buf()).await?;
+    let n = m.recover(0).await?;
+    println!("replayed {n} WAL record(s)");
+    for (k, v) in store.scan_prefix(b"")? {
+        println!(
+            "{}={}",
+            String::from_utf8_lossy(&k),
+            String::from_utf8_lossy(&v)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_dump_catalog(dir: &Path, args: &[String]) -> common::Result<()> {
+    // Raw `key<tab>hex` for every pair in the catalog store.
+    let store = storage::open_store(&catalog_dir(dir))?;
+    let filter = args.get(2).cloned();
+    for (k, v) in store.scan_prefix(b"")? {
+        let key = String::from_utf8_lossy(&k);
+        if let Some(f) = &filter {
+            if !key.contains(f.as_str()) {
+                continue;
+            }
+        }
+        let mut hex = String::with_capacity(v.len() * 2);
+        for b in &v {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
+        println!("{key}\t{hex}");
+    }
+    Ok(())
+}
+
+async fn run_engine_command(cmd: &str, dir: &Path, args: &[String]) -> Option<common::Result<()>> {
+    Some(match cmd {
+        "query" => cmd_query(dir, args).await,
+        "serve" => cmd_serve(dir, args).await,
+        "bench" => cmd_bench(dir, args).await,
+        "write-bench" => cmd_write_bench(dir, args).await,
+        "knn-bench" => cmd_knn_bench(dir, args).await,
+        "import-csv" => cmd_import_csv(dir, args).await,
+        "fulltext-bench" => cmd_fulltext_bench(dir, args).await,
+        "conformance" => cmd_conformance(dir).await,
+        "smoke" => run_smoke(dir).await,
+        _ => return None,
+    })
+}
+
+async fn cmd_query(dir: &Path, args: &[String]) -> common::Result<()> {
+    let sql = args[2..].join(" ");
+    let e = Arc::new(Engine::open_async(dir, Default::default()).await?);
+    e.install_engine_handle();
+    for r in e.execute(&sql).await? {
+        print_result(&r);
+    }
+    let t_flush = Instant::now();
+    e.flush().await?;
+    if std::env::var_os("INFINITY_PROFILE_IMPORT").is_some() {
+        eprintln!("flush profile: {:?}", t_flush.elapsed());
+    }
+    Ok(())
+}
+
+async fn cmd_serve(dir: &Path, args: &[String]) -> common::Result<()> {
+    // Extension: `infinity serve <dir> [host:port] [-f <path>]` — the engine
+    // opened with the settings from `-f`, or its defaults when there is none,
+    // plus both front ends.
+    let (positionals, config_path) = parse_serve_subcommand(&args[1..]);
+    let addr = positionals
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "0.0.0.0:23817".into());
+    let http_addr = std::env::var("INFINITY_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:23820".into());
+    let text = match config_path {
+        Some(path) => std::fs::read_to_string(&path).map_err(|e| common::Error::Io {
+            path: PathBuf::from(&path),
+            source: e,
+        })?,
+        None => String::new(),
+    };
+    let options = executor::EngineOptions {
+        snapshot_dir: configured_path(&text, "snapshot_dir"),
+        catalog_dir: configured_path(&text, "catalog_dir"),
+        ..Default::default()
+    };
+    let engine = std::sync::Arc::new(executor::Engine::open_async(dir, options).await?);
+    configure_server(&engine, &text, false).await?;
+    let http = server::http::HttpServer::bind(&http_addr, engine.clone())?;
+    println!("http listening on {}", http.local_addr()?);
+    executor::scheduler().spawn_task(http.serve());
+
+    // A PostgreSQL bind failure leaves the Thrift and HTTP front ends usable.
+    let pg_addr = std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| "0.0.0.0:5432".into());
+    match server::pg::PgServer::bind(&pg_addr, engine.clone()) {
+        Ok(pg) => {
+            println!("pg listening on {}", pg.local_addr()?);
+            executor::scheduler().spawn_task(pg.serve());
+        }
+        Err(e) => println!("pg disabled, cannot bind {pg_addr}: {e:?}"),
+    }
+
+    let server = server::Server::bind_with_engine(&addr, engine.clone())?;
+    println!("serving on {}", server.local_addr()?);
+    serve_until_shutdown(server, engine).await;
+    Ok(())
+}
+
+async fn cmd_bench(dir: &Path, args: &[String]) -> common::Result<()> {
+    let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
+    let e = Engine::open_async(dir, Default::default()).await?;
+    // Gate E runs the driver twice over the same directory and compares the two
+    // runs, so each one must start from an empty table.
+    let _ = e.execute("DROP TABLE IF EXISTS t;").await;
+    let _ = e.execute("CREATE TABLE t (id INT, name VARCHAR);").await;
+    let t0 = Instant::now();
+    let mut i = 0;
+    while i < n {
+        let batch = (n - i).min(100); // batched durable commits
+        let vals: Vec<String> = (0..batch)
+            .map(|j| {
+                let id = i + j;
+                format!("({id}, 'v{id}')")
+            })
+            .collect();
+        e.execute(&format!("INSERT INTO t VALUES {};", vals.join(", ")))
+            .await?;
+        i += batch;
+    }
+    let ins = t0.elapsed();
+    let t1 = Instant::now();
+    let r = e.execute("SELECT * FROM t;").await?;
+    let sel = t1.elapsed();
+    e.flush().await?;
+    let rows = match &r[0] {
+        QueryResult::Rows { rows, .. } => rows.len(),
+        _ => 0,
+    };
+    println!(
+        "insert: {n} rows in {:?} ({:.0} rows/s)",
+        ins,
+        n as f64 / ins.as_secs_f64()
+    );
+    println!("select: {rows} rows in {:?}", sel);
+    // Machine-readable lines consumed by
+    // `tools/ci_tools/check_benchmark_result.py` (Gate E).
+    println!("Total cost : {:.6} s", ins.as_secs_f64());
+    println!("Total cost : {:.6} s", sel.as_secs_f64());
+    Ok(())
+}
+
+async fn cmd_write_bench(dir: &Path, args: &[String]) -> common::Result<()> {
+    // `infinity write-bench <dir> [rows] [batch] [lang] [shapes]`.
+    let rows: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20_000);
+    let batch: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
+    let lang = args.get(4).cloned().unwrap_or_else(|| "en".into());
+    let shapes = args.get(5).cloned().unwrap_or_else(|| "all-shapes".into());
+    write_bench::run(dir, rows, batch.max(1), &lang, &shapes).await
+}
+
+fn knn_recall_hits(out: &[QueryResult], want: &[i32]) -> (usize, usize) {
+    let mut got: Vec<u64> = Vec::new();
+    if let Some(QueryResult::Rows { rows, .. }) = out.first() {
+        for row in rows {
+            if let Some(v) = row.first() {
+                if let Ok(id) = v.to_slt_string().parse::<u64>() {
+                    got.push(id);
+                }
+            }
+        }
+    }
+    let want: std::collections::HashSet<u64> = want.iter().map(|id| *id as u64).collect();
+    let hits = got.iter().filter(|id| want.contains(id)).count();
+    (hits, want.len())
+}
+
+async fn cmd_knn_bench(dir: &Path, args: &[String]) -> common::Result<()> {
+    let query_path = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "sift_query.fvecs".into());
+    let truth_path = args.get(3).cloned().unwrap_or_default();
+    let ef: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(200);
+    let topk: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(100);
+    let table = args.get(6).map(String::as_str).unwrap_or("sift");
+    let queries = read_fvecs(&query_path)?;
+    let truth = if truth_path.is_empty() {
+        Vec::new()
+    } else {
+        read_ivecs(&truth_path)?
+    };
+    let e = Engine::open_async(dir, Default::default()).await?;
+    // `knn_query_benchmark` runs two warm-up loops before it times.
+    let warm = queries.iter().take(5);
+    for q in warm {
+        let _ = e.execute(&knn_sql(table, q, topk, ef)).await?;
+    }
+    let mut latencies = Vec::with_capacity(queries.len());
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for (qi, q) in queries.iter().enumerate() {
+        let t0 = Instant::now();
+        let out = e.execute(&knn_sql(table, q, topk, ef)).await?;
+        latencies.push(t0.elapsed().as_secs_f64());
+        if let Some(want) = truth.get(qi) {
+            let (hit, expected) = knn_recall_hits(&out, want);
+            hits += hit;
+            total += expected;
+        }
+    }
+    let mut sorted = latencies.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let sum: f64 = latencies.iter().sum();
+    let recall = if total > 0 {
+        hits as f64 / total as f64
+    } else {
+        0.0
+    };
+    println!("knn-bench: {} queries, topk {topk}, ef {ef}", queries.len());
+    println!("Total cost : {sum:.6} s");
+    println!("qps: {:.2}", queries.len() as f64 / sum);
+    println!("lat p50: {:.3} ms", sorted[sorted.len() / 2] * 1000.0);
+    println!(
+        "lat p95: {:.3} ms",
+        sorted[(sorted.len() as f64 * 0.95) as usize] * 1000.0
+    );
+    println!("recall@{topk}: {recall:.4}");
+    Ok(())
+}
+
+async fn cmd_import_csv(dir: &Path, args: &[String]) -> common::Result<()> {
+    let table = args.get(2).cloned().unwrap_or_else(|| "t".into());
+    let file = args.get(3).cloned().unwrap_or_default();
+    if file.is_empty() {
+        return Err(common::Error::Invalid(
+            "import-csv needs a file path".into(),
+        ));
+    }
+    let text = std::fs::read_to_string(&file).map_err(|e| common::Error::io(&file, e))?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header: Vec<String> = lines
+        .next()
+        .ok_or_else(|| common::Error::Invalid("empty csv".into()))?
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let e = Engine::open_async(dir, Default::default()).await?;
+    // create the table if it does not exist (all columns VARCHAR)
+    let cols: Vec<String> = header.iter().map(|c| format!("{c} VARCHAR")).collect();
+    let _ = e
+        .execute(&format!("CREATE TABLE {table} ({});", cols.join(", ")))
+        .await;
+
+    let mut total = 0usize;
+    let mut batch: Vec<String> = Vec::new();
+    // An async closure: every batch is a statement the engine awaits.
+    let flush = async |e: &Engine, batch: &mut Vec<String>| -> common::Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let sql = format!("INSERT INTO {table} VALUES {};", batch.join(", "));
+        let n = batch.len();
+        e.execute(&sql).await?;
+        batch.clear();
+        Ok(n)
+    };
+    for line in lines {
+        let vals: Vec<String> = line
+            .split(',')
+            .map(|v| format!("'{}'", v.trim().replace('\'', "''")))
+            .collect();
+        batch.push(format!("({})", vals.join(", ")));
+        if batch.len() >= 100 {
+            total += flush(&e, &mut batch).await?;
+        }
+    }
+    total += flush(&e, &mut batch).await?;
+    e.flush().await?;
+    println!("imported {total} row(s) into {table} from {file}");
+    Ok(())
+}
+
+async fn cmd_fulltext_bench(dir: &Path, args: &[String]) -> common::Result<()> {
+    // `infinity fulltext-bench <dir> <mode> <corpus.jsonl> [batch]`: the
+    // reference's `fulltext_benchmark` (insert/import/merge/query).
+    let mode = args.get(2).cloned().unwrap_or_else(|| "query".into());
+    let corpus = args.get(3).cloned().unwrap_or_default();
+    if corpus.is_empty() {
+        return Err(common::Error::Invalid(
+            "fulltext-bench needs a corpus.jsonl path".into(),
+        ));
+    }
+    let batch: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(500);
+    fulltext_bench::run(dir, &mode, &corpus, batch).await
+}
+
+async fn cmd_conformance(dir: &Path) -> common::Result<()> {
+    let slt_dir = dir.to_string_lossy().to_string();
+    run_conformance(&slt_dir).await
 }
 
 fn print_result(r: &QueryResult) {
@@ -1350,131 +1416,5 @@ fn run_conformance_blocking(slt_dir: &str) -> common::Result<()> {
 }
 
 #[cfg(test)]
-mod config_parse_tests {
-    use super::*;
-
-    /// The usage text keeps the debug commands in their own line.
-    ///
-    /// They are this port's own, so presenting them beside `serve` and
-    /// `conformance` would read as if the reference had them; a reader who
-    /// deletes one group by mistake has this test to tell them.
-    #[test]
-    fn usage_lists_the_debug_commands_separately() {
-        let text = usage_text();
-        let (engine, debug) = text
-            .split_once("debug, no server:")
-            .unwrap_or_else(|| panic!("no debug section in:\n{text}"));
-        for name in DEBUG_SUBCOMMANDS {
-            assert!(debug.contains(name), "{name} is not under the debug line");
-            assert!(
-                !engine.contains(name),
-                "{name} is listed as an engine command"
-            );
-        }
-        // A real engine command stays out of the debug line.
-        assert!(engine.contains("serve"));
-        assert!(!debug.contains("serve"));
-    }
-
-    /// `create-table` reports the name the catalog stored, not the argument.
-    ///
-    /// A bare argument is recorded qualified (`default_db.t`), so echoing what
-    /// the user typed made `create-table` and `list-tables` disagree about the
-    /// same table.
-    #[test]
-    fn create_table_reports_the_stored_name() {
-        let dir = std::env::temp_dir().join(format!("infcli-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let c = Catalog::open(&dir).unwrap();
-
-        // A bare argument: the returned record already names it the way a later
-        // read will. `create_table` qualifies a bare name to `default_db`
-        // before it allocates the id, so the echo and the stored record are the
-        // same string and cannot disagree.
-        let t = c.create_table("t1", &["a".to_string()]).unwrap();
-        assert_eq!(t.name, "default_db.t1");
-        assert_eq!(stored_table_name(&c, "t1", &t.name), "default_db.t1");
-
-        // A qualified argument stays as given.
-        let t2 = c.create_table("default_db.t2", &["x".to_string()]).unwrap();
-        assert_eq!(
-            stored_table_name(&c, "default_db.t2", &t2.name),
-            "default_db.t2"
-        );
-
-        // Both names match what `list-tables` prints.
-        let listed: Vec<String> = c
-            .list_tables()
-            .unwrap()
-            .into_iter()
-            .map(|m| m.name)
-            .collect();
-        assert_eq!(listed, vec!["default_db.t1", "default_db.t2"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An inline comment after a quoted value is not part of the value.
-    ///
-    /// The shipped config documents each key with a trailing comment, and the
-    /// stricter validation would otherwise reject the size and stop startup.
-    #[test]
-    fn an_inline_comment_is_not_part_of_the_value() {
-        let text = "buffer_manager_size = \"512MB\" # container budget\n";
-        assert_eq!(
-            toml_value(text, "buffer_manager_size").as_deref(),
-            Some("512MB")
-        );
-        // A `#` inside the quotes is part of the value.
-        let text = "temp_dir = \"/var/inf#inity/tmp\"\n";
-        assert_eq!(
-            toml_value(text, "temp_dir").as_deref(),
-            Some("/var/inf#inity/tmp")
-        );
-        // No comment at all still works, and a bare number survives.
-        assert_eq!(
-            toml_value("cleanup_interval = 25\n", "cleanup_interval").as_deref(),
-            Some("25")
-        );
-    }
-
-    /// `serve <dir> [host:port] [-f <path>]` finds its config without
-    /// mistaking a positional for one, wherever the option sits.
-    ///
-    /// The `serve` arm used to pass an empty string to `configure_server`, so a
-    /// `-f` the operator wrote was parsed and then dropped: every `[wal]`
-    /// setting in the file was ignored on that entry point. The address was
-    /// read from `args[2]`, so `-f` before `host:port` became the address.
-    #[test]
-    fn serve_finds_its_config_among_the_positionals() {
-        let argv = |s: &[&str]| s.iter().map(|v| v.to_string()).collect::<Vec<_>>();
-        let serve = |s: &[&str]| {
-            let (positionals, config) = parse_serve_subcommand(&argv(s)[1..]);
-            (positionals, config)
-        };
-
-        // The option after the address.
-        let (p, config) = serve(&["serve", "/data", "127.0.0.1:23817", "-f", "c.toml"]);
-        assert_eq!(p, ["/data", "127.0.0.1:23817"]);
-        assert_eq!(config.as_deref(), Some("c.toml"));
-
-        // The option between the positionals: `-f` must not become the address.
-        let (p, config) = serve(&["serve", "/data", "-f", "c.toml", "127.0.0.1:23817"]);
-        assert_eq!(p, ["/data", "127.0.0.1:23817"]);
-        assert_eq!(config.as_deref(), Some("c.toml"));
-
-        let (p, config) = serve(&["serve", "/data", "--config=c.toml"]);
-        assert_eq!(p, ["/data"]);
-        assert_eq!(config.as_deref(), Some("c.toml"));
-
-        // No flag: the engine's own defaults, not a missing-file error.
-        let (p, config) = serve(&["serve", "/data"]);
-        assert_eq!(p, ["/data"]);
-        assert_eq!(config, None);
-
-        // A positional that merely contains the letters is not the flag, and
-        // `-m` is accepted without becoming one.
-        let (p, config) = serve(&["serve", "/data", "host-f:23817", "-m"]);
-        assert_eq!(p, ["/data", "host-f:23817"]);
-        assert_eq!(config, None);
-    }
-}
+#[path = "main_config_parse_tests_ut.rs"]
+mod config_parse_tests;

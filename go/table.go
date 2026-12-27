@@ -39,12 +39,8 @@ type Table struct {
 
 // Rename renames the table
 func (t *Table) Rename(newTableName string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -55,21 +51,9 @@ func (t *Table) Rename(newTableName string) (interface{}, error) {
 	req.NewTableName_ = newTableName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.RenameTable(ctx, req)
+	resp, err := callThriftMethod("rename table", t.db.conn.client.RenameTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to rename table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to rename table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Update table name on success
@@ -80,74 +64,27 @@ func (t *Table) Rename(newTableName string) (interface{}, error) {
 
 // CreateIndex creates an index
 func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType ConflictType, indexComment string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to CreateConflict
-	var createConflict thriftapi.CreateConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		createConflict = thriftapi.CreateConflict_Ignore
-	case ConflictTypeError:
-		createConflict = thriftapi.CreateConflict_Error
-	case ConflictTypeReplace:
-		createConflict = thriftapi.CreateConflict_Replace
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type")
+	createConflict, err := toCreateConflict(conflictType)
+	if err != nil {
+		return nil, err
 	}
 
 	// Convert IndexType to thrift IndexType
-	var thriftIndexType thriftapi.IndexType
-	switch indexInfo.IndexType {
-	case IndexTypeIVF:
-		thriftIndexType = thriftapi.IndexType_IVF
-	case IndexTypeHnsw:
-		thriftIndexType = thriftapi.IndexType_Hnsw
-	case IndexTypeFullText:
-		thriftIndexType = thriftapi.IndexType_FullText
-	case IndexTypeSecondary:
-		thriftIndexType = thriftapi.IndexType_Secondary
-	case IndexTypeSecondaryFunctional:
-		thriftIndexType = thriftapi.IndexType_SecondaryFunctional
-	case IndexTypeEMVB:
-		thriftIndexType = thriftapi.IndexType_EMVB
-	case IndexTypeBMP:
-		thriftIndexType = thriftapi.IndexType_BMP
-	case IndexTypeDiskAnn:
-		thriftIndexType = thriftapi.IndexType_DiskAnn
-	case IndexTypePLAID:
-		thriftIndexType = thriftapi.IndexType_PLAID
-	case IndexTypeSMVE:
-		thriftIndexType = thriftapi.IndexType_SMVE
-	case IndexTypeCSPANN:
-		thriftIndexType = thriftapi.IndexType_CSPANN
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidIndexType), "Invalid index type")
+	thriftIndexType, err := toThriftIndexType(indexInfo.IndexType)
+	if err != nil {
+		return nil, err
 	}
 
 	// Build the InitParameter list in sorted key order, for the same reason the
 	// insert columns are sorted: Go randomises map iteration, and the server
 	// records these options in the index definition - so an unsorted map made
 	// two identical `CREATE INDEX` calls write different WAL bytes.
-	var initParams []*thriftapi.InitParameter
-	if indexInfo.Params != nil {
-		keys := make([]string, 0, len(indexInfo.Params))
-		for key := range indexInfo.Params {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			param := thriftapi.NewInitParameter()
-			param.ParamName = key
-			param.ParamValue = indexInfo.Params[key]
-			initParams = append(initParams, param)
-		}
-	}
+	initParams := sortedInitParams(indexInfo.Params)
 
 	// Build thrift IndexInfo
 	thriftIndexInfo := thriftapi.NewIndexInfo()
@@ -178,46 +115,58 @@ func (t *Table) CreateIndex(indexName string, indexInfo *IndexInfo, conflictType
 	req.CreateOption = thriftapi.NewCreateOption()
 	req.CreateOption.ConflictType = createConflict
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.CreateIndex(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create index: %v", err),
-		)
-	}
+	return callThriftMethod("create index", t.db.conn.client.CreateIndex, req)
+}
 
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create index: %s", resp.ErrorMsg),
-		)
-	}
+var thriftIndexTypes = map[IndexType]thriftapi.IndexType{
+	IndexTypeIVF:                 thriftapi.IndexType_IVF,
+	IndexTypeHnsw:                thriftapi.IndexType_Hnsw,
+	IndexTypeFullText:            thriftapi.IndexType_FullText,
+	IndexTypeSecondary:           thriftapi.IndexType_Secondary,
+	IndexTypeSecondaryFunctional: thriftapi.IndexType_SecondaryFunctional,
+	IndexTypeEMVB:                thriftapi.IndexType_EMVB,
+	IndexTypeBMP:                 thriftapi.IndexType_BMP,
+	IndexTypeDiskAnn:             thriftapi.IndexType_DiskAnn,
+	IndexTypePLAID:               thriftapi.IndexType_PLAID,
+	IndexTypeSMVE:                thriftapi.IndexType_SMVE,
+	IndexTypeCSPANN:              thriftapi.IndexType_CSPANN,
+}
 
-	return resp, nil
+func toThriftIndexType(indexType IndexType) (thriftapi.IndexType, error) {
+	if ty, ok := thriftIndexTypes[indexType]; ok {
+		return ty, nil
+	}
+	return 0, NewInfinityException(int(ErrorCodeInvalidIndexType), "Invalid index type")
+}
+
+func sortedInitParams(params map[string]string) []*thriftapi.InitParameter {
+	var initParams []*thriftapi.InitParameter
+	if params != nil {
+		keys := make([]string, 0, len(params))
+		for key := range params {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			param := thriftapi.NewInitParameter()
+			param.ParamName = key
+			param.ParamValue = params[key]
+			initParams = append(initParams, param)
+		}
+	}
+	return initParams
 }
 
 // DropIndex drops an index
 func (t *Table) DropIndex(indexName string, conflictType ConflictType) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to DropConflict
-	var dropConflict thriftapi.DropConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		dropConflict = thriftapi.DropConflict_Ignore
-	case ConflictTypeError:
-		dropConflict = thriftapi.DropConflict_Error
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type")
+	dropConflict, err := toDropConflict(conflictType, "Invalid conflict type")
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -229,35 +178,13 @@ func (t *Table) DropIndex(indexName string, conflictType ConflictType) (interfac
 	req.DropOption = thriftapi.NewDropOption()
 	req.DropOption.ConflictType = dropConflict
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.DropIndex(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop index: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("drop index", t.db.conn.client.DropIndex, req)
 }
 
 // ShowIndex shows index details
 func (t *Table) ShowIndex(indexName string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -267,35 +194,13 @@ func (t *Table) ShowIndex(indexName string) (interface{}, error) {
 	req.TableName = t.tableName
 	req.IndexName = indexName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowIndex(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show index: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show index", t.db.conn.client.ShowIndex, req)
 }
 
 // ListIndexes lists all indexes
 func (t *Table) ListIndexes() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -304,35 +209,13 @@ func (t *Table) ListIndexes() (interface{}, error) {
 	req.DbName = t.db.dbName
 	req.TableName = t.tableName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ListIndex(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list indexes: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list indexes: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("list indexes", t.db.conn.client.ListIndex, req)
 }
 
 // DumpIndex dumps index information
 func (t *Table) DumpIndex(indexName string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -342,35 +225,13 @@ func (t *Table) DumpIndex(indexName string) (interface{}, error) {
 	req.TableName = t.tableName
 	req.IndexName = indexName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.DumpIndex(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to dump index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to dump index: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("dump index", t.db.conn.client.DumpIndex, req)
 }
 
 // ShowColumns shows all columns
 func (t *Table) ShowColumns() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -380,21 +241,9 @@ func (t *Table) ShowColumns() (interface{}, error) {
 	req.TableName = t.tableName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowColumns(ctx, req)
+	resp, err := callThriftMethod("show columns", t.db.conn.client.ShowColumns, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show columns: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show columns: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Build and return result
@@ -403,12 +252,8 @@ func (t *Table) ShowColumns() (interface{}, error) {
 
 // ShowSegments shows all segments
 func (t *Table) ShowSegments() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -418,21 +263,9 @@ func (t *Table) ShowSegments() (interface{}, error) {
 	req.TableName = t.tableName
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowSegments(ctx, req)
+	resp, err := callThriftMethod("show segments", t.db.conn.client.ShowSegments, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show segments: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show segments: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Build and return result
@@ -441,12 +274,8 @@ func (t *Table) ShowSegments() (interface{}, error) {
 
 // ShowSegment shows segment details
 func (t *Table) ShowSegment(segmentID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -456,35 +285,13 @@ func (t *Table) ShowSegment(segmentID int) (interface{}, error) {
 	req.TableName = t.tableName
 	req.SegmentID = int64(segmentID)
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowSegment(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show segment: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show segment: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show segment", t.db.conn.client.ShowSegment, req)
 }
 
 // ShowBlocks shows all blocks in a segment
 func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -495,21 +302,9 @@ func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
 	req.SegmentID = int64(segmentID)
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowBlocks(ctx, req)
+	resp, err := callThriftMethod("show blocks", t.db.conn.client.ShowBlocks, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show blocks: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show blocks: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	// Build and return result
@@ -518,12 +313,8 @@ func (t *Table) ShowBlocks(segmentID int) (interface{}, error) {
 
 // ShowBlock shows block details
 func (t *Table) ShowBlock(segmentID int, blockID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -534,35 +325,13 @@ func (t *Table) ShowBlock(segmentID int, blockID int) (interface{}, error) {
 	req.SegmentID = int64(segmentID)
 	req.BlockID = int64(blockID)
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowBlock(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show block: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show block: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show block", t.db.conn.client.ShowBlock, req)
 }
 
 // ShowBlockColumn shows column information for a block
 func (t *Table) ShowBlockColumn(segmentID int, blockID int, columnID int) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -574,37 +343,15 @@ func (t *Table) ShowBlockColumn(segmentID int, blockID int, columnID int) (inter
 	req.BlockID = int64(blockID)
 	req.ColumnID = int64(columnID)
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.ShowBlockColumn(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show block column: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show block column: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show block column", t.db.conn.client.ShowBlockColumn, req)
 }
 
 // Insert inserts data
 // data can be a single map (one row) or a slice of maps (multiple rows)
 // Each map represents a row with column names as keys and values as column values
 func (t *Table) Insert(data interface{}) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Convert data to slice of maps
@@ -681,35 +428,29 @@ func (t *Table) Insert(data interface{}) (interface{}, error) {
 	req.TableName = t.tableName
 	req.Fields = fields
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Insert(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to insert data: %v", err),
-		)
-	}
+	return callThriftMethod("insert data", t.db.conn.client.Insert, req)
+}
 
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to insert data: %s", resp.ErrorMsg),
-		)
-	}
+var thriftCopyFileTypes = map[CopyFileType]thriftapi.CopyFileType{
+	CopyFileTypeCSV:   thriftapi.CopyFileType_CSV,
+	CopyFileTypeJSON:  thriftapi.CopyFileType_JSON,
+	CopyFileTypeJSONL: thriftapi.CopyFileType_JSONL,
+	CopyFileTypeFVECS: thriftapi.CopyFileType_FVECS,
+	CopyFileTypeCSR:   thriftapi.CopyFileType_CSR,
+	CopyFileTypeBVECS: thriftapi.CopyFileType_BVECS,
+}
 
-	return resp, nil
+func thriftCopyFileTypeOf(kind CopyFileType) (thriftapi.CopyFileType, error) {
+	if ty, ok := thriftCopyFileTypes[kind]; ok {
+		return ty, nil
+	}
+	return 0, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", kind))
 }
 
 // ImportData imports data from a file
 func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Use default import options if nil
@@ -722,23 +463,9 @@ func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interf
 	thriftImportOption.Delimiter = string(importOptions.Delimiter)
 	thriftImportOption.HasHeader = importOptions.HasHeader
 
-	// Convert CopyFileType to thrift CopyFileType
-	var thriftCopyFileType thriftapi.CopyFileType
-	switch importOptions.CopyFileType {
-	case CopyFileTypeCSV:
-		thriftCopyFileType = thriftapi.CopyFileType_CSV
-	case CopyFileTypeJSON:
-		thriftCopyFileType = thriftapi.CopyFileType_JSON
-	case CopyFileTypeJSONL:
-		thriftCopyFileType = thriftapi.CopyFileType_JSONL
-	case CopyFileTypeFVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_FVECS
-	case CopyFileTypeCSR:
-		thriftCopyFileType = thriftapi.CopyFileType_CSR
-	case CopyFileTypeBVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_BVECS
-	default:
-		return nil, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", importOptions.CopyFileType))
+	thriftCopyFileType, err := thriftCopyFileTypeOf(importOptions.CopyFileType)
+	if err != nil {
+		return nil, err
 	}
 	thriftImportOption.CopyFileType = thriftCopyFileType
 
@@ -750,35 +477,13 @@ func (t *Table) ImportData(filePath string, importOptions *ImportOption) (interf
 	req.FileName = filePath
 	req.ImportOption = thriftImportOption
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Import(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to import data: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to import data: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("import data", t.db.conn.client.Import, req)
 }
 
 // ExportData exports data to a file
 func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns []string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Use default export options if nil
@@ -794,23 +499,9 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 	thriftExportOption.Limit = int64(exportOptions.Limit)
 	thriftExportOption.RowLimit = int64(exportOptions.RowLimit)
 
-	// Convert CopyFileType to thrift CopyFileType
-	var thriftCopyFileType thriftapi.CopyFileType
-	switch exportOptions.CopyFileType {
-	case CopyFileTypeCSV:
-		thriftCopyFileType = thriftapi.CopyFileType_CSV
-	case CopyFileTypeJSON:
-		thriftCopyFileType = thriftapi.CopyFileType_JSON
-	case CopyFileTypeJSONL:
-		thriftCopyFileType = thriftapi.CopyFileType_JSONL
-	case CopyFileTypeFVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_FVECS
-	case CopyFileTypeCSR:
-		thriftCopyFileType = thriftapi.CopyFileType_CSR
-	case CopyFileTypeBVECS:
-		thriftCopyFileType = thriftapi.CopyFileType_BVECS
-	default:
-		return nil, NewInfinityException(int(ErrorCodeImportFileFormatError), fmt.Sprintf("Invalid copy file type: %d", exportOptions.CopyFileType))
+	thriftCopyFileType, err := thriftCopyFileTypeOf(exportOptions.CopyFileType)
+	if err != nil {
+		return nil, err
 	}
 	thriftExportOption.CopyFileType = thriftCopyFileType
 
@@ -823,44 +514,32 @@ func (t *Table) ExportData(filePath string, exportOptions *ExportOption, columns
 	req.ExportOption = thriftExportOption
 	req.Columns = columns
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Export(ctx, req)
+	return callThriftMethod("export data", t.db.conn.client.Export, req)
+}
+
+func parseOptionalFilter(cond, label string) (*thriftapi.ParsedExpr, error) {
+	if cond == "" {
+		return nil, nil
+	}
+	expr, err := ParseFilter(cond)
 	if err != nil {
 		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to export data: %v", err),
+			int(ErrorCodeInvalidParameterValue),
+			fmt.Sprintf("Failed to parse %s: %v", label, err),
 		)
 	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to export data: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return expr, nil
 }
 
 // Delete deletes rows
 func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
-	// Parse the condition if provided
-	var whereExpr *thriftapi.ParsedExpr
-	var err error
-	if cond != "" {
-		whereExpr, err = ParseFilter(cond)
-		if err != nil {
-			return nil, NewInfinityException(
-				int(ErrorCodeInvalidParameterValue),
-				fmt.Sprintf("Failed to parse delete condition: %v", err),
-			)
-		}
+	whereExpr, err := parseOptionalFilter(cond, "delete condition")
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -870,44 +549,18 @@ func (t *Table) Delete(cond string) (*thriftapi.DeleteResponse, error) {
 	req.SessionID = t.db.conn.GetSessionID()
 	req.WhereExpr = whereExpr
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Delete(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to delete rows: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to delete rows: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("delete rows", t.db.conn.client.Delete, req)
 }
 
 // Update updates rows matching the condition with the provided data
 func (t *Table) Update(cond string, data map[string]interface{}) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
-	// Parse the condition if provided
-	var whereExpr *thriftapi.ParsedExpr
-	var err error
-	if cond != "" {
-		whereExpr, err = ParseFilter(cond)
-		if err != nil {
-			return nil, NewInfinityException(
-				int(ErrorCodeInvalidParameterValue),
-				fmt.Sprintf("Failed to parse update condition: %v", err),
-			)
-		}
+	whereExpr, err := parseOptionalFilter(cond, "update condition")
+	if err != nil {
+		return nil, err
 	}
 
 	// Build update expressions, in sorted column order.
@@ -952,170 +605,97 @@ func (t *Table) Update(cond string, data map[string]interface{}) (interface{}, e
 	req.WhereExpr = whereExpr
 	req.UpdateExprArray = updateExprArray
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Update(ctx, req)
+	return callThriftMethod("update rows", t.db.conn.client.Update, req)
+}
+
+// ensureQueryBuilder reports whether the table can accept another query clause.
+func (t *Table) ensureQueryBuilder() bool {
+	if t.err != nil {
+		return false
+	}
+	if t.queryBuilder == nil {
+		t.queryBuilder = NewQueryBuilder()
+	}
+	return true
+}
+
+func (t *Table) applyQueryBuilder(qb *QueryBuilder, err error) *Table {
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to update rows: %v", err),
-		)
+		t.err = err
+		return t
 	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to update rows: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	t.queryBuilder = qb
+	return t
 }
 
 // MatchDense performs dense vector search
 func (t *Table) MatchDense(vectorColumnName string, embeddingData interface{}, embeddingDataType string, distanceType string, topN int, knnParams map[string]string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.MatchDense(vectorColumnName, embeddingData, embeddingDataType, distanceType, topN, knnParams)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.MatchDense(vectorColumnName, embeddingData, embeddingDataType, distanceType, topN, knnParams))
 }
 
 // MatchText performs full-text search
 func (t *Table) MatchText(fields string, matchingText string, topN int, extraOptions map[string]string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.MatchText(fields, matchingText, topN, extraOptions)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.MatchText(fields, matchingText, topN, extraOptions))
 }
 
 // MatchTensor performs tensor search
 func (t *Table) MatchTensor(columnName string, queryData interface{}, queryDataType string, topN int, extraOption map[string]string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.MatchTensor(columnName, queryData, queryDataType, topN, extraOption)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.MatchTensor(columnName, queryData, queryDataType, topN, extraOption))
 }
 
 // MatchSparse performs sparse vector search
 func (t *Table) MatchSparse(vectorColumnName string, sparseData *SparseVector, distanceType string, topN int, optParams map[string]string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.MatchSparse(vectorColumnName, sparseData, distanceType, topN, optParams)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.MatchSparse(vectorColumnName, sparseData, distanceType, topN, optParams))
 }
 
 // Fusion combines multiple search results
 func (t *Table) Fusion(method string, topN int, fusionParams map[string]interface{}) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.Fusion(method, topN, fusionParams)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.Fusion(method, topN, fusionParams))
 }
 
 // Output specifies output columns
 func (t *Table) Output(columns []string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.Output(columns)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.Output(columns))
 }
 
 // Highlight specifies highlight columns
 func (t *Table) Highlight(columns []string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.Highlight(columns)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.Highlight(columns))
 }
 
 // Filter applies filter
 func (t *Table) Filter(filter string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.Filter(filter)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.Filter(filter))
 }
 
 // Limit sets limit
 func (t *Table) Limit(limit int) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
-	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
 	}
 	t.queryBuilder = t.queryBuilder.Limit(limit)
 	return t
@@ -1123,11 +703,8 @@ func (t *Table) Limit(limit int) *Table {
 
 // Offset sets offset
 func (t *Table) Offset(offset int) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
-	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
 	}
 	t.queryBuilder = t.queryBuilder.Offset(offset)
 	return t
@@ -1135,62 +712,32 @@ func (t *Table) Offset(offset int) *Table {
 
 // GroupBy groups results
 func (t *Table) GroupBy(groupByExprList interface{}) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.GroupBy(groupByExprList)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.GroupBy(groupByExprList))
 }
 
 // Having applies having clause
 func (t *Table) Having(havingExpr string) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.Having(havingExpr)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.Having(havingExpr))
 }
 
 // Sort sorts results
 func (t *Table) Sort(orderByExprList [][2]interface{}) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
 	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-	queryBuilder, err := t.queryBuilder.Sort(orderByExprList)
-	if err != nil {
-		t.err = err
-		return t
-	}
-	t.queryBuilder = queryBuilder
-	return t
+	return t.applyQueryBuilder(t.queryBuilder.Sort(orderByExprList))
 }
 
 // Option sets options
 func (t *Table) Option(optionKV map[string]interface{}) *Table {
-	if t.err != nil {
+	if !t.ensureQueryBuilder() {
 		return t
-	}
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
 	}
 	t.queryBuilder.Option(optionKV)
 	return t
@@ -1272,37 +819,33 @@ func (t *Table) ToString() string {
 	return string(jsonBytes)
 }
 
-// ToResult executes query and returns result
-func (t *Table) ToResult() (interface{}, error) {
-	// Register the reset before the early returns: the `t.err != nil` path
-	// below returns the previous failure, and a reset registered after it
-	// never ran, so the Table stayed poisoned and the next legitimate query
-	// reported that old error (3069) too.
-	defer func() {
-		if t.queryBuilder != nil {
-			t.queryBuilder.Reset()
-		}
-		t.err = nil
-	}()
-
-	if t.err != nil {
-		return nil, t.err
-	}
-
+func (t *Table) ensureOpen() error {
 	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
+		return NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
 	}
-
 	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
 	}
+	return nil
+}
 
-	// Initialize query builder if not exists
+func (t *Table) ensureConnected() error {
+	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
+// connectionError returns the error for an unusable table connection.
+func (t *Table) connectionError() error {
+	return t.ensureOpen()
+}
+
+// newSelectRequest builds a SelectRequest from the current query builder.
+func (t *Table) newSelectRequest() *thriftapi.SelectRequest {
 	if t.queryBuilder == nil {
 		t.queryBuilder = NewQueryBuilder()
 	}
-
-	// Build select request from query builder
 	req := thriftapi.NewSelectRequest()
 	req.SessionID = t.db.conn.GetSessionID()
 	req.DbName = t.db.dbName
@@ -1356,8 +899,11 @@ func (t *Table) ToResult() (interface{}, error) {
 	// Set total hits count
 	totalHitsCount := t.queryBuilder.GetTotalHitsCount()
 	req.TotalHitsCount = &totalHitsCount
+	return req
+}
 
-	// Call thrift Select
+func (t *Table) executeSelect() (*thriftapi.SelectResponse, error) {
+	req := t.newSelectRequest()
 	ctx := context.Background()
 	resp, err := t.db.conn.client.Select(ctx, req)
 	if err != nil {
@@ -1366,15 +912,46 @@ func (t *Table) ToResult() (interface{}, error) {
 			fmt.Sprintf("Failed to execute query: %v", err),
 		)
 	}
-
-	// Check response error code
 	if resp.ErrorCode != 0 {
 		return nil, NewInfinityException(
 			int(resp.ErrorCode),
 			fmt.Sprintf("Failed to execute query: %s", resp.ErrorMsg),
 		)
 	}
+	return resp, nil
+}
 
+func (t *Table) resetQuery() {
+	if t.queryBuilder != nil {
+		t.queryBuilder.Reset()
+	}
+	t.err = nil
+}
+
+// checkQueryError returns the deferred query error or a lost connection.
+func (t *Table) checkQueryError() error {
+	if t.err != nil {
+		return t.err
+	}
+	return t.connectionError()
+}
+
+// ToResult executes query and returns result
+func (t *Table) ToResult() (interface{}, error) {
+	// Register the reset before the early returns: the `t.err != nil` path
+	// below returns the previous failure, and a reset registered after it
+	// never ran, so the Table stayed poisoned and the next legitimate query
+	// reported that old error (3069) too.
+	defer t.resetQuery()
+
+	if err := t.checkQueryError(); err != nil {
+		return nil, err
+	}
+
+	resp, err := t.executeSelect()
+	if err != nil {
+		return nil, err
+	}
 	// Build and return result
 	return buildResult(resp)
 }
@@ -1393,103 +970,16 @@ type DataFrame struct {
 func (t *Table) ToDataFrame() (*DataFrame, error) {
 	// Same as `ToResult`: the reset has to cover the early return that hands
 	// back a previous failure.
-	defer func() {
-		if t.queryBuilder != nil {
-			t.queryBuilder.Reset()
-		}
-		t.err = nil
-	}()
+	defer t.resetQuery()
 
-	if t.err != nil {
-		return nil, t.err
+	if err := t.checkQueryError(); err != nil {
+		return nil, err
 	}
 
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
-	}
-
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-
-	// Initialize query builder if not exists
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-
-	// Build select request from query builder
-	req := thriftapi.NewSelectRequest()
-	req.SessionID = t.db.conn.GetSessionID()
-	req.DbName = t.db.dbName
-	req.TableName = t.tableName
-
-	// Set select list (columns)
-	if columns := t.queryBuilder.GetColumns(); columns != nil {
-		req.SelectList = columns
-	}
-
-	// Set highlight list
-	if highlight := t.queryBuilder.GetHighlight(); highlight != nil {
-		req.HighlightList = &highlight
-	}
-
-	// Set search expression
-	if search := t.queryBuilder.GetSearch(); search != nil {
-		req.SearchExpr = search
-	}
-
-	// Set where expression (filter)
-	if filter := t.queryBuilder.GetFilter(); filter != nil {
-		req.WhereExpr = filter
-	}
-
-	// Set group by list
-	if groupby := t.queryBuilder.GetGroupBy(); groupby != nil {
-		req.GroupByList = &groupby
-	}
-
-	// Set having expression
-	if having := t.queryBuilder.GetHaving(); having != nil {
-		req.HavingExpr = having
-	}
-
-	// Set limit expression
-	if limit := t.queryBuilder.GetLimit(); limit != nil {
-		req.LimitExpr = limit
-	}
-
-	// Set offset expression
-	if offset := t.queryBuilder.GetOffset(); offset != nil {
-		req.OffsetExpr = offset
-	}
-
-	// Set order by list (sort)
-	if sort := t.queryBuilder.GetSort(); sort != nil {
-		req.OrderByList = &sort
-	}
-
-	// Set total hits count
-	totalHitsCount := t.queryBuilder.GetTotalHitsCount()
-	req.TotalHitsCount = &totalHitsCount
-
-	// Call thrift Select
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Select(ctx, req)
+	resp, err := t.executeSelect()
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to execute query: %v", err),
-		)
+		return nil, err
 	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to execute query: %s", resp.ErrorMsg),
-		)
-	}
-
 	// Build DataFrame from response - handle concatenated VARCHAR columns
 	return buildDataFrame(resp)
 }
@@ -1536,155 +1026,136 @@ func buildDataFrame(resp *thriftapi.SelectResponse) (*DataFrame, error) {
 // parseColumnVectorsJoined parses column vectors by first joining all byte slices
 // This handles the case where Infinity returns all VARCHAR rows concatenated
 // into a single byte slice (like Python's column_vector_to_list does)
+type columnVectorParser func(columnType thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, columnVectors [][]byte, allBytes []byte) []interface{}
+
+func toInterfaces[T any](in []T) []interface{} {
+	out := make([]interface{}, len(in))
+	for i, v := range in {
+		out[i] = v
+	}
+	return out
+}
+
+func parseIntColumnVectors(columnType thriftapi.ColumnType, _ *thriftapi.PhysicalType, columnVectors [][]byte, _ []byte) []interface{} {
+	return toInterfaces(parseIntVector(bytes.Join(columnVectors, nil), columnType))
+}
+
+func parseFloatColumnVectors(columnType thriftapi.ColumnType, _ *thriftapi.PhysicalType, columnVectors [][]byte, _ []byte) []interface{} {
+	return toInterfaces(parseFloatVector(bytes.Join(columnVectors, nil), columnType))
+}
+
+func parseStringColumnVectors(_ thriftapi.ColumnType, _ *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	return toInterfaces(parseStringVector(allBytes))
+}
+
+func parseBoolColumnVectors(_ thriftapi.ColumnType, _ *thriftapi.PhysicalType, columnVectors [][]byte, _ []byte) []interface{} {
+	return toInterfaces(parseBoolVector(bytes.Join(columnVectors, nil)))
+}
+
+func parseRowIDColumnVectors(_ thriftapi.ColumnType, _ *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	return toInterfaces(parseRowIDVector(allBytes))
+}
+
+func parseEmbeddingColumnVectors(_ thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if physicalType != nil && physicalType.EmbeddingType != nil {
+		return toInterfaces(parseEmbeddingVector(allBytes, physicalType.EmbeddingType))
+	}
+	return []interface{}{allBytes}
+}
+
+func parseTensorColumnVectors(_ thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if physicalType != nil && physicalType.EmbeddingType != nil {
+		return toInterfaces(parseTensorVector(allBytes, physicalType.EmbeddingType))
+	}
+	return []interface{}{allBytes}
+}
+
+func parseTensorArrayColumnVectors(_ thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if physicalType != nil && physicalType.EmbeddingType != nil {
+		return toInterfaces(parseTensorArrayVector(allBytes, physicalType.EmbeddingType))
+	}
+	return []interface{}{allBytes}
+}
+
+func parseSparseColumnVectors(_ thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if physicalType != nil && physicalType.SparseType != nil {
+		return toInterfaces(parseSparseVector(allBytes, physicalType.SparseType))
+	}
+	return []interface{}{allBytes}
+}
+
+func parseArrayColumnVectors(_ thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if physicalType != nil && physicalType.ArrayType != nil {
+		return toInterfaces(parseArrayVector(allBytes, physicalType.ArrayType))
+	}
+	return []interface{}{allBytes}
+}
+
+func parseInt32ColumnVectors(_ thriftapi.ColumnType, _ *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if len(allBytes)%4 != 0 {
+		return []interface{}{allBytes}
+	}
+	values := make([]interface{}, 0, len(allBytes)/4)
+	for i := 0; i+4 <= len(allBytes); i += 4 {
+		values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
+	}
+	return values
+}
+
+func parseDateTimeColumnVectors(_ thriftapi.ColumnType, _ *thriftapi.PhysicalType, _ [][]byte, allBytes []byte) []interface{} {
+	if len(allBytes)%8 != 0 {
+		return []interface{}{allBytes}
+	}
+	values := make([]interface{}, 0, len(allBytes)/8)
+	for i := 0; i+8 <= len(allBytes); i += 8 {
+		day := int32(binary.LittleEndian.Uint32(allBytes[i : i+4]))
+		sec := int32(binary.LittleEndian.Uint32(allBytes[i+4 : i+8]))
+		values = append(values, fmt.Sprintf("%d %d", day, sec))
+	}
+	return values
+}
+
+var columnVectorParsers = map[thriftapi.ColumnType]columnVectorParser{
+	thriftapi.ColumnType_ColumnInt8:        parseIntColumnVectors,
+	thriftapi.ColumnType_ColumnInt16:       parseIntColumnVectors,
+	thriftapi.ColumnType_ColumnInt32:       parseIntColumnVectors,
+	thriftapi.ColumnType_ColumnInt64:       parseIntColumnVectors,
+	thriftapi.ColumnType_ColumnFloat32:     parseFloatColumnVectors,
+	thriftapi.ColumnType_ColumnFloat64:     parseFloatColumnVectors,
+	thriftapi.ColumnType_ColumnFloat16:     parseFloatColumnVectors,
+	thriftapi.ColumnType_ColumnBFloat16:    parseFloatColumnVectors,
+	thriftapi.ColumnType_ColumnVarchar:     parseStringColumnVectors,
+	thriftapi.ColumnType_ColumnJson:        parseStringColumnVectors,
+	thriftapi.ColumnType_ColumnBool:        parseBoolColumnVectors,
+	thriftapi.ColumnType_ColumnRowID:       parseRowIDColumnVectors,
+	thriftapi.ColumnType_ColumnEmbedding:   parseEmbeddingColumnVectors,
+	thriftapi.ColumnType_ColumnMultiVector: parseTensorColumnVectors,
+	thriftapi.ColumnType_ColumnTensor:      parseTensorColumnVectors,
+	thriftapi.ColumnType_ColumnTensorArray: parseTensorArrayColumnVectors,
+	thriftapi.ColumnType_ColumnSparse:      parseSparseColumnVectors,
+	thriftapi.ColumnType_ColumnArray:       parseArrayColumnVectors,
+	thriftapi.ColumnType_ColumnDate:        parseInt32ColumnVectors,
+	thriftapi.ColumnType_ColumnTime:        parseInt32ColumnVectors,
+	thriftapi.ColumnType_ColumnInterval:    parseInt32ColumnVectors,
+	thriftapi.ColumnType_ColumnDateTime:    parseDateTimeColumnVectors,
+	thriftapi.ColumnType_ColumnTimestamp:   parseDateTimeColumnVectors,
+}
+
 func parseColumnVectorsJoined(columnType thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, columnVectors [][]byte, bitmasks []bool) []interface{} {
 	if len(columnVectors) == 0 {
 		return []interface{}{}
 	}
 
-	// Join all column vectors first (like Python does)
-	// This is the key fix: Infinity may concatenate all VARCHAR rows into one entry
-	var allBytes []byte
+	allBytes := make([]byte, 0)
 	for _, v := range columnVectors {
 		allBytes = append(allBytes, v...)
 	}
 
-	values := make([]interface{}, 0)
-
-	switch columnType {
-	case thriftapi.ColumnType_ColumnInt8,
-		thriftapi.ColumnType_ColumnInt16,
-		thriftapi.ColumnType_ColumnInt32,
-		thriftapi.ColumnType_ColumnInt64:
-		// Integer types
-		ints := parseIntVector(bytes.Join(columnVectors, nil), columnType)
-		for _, v := range ints {
-			values = append(values, v)
-		}
-	case thriftapi.ColumnType_ColumnFloat32,
-		thriftapi.ColumnType_ColumnFloat64,
-		thriftapi.ColumnType_ColumnFloat16,
-		thriftapi.ColumnType_ColumnBFloat16:
-		// Float types
-		floats := parseFloatVector(bytes.Join(columnVectors, nil), columnType)
-		for _, v := range floats {
-			values = append(values, v)
-		}
-	case thriftapi.ColumnType_ColumnVarchar:
-		// String type - join all bytes first then parse (fixes concatenated data issue)
-		strs := parseStringVector(allBytes)
-		for _, v := range strs {
-			values = append(values, v)
-		}
-	case thriftapi.ColumnType_ColumnBool:
-		// Boolean type
-		bools := parseBoolVector(bytes.Join(columnVectors, nil))
-		for _, v := range bools {
-			values = append(values, v)
-		}
-	case thriftapi.ColumnType_ColumnEmbedding:
-		// Embedding type - parse based on element type and dimension
-		if physicalType != nil && physicalType.EmbeddingType != nil {
-			embeddings := parseEmbeddingVector(allBytes, physicalType.EmbeddingType)
-			for _, v := range embeddings {
-				values = append(values, v)
-			}
-		} else {
-			values = append(values, allBytes)
-		}
-	case thriftapi.ColumnType_ColumnMultiVector,
-		thriftapi.ColumnType_ColumnTensor:
-		// Tensor types
-		if physicalType != nil && physicalType.EmbeddingType != nil {
-			tensors := parseTensorVector(allBytes, physicalType.EmbeddingType)
-			for _, v := range tensors {
-				values = append(values, v)
-			}
-		} else {
-			values = append(values, allBytes)
-		}
-	case thriftapi.ColumnType_ColumnTensorArray:
-		// TensorArray type
-		if physicalType != nil && physicalType.EmbeddingType != nil {
-			tensorArrays := parseTensorArrayVector(allBytes, physicalType.EmbeddingType)
-			for _, v := range tensorArrays {
-				values = append(values, v)
-			}
-		} else {
-			values = append(values, allBytes)
-		}
-	case thriftapi.ColumnType_ColumnSparse:
-		// Sparse type
-		if physicalType != nil && physicalType.SparseType != nil {
-			sparseVectors := parseSparseVector(allBytes, physicalType.SparseType)
-			for _, v := range sparseVectors {
-				values = append(values, v)
-			}
-		} else {
-			values = append(values, allBytes)
-		}
-	case thriftapi.ColumnType_ColumnDate:
-		// DATE: i32 days since the epoch, one per row.
-		if len(allBytes)%4 != 0 {
-			values = append(values, allBytes)
-			break
-		}
-		for i := 0; i+4 <= len(allBytes); i += 4 {
-			values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
-		}
-	case thriftapi.ColumnType_ColumnTime:
-		// TIME: i32 seconds of the day.
-		if len(allBytes)%4 != 0 {
-			values = append(values, allBytes)
-			break
-		}
-		for i := 0; i+4 <= len(allBytes); i += 4 {
-			values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
-		}
-	case thriftapi.ColumnType_ColumnDateTime, thriftapi.ColumnType_ColumnTimestamp:
-		// DATETIME / TIMESTAMP: i32 day then i32 seconds, eight bytes a row.
-		if len(allBytes)%8 != 0 {
-			values = append(values, allBytes)
-			break
-		}
-		for i := 0; i+8 <= len(allBytes); i += 8 {
-			day := int32(binary.LittleEndian.Uint32(allBytes[i : i+4]))
-			sec := int32(binary.LittleEndian.Uint32(allBytes[i+4 : i+8]))
-			values = append(values, fmt.Sprintf("%d %d", day, sec))
-		}
-	case thriftapi.ColumnType_ColumnInterval:
-		// INTERVAL: i32 seconds, as the server writes it.
-		if len(allBytes)%4 != 0 {
-			values = append(values, allBytes)
-			break
-		}
-		for i := 0; i+4 <= len(allBytes); i += 4 {
-			values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
-		}
-	case thriftapi.ColumnType_ColumnJson:
-		// JSON travels as `u32 length + UTF-8`, the same shape as VARCHAR.
-		strs := parseStringVector(allBytes)
-		for _, v := range strs {
-			values = append(values, v)
-		}
-	case thriftapi.ColumnType_ColumnRowID:
-		// RowID type
-		rowIDs := parseRowIDVector(allBytes)
-		for _, v := range rowIDs {
-			values = append(values, v)
-		}
-	case thriftapi.ColumnType_ColumnArray:
-		// Array type - join all bytes first then parse (fixes concatenated array data issue)
-		if physicalType != nil && physicalType.ArrayType != nil {
-			arrays := parseArrayVector(allBytes, physicalType.ArrayType)
-			for _, v := range arrays {
-				values = append(values, v)
-			}
-		} else {
-			values = append(values, allBytes)
-		}
-	default:
-		// For unknown types, return raw bytes
-		values = append(values, allBytes)
+	var values []interface{}
+	if parser, ok := columnVectorParsers[columnType]; ok {
+		values = parser(columnType, physicalType, columnVectors, allBytes)
+	} else {
+		values = []interface{}{allBytes}
 	}
 
 	// A false bit means "this slot is not valid", i.e. NULL. The bytes at that
@@ -1698,6 +1169,7 @@ func parseColumnVectorsJoined(columnType thriftapi.ColumnType, physicalType *thr
 			}
 		}
 	}
+
 	return values
 }
 
@@ -1711,156 +1183,49 @@ func parseRowIDVector(data []byte) []int64 {
 	return result
 }
 
+var explainTypeToThrift = map[ExplainType]thriftapi.ExplainType{
+	ExplainTypeAnalyze:  thriftapi.ExplainType_Analyze,
+	ExplainTypeAst:      thriftapi.ExplainType_Ast,
+	ExplainTypeUnOpt:    thriftapi.ExplainType_UnOpt,
+	ExplainTypeOpt:      thriftapi.ExplainType_Opt,
+	ExplainTypePhysical: thriftapi.ExplainType_Physical,
+	ExplainTypePipeline: thriftapi.ExplainType_Pipeline,
+	ExplainTypeFragment: thriftapi.ExplainType_Fragment,
+}
+
 // Explain returns execution plan
 func (t *Table) Explain(explainType ExplainType) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Database or connection is nil")
+	if err := t.connectionError(); err != nil {
+		return nil, err
 	}
 
-	if !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-
-	// Initialize query builder if not exists
-	if t.queryBuilder == nil {
-		t.queryBuilder = NewQueryBuilder()
-	}
-
-	// Build explain request from query builder
+	selectReq := t.newSelectRequest()
 	req := thriftapi.NewExplainRequest()
-	req.SessionID = t.db.conn.GetSessionID()
-	req.DbName = t.db.dbName
-	req.TableName = t.tableName
-
-	// Set select list (columns)
-	if columns := t.queryBuilder.GetColumns(); columns != nil {
-		req.SelectList = columns
-	}
-
-	// Set highlight list
-	if highlight := t.queryBuilder.GetHighlight(); highlight != nil {
-		req.HighlightList = &highlight
-	}
-
-	// Set search expression
-	if search := t.queryBuilder.GetSearch(); search != nil {
-		req.SearchExpr = search
-	}
-
-	// Set where expression (filter)
-	if filter := t.queryBuilder.GetFilter(); filter != nil {
-		req.WhereExpr = filter
-	}
-
-	// Set group by list
-	if groupby := t.queryBuilder.GetGroupBy(); groupby != nil {
-		req.GroupByList = &groupby
-	}
-
-	// Set having expression
-	if having := t.queryBuilder.GetHaving(); having != nil {
-		req.HavingExpr = having
-	}
-
-	// Set limit expression
-	if limit := t.queryBuilder.GetLimit(); limit != nil {
-		req.LimitExpr = limit
-	}
-
-	// Set offset expression
-	if offset := t.queryBuilder.GetOffset(); offset != nil {
-		req.OffsetExpr = offset
-	}
-
-	// Set order by list (sort)
-	if sort := t.queryBuilder.GetSort(); sort != nil {
-		req.OrderByList = &sort
-	}
-
-	// Set explain type
-	var thriftExplainType thriftapi.ExplainType
-	switch explainType {
-	case ExplainTypeAnalyze:
-		thriftExplainType = thriftapi.ExplainType_Analyze
-	case ExplainTypeAst:
-		thriftExplainType = thriftapi.ExplainType_Ast
-	case ExplainTypeUnOpt:
-		thriftExplainType = thriftapi.ExplainType_UnOpt
-	case ExplainTypeOpt:
-		thriftExplainType = thriftapi.ExplainType_Opt
-	case ExplainTypePhysical:
-		thriftExplainType = thriftapi.ExplainType_Physical
-	case ExplainTypePipeline:
-		thriftExplainType = thriftapi.ExplainType_Pipeline
-	case ExplainTypeFragment:
-		thriftExplainType = thriftapi.ExplainType_Fragment
-	default:
+	req.SessionID = selectReq.SessionID
+	req.DbName = selectReq.DbName
+	req.TableName = selectReq.TableName
+	req.SelectList = selectReq.SelectList
+	req.HighlightList = selectReq.HighlightList
+	req.SearchExpr = selectReq.SearchExpr
+	req.WhereExpr = selectReq.WhereExpr
+	req.GroupByList = selectReq.GroupByList
+	req.HavingExpr = selectReq.HavingExpr
+	req.LimitExpr = selectReq.LimitExpr
+	req.OffsetExpr = selectReq.OffsetExpr
+	req.OrderByList = selectReq.OrderByList
+	thriftExplainType, ok := explainTypeToThrift[explainType]
+	if !ok {
 		thriftExplainType = thriftapi.ExplainType_Physical
 	}
 	req.ExplainType = thriftExplainType
 
-	// Call thrift Explain
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Explain(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to execute explain: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to execute explain: %s", resp.ErrorMsg),
-		)
-	}
-
-	// Reset query builder after execution
-	t.queryBuilder.Reset()
-
-	// Return result
-	return buildResult(resp)
-}
-
-// Optimize optimizes the table
-func (t *Table) Optimize() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
-	}
-
-	// Create request
-	req := thriftapi.NewOptimizeRequest()
-	req.SessionID = t.db.conn.GetSessionID()
-	req.DbName = t.db.dbName
-	req.TableName = t.tableName
-
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Optimize(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to optimize table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to optimize table: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("explain query", t.db.conn.client.Explain, req)
 }
 
 // AlterIndex alters an index with the provided parameters
 func (t *Table) AlterIndex(indexName string, optParams map[string]string) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Build InitParameter list from optParams
@@ -1884,78 +1249,19 @@ func (t *Table) AlterIndex(indexName string, optParams map[string]string) (inter
 	req.TableName = t.tableName
 	req.AlterIndexOptions = alterIndexOptions
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.AlterIndex(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to alter index: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to alter index: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("alter index", t.db.conn.client.AlterIndex, req)
 }
 
 // AddColumns adds columns to the table
 func (t *Table) AddColumns(columnDefs TableSchema) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert column definitions to thrift ColumnDefs
-	columnDefsList := make([]*thriftapi.ColumnDef, 0, len(columnDefs))
-	for index, columnInfo := range columnDefs {
-		colDef := thriftapi.NewColumnDef()
-		colDef.ID = int32(index)
-		colDef.Name = columnInfo.Name
-		colDef.Comment = columnInfo.Comment
-
-		// Parse data type
-		dataType, err := parseDataType(columnInfo.DataType)
-		if err != nil {
-			return nil, NewInfinityException(int(ErrorCodeInvalidDataType), fmt.Sprintf("Invalid data type for column %s: %v", columnInfo.Name, err))
-		}
-		colDef.DataType = dataType
-
-		// Convert constraints
-		constraints := make([]thriftapi.Constraint, 0, len(columnInfo.Constraints))
-		for _, constraint := range columnInfo.Constraints {
-			var thriftConstraint thriftapi.Constraint
-			switch constraint {
-			case ConstraintPrimaryKey:
-				thriftConstraint = thriftapi.Constraint_PrimaryKey
-			case ConstraintNotNull:
-				thriftConstraint = thriftapi.Constraint_NotNull
-			case ConstraintNull:
-				thriftConstraint = thriftapi.Constraint_Null
-			case ConstraintUnique:
-				thriftConstraint = thriftapi.Constraint_Unique
-			default:
-				return nil, NewInfinityException(int(ErrorCodeInvalidConstraintType), fmt.Sprintf("Invalid constraint type: %s", constraint))
-			}
-			constraints = append(constraints, thriftConstraint)
-		}
-		colDef.Constraints = constraints
-
-		// Handle default value if provided
-		if columnInfo.Default != nil {
-			constExpr, err := ParseConstantValue(columnInfo.Default)
-			if err != nil {
-				return nil, NewInfinityException(int(ErrorCodeInvalidParameterValue), fmt.Sprintf("Invalid default value for column %s: %v", columnInfo.Name, err))
-			}
-			colDef.ConstantExpr = constExpr
-		}
-
-		columnDefsList = append(columnDefsList, colDef)
+	columnDefsList, err := buildColumnDefs(columnDefs)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -1965,31 +1271,13 @@ func (t *Table) AddColumns(columnDefs TableSchema) (interface{}, error) {
 	req.SessionID = t.db.conn.GetSessionID()
 	req.ColumnDefs = columnDefsList
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.AddColumns(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to add columns: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to add columns: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("add columns", t.db.conn.client.AddColumns, req)
 }
 
 // DropColumns drops columns from the table
 func (t *Table) DropColumns(columnNames interface{}) (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert columnNames to []string
@@ -2010,31 +1298,13 @@ func (t *Table) DropColumns(columnNames interface{}) (interface{}, error) {
 	req.SessionID = t.db.conn.GetSessionID()
 	req.ColumnNames = columnNamesList
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.DropColumns(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop columns: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop columns: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("drop columns", t.db.conn.client.DropColumns, req)
 }
 
 // Compact compacts the table
 func (t *Table) Compact() (interface{}, error) {
-	if t.db == nil || t.db.conn == nil || !t.db.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := t.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -2043,25 +1313,7 @@ func (t *Table) Compact() (interface{}, error) {
 	req.TableName = t.tableName
 	req.SessionID = t.db.conn.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := t.db.conn.client.Compact(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to compact table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to compact table: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("compact table", t.db.conn.client.Compact, req)
 }
 
 // QueryResult represents the result of a query
@@ -2100,131 +1352,40 @@ func buildResult(resp *thriftapi.SelectResponse) (*QueryResult, error) {
 	return result, nil
 }
 
-// parseIntVector parses integer vector from bytes based on column type
-func parseIntVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
-	switch columnType {
-	case thriftapi.ColumnType_ColumnInt8:
-		result := make([]interface{}, len(data))
-		for i, b := range data {
-			result[i] = int8(b)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnInt16:
-		if len(data)%2 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 2
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			val := int16(data[i*2]) |
-				int16(data[i*2+1])<<8
-			result[i] = val
-		}
-		return result
-	case thriftapi.ColumnType_ColumnInt32:
-		if len(data)%4 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 4
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			val := int32(data[i*4]) |
-				int32(data[i*4+1])<<8 |
-				int32(data[i*4+2])<<16 |
-				int32(data[i*4+3])<<24
-			result[i] = val
-		}
-		return result
-	case thriftapi.ColumnType_ColumnInt64:
-		if len(data)%8 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 8
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			val := int64(data[i*8]) |
-				int64(data[i*8+1])<<8 |
-				int64(data[i*8+2])<<16 |
-				int64(data[i*8+3])<<24 |
-				int64(data[i*8+4])<<32 |
-				int64(data[i*8+5])<<40 |
-				int64(data[i*8+6])<<48 |
-				int64(data[i*8+7])<<56
-			result[i] = val
-		}
-		return result
-	default:
+var columnIntElement = map[thriftapi.ColumnType]thriftapi.ElementType{
+	thriftapi.ColumnType_ColumnInt8:  thriftapi.ElementType_ElementInt8,
+	thriftapi.ColumnType_ColumnInt16: thriftapi.ElementType_ElementInt16,
+	thriftapi.ColumnType_ColumnInt32: thriftapi.ElementType_ElementInt32,
+	thriftapi.ColumnType_ColumnInt64: thriftapi.ElementType_ElementInt64,
+}
+
+var columnFloatElement = map[thriftapi.ColumnType]thriftapi.ElementType{
+	thriftapi.ColumnType_ColumnFloat32:  thriftapi.ElementType_ElementFloat32,
+	thriftapi.ColumnType_ColumnFloat64:  thriftapi.ElementType_ElementFloat64,
+	thriftapi.ColumnType_ColumnFloat16:  thriftapi.ElementType_ElementFloat16,
+	thriftapi.ColumnType_ColumnBFloat16: thriftapi.ElementType_ElementBFloat16,
+}
+
+func parseColumnVector(data []byte, columnType thriftapi.ColumnType, table map[thriftapi.ColumnType]thriftapi.ElementType) []interface{} {
+	element, ok := table[columnType]
+	if !ok {
 		return []interface{}{}
 	}
+	parser, elementSize, ok := elementParserFor(element)
+	if !ok {
+		return []interface{}{}
+	}
+	return parseBytesToSlice(data, elementSize, parser)
+}
+
+// parseIntVector parses integer vector from bytes based on column type
+func parseIntVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
+	return parseColumnVector(data, columnType, columnIntElement)
 }
 
 // parseFloatVector parses float vector from bytes based on column type
 func parseFloatVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
-	switch columnType {
-	case thriftapi.ColumnType_ColumnFloat32:
-		if len(data)%4 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 4
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint32(data[i*4]) |
-				uint32(data[i*4+1])<<8 |
-				uint32(data[i*4+2])<<16 |
-				uint32(data[i*4+3])<<24
-			result[i] = math.Float32frombits(bits)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnFloat64:
-		if len(data)%8 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 8
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint64(data[i*8]) |
-				uint64(data[i*8+1])<<8 |
-				uint64(data[i*8+2])<<16 |
-				uint64(data[i*8+3])<<24 |
-				uint64(data[i*8+4])<<32 |
-				uint64(data[i*8+5])<<40 |
-				uint64(data[i*8+6])<<48 |
-				uint64(data[i*8+7])<<56
-			result[i] = math.Float64frombits(bits)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnFloat16:
-		// IEEE half precision, two bytes per value.
-		if len(data)%2 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 2
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint16(data[i*2]) |
-				uint16(data[i*2+1])<<8
-			result[i] = float16ToFloat32(bits)
-		}
-		return result
-	case thriftapi.ColumnType_ColumnBFloat16:
-		// BFloat16 is the **top half of an IEEE float32**, not an IEEE half:
-		// the server writes `(f32_bits >> 16) as u16`, so widening is a shift
-		// back, not a half-precision decode. Running it through
-		// `float16ToFloat32` read 1.0 back as 1.875.
-		if len(data)%2 != 0 {
-			return []interface{}{}
-		}
-		count := len(data) / 2
-		result := make([]interface{}, count)
-		for i := 0; i < count; i++ {
-			bits := uint16(data[i*2]) |
-				uint16(data[i*2+1])<<8
-			result[i] = math.Float32frombits(uint32(bits) << 16)
-		}
-		return result
-	default:
-		return []interface{}{}
-	}
+	return parseColumnVector(data, columnType, columnFloatElement)
 }
 
 // float16ToFloat32 converts a float16 (IEEE 754 half-precision) value to float32
@@ -2265,6 +1426,10 @@ func float16ToFloat32(bits uint16) float32 {
 // parseStringVector parses string vector from bytes
 // It first tries length-prefixed format (4-byte little-endian length + string bytes),
 // then falls back to null terminator separated format for backward compatibility
+func readUint32LE(data []byte, offset int) uint32 {
+	return binary.LittleEndian.Uint32(data[offset : offset+4])
+}
+
 func parseStringVector(data []byte) []string {
 	result := make([]string, 0)
 	offset := 0
@@ -2276,8 +1441,7 @@ func parseStringVector(data []byte) []string {
 		}
 
 		// Read 4-byte length prefix (little-endian)
-		length := int(data[offset]) | int(data[offset+1])<<8 |
-			int(data[offset+2])<<16 | int(data[offset+3])<<24
+		length := int(readUint32LE(data, offset))
 		offset += 4
 
 		if offset+length > len(data) {
@@ -2327,84 +1491,76 @@ func parseBoolVector(data []byte) []bool {
 	return result
 }
 
-// parseEmbeddingVector parses embedding vector from bytes based on embedding type
-func parseEmbeddingVector(data []byte, embeddingType *thriftapi.EmbeddingType) []interface{} {
-	dimension := embeddingType.Dimension
-	elementType := embeddingType.ElementType
-
-	var allValues []interface{}
-
+func elementParserFor(elementType thriftapi.ElementType) (func([]byte) interface{}, int, bool) {
 	switch elementType {
-	case thriftapi.ElementType_ElementBit:
-		// Bit type: each byte contains 8 bits
-		if dimension%8 != 0 {
-			return []interface{}{}
-		}
-		subDim := dimension / 8
-		for i := 0; i < len(data); i += int(subDim) {
-			if i+int(subDim) > len(data) {
-				break
-			}
-			midRes := data[i : i+int(subDim)]
-			midResInt := uint64(0)
-			for j := len(midRes) - 1; j >= 0; j-- {
-				midResInt = midResInt*256 + uint64(midRes[j])
-			}
-			// Format as binary string with leading zeros
-			formatStr := fmt.Sprintf("%%0%db", dimension)
-			binaryStr := fmt.Sprintf(formatStr, midResInt)
-			// Reverse the string
-			runes := []rune(binaryStr)
-			for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
-				runes[i], runes[j] = runes[j], runes[i]
-			}
-			allValues = append(allValues, string(runes))
-		}
-		return allValues
 	case thriftapi.ElementType_ElementUInt8:
-		allValues = parseBytesToSlice(data, 1, func(b []byte) interface{} { return uint8(b[0]) })
+		return func(b []byte) interface{} { return uint8(b[0]) }, 1, true
 	case thriftapi.ElementType_ElementInt8:
-		allValues = parseBytesToSlice(data, 1, func(b []byte) interface{} { return int8(b[0]) })
+		return func(b []byte) interface{} { return int8(b[0]) }, 1, true
 	case thriftapi.ElementType_ElementInt16:
-		allValues = parseBytesToSlice(data, 2, func(b []byte) interface{} {
-			return int16(b[0]) | int16(b[1])<<8
-		})
+		return func(b []byte) interface{} { return int16(b[0]) | int16(b[1])<<8 }, 2, true
 	case thriftapi.ElementType_ElementInt32:
-		allValues = parseBytesToSlice(data, 4, func(b []byte) interface{} {
+		return func(b []byte) interface{} {
 			return int32(b[0]) | int32(b[1])<<8 | int32(b[2])<<16 | int32(b[3])<<24
-		})
+		}, 4, true
 	case thriftapi.ElementType_ElementInt64:
-		allValues = parseBytesToSlice(data, 8, func(b []byte) interface{} {
+		return func(b []byte) interface{} {
 			return int64(b[0]) | int64(b[1])<<8 | int64(b[2])<<16 | int64(b[3])<<24 |
 				int64(b[4])<<32 | int64(b[5])<<40 | int64(b[6])<<48 | int64(b[7])<<56
-		})
+		}, 8, true
 	case thriftapi.ElementType_ElementFloat32:
-		allValues = parseBytesToSlice(data, 4, func(b []byte) interface{} {
+		return func(b []byte) interface{} {
 			bits := uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
 			return math.Float32frombits(bits)
-		})
+		}, 4, true
 	case thriftapi.ElementType_ElementFloat64:
-		allValues = parseBytesToSlice(data, 8, func(b []byte) interface{} {
+		return func(b []byte) interface{} {
 			bits := uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
 				uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
 			return math.Float64frombits(bits)
-		})
+		}, 8, true
 	case thriftapi.ElementType_ElementFloat16:
-		allValues = parseBytesToSlice(data, 2, func(b []byte) interface{} {
+		return func(b []byte) interface{} {
 			bits := uint16(b[0]) | uint16(b[1])<<8
 			return float16ToFloat32(bits)
-		})
+		}, 2, true
 	case thriftapi.ElementType_ElementBFloat16:
-		allValues = parseBytesToSlice(data, 2, func(b []byte) interface{} {
-			// BFloat16: convert to float32 by padding with zeros in the lower 16 bits
+		return func(b []byte) interface{} {
 			bits := uint32(b[0]) | uint32(b[1])<<8
 			return math.Float32frombits(bits << 16)
-		})
+		}, 2, true
 	default:
+		return nil, 0, false
+	}
+}
+
+func decodeBitEmbedding(data []byte, dimension int) []interface{} {
+	if dimension%8 != 0 {
 		return []interface{}{}
 	}
+	subDim := dimension / 8
+	allValues := make([]interface{}, 0)
+	for i := 0; i < len(data); i += int(subDim) {
+		if i+int(subDim) > len(data) {
+			break
+		}
+		midRes := data[i : i+int(subDim)]
+		midResInt := uint64(0)
+		for j := len(midRes) - 1; j >= 0; j-- {
+			midResInt = midResInt*256 + uint64(midRes[j])
+		}
+		formatStr := fmt.Sprintf("%%0%db", dimension)
+		binaryStr := fmt.Sprintf(formatStr, midResInt)
+		runes := []rune(binaryStr)
+		for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+			runes[i], runes[j] = runes[j], runes[i]
+		}
+		allValues = append(allValues, string(runes))
+	}
+	return allValues
+}
 
-	// Split into embeddings of dimension size
+func chunkValues(allValues []interface{}, dimension int) []interface{} {
 	result := make([]interface{}, 0)
 	for i := 0; i < len(allValues); i += int(dimension) {
 		end := i + int(dimension)
@@ -2416,6 +1572,20 @@ func parseEmbeddingVector(data []byte, embeddingType *thriftapi.EmbeddingType) [
 		result = append(result, embedding)
 	}
 	return result
+}
+
+// parseEmbeddingVector parses embedding vector from bytes based on embedding type
+func parseEmbeddingVector(data []byte, embeddingType *thriftapi.EmbeddingType) []interface{} {
+	dimension := embeddingType.Dimension
+	elementType := embeddingType.ElementType
+	if elementType == thriftapi.ElementType_ElementBit {
+		return decodeBitEmbedding(data, int(dimension))
+	}
+	parser, elementSize, ok := elementParserFor(elementType)
+	if !ok {
+		return []interface{}{}
+	}
+	return chunkValues(parseBytesToSlice(data, elementSize, parser), int(dimension))
 }
 
 // parseBytesToSlice is a helper function to parse bytes into a slice
@@ -2431,26 +1601,31 @@ func parseBytesToSlice(data []byte, elementSize int, parser func([]byte) interfa
 	return result
 }
 
+func readLengthPrefixedChunk(data []byte, offset *int) ([]byte, bool) {
+	if *offset+4 > len(data) {
+		return nil, false
+	}
+	length := int(readUint32LE(data, *offset))
+	*offset += 4
+	if *offset+length > len(data) {
+		return nil, false
+	}
+	chunk := data[*offset : *offset+length]
+	*offset += length
+	return chunk, true
+}
+
 // parseTensorVector parses tensor vector (multivector/tensor) from bytes
 func parseTensorVector(data []byte, embeddingType *thriftapi.EmbeddingType) []interface{} {
 	result := make([]interface{}, 0)
 	offset := 0
 
-	for offset < len(data) {
-		if offset+4 > len(data) {
-			break
-		}
-		// Read length prefix (4 bytes, little-endian)
-		length := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
-		offset += 4
-
-		if offset+length > len(data) {
-			break
-		}
-
+	for offset+4 <= len(data) {
 		// Parse tensor data using embedding parser
-		tensorData := data[offset : offset+length]
-		offset += length
+		tensorData, ok := readLengthPrefixedChunk(data, &offset)
+		if !ok {
+			break
+		}
 
 		// One slot per row, always: an empty body is how a NULL tensor is
 		// written, and skipping it would shorten the result and shift every
@@ -2479,29 +1654,17 @@ func parseTensorArrayVector(data []byte, embeddingType *thriftapi.EmbeddingType)
 	result := make([]interface{}, 0)
 	offset := 0
 
-	for offset < len(data) {
-		if offset+4 > len(data) {
-			break
-		}
+	for offset+4 <= len(data) {
 		// Read tensor count (4 bytes, little-endian)
-		tensorCount := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		tensorCount := int(readUint32LE(data, offset))
 		offset += 4
 
 		tensorArray := make([]interface{}, 0, tensorCount)
 		for i := 0; i < tensorCount; i++ {
-			if offset+4 > len(data) {
+			tensorData, ok := readLengthPrefixedChunk(data, &offset)
+			if !ok {
 				break
 			}
-			// Read length prefix
-			length := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
-			offset += 4
-
-			if offset+length > len(data) {
-				break
-			}
-
-			tensorData := data[offset : offset+length]
-			offset += length
 
 			// Keep the whole tensor, as `parseTensorVector` does: one body is a
 			// 2-D cell, and `embeddings[0]` dropped every row after the first.
@@ -2516,8 +1679,48 @@ func parseTensorArrayVector(data []byte, embeddingType *thriftapi.EmbeddingType)
 	return result
 }
 
+func parseTypedSlice(data []byte, offset, count int, elementType thriftapi.ElementType, indices bool) ([]interface{}, int, bool) {
+	if indices {
+		switch elementType {
+		case thriftapi.ElementType_ElementInt8, thriftapi.ElementType_ElementInt16,
+			thriftapi.ElementType_ElementInt32, thriftapi.ElementType_ElementInt64:
+		default:
+			return nil, offset, false
+		}
+	}
+	parser, elementSize, ok := elementParserFor(elementType)
+	if !ok {
+		return nil, offset, false
+	}
+	byteLen := count * elementSize
+	if offset+byteLen > len(data) {
+		return nil, offset, false
+	}
+	return parseBytesToSlice(data[offset:offset+byteLen], elementSize, parser), offset + byteLen, true
+}
+
 // parseSparseVector parses sparse vector from bytes
+var sparseIndexTypes = map[thriftapi.ElementType]bool{
+	thriftapi.ElementType_ElementInt8:  true,
+	thriftapi.ElementType_ElementInt16: true,
+	thriftapi.ElementType_ElementInt32: true,
+	thriftapi.ElementType_ElementInt64: true,
+}
+
+var sparseValueTypes = map[thriftapi.ElementType]bool{
+	thriftapi.ElementType_ElementUInt8:   true,
+	thriftapi.ElementType_ElementInt8:    true,
+	thriftapi.ElementType_ElementInt16:   true,
+	thriftapi.ElementType_ElementInt32:   true,
+	thriftapi.ElementType_ElementInt64:   true,
+	thriftapi.ElementType_ElementFloat32: true,
+	thriftapi.ElementType_ElementFloat64: true,
+}
+
 func parseSparseVector(data []byte, sparseType *thriftapi.SparseType) []interface{} {
+	if !sparseIndexTypes[sparseType.IndexType] || !sparseValueTypes[sparseType.ElementType] {
+		return []interface{}{}
+	}
 	result := make([]interface{}, 0)
 	offset := 0
 
@@ -2525,112 +1728,20 @@ func parseSparseVector(data []byte, sparseType *thriftapi.SparseType) []interfac
 		if offset+4 > len(data) {
 			break
 		}
-		// Read nnz (number of non-zero elements)
-		nnz := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		nnz := int(readUint32LE(data, offset))
 		offset += 4
 
-		// Parse indices based on index type
-		var indices []interface{}
-		switch sparseType.IndexType {
-		case thriftapi.ElementType_ElementInt8:
-			if offset+nnz > len(data) {
-				break
-			}
-			indices = parseBytesToSlice(data[offset:offset+nnz], 1, func(b []byte) interface{} { return int8(b[0]) })
-			offset += nnz
-		case thriftapi.ElementType_ElementInt16:
-			if offset+nnz*2 > len(data) {
-				break
-			}
-			indices = parseBytesToSlice(data[offset:offset+nnz*2], 2, func(b []byte) interface{} {
-				return int16(b[0]) | int16(b[1])<<8
-			})
-			offset += nnz * 2
-		case thriftapi.ElementType_ElementInt32:
-			if offset+nnz*4 > len(data) {
-				break
-			}
-			indices = parseBytesToSlice(data[offset:offset+nnz*4], 4, func(b []byte) interface{} {
-				return int32(b[0]) | int32(b[1])<<8 | int32(b[2])<<16 | int32(b[3])<<24
-			})
-			offset += nnz * 4
-		case thriftapi.ElementType_ElementInt64:
-			if offset+nnz*8 > len(data) {
-				break
-			}
-			indices = parseBytesToSlice(data[offset:offset+nnz*8], 8, func(b []byte) interface{} {
-				return int64(b[0]) | int64(b[1])<<8 | int64(b[2])<<16 | int64(b[3])<<24 |
-					int64(b[4])<<32 | int64(b[5])<<40 | int64(b[6])<<48 | int64(b[7])<<56
-			})
-			offset += nnz * 8
-		default:
-			return []interface{}{}
+		indices, next, ok := parseTypedSlice(data, offset, nnz, sparseType.IndexType, true)
+		if !ok {
+			break
 		}
-
-		// Parse values based on element type
-		var values []interface{}
-		switch sparseType.ElementType {
-		case thriftapi.ElementType_ElementUInt8:
-			if offset+nnz > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz], 1, func(b []byte) interface{} { return uint8(b[0]) })
-			offset += nnz
-		case thriftapi.ElementType_ElementInt8:
-			if offset+nnz > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz], 1, func(b []byte) interface{} { return int8(b[0]) })
-			offset += nnz
-		case thriftapi.ElementType_ElementInt16:
-			if offset+nnz*2 > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz*2], 2, func(b []byte) interface{} {
-				return int16(b[0]) | int16(b[1])<<8
-			})
-			offset += nnz * 2
-		case thriftapi.ElementType_ElementInt32:
-			if offset+nnz*4 > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz*4], 4, func(b []byte) interface{} {
-				return int32(b[0]) | int32(b[1])<<8 | int32(b[2])<<16 | int32(b[3])<<24
-			})
-			offset += nnz * 4
-		case thriftapi.ElementType_ElementInt64:
-			if offset+nnz*8 > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz*8], 8, func(b []byte) interface{} {
-				return int64(b[0]) | int64(b[1])<<8 | int64(b[2])<<16 | int64(b[3])<<24 |
-					int64(b[4])<<32 | int64(b[5])<<40 | int64(b[6])<<48 | int64(b[7])<<56
-			})
-			offset += nnz * 8
-		case thriftapi.ElementType_ElementFloat32:
-			if offset+nnz*4 > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz*4], 4, func(b []byte) interface{} {
-				bits := uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
-				return math.Float32frombits(bits)
-			})
-			offset += nnz * 4
-		case thriftapi.ElementType_ElementFloat64:
-			if offset+nnz*8 > len(data) {
-				break
-			}
-			values = parseBytesToSlice(data[offset:offset+nnz*8], 8, func(b []byte) interface{} {
-				bits := uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
-					uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
-				return math.Float64frombits(bits)
-			})
-			offset += nnz * 8
-		default:
-			return []interface{}{}
+		offset = next
+		values, next, ok := parseTypedSlice(data, offset, nnz, sparseType.ElementType, false)
+		if !ok {
+			break
 		}
+		offset = next
 
-		// Create sparse vector map
 		sparseMap := make(map[string]interface{})
 		sparseMap["indices"] = indices
 		sparseMap["values"] = values
@@ -2655,7 +1766,7 @@ func parseArrayVector(data []byte, arrayType *thriftapi.ArrayType) []interface{}
 			break
 		}
 		// Read element count (4 bytes, little-endian)
-		elementCount := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
+		elementCount := int(readUint32LE(data, offset))
 		offset += 4
 		if elementCount < 0 || elementCount > len(data)-offset {
 			// The count cannot be satisfied by the remaining bytes: the row
@@ -2688,6 +1799,109 @@ func parseArrayVector(data []byte, arrayType *thriftapi.ArrayType) []interface{}
 	return result
 }
 
+func parsePrimitiveArrayElement(data []byte, offset int, logicType thriftapi.LogicType) (interface{}, int, bool) {
+	switch logicType {
+	case thriftapi.LogicType_TinyInt:
+		return parseArrayInt8(data, offset)
+	case thriftapi.LogicType_SmallInt:
+		return parseArrayInt16(data, offset)
+	case thriftapi.LogicType_Integer, thriftapi.LogicType_Date, thriftapi.LogicType_Time:
+		return parseArrayInt32(data, offset)
+	case thriftapi.LogicType_BigInt:
+		return parseArrayInt64(data, offset)
+	case thriftapi.LogicType_Float:
+		return parseArrayFloat32(data, offset)
+	case thriftapi.LogicType_Double:
+		return parseArrayFloat64(data, offset)
+	case thriftapi.LogicType_Varchar, thriftapi.LogicType_Json:
+		// A varchar / json element is `u32 length + UTF-8`, the server's
+		// `pack_array_element` writes the length, not a NUL terminator; reading
+		// to a NUL turned every element into the rest of the row.
+		return parseArrayString(data, offset)
+	case thriftapi.LogicType_Boolean:
+		return parseArrayBool(data, offset)
+	case thriftapi.LogicType_DateTime:
+		return parseArrayDateTime(data, offset)
+	default:
+		return nil, offset, false
+	}
+}
+
+func parseArrayInt8(data []byte, offset int) (interface{}, int, bool) {
+	if offset+1 > len(data) {
+		return nil, offset, true
+	}
+	return int8(data[offset]), offset + 1, true
+}
+
+func parseArrayInt16(data []byte, offset int) (interface{}, int, bool) {
+	if offset+2 > len(data) {
+		return nil, offset, true
+	}
+	val := int16(data[offset]) | int16(data[offset+1])<<8
+	return val, offset + 2, true
+}
+
+func parseArrayInt32(data []byte, offset int) (interface{}, int, bool) {
+	if offset+4 > len(data) {
+		return nil, offset, true
+	}
+	return int32(readUint32LE(data, offset)), offset + 4, true
+}
+
+func parseArrayInt64(data []byte, offset int) (interface{}, int, bool) {
+	if offset+8 > len(data) {
+		return nil, offset, true
+	}
+	val := int64(data[offset]) | int64(data[offset+1])<<8 | int64(data[offset+2])<<16 | int64(data[offset+3])<<24 |
+		int64(data[offset+4])<<32 | int64(data[offset+5])<<40 | int64(data[offset+6])<<48 | int64(data[offset+7])<<56
+	return val, offset + 8, true
+}
+
+func parseArrayFloat32(data []byte, offset int) (interface{}, int, bool) {
+	if offset+4 > len(data) {
+		return nil, offset, true
+	}
+	return math.Float32frombits(readUint32LE(data, offset)), offset + 4, true
+}
+
+func parseArrayFloat64(data []byte, offset int) (interface{}, int, bool) {
+	if offset+8 > len(data) {
+		return nil, offset, true
+	}
+	bits := uint64(data[offset]) | uint64(data[offset+1])<<8 | uint64(data[offset+2])<<16 | uint64(data[offset+3])<<24 |
+		uint64(data[offset+4])<<32 | uint64(data[offset+5])<<40 | uint64(data[offset+6])<<48 | uint64(data[offset+7])<<56
+	return math.Float64frombits(bits), offset + 8, true
+}
+
+func parseArrayString(data []byte, offset int) (interface{}, int, bool) {
+	if offset+4 > len(data) {
+		return nil, offset, true
+	}
+	n := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+	offset += 4
+	if offset+n > len(data) {
+		return nil, offset, true
+	}
+	return string(data[offset : offset+n]), offset + n, true
+}
+
+func parseArrayBool(data []byte, offset int) (interface{}, int, bool) {
+	if offset+1 > len(data) {
+		return nil, offset, true
+	}
+	return data[offset] != 0, offset + 1, true
+}
+
+func parseArrayDateTime(data []byte, offset int) (interface{}, int, bool) {
+	if offset+8 > len(data) {
+		return nil, offset, true
+	}
+	day := int32(readUint32LE(data, offset))
+	sec := int32(data[offset+4]) | int32(data[offset+5])<<8 | int32(data[offset+6])<<16 | int32(data[offset+7])<<24
+	return []interface{}{day, sec}, offset + 8, true
+}
+
 // parseSingleArrayElement parses a single array element from bytes
 func parseSingleArrayElement(data []byte, offset int, elementDataType *thriftapi.DataType) (interface{}, int) {
 	if elementDataType == nil || elementDataType.PhysicalType == nil {
@@ -2696,95 +1910,15 @@ func parseSingleArrayElement(data []byte, offset int, elementDataType *thriftapi
 
 	physicalType := elementDataType.PhysicalType
 	logicType := elementDataType.LogicType
-
-	switch logicType {
-	case thriftapi.LogicType_TinyInt:
-		if offset+1 > len(data) {
-			return nil, offset
-		}
-		return int8(data[offset]), offset + 1
-	case thriftapi.LogicType_SmallInt:
-		if offset+2 > len(data) {
-			return nil, offset
-		}
-		val := int16(data[offset]) | int16(data[offset+1])<<8
-		return val, offset + 2
-	case thriftapi.LogicType_Integer:
-		if offset+4 > len(data) {
-			return nil, offset
-		}
-		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
-		return val, offset + 4
-	case thriftapi.LogicType_BigInt:
-		if offset+8 > len(data) {
-			return nil, offset
-		}
-		val := int64(data[offset]) | int64(data[offset+1])<<8 | int64(data[offset+2])<<16 | int64(data[offset+3])<<24 |
-			int64(data[offset+4])<<32 | int64(data[offset+5])<<40 | int64(data[offset+6])<<48 | int64(data[offset+7])<<56
-		return val, offset + 8
-	case thriftapi.LogicType_Float:
-		if offset+4 > len(data) {
-			return nil, offset
-		}
-		bits := uint32(data[offset]) | uint32(data[offset+1])<<8 | uint32(data[offset+2])<<16 | uint32(data[offset+3])<<24
-		return math.Float32frombits(bits), offset + 4
-	case thriftapi.LogicType_Double:
-		if offset+8 > len(data) {
-			return nil, offset
-		}
-		bits := uint64(data[offset]) | uint64(data[offset+1])<<8 | uint64(data[offset+2])<<16 | uint64(data[offset+3])<<24 |
-			uint64(data[offset+4])<<32 | uint64(data[offset+5])<<40 | uint64(data[offset+6])<<48 | uint64(data[offset+7])<<56
-		return math.Float64frombits(bits), offset + 8
-	case thriftapi.LogicType_Varchar, thriftapi.LogicType_Json:
-		// A varchar / json element is `u32 length + UTF-8`, the server's
-		// `pack_array_element` writes the length, not a NUL terminator; reading
-		// to a NUL turned every element into the rest of the row.
-		if offset+4 > len(data) {
-			return nil, offset
-		}
-		n := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
-		offset += 4
-		if offset+n > len(data) {
-			return nil, offset
-		}
-		str := string(data[offset : offset+n])
-		return str, offset + n
-	case thriftapi.LogicType_Boolean:
-		if offset+1 > len(data) {
-			return nil, offset
-		}
-		return data[offset] != 0, offset + 1
-	case thriftapi.LogicType_Date:
-		// A date element is an i32 epoch day.
-		if offset+4 > len(data) {
-			return nil, offset
-		}
-		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
-		return val, offset + 4
-	case thriftapi.LogicType_Time:
-		// A time element is an i32 second-of-day.
-		if offset+4 > len(data) {
-			return nil, offset
-		}
-		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
-		return val, offset + 4
-	case thriftapi.LogicType_DateTime:
-		// A datetime element is i32 epoch day + i32 second-of-day.
-		if offset+8 > len(data) {
-			return nil, offset
-		}
-		day := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
-		sec := int32(data[offset+4]) | int32(data[offset+5])<<8 | int32(data[offset+6])<<16 | int32(data[offset+7])<<24
-		return []interface{}{day, sec}, offset + 8
-	case thriftapi.LogicType_Array:
+	if value, next, ok := parsePrimitiveArrayElement(data, offset, logicType); ok {
+		return value, next
+	}
+	if logicType == thriftapi.LogicType_Array {
 		// A nested array element is one row of the inner array: `u32 count`
 		// then that many elements. Recursing is what keeps the outer row's
 		// element boundary correct; without it the element never advanced and
 		// the outer loop split the row.
-		if physicalType.ArrayType == nil {
-			return nil, offset
-		}
-		if offset+4 > len(data) {
+		if physicalType.ArrayType == nil || offset+4 > len(data) {
 			return nil, offset
 		}
 		count := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
@@ -2799,16 +1933,15 @@ func parseSingleArrayElement(data []byte, offset int, elementDataType *thriftapi
 			inner = append(inner, v)
 		}
 		return inner, pos
-	default:
-		// For complex types, try to use physical type info
-		if physicalType.EmbeddingType != nil {
-			embeddings := parseEmbeddingVector(data[offset:], physicalType.EmbeddingType)
-			if len(embeddings) > 0 {
-				return embeddings[0], offset + calculateEmbeddingSize(physicalType.EmbeddingType)
-			}
-		}
-		return nil, offset
 	}
+	// For complex types, try to use physical type info
+	if physicalType.EmbeddingType != nil {
+		embeddings := parseEmbeddingVector(data[offset:], physicalType.EmbeddingType)
+		if len(embeddings) > 0 {
+			return embeddings[0], offset + calculateEmbeddingSize(physicalType.EmbeddingType)
+		}
+	}
+	return nil, offset
 }
 
 // calculateEmbeddingSize calculates the size in bytes of an embedding

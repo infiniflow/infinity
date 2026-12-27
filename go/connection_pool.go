@@ -156,6 +156,43 @@ func (p *ConnectionPool) reserveOpenSlot() bool {
 	return true
 }
 
+func (p *ConnectionPool) watchContext(ctx context.Context, done <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		p.mu.Lock()
+		p.cond.Broadcast()
+		p.mu.Unlock()
+	case <-done:
+	}
+}
+
+func (p *ConnectionPool) pruneAvailableLocked() []*InfinityConnection {
+	valid := p.available[:0]
+	var dead []*InfinityConnection
+	for _, pooledConn := range p.available {
+		if !pooledConn.conn.IsConnected() || time.Since(pooledConn.lastUsedAt) > p.config.MaxIdleTime {
+			if c := p.releaseLocked(pooledConn); c != nil {
+				dead = append(dead, c)
+			}
+			continue
+		}
+		valid = append(valid, pooledConn)
+	}
+	p.available = valid
+	return dead
+}
+
+func (p *ConnectionPool) closeDetached(dead []*InfinityConnection) {
+	p.mu.Unlock()
+	for _, c := range dead {
+		c.Disconnect()
+	}
+	p.mu.Lock()
+	for range dead {
+		p.releaseSlot()
+	}
+}
+
 // Get gets a connection from the pool.
 // It blocks until a connection is available or the pool is closed.
 func (p *ConnectionPool) Get() (*InfinityConnection, error) {
@@ -174,15 +211,7 @@ func (p *ConnectionPool) GetContext(ctx context.Context) (*InfinityConnection, e
 
 	done := make(chan struct{})
 	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			p.mu.Lock()
-			p.cond.Broadcast()
-			p.mu.Unlock()
-		case <-done:
-		}
-	}()
+	go p.watchContext(ctx, done)
 
 	for {
 		if p.closed {
@@ -192,36 +221,12 @@ func (p *ConnectionPool) GetContext(ctx context.Context) (*InfinityConnection, e
 			return nil, err
 		}
 
-		valid := p.available[:0]
-		var dead []*InfinityConnection
-		for _, pooledConn := range p.available {
-			if !pooledConn.conn.IsConnected() {
-				if c := p.releaseLocked(pooledConn); c != nil {
-					dead = append(dead, c)
-				}
-				continue
-			}
-			if time.Since(pooledConn.lastUsedAt) > p.config.MaxIdleTime {
-				if c := p.releaseLocked(pooledConn); c != nil {
-					dead = append(dead, c)
-				}
-				continue
-			}
-			valid = append(valid, pooledConn)
-		}
-		p.available = valid
+		dead := p.pruneAvailableLocked()
 		if len(dead) > 0 {
 			// A dead connection's `Disconnect` still does a round trip; it runs
 			// with the pool unlocked so other callers keep flowing, and each
 			// slot is returned only once its socket has closed.
-			p.mu.Unlock()
-			for _, c := range dead {
-				c.Disconnect()
-			}
-			p.mu.Lock()
-			for range dead {
-				p.releaseSlot()
-			}
+			p.closeDetached(dead)
 		}
 
 		if len(p.available) > 0 {
@@ -393,9 +398,7 @@ func (p *ConnectionPool) releaseLocked(pooledConn *PooledConnection) *InfinityCo
 
 // isClosed checks if the pool is closed
 func (p *ConnectionPool) isClosed() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.closed
+	return p.Stats().Closed
 }
 
 // Close closes all connections in the pool
@@ -458,14 +461,10 @@ func (p *ConnectionPool) Stats() PoolStats {
 
 // Size returns the current number of connections in the pool
 func (p *ConnectionPool) Size() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.createdCount
+	return p.Stats().TotalConnections
 }
 
 // Available returns the number of available connections in the pool
 func (p *ConnectionPool) Available() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.available)
+	return p.Stats().AvailableConnections
 }

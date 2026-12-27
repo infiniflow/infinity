@@ -1,7 +1,8 @@
-import argparse
-import os
 import random
 import string
+
+from generate_util.cli import open_named_case, run_generate
+from generate_util.slt import write_ok
 
 
 def my_get_random_string(i):
@@ -23,28 +24,18 @@ def generate(generate_if_exists: bool, copy_dir: str):
     slt_name = "/big_top_varchar.slt"
     table_name = "test_big_top_varchar"
 
-    csv_path = csv_dir + csv_name
-    slt_path = slt_dir + slt_name
-    copy_path = copy_dir + csv_name
-
-    os.makedirs(csv_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if os.path.exists(csv_path) and os.path.exists(slt_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
-        )
-        return
-    with open(csv_path, "w") as top_csv_file, open(slt_path, "w") as top_slt_file:
+    with open_named_case(
+        csv_dir, slt_dir, csv_name, slt_name, generate_if_exists, copy_dir
+    ) as case:
+        if case is None:
+            return
+        top_csv_file, top_slt_file, copy_path = case
         x = [(my_get_random_string(i), i) for i in range(row_n)]
         random.shuffle(x)
         top_csv_file.writelines(f"{s},{i}\n" for s, i in x)
 
-        top_slt_file.write("statement ok\n")
-        top_slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        top_slt_file.write("\n")
-        top_slt_file.write("statement ok\n")
-        top_slt_file.write(f"CREATE TABLE {table_name} (c1 varchar, c2 integer);\n")
-        top_slt_file.write("\n")
+        write_ok(top_slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
+        write_ok(top_slt_file, f"CREATE TABLE {table_name} (c1 varchar, c2 integer);\n")
         top_slt_file.write("statement ok\n")
         top_slt_file.write(
             f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
@@ -71,21 +62,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate top data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

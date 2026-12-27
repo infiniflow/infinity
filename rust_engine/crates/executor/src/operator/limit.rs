@@ -34,6 +34,21 @@ pub struct UnSyncCounter {
     total_hits_count: usize,
 }
 
+fn take_budget(remaining: &mut i64, row_count: usize) -> usize {
+    if *remaining <= 0 {
+        return 0;
+    }
+    let left = *remaining - row_count as i64;
+    if left > 0 {
+        *remaining = left;
+        row_count
+    } else {
+        let result = *remaining as usize;
+        *remaining = 0;
+        result
+    }
+}
+
 impl UnSyncCounter {
     pub fn new(offset: u64, limit: u64) -> Self {
         Self {
@@ -45,34 +60,12 @@ impl UnSyncCounter {
 
     /// Rows to skip at the front of a `row_count`-row batch.
     pub fn offset(&mut self, row_count: usize) -> usize {
-        if self.offset <= 0 {
-            return 0;
-        }
-        let last_offset = self.offset - row_count as i64;
-        if last_offset > 0 {
-            self.offset = last_offset;
-            row_count
-        } else {
-            let result = self.offset as usize;
-            self.offset = 0;
-            result
-        }
+        take_budget(&mut self.offset, row_count)
     }
 
     /// Rows to keep at the back of a `row_count`-row batch.
     pub fn limit(&mut self, row_count: usize) -> usize {
-        if self.limit <= 0 {
-            return 0;
-        }
-        let last_limit = self.limit - row_count as i64;
-        if last_limit > 0 {
-            self.limit = last_limit;
-            row_count
-        } else {
-            let result = self.limit as usize;
-            self.limit = 0;
-            result
-        }
+        take_budget(&mut self.limit, row_count)
     }
 
     /// `UnSyncCounter::IsLimitOver`.
@@ -127,10 +120,6 @@ impl PhysicalOperator for Limit {
         PhysicalOperatorType::Limit
     }
 
-    fn output_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     fn init(&mut self) -> Result<()> {
         // `PhysicalLimit::Init` rebuilds the counter from the offset/limit
         // expressions on every run.
@@ -144,8 +133,7 @@ impl PhysicalOperator for Limit {
         states: &mut OperatorStates,
         id: usize,
     ) -> Result<bool> {
-        let prev_complete = states.prev_complete(id);
-        let input = states.take_prev(id);
+        let (prev_complete, input) = states.take_input_complete(id);
         let input_row_count: usize = input.iter().map(DataChunk::row_count).sum();
 
         let mut counter = self.counter.get();
@@ -204,93 +192,5 @@ impl PhysicalOperator for Limit {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use expression::Value;
-
-    fn rows(range: std::ops::Range<i64>) -> Vec<Vec<Value>> {
-        range.map(|i| vec![Value::Int(i)]).collect()
-    }
-
-    async fn run(limit: Limit, input: Vec<Vec<Value>>, batch: usize) -> (Vec<Vec<Value>>, usize) {
-        let total = input.len();
-        let operators: Vec<Box<dyn PhysicalOperator>> = vec![Box::new(limit)];
-        let mut ctx = OperatorContext {
-            block_capacity: batch,
-        };
-        let mut states = OperatorStates::new(&operators);
-        let mut source = super::super::RowsSource::new(input, 1, batch);
-        let mut operators = operators;
-        { super::super::run_fragment(&mut operators, &mut ctx, &mut states, &mut source) }
-            .await
-            .unwrap();
-        let pulled = total - source.remaining();
-        let out = std::mem::take(&mut states.state_mut(0).data_blocks)
-            .into_iter()
-            .flat_map(DataChunk::into_rows)
-            .collect();
-        (out, pulled)
-    }
-
-    #[tokio::test]
-    async fn limit_stops_pulling_the_source_once_it_is_done() {
-        let (out, pulled) = run(Limit::new(0, 10), rows(0..100), 8).await;
-        assert_eq!(out, rows(0..10));
-        // Two batches of 8 rows answer LIMIT 10; the remaining 84 rows are
-        // never converted into chunks.
-        assert_eq!(pulled, 16);
-    }
-
-    #[tokio::test]
-    async fn offset_skips_whole_blocks_and_then_limits() {
-        let (out, _) = run(Limit::new(10, 5), rows(0..100), 8).await;
-        assert_eq!(out, rows(10..15));
-    }
-
-    #[tokio::test]
-    async fn offset_only_keeps_the_tail() {
-        let (out, _) = run(Limit::new(95, u64::MAX), rows(0..100), 8).await;
-        assert_eq!(out, rows(95..100));
-    }
-
-    #[tokio::test]
-    async fn a_limit_past_the_end_emits_everything() {
-        let (out, pulled) = run(Limit::new(0, 1000), rows(0..13), 8).await;
-        assert_eq!(out, rows(0..13));
-        assert_eq!(pulled, 13);
-    }
-
-    #[tokio::test]
-    async fn counting_hits_does_not_stop_early() {
-        // OFFSET 10 skips the entire first batch, which must still count.
-        for (offset, limit, expected) in [(0, 10, 0..10), (10, 5, 10..15)] {
-            let mut operators: Vec<Box<dyn PhysicalOperator>> =
-                vec![Box::new(Limit::counting_hits(offset, limit))];
-            let mut ctx = OperatorContext { block_capacity: 8 };
-            let mut states = OperatorStates::new(&operators);
-            let mut source = super::super::RowsSource::new(rows(0..100), 1, 8);
-            { super::super::run_fragment(&mut operators, &mut ctx, &mut states, &mut source) }
-                .await
-                .unwrap();
-            let out: Vec<Vec<Value>> = std::mem::take(&mut states.state_mut(0).data_blocks)
-                .into_iter()
-                .flat_map(DataChunk::into_rows)
-                .collect();
-            assert_eq!(out, rows(expected));
-            assert_eq!(source.remaining(), 0);
-            assert!(states.state(0).total_hits_count_flag);
-            assert_eq!(states.state(0).total_hits_count, 100);
-        }
-    }
-
-    #[test]
-    fn the_counter_budgets_shrink_block_by_block() {
-        let mut counter = UnSyncCounter::new(10, 5);
-        assert_eq!(counter.offset(4), 4);
-        assert_eq!(counter.offset(4), 4);
-        assert_eq!(counter.offset(4), 2);
-        assert_eq!(counter.limit(3), 3);
-        assert_eq!(counter.limit(3), 2);
-        assert!(counter.is_limit_over());
-    }
-}
+#[path = "limit_tests_ut.rs"]
+mod tests;

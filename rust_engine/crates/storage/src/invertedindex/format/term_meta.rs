@@ -307,6 +307,15 @@ pub fn encode_term_meta_region_with_offsets(
     (out, offsets)
 }
 
+/// Assembles a complete `.dic` image (TermMeta region followed by the FST
+/// mapping each term to its record offset) from the merged term data.
+pub fn encode_term_dic(metas: &[TermMeta], flags: TermMetaFlags, terms: Vec<Vec<u8>>) -> Vec<u8> {
+    let (meta_region, offsets) = encode_term_meta_region_with_offsets(metas, flags);
+    let entries: Vec<(Vec<u8>, u64)> = terms.into_iter().zip(offsets).collect();
+    let fst = build_fst(&entries);
+    encode_dic(&meta_region, &fst)
+}
+
 /// Parses the TermMeta at absolute byte `offset` inside a `.dic`, which is what
 /// an FST lookup yields (`dict_reader_impl.cpp:80-90`).
 pub fn decode_dic_meta_at(

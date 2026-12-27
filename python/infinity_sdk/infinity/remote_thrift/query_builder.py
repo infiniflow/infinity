@@ -58,6 +58,128 @@ from infinity.remote_thrift.utils import (
 
 """FIXME: How to disable validation of only the search field?"""
 
+_KNN_DISTANCE_TYPES = {
+    "l2": KnnDistanceType.L2,
+    "cosine": KnnDistanceType.Cosine,
+    "cos": KnnDistanceType.Cosine,
+    "ip": KnnDistanceType.InnerProduct,
+    "hamming": KnnDistanceType.Hamming,
+}
+
+_ORDER_BY_FUNCTIONS = {
+    "_row_id": "row_id",
+    "_create_timestamp": "create_timestamp",
+    "_delete_timestamp": "delete_timestamp",
+    "_score": "score",
+    "_similarity": "similarity",
+    "_distance": "distance",
+    "_score_factors": "score_factors",
+    "_similarity_factors": "similarity_factors",
+    "_distance_factors": "distance_factors",
+}
+
+
+def _parse_knn_distance_type(distance_type: str) -> KnnDistanceType:
+    try:
+        return _KNN_DISTANCE_TYPES[distance_type]
+    except KeyError:
+        raise InfinityException(
+            ErrorCode.INVALID_KNN_DISTANCE_TYPE,
+            f"Invalid distance type {distance_type}",
+        )
+
+
+def _parse_knn_opt_params(knn_params):
+    opt_params = []
+    optional_filter = None
+    if knn_params is not None:
+        optional_filter, knn_params = get_search_optional_filter_from_opt_params(
+            knn_params
+        )
+        for k, v in knn_params.items():
+            opt_params.append(InitParameter(k.lower(), str(v).lower()))
+    return opt_params, optional_filter
+
+
+def _int_parsed_expr(value: int) -> ParsedExpr:
+    return ParsedExpr(
+        type=ParsedExprType(
+            constant_expr=ConstantExpr(literal_type=LiteralType.Int64, i64_value=value)
+        )
+    )
+
+
+def _make_order_by_expr(order_by: ParsedExpr, asc: bool) -> OrderByExpr:
+    return OrderByExpr(expr=order_by, asc=asc)
+
+
+_EMBEDDING_TYPE_FIELDS = {
+    "bit": (ElementType.ElementBit, "u8_array_value"),
+    "uint8": (ElementType.ElementUInt8, "u8_array_value"),
+    "int8": (ElementType.ElementInt8, "i8_array_value"),
+    "int16": (ElementType.ElementInt16, "i16_array_value"),
+    "int": (ElementType.ElementInt32, "i32_array_value"),
+    "int32": (ElementType.ElementInt32, "i32_array_value"),
+    "int64": (ElementType.ElementInt64, "i64_array_value"),
+    "float": (ElementType.ElementFloat32, "f32_array_value"),
+    "float32": (ElementType.ElementFloat32, "f32_array_value"),
+    "double": (ElementType.ElementFloat64, "f64_array_value"),
+    "float64": (ElementType.ElementFloat64, "f64_array_value"),
+    "float16": (ElementType.ElementFloat16, "f16_array_value"),
+    "bfloat16": (ElementType.ElementBFloat16, "bf16_array_value"),
+}
+
+
+def _pack_bit_embedding(embedding_data):
+    if len(embedding_data) % 8 != 0:
+        raise InfinityException(
+            ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
+            "Embeddings with data bit must have dimension of times of 8!",
+        )
+    new_embedding_data = []
+    for i in range(int(len(embedding_data) / 8)):
+        bitunit = 0
+        for bit_idx in range(8):
+            if embedding_data[i * 8 + bit_idx] > 0:
+                bitunit |= 1 << bit_idx
+        new_embedding_data.append(bitunit)
+    return new_embedding_data
+
+
+def _build_embedding_data(embedding_data, embedding_data_type):
+    if isinstance(embedding_data, (list, tuple)):
+        pass
+    elif isinstance(embedding_data, np.ndarray):
+        embedding_data = embedding_data.tolist()
+    else:
+        raise InfinityException(
+            ErrorCode.INVALID_DATA_TYPE,
+            f"Invalid embedding data, type should be embedded, but get {type(embedding_data)}",
+        )
+    if embedding_data_type == "bit":
+        embedding_data = _pack_bit_embedding(embedding_data)
+    if embedding_data_type in ("uint8", "int8", "int16", "int32", "int", "int64"):
+        embedding_data = [int(x) for x in embedding_data]
+    if embedding_data_type in (
+        "float",
+        "float32",
+        "double",
+        "float64",
+        "float16",
+        "bfloat16",
+    ):
+        embedding_data = [float(x) for x in embedding_data]
+    spec = _EMBEDDING_TYPE_FIELDS.get(embedding_data_type)
+    if spec is None:
+        raise InfinityException(
+            ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
+            f"Invalid embedding {embedding_data[0]} type",
+        )
+    elem_type, field = spec
+    data = EmbeddingData()
+    setattr(data, field, embedding_data)
+    return data, elem_type
+
 
 class Query(ABC):
     def __init__(
@@ -86,37 +208,18 @@ class Query(ABC):
 
 
 class ExplainQuery(Query):
-    def __init__(
-        self,
-        columns: list[ParsedExpr] | None,
-        highlight: list[ParsedExpr] | None,
-        search: SearchExpr | None,
-        filter: ParsedExpr | None,
-        groupby: list[ParsedExpr] | None,
-        having: ParsedExpr | None,
-        limit: ParsedExpr | None,
-        offset: ParsedExpr | None,
-        sort: list[OrderByExpr] | None,
-        explain_type: ExplainType | None,
-    ):
-        super().__init__(
-            columns,
-            highlight,
-            search,
-            filter,
-            groupby,
-            having,
-            limit,
-            offset,
-            sort,
-            False,
-        )
+    def __init__(self, **kwargs):
+        explain_type = kwargs.pop("explain_type", None)
+        super().__init__(total_hits_count=False, **kwargs)
         self.explain_type = explain_type
 
 
 class InfinityThriftQueryBuilder(ABC):
     def __init__(self, table):
         self._table = table
+        self._reset_fields()
+
+    def _reset_fields(self):
         self._columns = None
         self._highlight = None
         self._search = None
@@ -129,16 +232,7 @@ class InfinityThriftQueryBuilder(ABC):
         self._total_hits_count = None
 
     def reset(self):
-        self._columns = None
-        self._highlight = None
-        self._search = None
-        self._filter = None
-        self._groupby = None
-        self._having = None
-        self._limit = None
-        self._offset = None
-        self._sort = None
-        self._total_hits_count = None
+        self._reset_fields()
 
     def match_dense(
         self,
@@ -173,110 +267,9 @@ class InfinityThriftQueryBuilder(ABC):
                 knn_params,
             )
 
-        # type casting for regular embedding data
-        if isinstance(embedding_data, list) or isinstance(embedding_data, tuple):
-            embedding_data = embedding_data
-        elif isinstance(embedding_data, np.ndarray):
-            embedding_data = embedding_data.tolist()
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_DATA_TYPE,
-                f"Invalid embedding data, type should be embedded, but get {type(embedding_data)}",
-            )
-
-        if embedding_data_type == "bit":
-            if len(embedding_data) % 8 != 0:
-                raise InfinityException(
-                    ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
-                    "Embeddings with data bit must have dimension of times of 8!",
-                )
-            else:
-                new_embedding_data = []
-                dimesions = int(len(embedding_data) / 8)
-                for i in range(dimesions):
-                    bitunit = 0
-                    for bit_idx in range(8):
-                        if embedding_data[i * 8 + bit_idx] > 0:
-                            bitunit |= 1 << bit_idx
-                    new_embedding_data.append(bitunit)
-                embedding_data = new_embedding_data
-
-        if embedding_data_type in ["uint8", "int8", "int16", "int32", "int", "int64"]:
-            embedding_data = [int(x) for x in embedding_data]
-
-        if embedding_data_type in [
-            "float",
-            "float32",
-            "double",
-            "float64",
-            "float16",
-            "bfloat16",
-        ]:
-            embedding_data = [float(x) for x in embedding_data]
-
-        data = EmbeddingData()
-        elem_type = ElementType.ElementFloat32
-        if embedding_data_type == "bit":
-            elem_type = ElementType.ElementBit
-            data.u8_array_value = embedding_data
-        elif embedding_data_type == "uint8":
-            elem_type = ElementType.ElementUInt8
-            data.u8_array_value = embedding_data
-        elif embedding_data_type == "int8":
-            elem_type = ElementType.ElementInt8
-            data.i8_array_value = embedding_data
-        elif embedding_data_type == "int16":
-            elem_type = ElementType.ElementInt16
-            data.i16_array_value = embedding_data
-        elif embedding_data_type in ["int", "int32"]:
-            elem_type = ElementType.ElementInt32
-            data.i32_array_value = embedding_data
-        elif embedding_data_type == "int64":
-            elem_type = ElementType.ElementInt64
-            data.i64_array_value = embedding_data
-        elif embedding_data_type in ["float", "float32"]:
-            elem_type = ElementType.ElementFloat32
-            data.f32_array_value = embedding_data
-        elif embedding_data_type in ["double", "float64"]:
-            elem_type = ElementType.ElementFloat64
-            data.f64_array_value = embedding_data
-        elif embedding_data_type == "float16":
-            elem_type = ElementType.ElementFloat16
-            data.f16_array_value = embedding_data
-        elif embedding_data_type == "bfloat16":
-            elem_type = ElementType.ElementBFloat16
-            data.bf16_array_value = embedding_data
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_EMBEDDING_DATA_TYPE,
-                f"Invalid embedding {embedding_data[0]} type",
-            )
-
-        dist_type = KnnDistanceType.L2
-        if distance_type == "l2":
-            dist_type = KnnDistanceType.L2
-        elif distance_type == "cosine" or distance_type == "cos":
-            dist_type = KnnDistanceType.Cosine
-        elif distance_type == "ip":
-            dist_type = KnnDistanceType.InnerProduct
-        elif distance_type == "hamming":
-            dist_type = KnnDistanceType.Hamming
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_KNN_DISTANCE_TYPE,
-                f"Invalid distance type {distance_type}",
-            )
-
-        knn_opt_params = []
-        optional_filter = None
-        if knn_params is not None:
-            optional_filter, knn_params = get_search_optional_filter_from_opt_params(
-                knn_params
-            )
-            for k, v in knn_params.items():
-                key = k.lower()
-                value = str(v).lower()
-                knn_opt_params.append(InitParameter(key, value))
+        data, elem_type = _build_embedding_data(embedding_data, embedding_data_type)
+        dist_type = _parse_knn_distance_type(distance_type)
+        knn_opt_params, optional_filter = _parse_knn_opt_params(knn_params)
 
         knn_expr = KnnExpr(
             column_expr=column_expr,
@@ -415,25 +408,15 @@ class InfinityThriftQueryBuilder(ABC):
         self._filter = where_expr
         return self
 
-    def limit(self, limit: int | None) -> InfinityThriftQueryBuilder:
-        if limit is None:
-            self._limit = None
-            return self
-        constant_exp = ConstantExpr(literal_type=LiteralType.Int64, i64_value=limit)
-        expr_type = ParsedExprType(constant_expr=constant_exp)
-        limit_expr = ParsedExpr(type=expr_type)
-        self._limit = limit_expr
+    def _set_int_clause(self, attr: str, value: int | None):
+        setattr(self, attr, None if value is None else _int_parsed_expr(value))
         return self
 
+    def limit(self, limit: int | None) -> InfinityThriftQueryBuilder:
+        return self._set_int_clause("_limit", limit)
+
     def offset(self, offset: int | None) -> InfinityThriftQueryBuilder:
-        if offset is None:
-            self._offset = None
-            return self
-        constant_exp = ConstantExpr(literal_type=LiteralType.Int64, i64_value=offset)
-        expr_type = ParsedExprType(constant_expr=constant_exp)
-        offset_expr = ParsedExpr(type=expr_type)
-        self._offset = offset_expr
-        return self
+        return self._set_int_clause("_offset", offset)
 
     def group_by(self, columns: list[str] | str) -> InfinityThriftQueryBuilder:
         if columns is None:
@@ -569,122 +552,53 @@ class InfinityThriftQueryBuilder(ABC):
             if isinstance(order_by_expr[0], str):
                 order_by_expr_str = order_by_expr[0].lower()
 
-            match order_by_expr_str:
-                case "*":
-                    column_expr = ColumnExpr(star=True, column_name=[])
-                    expr_type = ParsedExprType(column_expr=column_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_row_id":
-                    func_expr = FunctionExpr(function_name="row_id", arguments=[])
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_create_timestamp":
-                    func_expr = FunctionExpr(
-                        function_name="create_timestamp", arguments=[]
-                    )
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_delete_timestamp":
-                    func_expr = FunctionExpr(
-                        function_name="delete_timestamp", arguments=[]
-                    )
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_score":
-                    func_expr = FunctionExpr(function_name="score", arguments=[])
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_similarity":
-                    func_expr = FunctionExpr(function_name="similarity", arguments=[])
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_distance":
-                    func_expr = FunctionExpr(function_name="distance", arguments=[])
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_score_factors":
-                    func_expr = FunctionExpr(
-                        function_name="score_factors", arguments=[]
-                    )
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_similarity_factors":
-                    func_expr = FunctionExpr(
-                        function_name="similarity_factors", arguments=[]
-                    )
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case "_distance_factors":
-                    func_expr = FunctionExpr(
-                        function_name="distance_factors", arguments=[]
-                    )
-                    expr_type = ParsedExprType(function_expr=func_expr)
-                    parsed_expr = ParsedExpr(type=expr_type)
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    order_by_expr = OrderByExpr(expr=parsed_expr, asc=order_by_flag)
-                    sort_list.append(order_by_expr)
-                case _:
-                    parsed_expr = parse_expr(maybe_parse(order_by_expr_str))
-                    order_by_flag: bool = order_by_expr[1] == SortType.Asc
-                    sort_list.append(OrderByExpr(expr=parsed_expr, asc=order_by_flag))
+            sort_list.append(
+                self._make_order_by_expr(
+                    order_by_expr_str, order_by_expr[1] == SortType.Asc
+                )
+            )
 
         self._sort = sort_list
         return self
 
+    @staticmethod
+    def _make_order_by_expr(order_by_expr_str: str, asc: bool) -> OrderByExpr:
+        if order_by_expr_str == "*":
+            parsed_expr = ParsedExpr(
+                type=ParsedExprType(column_expr=ColumnExpr(star=True, column_name=[]))
+            )
+        elif func_name := _ORDER_BY_FUNCTIONS.get(order_by_expr_str):
+            parsed_expr = ParsedExpr(
+                type=ParsedExprType(
+                    function_expr=FunctionExpr(function_name=func_name, arguments=[])
+                )
+            )
+        else:
+            parsed_expr = parse_expr(maybe_parse(order_by_expr_str))
+        return _make_order_by_expr(parsed_expr, asc)
+
+    def _base_query_kwargs(self) -> dict[str, Any]:
+        return {
+            "columns": self._columns,
+            "highlight": self._highlight,
+            "search": self._search,
+            "filter": self._filter,
+            "groupby": self._groupby,
+            "having": self._having,
+            "limit": self._limit,
+            "offset": self._offset,
+            "sort": self._sort,
+        }
+
     def to_string(self) -> str:
         query = Query(
-            columns=self._columns,
-            highlight=self._highlight,
-            search=self._search,
-            filter=self._filter,
-            groupby=self._groupby,
-            having=self._having,
-            limit=self._limit,
-            offset=self._offset,
-            sort=self._sort,
-            total_hits_count=self._total_hits_count,
+            **self._base_query_kwargs(), total_hits_count=self._total_hits_count
         )
         return self._table._to_string(query)
 
     def to_result(self) -> tuple[dict[str, list[Any]], dict[str, Any], {}]:
         query = Query(
-            columns=self._columns,
-            highlight=self._highlight,
-            search=self._search,
-            filter=self._filter,
-            groupby=self._groupby,
-            having=self._having,
-            limit=self._limit,
-            offset=self._offset,
-            sort=self._sort,
-            total_hits_count=self._total_hits_count,
+            **self._base_query_kwargs(), total_hits_count=self._total_hits_count
         )
         self.reset()
         return self._table._execute_query(query)
@@ -706,18 +620,7 @@ class InfinityThriftQueryBuilder(ABC):
         return pa.Table.from_pandas(dataframe), extra_result
 
     def explain(self, explain_type=ExplainType.Physical) -> Any:
-        query = ExplainQuery(
-            columns=self._columns,
-            highlight=self._highlight,
-            search=self._search,
-            filter=self._filter,
-            groupby=self._groupby,
-            having=self._having,
-            limit=self._limit,
-            offset=self._offset,
-            sort=self._sort,
-            explain_type=explain_type,
-        )
+        query = ExplainQuery(**self._base_query_kwargs(), explain_type=explain_type)
         # The builder is owned by the table and reused by the next chained
         # call, so `explain()` has to clear it like `to_result()` does -
         # otherwise the next query on the same table inherits this one's
@@ -761,20 +664,7 @@ class InfinityThriftQueryBuilder(ABC):
         fde_function.arguments.append(target_dim_parsed_expr)
 
         # Convert distance type
-        dist_type = KnnDistanceType.L2
-        if distance_type == "l2":
-            dist_type = KnnDistanceType.L2
-        elif distance_type == "cosine" or distance_type == "cos":
-            dist_type = KnnDistanceType.Cosine
-        elif distance_type == "ip":
-            dist_type = KnnDistanceType.InnerProduct
-        elif distance_type == "hamming":
-            dist_type = KnnDistanceType.Hamming
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_KNN_DISTANCE_TYPE,
-                f"Invalid distance type {distance_type}",
-            )
+        dist_type = _parse_knn_distance_type(distance_type)
 
         # Convert embedding data type
         elem_type = ElementType.ElementFloat32
@@ -793,16 +683,7 @@ class InfinityThriftQueryBuilder(ABC):
             )
 
         # Handle optional parameters
-        knn_opt_params = []
-        optional_filter = None
-        if knn_params is not None:
-            optional_filter, knn_params = get_search_optional_filter_from_opt_params(
-                knn_params
-            )
-            for k, v in knn_params.items():
-                key = k.lower()
-                value = str(v).lower()
-                knn_opt_params.append(InitParameter(key, value))
+        knn_opt_params, optional_filter = _parse_knn_opt_params(knn_params)
 
         # Create KnnExpr with FDE function as query_embedding_expr
         knn_expr = KnnExpr(

@@ -25,64 +25,19 @@ struct Numeric {
 impl Numeric {
     fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        let (sign, absolute) = match text.strip_prefix('-') {
-            Some(text) => (NEGATIVE, text),
-            None => (POSITIVE, text.strip_prefix('+').unwrap_or(text)),
-        };
-        let special = if absolute.eq_ignore_ascii_case("nan") {
-            Some(NAN)
-        } else if absolute.eq_ignore_ascii_case("infinity") || absolute.eq_ignore_ascii_case("inf")
-        {
-            Some(if sign == NEGATIVE {
-                NEG_INFINITY
-            } else {
-                INFINITY
-            })
-        } else {
-            None
-        };
-        if let Some(sign) = special {
+        let (sign, absolute) = split_sign(text);
+        if let Some(special) = special_value(absolute, sign) {
             return Some(Self {
-                sign,
+                sign: special,
                 weight: 0,
                 scale: 0,
                 digits: Vec::new(),
             });
         }
-
-        let (mantissa, exponent) = match absolute.split_once(['e', 'E']) {
-            Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
-            None => (absolute, 0),
-        };
+        let (mantissa, exponent) = split_exponent(absolute)?;
         let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let digit_count = integer.len().checked_add(fraction.len())?;
-        if digit_count == 0
-            || !integer
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|digit| digit.is_ascii_digit())
-        {
-            return None;
-        }
-        let decimal = i64::try_from(integer.len()).ok()?.checked_add(exponent)?;
-        let scale = u16::try_from(
-            i64::try_from(digit_count)
-                .ok()?
-                .checked_sub(decimal)?
-                .max(0),
-        )
-        .ok()?;
-        if scale > MAX_SCALE {
-            return None;
-        }
-
-        let mut significant = integer
-            .bytes()
-            .chain(fraction.bytes())
-            .enumerate()
-            .filter(|(_, digit)| *digit != b'0')
-            .peekable();
-        let Some(&(first, _)) = significant.peek() else {
+        let scale = parsed_scale(integer, fraction, exponent)?;
+        let Some((digits, weight)) = significant_digits(integer, fraction, exponent)? else {
             return Some(Self {
                 sign: POSITIVE,
                 weight: 0,
@@ -90,20 +45,6 @@ impl Numeric {
                 digits: Vec::new(),
             });
         };
-        let weight = i16::try_from(decimal.checked_sub(1 + first as i64)?.div_euclid(4)).ok()?;
-        let mut digits = Vec::new();
-        for (index, digit) in significant {
-            let power = decimal.checked_sub(1 + index as i64)?;
-            let group =
-                usize::try_from(i64::from(weight).checked_sub(power.div_euclid(4))?).ok()?;
-            if group >= usize::from(u16::MAX) {
-                return None;
-            }
-            if digits.len() <= group {
-                digits.resize(group + 1, 0);
-            }
-            digits[group] += u16::from(digit - b'0') * 10_u16.pow(power.rem_euclid(4) as u32);
-        }
         Some(Self {
             sign,
             weight,
@@ -223,22 +164,29 @@ pub fn numeric_binary(text: &str) -> Result<Vec<u8>, QueryError> {
         .ok_or_else(|| QueryError::new("22003", "invalid or out-of-range PostgreSQL numeric"))
 }
 
-pub(super) fn validate_literal(text: &str) -> Result<(), QueryError> {
+fn validate_numeric(text: &str, code: &'static str, message: &str) -> Result<(), QueryError> {
     Numeric::parse(text)
         .map(|_| ())
-        .ok_or_else(|| QueryError::new("22003", "invalid or out-of-range PostgreSQL numeric"))
+        .ok_or_else(|| QueryError::new(code, message))
+}
+
+pub(super) fn validate_literal(text: &str) -> Result<(), QueryError> {
+    validate_numeric(text, "22003", "invalid or out-of-range PostgreSQL numeric")
 }
 
 pub(super) fn validate_text(text: &str) -> Result<(), QueryError> {
-    Numeric::parse(text)
-        .map(|_| ())
-        .ok_or_else(|| QueryError::new("22P02", "invalid PostgreSQL numeric value"))
+    validate_numeric(text, "22P02", "invalid PostgreSQL numeric value")
 }
 
-pub(super) fn compare(left: &str, right: &str) -> Result<Ordering, QueryError> {
+fn parse_pair(left: &str, right: &str) -> Result<(Numeric, Numeric), QueryError> {
     let (Some(left), Some(right)) = (Numeric::parse(left), Numeric::parse(right)) else {
         return Err(QueryError::new("22P02", "invalid PostgreSQL numeric value"));
     };
+    Ok((left, right))
+}
+
+pub(super) fn compare(left: &str, right: &str) -> Result<Ordering, QueryError> {
+    let (left, right) = parse_pair(left, right)?;
     let class = left.order_class();
     let ordering = class.cmp(&right.order_class());
     if ordering != Ordering::Equal || !matches!(class, 1 | 3) {
@@ -320,6 +268,86 @@ pub(super) fn apply_modifier(text: &str, modifier: i32) -> Result<String, QueryE
     decimal_text(rounded, scale)
 }
 
+fn split_sign(text: &str) -> (u16, &str) {
+    match text.strip_prefix('-') {
+        Some(text) => (NEGATIVE, text),
+        None => (POSITIVE, text.strip_prefix('+').unwrap_or(text)),
+    }
+}
+
+fn special_value(absolute: &str, sign: u16) -> Option<u16> {
+    if absolute.eq_ignore_ascii_case("nan") {
+        return Some(NAN);
+    }
+    if absolute.eq_ignore_ascii_case("infinity") || absolute.eq_ignore_ascii_case("inf") {
+        return Some(if sign == NEGATIVE {
+            NEG_INFINITY
+        } else {
+            INFINITY
+        });
+    }
+    None
+}
+
+fn split_exponent(absolute: &str) -> Option<(&str, i64)> {
+    match absolute.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => Some((mantissa, exponent.parse::<i64>().ok()?)),
+        None => Some((absolute, 0)),
+    }
+}
+
+fn parsed_scale(integer: &str, fraction: &str, exponent: i64) -> Option<u16> {
+    let digit_count = integer.len().checked_add(fraction.len())?;
+    if digit_count == 0
+        || !integer
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    let decimal = i64::try_from(integer.len()).ok()?.checked_add(exponent)?;
+    let scale = u16::try_from(
+        i64::try_from(digit_count)
+            .ok()?
+            .checked_sub(decimal)?
+            .max(0),
+    )
+    .ok()?;
+    (scale <= MAX_SCALE).then_some(scale)
+}
+
+fn significant_digits(
+    integer: &str,
+    fraction: &str,
+    exponent: i64,
+) -> Option<Option<(Vec<u16>, i16)>> {
+    let decimal = i64::try_from(integer.len()).ok()?.checked_add(exponent)?;
+    let mut significant = integer
+        .bytes()
+        .chain(fraction.bytes())
+        .enumerate()
+        .filter(|(_, digit)| *digit != b'0')
+        .peekable();
+    let Some(&(first, _)) = significant.peek() else {
+        return Some(None);
+    };
+    let weight = i16::try_from(decimal.checked_sub(1 + first as i64)?.div_euclid(4)).ok()?;
+    let mut digits = Vec::new();
+    for (index, digit) in significant {
+        let power = decimal.checked_sub(1 + index as i64)?;
+        let group = usize::try_from(i64::from(weight).checked_sub(power.div_euclid(4))?).ok()?;
+        if group >= usize::from(u16::MAX) {
+            return None;
+        }
+        if digits.len() <= group {
+            digits.resize(group + 1, 0);
+        }
+        digits[group] += u16::from(digit - b'0') * 10_u16.pow(power.rem_euclid(4) as u32);
+    }
+    Some(Some((digits, weight)))
+}
+
 pub(super) fn negate(
     text: &str,
     reserve: impl FnOnce(usize) -> Result<(), QueryError>,
@@ -343,9 +371,15 @@ pub(super) fn arithmetic(
     right: &str,
     reserve: impl FnOnce(usize) -> Result<(), QueryError>,
 ) -> Result<String, QueryError> {
-    let (Some(left), Some(right)) = (Numeric::parse(left), Numeric::parse(right)) else {
-        return Err(QueryError::new("22P02", "invalid PostgreSQL numeric value"));
-    };
+    let (left, right) = parse_pair(left, right)?;
+    reserve(arithmetic_reserve(&left, &right, op))?;
+    if let Some(text) = special_arithmetic(&left, op, &right)? {
+        return Ok(text);
+    }
+    finite_arithmetic(&left, op, &right)
+}
+
+fn arithmetic_reserve(left: &Numeric, right: &Numeric, op: &Op) -> usize {
     let l_digits = left.decimal_capacity();
     let r_digits = right.decimal_capacity();
     let work = if matches!(op, Op::Multiply | Op::Divide | Op::Modulo) {
@@ -353,14 +387,19 @@ pub(super) fn arithmetic(
     } else {
         0
     };
-    reserve(
-        l_digits
-            .saturating_add(r_digits)
-            .saturating_mul(8)
-            .saturating_add(work),
-    )?;
+    l_digits
+        .saturating_add(r_digits)
+        .saturating_mul(8)
+        .saturating_add(work)
+}
+
+fn special_arithmetic(
+    left: &Numeric,
+    op: &Op,
+    right: &Numeric,
+) -> Result<Option<String>, QueryError> {
     if matches!(left.sign, NAN) || matches!(right.sign, NAN) {
-        return Ok("NaN".to_owned());
+        return Ok(Some("NaN".to_owned()));
     }
     let l_infinite = matches!(left.sign, INFINITY | NEG_INFINITY);
     let r_infinite = matches!(right.sign, INFINITY | NEG_INFINITY);
@@ -369,71 +408,152 @@ pub(super) fn arithmetic(
     if !r_infinite && right.digits.is_empty() && matches!(op, Op::Divide | Op::Modulo) {
         return Err(QueryError::new("22012", "division by zero"));
     }
-    if l_infinite || r_infinite {
-        let infinity = |negative| if negative { "-Infinity" } else { "Infinity" };
-        let text = match op {
-            Op::Plus | Op::Minus => {
-                let r_negative = r_negative ^ matches!(op, Op::Minus);
-                if l_infinite && r_infinite && l_negative != r_negative {
-                    "NaN"
-                } else {
-                    infinity(if l_infinite { l_negative } else { r_negative })
-                }
-            }
-            Op::Multiply
-                if !l_infinite && left.digits.is_empty()
-                    || !r_infinite && right.digits.is_empty() =>
-            {
-                "NaN"
-            }
-            Op::Multiply => infinity(l_negative != r_negative),
-            Op::Divide if l_infinite && r_infinite => "NaN",
-            Op::Divide if l_infinite => infinity(l_negative != r_negative),
-            Op::Divide => "0",
-            Op::Modulo if l_infinite => "NaN",
-            Op::Modulo => return Ok(left.text()),
-            _ => return Err(QueryError::new("42883", "unsupported NUMERIC operator")),
-        };
-        return Ok(text.to_owned());
+    if !l_infinite && !r_infinite {
+        return Ok(None);
     }
+    let text = infinity_operation(
+        left, op, right, l_infinite, r_infinite, l_negative, r_negative,
+    )?;
+    Ok(Some(text))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infinity_operation(
+    left: &Numeric,
+    op: &Op,
+    right: &Numeric,
+    l_infinite: bool,
+    r_infinite: bool,
+    l_negative: bool,
+    r_negative: bool,
+) -> Result<String, QueryError> {
+    let text = match op {
+        Op::Plus | Op::Minus => infinity_sum(op, l_infinite, r_infinite, l_negative, r_negative),
+        Op::Multiply => {
+            infinity_product(left, right, l_infinite, r_infinite, l_negative, r_negative)
+        }
+        Op::Divide => infinity_divide(l_infinite, r_infinite, l_negative, r_negative),
+        Op::Modulo => return infinity_mod(left, l_infinite),
+        _ => return Err(QueryError::new("42883", "unsupported NUMERIC operator")),
+    };
+    Ok(text.to_owned())
+}
+
+fn infinity_text(negative: bool) -> &'static str {
+    if negative {
+        "-Infinity"
+    } else {
+        "Infinity"
+    }
+}
+
+fn infinity_sum(
+    op: &Op,
+    l_infinite: bool,
+    r_infinite: bool,
+    l_negative: bool,
+    r_negative: bool,
+) -> &'static str {
+    let r_negative = r_negative ^ matches!(op, Op::Minus);
+    if l_infinite && r_infinite && l_negative != r_negative {
+        "NaN"
+    } else {
+        infinity_text(if l_infinite { l_negative } else { r_negative })
+    }
+}
+
+fn infinity_product(
+    left: &Numeric,
+    right: &Numeric,
+    l_infinite: bool,
+    r_infinite: bool,
+    l_negative: bool,
+    r_negative: bool,
+) -> &'static str {
+    if !l_infinite && left.digits.is_empty() || !r_infinite && right.digits.is_empty() {
+        "NaN"
+    } else {
+        infinity_text(l_negative != r_negative)
+    }
+}
+
+fn infinity_divide(
+    l_infinite: bool,
+    r_infinite: bool,
+    l_negative: bool,
+    r_negative: bool,
+) -> &'static str {
+    if l_infinite && r_infinite {
+        "NaN"
+    } else if l_infinite {
+        infinity_text(l_negative != r_negative)
+    } else {
+        "0"
+    }
+}
+
+fn infinity_mod(left: &Numeric, l_infinite: bool) -> Result<String, QueryError> {
+    if l_infinite {
+        Ok("NaN".to_owned())
+    } else {
+        Ok(left.text())
+    }
+}
+
+fn finite_arithmetic(left: &Numeric, op: &Op, right: &Numeric) -> Result<String, QueryError> {
     let common_scale = left.scale.max(right.scale);
     match op {
-        Op::Plus | Op::Minus | Op::Modulo => {
-            let left = left.integer() * power_of_ten(common_scale - left.scale);
-            let right = right.integer() * power_of_ten(common_scale - right.scale);
-            let result = match op {
-                Op::Plus => left + right,
-                Op::Minus => left - right,
-                Op::Modulo => left % right,
-                _ => unreachable!(),
-            };
-            decimal_text(result, common_scale)
-        }
-        Op::Multiply => {
-            let scale = left.scale + right.scale;
-            let product = left.integer() * right.integer();
-            if scale > MAX_SCALE {
-                decimal_text(
-                    rounded_division(product, power_of_ten(scale - MAX_SCALE)),
-                    MAX_SCALE,
-                )
-            } else {
-                decimal_text(product, scale)
-            }
-        }
-        Op::Divide => {
-            let weight = i32::from(left.weight)
-                - i32::from(right.weight)
-                - i32::from(left.digits.first().copied().unwrap_or(0) <= right.digits[0]);
-            let scale = (16 - weight * 4)
-                .max(i32::from(common_scale))
-                .clamp(0, 1000) as u16;
-            let numerator = left.integer() * power_of_ten(common_scale - left.scale + scale);
-            let denominator = right.integer() * power_of_ten(common_scale - right.scale);
-            decimal_text(rounded_division(numerator, denominator), scale)
-        }
+        Op::Plus | Op::Minus | Op::Modulo => finite_sum(left, op, right, common_scale),
+        Op::Multiply => finite_product(left, right),
+        Op::Divide => finite_quotient(left, right, common_scale),
         _ => Err(QueryError::new("42883", "unsupported NUMERIC operator")),
     }
+}
+
+fn finite_sum(
+    left: &Numeric,
+    op: &Op,
+    right: &Numeric,
+    common_scale: u16,
+) -> Result<String, QueryError> {
+    let left = left.integer() * power_of_ten(common_scale - left.scale);
+    let right = right.integer() * power_of_ten(common_scale - right.scale);
+    let result = match op {
+        Op::Plus => left + right,
+        Op::Minus => left - right,
+        Op::Modulo => left % right,
+        _ => unreachable!(),
+    };
+    decimal_text(result, common_scale)
+}
+
+fn finite_product(left: &Numeric, right: &Numeric) -> Result<String, QueryError> {
+    let scale = left.scale + right.scale;
+    let product = left.integer() * right.integer();
+    if scale > MAX_SCALE {
+        decimal_text(
+            rounded_division(product, power_of_ten(scale - MAX_SCALE)),
+            MAX_SCALE,
+        )
+    } else {
+        decimal_text(product, scale)
+    }
+}
+
+fn finite_quotient(
+    left: &Numeric,
+    right: &Numeric,
+    common_scale: u16,
+) -> Result<String, QueryError> {
+    let weight = i32::from(left.weight)
+        - i32::from(right.weight)
+        - i32::from(left.digits.first().copied().unwrap_or(0) <= right.digits[0]);
+    let scale = (16 - weight * 4)
+        .max(i32::from(common_scale))
+        .clamp(0, 1000) as u16;
+    let numerator = left.integer() * power_of_ten(common_scale - left.scale + scale);
+    let denominator = right.integer() * power_of_ten(common_scale - right.scale);
+    decimal_text(rounded_division(numerator, denominator), scale)
 }
 
 pub(super) fn canonical_text(text: &str) -> Option<String> {
@@ -445,49 +565,5 @@ pub(super) fn from_binary(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numeric_comparisons_and_arithmetic_keep_decimal_values() {
-        assert_eq!(compare("2.0", "10.0").unwrap(), Ordering::Less);
-        assert_eq!(compare("1.0", "1.00").unwrap(), Ordering::Equal);
-        assert_eq!(compare("-2", "-0.3").unwrap(), Ordering::Less);
-        assert_eq!(compare("NaN", "Infinity").unwrap(), Ordering::Greater);
-        assert_eq!(
-            arithmetic("1.1", &Op::Plus, "2.2", |_| Ok(())).unwrap(),
-            "3.3"
-        );
-        assert_eq!(
-            arithmetic("1", &Op::Divide, "3", |_| Ok(())).unwrap(),
-            "0.33333333333333333333"
-        );
-        assert_eq!(
-            apply_modifier("-10.75", (4 << 16) + 1 + 4).unwrap(),
-            "-10.8"
-        );
-        assert_eq!(
-            apply_modifier("123", (2 << 16) + 4).unwrap_err().code,
-            "22003"
-        );
-    }
-
-    #[test]
-    fn encodes_base_ten_thousand_and_preserves_scale() {
-        let wire = [0, 3, 0, 1, 0x40, 0, 0, 5, 0, 1, 0x09, 0x29, 0x1a, 0x85];
-        assert_eq!(numeric_binary("-12345.67890").unwrap(), wire);
-        assert_eq!(from_binary(&wire).as_deref(), Some("-12345.67890"));
-        for (input, value) in [
-            ("1.00e-5", "0.0000100"),
-            ("0002e3", "2000"),
-            ("-0.00", "0.00"),
-            ("NaN", "NaN"),
-            ("-Infinity", "-Infinity"),
-        ] {
-            let wire = numeric_binary(input).unwrap();
-            assert_eq!(from_binary(&wire).as_deref(), Some(value));
-        }
-        assert!(from_binary(&[0; 7]).is_none());
-        assert!(numeric_binary("1e1000000").is_err());
-    }
-}
+#[path = "numeric_tests_ut.rs"]
+mod tests;

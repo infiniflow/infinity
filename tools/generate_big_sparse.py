@@ -1,11 +1,74 @@
 # generate 'test/sql/dml/import/test_import_big_sparse.slt' & 'test/sql/dml/import/test_insert_big_sparse.slt' & 'test/sql/dql/knn/sparse/test_knn_sparse_bmp_big.slt'
 # genrate 'test/data/csv/test_sparse/big_sparse.csv'
 
-import argparse
 import os
 
+from generate_util.cli import run_generate
 from generate_util.format_data import sparse_format_float
 from generate_util.generate_sparse_data import find_topk, generate_sparse_data
+
+
+def _sparse_values(indices, data, start, end, fmt):
+    return ",".join(f"{indices[j]}:{fmt(data[j])}" for j in range(start, end))
+
+
+def _write_sparse_rows(out, indptr, indices, data, style):
+    for row_id in range(len(indptr) - 1):
+        start, end = indptr[row_id], indptr[row_id + 1]
+        if style == "csv":
+            values = _sparse_values(
+                indices, data, start, end, lambda value: format(value, "")
+            )
+            out.write(f'{row_id},"[{values}]"\n')
+        else:
+            values = _sparse_values(indices, data, start, end, sparse_format_float)
+            out.write(f"{row_id} [{values}]\n")
+
+
+def _write_sparse_insert_batches(
+    insert_slt_file, indptr, indices, data, row_n, table_name, insert_batch
+):
+    for i in range(0, row_n, insert_batch):
+        insert_slt_file.write("statement ok\n")
+        insert_slt_file.write(f"INSERT INTO {table_name} VALUES\n")
+        limit = min(i + insert_batch, row_n)
+        for j in range(i, limit):
+            start, end = indptr[j], indptr[j + 1]
+            values = _sparse_values(indices, data, start, end, sparse_format_float)
+            insert_slt_file.write(f"({j},[{values}])")
+            if j != limit - 1:
+                insert_slt_file.write(",\n")
+        insert_slt_file.write(";\n")
+        insert_slt_file.write("\n")
+
+
+def _write_sparse_knn_queries(
+    bmp_knn_slt_file,
+    indptr,
+    indices,
+    data,
+    qindptr,
+    qindices,
+    qdata,
+    table_name,
+    topk,
+    query_n,
+):
+    for i in range(query_n):
+        bmp_knn_slt_file.write("query I\n")
+        start, end = qindptr[i], qindptr[i + 1]
+        query = ",".join(
+            f"{idx}:{d}" for idx, d in zip(qindices[start:end], qdata[start:end])
+        )
+        bmp_knn_slt_file.write(
+            f"SELECT c1 FROM {table_name} SEARCH MATCH SPARSE (c2, [{query}], 'ip', {topk}) WITH (alpha = 1.0, beta = 1.0);\n"
+        )
+        res = find_topk(
+            indptr, indices, data, topk, qindices[start:end], qdata[start:end]
+        )
+        bmp_knn_slt_file.write("----\n")
+        bmp_knn_slt_file.writelines(f"{r}\n" for r in res)
+        bmp_knn_slt_file.write("\n")
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -63,25 +126,8 @@ def generate(generate_if_exists: bool, copy_dir: str):
         import_slt_file.write("query I\n")
         import_slt_file.write(f"SELECT * FROM {table_name};\n")
         import_slt_file.write("----\n")
-        for row_id in range(row_n):
-            start, end = indptr[row_id], indptr[row_id + 1]
-
-            csv_file.write(f"{row_id},")
-            csv_file.write('"[')
-            for j in range(start, end):
-                csv_file.write(f"{indices[j]}:{data[j]}")
-                if j != end - 1:
-                    csv_file.write(",")
-            csv_file.write(']"\n')
-
-            import_slt_file.write(f"{row_id} [")
-            for j in range(start, end):
-                import_slt_file.write(
-                    f"{indices[j]}:{sparse_format_float(data[j])}",
-                )
-                if j != end - 1:
-                    import_slt_file.write(",")
-            import_slt_file.write("]\n")
+        _write_sparse_rows(csv_file, indptr, indices, data, "csv")
+        _write_sparse_rows(import_slt_file, indptr, indices, data, "slt")
 
         import_slt_file.write("\n")
         import_slt_file.write("statement ok\n")
@@ -101,37 +147,14 @@ def generate(generate_if_exists: bool, copy_dir: str):
         )
         insert_slt_file.write("\n")
 
-        for i in range(0, row_n, insert_batch):
-            insert_slt_file.write("statement ok\n")
-            insert_slt_file.write(f"INSERT INTO {table_name} VALUES\n")
-            for j in range(i, min(i + insert_batch, row_n)):
-                start, end = indptr[j], indptr[j + 1]
-                insert_slt_file.write(f"({j},[")
-                for k in range(start, end):
-                    insert_slt_file.write(
-                        f"{indices[k]}:{sparse_format_float(data[k])}"
-                    )
-                    if k != end - 1:
-                        insert_slt_file.write(",")
-                insert_slt_file.write("])")
-                if j != min(i + insert_batch, row_n) - 1:
-                    insert_slt_file.write(",\n")
-            insert_slt_file.write(";\n")
-            insert_slt_file.write("\n")
+        _write_sparse_insert_batches(
+            insert_slt_file, indptr, indices, data, row_n, table_name, insert_batch
+        )
 
         insert_slt_file.write("query I\n")
         insert_slt_file.write(f"SELECT * FROM {table_name};\n")
         insert_slt_file.write("----\n")
-        for i in range(row_n):
-            start, end = indptr[i], indptr[i + 1]
-            insert_slt_file.write(f"{i} [")
-            for j in range(start, end):
-                insert_slt_file.write(
-                    f"{indices[j]}:{sparse_format_float(data[j])}",
-                )
-                if j != end - 1:
-                    insert_slt_file.write(",")
-            insert_slt_file.write("]\n")
+        _write_sparse_rows(insert_slt_file, indptr, indices, data, "slt")
 
     index_name = "bmp_index"
     topk = 3
@@ -168,28 +191,18 @@ def generate(generate_if_exists: bool, copy_dir: str):
         )
         bmp_knn_slt_file.write("\n")
 
-        for i in range(query_n):
-            bmp_knn_slt_file.write("query I\n")
-
-            start, end = qindptr[i], qindptr[i + 1]
-            bmp_knn_slt_file.write(
-                "SELECT c1 FROM {} SEARCH MATCH SPARSE (c2, [{}], 'ip', {}) WITH (alpha = 1.0, beta = 1.0);\n".format(
-                    table_name,
-                    ",".join(
-                        [
-                            f"{i}:{d}"  # sparse_format_float(d)
-                            for (i, d) in zip(qindices[start:end], qdata[start:end])
-                        ]
-                    ),
-                    topk,
-                )
-            )
-            res = find_topk(
-                indptr, indices, data, topk, qindices[start:end], qdata[start:end]
-            )
-            bmp_knn_slt_file.write("----\n")
-            bmp_knn_slt_file.writelines(f"{r}\n" for r in res)
-            bmp_knn_slt_file.write("\n")
+        _write_sparse_knn_queries(
+            bmp_knn_slt_file,
+            indptr,
+            indices,
+            data,
+            qindptr,
+            qindices,
+            qdata,
+            table_name,
+            topk,
+            query_n,
+        )
 
         bmp_knn_slt_file.write("statement ok\n")
         bmp_knn_slt_file.write(f"DROP TABLE {table_name};\n")
@@ -197,20 +210,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate fvecs data for test")
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

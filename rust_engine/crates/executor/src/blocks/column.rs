@@ -16,7 +16,7 @@ use super::*;
 
 /// Maps an element-type name to the SDK `ElementType` code. `None` for bit
 /// elements, which this writer does not pack.
-pub(crate) fn element_code(elem: &str) -> Option<i32> {
+pub fn element_code(elem: &str) -> Option<i32> {
     Some(if elem.contains("UINT8") {
         1
     } else if elem.contains("INT8") || elem.contains("TINYINT") {
@@ -61,9 +61,6 @@ pub(crate) fn encode_sparse_slot(
     value: &str,
     outline: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-    if value.eq_ignore_ascii_case("null") {
-        return Ok(None);
-    }
     let (elem, _index_type, index_width) = sparse_shape(type_text)
         .ok_or_else(|| Error::Invalid(format!("not a sparse type: '{type_text}'")))?;
     let (indices, values) = parse_sparse_literal(value);
@@ -105,16 +102,7 @@ pub(crate) fn decode_sparse_value(type_text: &str, slot: &[u8], outline: &[u8]) 
     }
     let mut parts = Vec::with_capacity(nnz);
     for _ in 0..nnz {
-        let i = match index_width {
-            1 => f64::from(*outline.get(idx_at)? as i8),
-            2 => f64::from(i16::from_le_bytes(
-                outline.get(idx_at..idx_at + 2)?.try_into().ok()?,
-            )),
-            4 => f64::from(i32::from_le_bytes(
-                outline.get(idx_at..idx_at + 4)?.try_into().ok()?,
-            )),
-            _ => i64::from_le_bytes(outline.get(idx_at..idx_at + 8)?.try_into().ok()?) as f64,
-        };
+        let i = decode_sparse_index(outline, idx_at, index_width)?;
         idx_at += index_width;
         let v = if elem == 0 {
             1.0
@@ -128,15 +116,32 @@ pub(crate) fn decode_sparse_value(type_text: &str, slot: &[u8], outline: &[u8]) 
         // A `kElemBit` column lists the present positions only, and a float
         // element prints with the reference's six decimals
         // (`SparseT::ToString` -> `std::to_string`); an integer one is exact.
-        parts.push(if elem == 0 {
-            format!("{}", i as i64)
-        } else if elem >= 6 {
-            format!("{}:{v:.6}", i as i64)
-        } else {
-            format!("{}:{}", i as i64, v as i64)
-        });
+        parts.push(format_sparse_element(elem, i, v));
     }
     Some(format!("[{}]", parts.join(",")))
+}
+
+fn decode_sparse_index(outline: &[u8], idx_at: usize, index_width: usize) -> Option<f64> {
+    Some(match index_width {
+        1 => f64::from(*outline.get(idx_at)? as i8),
+        2 => f64::from(i16::from_le_bytes(
+            outline.get(idx_at..idx_at + 2)?.try_into().ok()?,
+        )),
+        4 => f64::from(i32::from_le_bytes(
+            outline.get(idx_at..idx_at + 4)?.try_into().ok()?,
+        )),
+        _ => i64::from_le_bytes(outline.get(idx_at..idx_at + 8)?.try_into().ok()?) as f64,
+    })
+}
+
+fn format_sparse_element(elem: i32, i: f64, v: f64) -> String {
+    if elem == 0 {
+        format!("{}", i as i64)
+    } else if elem >= 6 {
+        format!("{}:{v:.6}", i as i64)
+    } else {
+        format!("{}:{}", i as i64, v as i64)
+    }
 }
 
 /// Width of a fixed-width scalar's slot, `None` for variable-length ones.
@@ -211,26 +216,55 @@ pub(crate) fn is_float_type_text(base: &str) -> bool {
 /// Returns `None` for shapes the packer does not cover yet
 /// (array/tensor/sparse, and bit embeddings); callers report those instead of
 /// writing a mis-encoded file.
+const SCALAR_COLUMN_TYPES: &[(&str, i32)] = &[
+    ("BOOL", 0),
+    ("BOOLEAN", 0),
+    ("TINYINT", 1),
+    ("INT8", 1),
+    ("SMALLINT", 2),
+    ("INT16", 2),
+    ("INT", 3),
+    ("INTEGER", 3),
+    ("INT32", 3),
+    ("BIGINT", 4),
+    ("INT64", 4),
+    ("FLOAT", 5),
+    ("REAL", 5),
+    ("FLOAT32", 5),
+    ("DOUBLE", 6),
+    ("FLOAT64", 6),
+    // The 16-bit floats are two bytes wide (`float16_t` / `bfloat16_t`,
+    // `src/parser/type/number/float16.h`).
+    ("FLOAT16", 7),
+    ("FP16", 7),
+    ("HALF", 7),
+    ("BFLOAT16", 8),
+    ("BF16", 8),
+    ("VARCHAR", 9),
+    ("TEXT", 9),
+    ("STRING", 9),
+    ("DATE", 16),
+    ("TIME", 17),
+    ("DATETIME", 18),
+    ("TIMESTAMP", 18),
+    ("JSON", 22),
+];
+
+/// The `ColumnType` code of a base scalar type name, if it is one.
+pub fn scalar_column_type(base: &str) -> Option<i32> {
+    SCALAR_COLUMN_TYPES
+        .iter()
+        .find(|(name, _)| *name == base)
+        .map(|(_, code)| *code)
+}
+
 pub fn column_type_of(type_text: &str) -> Option<i32> {
     let t = type_text.trim().to_ascii_uppercase();
     let base = t.split('(').next().unwrap_or("").trim();
+    if let Some((_, code)) = SCALAR_COLUMN_TYPES.iter().find(|(name, _)| *name == base) {
+        return Some(*code);
+    }
     Some(match base {
-        "BOOL" | "BOOLEAN" => 0,
-        "TINYINT" | "INT8" => 1,
-        "SMALLINT" | "INT16" => 2,
-        "INT" | "INTEGER" | "INT32" => 3,
-        "BIGINT" | "INT64" => 4,
-        "FLOAT" | "REAL" | "FLOAT32" => 5,
-        "DOUBLE" | "FLOAT64" => 6,
-        // The 16-bit floats are two bytes wide (`float16_t` / `bfloat16_t`,
-        // `src/parser/type/number/float16.h`).
-        "FLOAT16" | "FP16" | "HALF" => 7,
-        "BFLOAT16" | "BF16" => 8,
-        "VARCHAR" | "TEXT" | "STRING" => 9,
-        "DATE" => 16,
-        "TIME" => 17,
-        "DATETIME" | "TIMESTAMP" => 18,
-        "JSON" => 22,
         "EMBEDDING" | "VECTOR" => {
             embedding_shape(type_text)?;
             10
@@ -398,113 +432,161 @@ pub(crate) fn encode_value_with_shape(
     if value.eq_ignore_ascii_case("null") {
         return Ok(None);
     }
+    if let Some((dim, elem)) = shape {
+        return Ok(encode_embedding_value(dim, elem, value));
+    }
+    Ok(Some(encode_scalar_bytes(type_text, column_type, value)?))
+}
+
+fn encode_embedding_value(dim: usize, elem: i32, value: &str) -> Option<Vec<u8>> {
+    let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
+    if elem == 0 {
+        return Some(encode_bit_embedding(dim, elem, inner));
+    }
+    // `[a,b,c]` → `dim` elements, zero-padded/truncated, raw little-endian.
+    let nums: Vec<f64> = inner
+        .split(',')
+        .filter_map(|x| x.trim().parse::<f64>().ok())
+        .collect();
+    let mut bytes = Vec::with_capacity(embedding_size(elem, dim));
+    for k in 0..dim {
+        push_embedding_element(&mut bytes, elem, nums.get(k).copied().unwrap_or(0.0));
+    }
+    Some(bytes)
+}
+
+fn encode_bit_embedding(dim: usize, elem: i32, inner: &str) -> Vec<u8> {
+    // BIT: the engine (and the C++ `ToString`, `embedding_type.h:253-262`)
+    // renders the vector as a bit string like `[10110001]`; also accept
+    // the comma-separated numeric form. Pack to `ceil(dim/8)` bytes with
+    // value `j` at byte `j/8`, bit `j%8` (LSB-first).
+    let bits: Vec<bool> = if inner.contains(',') {
+        inner
+            .split(',')
+            .filter_map(|x| x.trim().parse::<f64>().ok())
+            .map(|v| v != 0.0)
+            .collect()
+    } else {
+        inner.chars().map(|c| c == '1').collect()
+    };
+    let mut bytes = vec![0u8; embedding_size(elem, dim)];
+    for k in 0..dim.min(bits.len()) {
+        if bits[k] {
+            bytes[k / 8] |= 1 << (k % 8);
+        }
+    }
+    bytes
+}
+
+fn encode_scalar_bytes(type_text: &str, column_type: i32, value: &str) -> Result<Vec<u8>> {
     let bad = || {
         Error::Invalid(format!(
             "value '{value}' is not valid for column type {column_type}"
         ))
     };
-    if let Some((dim, elem)) = shape {
-        let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
-        if elem == 0 {
-            // BIT: the engine (and the C++ `ToString`, `embedding_type.h:253-262`)
-            // renders the vector as a bit string like `[10110001]`; also accept
-            // the comma-separated numeric form. Pack to `ceil(dim/8)` bytes with
-            // value `j` at byte `j/8`, bit `j%8` (LSB-first).
-            let bits: Vec<bool> = if inner.contains(',') {
-                inner
-                    .split(',')
-                    .filter_map(|x| x.trim().parse::<f64>().ok())
-                    .map(|v| v != 0.0)
-                    .collect()
-            } else {
-                inner.chars().map(|c| c == '1').collect()
-            };
-            let mut bytes = vec![0u8; embedding_size(elem, dim)];
-            for k in 0..dim.min(bits.len()) {
-                if bits[k] {
-                    bytes[k / 8] |= 1 << (k % 8);
-                }
-            }
-            return Ok(Some(bytes));
-        }
-        // `[a,b,c]` → `dim` elements, zero-padded/truncated, raw little-endian.
-        let nums: Vec<f64> = inner
-            .split(',')
-            .filter_map(|x| x.trim().parse::<f64>().ok())
-            .collect();
-        let mut bytes = Vec::with_capacity(embedding_size(elem, dim));
-        for k in 0..dim {
-            push_embedding_element(&mut bytes, elem, nums.get(k).copied().unwrap_or(0.0));
-        }
-        return Ok(Some(bytes));
-    }
-    let bytes = match column_type {
-        0 => {
-            // `pack_column`'s compact-bit path keys off these textual forms.
-            if value.eq_ignore_ascii_case("true") || value == "1" {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            }
-        }
-        1 => vec![value.trim().parse::<i8>().map_err(|_| bad())? as u8],
-        2 => value
-            .trim()
-            .parse::<i16>()
-            .map_err(|_| bad())?
-            .to_le_bytes()
-            .to_vec(),
-        3 => value
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| bad())?
-            .to_le_bytes()
-            .to_vec(),
-        4 => value
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| bad())?
-            .to_le_bytes()
-            .to_vec(),
-        5 => value
-            .trim()
-            .parse::<f32>()
-            .map_err(|_| bad())?
-            .to_le_bytes()
-            .to_vec(),
-        6 => value
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| bad())?
-            .to_le_bytes()
-            .to_vec(),
-        // The 16-bit floats: an IEEE half and a bfloat whose raw bits are the
-        // high half of an `f32` (`bfloat16_t`).
-        7 => crate::f32_to_f16_bits(value.trim().parse::<f32>().map_err(|_| bad())?)
-            .to_le_bytes()
-            .to_vec(),
-        8 => ((value.trim().parse::<f32>().map_err(|_| bad())?.to_bits() >> 16) as u16)
-            .to_le_bytes()
-            .to_vec(),
-        16 => date_to_days(value).ok_or_else(bad)?.to_le_bytes().to_vec(),
-        17 => time_to_secs(value).ok_or_else(bad)?.to_le_bytes().to_vec(),
-        18 => {
-            let (d, secs) = datetime_to_pair(value).ok_or_else(bad)?;
-            let mut v = d.to_le_bytes().to_vec();
-            v.extend_from_slice(&secs.to_le_bytes());
-            v
-        }
+    match column_type {
+        0 => Ok(encode_bool_scalar(value)),
+        1..=8 => encode_numeric_scalar(column_type, value, &bad),
+        16 => Ok(date_to_days(value).ok_or_else(bad)?.to_le_bytes().to_vec()),
+        17 => Ok(time_to_secs(value).ok_or_else(bad)?.to_le_bytes().to_vec()),
+        18 => encode_datetime_scalar(value, &bad),
         // Json is stored as BSON, not text: the reference writes
         // `JsonManager::to_bson` - the value wrapped in `{"data": …}`, keys
         // sorted, small integers as `int32` (`json_manager_impl.cpp:139`).
-        _ if type_text.trim().eq_ignore_ascii_case("json") => ::common::json::parse(value)
+        _ if type_text.trim().eq_ignore_ascii_case("json") => Ok(::common::json::parse(value)
             .ok_or_else(bad)?
             .to_bson()
-            .ok_or_else(bad)?,
+            .ok_or_else(bad)?),
         // Varchar keeps its UTF-8 bytes.
-        _ => value.as_bytes().to_vec(),
-    };
-    Ok(Some(bytes))
+        _ => Ok(value.as_bytes().to_vec()),
+    }
+}
+
+fn encode_bool_scalar(value: &str) -> Vec<u8> {
+    // `pack_column`'s compact-bit path keys off these textual forms.
+    if value.eq_ignore_ascii_case("true") || value == "1" {
+        b"1".to_vec()
+    } else {
+        b"0".to_vec()
+    }
+}
+
+fn encode_numeric_scalar(
+    column_type: i32,
+    value: &str,
+    bad: &impl Fn() -> Error,
+) -> Result<Vec<u8>> {
+    let trimmed = value.trim();
+    match column_type {
+        1..=4 => encode_integer_scalar(column_type, trimmed, bad),
+        5..=8 => encode_float_scalar(column_type, trimmed, bad),
+        _ => unreachable!(),
+    }
+}
+
+fn encode_integer_scalar(
+    column_type: i32,
+    trimmed: &str,
+    bad: &impl Fn() -> Error,
+) -> Result<Vec<u8>> {
+    match column_type {
+        1 => Ok(vec![trimmed.parse::<i8>().map_err(|_| bad())? as u8]),
+        2 => Ok(trimmed
+            .parse::<i16>()
+            .map_err(|_| bad())?
+            .to_le_bytes()
+            .to_vec()),
+        3 => Ok(trimmed
+            .parse::<i32>()
+            .map_err(|_| bad())?
+            .to_le_bytes()
+            .to_vec()),
+        4 => Ok(trimmed
+            .parse::<i64>()
+            .map_err(|_| bad())?
+            .to_le_bytes()
+            .to_vec()),
+        _ => unreachable!(),
+    }
+}
+
+fn encode_float_scalar(
+    column_type: i32,
+    trimmed: &str,
+    bad: &impl Fn() -> Error,
+) -> Result<Vec<u8>> {
+    match column_type {
+        5 => Ok(trimmed
+            .parse::<f32>()
+            .map_err(|_| bad())?
+            .to_le_bytes()
+            .to_vec()),
+        6 => Ok(trimmed
+            .parse::<f64>()
+            .map_err(|_| bad())?
+            .to_le_bytes()
+            .to_vec()),
+        // The 16-bit floats: an IEEE half and a bfloat whose raw bits are the
+        // high half of an `f32` (`bfloat16_t`).
+        7 => Ok(
+            crate::f32_to_f16_bits(trimmed.parse::<f32>().map_err(|_| bad())?)
+                .to_le_bytes()
+                .to_vec(),
+        ),
+        8 => Ok(
+            ((trimmed.parse::<f32>().map_err(|_| bad())?.to_bits() >> 16) as u16)
+                .to_le_bytes()
+                .to_vec(),
+        ),
+        _ => unreachable!(),
+    }
+}
+
+fn encode_datetime_scalar(value: &str, bad: &impl Fn() -> Error) -> Result<Vec<u8>> {
+    let (d, secs) = datetime_to_pair(value).ok_or_else(bad)?;
+    let mut v = d.to_le_bytes().to_vec();
+    v.extend_from_slice(&secs.to_le_bytes());
+    Ok(v)
 }
 
 /// The commit ts of the append that wrote row `seq`, from the append log.
@@ -586,106 +668,112 @@ pub(crate) fn decode_value_shaped(
     shape: Option<(usize, i32)>,
 ) -> Option<String> {
     if let Some((dim, elem)) = shape {
-        if elem == 0 {
-            // BIT: emit the comma-separated form the engine's SQL accepts
-            // (its *display* form is the bit string `[10110001]`, which
-            // `encode_value` also accepts). Bit `j` at byte `j/8`, bit `j%8`.
-            let at = row * embedding_size(elem, dim);
-            let mut parts = String::with_capacity(dim);
-            for k in 0..dim {
-                let byte = body.get(at + k / 8)?;
-                parts.push(if byte & (1 << (k % 8)) != 0 { '1' } else { '0' });
-            }
-            return Some(format!("[{parts}]"));
-        }
-        // Inline `dim` elements per row.
-        let width = element_width(elem);
-        let at = row * dim * width;
-        let mut parts = Vec::with_capacity(dim);
-        for k in 0..dim {
-            let s = body.get(at + k * width..at + (k + 1) * width)?;
-            parts.push(embedding_element_text(s, elem)?);
-        }
-        return Some(format!("[{}]", parts.join(",")));
+        return decode_embedding_value(dim, elem, body, row);
     }
     match layout_of(type_text, column_type)? {
-        ColumnLayout::CompactBit => {
-            let bit = body.get(row / 8).map(|b| b & (1 << (row % 8)) != 0)?;
-            // The engine renders booleans as `true`/`false`.
-            Some(if bit { "true".into() } else { "false".into() })
-        }
-        ColumnLayout::Fixed(width) => {
-            let at = row * width;
-            let slot = body.get(at..at + width)?;
-            Some(match column_type {
-                1 => (slot[0] as i8).to_string(),
-                2 => i16::from_le_bytes(slot.try_into().unwrap()).to_string(),
-                3 => i32::from_le_bytes(slot.try_into().unwrap()).to_string(),
-                4 => i64::from_le_bytes(slot.try_into().unwrap()).to_string(),
-                // The cell text has to stay a *float*: `parse_value` answers an
-                // `Int` for a spelling without a decimal point, so a FLOAT
-                // column holding `0` would print `0` where the reference
-                // prints `0.000000`. `exact_float` keeps the shortest
-                // round-tripping digits and leaves the `.0` in place, so a
-                // rewrite of the block reproduces the same bits.
-                5 => crate::exact_float(f64::from(f32::from_le_bytes(slot.try_into().unwrap()))),
-                6 => crate::exact_float(f64::from_le_bytes(slot.try_into().unwrap())),
-                // The 16-bit floats are two bytes wide and render like the
-                // other floats: an IEEE half (`float16_t`) and a bfloat whose
-                // raw bits are the high half of an `f32` (`bfloat16_t`).
-                7 => crate::exact_float(f64::from(crate::f16_bits_to_f32(u16::from_le_bytes(
-                    slot.try_into().unwrap(),
-                )))),
-                8 => crate::exact_float(f64::from(f32::from_bits(
-                    (u16::from_le_bytes(slot.try_into().unwrap()) as u32) << 16,
-                ))),
-                // Date/time values are stored as integers but must come back as
-                // text, matching how the engine renders them.
-                16 => storage::definition::format::days_to_date(i32::from_le_bytes(
-                    slot.try_into().unwrap(),
-                )),
-                17 => storage::definition::format::secs_to_time(i32::from_le_bytes(
-                    slot.try_into().unwrap(),
-                )),
-                18 => {
-                    let d = i32::from_le_bytes(slot[..4].try_into().unwrap());
-                    let t = i32::from_le_bytes(slot[4..8].try_into().unwrap());
-                    format!(
-                        "{} {}",
-                        storage::definition::format::days_to_date(d),
-                        storage::definition::format::secs_to_time(t)
-                    )
-                }
-                _ => return None,
-            })
-        }
-        ColumnLayout::VarLen(16) => {
-            // Varchar/Json (`varchar.h`): word 0 starts with the 24-bit length.
-            // A payload of at most `VARCHAR_INLINE_LENGTH` (13) is inlined in the
-            // remaining 13 bytes; a longer one lives in the outline and the slot
-            // carries the 5-byte prefix plus the offset.
-            let at = row * 16;
-            let w0 = u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?);
-            let len = (w0 & 0x00ff_ffff) as usize;
-            let bytes = if len <= 13 {
-                &body.get(at + 3..at + 16)?[..len]
-            } else {
-                let offset =
-                    u64::from_le_bytes(body.get(at + 8..at + 16)?.try_into().ok()?) as usize;
-                outline.get(offset..offset + len)?
-            };
-            // Json cells are BSON (`JsonManager::to_bson`), so a JSON column is
-            // rendered back to its text form; varchar is already text.
-            if is_json_column(type_text) {
-                Some(match ::common::json::Json::from_bson(bytes) {
-                    Some(json) => json.compact(),
-                    None => text_or_lossy(bytes),
-                })
-            } else {
-                Some(text_or_lossy(bytes))
-            }
-        }
+        ColumnLayout::CompactBit => decode_bit_cell(body, row),
+        ColumnLayout::Fixed(width) => decode_fixed_cell(column_type, body, row, width),
+        ColumnLayout::VarLen(16) => decode_varlen_cell(type_text, body, row, outline),
         ColumnLayout::VarLen(_) => None,
+    }
+}
+
+fn decode_embedding_value(dim: usize, elem: i32, body: &[u8], row: usize) -> Option<String> {
+    let at = if elem == 0 {
+        row * embedding_size(elem, dim)
+    } else {
+        row * dim * element_width(elem)
+    };
+    super::value_shape::element_list_text(body, at, dim, elem)
+}
+
+fn decode_bit_cell(body: &[u8], row: usize) -> Option<String> {
+    let bit = body.get(row / 8).map(|b| b & (1 << (row % 8)) != 0)?;
+    // The engine renders booleans as `true`/`false`.
+    Some(if bit { "true".into() } else { "false".into() })
+}
+
+fn decode_fixed_cell(column_type: i32, body: &[u8], row: usize, width: usize) -> Option<String> {
+    let at = row * width;
+    let slot = body.get(at..at + width)?;
+    match column_type {
+        1..=8 => decode_fixed_numeric(column_type, slot),
+        16..=18 => decode_fixed_temporal(column_type, slot),
+        _ => None,
+    }
+}
+
+fn decode_fixed_numeric(column_type: i32, slot: &[u8]) -> Option<String> {
+    Some(match column_type {
+        1 => (slot[0] as i8).to_string(),
+        2 => i16::from_le_bytes(slot.try_into().unwrap()).to_string(),
+        3 => i32::from_le_bytes(slot.try_into().unwrap()).to_string(),
+        4 => i64::from_le_bytes(slot.try_into().unwrap()).to_string(),
+        // The cell text has to stay a *float*: `parse_value` answers an
+        // `Int` for a spelling without a decimal point, so a FLOAT
+        // column holding `0` would print `0` where the reference
+        // prints `0.000000`. `exact_float` keeps the shortest
+        // round-tripping digits and leaves the `.0` in place, so a
+        // rewrite of the block reproduces the same bits.
+        5 => crate::exact_float(f64::from(f32::from_le_bytes(slot.try_into().unwrap()))),
+        6 => crate::exact_float(f64::from_le_bytes(slot.try_into().unwrap())),
+        // The 16-bit floats are two bytes wide and render like the
+        // other floats: an IEEE half (`float16_t`) and a bfloat whose
+        // raw bits are the high half of an `f32` (`bfloat16_t`).
+        7 => crate::exact_float(f64::from(crate::f16_bits_to_f32(u16::from_le_bytes(
+            slot.try_into().unwrap(),
+        )))),
+        8 => crate::exact_float(f64::from(f32::from_bits(
+            (u16::from_le_bytes(slot.try_into().unwrap()) as u32) << 16,
+        ))),
+        _ => return None,
+    })
+}
+
+fn decode_fixed_temporal(column_type: i32, slot: &[u8]) -> Option<String> {
+    Some(match column_type {
+        16 => {
+            storage::definition::format::days_to_date(i32::from_le_bytes(slot.try_into().unwrap()))
+        }
+        17 => {
+            storage::definition::format::secs_to_time(i32::from_le_bytes(slot.try_into().unwrap()))
+        }
+        18 => {
+            let d = i32::from_le_bytes(slot[..4].try_into().unwrap());
+            let t = i32::from_le_bytes(slot[4..8].try_into().unwrap());
+            format!(
+                "{} {}",
+                storage::definition::format::days_to_date(d),
+                storage::definition::format::secs_to_time(t)
+            )
+        }
+        _ => return None,
+    })
+}
+
+fn decode_varlen_cell(type_text: &str, body: &[u8], row: usize, outline: &[u8]) -> Option<String> {
+    // Varchar/Json (`varchar.h`): word 0 starts with the 24-bit length.
+    // A payload of at most `VARCHAR_INLINE_LENGTH` (13) is inlined in the
+    // remaining 13 bytes; a longer one lives in the outline and the slot
+    // carries the 5-byte prefix plus the offset.
+    let at = row * 16;
+    let w0 = u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?);
+    let len = (w0 & 0x00ff_ffff) as usize;
+    let bytes = if len <= 13 {
+        &body.get(at + 3..at + 16)?[..len]
+    } else {
+        let offset = u64::from_le_bytes(body.get(at + 8..at + 16)?.try_into().ok()?) as usize;
+        outline.get(offset..offset + len)?
+    };
+    // Json cells are BSON (`JsonManager::to_bson`), so a JSON column is
+    // rendered back to its text form; varchar is already text.
+    if is_json_column(type_text) {
+        Some(match ::common::json::Json::from_bson(bytes) {
+            Some(json) => json.compact(),
+            None => text_or_lossy(bytes),
+        })
+    } else {
+        Some(text_or_lossy(bytes))
     }
 }
 
@@ -717,43 +805,8 @@ pub(crate) fn decode_text_cell(
     text: &mut crate::columnar::Utf8Column,
 ) -> Option<bool> {
     match layout {
-        ColumnLayout::VarLen(16) => {
-            let bytes = varchar_slot_bytes(body, row, outline)?;
-            if type_text.trim().eq_ignore_ascii_case("json") {
-                let cell = match ::common::json::Json::from_bson(bytes) {
-                    Some(json) => json.compact(),
-                    None => String::from_utf8_lossy(bytes).to_string(),
-                };
-                text.push(&cell);
-                return Some(true);
-            }
-            text.push(std::str::from_utf8(bytes).unwrap_or(""));
-            Some(true)
-        }
-        ColumnLayout::Fixed(width) => {
-            let at = row * width;
-            let slot = body.get(at..at + width)?;
-            let cell = match column_type {
-                16 => storage::definition::format::days_to_date(i32::from_le_bytes(
-                    slot.try_into().ok()?,
-                )),
-                17 => storage::definition::format::secs_to_time(i32::from_le_bytes(
-                    slot.try_into().ok()?,
-                )),
-                18 => {
-                    let d = i32::from_le_bytes(slot[..4].try_into().ok()?);
-                    let t = i32::from_le_bytes(slot[4..8].try_into().ok()?);
-                    format!(
-                        "{} {}",
-                        storage::definition::format::days_to_date(d),
-                        storage::definition::format::secs_to_time(t)
-                    )
-                }
-                _ => return None,
-            };
-            text.push(&cell);
-            Some(true)
-        }
+        ColumnLayout::VarLen(16) => decode_varlen_text_cell(type_text, body, row, outline, text),
+        ColumnLayout::Fixed(width) => decode_fixed_text_cell(column_type, width, body, row, text),
         ColumnLayout::CompactBit => {
             let bit = body.get(row / 8).map(|b| b & (1 << (row % 8)) != 0)?;
             text.push(if bit { "true" } else { "false" });
@@ -761,6 +814,53 @@ pub(crate) fn decode_text_cell(
         }
         ColumnLayout::VarLen(_) => None,
     }
+}
+
+fn decode_varlen_text_cell(
+    type_text: &str,
+    body: &[u8],
+    row: usize,
+    outline: &[u8],
+    text: &mut crate::columnar::Utf8Column,
+) -> Option<bool> {
+    let bytes = varchar_slot_bytes(body, row, outline)?;
+    if type_text.trim().eq_ignore_ascii_case("json") {
+        let cell = match ::common::json::Json::from_bson(bytes) {
+            Some(json) => json.compact(),
+            None => String::from_utf8_lossy(bytes).to_string(),
+        };
+        text.push(&cell);
+        return Some(true);
+    }
+    text.push(std::str::from_utf8(bytes).unwrap_or(""));
+    Some(true)
+}
+
+fn decode_fixed_text_cell(
+    column_type: i32,
+    width: usize,
+    body: &[u8],
+    row: usize,
+    text: &mut crate::columnar::Utf8Column,
+) -> Option<bool> {
+    let at = row * width;
+    let slot = body.get(at..at + width)?;
+    let cell = match column_type {
+        16 => storage::definition::format::days_to_date(i32::from_le_bytes(slot.try_into().ok()?)),
+        17 => storage::definition::format::secs_to_time(i32::from_le_bytes(slot.try_into().ok()?)),
+        18 => {
+            let d = i32::from_le_bytes(slot[..4].try_into().ok()?);
+            let t = i32::from_le_bytes(slot[4..8].try_into().ok()?);
+            format!(
+                "{} {}",
+                storage::definition::format::days_to_date(d),
+                storage::definition::format::secs_to_time(t)
+            )
+        }
+        _ => return None,
+    };
+    text.push(&cell);
+    Some(true)
 }
 
 /// The `Value` of a fixed-width scalar slot, or `None` for a type this does not
@@ -773,11 +873,25 @@ pub(crate) fn decode_scalar_value(
 ) -> Option<Value> {
     let at = row.checked_mul(width)?;
     let slot = body.get(at..at + width)?;
+    match column_type {
+        1..=4 => decode_scalar_int(column_type, slot),
+        5..=8 => decode_scalar_float(column_type, slot),
+        _ => None,
+    }
+}
+
+fn decode_scalar_int(column_type: i32, slot: &[u8]) -> Option<Value> {
     Some(match column_type {
         1 => Value::Int(slot[0] as i8 as i64),
         2 => Value::Int(i16::from_le_bytes(slot.try_into().ok()?) as i64),
         3 => Value::Int(i32::from_le_bytes(slot.try_into().ok()?) as i64),
         4 => Value::Int(i64::from_le_bytes(slot.try_into().ok()?)),
+        _ => return None,
+    })
+}
+
+fn decode_scalar_float(column_type: i32, slot: &[u8]) -> Option<Value> {
+    Some(match column_type {
         5 => Value::Float(f64::from(f32::from_le_bytes(slot.try_into().ok()?))),
         6 => Value::Float(f64::from_le_bytes(slot.try_into().ok()?)),
         7 => Value::Float(f64::from(crate::f16_bits_to_f32(u16::from_le_bytes(
@@ -940,118 +1054,142 @@ impl ColumnBounds {
     /// `>` and `<` become inclusive bounds: the row they exclude is one row the
     /// residual predicate then drops, so the narrowing stays exact.
     pub(crate) fn from_expr(expr: &Expr) -> Option<Self> {
-        fn axis(expr: &Expr) -> Option<(usize, CmpOp, &Value)> {
-            match expr {
-                Expr::Cmp(a, op, b) => match (&**a, &**b) {
-                    (Expr::Column(pos), Expr::Literal(value)) => Some((*pos, *op, value)),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        if let Some((pos, op, value)) = axis(expr) {
-            let mut bounds = ColumnBounds {
-                pos,
-                lo: None,
-                hi: None,
-            };
-            match op {
-                CmpOp::Eq => {
-                    bounds.lo = Some(value.clone());
-                    bounds.hi = Some(value.clone());
-                }
-                CmpOp::Gt | CmpOp::Ge => bounds.lo = Some(value.clone()),
-                CmpOp::Lt | CmpOp::Le => bounds.hi = Some(value.clone()),
-                _ => return None,
-            }
-            return Some(bounds);
+        if let Some((pos, op, value)) = column_expr_axis(expr) {
+            return bounds_from_expr_axis(pos, op, value);
         }
         if let Expr::And(left, right) = expr {
-            let (lpos, lop, lvalue) = axis(left)?;
-            let (rpos, rop, rvalue) = axis(right)?;
-            if lpos != rpos {
-                return None;
-            }
-            let mut bounds = ColumnBounds {
-                pos: lpos,
-                lo: None,
-                hi: None,
-            };
-            for (op, value) in [(lop, lvalue), (rop, rvalue)] {
-                match op {
-                    CmpOp::Gt | CmpOp::Ge => bounds.lo = Some(value.clone()),
-                    CmpOp::Lt | CmpOp::Le => bounds.hi = Some(value.clone()),
-                    CmpOp::Eq => {
-                        bounds.lo = Some(value.clone());
-                        bounds.hi = Some(value.clone());
-                    }
-                    _ => return None,
-                }
-            }
-            return Some(bounds);
+            return bounds_from_expr_and(left, right);
         }
         None
     }
+}
+
+pub(crate) fn column_expr_axis(expr: &Expr) -> Option<(usize, CmpOp, &Value)> {
+    match expr {
+        Expr::Cmp(a, op, b) => match (&**a, &**b) {
+            (Expr::Column(pos), Expr::Literal(value)) => Some((*pos, *op, value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn bounds_from_expr_axis(pos: usize, op: CmpOp, value: &Value) -> Option<ColumnBounds> {
+    let mut bounds = ColumnBounds {
+        pos,
+        lo: None,
+        hi: None,
+    };
+    apply_expr_bound(&mut bounds, op, value)?;
+    Some(bounds)
+}
+
+fn bounds_from_expr_and(left: &Expr, right: &Expr) -> Option<ColumnBounds> {
+    let (lpos, lop, lvalue) = column_expr_axis(left)?;
+    let (rpos, rop, rvalue) = column_expr_axis(right)?;
+    if lpos != rpos {
+        return None;
+    }
+    let mut bounds = ColumnBounds {
+        pos: lpos,
+        lo: None,
+        hi: None,
+    };
+    apply_expr_bound(&mut bounds, lop, lvalue)?;
+    apply_expr_bound(&mut bounds, rop, rvalue)?;
+    Some(bounds)
+}
+
+fn apply_expr_bound(bounds: &mut ColumnBounds, op: CmpOp, value: &Value) -> Option<()> {
+    match op {
+        CmpOp::Eq => {
+            bounds.lo = Some(value.clone());
+            bounds.hi = Some(value.clone());
+        }
+        CmpOp::Gt | CmpOp::Ge => bounds.lo = Some(value.clone()),
+        CmpOp::Lt | CmpOp::Le => bounds.hi = Some(value.clone()),
+        _ => return None,
+    }
+    Some(())
 }
 
 impl ColumnBounds {
     /// The bounds a `WHERE` predicate implies for one column, from the parsed
     /// form the DML statements carry (`UPDATE`/`DELETE` scan for their rows).
     pub(crate) fn from_predicate(schema: &[String], pred: &parser::Predicate) -> Option<Self> {
-        use parser::{BoolOp, CmpOp, ExprAst, Predicate as P};
-        fn axis(p: &P) -> Option<(&str, CmpOp, &parser::Literal)> {
-            match p {
-                P::Cmp(ExprAst::Column(name), op, ExprAst::Literal(value)) => {
-                    Some((name.as_str(), *op, value))
-                }
-                _ => None,
-            }
+        if let Some((column, op, value)) = predicate_axis(pred) {
+            return predicate_bounds(schema, column, op, value);
         }
-        let position = |name: &str| schema.iter().position(|c| c == name);
-        let mut bounds;
-        if let Some((column, op, value)) = axis(pred) {
-            bounds = ColumnBounds {
-                pos: position(column)?,
-                lo: None,
-                hi: None,
-            };
-            match op {
-                CmpOp::Eq => {
-                    bounds.lo = Some(Value::from_literal(value));
-                    bounds.hi = Some(Value::from_literal(value));
-                }
-                CmpOp::Gt | CmpOp::Ge => bounds.lo = Some(Value::from_literal(value)),
-                CmpOp::Lt | CmpOp::Le => bounds.hi = Some(Value::from_literal(value)),
-                _ => return None,
-            }
-            return Some(bounds);
-        }
-        if let P::Bool(left, BoolOp::And, right) = pred {
-            let (lcolumn, lop, lvalue) = axis(left)?;
-            let (rcolumn, rop, rvalue) = axis(right)?;
-            if lcolumn != rcolumn {
-                return None;
-            }
-            let mut bounds = ColumnBounds {
-                pos: position(lcolumn)?,
-                lo: None,
-                hi: None,
-            };
-            for (op, value) in [(lop, lvalue), (rop, rvalue)] {
-                match op {
-                    CmpOp::Gt | CmpOp::Ge => bounds.lo = Some(Value::from_literal(value)),
-                    CmpOp::Lt | CmpOp::Le => bounds.hi = Some(Value::from_literal(value)),
-                    CmpOp::Eq => {
-                        bounds.lo = Some(Value::from_literal(value));
-                        bounds.hi = Some(Value::from_literal(value));
-                    }
-                    _ => return None,
-                }
-            }
-            return Some(bounds);
+        if let parser::Predicate::Bool(left, parser::BoolOp::And, right) = pred {
+            return predicate_bounds_and(schema, left, right);
         }
         None
     }
+}
+
+fn predicate_axis(p: &parser::Predicate) -> Option<(&str, parser::CmpOp, &parser::Literal)> {
+    match p {
+        parser::Predicate::Cmp(
+            parser::ExprAst::Column(name),
+            op,
+            parser::ExprAst::Literal(value),
+        ) => Some((name.as_str(), *op, value)),
+        _ => None,
+    }
+}
+
+fn predicate_bounds(
+    schema: &[String],
+    column: &str,
+    op: parser::CmpOp,
+    value: &parser::Literal,
+) -> Option<ColumnBounds> {
+    let pos = schema.iter().position(|c| c == column)?;
+    let mut bounds = ColumnBounds {
+        pos,
+        lo: None,
+        hi: None,
+    };
+    apply_predicate_bound(&mut bounds, op, value)?;
+    Some(bounds)
+}
+
+fn predicate_bounds_and(
+    schema: &[String],
+    left: &parser::Predicate,
+    right: &parser::Predicate,
+) -> Option<ColumnBounds> {
+    let (lcolumn, lop, lvalue) = predicate_axis(left)?;
+    let (rcolumn, rop, rvalue) = predicate_axis(right)?;
+    if lcolumn != rcolumn {
+        return None;
+    }
+    let pos = schema.iter().position(|c| c == lcolumn)?;
+    let mut bounds = ColumnBounds {
+        pos,
+        lo: None,
+        hi: None,
+    };
+    apply_predicate_bound(&mut bounds, lop, lvalue)?;
+    apply_predicate_bound(&mut bounds, rop, rvalue)?;
+    Some(bounds)
+}
+
+fn apply_predicate_bound(
+    bounds: &mut ColumnBounds,
+    op: parser::CmpOp,
+    value: &parser::Literal,
+) -> Option<()> {
+    match op {
+        parser::CmpOp::Gt | parser::CmpOp::Ge => bounds.lo = Some(Value::from_literal(value)),
+        parser::CmpOp::Lt | parser::CmpOp::Le => bounds.hi = Some(Value::from_literal(value)),
+        parser::CmpOp::Eq => {
+            bounds.lo = Some(Value::from_literal(value));
+            bounds.hi = Some(Value::from_literal(value));
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// One block's column, read for a bounds check.
@@ -1068,7 +1206,7 @@ impl<'a> ColumnScan<'a> {
     /// Whether `slot` falls in the bounds. One 1-8 byte load and a compare; a
     /// NULL never matches (SQL three-valued logic drops it too).
     pub(crate) fn matches(&self, slot: usize) -> bool {
-        if self.nulls.len() > slot / 8 && self.nulls[slot / 8] & (1 << (slot % 8)) == 0 {
+        if !self.slot_is_live(slot) {
             return false;
         }
         let width = match self.layout {
@@ -1081,48 +1219,16 @@ impl<'a> ColumnScan<'a> {
         let Some(bytes) = self.data.get(at..at + width) else {
             return true;
         };
-        let in_range = |value: f64, lo: Option<Num>, hi: Option<Num>| -> bool {
-            let low = match lo {
-                Some(Num::F(f)) => value >= f,
-                Some(Num::I(i)) => value >= i as f64,
-                None => true,
-            };
-            let high = match hi {
-                Some(Num::F(f)) => value <= f,
-                Some(Num::I(i)) => value <= i as f64,
-                None => true,
-            };
-            low && high
-        };
         match self.column_type {
             // TINYINT/SMALLINT/INT/BIGINT (and DATE/TIME/DATETIME as ordered
             // counts), compared as integers so a 64-bit id stays exact.
-            1 | 2 | 3 | 4 | 16 | 17 | 18 => {
-                let value = match width {
-                    1 => i64::from(bytes[0] as i8),
-                    2 => i64::from(i16::from_le_bytes(bytes.try_into().unwrap())),
-                    4 => i64::from(i32::from_le_bytes(bytes.try_into().unwrap())),
-                    8 => i64::from_le_bytes(bytes.try_into().unwrap()),
-                    _ => return true,
-                };
-                let low = match self.lo {
-                    Some(Num::I(i)) => value >= i,
-                    Some(Num::F(f)) => value as f64 >= f,
-                    None => true,
-                };
-                let high = match self.hi {
-                    Some(Num::I(i)) => value <= i,
-                    Some(Num::F(f)) => value as f64 <= f,
-                    None => true,
-                };
-                low && high
-            }
-            5 => in_range(
+            1 | 2 | 3 | 4 | 16 | 17 | 18 => self.matches_integer(bytes, width),
+            5 => value_in_range(
                 f64::from(f32::from_le_bytes(bytes.try_into().unwrap())),
                 self.lo,
                 self.hi,
             ),
-            6 => in_range(
+            6 => value_in_range(
                 f64::from_le_bytes(bytes.try_into().unwrap()),
                 self.lo,
                 self.hi,
@@ -1132,4 +1238,43 @@ impl<'a> ColumnScan<'a> {
             _ => true,
         }
     }
+
+    fn slot_is_live(&self, slot: usize) -> bool {
+        self.nulls.len() <= slot / 8 || self.nulls[slot / 8] & (1 << (slot % 8)) != 0
+    }
+
+    fn matches_integer(&self, bytes: &[u8], width: usize) -> bool {
+        let value = match width {
+            1 => i64::from(bytes[0] as i8),
+            2 => i64::from(i16::from_le_bytes(bytes.try_into().unwrap())),
+            4 => i64::from(i32::from_le_bytes(bytes.try_into().unwrap())),
+            8 => i64::from_le_bytes(bytes.try_into().unwrap()),
+            _ => return true,
+        };
+        let low = match self.lo {
+            Some(Num::I(i)) => value >= i,
+            Some(Num::F(f)) => value as f64 >= f,
+            None => true,
+        };
+        let high = match self.hi {
+            Some(Num::I(i)) => value <= i,
+            Some(Num::F(f)) => value as f64 <= f,
+            None => true,
+        };
+        low && high
+    }
+}
+
+fn value_in_range(value: f64, lo: Option<Num>, hi: Option<Num>) -> bool {
+    let low = match lo {
+        Some(Num::F(f)) => value >= f,
+        Some(Num::I(i)) => value >= i as f64,
+        None => true,
+    };
+    let high = match hi {
+        Some(Num::F(f)) => value <= f,
+        Some(Num::I(i)) => value <= i as f64,
+        None => true,
+    };
+    low && high
 }

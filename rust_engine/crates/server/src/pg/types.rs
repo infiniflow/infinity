@@ -54,46 +54,57 @@ pub(super) fn data_row_frame(
             payload.extend_from_slice(&(-1_i32).to_be_bytes());
             continue;
         };
-        let format = format_at(formats, index);
-        if column.data_type == Type::Tid {
-            let tid = match &cell {
-                Cell::Int(packed) => TupleId::from_packed(*packed),
-                _ => None,
-            }
-            .ok_or_else(|| QueryError::new("22003", "invalid PostgreSQL tid result"))?;
-            match format {
-                Format::Text => append_field(&mut payload, tid.to_string().as_bytes())?,
-                Format::Binary => append_field(&mut payload, &tid.to_binary())?,
-            }
-            continue;
-        }
-        match format {
-            Format::Text => {
-                append_field(&mut payload, text_value(&cell, column.data_type).as_bytes())?
-            }
-            Format::Binary => {
-                let cell_text = match &cell {
-                    Cell::Text(text) => Some(*text),
-                    Cell::OwnedText(text) => Some(text.as_str()),
-                    _ => None,
-                };
-                if let (Some(text), Some(element)) = (cell_text, column.data_type.array_element()) {
-                    append_array_field(&mut payload, text, column.data_type, element)?;
-                } else if let (
-                    Some(text),
-                    Type::Text | Type::Varchar | Type::Name | Type::PgNodeTree | Type::Void,
-                ) = (cell_text, column.data_type)
-                {
-                    append_field(&mut payload, text.as_bytes())?;
-                } else {
-                    let mut field = Vec::new();
-                    binary_value(&mut field, &cell, column.data_type)?;
-                    append_field(&mut payload, &field)?;
-                }
-            }
-        }
+        write_data_cell(&mut payload, &cell, column, format_at(formats, index))?;
     }
     Ok(finish_frame(payload))
+}
+
+fn write_data_cell(
+    payload: &mut Vec<u8>,
+    cell: &Cell<'_>,
+    column: &ResultColumn,
+    format: Format,
+) -> Result<(), QueryError> {
+    if column.data_type == Type::Tid {
+        let tid = match cell {
+            Cell::Int(packed) => TupleId::from_packed(*packed),
+            _ => None,
+        }
+        .ok_or_else(|| QueryError::new("22003", "invalid PostgreSQL tid result"))?;
+        match format {
+            Format::Text => append_field(payload, tid.to_string().as_bytes())?,
+            Format::Binary => append_field(payload, &tid.to_binary())?,
+        }
+        return Ok(());
+    }
+    match format {
+        Format::Text => append_field(payload, text_value(cell, column.data_type).as_bytes())?,
+        Format::Binary => write_binary_cell(payload, cell, column.data_type)?,
+    }
+    Ok(())
+}
+
+fn write_binary_cell(
+    payload: &mut Vec<u8>,
+    cell: &Cell<'_>,
+    data_type: Type,
+) -> Result<(), QueryError> {
+    let cell_text = match cell {
+        Cell::Text(text) => Some(*text),
+        Cell::OwnedText(text) => Some(text.as_str()),
+        _ => None,
+    };
+    if let (Some(text), Some(element)) = (cell_text, data_type.array_element()) {
+        return append_array_field(payload, text, data_type, element);
+    }
+    if let (Some(text), Type::Text | Type::Varchar | Type::Name | Type::PgNodeTree | Type::Void) =
+        (cell_text, data_type)
+    {
+        return append_field(payload, text.as_bytes());
+    }
+    let mut field = Vec::new();
+    binary_value(&mut field, cell, data_type)?;
+    append_field(payload, &field)
 }
 
 fn reserve_frame(frame: &mut Vec<u8>, additional: usize) -> Result<(), QueryError> {
@@ -163,33 +174,7 @@ fn append_array_field(
             reserve_frame(payload, 8)?;
             payload.extend_from_slice(&[0; 8]);
         }
-        match value {
-            None => {
-                has_null = true;
-                reserve_frame(payload, 4)?;
-                payload.extend_from_slice(&(-1_i32).to_be_bytes());
-            }
-            Some(value) if element == Type::Int8 => {
-                let integer = value
-                    .parse::<i64>()
-                    .map_err(|_| QueryError::new("22P02", "invalid integer array element"))?;
-                append_field(payload, &integer.to_be_bytes())?;
-            }
-            Some(value) if element == Type::Int2 => {
-                let integer = value
-                    .parse::<i16>()
-                    .map_err(|_| QueryError::new("22P02", "invalid smallint array element"))?;
-                append_field(payload, &integer.to_be_bytes())?;
-            }
-            Some(value) if element == Type::Int4 => {
-                let integer = value
-                    .parse::<i32>()
-                    .map_err(|_| QueryError::new("22P02", "invalid integer array element"))?;
-                append_field(payload, &integer.to_be_bytes())?;
-            }
-            Some(value) => append_field(payload, value.as_bytes())?,
-        }
-        Ok(())
+        append_array_element(payload, value, element, &mut has_null)
     })?;
     let dimensions = i32::from(vector || shape.length != 0);
     payload[start + 4..start + 8].copy_from_slice(&dimensions.to_be_bytes());
@@ -202,6 +187,51 @@ fn append_array_field(
     let length = (payload.len() - start - 4) as i32;
     payload[start..start + 4].copy_from_slice(&length.to_be_bytes());
     Ok(())
+}
+
+fn append_array_element(
+    payload: &mut Vec<u8>,
+    value: Option<&str>,
+    element: Type,
+    has_null: &mut bool,
+) -> Result<(), QueryError> {
+    let Some(value) = value else {
+        *has_null = true;
+        reserve_frame(payload, 4)?;
+        payload.extend_from_slice(&(-1_i32).to_be_bytes());
+        return Ok(());
+    };
+    if matches!(element, Type::Int8 | Type::Int2 | Type::Int4) {
+        return append_array_integer(payload, value, element);
+    }
+    append_field(payload, value.as_bytes())
+}
+
+fn append_array_integer(
+    payload: &mut Vec<u8>,
+    value: &str,
+    element: Type,
+) -> Result<(), QueryError> {
+    match element {
+        Type::Int8 => {
+            let integer = value
+                .parse::<i64>()
+                .map_err(|_| QueryError::new("22P02", "invalid integer array element"))?;
+            append_field(payload, &integer.to_be_bytes())
+        }
+        Type::Int2 => {
+            let integer = value
+                .parse::<i16>()
+                .map_err(|_| QueryError::new("22P02", "invalid smallint array element"))?;
+            append_field(payload, &integer.to_be_bytes())
+        }
+        _ => {
+            let integer = value
+                .parse::<i32>()
+                .map_err(|_| QueryError::new("22P02", "invalid integer array element"))?;
+            append_field(payload, &integer.to_be_bytes())
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -255,39 +285,49 @@ fn text_value<'a>(cell: &'a Cell<'_>, data_type: Type) -> Cow<'a, str> {
         Cell::Text(value) => Cow::Borrowed(value),
         Cell::OwnedText(value) => Cow::Borrowed(value.as_str()),
         Cell::Bool(value) => Cow::Borrowed(if *value { "t" } else { "f" }),
-        Cell::Int(0) if data_type == Type::Char => Cow::Borrowed(""),
-        Cell::Int(value) if data_type == Type::Char => {
-            Cow::Owned(char::from(*value as u8).to_string())
-        }
-        Cell::Int(value) => Cow::Owned(value.to_string()),
-        Cell::Float(value) if value.is_nan() => Cow::Borrowed("NaN"),
-        Cell::Float(value) if *value == f64::INFINITY => Cow::Borrowed("Infinity"),
-        Cell::Float(value) if *value == f64::NEG_INFINITY => Cow::Borrowed("-Infinity"),
-        Cell::Float(value) if data_type == Type::Float4 => Cow::Owned((*value as f32).to_string()),
-        Cell::Float(value) => Cow::Owned(value.to_string()),
+        Cell::Int(value) => text_value_int(*value, data_type),
+        Cell::Float(value) => text_value_float(*value, data_type),
     }
 }
 
+fn text_value_int(value: i64, data_type: Type) -> Cow<'static, str> {
+    match (value, data_type) {
+        (0, Type::Char) => Cow::Borrowed(""),
+        (value, Type::Char) => Cow::Owned(char::from(value as u8).to_string()),
+        (value, _) => Cow::Owned(value.to_string()),
+    }
+}
+
+fn text_value_float(value: f64, data_type: Type) -> Cow<'static, str> {
+    if value.is_nan() {
+        return Cow::Borrowed("NaN");
+    }
+    if value == f64::INFINITY {
+        return Cow::Borrowed("Infinity");
+    }
+    if value == f64::NEG_INFINITY {
+        return Cow::Borrowed("-Infinity");
+    }
+    if data_type == Type::Float4 {
+        return Cow::Owned((value as f32).to_string());
+    }
+    Cow::Owned(value.to_string())
+}
+
 fn binary_value(out: &mut Vec<u8>, cell: &Cell<'_>, data_type: Type) -> Result<(), QueryError> {
-    let out_of_range = |_| QueryError {
-        code: "22003",
-        message: "PostgreSQL integer result is out of range".into(),
-    };
     match (data_type, cell) {
         (Type::Bool, Cell::Bool(value)) => out.push(u8::from(*value)),
-        (Type::Char, Cell::Int(value)) => out.push(u8::try_from(*value).map_err(out_of_range)?),
-        (Type::Int2, Cell::Int(value)) => {
-            out.extend_from_slice(&i16::try_from(*value).map_err(out_of_range)?.to_be_bytes())
-        }
-        (Type::Int4, Cell::Int(value)) => {
-            out.extend_from_slice(&i32::try_from(*value).map_err(out_of_range)?.to_be_bytes())
-        }
-        (Type::Int8, Cell::Int(value)) => out.extend_from_slice(&value.to_be_bytes()),
-        (Type::Oid | Type::Xid | Type::Regclass, Cell::Int(value)) => {
-            out.extend_from_slice(&u32::try_from(*value).map_err(out_of_range)?.to_be_bytes())
-        }
-        (Type::Float4, Cell::Float(value)) => out.extend_from_slice(&(*value as f32).to_be_bytes()),
-        (Type::Float8, Cell::Float(value)) => out.extend_from_slice(&value.to_be_bytes()),
+        (
+            Type::Char
+            | Type::Int2
+            | Type::Int4
+            | Type::Int8
+            | Type::Oid
+            | Type::Xid
+            | Type::Regclass,
+            Cell::Int(value),
+        ) => binary_integer(out, data_type, *value)?,
+        (Type::Float4 | Type::Float8, Cell::Float(value)) => binary_float(out, data_type, *value),
         (Type::Numeric, cell) => {
             let text = text_value(cell, Type::Numeric);
             out.extend_from_slice(&executor::pg_compat::numeric_binary(&text)?);
@@ -298,21 +338,7 @@ fn binary_value(out: &mut Vec<u8>, cell: &Cell<'_>, data_type: Type) -> Result<(
         ) => {
             out.extend_from_slice(&executor::pg_compat::temporal_binary(data_type, value)?);
         }
-        (Type::Inet, Cell::Text(value)) => {
-            use std::net::IpAddr;
-            let (address, bits) =
-                parse_inet(value).ok_or_else(|| QueryError::new("22P02", "invalid inet result"))?;
-            match address {
-                IpAddr::V4(address) => {
-                    out.extend_from_slice(&[2, bits, 0, 4]);
-                    out.extend_from_slice(&address.octets());
-                }
-                IpAddr::V6(address) => {
-                    out.extend_from_slice(&[3, bits, 0, 16]);
-                    out.extend_from_slice(&address.octets());
-                }
-            }
-        }
+        (Type::Inet, Cell::Text(value)) => binary_inet(out, value)?,
         _ => {
             return Err(QueryError {
                 code: "0A000",
@@ -326,33 +352,52 @@ fn binary_value(out: &mut Vec<u8>, cell: &Cell<'_>, data_type: Type) -> Result<(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use executor::Value;
-
-    #[test]
-    fn sends_binary_data_with_matching_description_and_null() {
-        let columns = [
-            ResultColumn::expression("number", Type::Int4, false),
-            ResultColumn::expression("note", Type::Text, true),
-        ];
-        let formats = [Format::Binary];
-        let description = row_description_frame(&columns, &formats).unwrap();
-        assert_eq!(&description[20..24], &23_u32.to_be_bytes());
-        assert_eq!(&description[30..32], &1_i16.to_be_bytes());
-        let batch = Batch::from_rows(vec![vec![Value::Int(42), Value::Null]]);
-        let data = data_row_frame(&batch, 0, &columns, &formats).unwrap();
-        assert_eq!(&data[5..], b"\0\x02\0\0\0\x04\0\0\0\x2a\xff\xff\xff\xff");
-    }
-
-    #[test]
-    fn rejects_an_oversized_borrowed_field_in_either_format() {
-        let columns = [ResultColumn::expression("large", Type::Text, false)];
-        let batch = Batch::from_rows(vec![vec![Value::Str("a".repeat(MAX_SEND_FRAME))]]);
-        for format in [Format::Text, Format::Binary] {
-            let error = data_row_frame(&batch, 0, &columns, &[format]).unwrap_err();
-            assert_eq!(error.code, "54000");
+fn binary_integer(out: &mut Vec<u8>, data_type: Type, value: i64) -> Result<(), QueryError> {
+    let out_of_range = |_| QueryError {
+        code: "22003",
+        message: "PostgreSQL integer result is out of range".into(),
+    };
+    match data_type {
+        Type::Char => out.push(u8::try_from(value).map_err(out_of_range)?),
+        Type::Int2 => {
+            out.extend_from_slice(&i16::try_from(value).map_err(out_of_range)?.to_be_bytes())
         }
+        Type::Int4 => {
+            out.extend_from_slice(&i32::try_from(value).map_err(out_of_range)?.to_be_bytes())
+        }
+        Type::Oid | Type::Xid | Type::Regclass => {
+            out.extend_from_slice(&u32::try_from(value).map_err(out_of_range)?.to_be_bytes())
+        }
+        _ => out.extend_from_slice(&value.to_be_bytes()),
+    }
+    Ok(())
+}
+
+fn binary_float(out: &mut Vec<u8>, data_type: Type, value: f64) {
+    if data_type == Type::Float4 {
+        out.extend_from_slice(&(value as f32).to_be_bytes());
+    } else {
+        out.extend_from_slice(&value.to_be_bytes());
     }
 }
+
+fn binary_inet(out: &mut Vec<u8>, value: &str) -> Result<(), QueryError> {
+    use std::net::IpAddr;
+    let (address, bits) =
+        parse_inet(value).ok_or_else(|| QueryError::new("22P02", "invalid inet result"))?;
+    match address {
+        IpAddr::V4(address) => {
+            out.extend_from_slice(&[2, bits, 0, 4]);
+            out.extend_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            out.extend_from_slice(&[3, bits, 0, 16]);
+            out.extend_from_slice(&address.octets());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "types_tests_ut.rs"]
+mod tests;

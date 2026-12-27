@@ -193,6 +193,23 @@ pub(crate) async fn resolve_snapshot_root(path: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
+macro_rules! restore_snapshot_fn {
+    ($name:ident, $apply:ident) => {
+        pub async fn $name(&self, name: &str) -> Result<()> {
+            let pin = self.pin_snapshot(name)?;
+            let name = name.to_owned();
+            self.run_admitted(move |engine| {
+                Box::pin(async move {
+                    let _pin = pin;
+                    let command = engine.$apply(&name, false).await?;
+                    engine.log_snapshot(command).await
+                })
+            })
+            .await
+        }
+    };
+}
+
 impl Engine {
     /// Engines can share a snapshot root. Serialize deletion of a name with
     /// restores in this process, including the interval before their first poll
@@ -464,37 +481,62 @@ impl Engine {
         .await
     }
 
+    fn database_snapshot_json(
+        &self,
+        db: &str,
+        db_id: u64,
+        snapshot_ts: TxnTimeStamp,
+        name: &str,
+        table_snapshots: Vec<Json>,
+    ) -> Json {
+        Json::Obj(vec![
+            ("database_name".into(), Json::Str(db.to_string())),
+            ("db_comment".into(), Json::Str(String::new())),
+            ("db_id_str".into(), Json::Str(db_id.to_string())),
+            (
+                "db_next_table_id_str".into(),
+                Json::Str(self.next_table_id_str(db)),
+            ),
+            ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
+            ("snapshot_name".into(), Json::Str(name.to_string())),
+            ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
+            ("table_snapshots".into(), Json::Arr(table_snapshots)),
+            ("version".into(), Json::Int(1)),
+        ])
+    }
+
+    async fn table_snapshots_in_db(
+        &self,
+        dir: &Arc<SnapshotDir>,
+        name: &str,
+        db_id: u64,
+        db: &str,
+        snapshot_ts: TxnTimeStamp,
+    ) -> Result<Vec<Json>> {
+        let mut table_snapshots = Vec::new();
+        for meta in self.storage.catalog.list_tables()? {
+            let (meta_db, _) = split_qualified(&meta.name);
+            if !meta_db.eq_ignore_ascii_case(db) {
+                continue;
+            }
+            table_snapshots.push(
+                self.write_table_snapshot(dir, name, db_id, &meta, snapshot_ts)
+                    .await?,
+            );
+        }
+        Ok(table_snapshots)
+    }
+
     async fn create_database_snapshot_owned(&self, name: &str, db: &str) -> Result<()> {
         let db_id = self.database_id(db);
         let snapshot_ts = self.begin_ts();
         let dir = self.prepare_snapshot_dir(name).await?;
         let mut applied = false;
         let result = async {
-            let mut table_snapshots = Vec::new();
-            for meta in self.storage.catalog.list_tables()? {
-                let (meta_db, _) = split_qualified(&meta.name);
-                if !meta_db.eq_ignore_ascii_case(db) {
-                    continue;
-                }
-                table_snapshots.push(
-                    self.write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
-                        .await?,
-                );
-            }
-            let json = Json::Obj(vec![
-                ("database_name".into(), Json::Str(db.to_string())),
-                ("db_comment".into(), Json::Str(String::new())),
-                ("db_id_str".into(), Json::Str(db_id.to_string())),
-                (
-                    "db_next_table_id_str".into(),
-                    Json::Str(self.next_table_id_str(db)),
-                ),
-                ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
-                ("snapshot_name".into(), Json::Str(name.to_string())),
-                ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
-                ("table_snapshots".into(), Json::Arr(table_snapshots)),
-                ("version".into(), Json::Int(1)),
-            ]);
+            let table_snapshots = self
+                .table_snapshots_in_db(&dir, name, db_id, db, snapshot_ts)
+                .await?;
+            let json = self.database_snapshot_json(db, db_id, snapshot_ts, name, table_snapshots);
             self.write_snapshot_json(&dir, name, &json).await?;
             let durability = self
                 .log_snapshot_result(WalCmd::CreateDbSnapshot {
@@ -532,31 +574,16 @@ impl Engine {
         let result = async {
             for db in &databases {
                 let db_id = self.database_id(db);
-                let mut table_snapshots = Vec::new();
-                for meta in self.storage.catalog.list_tables()? {
-                    let (meta_db, _) = split_qualified(&meta.name);
-                    if !meta_db.eq_ignore_ascii_case(db) {
-                        continue;
-                    }
-                    table_snapshots.push(
-                        self.write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
-                            .await?,
-                    );
-                }
-                db_snapshots.push(Json::Obj(vec![
-                    ("database_name".into(), Json::Str(db.clone())),
-                    ("db_comment".into(), Json::Str(String::new())),
-                    ("db_id_str".into(), Json::Str(db_id.to_string())),
-                    (
-                        "db_next_table_id_str".into(),
-                        Json::Str(self.next_table_id_str(db)),
-                    ),
-                    ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
-                    ("snapshot_name".into(), Json::Str(name.to_string())),
-                    ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
-                    ("table_snapshots".into(), Json::Arr(table_snapshots)),
-                    ("version".into(), Json::Int(1)),
-                ]));
+                let table_snapshots = self
+                    .table_snapshots_in_db(&dir, name, db_id, db, snapshot_ts)
+                    .await?;
+                db_snapshots.push(self.database_snapshot_json(
+                    db,
+                    db_id,
+                    snapshot_ts,
+                    name,
+                    table_snapshots,
+                ));
             }
             let json = Json::Obj(vec![
                 ("database_snapshots".into(), Json::Arr(db_snapshots)),
@@ -603,21 +630,10 @@ impl Engine {
         Ok(())
     }
 
-    /// `RESTORE TABLE SNAPSHOT <name>`: recreates the table from the snapshot's
-    /// metadata and copies its files back, then logs
-    /// `RESTORE_TABLE_SNAPSHOT`.
-    pub async fn restore_table_snapshot(&self, name: &str) -> Result<()> {
-        let pin = self.pin_snapshot(name)?;
-        let name = name.to_owned();
-        self.run_admitted(move |engine| {
-            Box::pin(async move {
-                let _pin = pin;
-                let command = engine.apply_table_snapshot(&name, false).await?;
-                engine.log_snapshot(command).await
-            })
-        })
-        .await
-    }
+    // `RESTORE TABLE SNAPSHOT <name>`: recreates the table from the snapshot's
+    // metadata and copies its files back, then logs
+    // `RESTORE_TABLE_SNAPSHOT`.
+    restore_snapshot_fn!(restore_table_snapshot, apply_table_snapshot);
 
     /// The restore itself, without the log entry.
     ///
@@ -647,20 +663,9 @@ impl Engine {
         })
     }
 
-    /// `RESTORE DATABASE SNAPSHOT <name>`, logged as
-    /// `RESTORE_DATABASE_SNAPSHOT` with one nested table command per table.
-    pub async fn restore_database_snapshot(&self, name: &str) -> Result<()> {
-        let pin = self.pin_snapshot(name)?;
-        let name = name.to_owned();
-        self.run_admitted(move |engine| {
-            Box::pin(async move {
-                let _pin = pin;
-                let command = engine.apply_database_snapshot(&name, false).await?;
-                engine.log_snapshot(command).await
-            })
-        })
-        .await
-    }
+    // `RESTORE DATABASE SNAPSHOT <name>`, logged as
+    // `RESTORE_DATABASE_SNAPSHOT` with one nested table command per table.
+    restore_snapshot_fn!(restore_database_snapshot, apply_database_snapshot);
 
     /// See [`Self::apply_table_snapshot`]: the database-level restore without
     /// the log entry, for replay.
@@ -677,20 +682,9 @@ impl Engine {
         self.finish_database_restore(result, &restored).await
     }
 
-    /// `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
-    /// with one nested database command per database.
-    pub async fn restore_system_snapshot(&self, name: &str) -> Result<()> {
-        let pin = self.pin_snapshot(name)?;
-        let name = name.to_owned();
-        self.run_admitted(move |engine| {
-            Box::pin(async move {
-                let _pin = pin;
-                let command = engine.apply_system_snapshot(&name, false).await?;
-                engine.log_snapshot(command).await
-            })
-        })
-        .await
-    }
+    // `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
+    // with one nested database command per database.
+    restore_snapshot_fn!(restore_system_snapshot, apply_system_snapshot);
 
     /// See [`Self::apply_table_snapshot`]: the system-level restore without the
     /// log entry, for replay.
@@ -764,7 +758,7 @@ impl Engine {
             let _ddl = self.ddl_lock.lock().await;
             for (name, id) in restored.iter().rev() {
                 let _bottom = self.bottom_gate(name).lock_owned().await;
-                match self.storage.catalog.get_table_by_name(name) {
+                match self.table_meta_lookup(name) {
                     Ok(Some(meta)) if meta.id == *id => {
                         if let Err(error) = self.storage.catalog.drop_table_meta(name, Some(&meta))
                         {
@@ -822,127 +816,10 @@ impl Engine {
         let table_name = meta.name.rsplit('.').next().unwrap_or(&meta.name);
         let mut column_definition = Vec::new();
         for (i, column) in meta.columns.iter().enumerate() {
-            let column_type = catalog::layout::data_type_of_text_with_store(
-                meta.types.get(i).map(String::as_str).unwrap_or(""),
-                meta.sparse_stores.get(i).copied().flatten(),
-            )
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "column type '{}' has no C++ type code",
-                    meta.types.get(i).map(String::as_str).unwrap_or("")
-                ))
-            })?;
-            let mut entries: Vec<(String, Json)> = Vec::new();
-            if let Some(comment) = meta.comments.get(i).and_then(|c| c.as_deref()) {
-                if !comment.is_empty() {
-                    entries.push(("column_comment".into(), Json::Str(comment.to_string())));
-                }
-            }
-            entries.push((
-                "column_id".into(),
-                Json::Int(meta.ids.get(i).copied().unwrap_or(i as u64) as i64),
-            ));
-            entries.push(("column_name".into(), Json::Str(column.clone())));
-            entries.push(("column_type".into(), column_type));
-            if meta.not_nulls.get(i).copied().unwrap_or(false) {
-                // `ColumnDef::constraints_` carries the ordinal of
-                // `ConstraintType::kNotNull`.
-                entries.push(("constraints".into(), Json::Arr(vec![Json::Int(2)])));
-            }
-            entries.push(("default".into(), default_json(meta.defaults.get(i))));
-            column_definition.push(Json::Obj(entries));
+            column_definition.push(snapshot_column_json(meta, i, column)?);
         }
         let segments = self.segment_json(db_id, meta.id, &meta.ids)?;
-        let mut indexes = Vec::new();
-        if let Ok(defs) = catalog::layout::read_indexes(self.storage.catalog.store().as_ref()) {
-            for def in defs {
-                let Some(index_id) = def.index_id else {
-                    continue;
-                };
-                let owner = def.owner.clone().unwrap_or_default();
-                if !owner.1.eq_ignore_ascii_case(&meta.id.to_string()) {
-                    continue;
-                }
-                let index_dir = format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id);
-                // `TableIndexMeta::MapMetaToSnapShotInfo` reads the segment
-                // layer from the catalog, not from the files: `chunk_info`
-                // carries the row range and the index size, and the segment
-                // and chunk ids are the catalog's own. The mirror writes those
-                // records, so both engines serialize the same values.
-                let chunk_layers = catalog::layout::read_index_chunks(
-                    self.storage.catalog.store().as_ref(),
-                    &db_id.to_string(),
-                    &meta.id.to_string(),
-                    &index_id.to_string(),
-                )?;
-                let fulltext = def.base.index_type.eq_ignore_ascii_case("FULLTEXT");
-                let mut segment_indexes = Vec::new();
-                for (segment_id, chunks) in chunk_layers {
-                    let mut chunk_indexes = Vec::new();
-                    for (chunk_id, info) in chunks {
-                        let mut entries = vec![
-                            ("base_name".into(), Json::Str(info.base_name.clone())),
-                            (
-                                "base_row_id".into(),
-                                Json::Str(info.base_row_id.to_string()),
-                            ),
-                            ("chunk_id".into(), Json::Int(chunk_id as i64)),
-                            // `ChunkIndexMetaInfo::IndexFileName` names the
-                            // index file after the chunk id for every type; a
-                            // full-text chunk additionally lists its three
-                            // files.
-                            (
-                                "index_filename".into(),
-                                Json::Str(format!("chunk_{chunk_id}.idx")),
-                            ),
-                            ("index_size".into(), Json::Int(info.index_size as i64)),
-                            ("row_cnt".into(), Json::Int(info.row_count as i64)),
-                            // `ChunkIndexMetaInfo::term_cnt_`: the chunk's token
-                            // total, which BM25 divides the document term count
-                            // by (`FullTextColumnLengthReader::GetDocTermCount`).
-                            // A snapshot that omits it restores with `0`, and
-                            // every `match_text` on the restored table then
-                            // returns nothing.
-                            ("term_count".into(), Json::Int(info.term_count as i64)),
-                        ];
-                        if fulltext {
-                            let base = format!("{index_dir}/seg_{segment_id}/{}", info.base_name);
-                            entries.push((
-                                "full_text_files".into(),
-                                Json::Arr(vec![
-                                    Json::Str(format!("{base}.pos")),
-                                    Json::Str(format!("{base}.dic")),
-                                    Json::Str(format!("{base}.len")),
-                                ]),
-                            ));
-                        }
-                        chunk_indexes.push(Json::Obj(entries));
-                    }
-                    // `SegmentIndexSnapshotInfo::Serialize` only emits the key
-                    // when the segment has chunks.
-                    let mut segment = Vec::new();
-                    if !chunk_indexes.is_empty() {
-                        segment.push(("chunk_indexes".into(), Json::Arr(chunk_indexes)));
-                    }
-                    segment.push(("segment_id".into(), Json::Int(segment_id as i64)));
-                    segment_indexes.push(Json::Obj(segment));
-                }
-                // `TableIndexSnapshotInfo` stores `index_base_->Serialize()`,
-                // i.e. the base fields **plus** the subtype's own
-                // (`cardinality`/`is_json_index` for a secondary index), which
-                // is the same record the catalog holds under
-                // `idx|…|index_base`.
-                let mut index = vec![
-                    ("index_base".into(), value_format::index_def_json(&def)),
-                    ("index_dir".into(), Json::Str(index_dir)),
-                    ("index_id_str".into(), Json::Str(index_id.to_string())),
-                ];
-                if !segment_indexes.is_empty() {
-                    index.push(("segment_indexes".into(), Json::Arr(segment_indexes)));
-                }
-                indexes.push(Json::Obj(index));
-            }
-        }
+        let indexes = self.table_snapshot_indexes(db_id, meta)?;
         let mut entries = vec![
             ("column_definition".into(), Json::Arr(column_definition)),
             ("create_ts".into(), Json::Int(0)),
@@ -983,6 +860,66 @@ impl Engine {
             entries.push(("table_indexes".into(), Json::Arr(indexes)));
         }
         Ok(Json::Obj(entries))
+    }
+
+    fn table_snapshot_indexes(&self, db_id: u64, meta: &catalog::TableMeta) -> Result<Vec<Json>> {
+        let mut indexes = Vec::new();
+        let Ok(defs) = catalog::layout::read_indexes(self.storage.catalog.store().as_ref()) else {
+            return Ok(indexes);
+        };
+        for def in defs {
+            let Some(index_id) = def.index_id else {
+                continue;
+            };
+            let owner = def.owner.clone().unwrap_or_default();
+            if !owner.1.eq_ignore_ascii_case(&meta.id.to_string()) {
+                continue;
+            }
+            let index_dir = format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id);
+            // `TableIndexMeta::MapMetaToSnapShotInfo` reads the segment
+            // layer from the catalog, not from the files: `chunk_info`
+            // carries the row range and the index size, and the segment
+            // and chunk ids are the catalog's own. The mirror writes those
+            // records, so both engines serialize the same values.
+            let chunk_layers = self.read_index_chunks_of(
+                &db_id.to_string(),
+                &meta.id.to_string(),
+                &index_id.to_string(),
+            )?;
+            let fulltext = def.base.index_type.eq_ignore_ascii_case("FULLTEXT");
+            let mut segment_indexes = Vec::new();
+            for (segment_id, chunks) in chunk_layers {
+                let mut chunk_indexes = Vec::new();
+                for (chunk_id, info) in chunks {
+                    chunk_indexes.push(snapshot_chunk_json(
+                        fulltext, &index_dir, segment_id, chunk_id, &info,
+                    ));
+                }
+                // `SegmentIndexSnapshotInfo::Serialize` only emits the key
+                // when the segment has chunks.
+                let mut segment = Vec::new();
+                if !chunk_indexes.is_empty() {
+                    segment.push(("chunk_indexes".into(), Json::Arr(chunk_indexes)));
+                }
+                segment.push(("segment_id".into(), Json::Int(segment_id as i64)));
+                segment_indexes.push(Json::Obj(segment));
+            }
+            // `TableIndexSnapshotInfo` stores `index_base_->Serialize()`,
+            // i.e. the base fields **plus** the subtype's own
+            // (`cardinality`/`is_json_index` for a secondary index), which
+            // is the same record the catalog holds under
+            // `idx|…|index_base`.
+            let mut index = vec![
+                ("index_base".into(), value_format::index_def_json(&def)),
+                ("index_dir".into(), Json::Str(index_dir)),
+                ("index_id_str".into(), Json::Str(index_id.to_string())),
+            ];
+            if !segment_indexes.is_empty() {
+                index.push(("segment_indexes".into(), Json::Arr(segment_indexes)));
+            }
+            indexes.push(Json::Obj(index));
+        }
+        Ok(indexes)
     }
 
     /// `SegmentSnapshotInfo::Serialize` per segment of the table: the blocks
@@ -1072,7 +1009,7 @@ impl Engine {
             self.storage.catalog.create_database(&db_name, false)?;
         }
         let name = format!("{db_name}.{}", json_str(table, "table_name"));
-        if self.storage.catalog.get_table_by_name(&name)?.is_some() {
+        if self.table_meta_lookup(&name)?.is_some() {
             // A replay re-runs the restore it already applied (the catalog
             // writes may have reached an SST before the crash): treat it as
             // done instead of refusing to open the directory.
@@ -1123,6 +1060,17 @@ impl Engine {
         drop(bottom);
         // The index declarations come back too; the chunks are rebuilt, which
         // is what the reference does when a snapshot's index files are missing.
+        self.restore_table_indexes(table, &name).await?;
+        // The id the restore actually handed out, which is what the WAL command
+        // has to name: the snapshot records the id the table had when it was
+        // taken, and a table restored over an already-dropped one may get a
+        // different one. Replay then rebuilds the table under the new id, so a
+        // stale id would point the reopened table at the dumped table's blocks
+        // (`a_snapshot_restore_replays_under_the_id_it_was_given`).
+        Ok((meta.id, out, true))
+    }
+
+    async fn restore_table_indexes(&self, table: &Json, name: &str) -> Result<()> {
         for index in json_arr(table, "table_indexes") {
             let Some(base) = json_get(&index, "index_base") else {
                 continue;
@@ -1145,31 +1093,25 @@ impl Engine {
             if self
                 .storage
                 .catalog
-                .create_index_typed(&index_name, &name, &column, &kind, &options)
+                .create_index_typed(&index_name, name, &column, &kind, &options)
                 .is_ok()
-                && self.table_schema(&name)?.iter().any(|c| c == &column)
+                && self.table_schema(name)?.iter().any(|c| c == &column)
             {
                 // As `CREATE INDEX` does: the analyzer maps may already have
                 // been filled from the catalog, by an index restored before
                 // this one, and would then never learn this one's analyzer.
-                self.reload_analyzers(&name);
+                self.reload_analyzers(name);
                 // `build_index` is secondary-only; every other kind gets the
                 // same `blocks - chunks` recovery the open walk runs, so a
                 // restored table answers a query immediately. A query reads the
                 // registered index and never builds one, so an index left
                 // unloaded here would make the restored table's `MATCH` fail
                 // until something wrote to it (`test_basic_snapshot_*`).
-                self.recover_index_of(&name, &index_name, &column, &kind)
+                self.recover_index_of(name, &index_name, &column, &kind)
                     .await;
             }
         }
-        // The id the restore actually handed out, which is what the WAL command
-        // has to name: the snapshot records the id the table had when it was
-        // taken, and a table restored over an already-dropped one may get a
-        // different one. Replay then rebuilds the table under the new id, so a
-        // stale id would point the reopened table at the dumped table's blocks
-        // (`a_snapshot_restore_replays_under_the_id_it_was_given`).
-        Ok((meta.id, out, true))
+        Ok(())
     }
 
     /// `SnapshotInfo::RestoreSnapshotFiles` (`snapshot_info_impl.cpp:498`):
@@ -1571,136 +1513,205 @@ fn type_text(column: &Json) -> Result<String> {
     };
     let code = json_int(kind);
     let info = json_get(column, "column_type").and_then(|t| json_get(t, "type_info"));
-    let text = match code {
-        0 => "BOOLEAN",
-        1 => "TINYINT",
-        2 => "SMALLINT",
-        3 => "INT",
-        4 => "BIGINT",
-        5 => "HUGEINT",
-        7 => "FLOAT",
-        8 => "DOUBLE",
-        9 => "VARCHAR",
-        10 => "DATE",
-        11 => "TIME",
-        12 => "DATETIME",
-        13 => "TIMESTAMP",
-        22 => "UUID",
-        32 => "FLOAT16",
-        33 => "BFLOAT16",
-        35 => "JSON",
-        6 => {
-            let p = info
-                .as_ref()
-                .and_then(|i| json_get(i, "precision"))
-                .map(json_int);
-            let s = info
-                .as_ref()
-                .and_then(|i| json_get(i, "scale"))
-                .map(json_int);
-            return Ok(format!("DECIMAL({},{})", p.unwrap_or(18), s.unwrap_or(3)));
-        }
-        15 => {
-            let inner = info
-                .as_ref()
-                .and_then(|i| json_get(i, "element_type"))
-                .map(json_int);
-            return Ok(format!("ARRAY({})", scalar_text(inner.unwrap_or(3))));
-        }
-        23 | 28 | 29 | 34 => {
-            let kind = match code {
-                23 => "EMBEDDING",
-                28 => "TENSOR",
-                29 => "TENSORARRAY",
-                _ => "MULTIVECTOR",
-            };
-            let elem = info
-                .as_ref()
-                .and_then(|i| json_get(i, "embedding_type"))
-                .map(json_int)
-                .unwrap_or(5);
-            let dim = info
-                .as_ref()
-                .and_then(|i| json_get(i, "dimension"))
-                .map(json_int)
-                .unwrap_or(0);
-            let mut text = format!("{kind}({},{dim})", element_text(elem));
-            if code == 34 {
-                if let Some(info) = info.as_ref() {
-                    if let Some(Json::Str(storage_name)) = json_get(info, "storage") {
-                        let storage = storage::definition::multivector::MultiVectorStorage::parse(
-                            storage_name,
-                        )
-                        .ok_or_else(|| {
-                            Error::Invalid(format!(
-                                "snapshot column has unknown multivector storage '{storage_name}'"
-                            ))
-                        })?;
-                        let min = json_get(info, "min").map(json_float).unwrap_or(-1.0) as f32;
-                        let max = json_get(info, "max").map(json_float).unwrap_or(1.0) as f32;
-                        let subspaces = json_get(info, "subspaces")
-                            .map(json_int)
-                            .and_then(|n| u16::try_from(n).ok())
-                            .unwrap_or(8);
-                        let bits = json_get(info, "bits")
-                            .map(json_int)
-                            .and_then(|n| u8::try_from(n).ok())
-                            .unwrap_or(8);
-                        let coarse_centroids = json_get(info, "coarse_centroids")
-                            .map(json_int)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or_else(|| {
-                                if storage
-                                    == storage::definition::multivector::MultiVectorStorage::IvfPq
-                                {
-                                    64
-                                } else {
-                                    0
-                                }
-                            });
-                        let norms = json_get(info, "norms").map(json_bool).unwrap_or(false);
-                        let train_tokens = json_get(info, "train_tokens")
-                            .map(json_int)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(65536);
-                        text = storage::definition::multivector::append_type_suffix(
-                            &text,
-                            storage::definition::multivector::MultiVectorCodec {
-                                storage,
-                                min,
-                                max,
-                                subspaces,
-                                bits,
-                                coarse_centroids,
-                                norms,
-                                train_tokens,
-                            },
-                        );
-                    }
-                }
-            }
-            return Ok(text);
-        }
-        30 => {
-            let elem = info
-                .as_ref()
-                .and_then(|i| json_get(i, "embedding_type"))
-                .map(json_int)
-                .unwrap_or(5);
-            let dim = info
-                .as_ref()
-                .and_then(|i| json_get(i, "dimension"))
-                .map(json_int)
-                .unwrap_or(0);
-            return Ok(format!("SPARSE({},{dim})", element_text(elem)));
-        }
-        other => {
-            return Err(Error::Invalid(format!(
-                "snapshot column type {other} is not supported"
-            )))
-        }
+    if let Some(text) = simple_type_text(code) {
+        return Ok(text.to_string());
+    }
+    match code {
+        6 => decimal_type_text(info),
+        15 => array_type_text(info),
+        23 | 28 | 29 | 34 => multimodal_type_text(code, info),
+        30 => sparse_type_text(info),
+        other => Err(Error::Invalid(format!(
+            "snapshot column type {other} is not supported"
+        ))),
+    }
+}
+
+const SIMPLE_TYPE_CODES: &[(i64, &str)] = &[
+    (0, "BOOLEAN"),
+    (1, "TINYINT"),
+    (2, "SMALLINT"),
+    (3, "INT"),
+    (4, "BIGINT"),
+    (5, "HUGEINT"),
+    (7, "FLOAT"),
+    (8, "DOUBLE"),
+    (9, "VARCHAR"),
+    (10, "DATE"),
+    (11, "TIME"),
+    (12, "DATETIME"),
+    (13, "TIMESTAMP"),
+    (22, "UUID"),
+    (32, "FLOAT16"),
+    (33, "BFLOAT16"),
+    (35, "JSON"),
+];
+
+fn simple_type_text(code: i64) -> Option<&'static str> {
+    SIMPLE_TYPE_CODES
+        .iter()
+        .find(|(candidate, _)| *candidate == code)
+        .map(|(_, text)| *text)
+}
+
+fn decimal_type_text(info: Option<&Json>) -> Result<String> {
+    let p = info.and_then(|i| json_get(i, "precision")).map(json_int);
+    let s = info.and_then(|i| json_get(i, "scale")).map(json_int);
+    Ok(format!("DECIMAL({},{})", p.unwrap_or(18), s.unwrap_or(3)))
+}
+
+fn array_type_text(info: Option<&Json>) -> Result<String> {
+    let inner = info.and_then(|i| json_get(i, "element_type")).map(json_int);
+    Ok(format!("ARRAY({})", scalar_text(inner.unwrap_or(3))))
+}
+
+fn embedding_meta(info: Option<&Json>) -> (i64, i64) {
+    let elem = info
+        .and_then(|i| json_get(i, "embedding_type"))
+        .map(json_int)
+        .unwrap_or(5);
+    let dim = info
+        .and_then(|i| json_get(i, "dimension"))
+        .map(json_int)
+        .unwrap_or(0);
+    (elem, dim)
+}
+
+fn sparse_type_text(info: Option<&Json>) -> Result<String> {
+    let (elem, dim) = embedding_meta(info);
+    Ok(format!("SPARSE({},{dim})", element_text(elem)))
+}
+
+fn multimodal_type_text(code: i64, info: Option<&Json>) -> Result<String> {
+    let kind = match code {
+        23 => "EMBEDDING",
+        28 => "TENSOR",
+        29 => "TENSORARRAY",
+        _ => "MULTIVECTOR",
     };
-    Ok(text.to_string())
+    let (elem, dim) = embedding_meta(info);
+    let text = format!("{kind}({},{dim})", element_text(elem));
+    if code != 34 {
+        return Ok(text);
+    }
+    let Some(info) = info else {
+        return Ok(text);
+    };
+    let Some(Json::Str(storage_name)) = json_get(info, "storage") else {
+        return Ok(text);
+    };
+    let storage = storage::definition::multivector::MultiVectorStorage::parse(storage_name)
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "snapshot column has unknown multivector storage '{storage_name}'"
+            ))
+        })?;
+    let min = json_get(info, "min").map(json_float).unwrap_or(-1.0) as f32;
+    let max = json_get(info, "max").map(json_float).unwrap_or(1.0) as f32;
+    let subspaces = json_get(info, "subspaces")
+        .map(json_int)
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(8);
+    let bits = json_get(info, "bits")
+        .map(json_int)
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(8);
+    let coarse_centroids = json_get(info, "coarse_centroids")
+        .map(json_int)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| catalog::value_format::multivector_coarse_centroids_default(storage));
+    let norms = json_get(info, "norms").map(json_bool).unwrap_or(false);
+    let train_tokens = json_get(info, "train_tokens")
+        .map(json_int)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(65536);
+    Ok(storage::definition::multivector::append_type_suffix(
+        &text,
+        storage::definition::multivector::MultiVectorCodec {
+            storage,
+            min,
+            max,
+            subspaces,
+            bits,
+            coarse_centroids,
+            norms,
+            train_tokens,
+        },
+    ))
+}
+
+fn snapshot_column_json(meta: &catalog::TableMeta, i: usize, column: &str) -> Result<Json> {
+    let declared = meta.types.get(i).map(String::as_str).unwrap_or("");
+    let column_type = catalog::layout::data_type_of_text_with_store(
+        declared,
+        meta.sparse_stores.get(i).copied().flatten(),
+    )
+    .ok_or_else(|| Error::Invalid(format!("column type '{declared}' has no C++ type code")))?;
+    let mut entries: Vec<(String, Json)> = Vec::new();
+    if let Some(comment) = meta.comments.get(i).and_then(|c| c.as_deref()) {
+        if !comment.is_empty() {
+            entries.push(("column_comment".into(), Json::Str(comment.to_string())));
+        }
+    }
+    entries.push((
+        "column_id".into(),
+        Json::Int(meta.ids.get(i).copied().unwrap_or(i as u64) as i64),
+    ));
+    entries.push(("column_name".into(), Json::Str(column.to_owned())));
+    entries.push(("column_type".into(), column_type));
+    if meta.not_nulls.get(i).copied().unwrap_or(false) {
+        // `ColumnDef::constraints_` carries the ordinal of
+        // `ConstraintType::kNotNull`.
+        entries.push(("constraints".into(), Json::Arr(vec![Json::Int(2)])));
+    }
+    entries.push(("default".into(), default_json(meta.defaults.get(i))));
+    Ok(Json::Obj(entries))
+}
+
+fn snapshot_chunk_json(
+    fulltext: bool,
+    index_dir: &str,
+    segment_id: u32,
+    chunk_id: u64,
+    info: &catalog::layout::ChunkInfo,
+) -> Json {
+    let mut entries = vec![
+        ("base_name".into(), Json::Str(info.base_name.clone())),
+        (
+            "base_row_id".into(),
+            Json::Str(info.base_row_id.to_string()),
+        ),
+        ("chunk_id".into(), Json::Int(chunk_id as i64)),
+        // `ChunkIndexMetaInfo::IndexFileName` names the
+        // index file after the chunk id for every type; a
+        // full-text chunk additionally lists its three
+        // files.
+        (
+            "index_filename".into(),
+            Json::Str(format!("chunk_{chunk_id}.idx")),
+        ),
+        ("index_size".into(), Json::Int(info.index_size as i64)),
+        ("row_cnt".into(), Json::Int(info.row_count as i64)),
+        // `ChunkIndexMetaInfo::term_cnt_`: the chunk's token
+        // total, which BM25 divides the document term count
+        // by (`FullTextColumnLengthReader::GetDocTermCount`).
+        // A snapshot that omits it restores with `0`, and
+        // every `match_text` on the restored table then
+        // returns nothing.
+        ("term_count".into(), Json::Int(info.term_count as i64)),
+    ];
+    if fulltext {
+        let base = format!("{index_dir}/seg_{segment_id}/{}", info.base_name);
+        entries.push((
+            "full_text_files".into(),
+            Json::Arr(vec![
+                Json::Str(format!("{base}.pos")),
+                Json::Str(format!("{base}.dic")),
+                Json::Str(format!("{base}.len")),
+            ]),
+        ));
+    }
+    Json::Obj(entries)
 }
 
 fn scalar_text(code: i64) -> &'static str {
@@ -1781,10 +1792,7 @@ fn default_text(column: &Json) -> Option<String> {
 }
 
 fn json_get<'a>(json: &'a Json, key: &str) -> Option<&'a Json> {
-    match json {
-        Json::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
+    catalog::value_format::field(json, key)
 }
 
 fn json_str(json: &Json, key: &str) -> String {
@@ -1953,18 +1961,8 @@ async fn read_snapshot_manifest(path: &Path) -> Result<Option<String>> {
 /// `%Y-%m-%d %H:%M:%S` in local time (C++ `std::strftime` with
 /// `std::localtime`).
 fn format_time(secs: i64) -> String {
-    // Days from the Unix epoch, civil-from-days (Howard Hinnant's algorithm).
     let (days, secs_of_day) = (secs.div_euclid(86400), secs.rem_euclid(86400));
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let (y, m, d) = common::datetime::civil_from_days(days);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         y,

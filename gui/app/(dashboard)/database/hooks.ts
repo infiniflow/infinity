@@ -54,6 +54,53 @@ export interface TreeDataProps {
   fetchDatabases?: () => Promise<void>;
 }
 
+type TableListResponse = {
+  tables?: Array<string | { name?: string; table_name?: string }>;
+  table_names?: Array<string | { name?: string; table_name?: string }>;
+};
+
+const parseTableNames = (ret: TableListResponse | undefined): string[] => {
+  // The REST route answers both shapes: `tables` is an array of
+  // `{name, table_name}` objects and `table_names` a flat array of strings.
+  // Taking `tables` first and using its elements as names rendered
+  // `[object Object]` as a React child and broke the whole tree.
+  const raw = ret?.tables ?? ret?.table_names ?? [];
+  return raw
+    .map((x) => (typeof x === 'string' ? x : (x.table_name ?? x.name ?? '')))
+    .filter((x) => x.length > 0);
+};
+
+const appendTableNodes = (
+  value: INode[],
+  databaseName: string,
+  tables: string[]
+): INode[] => {
+  const tablePropertyList: INode[] = [];
+  const tableList = tables.map((x: string) => {
+    const id = tableNodeId(databaseName, x);
+    const leafs = buildLeafData(id);
+    tablePropertyList.push(...leafs);
+
+    return {
+      name: x,
+      children: leafs.map((x) => x.id),
+      id,
+      parent: databaseName,
+      isBranch: true
+    };
+  });
+  return [...updateTreeData(value, databaseName, tableList), ...tablePropertyList];
+};
+
+const markDatabaseEmpty = (value: INode[], databaseName: string): INode[] =>
+  value.map((x) => {
+    const metadata = x.metadata ?? {};
+    if (x.id === databaseName) {
+      metadata['isEmpty'] = true;
+    }
+    return { ...x, metadata };
+  });
+
 export const useBuildTreeData = () => {
   const loadedAlertElement = useRef<HTMLDivElement>(null);
   const [data, setData] = useState<INode[]>([]);
@@ -95,46 +142,11 @@ export const useBuildTreeData = () => {
 
   const fetchTables = useCallback(async (databaseName: string) => {
     const ret = await listTable(databaseName);
-    // The REST route answers both shapes: `tables` is an array of
-    // `{name, table_name}` objects and `table_names` a flat array of strings.
-    // Taking `tables` first and using its elements as names rendered
-    // `[object Object]` as a React child and broke the whole tree.
-    const raw = ret?.tables ?? ret?.table_names ?? [];
-    const tables: string[] = (raw as Array<string | { name?: string; table_name?: string }>)
-      .map((x) => (typeof x === 'string' ? x : (x.table_name ?? x.name ?? '')))
-      .filter((x) => x.length > 0);
+    const tables = parseTableNames(ret);
     if (tables.length > 0) {
-      setData((value) => {
-        const tablePropertyList: INode[] = [];
-        const tableList = tables.map((x: string) => {
-          const id = tableNodeId(databaseName, x);
-          const leafs = buildLeafData(id);
-          tablePropertyList.push(...leafs);
-
-          return {
-            name: x,
-            children: leafs.map((x) => x.id),
-            id,
-            parent: databaseName,
-            isBranch: true
-          };
-        });
-
-        return [
-          ...updateTreeData(value, databaseName, tableList),
-          ...tablePropertyList
-        ];
-      });
+      setData((value) => appendTableNodes(value, databaseName, tables));
     } else {
-      setData((value) =>
-        value.map((x) => {
-          const metadata = x.metadata ?? {};
-          if (x.id === databaseName) {
-            metadata['isEmpty'] = true;
-          }
-          return { ...x, metadata };
-        })
-      );
+      setData((value) => markDatabaseEmpty(value, databaseName));
     }
   }, []);
 

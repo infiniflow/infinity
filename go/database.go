@@ -15,9 +15,6 @@
 package infinity
 
 import (
-	"context"
-	"fmt"
-
 	thriftapi "github.com/infiniflow/infinity-go-sdk/internal/thrift"
 )
 
@@ -43,6 +40,23 @@ type ColumnDefinition struct {
 // TableSchema defines the schema of a table
 type TableSchema []*ColumnDefinition
 
+func (d *Database) ensureConnected() error {
+	if d.conn == nil || !d.conn.IsConnected() {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
+func (d *Database) ensureOpen() error {
+	if d.conn == nil {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is nil")
+	}
+	if !d.conn.IsConnected() {
+		return NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	}
+	return nil
+}
+
 // Database represents a database for operations
 type Database struct {
 	conn   *InfinityConnection
@@ -51,66 +65,20 @@ type Database struct {
 
 // CreateTable creates a new table
 func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, conflictType ConflictType) (*Table, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to CreateConflict
-	var createConflict thriftapi.CreateConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		createConflict = thriftapi.CreateConflict_Ignore
-	case ConflictTypeError:
-		createConflict = thriftapi.CreateConflict_Error
-	case ConflictTypeReplace:
-		createConflict = thriftapi.CreateConflict_Replace
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type")
+	createConflict, err := toCreateConflict(conflictType)
+	if err != nil {
+		return nil, err
 	}
 
 	// Convert column definitions to thrift ColumnDefs
-	columnDefs := make([]*thriftapi.ColumnDef, 0, len(columnsDefinition))
-	for index, columnInfo := range columnsDefinition {
-		colDef := thriftapi.NewColumnDef()
-		colDef.ID = int32(index)
-		colDef.Name = columnInfo.Name
-		colDef.Comment = columnInfo.Comment
-
-		// Parse data type
-		dataType, err := parseDataType(columnInfo.DataType)
-		if err != nil {
-			return nil, NewInfinityException(int(ErrorCodeInvalidDataType), fmt.Sprintf("Invalid data type for column %s: %v", columnInfo.Name, err))
-		}
-		colDef.DataType = dataType
-
-		// Convert constraints
-		constraints := make([]thriftapi.Constraint, 0, len(columnInfo.Constraints))
-		for _, constraint := range columnInfo.Constraints {
-			var thriftConstraint thriftapi.Constraint
-			switch constraint {
-			case ConstraintPrimaryKey:
-				thriftConstraint = thriftapi.Constraint_PrimaryKey
-			case ConstraintNotNull:
-				thriftConstraint = thriftapi.Constraint_NotNull
-			case ConstraintNull:
-				thriftConstraint = thriftapi.Constraint_Null
-			case ConstraintUnique:
-				thriftConstraint = thriftapi.Constraint_Unique
-			default:
-				return nil, NewInfinityException(int(ErrorCodeInvalidConstraintType), fmt.Sprintf("Invalid constraint type: %s", constraint))
-			}
-			constraints = append(constraints, thriftConstraint)
-		}
-		colDef.Constraints = constraints
-
-		// Handle default value if provided
-		constExpr, err := ParseConstantValue(columnInfo.Default)
-		if err != nil {
-			return nil, NewInfinityException(int(ErrorCodeInvalidParameterValue), fmt.Sprintf("Invalid default value for column %s: %v", columnInfo.Name, err))
-		}
-		colDef.ConstantExpr = constExpr
-
-		columnDefs = append(columnDefs, colDef)
+	columnDefs, err := buildColumnDefs(columnsDefinition)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -124,21 +92,9 @@ func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, 
 	}
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.CreateTable(ctx, req)
+	_, err = callThriftMethod("create table", d.conn.client.CreateTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Table{db: d, tableName: tableName}, nil
@@ -146,19 +102,14 @@ func (d *Database) CreateTable(tableName string, columnsDefinition TableSchema, 
 
 // DropTable drops a table
 func (d *Database) DropTable(tableName string, conflictType ConflictType) (interface{}, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Convert ConflictType to DropConflict
-	var dropConflict thriftapi.DropConflict
-	switch conflictType {
-	case ConflictTypeIgnore:
-		dropConflict = thriftapi.DropConflict_Ignore
-	case ConflictTypeError:
-		dropConflict = thriftapi.DropConflict_Error
-	default:
-		return nil, NewInfinityException(int(ErrorCodeInvalidConflictType), "Invalid conflict type for drop")
+	dropConflict, err := toDropConflict(conflictType, "Invalid conflict type for drop")
+	if err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -170,31 +121,13 @@ func (d *Database) DropTable(tableName string, conflictType ConflictType) (inter
 		ConflictType: dropConflict,
 	}
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.DropTable(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to drop table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to drop table: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("drop table", d.conn.client.DropTable, req)
 }
 
 // ListTables lists all tables
 func (d *Database) ListTables() (interface{}, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -202,31 +135,13 @@ func (d *Database) ListTables() (interface{}, error) {
 	req.DbName = d.dbName
 	req.SessionID = d.conn.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.ListTable(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to list tables: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to list tables: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("list tables", d.conn.client.ListTable, req)
 }
 
 // ShowTable shows table details
 func (d *Database) ShowTable(tableName string) (interface{}, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -235,31 +150,13 @@ func (d *Database) ShowTable(tableName string) (interface{}, error) {
 	req.TableName = tableName
 	req.SessionID = d.conn.GetSessionID()
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.ShowTable(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to show table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to show table: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("show table", d.conn.client.ShowTable, req)
 }
 
 // GetTable gets a table object
 func (d *Database) GetTable(tableName string) (*Table, error) {
-	if d.conn == nil || !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureConnected(); err != nil {
+		return nil, err
 	}
 
 	// Create get table request
@@ -269,21 +166,9 @@ func (d *Database) GetTable(tableName string) (*Table, error) {
 	req.SessionID = d.conn.GetSessionID()
 
 	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.GetTable(ctx, req)
+	_, err := callThriftMethod("get table", d.conn.client.GetTable, req)
 	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to get table: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to get table: %s", resp.ErrorMsg),
-		)
+		return nil, err
 	}
 
 	return &Table{db: d, tableName: tableName}, nil
@@ -291,12 +176,8 @@ func (d *Database) GetTable(tableName string) (*Table, error) {
 
 // CreateTableSnapshot creates a snapshot of a table
 func (d *Database) CreateTableSnapshot(snapshotName string, tableName string) (interface{}, error) {
-	if d.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is nil")
-	}
-
-	if !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -306,35 +187,13 @@ func (d *Database) CreateTableSnapshot(snapshotName string, tableName string) (i
 	req.TableName = tableName
 	req.SnapshotName = snapshotName
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.CreateTableSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to create table snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to create table snapshot: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("create table snapshot", d.conn.client.CreateTableSnapshot, req)
 }
 
 // RestoreTableSnapshot restores a table from a snapshot
 func (d *Database) RestoreTableSnapshot(snapshotName string) (interface{}, error) {
-	if d.conn == nil {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is nil")
-	}
-
-	if !d.conn.IsConnected() {
-		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection is closed")
+	if err := d.ensureOpen(); err != nil {
+		return nil, err
 	}
 
 	// Create request
@@ -343,23 +202,5 @@ func (d *Database) RestoreTableSnapshot(snapshotName string) (interface{}, error
 	req.SnapshotName = snapshotName
 	req.Scope = "table"
 
-	// Call thrift
-	ctx := context.Background()
-	resp, err := d.conn.client.RestoreSnapshot(ctx, req)
-	if err != nil {
-		return nil, NewInfinityException(
-			transportErrorCode(err),
-			fmt.Sprintf("Failed to restore table snapshot: %v", err),
-		)
-	}
-
-	// Check response error code
-	if resp.ErrorCode != 0 {
-		return nil, NewInfinityException(
-			int(resp.ErrorCode),
-			fmt.Sprintf("Failed to restore table snapshot: %s", resp.ErrorMsg),
-		)
-	}
-
-	return resp, nil
+	return callThriftMethod("restore table snapshot", d.conn.client.RestoreSnapshot, req)
 }

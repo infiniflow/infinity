@@ -64,6 +64,14 @@ fn seq_ref(alts: &[Vec<Node>]) -> &[Vec<Node>] {
     alts
 }
 
+fn whitespace_class() -> Vec<(char, char)> {
+    vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')]
+}
+
+fn word_class() -> Vec<(char, char)> {
+    vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')]
+}
+
 impl Parser {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
@@ -89,7 +97,8 @@ impl Parser {
     }
 
     fn parse_node(&mut self) -> Option<Node> {
-        let atom = match self.peek()? {
+        let c = self.peek()?;
+        let atom = match c {
             '^' => {
                 self.pos += 1;
                 Node::Start
@@ -106,179 +115,157 @@ impl Parser {
                 self.pos += 1;
                 if self.peek() == Some('?') {
                     self.pos += 1;
-                    // Lookarounds are zero width in RE2; skip the group. This
-                    // port never used them, but skipping beats misparsing the
-                    // lookaround body as literal text.
-                    if matches!(self.peek(), Some('=') | Some('!')) {
-                        self.skip_group();
-                        return self.parse_node();
-                    }
-                    if self.peek() == Some('<')
-                        && matches!(self.chars.get(self.pos + 1), Some('=') | Some('!'))
-                    {
-                        self.skip_group();
-                        return self.parse_node();
-                    }
-                    // Inline flags: `(?i)`, `(?i:…)`, `(?-i:…)`.
-                    let mut enable = true;
-                    let mut set_ci: Option<bool> = None;
-                    while let Some(c) = self.peek() {
-                        match c {
-                            'i' => {
-                                set_ci = Some(enable);
-                                self.pos += 1;
-                            }
-                            'm' | 's' | 'U' | 'R' | 'u' => self.pos += 1,
-                            '-' => {
-                                enable = false;
-                                self.pos += 1;
-                            }
-                            ':' | ')' => break,
-                            _ => break,
-                        }
-                    }
-                    match self.peek() {
-                        Some(':') => {
-                            self.pos += 1;
-                            let outer = self.ci;
-                            if let Some(v) = set_ci {
-                                self.ci = v;
-                            }
-                            let inner = self.parse_alts(Some(')'));
-                            self.ci = outer;
-                            if self.peek() == Some(')') {
-                                self.pos += 1;
-                            }
-                            return Some(self.parse_quantifier(Node::Group(inner)));
-                        }
-                        Some(')') => {
-                            self.pos += 1;
-                            if let Some(v) = set_ci {
-                                self.ci = v;
-                            }
-                            return self.parse_node();
-                        }
-                        _ => {
-                            self.skip_group();
-                            return self.parse_node();
-                        }
-                    }
+                    return self.parse_group_extension();
                 }
-                let inner = self.parse_alts(Some(')'));
-                if self.peek() == Some(')') {
-                    self.pos += 1;
-                }
-                Node::Group(inner)
+                return self.parse_normal_group();
             }
-            '[' => {
-                self.pos += 1;
-                let neg = self.peek() == Some('^');
-                if neg {
-                    self.pos += 1;
-                }
-                let mut ranges = Vec::new();
-                while let Some(c) = self.peek() {
-                    if c == ']' {
-                        break;
-                    }
-                    self.pos += 1;
-                    let lo = if c == '\\' {
-                        self.escape_class().unwrap_or(c)
-                    } else {
-                        c
-                    };
-                    if self.peek() == Some('-') {
-                        self.pos += 1;
-                        if let Some(hi) = self.peek() {
-                            self.pos += 1;
-                            ranges.push((lo, hi));
-                            continue;
-                        }
-                    }
-                    ranges.push((lo, lo));
-                }
-                if self.peek() == Some(']') {
-                    self.pos += 1;
-                }
-                Node::Class(ranges, neg, self.ci)
-            }
-            '\\' => {
-                self.pos += 1;
-                match self.peek() {
-                    Some('s') => {
-                        self.pos += 1;
-                        Node::Class(
-                            vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
-                            false,
-                            false,
-                        )
-                    }
-                    Some('S') => {
-                        self.pos += 1;
-                        Node::Class(
-                            vec![(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
-                            true,
-                            false,
-                        )
-                    }
-                    Some('d') => {
-                        self.pos += 1;
-                        Node::Class(vec![('0', '9')], false, false)
-                    }
-                    Some('D') => {
-                        self.pos += 1;
-                        Node::Class(vec![('0', '9')], true, false)
-                    }
-                    Some('w') => {
-                        self.pos += 1;
-                        Node::Class(
-                            vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                            false,
-                            false,
-                        )
-                    }
-                    Some('W') => {
-                        self.pos += 1;
-                        Node::Class(
-                            vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                            true,
-                            false,
-                        )
-                    }
-                    Some('C') => {
-                        // `\C` matches any single character (RE2: any byte).
-                        self.pos += 1;
-                        Node::Any
-                    }
-                    Some('Q') => {
-                        // `\Q…\E` is literal text.
-                        self.pos += 1;
-                        let mut quoted = Vec::new();
-                        while self.pos < self.chars.len() {
-                            if self.chars[self.pos] == '\\'
-                                && self.chars.get(self.pos + 1) == Some(&'E')
-                            {
-                                self.pos += 2;
-                                break;
-                            }
-                            quoted.push(Node::Char(self.chars[self.pos], self.ci));
-                            self.pos += 1;
-                        }
-                        Node::Group(vec![quoted])
-                    }
-                    Some(c) => {
-                        self.pos += 1;
-                        Node::Char(c, self.ci)
-                    }
-                    None => return None,
-                }
-            }
+            '[' => return self.parse_class(),
+            '\\' => return self.parse_escape(),
             c => {
                 self.pos += 1;
                 Node::Char(c, self.ci)
             }
         };
         Some(self.parse_quantifier(atom))
+    }
+
+    fn parse_normal_group(&mut self) -> Option<Node> {
+        let inner = self.parse_alts(Some(')'));
+        if self.peek() == Some(')') {
+            self.pos += 1;
+        }
+        Some(self.parse_quantifier(Node::Group(inner)))
+    }
+
+    fn parse_group_extension(&mut self) -> Option<Node> {
+        // Lookarounds are zero width in RE2; skip the group. This
+        // port never used them, but skipping beats misparsing the
+        // lookaround body as literal text.
+        if matches!(self.peek(), Some('=') | Some('!')) {
+            self.skip_group();
+            return self.parse_node();
+        }
+        if self.peek() == Some('<') && matches!(self.chars.get(self.pos + 1), Some('=') | Some('!'))
+        {
+            self.skip_group();
+            return self.parse_node();
+        }
+        self.parse_inline_flags()
+    }
+
+    fn parse_inline_flags(&mut self) -> Option<Node> {
+        // Inline flags: `(?i)`, `(?i:…)`, `(?-i:…)`.
+        let mut enable = true;
+        let mut set_ci: Option<bool> = None;
+        while let Some(c) = self.peek() {
+            match c {
+                'i' => {
+                    set_ci = Some(enable);
+                    self.pos += 1;
+                }
+                'm' | 's' | 'U' | 'R' | 'u' => self.pos += 1,
+                '-' => {
+                    enable = false;
+                    self.pos += 1;
+                }
+                ':' | ')' => break,
+                _ => break,
+            }
+        }
+        match self.peek() {
+            Some(':') => self.parse_flag_group(set_ci),
+            Some(')') => {
+                self.pos += 1;
+                if let Some(v) = set_ci {
+                    self.ci = v;
+                }
+                self.parse_node()
+            }
+            _ => {
+                self.skip_group();
+                self.parse_node()
+            }
+        }
+    }
+
+    fn parse_flag_group(&mut self, set_ci: Option<bool>) -> Option<Node> {
+        self.pos += 1;
+        let outer = self.ci;
+        if let Some(v) = set_ci {
+            self.ci = v;
+        }
+        let inner = self.parse_alts(Some(')'));
+        self.ci = outer;
+        if self.peek() == Some(')') {
+            self.pos += 1;
+        }
+        Some(self.parse_quantifier(Node::Group(inner)))
+    }
+
+    fn parse_class(&mut self) -> Option<Node> {
+        self.pos += 1;
+        let neg = self.peek() == Some('^');
+        if neg {
+            self.pos += 1;
+        }
+        let mut ranges = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ']' {
+                break;
+            }
+            self.pos += 1;
+            let lo = if c == '\\' {
+                self.escape_class().unwrap_or(c)
+            } else {
+                c
+            };
+            if self.peek() == Some('-') {
+                self.pos += 1;
+                if let Some(hi) = self.peek() {
+                    self.pos += 1;
+                    ranges.push((lo, hi));
+                    continue;
+                }
+            }
+            ranges.push((lo, lo));
+        }
+        if self.peek() == Some(']') {
+            self.pos += 1;
+        }
+        Some(self.parse_quantifier(Node::Class(ranges, neg, self.ci)))
+    }
+
+    fn parse_escape(&mut self) -> Option<Node> {
+        self.pos += 1;
+        let c = self.peek()?;
+        self.pos += 1;
+        let atom = match c {
+            's' => Node::Class(whitespace_class(), false, false),
+            'S' => Node::Class(whitespace_class(), true, false),
+            'd' => Node::Class(vec![('0', '9')], false, false),
+            'D' => Node::Class(vec![('0', '9')], true, false),
+            'w' => Node::Class(word_class(), false, false),
+            'W' => Node::Class(word_class(), true, false),
+            // `\C` matches any single character (RE2: any byte).
+            'C' => Node::Any,
+            // `\Q…\E` is literal text.
+            'Q' => return self.parse_quoted_text(),
+            c => Node::Char(c, self.ci),
+        };
+        Some(self.parse_quantifier(atom))
+    }
+
+    fn parse_quoted_text(&mut self) -> Option<Node> {
+        let mut quoted = Vec::new();
+        while self.pos < self.chars.len() {
+            if self.chars[self.pos] == '\\' && self.chars.get(self.pos + 1) == Some(&'E') {
+                self.pos += 2;
+                break;
+            }
+            quoted.push(Node::Char(self.chars[self.pos], self.ci));
+            self.pos += 1;
+        }
+        Some(self.parse_quantifier(Node::Group(vec![quoted])))
     }
 
     /// Consumes the body of a lookaround group whose opener was consumed.
@@ -398,79 +385,107 @@ fn eval(alts: &[Vec<Node>], text: &[char], start: usize, ci: bool) -> Vec<usize>
 
 fn apply(node: &Node, text: &[char], pos: usize, ci: bool) -> Vec<usize> {
     match node {
-        Node::Start => {
-            if pos == 0 {
-                vec![pos]
-            } else {
-                Vec::new()
-            }
-        }
-        Node::End => {
-            if pos == text.len() {
-                vec![pos]
-            } else {
-                Vec::new()
-            }
-        }
-        Node::Char(c, ci) => {
-            if let Some(t) = text.get(pos) {
-                if eq_char(*t, *c, *ci) {
-                    return vec![pos + 1];
-                }
-            }
-            Vec::new()
-        }
-        Node::Any => {
-            if pos < text.len() {
-                vec![pos + 1]
-            } else {
-                Vec::new()
-            }
-        }
-        Node::Class(ranges, neg, ci) => {
-            if let Some(t) = text.get(pos) {
-                let mut hit = ranges.iter().any(|(lo, hi)| in_range(*t, *lo, *hi, *ci));
-                if *neg {
-                    hit = !hit;
-                }
-                if hit {
-                    return vec![pos + 1];
-                }
-            }
-            Vec::new()
-        }
+        Node::Start => start_matches(pos),
+        Node::End => end_matches(text, pos),
+        Node::Char(c, ci) => char_matches(text, pos, *c, *ci),
+        Node::Any => any_matches(text, pos),
+        Node::Class(ranges, neg, ci) => class_matches(ranges, *neg, *ci, text, pos),
         Node::Group(alts) => eval(alts, text, pos, ci),
-        Node::Repeat(inner, min, max) => {
-            let limit = max.unwrap_or(usize::MAX);
-            let mut results = Vec::new();
-            let mut frontier = vec![pos];
-            let mut count = 0usize;
-            loop {
-                if count >= *min {
-                    for p in &frontier {
-                        if !results.contains(p) {
-                            results.push(*p);
-                        }
-                    }
+        Node::Repeat(inner, min, max) => apply_repeat(inner, *min, *max, text, pos, ci),
+    }
+}
+
+fn start_matches(pos: usize) -> Vec<usize> {
+    if pos == 0 {
+        vec![pos]
+    } else {
+        Vec::new()
+    }
+}
+
+fn end_matches(text: &[char], pos: usize) -> Vec<usize> {
+    if pos == text.len() {
+        vec![pos]
+    } else {
+        Vec::new()
+    }
+}
+
+fn char_matches(text: &[char], pos: usize, expected: char, ci: bool) -> Vec<usize> {
+    match text.get(pos) {
+        Some(actual) if eq_char(*actual, expected, ci) => vec![pos + 1],
+        _ => Vec::new(),
+    }
+}
+
+fn any_matches(text: &[char], pos: usize) -> Vec<usize> {
+    if pos < text.len() {
+        vec![pos + 1]
+    } else {
+        Vec::new()
+    }
+}
+
+fn class_matches(
+    ranges: &[(char, char)],
+    neg: bool,
+    ci: bool,
+    text: &[char],
+    pos: usize,
+) -> Vec<usize> {
+    let Some(actual) = text.get(pos) else {
+        return Vec::new();
+    };
+    let hit = ranges
+        .iter()
+        .any(|(lo, hi)| in_range(*actual, *lo, *hi, ci));
+    if hit != neg {
+        vec![pos + 1]
+    } else {
+        Vec::new()
+    }
+}
+
+fn apply_repeat(
+    inner: &Node,
+    min: usize,
+    max: Option<usize>,
+    text: &[char],
+    pos: usize,
+    ci: bool,
+) -> Vec<usize> {
+    let limit = max.unwrap_or(usize::MAX);
+    let mut results = Vec::new();
+    let mut frontier = vec![pos];
+    let mut count = 0usize;
+    loop {
+        if count >= min {
+            push_unique(&mut results, &frontier);
+        }
+        if count >= limit {
+            break;
+        }
+        let mut next = Vec::new();
+        for &p in &frontier {
+            for e in apply(inner, text, p, ci) {
+                if e != p && !next.contains(&e) {
+                    next.push(e);
                 }
-                if count >= limit {
-                    break;
-                }
-                let mut next = Vec::new();
-                for &p in &frontier {
-                    for e in apply(inner, text, p, ci) {
-                        if e != p && !next.contains(&e) {
-                            next.push(e);
-                        }
-                    }
-                }
-                if next.is_empty() {
-                    break;
-                }
-                frontier = next;
-                count += 1;
             }
-            results
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+        count += 1;
+    }
+    results
+}
+
+fn push_unique(results: &mut Vec<usize>, values: &[usize]) {
+    for p in values {
+        if !results.contains(p) {
+            results.push(*p);
         }
     }
 }
@@ -500,40 +515,5 @@ fn eq_char(a: char, b: char, ci: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::is_match;
-
-    #[test]
-    fn basic_patterns() {
-        assert!(is_match(
-            "the colour of the sky",
-            "colou?r of the (sky|sea)"
-        ));
-        assert!(is_match("the color of the sea", "colou?r of the (sky|sea)"));
-        assert!(!is_match(
-            "the color of the land",
-            "colou?r of the (sky|sea)"
-        ));
-        assert!(is_match(
-            "error reading file",
-            "error (reading|writing) file"
-        ));
-        assert!(is_match("fn main()", r"fn (?:main)"));
-        assert!(is_match("int fn   main", r"fn\s+main"));
-        assert!(is_match("row42x", "[0-9]+"));
-        assert!(!is_match("rowXY", "[0-9]+"));
-        assert!(is_match("über alles", "(?i)ÜBER ALLES"));
-        assert!(is_match("我们的数据模型设计", "数据模型?"));
-        assert!(is_match("这段语料很好", "语料{1}"));
-        assert!(is_match("abc", "^a"));
-        assert!(!is_match("zabc", "^a"));
-        assert!(is_match("abc", "c$"));
-        assert!(!is_match("abcz", "c$"));
-        // Scoped inline flags, quoted text and `\C`.
-        assert!(is_match("The Nobel Prize", "(?i:THE NOBEL) Prize"));
-        assert!(!is_match("the nobel prize", "(?-i:THE NOBEL) Prize"));
-        assert!(is_match("fn main() { return 0; }", r"\Qmain()\E"));
-        assert!(is_match("fn main() { return 0; }", r"ma\Cn"));
-        assert!(!is_match("maXXn", r"ma\Cn"));
-    }
-}
+#[path = "regex_tests_ut.rs"]
+mod tests;

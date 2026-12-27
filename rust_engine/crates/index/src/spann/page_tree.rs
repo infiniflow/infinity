@@ -175,6 +175,101 @@ impl Page {
 }
 
 /// A tree whose pages live in a chunk and are loaded on demand.
+pub(super) fn slack_map(ids: &[u64], slacks: &[f32]) -> std::collections::HashMap<u64, f32> {
+    ids.iter().copied().zip(slacks.iter().copied()).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_page_groups<'a>(
+    ids: &[u64],
+    refs: &[&'a [f32]],
+    dim: usize,
+    groups_wanted: usize,
+    kmeans_iterations: usize,
+    seed: u64,
+    pin: &[f32],
+) -> Vec<Vec<(u64, &'a [f32])>> {
+    if groups_wanted == 2 {
+        // A two-way cut has to be balanced, or one child lands under
+        // `min_partition_size` and the merge pass folds it straight back.
+        let split = balanced_kmeans_2_pinned(refs, dim, kmeans_iterations, seed, Some(pin));
+        let mut groups: Vec<Vec<(u64, &[f32])>> = vec![Vec::new(), Vec::new()];
+        for (i, second) in split.second.iter().enumerate() {
+            groups[usize::from(*second)].push((ids[i], refs[i]));
+        }
+        return groups;
+    }
+    let (_, assign) = kmeans_k(refs, dim, groups_wanted, kmeans_iterations, seed, Some(pin));
+    let mut groups: Vec<Vec<(u64, &[f32])>> = vec![Vec::new(); groups_wanted];
+    for (i, slot) in assign.iter().enumerate() {
+        groups[*slot as usize].push((ids[i], refs[i]));
+    }
+    groups
+}
+
+pub(super) fn max_slack_of(
+    group: &[(u64, &[f32])],
+    slack_of: &std::collections::HashMap<u64, f32>,
+) -> f32 {
+    group
+        .iter()
+        .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
+        .fold(0.0f32, f32::max)
+}
+
+pub(super) fn slack_and_refs<'a>(
+    ids: &[u64],
+    slacks: &[f32],
+    vectors: &'a [Vec<f32>],
+) -> (std::collections::HashMap<u64, f32>, Vec<&'a [f32]>) {
+    (
+        slack_map(ids, slacks),
+        vectors.iter().map(|v| v.as_slice()).collect(),
+    )
+}
+
+pub(super) fn plan_candidate_assignment<K: Copy, T>(
+    vectors: &[Vec<f32>],
+    candidates: &[(K, T, usize)],
+    mut distance: impl FnMut(&[f32], K) -> Option<f32>,
+) -> Option<Vec<usize>> {
+    let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
+    let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
+    for vector in vectors {
+        let mut choice = usize::MAX;
+        let mut best = f32::INFINITY;
+        for (slot, (at, _, _)) in candidates.iter().enumerate() {
+            if room[slot] == 0 {
+                continue;
+            }
+            let Some(d) = distance(vector, *at) else {
+                continue;
+            };
+            if d < best {
+                best = d;
+                choice = slot;
+            }
+        }
+        if choice == usize::MAX {
+            return None;
+        }
+        room[choice] -= 1;
+        plan.push(choice);
+    }
+    Some(plan)
+}
+
+pub(super) fn split_plan(opts: &crate::spann::Options, len: usize, key: u64) -> (usize, u64) {
+    let target = opts.max_partition_size;
+    let groups_wanted = if len <= 2 * target {
+        2
+    } else {
+        len.div_ceil((target / 2).max(1)).clamp(2, FANOUT)
+    };
+    let seed = opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (groups_wanted, seed)
+}
+
 pub struct PageTree<'a> {
     dim: usize,
     opts: Options,
@@ -297,56 +392,22 @@ impl<'a> PageTree<'a> {
     /// [`PageTreeError::Full`] means the dirty budget is spent and the row was
     /// **not** inserted; the caller keeps it for the next checkpoint.
     pub fn insert(&mut self, row_id: u64, vector: &[f32]) -> Result<(), PageTreeError> {
-        if vector.len() != self.dim {
-            return Err(PageTreeError::Spann(SpannError::DimensionMismatch {
-                expected: self.dim,
-                actual: vector.len(),
-            }));
-        }
+        self.check_insert_dimension(vector)?;
         let prepared = if self.opts.metric == crate::vector::Metric::Cos {
             crate::vector::cosine_unit(vector)
         } else {
             std::borrow::Cow::Borrowed(vector)
         };
         let vector = prepared.as_ref();
-        // Checked **before** the page is touched, and with one member's worth of
-        // slack: the caller puts a refused row back in the tail, so a row this
-        // method accepted must not also be refused later in the same call.
-        if self.dirty_bytes + self.per_member + 128 > self.max_dirty {
-            return Err(PageTreeError::Full);
-        }
+        self.check_dirty_capacity()?;
         let leaf = self.leaf_for(vector)?;
-        let (rot_centroid, centroid) = {
-            let page = self
-                .pages
-                .get(&leaf)
-                .ok_or_else(|| PageTreeError::Corrupt(format!("leaf {leaf} vanished")))?;
-            (page.rot_centroid(&self.rot).to_vec(), page.centroid.clone())
-        };
+        let (rot_centroid, centroid) = self.leaf_centroids(leaf)?;
         let code = quantize::encode(&self.rot, &rot_centroid, vector);
         let radius = l2_sq(vector, &centroid).sqrt();
-        let (previous_radius, grew) = {
-            let page = self
-                .pages
-                .get_mut(&leaf)
-                .ok_or_else(|| PageTreeError::Corrupt(format!("leaf {leaf} vanished")))?;
-            let previous = page.radius;
-            let grew = radius > previous;
-            if grew {
-                page.radius = radius;
-            }
-            page.members.push(Member { id: row_id, code });
-            page.recount(self.per_member);
-            (previous, grew)
-        };
+        let (previous_radius, grew) = self.append_inserted_member(leaf, row_id, code, radius)?;
         self.touch(leaf);
         if let Err(error) = self.mark_dirty(leaf) {
-            // The row was appended before the accounting; take it back, or the
-            // caller would re-insert a row that is already in the tree.
-            if let Some(page) = self.pages.get_mut(&leaf) {
-                page.members.pop();
-                page.recount(self.per_member);
-            }
+            self.rollback_inserted_member(leaf, None);
             return Err(error);
         }
         if grew {
@@ -356,11 +417,7 @@ impl<'a> PageTree<'a> {
             if let Err(error) = self.widen_upwards(leaf) {
                 // Refused rather than published unreachable: the caller hands
                 // the row back to the tail, which answers until a later dump.
-                if let Some(page) = self.pages.get_mut(&leaf) {
-                    page.members.pop();
-                    page.radius = previous_radius;
-                    page.recount(self.per_member);
-                }
+                self.rollback_inserted_member(leaf, Some(previous_radius));
                 return Err(error);
             }
         }
@@ -370,7 +427,68 @@ impl<'a> PageTree<'a> {
         Ok(())
     }
 
-    /// Drains up to `budget` queued splits/merges. Called at a batch boundary,
+    fn check_insert_dimension(&self, vector: &[f32]) -> Result<(), PageTreeError> {
+        if vector.len() == self.dim {
+            return Ok(());
+        }
+        Err(PageTreeError::Spann(SpannError::DimensionMismatch {
+            expected: self.dim,
+            actual: vector.len(),
+        }))
+    }
+
+    fn check_dirty_capacity(&self) -> Result<(), PageTreeError> {
+        // Checked **before** the page is touched, and with one member's worth of
+        // slack: the caller puts a refused row back in the tail, so a row this
+        // method accepted must not also be refused later in the same call.
+        if self.dirty_bytes + self.per_member + 128 > self.max_dirty {
+            return Err(PageTreeError::Full);
+        }
+        Ok(())
+    }
+
+    fn leaf_centroids(&self, leaf: u64) -> Result<(Vec<f32>, Vec<f32>), PageTreeError> {
+        let page = self
+            .pages
+            .get(&leaf)
+            .ok_or_else(|| PageTreeError::Corrupt(format!("leaf {leaf} vanished")))?;
+        Ok((page.rot_centroid(&self.rot).to_vec(), page.centroid.clone()))
+    }
+
+    fn append_inserted_member(
+        &mut self,
+        leaf: u64,
+        row_id: u64,
+        code: quantize::Code,
+        radius: f32,
+    ) -> Result<(f32, bool), PageTreeError> {
+        let page = self
+            .pages
+            .get_mut(&leaf)
+            .ok_or_else(|| PageTreeError::Corrupt(format!("leaf {leaf} vanished")))?;
+        let previous = page.radius;
+        let grew = radius > previous;
+        if grew {
+            page.radius = radius;
+        }
+        page.members.push(Member { id: row_id, code });
+        page.recount(self.per_member);
+        Ok((previous, grew))
+    }
+
+    fn rollback_inserted_member(&mut self, leaf: u64, previous_radius: Option<f32>) {
+        // The row was appended before the accounting; take it back, or the
+        // caller would re-insert a row that is already in the tree.
+        if let Some(page) = self.pages.get_mut(&leaf) {
+            page.members.pop();
+            if let Some(previous) = previous_radius {
+                page.radius = previous;
+            }
+            page.recount(self.per_member);
+        }
+    }
+
+    /// Drains up to `budget` queued splits/merges.    /// Drains up to `budget` queued splits/merges. Called at a batch boundary,
     /// never per row.
     pub fn run_fixups(
         &mut self,
@@ -613,9 +731,10 @@ impl<'a> PageTree<'a> {
     }
 
     fn queue_fixup(&mut self, key: u64) {
-        if self.queued.insert(key) {
-            self.fixups.push(key);
+        if !self.queued.insert(key) {
+            return;
         }
+        self.fixups.push(key);
     }
 
     // --------------------------------------------------------------- fixups
@@ -802,25 +921,25 @@ impl<'a> PageTree<'a> {
         }
     }
 
+    fn splittable_rows(
+        &mut self,
+        key: u64,
+        source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
+    ) -> Result<Option<LeafRows>, PageTreeError> {
+        let rows = self.gather_rows(key, source)?;
+        Ok((rows.0.len() >= 2).then_some(rows))
+    }
+
     fn split(
         &mut self,
         key: u64,
         source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
     ) -> Result<(), PageTreeError> {
-        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
-        if vectors.len() < 2 {
+        let Some((vectors, ids, slacks)) = self.splittable_rows(key, source)? else {
             return Ok(());
-        }
-        let slack_of: std::collections::HashMap<u64, f32> =
-            ids.iter().copied().zip(slacks.iter().copied()).collect();
-        let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
-        let target = self.opts.max_partition_size;
-        let groups_wanted = if vectors.len() <= 2 * target {
-            2
-        } else {
-            vectors.len().div_ceil((target / 2).max(1)).clamp(2, FANOUT)
         };
-        let seed = self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
+        let (groups_wanted, seed) = split_plan(&self.opts, vectors.len(), key);
         // The page keeps its centroid and becomes an interior node (I1), so one
         // child keeps that region: pin it (`pinLeftCentroid`) instead of letting
         // k-means++ reseed both sides.
@@ -829,36 +948,15 @@ impl<'a> PageTree<'a> {
             .get(&key)
             .map(|page| page.centroid.clone())
             .unwrap_or_default();
-        let groups: Vec<Vec<(u64, &[f32])>> = if groups_wanted == 2 {
-            // A two-way cut has to be balanced, or one child lands under
-            // `min_partition_size` and the merge pass folds it straight back.
-            let split = balanced_kmeans_2_pinned(
-                &refs,
-                self.dim,
-                self.opts.kmeans_iterations,
-                seed,
-                Some(&pin),
-            );
-            let mut groups: Vec<Vec<(u64, &[f32])>> = vec![Vec::new(), Vec::new()];
-            for (i, second) in split.second.iter().enumerate() {
-                groups[usize::from(*second)].push((ids[i], refs[i]));
-            }
-            groups
-        } else {
-            let (_, assign) = kmeans_k(
-                &refs,
-                self.dim,
-                groups_wanted,
-                self.opts.kmeans_iterations,
-                seed,
-                Some(&pin),
-            );
-            let mut groups: Vec<Vec<(u64, &[f32])>> = vec![Vec::new(); groups_wanted];
-            for (i, slot) in assign.iter().enumerate() {
-                groups[*slot as usize].push((ids[i], refs[i]));
-            }
-            groups
-        };
+        let groups = split_page_groups(
+            &ids,
+            &refs,
+            self.dim,
+            groups_wanted,
+            self.opts.kmeans_iterations,
+            seed,
+            &pin,
+        );
         if groups.iter().filter(|group| !group.is_empty()).count() < 2 {
             return Ok(());
         }
@@ -871,19 +969,31 @@ impl<'a> PageTree<'a> {
             page.children.clear();
             page.level = 2;
         }
+        let created = self.create_split_children(key, &groups, &slack_of);
+        self.finish_split(key, &created)?;
+        Ok(())
+    }
+
+    fn create_split_children(
+        &mut self,
+        key: u64,
+        groups: &[Vec<(u64, &[f32])>],
+        slack_of: &std::collections::HashMap<u64, f32>,
+    ) -> Vec<u64> {
         let mut created = Vec::new();
         for group in groups.iter().filter(|group| !group.is_empty()) {
             let child = self.alloc_key();
-            let slack = group
-                .iter()
-                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
-                .fold(0.0f32, f32::max);
+            let slack = max_slack_of(group, slack_of);
             let page = self.make_leaf(group, slack);
             self.resident += page.bytes;
             self.pages.insert(child, page);
             self.parents.insert(child, key);
             created.push(child);
         }
+        created
+    }
+
+    fn finish_split(&mut self, key: u64, created: &[u64]) -> Result<(), PageTreeError> {
         // An interior node's radius bounds its **children's spheres**, which is
         // not the member radius it held as a leaf: a child's own sphere can
         // stick out of the region its members covered (`|c − p| + c.radius`).
@@ -895,19 +1005,19 @@ impl<'a> PageTree<'a> {
             .map(|page| page.centroid.clone())
             .unwrap_or_default();
         let mut reach = self.pages.get(&key).map(|page| page.radius).unwrap_or(0.0);
-        for child in &created {
+        for child in created {
             if let Some(page) = self.pages.get(child) {
                 reach = reach.max(l2_sq(&centroid, &page.centroid).sqrt() + page.radius);
             }
         }
         if let Some(page) = self.pages.get_mut(&key) {
             page.radius = reach;
-            page.children = created.clone();
+            page.children = created.to_vec();
             page.recount(self.per_member);
         }
         self.mark_dirty(key)?;
         for child in created {
-            self.mark_dirty(child)?;
+            self.mark_dirty(*child)?;
         }
         self.widen_upwards(key)?;
         self.splits += 1;
@@ -915,7 +1025,7 @@ impl<'a> PageTree<'a> {
         Ok(())
     }
 
-    /// Splits at the depth cap: the second half becomes a sibling under the
+    /// Splits at the depth cap: the second half becomes a sibling under the    /// Splits at the depth cap: the second half becomes a sibling under the
     /// parent, so no level gets deeper and the size limit keeps applying.
     fn split_sideways(
         &mut self,
@@ -932,13 +1042,11 @@ impl<'a> PageTree<'a> {
         if parent_children.len() >= FANOUT {
             return Ok(());
         }
-        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
-        if vectors.len() < 2 {
+        let Some(rows) = self.splittable_rows(key, source)? else {
             return Ok(());
-        }
-        let slack_of: std::collections::HashMap<u64, f32> =
-            ids.iter().copied().zip(slacks.iter().copied()).collect();
-        let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
+        };
+        let (vectors, ids, slacks) = rows;
+        let (slack_of, refs) = slack_and_refs(&ids, &slacks, &vectors);
         // The page keeps its key and moves to one half, so that half stays in its
         // region: pin the current centroid and find only the sibling's.
         let pin = self
@@ -962,13 +1070,8 @@ impl<'a> PageTree<'a> {
             return Ok(());
         }
         let sibling_key = self.alloc_key();
-        let slack = |half: &[(u64, &[f32])]| {
-            half.iter()
-                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
-                .fold(0.0f32, f32::max)
-        };
-        let kept = self.make_leaf(&halves[0], slack(&halves[0]));
-        let sibling = self.make_leaf(&halves[1], slack(&halves[1]));
+        let kept = self.make_leaf(&halves[0], max_slack_of(&halves[0], &slack_of));
+        let sibling = self.make_leaf(&halves[1], max_slack_of(&halves[1], &slack_of));
         self.pages.insert(key, kept);
         self.pages.insert(sibling_key, sibling);
         self.parents.insert(sibling_key, parent);
@@ -1020,40 +1123,10 @@ impl<'a> PageTree<'a> {
             Some(page) => page.children.clone(),
             None => return Ok(()),
         };
-        let mut candidates: Vec<(u64, f32, usize)> = Vec::new();
-        for child in siblings {
-            if child == key {
-                continue;
-            }
-            let (is_leaf, child_len, d) = match self.load(child) {
-                Some(page) => (
-                    page.is_leaf(),
-                    page.len(),
-                    l2_sq(&src_centroid, &page.centroid).sqrt(),
-                ),
-                None => continue,
-            };
-            if !is_leaf {
-                continue;
-            }
-            let room = self.opts.max_partition_size.saturating_sub(child_len);
-            if room == 0 {
-                continue;
-            }
-            candidates.push((child, d, room));
-        }
-        if candidates.is_empty() || candidates.iter().map(|c| c.2).sum::<usize>() < len {
+        let Some(candidates) = self.merge_candidates(key, siblings, &src_centroid, src_radius, len)
+        else {
             return Ok(());
-        }
-        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let nearest_radius = self
-            .pages
-            .get(&candidates[0].0)
-            .map(|page| page.radius)
-            .unwrap_or(0.0);
-        if candidates[0].1 > src_radius + nearest_radius {
-            return Ok(());
-        }
+        };
 
         let (vectors, ids, slacks) = self.gather_rows(key, source)?;
         if vectors.len() != len {
@@ -1073,31 +1146,69 @@ impl<'a> PageTree<'a> {
         // the row's second copy ranked outside the cut). Refusing here instead
         // leaves the tree untouched.
         self.mark_dirty(parent)?;
-        let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
-        let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
-        for vector in &vectors {
-            let mut choice = usize::MAX;
-            let mut best = f32::INFINITY;
-            for (slot, (at, _, _)) in candidates.iter().enumerate() {
-                if room[slot] == 0 {
-                    continue;
-                }
-                let d = match self.pages.get(at) {
-                    Some(page) => l2_sq(vector, &page.centroid),
-                    None => continue,
-                };
-                if d < best {
-                    best = d;
-                    choice = slot;
-                }
-            }
-            if choice == usize::MAX {
-                return Ok(());
-            }
-            room[choice] -= 1;
-            plan.push(choice);
+        let Some(plan) = plan_candidate_assignment(&vectors, &candidates, |vector, at| {
+            self.pages
+                .get(&at)
+                .map(|page| l2_sq(vector, &page.centroid))
+        }) else {
+            return Ok(());
+        };
+        let targets = self.apply_merge_assignment(&plan, &candidates, &vectors, &ids, &slacks)?;
+        // A target leaf grew, so the bound its ancestors prune on has to grow
+        // with it (`widen_upwards`).
+        for at in targets {
+            self.widen_upwards(at)?;
         }
+        self.retire_merged_leaf(key, parent)?;
+        Ok(())
+    }
 
+    fn merge_candidates(
+        &mut self,
+        key: u64,
+        siblings: Vec<u64>,
+        src_centroid: &[f32],
+        src_radius: f32,
+        len: usize,
+    ) -> Option<Vec<(u64, f32, usize)>> {
+        let max_partition_size = self.opts.max_partition_size;
+        let mut candidates: Vec<(u64, f32, usize)> = Vec::new();
+        for child in siblings {
+            if child == key {
+                continue;
+            }
+            let Some(page) = self.load(child) else {
+                continue;
+            };
+            if !page.is_leaf() {
+                continue;
+            }
+            let room = max_partition_size.saturating_sub(page.len());
+            if room == 0 {
+                continue;
+            }
+            candidates.push((child, l2_sq(src_centroid, &page.centroid).sqrt(), room));
+        }
+        if candidates.is_empty() || candidates.iter().map(|c| c.2).sum::<usize>() < len {
+            return None;
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let nearest_radius = self
+            .pages
+            .get(&candidates[0].0)
+            .map(|page| page.radius)
+            .unwrap_or(0.0);
+        (candidates[0].1 <= src_radius + nearest_radius).then_some(candidates)
+    }
+
+    fn apply_merge_assignment(
+        &mut self,
+        plan: &[usize],
+        candidates: &[(u64, f32, usize)],
+        vectors: &[Vec<f32>],
+        ids: &[u64],
+        slacks: &[f32],
+    ) -> Result<Vec<u64>, PageTreeError> {
         let mut targets: Vec<u64> = Vec::new();
         for (i, slot) in plan.iter().enumerate() {
             let at = candidates[*slot].0;
@@ -1119,11 +1230,10 @@ impl<'a> PageTree<'a> {
             }
             self.mark_dirty(at)?;
         }
-        // A target leaf grew, so the bound its ancestors prune on has to grow
-        // with it (`widen_upwards`).
-        for at in targets {
-            self.widen_upwards(at)?;
-        }
+        Ok(targets)
+    }
+
+    fn retire_merged_leaf(&mut self, key: u64, parent: u64) -> Result<(), PageTreeError> {
         // The emptied leaf leaves the parent's child list. Its own page is not
         // written (a chunk cannot delete one); the reader resolves the new set.
         if let Some(page) = self.pages.get_mut(&parent) {
@@ -1196,407 +1306,5 @@ impl<'a> PageTree<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MemPages {
-        pages: HashMap<u64, PageMeta>,
-        slots: HashMap<u64, Vec<Member>>,
-    }
-
-    impl PageSource for MemPages {
-        fn page(&self, key: u64) -> Option<PageMeta> {
-            self.pages.get(&key).cloned()
-        }
-
-        fn slots(&self, key: u64) -> Option<Vec<Member>> {
-            self.slots.get(&key).cloned()
-        }
-    }
-
-    const DIM: usize = 8;
-
-    /// A root over `leaves` published leaves of `per_leaf` rows each, every
-    /// leaf's centroid on its own axis so a vector routes to one of them.
-    fn published_tree(leaves: u64, per_leaf: usize) -> MemPages {
-        capped_tree(leaves, per_leaf, 2)
-    }
-
-    /// [`published_tree`] with the root at `root_level` - the cap a sideways
-    /// split needs (`MAX_DEPTH`).
-    ///
-    /// The centroids are far apart on purpose (`100` on its own axis): the rows
-    /// a test appends can then cluster **around** one leaf without a rival
-    /// centroid becoming the nearer one.
-    fn capped_tree(leaves: u64, per_leaf: usize, root_level: u32) -> MemPages {
-        let opts = Options::default();
-        let rot = Rotation::new(DIM, opts.seed);
-        let mut pages = HashMap::new();
-        let mut slots = HashMap::new();
-        let mut children = Vec::new();
-        for leaf in 0..leaves {
-            let key = leaf + 1;
-            children.push(key);
-            let centroid: Vec<f32> = (0..DIM)
-                .map(|d| if d as u64 == leaf { 100.0 } else { 0.0 })
-                .collect();
-            let rot_centroid = rot.apply(&centroid);
-            let members: Vec<Member> = (0..per_leaf)
-                .map(|i| Member {
-                    id: leaf * per_leaf as u64 + i as u64,
-                    code: quantize::encode(&rot, &rot_centroid, &centroid),
-                })
-                .collect();
-            pages.insert(
-                key,
-                PageMeta {
-                    key,
-                    level: 1,
-                    centroid,
-                    radius: 1.0,
-                    children: Vec::new(),
-                    count: per_leaf,
-                },
-            );
-            slots.insert(key, members);
-        }
-        pages.insert(
-            0,
-            PageMeta {
-                key: 0,
-                level: root_level,
-                centroid: vec![0.0; DIM],
-                radius: 1.0,
-                children,
-                count: 0,
-            },
-        );
-        MemPages { pages, slots }
-    }
-
-    /// The budgets are not advice: the clean cache evicts pages it cannot hold,
-    /// and the dirty side refuses rows once its bytes are spent. This is what
-    /// keeps a checkpoint's heap a function of the batch, not of the segment.
-    #[test]
-    fn the_budgets_bound_the_cache_and_the_delta() {
-        let opts = Options {
-            max_partition_size: 16,
-            min_partition_size: 4,
-            ..Options::default()
-        };
-        let src = published_tree(64, 8);
-        let rot = Rotation::new(DIM, opts.seed);
-        let (budget, max_dirty) = (512usize, 4 * 1024usize);
-        let mut tree = PageTree::new(DIM, opts, rot, &src, 0, 1000, budget, max_dirty).unwrap();
-
-        let mut full_at = None;
-        for i in 0..5_000u64 {
-            // One row into every leaf in turn: the descent has to visit (and
-            // therefore cache) all 64 pages, which a 512 B budget cannot hold.
-            let leaf = i % 64;
-            let vector = src.pages.get(&(leaf + 1)).unwrap().centroid.clone();
-            match tree.insert(1_000_000 + i, &vector) {
-                Ok(()) => {}
-                Err(PageTreeError::Full) => {
-                    full_at = Some(i);
-                    break;
-                }
-                Err(other) => panic!("unexpected {other:?}"),
-            }
-        }
-
-        assert!(tree.evictions() > 0, "a 512 B clean budget has to evict");
-        assert!(
-            tree.resident_bytes() <= budget + max_dirty,
-            "cache holds {} B, budget {} + dirty {}",
-            tree.resident_bytes(),
-            budget,
-            max_dirty
-        );
-        let full_at = full_at.expect("a 4 KiB dirty budget has to refuse rows");
-        assert!(full_at > 0, "the tree took some rows before it filled up");
-        // What was taken is still publishable: the refusal is a boundary, not a
-        // failure of the rows already inside.
-        assert!(tree.is_dirty());
-        assert!(
-            tree.to_spann_delta().is_some(),
-            "the accepted rows are a delta"
-        );
-    }
-
-    /// A page is written with a radius that reaches **everything it names**.
-    ///
-    /// The reader prunes a subtree on `|q − centroid| − radius`
-    /// (`search::radius_lower`), so a leaf whose sphere is tighter than its own
-    /// members hides them from a tight `k` and shows them at a loose one - the
-    /// soak lane answered `SPANN self-query 2791` without a row that sat in
-    /// `leaf 247` at `radius = 0.6232`, `|q − centroid| = 1.3692`. The rows here
-    /// land on one leaf, deliberately further from its centroid than the
-    /// fixture's published radius, and a fixup pass with **no source at all**
-    /// settles them - the dequantized path, which has to widen for the error it
-    /// cannot see.
-    #[test]
-    fn a_delta_page_bounds_every_row_it_names() {
-        let opts = Options {
-            max_partition_size: 64,
-            min_partition_size: 2,
-            ..Options::default()
-        };
-        let src = published_tree(2, 4);
-        let rot = Rotation::new(DIM, opts.seed);
-        let mut tree =
-            PageTree::new(DIM, opts, rot, &src, 0, 1000, 1 << 20, 1 << 20).expect("fixture opens");
-        let mut appended: Vec<(u64, Vec<f32>)> = Vec::new();
-        for i in 0..6u64 {
-            // Leaf 1's centroid is `[100, 0, …]`, so these sit 3–8 away from it
-            // while the fixture publishes `radius = 1.0`.
-            let mut vector = vec![0.0f32; DIM];
-            vector[0] = 103.0 + i as f32;
-            let id = 1_000 + i;
-            tree.insert(id, &vector).expect("the row is taken");
-            appended.push((id, vector));
-        }
-        tree.run_fixups(None, 8);
-        let delta = tree
-            .to_spann_delta()
-            .expect("the appended rows are a delta");
-        let all = delta.partitions();
-        for part in all {
-            if part.level <= 1 {
-                let reach = part
-                    .members
-                    .iter()
-                    .fold(0.0f32, |reach, member| reach.max(member.code.norm));
-                assert!(
-                    part.radius + 1e-4 >= reach,
-                    "leaf {} claims radius {}, its codes reach {reach}",
-                    part.key,
-                    part.radius
-                );
-            }
-            for (id, vector) in &appended {
-                if part.members.iter().any(|member| member.id == *id) {
-                    let distance = l2_sq(vector, &part.centroid).sqrt();
-                    assert!(
-                        part.radius + 1e-4 >= distance,
-                        "leaf {} claims radius {} but holds row {id} at {distance}",
-                        part.key,
-                        part.radius
-                    );
-                }
-            }
-            if part.level > 1 {
-                for child in &part.children {
-                    let Some(child) = all.iter().find(|part| part.key == *child) else {
-                        continue;
-                    };
-                    let bound = l2_sq(&part.centroid, &child.centroid).sqrt() + child.radius;
-                    assert!(
-                        part.radius + 1e-4 >= bound,
-                        "branch {} claims radius {} but child {} reaches {bound}",
-                        part.key,
-                        part.radius,
-                        child.key
-                    );
-                }
-            }
-        }
-    }
-
-    /// At the height cap a split cannot add a level: the second half becomes a
-    /// **sibling** under the same parent, so `MAX_DEPTH` bounds the descent and
-    /// the size limit keeps applying. (`IncIndex`'s version of this is
-    /// `a_leaf_at_the_depth_cap_splits_sideways`; the page-backed writer has its
-    /// own parent map, so it is a separate path.)
-    #[test]
-    fn a_split_at_the_height_cap_moves_the_second_half_sideways() {
-        let opts = Options {
-            max_partition_size: 16,
-            min_partition_size: 4,
-            kmeans_iterations: 8,
-            ..Options::default()
-        };
-        let src = capped_tree(4, 8, MAX_DEPTH);
-        let rot = Rotation::new(DIM, opts.seed);
-        let mut tree = PageTree::new(DIM, opts.clone(), rot, &src, 0, 1000, 1 << 20, 1 << 20)
-            .expect("the fixture opens");
-        assert_eq!(tree.height(), MAX_DEPTH, "the fixture sits at the cap");
-
-        // Twelve rows in two tight groups around leaf 1's centroid: 8 + 12 is
-        // past `max_partition_size`, and the two groups give the split a real
-        // cut to make.
-        let mut appended = Vec::new();
-        for i in 0..12u64 {
-            let offset = if i % 2 == 0 { -6.0 } else { 6.0 };
-            let mut vector = vec![0.0f32; DIM];
-            vector[0] = 100.0 + offset;
-            vector[1] = (i as f32) * 0.5;
-            let id = 1_000 + i;
-            tree.insert(id, &vector).expect("the row is taken");
-            appended.push(id);
-        }
-        tree.run_fixups(None, usize::MAX);
-
-        assert_eq!(tree.height(), MAX_DEPTH, "a sideways split adds no level");
-        let dirty = tree.dirty_keys();
-        assert_eq!(
-            dirty.len(),
-            3,
-            "the leaf, its sibling and the parent are the write: {dirty:?}"
-        );
-        // The parent gained exactly one child, and the two leaves it now holds
-        // spread the 20 rows instead of one leaf keeping all of them.
-        let root_children = src.pages.get(&0).unwrap().children.len();
-        let delta = tree.to_spann_delta().expect("the moved pages are a delta");
-        assert_eq!(
-            delta.partitions().len(),
-            3,
-            "one partition per dirty page, the parent included"
-        );
-        let leaves: Vec<&Partition> = delta.partitions().iter().filter(|p| p.is_leaf()).collect();
-        assert_eq!(leaves.len(), 2, "the split leaf and its sibling");
-        assert!(
-            leaves
-                .iter()
-                .all(|p| p.members.len() <= opts.max_partition_size),
-            "both halves stay under the size limit: {:?}",
-            leaves.iter().map(|p| p.members.len()).collect::<Vec<_>>()
-        );
-        let mut ids: Vec<u64> = leaves
-            .iter()
-            .flat_map(|p| p.members.iter().map(|m| m.id))
-            .collect();
-        ids.sort_unstable();
-        let mut want: Vec<u64> = (0..8).chain(appended.iter().copied()).collect();
-        want.sort_unstable();
-        assert_eq!(ids, want, "every row of the leaf, once");
-        assert_eq!(
-            root_children + 1,
-            delta
-                .partitions()
-                .iter()
-                .find(|p| !p.is_leaf())
-                .map(|p| p.children.len())
-                .expect("the parent is in the delta"),
-            "the parent lists the old children plus the sibling"
-        );
-    }
-
-    /// A parent already at `FANOUT` has no room for a sibling, so the sideways
-    /// split is refused and the leaf keeps its rows: the alternative - growing a
-    /// level - is what `MAX_DEPTH` exists to prevent.
-    #[test]
-    fn a_full_parent_refuses_the_sideways_split_and_keeps_the_rows() {
-        let opts = Options {
-            max_partition_size: 16,
-            min_partition_size: 4,
-            ..Options::default()
-        };
-        let src = capped_tree(FANOUT as u64, 8, MAX_DEPTH);
-        let rot = Rotation::new(DIM, opts.seed);
-        let mut tree = PageTree::new(DIM, opts.clone(), rot, &src, 0, 1000, 1 << 20, 1 << 20)
-            .expect("the fixture opens");
-
-        let mut appended = Vec::new();
-        for i in 0..12u64 {
-            let mut vector = vec![0.0f32; DIM];
-            vector[0] = 100.0 + if i % 2 == 0 { -6.0 } else { 6.0 };
-            vector[1] = (i as f32) * 0.5;
-            tree.insert(5_000 + i, &vector).expect("the row is taken");
-            appended.push(5_000 + i);
-        }
-        tree.run_fixups(None, usize::MAX);
-
-        assert_eq!(tree.height(), MAX_DEPTH, "no level was added");
-        let delta = tree.to_spann_delta().expect("the leaf is still a delta");
-        let mut ids: Vec<u64> = delta
-            .partitions()
-            .iter()
-            .filter(|p| p.is_leaf())
-            .flat_map(|p| p.members.iter().map(|m| m.id))
-            .collect();
-        ids.sort_unstable();
-        let mut want: Vec<u64> = (0..8).chain(appended.iter().copied()).collect();
-        want.sort_unstable();
-        assert_eq!(ids, want, "every row stayed, none was dropped");
-    }
-
-    /// A deep tree whose root `level` is stale (delta splits wrote leaves as
-    /// `level=2` without updating ancestors): the max-depth decision must use
-    /// the real parent-chain depth, so the split is sideways rather than
-    /// adding a level beyond `MAX_DEPTH`.
-    #[test]
-    fn a_stale_root_level_cannot_hide_the_real_depth_cap() {
-        let opts = Options {
-            max_partition_size: 16,
-            min_partition_size: 4,
-            ..Options::default()
-        };
-        let rot = Rotation::new(DIM, opts.seed);
-        let mut pages = HashMap::new();
-        let mut slots = HashMap::new();
-        let leaf_key = (MAX_DEPTH - 1) as u64; // depth 8 from root 0
-        for key in 0..leaf_key {
-            let children = vec![key + 1];
-            pages.insert(
-                key,
-                PageMeta {
-                    key,
-                    // Deliberately stale: looks like a two-level tree.
-                    level: 2,
-                    centroid: vec![0.0; DIM],
-                    radius: 0.0,
-                    children,
-                    count: 0,
-                },
-            );
-        }
-        let centroid: Vec<f32> = (0..DIM).map(|d| if d == 0 { 100.0 } else { 0.0 }).collect();
-        let rot_centroid = rot.apply(&centroid);
-        let members: Vec<Member> = (0..8u64)
-            .map(|i| Member {
-                id: 100 + i,
-                code: quantize::encode(&rot, &rot_centroid, &centroid),
-            })
-            .collect();
-        pages.insert(
-            leaf_key,
-            PageMeta {
-                key: leaf_key,
-                level: 1,
-                centroid,
-                radius: 1.0,
-                children: Vec::new(),
-                count: members.len(),
-            },
-        );
-        slots.insert(leaf_key, members);
-        let src = MemPages { pages, slots };
-        let mut tree = PageTree::new(DIM, opts.clone(), rot, &src, 0, 10_000, 1 << 20, 1 << 20)
-            .expect("the deep fixture opens");
-        assert_eq!(tree.height(), 2, "the root level is stale");
-        for i in 0..12u64 {
-            let mut vector = vec![0.0f32; DIM];
-            vector[0] = 100.0 + if i % 2 == 0 { -6.0 } else { 6.0 };
-            vector[1] = i as f32 * 0.5;
-            tree.insert(5_000 + i, &vector).expect("row accepted");
-        }
-        assert_eq!(
-            tree.leaf_depth(leaf_key),
-            MAX_DEPTH - 1,
-            "the parent chain still measures the real depth"
-        );
-        tree.run_fixups(None, usize::MAX);
-        let parent = tree.pages.get(&(leaf_key - 1)).expect("parent loaded");
-        assert_eq!(
-            parent.children.len(),
-            2,
-            "sideways split added a sibling to the real parent"
-        );
-        let leaf = tree.pages.get(&leaf_key).expect("kept leaf loaded");
-        assert!(
-            leaf.children.is_empty(),
-            "the overflowing leaf must stay a leaf, not add a level"
-        );
-    }
-}
+#[path = "page_tree_tests_ut.rs"]
+mod tests;

@@ -116,37 +116,58 @@ pub enum WalCommandType {
 
 impl WalCommandType {
     fn from_i8(v: i8) -> Option<Self> {
-        Some(match v {
-            0 => Self::Invalid,
-            8 => Self::CreateDatabaseV2,
-            9 => Self::DropDatabaseV2,
-            10 => Self::CreateTableV2,
-            11 => Self::DropTableV2,
-            12 => Self::AlterInfoV2,
-            13 => Self::CreateIndexV2,
-            14 => Self::DropIndexV2,
-            23 => Self::ImportV2,
-            24 => Self::AppendV2,
-            25 => Self::DeleteV2,
-            43 => Self::RenameTableV2,
-            44 => Self::AddColumnsV2,
-            45 => Self::DropColumnsV2,
-            46 => Self::AlterIndexV2,
-            104 => Self::CheckpointV2,
-            105 => Self::CompactV2,
-            107 => Self::DumpIndexV2,
-            108 => Self::Cleanup,
-            110 => Self::CreateTableSnapshot,
-            111 => Self::CreateDbSnapshot,
-            112 => Self::CreateSystemSnapshot,
-            113 => Self::RestoreTableSnapshot,
-            114 => Self::RestoreDatabaseSnapshot,
-            115 => Self::RestoreSystemSnapshot,
-            116 => Self::PatchV2,
-            102 => Self::KvBatch,
-            _ => return None,
-        })
+        from_i8_ddl(v)
+            .or_else(|| from_i8_data(v))
+            .or_else(|| from_i8_meta(v))
     }
+}
+
+fn from_i8_ddl(v: i8) -> Option<WalCommandType> {
+    use WalCommandType::*;
+    Some(match v {
+        0 => Invalid,
+        8 => CreateDatabaseV2,
+        9 => DropDatabaseV2,
+        10 => CreateTableV2,
+        11 => DropTableV2,
+        12 => AlterInfoV2,
+        13 => CreateIndexV2,
+        14 => DropIndexV2,
+        43 => RenameTableV2,
+        44 => AddColumnsV2,
+        45 => DropColumnsV2,
+        46 => AlterIndexV2,
+        _ => return None,
+    })
+}
+
+fn from_i8_data(v: i8) -> Option<WalCommandType> {
+    use WalCommandType::*;
+    Some(match v {
+        23 => ImportV2,
+        24 => AppendV2,
+        25 => DeleteV2,
+        102 => KvBatch,
+        116 => PatchV2,
+        _ => return None,
+    })
+}
+
+fn from_i8_meta(v: i8) -> Option<WalCommandType> {
+    use WalCommandType::*;
+    Some(match v {
+        104 => CheckpointV2,
+        105 => CompactV2,
+        107 => DumpIndexV2,
+        108 => Cleanup,
+        110 => CreateTableSnapshot,
+        111 => CreateDbSnapshot,
+        112 => CreateSystemSnapshot,
+        113 => RestoreTableSnapshot,
+        114 => RestoreDatabaseSnapshot,
+        115 => RestoreSystemSnapshot,
+        _ => return None,
+    })
 }
 
 /// C++: `RowID` (`src/parser/type/complex/row_id.h:27`): 8 bytes, written as
@@ -161,10 +182,7 @@ pub struct WalRowId {
 
 impl WalRowId {
     pub fn new(segment_id: u32, segment_offset: u32) -> Self {
-        Self {
-            segment_id,
-            segment_offset,
-        }
+        Self::from_u64((u64::from(segment_id) << 32) | u64::from(segment_offset))
     }
 
     /// The engine's packed row sequence (`segment_id << 32 | segment_offset`),
@@ -555,35 +573,68 @@ pub enum WalCmd {
 
 impl WalCmd {
     pub fn command_type(&self) -> WalCommandType {
+        command_type_catalog(self)
+            .or_else(|| command_type_data(self))
+            .or_else(|| command_type_meta(self))
+            .or_else(|| self.command_type_extra())
+            .unwrap_or(WalCommandType::Invalid)
+    }
+
+    fn command_type_extra(&self) -> Option<WalCommandType> {
         match self {
-            WalCmd::CreateDatabase { .. } => WalCommandType::CreateDatabaseV2,
-            WalCmd::DropDatabase { .. } => WalCommandType::DropDatabaseV2,
-            WalCmd::CreateTable { .. } => WalCommandType::CreateTableV2,
-            WalCmd::DropTable { .. } => WalCommandType::DropTableV2,
-            WalCmd::CreateIndex { .. } => WalCommandType::CreateIndexV2,
-            WalCmd::DropIndex { .. } => WalCommandType::DropIndexV2,
-            WalCmd::Import { .. } => WalCommandType::ImportV2,
-            WalCmd::Append { .. } => WalCommandType::AppendV2,
-            WalCmd::Delete { .. } => WalCommandType::DeleteV2,
-            WalCmd::Patch { .. } => WalCommandType::PatchV2,
-            WalCmd::Checkpoint { .. } => WalCommandType::CheckpointV2,
-            WalCmd::Compact { .. } => WalCommandType::CompactV2,
-            WalCmd::DumpIndex { .. } => WalCommandType::DumpIndexV2,
-            WalCmd::RenameTable { .. } => WalCommandType::RenameTableV2,
-            WalCmd::AddColumns { .. } => WalCommandType::AddColumnsV2,
-            WalCmd::DropColumns { .. } => WalCommandType::DropColumnsV2,
-            WalCmd::Cleanup { .. } => WalCommandType::Cleanup,
-            WalCmd::CreateTableSnapshot { .. } => WalCommandType::CreateTableSnapshot,
-            WalCmd::CreateDbSnapshot { .. } => WalCommandType::CreateDbSnapshot,
-            WalCmd::CreateSystemSnapshot { .. } => WalCommandType::CreateSystemSnapshot,
-            WalCmd::RestoreTableSnapshot { .. } => WalCommandType::RestoreTableSnapshot,
-            WalCmd::RestoreDatabaseSnapshot { .. } => WalCommandType::RestoreDatabaseSnapshot,
-            WalCmd::RestoreSystemSnapshot { .. } => WalCommandType::RestoreSystemSnapshot,
-            WalCmd::AlterIndex { .. } => WalCommandType::AlterIndexV2,
-            WalCmd::AlterInfo => WalCommandType::AlterInfoV2,
-            WalCmd::KvBatch { .. } => WalCommandType::KvBatch,
+            WalCmd::AlterInfo => Some(WalCommandType::AlterInfoV2),
+            WalCmd::KvBatch { .. } => Some(WalCommandType::KvBatch),
+            _ => None,
         }
     }
+}
+
+fn command_type_catalog(cmd: &WalCmd) -> Option<WalCommandType> {
+    use WalCmd as C;
+    use WalCommandType as T;
+    Some(match cmd {
+        C::CreateDatabase { .. } => T::CreateDatabaseV2,
+        C::DropDatabase { .. } => T::DropDatabaseV2,
+        C::CreateTable { .. } => T::CreateTableV2,
+        C::DropTable { .. } => T::DropTableV2,
+        C::CreateIndex { .. } => T::CreateIndexV2,
+        C::DropIndex { .. } => T::DropIndexV2,
+        C::RenameTable { .. } => T::RenameTableV2,
+        C::AddColumns { .. } => T::AddColumnsV2,
+        C::DropColumns { .. } => T::DropColumnsV2,
+        C::AlterIndex { .. } => T::AlterIndexV2,
+        _ => return None,
+    })
+}
+
+fn command_type_data(cmd: &WalCmd) -> Option<WalCommandType> {
+    use WalCmd as C;
+    use WalCommandType as T;
+    Some(match cmd {
+        C::Import { .. } => T::ImportV2,
+        C::Append { .. } => T::AppendV2,
+        C::Delete { .. } => T::DeleteV2,
+        C::Patch { .. } => T::PatchV2,
+        _ => return None,
+    })
+}
+
+fn command_type_meta(cmd: &WalCmd) -> Option<WalCommandType> {
+    use WalCmd as C;
+    use WalCommandType as T;
+    Some(match cmd {
+        C::Checkpoint { .. } => T::CheckpointV2,
+        C::Compact { .. } => T::CompactV2,
+        C::DumpIndex { .. } => T::DumpIndexV2,
+        C::Cleanup { .. } => T::Cleanup,
+        C::CreateTableSnapshot { .. } => T::CreateTableSnapshot,
+        C::CreateDbSnapshot { .. } => T::CreateDbSnapshot,
+        C::CreateSystemSnapshot { .. } => T::CreateSystemSnapshot,
+        C::RestoreTableSnapshot { .. } => T::RestoreTableSnapshot,
+        C::RestoreDatabaseSnapshot { .. } => T::RestoreDatabaseSnapshot,
+        C::RestoreSystemSnapshot { .. } => T::RestoreSystemSnapshot,
+        _ => return None,
+    })
 }
 
 /// C++: `WalEntry` (`wal_entry.cppm:888`). `size`/`checksum` are produced on
@@ -1026,6 +1077,31 @@ fn put_len<S: Sink>(sink: &mut S, len: usize) {
     put_i32(sink, len as i32);
 }
 
+fn put_db_prefix<S: Sink>(sink: &mut S, db_name: &str, db_id: &str) {
+    put_str(sink, db_name);
+    put_str(sink, db_id);
+}
+
+fn put_table_prefix<S: Sink>(
+    sink: &mut S,
+    db_name: &str,
+    db_id: &str,
+    table_name: &str,
+    table_id: &str,
+) {
+    put_db_prefix(sink, db_name, db_id);
+    put_str(sink, table_name);
+    put_str(sink, table_id);
+}
+
+fn put_row_ids<S: Sink>(sink: &mut S, row_ids: &[WalRowId]) {
+    put_len(sink, row_ids.len());
+    for row_id in row_ids {
+        put_u32(sink, row_id.segment_offset);
+        put_u32(sink, row_id.segment_id);
+    }
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -1037,10 +1113,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        let slice = self.buf.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
+        common::utility::take_slice(self.buf, &mut self.pos, n)
     }
 
     fn u8(&mut self) -> Option<u8> {
@@ -1097,6 +1170,12 @@ impl<'a> Cursor<'a> {
 }
 
 fn logical_type_from(code: u8, dim: u32) -> Option<LogicalType> {
+    logical_type_primitive(code)
+        .or_else(|| logical_type_temporal(code))
+        .or_else(|| logical_type_extra(code, dim))
+}
+
+fn logical_type_primitive(code: u8) -> Option<LogicalType> {
     Some(match code {
         0 => LogicalType::Invalid,
         1 => LogicalType::Boolean,
@@ -1108,6 +1187,12 @@ fn logical_type_from(code: u8, dim: u32) -> Option<LogicalType> {
         7 => LogicalType::Float,
         8 => LogicalType::Double,
         9 => LogicalType::Decimal,
+        _ => return None,
+    })
+}
+
+fn logical_type_temporal(code: u8) -> Option<LogicalType> {
+    Some(match code {
         10 => LogicalType::Varchar,
         11 => LogicalType::Date,
         12 => LogicalType::Time,
@@ -1117,6 +1202,12 @@ fn logical_type_from(code: u8, dim: u32) -> Option<LogicalType> {
         16 => LogicalType::Uuid,
         17 => LogicalType::Array,
         18 => LogicalType::Mixed,
+        _ => return None,
+    })
+}
+
+fn logical_type_extra(code: u8, dim: u32) -> Option<LogicalType> {
+    Some(match code {
         19 => LogicalType::Embedding(dim),
         20 => LogicalType::Null,
         21 => LogicalType::Tuple,
@@ -1128,51 +1219,96 @@ fn logical_type_from(code: u8, dim: u32) -> Option<LogicalType> {
 }
 
 fn read_block_value(cursor: &mut Cursor<'_>) -> Option<BlockValue> {
-    Some(match cursor.u8()? {
+    let code = cursor.u8()?;
+    match code {
+        0..=5 => read_block_value_basic(cursor, code),
+        6..=9 => read_block_value_float(cursor, code),
+        10..=16 => read_block_value_text(cursor, code),
+        17..=21 => read_block_value_extended(cursor, code),
+        _ => None,
+    }
+}
+
+fn read_block_value_basic(cursor: &mut Cursor<'_>, code: u8) -> Option<BlockValue> {
+    Some(match code {
         0 => BlockValue::Null,
         1 => BlockValue::Bool(cursor.u8()? != 0),
         2 => BlockValue::TinyInt(cursor.i8()?),
         3 => BlockValue::SmallInt(cursor.u16()? as i16),
         4 => BlockValue::Int32(cursor.i32()?),
-        5 => BlockValue::Int(cursor.i64()?),
+        _ => BlockValue::Int(cursor.i64()?),
+    })
+}
+
+fn read_block_value_float(cursor: &mut Cursor<'_>, code: u8) -> Option<BlockValue> {
+    Some(match code {
         6 => BlockValue::HugeInt(i128::from_le_bytes(cursor.take(16)?.try_into().ok()?)),
         7 => BlockValue::Float(cursor.f32()?),
         8 => BlockValue::Double(cursor.f64()?),
-        9 => BlockValue::Decimal(::common::DecimalT::new(
+        _ => BlockValue::Decimal(::common::DecimalT::new(
             i128::from_le_bytes(cursor.take(16)?.try_into().ok()?),
             cursor.u32()?,
         )),
+    })
+}
+
+fn read_block_value_text(cursor: &mut Cursor<'_>, code: u8) -> Option<BlockValue> {
+    Some(match code {
         10 => BlockValue::Str(cursor.string()?),
+        11..=15 => read_block_value_temporal(cursor, code)?,
+        _ => BlockValue::Uuid(cursor.take(16)?.try_into().ok()?),
+    })
+}
+
+fn read_block_value_temporal(cursor: &mut Cursor<'_>, code: u8) -> Option<BlockValue> {
+    Some(match code {
         11 => BlockValue::Date(::common::DateT::new(cursor.i32()?)),
         12 => BlockValue::Time(::common::TimeT::new(cursor.i32()?)),
         13 => BlockValue::DateTime(::common::DateTimeT::new(cursor.i32()?, cursor.i32()?)),
         14 => BlockValue::Timestamp(::common::TimestampT::new(cursor.i32()?, cursor.i32()?)),
-        15 => BlockValue::Interval(::common::IntervalT::new(cursor.i32()?)),
-        16 => BlockValue::Uuid(cursor.take(16)?.try_into().ok()?),
-        17 => {
-            let n = cursor.len()?;
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
-                v.push(cursor.f32()?);
-            }
-            BlockValue::Embedding(v)
-        }
-        18 => {
-            let n = cursor.len()?;
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
-                v.push(cursor.i64()?);
-            }
-            BlockValue::Array(v)
-        }
-        19 => BlockValue::Mixed(::common::MixedT::new(cursor.string()?)),
-        20 => BlockValue::RowId(crate::data_block::RowIdT::new(cursor.u32()?, cursor.u32()?)),
-        21 => BlockValue::Json(::common::json::parse(&cursor.string()?)?),
-        _ => return None,
+        _ => BlockValue::Interval(::common::IntervalT::new(cursor.i32()?)),
     })
 }
 
+fn read_block_value_extended(cursor: &mut Cursor<'_>, code: u8) -> Option<BlockValue> {
+    Some(match code {
+        17 => BlockValue::Embedding(read_block_value_f32_list(cursor)?),
+        18 => BlockValue::Array(read_block_value_i64_list(cursor)?),
+        19 => BlockValue::Mixed(::common::MixedT::new(cursor.string()?)),
+        20 => BlockValue::RowId(crate::data_block::RowIdT::new(cursor.u32()?, cursor.u32()?)),
+        _ => BlockValue::Json(::common::json::parse(&cursor.string()?)?),
+    })
+}
+
+fn read_block_value_f32_list(cursor: &mut Cursor<'_>) -> Option<Vec<f32>> {
+    let n = cursor.len()?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(cursor.f32()?);
+    }
+    Some(v)
+}
+
+fn read_block_value_i64_list(cursor: &mut Cursor<'_>) -> Option<Vec<i64>> {
+    let n = cursor.len()?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(cursor.i64()?);
+    }
+    Some(v)
+}
+
 fn empty_column(logical_type: LogicalType) -> Option<Column> {
+    if let Some(c) = empty_column_numeric(logical_type) {
+        return Some(c);
+    }
+    if let Some(c) = empty_column_temporal(logical_type) {
+        return Some(c);
+    }
+    empty_column_extra(logical_type)
+}
+
+fn empty_column_numeric(logical_type: LogicalType) -> Option<Column> {
     Some(match logical_type {
         LogicalType::Boolean => Column::Bool(ColumnVector::new()),
         LogicalType::TinyInt => Column::TinyInt(ColumnVector::new()),
@@ -1183,6 +1319,12 @@ fn empty_column(logical_type: LogicalType) -> Option<Column> {
         LogicalType::Float => Column::Float32(ColumnVector::new()),
         LogicalType::Double => Column::Float(ColumnVector::new()),
         LogicalType::Decimal => Column::Decimal(ColumnVector::new()),
+        _ => return None,
+    })
+}
+
+fn empty_column_temporal(logical_type: LogicalType) -> Option<Column> {
+    Some(match logical_type {
         LogicalType::Varchar => Column::Str(ColumnVector::new()),
         LogicalType::Date => Column::Date(ColumnVector::new()),
         LogicalType::Time => Column::Time(ColumnVector::new()),
@@ -1190,6 +1332,12 @@ fn empty_column(logical_type: LogicalType) -> Option<Column> {
         LogicalType::Timestamp => Column::Timestamp(ColumnVector::new()),
         LogicalType::Interval => Column::Interval(ColumnVector::new()),
         LogicalType::Uuid => Column::Uuid(ColumnVector::new()),
+        _ => return None,
+    })
+}
+
+fn empty_column_extra(logical_type: LogicalType) -> Option<Column> {
+    Some(match logical_type {
         LogicalType::Array => Column::Array(ColumnVector::new()),
         LogicalType::Mixed => Column::Mixed(ColumnVector::new()),
         LogicalType::Json => Column::Json(ColumnVector::new()),
@@ -1228,27 +1376,15 @@ pub enum DataBlockLayout {
 fn read_data_block(cursor: &mut Cursor<'_>) -> Option<DataBlock> {
     let column_count = cursor.len()?;
     let row_count = cursor.len()?;
-    // Every row of every column costs at least one byte in this frame, so a
-    // row count past the payload is a different layout's bytes rather than a
-    // huge block (it is what the reference's image looks like here).
+    // Every row of every column costs at least one byte in this frame.
     if row_count > cursor.remaining() {
         return None;
     }
     let mut columns = Vec::with_capacity(column_count);
     let mut values: Vec<Vec<BlockValue>> = Vec::with_capacity(column_count);
     for _ in 0..column_count {
-        let code = cursor.u8()?;
-        let dim = if code == 19 { cursor.u32()? } else { 0 };
-        let logical_type = logical_type_from(code, dim)?;
-        columns.push(empty_column(logical_type)?);
-        let mut column_values = Vec::with_capacity(row_count);
-        for _ in 0..row_count {
-            column_values.push(if cursor.u8()? == 0 {
-                BlockValue::Null
-            } else {
-                read_block_value(cursor)?
-            });
-        }
+        let (column, column_values) = read_block_column(cursor, row_count)?;
+        columns.push(column);
         values.push(column_values);
     }
     let mut block = DataBlock::new(columns, row_count);
@@ -1257,8 +1393,26 @@ fn read_data_block(cursor: &mut Cursor<'_>) -> Option<DataBlock> {
             block.append_value(column, value).ok()?;
         }
     }
-    block.finalize();
     Some(block)
+}
+
+fn read_block_column(
+    cursor: &mut Cursor<'_>,
+    row_count: usize,
+) -> Option<(Column, Vec<BlockValue>)> {
+    let code = cursor.u8()?;
+    let dim = if code == 19 { cursor.u32()? } else { 0 };
+    let logical_type = logical_type_from(code, dim)?;
+    let column = empty_column(logical_type)?;
+    let mut column_values = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        column_values.push(if cursor.u8()? == 0 {
+            BlockValue::Null
+        } else {
+            read_block_value(cursor)?
+        });
+    }
+    Some((column, column_values))
 }
 
 fn encode_segment_info<S: Sink>(sink: &mut S, info: &WalSegmentInfo) {
@@ -1344,50 +1498,65 @@ fn decode_chunk_info(cursor: &mut Cursor<'_>) -> Option<WalChunkIndexInfo> {
     })
 }
 
-fn encode_table_def<S: Sink>(sink: &mut S, def: &crate::wal::ddl_def::TableDef) {
-    // Reference `TableDef::WriteAdv` (see `wal::ddl_def`), marshalled through
-    // the WAL's `Sink`.
+fn encode_adv<S: Sink>(sink: &mut S, write: impl FnOnce(&mut Vec<u8>)) {
     let mut buf = Vec::new();
-    def.write_adv(&mut buf);
+    write(&mut buf);
     sink.put(&buf);
 }
 
-fn decode_table_def(cursor: &mut Cursor<'_>) -> Option<crate::wal::ddl_def::TableDef> {
-    use crate::wal::ddl_def::{Reader, TableDef};
-    let mut reader = Reader::new(cursor.remaining_slice());
-    let def = TableDef::read_adv(&mut reader).ok()?;
+fn decode_adv<T>(
+    cursor: &mut Cursor<'_>,
+    read: impl FnOnce(&mut crate::wal::ddl_def::Reader<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut reader = crate::wal::ddl_def::Reader::new(cursor.remaining_slice());
+    let value = read(&mut reader)?;
     let used = reader.pos();
     cursor.take(used)?;
-    Some(def)
+    Some(value)
+}
+
+fn encode_table_def<S: Sink>(sink: &mut S, def: &crate::wal::ddl_def::TableDef) {
+    // Reference `TableDef::WriteAdv` (see `wal::ddl_def`), marshalled through
+    // the WAL's `Sink`.
+    encode_adv(sink, |buf| def.write_adv(buf));
+}
+
+fn decode_table_def(cursor: &mut Cursor<'_>) -> Option<crate::wal::ddl_def::TableDef> {
+    use crate::wal::ddl_def::TableDef;
+    decode_adv(cursor, |reader| TableDef::read_adv(reader).ok())
 }
 
 fn encode_index_base<S: Sink>(sink: &mut S, base: &crate::wal::index_def::IndexDef) {
     // Reference `IndexBase::WriteAdv` (+ the subclass fields), via `index_def`.
-    let mut buf = Vec::new();
-    base.write_adv(&mut buf);
-    sink.put(&buf);
+    encode_adv(sink, |buf| base.write_adv(buf));
 }
 
 fn decode_index_base(cursor: &mut Cursor<'_>) -> Option<crate::wal::index_def::IndexDef> {
-    use crate::wal::ddl_def::Reader;
     use crate::wal::index_def::IndexDef;
-    let mut reader = Reader::new(cursor.remaining_slice());
-    let def = IndexDef::read_adv(&mut reader).ok()?;
-    let used = reader.pos();
-    cursor.take(used)?;
-    Some(def)
+    decode_adv(cursor, |reader| IndexDef::read_adv(reader).ok())
 }
 
 fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
     put_i8(sink, cmd.command_type() as i8);
+    match cmd.command_type() as i8 {
+        8..=11 | 13..=14 => encode_wal_catalog_cmd(sink, cmd),
+        23..=25 | 43..=44 | 116 => encode_wal_data_cmd(sink, cmd),
+        12 | 45..=46 => encode_wal_alter_cmd(sink, cmd),
+        102 | 104..=105 => encode_wal_batch_cmd(sink, cmd),
+        107..=108 => encode_wal_dump_cmd(sink, cmd),
+        110..=115 => encode_wal_restore_cmd(sink, cmd),
+        _ => {}
+    }
+}
+
+fn encode_wal_catalog_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
     match cmd {
         WalCmd::CreateDatabase {
             db_name,
             db_id,
             db_comment,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_str(sink, db_comment);
         }
         WalCmd::DropDatabase {
@@ -1395,8 +1564,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             db_id,
             create_ts,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_u64(sink, *create_ts);
         }
         WalCmd::CreateTable {
@@ -1405,8 +1573,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_id,
             table_def,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_str(sink, table_id);
             encode_table_def(sink, table_def);
         }
@@ -1418,10 +1585,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             create_ts,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_u64(sink, *create_ts);
             put_str(sink, table_key);
         }
@@ -1435,10 +1599,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             segment_index_infos,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_id);
             encode_index_base(sink, index_base);
             put_len(sink, segment_index_infos.len());
@@ -1461,15 +1622,18 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             create_ts,
             index_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_name);
             put_str(sink, index_id);
             put_u64(sink, *create_ts);
             put_str(sink, index_key);
         }
+        _ => {}
+    }
+}
+
+fn encode_wal_data_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
+    match cmd {
         WalCmd::Import {
             db_name,
             db_id,
@@ -1477,10 +1641,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_id,
             segment_info,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             encode_segment_info(sink, segment_info);
         }
         WalCmd::Append {
@@ -1491,10 +1652,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             row_ranges,
             block,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, row_ranges.len());
             for (row_id, count) in row_ranges {
                 // RowID on the wire is `{segment_offset, segment_id}`
@@ -1514,15 +1672,8 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             table_id,
             row_ids,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
-            put_len(sink, row_ids.len());
-            for row_id in row_ids {
-                put_u32(sink, row_id.segment_offset);
-                put_u32(sink, row_id.segment_id);
-            }
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
+            put_row_ids(sink, row_ids);
         }
         WalCmd::Patch {
             db_name,
@@ -1533,20 +1684,114 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             columns,
             block,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
-            put_len(sink, row_ids.len());
-            for row_id in row_ids {
-                put_u32(sink, row_id.segment_offset);
-                put_u32(sink, row_id.segment_id);
-            }
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
+            put_row_ids(sink, row_ids);
             put_len(sink, columns.len());
             for column in columns {
                 put_u64(sink, *column);
             }
             sink.put(&crate::wal::block::encode_block(block));
+        }
+        WalCmd::RenameTable {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            new_table_name,
+            old_table_key,
+        } => {
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
+            put_str(sink, new_table_name);
+            put_str(sink, old_table_key);
+        }
+        WalCmd::AddColumns {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            column_idx_list,
+            column_defs,
+            table_key,
+        } => {
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
+            put_len(sink, column_idx_list.len());
+            for idx in column_idx_list {
+                put_u32(sink, *idx);
+            }
+            put_len(sink, column_defs.len());
+            for def in column_defs {
+                let mut buf = Vec::new();
+                def.write_adv(&mut buf);
+                sink.put(&buf);
+            }
+            put_str(sink, table_key);
+        }
+        _ => {}
+    }
+}
+
+fn encode_wal_alter_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
+    match cmd {
+        WalCmd::DropColumns {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            column_names,
+            column_ids,
+            table_key,
+            column_keys,
+        } => {
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
+            put_len(sink, column_names.len());
+            for name in column_names {
+                put_str(sink, name);
+            }
+            put_len(sink, column_ids.len());
+            for id in column_ids {
+                // `column_ids_` is 8 bytes on the wire (u64), not u32.
+                put_u64(sink, *id as u64);
+            }
+            put_str(sink, table_key);
+            put_len(sink, column_keys.len());
+            for key in column_keys {
+                put_str(sink, key);
+            }
+        }
+        WalCmd::AlterIndex {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            index_name,
+            index_id,
+            params,
+        } => {
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
+            put_str(sink, index_name);
+            put_str(sink, index_id);
+            put_len(sink, params.len());
+            for (name, value) in params {
+                put_str(sink, name);
+                put_str(sink, value);
+            }
+        }
+        WalCmd::AlterInfo => {}
+        _ => {}
+    }
+}
+
+fn encode_wal_batch_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
+    match cmd {
+        WalCmd::KvBatch { kind, writes } => {
+            put_u8(sink, *kind as u8);
+            put_len(sink, writes.len());
+            for (key, value) in writes {
+                put_len(sink, key.len());
+                sink.put(key);
+                put_len(sink, value.len());
+                sink.put(value);
+            }
         }
         WalCmd::Checkpoint { max_commit_ts } => put_u64(sink, *max_commit_ts),
         WalCmd::Compact {
@@ -1559,10 +1804,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             new_segment_infos,
             deprecated_segment_ids,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_len(sink, index_names.len());
             for name in index_names {
                 put_str(sink, name);
@@ -1580,6 +1822,12 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
                 put_u32(sink, *id);
             }
         }
+        _ => {}
+    }
+}
+
+fn encode_wal_dump_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
+    match cmd {
         WalCmd::DumpIndex {
             db_name,
             db_id,
@@ -1592,10 +1840,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             deprecate_ids,
             table_key,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, index_name);
             put_str(sink, index_id);
             put_u32(sink, *segment_id);
@@ -1609,76 +1854,13 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             }
             put_str(sink, table_key);
         }
-        WalCmd::RenameTable {
-            db_name,
-            db_id,
-            table_name,
-            table_id,
-            new_table_name,
-            old_table_key,
-        } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
-            put_str(sink, new_table_name);
-            put_str(sink, old_table_key);
-        }
-        WalCmd::AddColumns {
-            db_name,
-            db_id,
-            table_name,
-            table_id,
-            column_idx_list,
-            column_defs,
-            table_key,
-        } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
-            put_len(sink, column_idx_list.len());
-            for idx in column_idx_list {
-                put_u32(sink, *idx);
-            }
-            put_len(sink, column_defs.len());
-            for def in column_defs {
-                let mut buf = Vec::new();
-                def.write_adv(&mut buf);
-                sink.put(&buf);
-            }
-            put_str(sink, table_key);
-        }
-        WalCmd::DropColumns {
-            db_name,
-            db_id,
-            table_name,
-            table_id,
-            column_names,
-            column_ids,
-            table_key,
-            column_keys,
-        } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
-            put_len(sink, column_names.len());
-            for name in column_names {
-                put_str(sink, name);
-            }
-            put_len(sink, column_ids.len());
-            for id in column_ids {
-                // `column_ids_` is 8 bytes on the wire (u64), not u32.
-                put_u64(sink, *id as u64);
-            }
-            put_str(sink, table_key);
-            put_len(sink, column_keys.len());
-            for key in column_keys {
-                put_str(sink, key);
-            }
-        }
         WalCmd::Cleanup { timestamp } => put_u64(sink, *timestamp),
+        _ => {}
+    }
+}
+
+fn encode_wal_restore_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
+    match cmd {
         WalCmd::CreateTableSnapshot {
             db_name,
             table_name,
@@ -1717,10 +1899,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             index_cmds,
             files,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
+            put_table_prefix(sink, db_name, db_id, table_name, table_id);
             put_str(sink, snapshot_name);
             let mut buf = Vec::new();
             table_def.write_adv(&mut buf);
@@ -1746,8 +1925,7 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
             snapshot_name,
             table_cmds,
         } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
+            put_db_prefix(sink, db_name, db_id);
             put_str(sink, db_comment);
             put_str(sink, snapshot_name);
             put_len(sink, table_cmds.len());
@@ -1765,289 +1943,377 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
                 encode_cmd(sink, cmd);
             }
         }
-        WalCmd::AlterIndex {
-            db_name,
-            db_id,
-            table_name,
-            table_id,
-            index_name,
-            index_id,
-            params,
-        } => {
-            put_str(sink, db_name);
-            put_str(sink, db_id);
-            put_str(sink, table_name);
-            put_str(sink, table_id);
-            put_str(sink, index_name);
-            put_str(sink, index_id);
-            put_len(sink, params.len());
-            for (name, value) in params {
-                put_str(sink, name);
-                put_str(sink, value);
-            }
-        }
-        WalCmd::AlterInfo => {}
-        WalCmd::KvBatch { kind, writes } => {
-            put_u8(sink, *kind as u8);
-            put_len(sink, writes.len());
-            for (key, value) in writes {
-                put_len(sink, key.len());
-                sink.put(key);
-                put_len(sink, value.len());
-                sink.put(value);
-            }
-        }
+        _ => {}
     }
 }
 
 fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd> {
     let command_type = WalCommandType::from_i8(cursor.i8()?)?;
-    Some(match command_type {
-        WalCommandType::CreateDatabaseV2 => WalCmd::CreateDatabase {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            db_comment: cursor.string()?,
-        },
-        WalCommandType::DropDatabaseV2 => WalCmd::DropDatabase {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            create_ts: cursor.u64()?,
-        },
-        WalCommandType::CreateTableV2 => WalCmd::CreateTable {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            table_id: cursor.string()?,
-            table_def: decode_table_def(cursor)?,
-        },
-        WalCommandType::DropTableV2 => WalCmd::DropTable {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            table_name: cursor.string()?,
-            table_id: cursor.string()?,
-            create_ts: cursor.u64()?,
-            table_key: cursor.string()?,
-        },
-        WalCommandType::CreateIndexV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let index_id = cursor.string()?;
-            let index_base = decode_index_base(cursor)?;
-            let segment_count = cursor.len()?;
-            let mut segment_index_infos = Vec::with_capacity(segment_count);
-            for _ in 0..segment_count {
-                let segment_id = cursor.u32()?;
-                let chunk_count = cursor.len()?;
-                let mut chunk_infos = Vec::with_capacity(chunk_count);
-                for _ in 0..chunk_count {
-                    chunk_infos.push(decode_chunk_info(cursor)?);
-                }
-                segment_index_infos.push(WalSegmentIndexInfo {
-                    segment_id,
-                    chunk_infos,
-                });
-            }
-            WalCmd::CreateIndex {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                index_id,
-                index_base,
-                segment_index_infos,
-                table_key: cursor.string()?,
-            }
+    match command_type as i8 {
+        8..=14 | 23 | 43..=46 => decode_wal_ddl_cmd(cursor, layout, command_type),
+        24 | 25 | 102 | 116 => decode_wal_data_cmd(cursor, layout, command_type),
+        104..=115 => decode_wal_meta_cmd(cursor, layout, command_type),
+        _ => None,
+    }
+}
+
+fn decode_db_table_ids(cursor: &mut Cursor<'_>) -> Option<(String, String, String, String)> {
+    Some((
+        cursor.string()?,
+        cursor.string()?,
+        cursor.string()?,
+        cursor.string()?,
+    ))
+}
+
+fn decode_wal_strings(cursor: &mut Cursor<'_>) -> Option<Vec<String>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(cursor.string()?);
+    }
+    Some(out)
+}
+
+fn decode_wal_u32s(cursor: &mut Cursor<'_>) -> Option<Vec<u32>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(cursor.u32()?);
+    }
+    Some(out)
+}
+
+fn decode_wal_u64s(cursor: &mut Cursor<'_>) -> Option<Vec<u64>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(cursor.u64()?);
+    }
+    Some(out)
+}
+
+fn decode_wal_rows(cursor: &mut Cursor<'_>) -> Option<Vec<WalRowId>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let segment_offset = cursor.u32()?;
+        let segment_id = cursor.u32()?;
+        out.push(WalRowId::new(segment_id, segment_offset));
+    }
+    Some(out)
+}
+
+fn decode_wal_segment_infos(cursor: &mut Cursor<'_>) -> Option<Vec<WalSegmentInfo>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(decode_segment_info(cursor)?);
+    }
+    Some(out)
+}
+
+fn decode_wal_chunk_infos(cursor: &mut Cursor<'_>) -> Option<Vec<WalChunkIndexInfo>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(decode_chunk_info(cursor)?);
+    }
+    Some(out)
+}
+
+fn decode_wal_cmds(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<Vec<WalCmd>> {
+    let count = cursor.len()?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(decode_cmd(cursor, layout)?);
+    }
+    Some(out)
+}
+
+fn decode_wal_block(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+) -> Option<Vec<crate::wal::block::BlockColumn>> {
+    match layout {
+        DataBlockLayout::Port => port_block_columns(read_data_block(cursor)?),
+        DataBlockLayout::Reference => {
+            let (columns, used) = crate::wal::block::decode_block(cursor.remaining_slice())?;
+            cursor.take(used)?;
+            Some(columns)
         }
-        WalCommandType::DropIndexV2 => WalCmd::DropIndex {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            table_name: cursor.string()?,
-            table_id: cursor.string()?,
-            index_name: cursor.string()?,
-            index_id: cursor.string()?,
-            create_ts: cursor.u64()?,
-            index_key: cursor.string()?,
-        },
-        WalCommandType::ImportV2 => WalCmd::Import {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            table_name: cursor.string()?,
-            table_id: cursor.string()?,
-            segment_info: decode_segment_info(cursor)?,
-        },
-        WalCommandType::AppendV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let range_count = cursor.len()?;
-            let mut row_ranges = Vec::with_capacity(range_count);
-            for _ in 0..range_count {
-                let segment_offset = cursor.u32()?;
-                let segment_id = cursor.u32()?;
-                row_ranges.push((WalRowId::new(segment_id, segment_offset), cursor.u64()?));
-            }
-            WalCmd::Append {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                row_ranges,
-                block: match layout {
-                    DataBlockLayout::Port => port_block_columns(read_data_block(cursor)?)?,
-                    DataBlockLayout::Reference => {
-                        let (columns, used) =
-                            crate::wal::block::decode_block(cursor.remaining_slice())?;
-                        cursor.take(used)?;
-                        columns
-                    }
-                },
-            }
+    }
+}
+
+fn decode_wal_ddl_cmd(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+    command_type: WalCommandType,
+) -> Option<WalCmd> {
+    match command_type {
+        WalCommandType::CreateDatabaseV2 => decode_wal_create_database_v2(cursor, layout),
+        WalCommandType::DropDatabaseV2 => decode_wal_drop_database_v2(cursor, layout),
+        WalCommandType::CreateTableV2 => decode_wal_create_table_v2(cursor, layout),
+        WalCommandType::DropTableV2 => decode_wal_drop_table_v2(cursor, layout),
+        WalCommandType::CreateIndexV2 => decode_wal_create_index_v2(cursor, layout),
+        WalCommandType::DropIndexV2 => decode_wal_drop_index_v2(cursor, layout),
+        WalCommandType::ImportV2 => decode_wal_import_v2(cursor, layout),
+        WalCommandType::RenameTableV2 => decode_wal_rename_table_v2(cursor, layout),
+        WalCommandType::AddColumnsV2 => decode_wal_add_columns_v2(cursor, layout),
+        WalCommandType::DropColumnsV2 => decode_wal_drop_columns_v2(cursor, layout),
+        WalCommandType::AlterIndexV2 => decode_wal_alter_index_v2(cursor, layout),
+        WalCommandType::AlterInfoV2 => decode_wal_alter_info_v2(cursor, layout),
+        _ => None,
+    }
+}
+
+fn decode_wal_data_cmd(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+    command_type: WalCommandType,
+) -> Option<WalCmd> {
+    match command_type {
+        WalCommandType::AppendV2 => decode_wal_append_v2(cursor, layout),
+        WalCommandType::DeleteV2 => decode_wal_delete_v2(cursor, layout),
+        WalCommandType::PatchV2 => decode_wal_patch_v2(cursor, layout),
+        WalCommandType::KvBatch => decode_wal_kv_batch(cursor, layout),
+        _ => None,
+    }
+}
+
+fn decode_wal_meta_cmd(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+    command_type: WalCommandType,
+) -> Option<WalCmd> {
+    match command_type {
+        WalCommandType::CheckpointV2 => decode_wal_checkpoint_v2(cursor, layout),
+        WalCommandType::CompactV2 => decode_wal_compact_v2(cursor, layout),
+        WalCommandType::DumpIndexV2 => decode_wal_dump_index_v2(cursor, layout),
+        WalCommandType::Cleanup => decode_wal_cleanup(cursor, layout),
+        WalCommandType::CreateTableSnapshot => decode_wal_create_table_snapshot(cursor, layout),
+        WalCommandType::CreateDbSnapshot => decode_wal_create_db_snapshot(cursor, layout),
+        WalCommandType::CreateSystemSnapshot => decode_wal_create_system_snapshot(cursor, layout),
+        WalCommandType::RestoreTableSnapshot => decode_wal_restore_table_snapshot(cursor, layout),
+        WalCommandType::RestoreDatabaseSnapshot => {
+            decode_wal_restore_database_snapshot(cursor, layout)
         }
-        WalCommandType::DeleteV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let count = cursor.len()?;
-            let mut row_ids = Vec::with_capacity(count);
-            for _ in 0..count {
-                let segment_offset = cursor.u32()?;
-                let segment_id = cursor.u32()?;
-                row_ids.push(WalRowId::new(segment_id, segment_offset));
-            }
-            WalCmd::Delete {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                row_ids,
-            }
+        WalCommandType::RestoreSystemSnapshot => decode_wal_restore_system_snapshot(cursor, layout),
+        _ => None,
+    }
+}
+
+fn decode_wal_create_database_v2(
+    cursor: &mut Cursor<'_>,
+    _layout: DataBlockLayout,
+) -> Option<WalCmd> {
+    Some(WalCmd::CreateDatabase {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        db_comment: cursor.string()?,
+    })
+}
+
+fn decode_two_strings_u64(cursor: &mut Cursor<'_>) -> Option<(String, String, u64)> {
+    Some((cursor.string()?, cursor.string()?, cursor.u64()?))
+}
+
+macro_rules! decode_two_strings_u64_cmd {
+    ($name:ident, $variant:ident, $first:ident, $second:ident, $ts:ident) => {
+        fn $name(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+            let ($first, $second, $ts) = decode_two_strings_u64(cursor)?;
+            Some(WalCmd::$variant {
+                $first,
+                $second,
+                $ts,
+            })
         }
-        WalCommandType::PatchV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let row_count = cursor.len()?;
-            let mut row_ids = Vec::with_capacity(row_count);
-            for _ in 0..row_count {
-                let segment_offset = cursor.u32()?;
-                let segment_id = cursor.u32()?;
-                row_ids.push(WalRowId::new(segment_id, segment_offset));
-            }
-            let column_count = cursor.len()?;
-            let mut columns = Vec::with_capacity(column_count);
-            for _ in 0..column_count {
-                columns.push(cursor.u64()?);
-            }
-            WalCmd::Patch {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                row_ids,
-                columns,
-                block: match layout {
-                    DataBlockLayout::Port => port_block_columns(read_data_block(cursor)?)?,
-                    DataBlockLayout::Reference => {
-                        let (block_columns, used) =
-                            crate::wal::block::decode_block(cursor.remaining_slice())?;
-                        cursor.take(used)?;
-                        block_columns
-                    }
-                },
-            }
-        }
-        WalCommandType::CheckpointV2 => WalCmd::Checkpoint {
-            max_commit_ts: cursor.u64()?,
-        },
-        WalCommandType::CompactV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let name_count = cursor.len()?;
-            let mut index_names = Vec::with_capacity(name_count);
-            for _ in 0..name_count {
-                index_names.push(cursor.string()?);
-            }
-            let id_count = cursor.len()?;
-            let mut index_ids = Vec::with_capacity(id_count);
-            for _ in 0..id_count {
-                index_ids.push(cursor.string()?);
-            }
-            let segment_count = cursor.len()?;
-            let mut new_segment_infos = Vec::with_capacity(segment_count);
-            for _ in 0..segment_count {
-                new_segment_infos.push(decode_segment_info(cursor)?);
-            }
-            let deprecated_count = cursor.len()?;
-            let mut deprecated_segment_ids = Vec::with_capacity(deprecated_count);
-            for _ in 0..deprecated_count {
-                deprecated_segment_ids.push(cursor.u32()?);
-            }
-            WalCmd::Compact {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                index_names,
-                index_ids,
-                new_segment_infos,
-                deprecated_segment_ids,
-            }
-        }
-        WalCommandType::DumpIndexV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let index_name = cursor.string()?;
-            let index_id = cursor.string()?;
-            let segment_id = cursor.u32()?;
-            let chunk_count = cursor.len()?;
-            let mut chunk_infos = Vec::with_capacity(chunk_count);
-            for _ in 0..chunk_count {
-                chunk_infos.push(decode_chunk_info(cursor)?);
-            }
-            let deprecate_count = cursor.len()?;
-            let mut deprecate_ids = Vec::with_capacity(deprecate_count);
-            for _ in 0..deprecate_count {
-                deprecate_ids.push(cursor.u32()?);
-            }
-            WalCmd::DumpIndex {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                index_name,
-                index_id,
-                segment_id,
-                chunk_infos,
-                deprecate_ids,
-                table_key: cursor.string()?,
-            }
-        }
-        WalCommandType::RenameTableV2 => WalCmd::RenameTable {
-            db_name: cursor.string()?,
-            db_id: cursor.string()?,
-            table_name: cursor.string()?,
-            table_id: cursor.string()?,
-            new_table_name: cursor.string()?,
-            old_table_key: cursor.string()?,
-        },
-        WalCommandType::AddColumnsV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let idx_count = cursor.len()?;
-            let mut column_idx_list = Vec::with_capacity(idx_count);
-            for _ in 0..idx_count {
-                column_idx_list.push(cursor.u32()?);
-            }
+    };
+}
+
+decode_two_strings_u64_cmd!(
+    decode_wal_drop_database_v2,
+    DropDatabase,
+    db_name,
+    db_id,
+    create_ts
+);
+
+fn decode_wal_create_table_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::CreateTable {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        table_id: cursor.string()?,
+        table_def: decode_table_def(cursor)?,
+    })
+}
+
+fn decode_wal_drop_table_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::DropTable {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        table_name: cursor.string()?,
+        table_id: cursor.string()?,
+        create_ts: cursor.u64()?,
+        table_key: cursor.string()?,
+    })
+}
+
+fn decode_wal_create_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+    let index_id = cursor.string()?;
+    let index_base = decode_index_base(cursor)?;
+    let segment_count = cursor.len()?;
+    let mut segment_index_infos = Vec::with_capacity(segment_count);
+    for _ in 0..segment_count {
+        let segment_id = cursor.u32()?;
+        let chunk_infos = decode_wal_chunk_infos(cursor)?;
+        segment_index_infos.push(WalSegmentIndexInfo {
+            segment_id,
+            chunk_infos,
+        });
+    }
+    Some(WalCmd::CreateIndex {
+        db_name,
+        db_id,
+        table_name,
+        table_id,
+        index_id,
+        index_base,
+        segment_index_infos,
+        table_key: cursor.string()?,
+    })
+}
+
+fn decode_wal_drop_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::DropIndex {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        table_name: cursor.string()?,
+        table_id: cursor.string()?,
+        index_name: cursor.string()?,
+        index_id: cursor.string()?,
+        create_ts: cursor.u64()?,
+        index_key: cursor.string()?,
+    })
+}
+
+fn decode_wal_import_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::Import {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        table_name: cursor.string()?,
+        table_id: cursor.string()?,
+        segment_info: decode_segment_info(cursor)?,
+    })
+}
+
+fn decode_wal_append_v2(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd> {
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+    let range_count = cursor.len()?;
+    let mut row_ranges = Vec::with_capacity(range_count);
+    for _ in 0..range_count {
+        let segment_offset = cursor.u32()?;
+        let segment_id = cursor.u32()?;
+        row_ranges.push((WalRowId::new(segment_id, segment_offset), cursor.u64()?));
+    }
+    Some(WalCmd::Append {
+        db_name,
+        db_id,
+        table_name,
+        table_id,
+        row_ranges,
+        block: decode_wal_block(cursor, layout)?,
+    })
+}
+
+fn decode_wal_delete_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::Delete {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        table_name: cursor.string()?,
+        table_id: cursor.string()?,
+        row_ids: decode_wal_rows(cursor)?,
+    })
+}
+
+fn decode_wal_patch_v2(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd> {
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+    let row_ids = decode_wal_rows(cursor)?;
+    let columns = decode_wal_u64s(cursor)?;
+    let block = decode_wal_block(cursor, layout)?;
+    Some(WalCmd::Patch {
+        db_name,
+        db_id,
+        table_name,
+        table_id,
+        row_ids,
+        columns,
+        block,
+    })
+}
+
+fn decode_wal_checkpoint_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::Checkpoint {
+        max_commit_ts: cursor.u64()?,
+    })
+}
+
+fn decode_wal_compact_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+    let index_names = decode_wal_strings(cursor)?;
+    let index_ids = decode_wal_strings(cursor)?;
+    let new_segment_infos = decode_wal_segment_infos(cursor)?;
+    let deprecated_segment_ids = decode_wal_u32s(cursor)?;
+    Some(WalCmd::Compact {
+        db_name,
+        db_id,
+        table_name,
+        table_id,
+        index_names,
+        index_ids,
+        new_segment_infos,
+        deprecated_segment_ids,
+    })
+}
+
+fn decode_wal_dump_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+    let index_name = cursor.string()?;
+    let index_id = cursor.string()?;
+    let segment_id = cursor.u32()?;
+    let chunk_infos = decode_wal_chunk_infos(cursor)?;
+    let deprecate_ids = decode_wal_u32s(cursor)?;
+    Some(WalCmd::DumpIndex {
+        db_name,
+        db_id,
+        table_name,
+        table_id,
+        index_name,
+        index_id,
+        segment_id,
+        chunk_infos,
+        deprecate_ids,
+        table_key: cursor.string()?,
+    })
+}
+
+fn decode_wal_rename_table_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::RenameTable {
+        db_name: cursor.string()?,
+        db_id: cursor.string()?,
+        table_name: cursor.string()?,
+        table_id: cursor.string()?,
+        new_table_name: cursor.string()?,
+        old_table_key: cursor.string()?,
+    })
+}
+
+fn decode_wal_add_columns_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some({
+        {
+            let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+            let column_idx_list = decode_wal_u32s(cursor)?;
             let def_count = cursor.len()?;
             let mut column_defs = Vec::with_capacity(def_count);
             for _ in 0..def_count {
@@ -2068,27 +2334,20 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
                 table_key: cursor.string()?,
             }
         }
-        WalCommandType::DropColumnsV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let name_count = cursor.len()?;
-            let mut column_names = Vec::with_capacity(name_count);
-            for _ in 0..name_count {
-                column_names.push(cursor.string()?);
-            }
-            let id_count = cursor.len()?;
-            let mut column_ids = Vec::with_capacity(id_count);
-            for _ in 0..id_count {
-                column_ids.push(cursor.u64()? as u32);
-            }
+    })
+}
+
+fn decode_wal_drop_columns_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some({
+        {
+            let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+            let column_names = decode_wal_strings(cursor)?;
+            let column_ids: Vec<u32> = decode_wal_u64s(cursor)?
+                .into_iter()
+                .map(|id| id as u32)
+                .collect();
             let table_key = cursor.string()?;
-            let key_count = cursor.len()?;
-            let mut column_keys = Vec::with_capacity(key_count);
-            for _ in 0..key_count {
-                column_keys.push(cursor.string()?);
-            }
+            let column_keys = decode_wal_strings(cursor)?;
             WalCmd::DropColumns {
                 db_name,
                 db_id,
@@ -2106,11 +2365,13 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
         // (`WalCmdAlterIndexV2::WriteAdv`, `wal_entry_impl.cpp:1394`). The
         // parameters are the command's content - replay applies them - so they
         // are decoded rather than skipped.
-        WalCommandType::AlterIndexV2 => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
+    })
+}
+
+fn decode_wal_alter_index_v2(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some({
+        {
+            let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
             let index_name = cursor.string()?;
             let index_id = cursor.string()?;
             let count = cursor.len()?;
@@ -2134,96 +2395,110 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
         // (`WalCmd::ReadAdv` has no arm for it). It is kept as its own type so
         // the frame does not truncate the log, and so nothing pretends to be a
         // KV write it never was.
-        WalCommandType::AlterInfoV2 => WalCmd::AlterInfo,
-        WalCommandType::Cleanup => WalCmd::Cleanup {
-            timestamp: cursor.u64()?,
-        },
-        WalCommandType::CreateTableSnapshot => WalCmd::CreateTableSnapshot {
-            db_name: cursor.string()?,
-            table_name: cursor.string()?,
-            snapshot_name: cursor.string()?,
-            max_commit_ts: cursor.u64()?,
-        },
-        WalCommandType::CreateDbSnapshot => WalCmd::CreateDbSnapshot {
-            db_name: cursor.string()?,
-            snapshot_name: cursor.string()?,
-            max_commit_ts: cursor.u64()?,
-        },
-        WalCommandType::CreateSystemSnapshot => WalCmd::CreateSystemSnapshot {
-            snapshot_name: cursor.string()?,
-            max_commit_ts: cursor.u64()?,
-        },
-        WalCommandType::RestoreTableSnapshot => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let table_name = cursor.string()?;
-            let table_id = cursor.string()?;
-            let snapshot_name = cursor.string()?;
-            let table_def = {
-                use crate::wal::ddl_def::Reader;
-                let mut reader = Reader::new(cursor.remaining_slice());
-                let def = crate::wal::ddl_def::TableDef::read_adv(&mut reader).ok()?;
-                cursor.take(reader.pos())?;
-                def
-            };
-            let segment_count = cursor.len()?;
-            let mut segment_infos = Vec::with_capacity(segment_count);
-            for _ in 0..segment_count {
-                segment_infos.push(decode_segment_info(cursor)?);
-            }
-            let index_count = cursor.len()?;
-            let mut index_cmds = Vec::with_capacity(index_count);
-            for _ in 0..index_count {
-                index_cmds.push(decode_cmd(cursor, layout)?);
-            }
-            let file_count = cursor.len()?;
-            let mut files = Vec::with_capacity(file_count);
-            for _ in 0..file_count {
-                files.push(cursor.string()?);
-            }
-            WalCmd::RestoreTableSnapshot {
-                db_name,
-                db_id,
-                table_name,
-                table_id,
-                snapshot_name,
-                table_def,
-                segment_infos,
-                index_cmds,
-                files,
-            }
-        }
-        WalCommandType::RestoreDatabaseSnapshot => {
-            let db_name = cursor.string()?;
-            let db_id = cursor.string()?;
-            let db_comment = cursor.string()?;
-            let snapshot_name = cursor.string()?;
-            let table_count = cursor.len()?;
-            let mut table_cmds = Vec::with_capacity(table_count);
-            for _ in 0..table_count {
-                table_cmds.push(decode_cmd(cursor, layout)?);
-            }
-            WalCmd::RestoreDatabaseSnapshot {
-                db_name,
-                db_id,
-                db_comment,
-                snapshot_name,
-                table_cmds,
-            }
-        }
-        WalCommandType::RestoreSystemSnapshot => {
-            let snapshot_name = cursor.string()?;
-            let db_count = cursor.len()?;
-            let mut db_cmds = Vec::with_capacity(db_count);
-            for _ in 0..db_count {
-                db_cmds.push(decode_cmd(cursor, layout)?);
-            }
-            WalCmd::RestoreSystemSnapshot {
-                snapshot_name,
-                db_cmds,
-            }
-        }
-        WalCommandType::KvBatch => {
+    })
+}
+
+fn decode_wal_alter_info_v2(_cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some(WalCmd::AlterInfo)
+}
+
+fn decode_wal_cleanup(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    let timestamp = cursor.u64()?;
+    Some(WalCmd::Cleanup { timestamp })
+}
+
+fn decode_wal_create_table_snapshot(
+    cursor: &mut Cursor<'_>,
+    _layout: DataBlockLayout,
+) -> Option<WalCmd> {
+    Some(WalCmd::CreateTableSnapshot {
+        db_name: cursor.string()?,
+        table_name: cursor.string()?,
+        snapshot_name: cursor.string()?,
+        max_commit_ts: cursor.u64()?,
+    })
+}
+
+decode_two_strings_u64_cmd!(
+    decode_wal_create_db_snapshot,
+    CreateDbSnapshot,
+    db_name,
+    snapshot_name,
+    max_commit_ts
+);
+
+fn decode_wal_create_system_snapshot(
+    cursor: &mut Cursor<'_>,
+    _layout: DataBlockLayout,
+) -> Option<WalCmd> {
+    Some(WalCmd::CreateSystemSnapshot {
+        snapshot_name: cursor.string()?,
+        max_commit_ts: cursor.u64()?,
+    })
+}
+
+fn decode_wal_restore_table_snapshot(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+) -> Option<WalCmd> {
+    let (db_name, db_id, table_name, table_id) = decode_db_table_ids(cursor)?;
+    let snapshot_name = cursor.string()?;
+    let table_def = {
+        use crate::wal::ddl_def::Reader;
+        let mut reader = Reader::new(cursor.remaining_slice());
+        let def = crate::wal::ddl_def::TableDef::read_adv(&mut reader).ok()?;
+        cursor.take(reader.pos())?;
+        def
+    };
+    let segment_infos = decode_wal_segment_infos(cursor)?;
+    let index_cmds = decode_wal_cmds(cursor, layout)?;
+    let files = decode_wal_strings(cursor)?;
+    Some(WalCmd::RestoreTableSnapshot {
+        db_name,
+        db_id,
+        table_name,
+        table_id,
+        snapshot_name,
+        table_def,
+        segment_infos,
+        index_cmds,
+        files,
+    })
+}
+
+fn decode_wal_restore_database_snapshot(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+) -> Option<WalCmd> {
+    let db_name = cursor.string()?;
+    let db_id = cursor.string()?;
+    let db_comment = cursor.string()?;
+    let snapshot_name = cursor.string()?;
+    let table_cmds = decode_wal_cmds(cursor, layout)?;
+    Some(WalCmd::RestoreDatabaseSnapshot {
+        db_name,
+        db_id,
+        db_comment,
+        snapshot_name,
+        table_cmds,
+    })
+}
+
+fn decode_wal_restore_system_snapshot(
+    cursor: &mut Cursor<'_>,
+    layout: DataBlockLayout,
+) -> Option<WalCmd> {
+    let snapshot_name = cursor.string()?;
+    let db_cmds = decode_wal_cmds(cursor, layout)?;
+    Some(WalCmd::RestoreSystemSnapshot {
+        snapshot_name,
+        db_cmds,
+    })
+}
+
+fn decode_wal_kv_batch(cursor: &mut Cursor<'_>, _layout: DataBlockLayout) -> Option<WalCmd> {
+    Some({
+        {
             let kind = KvBatchKind::from_u8(cursor.u8()?)?;
             let count = cursor.len()?;
             let mut writes = Vec::with_capacity(count);
@@ -2236,7 +2511,6 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
             }
             WalCmd::KvBatch { kind, writes }
         }
-        _ => return None,
     })
 }
 
@@ -2261,1087 +2535,5 @@ pub fn append_entries(path: impl AsRef<Path>, entries: &[WalEntry]) -> Result<()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    const DEFAULT_VECTOR_SIZE: usize = 8192;
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:48` (`MockTableDesc2`).
-    fn mock_table_desc2() -> crate::wal::ddl_def::TableDef {
-        use crate::wal::ddl_def::{
-            ColumnDef, ConstantExpr, ConstraintType as RefConstraint, DataType,
-            LogicalType as RefLogical, TableDef, TypeInfo,
-        };
-        let col = |id, lt, name: &str, cons: Vec<RefConstraint>| ColumnDef {
-            id,
-            column_type: DataType {
-                logical_type: lt,
-                type_info: TypeInfo::None,
-            },
-            name: name.to_string(),
-            constraints: cons,
-            comment: String::new(),
-            default_expr: ConstantExpr::Null,
-            build_bloom_filter: false,
-        };
-        TableDef {
-            schema_name: "default_db".to_string(),
-            table_name: "tbl1".to_string(),
-            table_comment: String::new(),
-            columns: vec![
-                col(
-                    0,
-                    RefLogical::TinyInt,
-                    "tiny_int_col",
-                    vec![RefConstraint::Unique, RefConstraint::NotNull],
-                ),
-                col(
-                    1,
-                    RefLogical::BigInt,
-                    "big_int_col",
-                    vec![RefConstraint::PrimaryKey],
-                ),
-                col(
-                    2,
-                    RefLogical::Double,
-                    "double_col",
-                    vec![RefConstraint::NotNull],
-                ),
-            ],
-        }
-    }
-
-    /// C++: `wal_entry_ut.cpp:83` (`MakeSegmentInfo`). Note the reference
-    /// builds a local `block_infos_` vector and never assigns it, so the
-    /// returned `block_infos_` stays empty; mirror that.
-    fn make_segment_info(
-        row_count: usize,
-        _commit_ts: TxnTimeStamp,
-        column_count: usize,
-    ) -> WalSegmentInfo {
-        WalSegmentInfo {
-            segment_id: 0,
-            column_count: column_count as u64,
-            row_count: row_count as u64,
-            actual_row_count: row_count as u64,
-            row_capacity: (row_count * 2) as u64,
-            block_infos: Vec::new(),
-        }
-    }
-
-    fn mock_block_columns(row_count: usize) -> Vec<crate::wal::block::BlockColumn> {
-        use crate::wal::block::{BlockColumn, ColumnValues};
-        use crate::wal::ddl_def::{DataType, LogicalType, TypeInfo};
-        let bools: Vec<bool> = (0..row_count).map(|i| i % 2 == 0).collect();
-        let tinies: Vec<i8> = (0..row_count).map(|i| i as i8).collect();
-        vec![
-            BlockColumn::new(
-                DataType {
-                    logical_type: LogicalType::Boolean,
-                    type_info: TypeInfo::None,
-                },
-                ColumnValues::Bools(bools),
-            ),
-            BlockColumn::new(
-                DataType {
-                    logical_type: LogicalType::TinyInt,
-                    type_info: TypeInfo::None,
-                },
-                ColumnValues::TinyInts(tinies),
-            ),
-        ]
-    }
-
-    fn data_entry(commit_ts: TxnTimeStamp) -> WalEntry {
-        let row_count = DEFAULT_VECTOR_SIZE;
-        WalEntry::new(
-            0,
-            commit_ts,
-            vec![
-                WalCmd::CreateDatabase {
-                    db_name: "default2".to_string(),
-                    db_id: "1".to_string(),
-                    db_comment: "default2_comment".to_string(),
-                },
-                WalCmd::CreateTable {
-                    db_name: "default_db".to_string(),
-                    db_id: "0".to_string(),
-                    table_id: "1".to_string(),
-                    table_def: mock_table_desc2(),
-                },
-                WalCmd::Import {
-                    db_name: "default_db".to_string(),
-                    db_id: "0".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "1".to_string(),
-                    segment_info: make_segment_info(row_count, commit_ts, 2),
-                },
-                WalCmd::Append {
-                    db_name: "db1".to_string(),
-                    db_id: "2".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "1".to_string(),
-                    row_ranges: vec![(WalRowId::new(0, 0), 8192)],
-                    block: mock_block_columns(row_count),
-                },
-            ],
-        )
-    }
-
-    /// C++: `wal_entry_ut.cpp:103` (`MockWalFile`).
-    fn mock_wal_file(path: &Path) {
-        for commit_ts in 0..3u64 {
-            append_entries(path, &[data_entry(commit_ts)]).unwrap();
-        }
-        append_entries(
-            path,
-            &[WalEntry::new(
-                0,
-                5,
-                vec![WalCmd::Compact {
-                    db_name: "db1".to_string(),
-                    db_id: "2".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "1".to_string(),
-                    index_names: Vec::new(),
-                    index_ids: Vec::new(),
-                    new_segment_infos: (0..3).map(|_| make_segment_info(1, 0, 2)).collect(),
-                    deprecated_segment_ids: vec![0, 1, 2],
-                }],
-            )],
-        )
-        .unwrap();
-        append_entries(
-            path,
-            &[WalEntry::new(
-                0,
-                3,
-                vec![WalCmd::Checkpoint { max_commit_ts: 123 }],
-            )],
-        )
-        .unwrap();
-        append_entries(
-            path,
-            &[WalEntry::new(
-                0,
-                4,
-                vec![WalCmd::DropTable {
-                    db_name: "db1".to_string(),
-                    db_id: "2".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "1".to_string(),
-                    create_ts: 1,
-                    table_key: "table_key".to_string(),
-                }],
-            )],
-        )
-        .unwrap();
-    }
-
-    async fn wal_entry_offsets(path: &Path) -> Vec<usize> {
-        let mut offsets = Vec::new();
-        let mut iter = WalEntryIterator::make(path, false).await.unwrap();
-        while iter.has_next() {
-            offsets.push(iter.get_offset());
-            if iter.next().is_none() {
-                break;
-            }
-        }
-        offsets
-    }
-
-    fn corrupt_entry(path: &Path, entry_offset: usize) {
-        let offset = entry_offset + WAL_ENTRY_HEADER_LEN;
-        let mut buf = std::fs::read(path).unwrap();
-        buf[offset] ^= 0xFF;
-        std::fs::write(path, buf).unwrap();
-    }
-
-    async fn mock_wal_file_without_checkpoint(path: &Path) -> Vec<usize> {
-        mock_wal_file(path);
-        let offsets = wal_entry_offsets(path).await;
-        assert!(
-            offsets.len() >= 5,
-            "mock WAL produced {} entries",
-            offsets.len()
-        );
-        let file = OpenOptions::new().write(true).open(path).unwrap();
-        file.set_len(offsets[4] as u64).unwrap();
-        offsets[..4].to_vec()
-    }
-
-    async fn mock_wal_pair(newer: &Path, older: &Path) -> Vec<usize> {
-        mock_wal_file(older);
-        mock_wal_file_without_checkpoint(newer).await
-    }
-
-    async fn replay_to_first_checkpoint(iterator: &mut WalListIterator) -> TxnTimeStamp {
-        let mut max_commit_ts = 0;
-        while iterator.has_next().await {
-            let Some(entry) = iterator.next() else {
-                break;
-            };
-            if let Some(ts) = entry.checkpoint_ts() {
-                max_commit_ts = ts;
-                break;
-            }
-        }
-        max_commit_ts
-    }
-
-    async fn drain_wal_list(iterator: &mut WalListIterator) -> Vec<TxnTimeStamp> {
-        let mut commit_tss = Vec::new();
-        while iterator.has_next().await {
-            let Some(entry) = iterator.next() else {
-                break;
-            };
-            commit_tss.push(entry.commit_ts);
-        }
-        commit_tss
-    }
-
-    /// The command encoding is byte-for-byte the reference's writer
-    /// (`WalEntry::WriteAdv` at `wal_entry_impl.cpp:2193` +
-    /// `WalCmdDeleteV2::WriteAdv` at `:1345`). The expected frame is spelled
-    /// out field by field — `[size][checksum][txn_id][commit_ts][cmd_count]`
-    /// `[type][db_name][db_id][table_name][table_id][row_count]`
-    /// `[segment_id][segment_offset][size]` — and the checksum is filled in
-    /// with the shared CRC-32/IEEE (`crc32_ieee`), which is what
-    /// `CRC32IEEE::makeCRC` computes with the checksum field zeroed.
-    #[tokio::test]
-    async fn delete_entry_matches_the_cpp_writer_byte_for_byte() {
-        let entry = WalEntry::new(
-            3,
-            7,
-            vec![WalCmd::Delete {
-                db_name: "db1".to_string(),
-                db_id: "1".to_string(),
-                table_name: "tbl1".to_string(),
-                table_id: "2".to_string(),
-                row_ids: vec![WalRowId::new(1, 3)],
-            }],
-        );
-
-        let size = 70i32;
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&size.to_le_bytes()); // size_
-        expected.extend_from_slice(&0u32.to_le_bytes()); // checksum_, patched below
-        expected.extend_from_slice(&3i64.to_le_bytes()); // txn_id_
-        expected.extend_from_slice(&7u64.to_le_bytes()); // commit_ts_
-        expected.extend_from_slice(&1i32.to_le_bytes()); // cmd count
-        expected.push(25); // WalCommandType::DELETE_V2
-        for text in ["db1", "1", "tbl1", "2"] {
-            expected.extend_from_slice(&(text.len() as i32).to_le_bytes());
-            expected.extend_from_slice(text.as_bytes());
-        }
-        expected.extend_from_slice(&1i32.to_le_bytes()); // row id count
-                                                         // `RowID` is a union over `u64` whose little-endian members are
-                                                         // `{segment_offset_, segment_id_}` in that order
-                                                         // (`src/parser/type/complex/row_id.h:36-47`).
-        expected.extend_from_slice(&3u32.to_le_bytes()); // segment_offset
-        expected.extend_from_slice(&1u32.to_le_bytes()); // segment_id
-        expected.extend_from_slice(&size.to_le_bytes()); // trailing size copy
-        assert_eq!(expected.len(), size as usize);
-        let checksum = crc32_ieee(&expected);
-        expected[4..8].copy_from_slice(&checksum.to_le_bytes());
-
-        let mut written = Vec::new();
-        entry.write_adv(&mut written);
-        assert_eq!(written, expected);
-        assert_eq!(entry.size_in_bytes(), size as usize);
-        assert_eq!(WalEntry::read_adv(&written), Some((entry, size as usize)));
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:212` (`ReadWriteV2`).
-    #[tokio::test]
-    async fn read_write_v2_roundtrips_every_command() {
-        let entry = WalEntry::new(
-            0,
-            0,
-            vec![
-                WalCmd::CreateDatabase {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    db_comment: "default2_comment".to_string(),
-                },
-                WalCmd::DropDatabase {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    create_ts: 1,
-                },
-                WalCmd::CreateTable {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_id: "2".to_string(),
-                    table_def: mock_table_desc2(),
-                },
-                WalCmd::DropTable {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    create_ts: 1,
-                    table_key: "table_key".to_string(),
-                },
-                WalCmd::Import {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    segment_info: make_segment_info(100, 8, 2),
-                },
-                WalCmd::CreateIndex {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    index_id: "3".to_string(),
-                    index_base: {
-                        use crate::wal::index_def::{IndexBase, IndexDef, IndexType};
-                        IndexDef::Secondary {
-                            base: IndexBase {
-                                index_type: IndexType::Secondary,
-                                index_name: "idx1".to_string(),
-                                index_comment: "test comment".to_string(),
-                                file_name: "idx1_tbl1".to_string(),
-                                column_names: vec!["col1".to_string(), "col2".to_string()],
-                            },
-                            cardinality: 0,
-                            is_json: false,
-                        }
-                    },
-                    segment_index_infos: Vec::new(),
-                    table_key: "table_key".to_string(),
-                },
-                WalCmd::DropIndex {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    index_name: "idx1".to_string(),
-                    index_id: "3".to_string(),
-                    create_ts: 1,
-                    index_key: "index_key".to_string(),
-                },
-                WalCmd::Append {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    row_ranges: vec![(WalRowId::new(0, 0), DEFAULT_VECTOR_SIZE as u64)],
-                    block: mock_block_columns(DEFAULT_VECTOR_SIZE),
-                },
-                WalCmd::Delete {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    row_ids: vec![WalRowId::new(1, 3)],
-                },
-                WalCmd::Checkpoint { max_commit_ts: 123 },
-                WalCmd::Compact {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    index_names: Vec::new(),
-                    index_ids: Vec::new(),
-                    new_segment_infos: (0..3).map(|_| make_segment_info(1, 0, 2)).collect(),
-                    deprecated_segment_ids: vec![0, 1, 2],
-                },
-                WalCmd::DumpIndex {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    index_name: "idx1".to_string(),
-                    index_id: "3".to_string(),
-                    segment_id: 0,
-                    chunk_infos: vec![WalChunkIndexInfo {
-                        chunk_id: 2,
-                        base_name: "base_name".to_string(),
-                        base_row_id: WalRowId::new(0, 0),
-                        row_count: 4,
-                        term_count: 0,
-                        index_size: 0,
-                        deprecate_ts: 0,
-                    }],
-                    deprecate_ids: vec![0, 1],
-                    table_key: "table_key".to_string(),
-                },
-                WalCmd::RenameTable {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    new_table_name: "tbl2".to_string(),
-                    old_table_key: "old_table_key".to_string(),
-                },
-                WalCmd::AddColumns {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    column_idx_list: vec![3, 4],
-                    column_defs: vec![
-                        {
-                            use crate::wal::ddl_def::{
-                                ColumnDef as RCol, ConstantExpr as RConst, DataType as RType,
-                                LogicalType as RLogic, TypeInfo as RTI,
-                            };
-                            RCol {
-                                id: 3,
-                                column_type: RType {
-                                    logical_type: RLogic::Boolean,
-                                    type_info: RTI::None,
-                                },
-                                name: "boolean_col".to_string(),
-                                constraints: Vec::new(),
-                                comment: String::new(),
-                                default_expr: RConst::Null,
-                                build_bloom_filter: false,
-                            }
-                        },
-                        {
-                            use crate::wal::ddl_def::{
-                                ColumnDef as RCol, ConstantExpr as RConst, DataType as RType,
-                                EmbeddingDataType as RElem, LogicalType as RLogic, TypeInfo as RTI,
-                            };
-                            RCol {
-                                id: 4,
-                                column_type: RType {
-                                    logical_type: RLogic::Embedding,
-                                    type_info: RTI::Embedding {
-                                        element_type: RElem::Float,
-                                        dimension: 16,
-                                    },
-                                },
-                                name: "embedding_col".to_string(),
-                                constraints: Vec::new(),
-                                comment: String::new(),
-                                default_expr: RConst::Null,
-                                build_bloom_filter: false,
-                            }
-                        },
-                    ],
-                    table_key: "table_key".to_string(),
-                },
-                WalCmd::DropColumns {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    column_names: vec!["boolean_col".to_string(), "embedding_col".to_string()],
-                    column_ids: vec![3, 4],
-                    table_key: "table_key".to_string(),
-                    column_keys: vec!["column_key1".to_string(), "column_key2".to_string()],
-                },
-                WalCmd::KvBatch {
-                    kind: KvBatchKind::Catalog,
-                    writes: vec![
-                        (b"tbl:1".to_vec(), b"value".to_vec()),
-                        (b"idx:2".to_vec(), Vec::new()),
-                    ],
-                },
-                WalCmd::CreateTableSnapshot {
-                    db_name: "db1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    snapshot_name: "snap1".to_string(),
-                    max_commit_ts: 7,
-                },
-                WalCmd::CreateDbSnapshot {
-                    db_name: "db1".to_string(),
-                    snapshot_name: "snap2".to_string(),
-                    max_commit_ts: 9,
-                },
-                WalCmd::CreateSystemSnapshot {
-                    snapshot_name: "snap3".to_string(),
-                    max_commit_ts: 11,
-                },
-                WalCmd::RestoreTableSnapshot {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    table_name: "tbl1".to_string(),
-                    table_id: "2".to_string(),
-                    snapshot_name: "snap1".to_string(),
-                    table_def: mock_table_desc2(),
-                    segment_infos: vec![make_segment_info(100, 8, 2)],
-                    index_cmds: vec![WalCmd::CreateIndex {
-                        db_name: "db1".to_string(),
-                        db_id: "1".to_string(),
-                        table_name: "tbl1".to_string(),
-                        table_id: "2".to_string(),
-                        index_id: "3".to_string(),
-                        index_base: {
-                            use crate::wal::index_def::{IndexBase, IndexDef, IndexType};
-                            IndexDef::Secondary {
-                                base: IndexBase {
-                                    index_type: IndexType::Secondary,
-                                    index_name: "idx1".to_string(),
-                                    index_comment: String::new(),
-                                    file_name: "idx1_tbl1".to_string(),
-                                    column_names: vec!["col1".to_string()],
-                                },
-                                cardinality: 0,
-                                is_json: false,
-                            }
-                        },
-                        segment_index_infos: Vec::new(),
-                        table_key: "table_key".to_string(),
-                    }],
-                    files: vec![
-                        "db_1/tbl_2/seg_0/blk_0/0.col".to_string(),
-                        "db_1/tbl_2/seg_0/blk_0/version".to_string(),
-                    ],
-                },
-                WalCmd::RestoreDatabaseSnapshot {
-                    db_name: "db1".to_string(),
-                    db_id: "1".to_string(),
-                    db_comment: String::new(),
-                    snapshot_name: "snap2".to_string(),
-                    table_cmds: vec![WalCmd::RestoreTableSnapshot {
-                        db_name: "db1".to_string(),
-                        db_id: "1".to_string(),
-                        table_name: "tbl1".to_string(),
-                        table_id: "2".to_string(),
-                        snapshot_name: "snap2".to_string(),
-                        table_def: mock_table_desc2(),
-                        segment_infos: Vec::new(),
-                        index_cmds: Vec::new(),
-                        files: vec!["db_1/tbl_2/seg_0/blk_0/0.col".to_string()],
-                    }],
-                },
-                WalCmd::RestoreSystemSnapshot {
-                    snapshot_name: "snap3".to_string(),
-                    db_cmds: vec![WalCmd::RestoreDatabaseSnapshot {
-                        db_name: "db1".to_string(),
-                        db_id: "1".to_string(),
-                        db_comment: "c".to_string(),
-                        snapshot_name: "snap3".to_string(),
-                        table_cmds: Vec::new(),
-                    }],
-                },
-            ],
-        );
-
-        let expected = entry.size_in_bytes();
-        let mut buf = Vec::with_capacity(expected);
-        entry.write_adv(&mut buf);
-        assert_eq!(buf.len(), expected);
-
-        let (decoded, consumed) = WalEntry::read_adv(&buf).expect("decode entry");
-        assert_eq!(decoded, entry);
-        assert_eq!(consumed, expected);
-    }
-
-    /// `WalCmdCreateTableSnapshot::WriteAdv` (`wal_entry_impl.cpp:1289`),
-    /// `WalCmdCreateDBSnapshot::WriteAdv` (`:1297`) and
-    /// `WalCmdCreateSystemSnapshot::WriteAdv` (`:1304`): the type byte, then
-    /// each string as `[i32 length][bytes]`, then the `max_commit_ts` as a
-    /// little-endian `u64`.
-    #[tokio::test]
-    async fn create_snapshot_commands_write_the_reference_layout() {
-        fn string(bytes: &mut Vec<u8>, value: &str) {
-            bytes.extend_from_slice(&(value.len() as i32).to_le_bytes());
-            bytes.extend_from_slice(value.as_bytes());
-        }
-
-        let mut buf = Vec::new();
-        encode_cmd(
-            &mut buf,
-            &WalCmd::CreateTableSnapshot {
-                db_name: "default_db".to_string(),
-                table_name: "snap_t".to_string(),
-                snapshot_name: "s1".to_string(),
-                max_commit_ts: 21,
-            },
-        );
-        let mut want = vec![110u8];
-        string(&mut want, "default_db");
-        string(&mut want, "snap_t");
-        string(&mut want, "s1");
-        want.extend_from_slice(&21u64.to_le_bytes());
-        assert_eq!(buf, want);
-
-        let mut buf = Vec::new();
-        encode_cmd(
-            &mut buf,
-            &WalCmd::CreateDbSnapshot {
-                db_name: "default_db".to_string(),
-                snapshot_name: "s2".to_string(),
-                max_commit_ts: 23,
-            },
-        );
-        let mut want = vec![111u8];
-        string(&mut want, "default_db");
-        string(&mut want, "s2");
-        want.extend_from_slice(&23u64.to_le_bytes());
-        assert_eq!(buf, want);
-
-        let mut buf = Vec::new();
-        encode_cmd(
-            &mut buf,
-            &WalCmd::CreateSystemSnapshot {
-                snapshot_name: "s3".to_string(),
-                max_commit_ts: 25,
-            },
-        );
-        let mut want = vec![112u8];
-        string(&mut want, "s3");
-        want.extend_from_slice(&25u64.to_le_bytes());
-        assert_eq!(buf, want);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:339`
-    /// (`WalEntryIterator`).
-    #[tokio::test]
-    async fn wal_entry_iterator_replay_stops_at_checkpoint() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        mock_wal_file(&wal_file);
-
-        let mut iterator = WalEntryIterator::make(&wal_file, true).await.unwrap();
-        assert_eq!(iterator.get_all_entries().len(), 6);
-
-        let mut replay_entries = Vec::new();
-        let mut max_commit_ts = 0;
-        let mut iterator = WalEntryIterator::make(&wal_file, true).await.unwrap();
-        while iterator.has_next() {
-            let Some(entry) = iterator.next() else {
-                break;
-            };
-            if let Some(ts) = entry.checkpoint_ts() {
-                max_commit_ts = ts;
-                break;
-            }
-            replay_entries.push(entry);
-        }
-        while iterator.has_next() {
-            let Some(entry) = iterator.next() else {
-                break;
-            };
-            if entry.commit_ts > max_commit_ts {
-                replay_entries.push(entry);
-            }
-        }
-
-        assert_eq!(max_commit_ts, 123);
-        assert_eq!(replay_entries.len(), 1);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:409`
-    /// (`WalListIterator`).
-    #[tokio::test]
-    async fn wal_list_iterator_replay_stops_at_checkpoint() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        mock_wal_file(&wal_file1);
-        mock_wal_file(&wal_file2);
-
-        let mut iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2.clone()])
-            .await
-            .unwrap();
-        assert_eq!(drain_wal_list(&mut iterator).await.len(), 12);
-
-        let mut iterator = WalListIterator::new(&[wal_file1, wal_file2]).await.unwrap();
-        let mut replay_entries = Vec::new();
-        let mut max_commit_ts = 0;
-        while iterator.has_next().await {
-            let Some(entry) = iterator.next() else {
-                break;
-            };
-            if let Some(ts) = entry.checkpoint_ts() {
-                max_commit_ts = ts;
-                break;
-            }
-            replay_entries.push(entry);
-        }
-        while iterator.has_next().await {
-            let Some(entry) = iterator.next() else {
-                break;
-            };
-            if entry.commit_ts > max_commit_ts {
-                replay_entries.push(entry);
-            }
-        }
-        assert_eq!(max_commit_ts, 123);
-        assert_eq!(replay_entries.len(), 1);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:564`
-    /// (`DamagedEntryBeforeCheckpointIsIgnored`).
-    #[tokio::test]
-    async fn damaged_entry_before_checkpoint_is_ignored() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        mock_wal_file(&wal_file);
-        let offsets = wal_entry_offsets(&wal_file).await;
-        assert!(!offsets.is_empty());
-        let size_before = std::fs::metadata(&wal_file).unwrap().len();
-        corrupt_entry(&wal_file, offsets[0]);
-
-        let mut iterator = WalListIterator::new(std::slice::from_ref(&wal_file))
-            .await
-            .unwrap();
-        assert_eq!(replay_to_first_checkpoint(&mut iterator).await, 123);
-        assert_eq!(std::fs::metadata(&wal_file).unwrap().len(), size_before);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:582`
-    /// (`DamagedEntryTruncatesWalFile`).
-    #[tokio::test]
-    async fn damaged_entry_truncates_wal_file() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let offsets = mock_wal_pair(&wal_file1, &wal_file2).await;
-        corrupt_entry(&wal_file1, offsets[2]);
-
-        let mut iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2])
-            .await
-            .unwrap();
-        assert_eq!(replay_to_first_checkpoint(&mut iterator).await, 123);
-        assert_eq!(
-            std::fs::metadata(&wal_file1).unwrap().len(),
-            offsets[2] as u64
-        );
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:597`
-    /// (`DamagedFirstEntryDropsWalFile`).
-    #[tokio::test]
-    async fn damaged_first_entry_drops_wal_file() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let offsets = mock_wal_pair(&wal_file1, &wal_file2).await;
-        corrupt_entry(&wal_file1, offsets[0]);
-
-        let mut iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2.clone()])
-            .await
-            .unwrap();
-        assert_eq!(replay_to_first_checkpoint(&mut iterator).await, 123);
-        assert!(!wal_file1.exists());
-        assert!(wal_file2.exists());
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:614`
-    /// (`DamagedTailAfterCheckpointIsTruncated`).
-    #[tokio::test]
-    async fn damaged_tail_after_checkpoint_is_truncated() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        mock_wal_file(&wal_file);
-        let offsets = wal_entry_offsets(&wal_file).await;
-        assert_eq!(offsets.len(), 6);
-        corrupt_entry(&wal_file, offsets[5]);
-
-        let mut iterator = WalListIterator::new(std::slice::from_ref(&wal_file))
-            .await
-            .unwrap();
-        let drained = drain_wal_list(&mut iterator).await;
-        assert_eq!(
-            std::fs::metadata(&wal_file).unwrap().len(),
-            offsets[5] as u64
-        );
-        assert_eq!(drained.len(), 5);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:634`
-    /// (`DamagedOlderFileDropsNewerOnes`).
-    #[tokio::test]
-    async fn damaged_older_file_drops_newer_ones() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let wal_file3 = dir.path().join("wal3.log");
-        let offsets = mock_wal_pair(&wal_file1, &wal_file3).await;
-        mock_wal_file_without_checkpoint(&wal_file2).await;
-        assert_eq!(offsets.len(), 4);
-
-        corrupt_entry(&wal_file1, offsets[2]);
-        corrupt_entry(&wal_file2, offsets[0]);
-
-        let mut iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2.clone(), wal_file3])
-            .await
-            .unwrap();
-        let drained = drain_wal_list(&mut iterator).await;
-        assert_eq!(
-            std::fs::metadata(&wal_file1).unwrap().len(),
-            offsets[2] as u64
-        );
-        assert!(!wal_file2.exists());
-        assert_eq!(drained.len(), 6);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:657`
-    /// (`NoCheckpointStillPurgesDamage`).
-    #[tokio::test]
-    async fn no_checkpoint_still_purges_damage() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let offsets = mock_wal_file_without_checkpoint(&wal_file1).await;
-        mock_wal_file_without_checkpoint(&wal_file2).await;
-        assert_eq!(offsets.len(), 4);
-        corrupt_entry(&wal_file1, offsets[1]);
-
-        let mut iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2])
-            .await
-            .unwrap();
-        let drained = drain_wal_list(&mut iterator).await;
-        assert_eq!(
-            std::fs::metadata(&wal_file1).unwrap().len(),
-            offsets[1] as u64
-        );
-        assert_eq!(drained.len(), 5);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:676`
-    /// (`TornTailStopsIteration`).
-    #[tokio::test]
-    async fn torn_tail_stops_iteration() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        mock_wal_file(&wal_file);
-        let offsets = wal_entry_offsets(&wal_file).await;
-        assert!(offsets.len() >= 6);
-        let file = OpenOptions::new().write(true).open(&wal_file).unwrap();
-        file.set_len(offsets[5] as u64 + 5).unwrap();
-
-        let mut iter = WalEntryIterator::make(&wal_file, false).await.unwrap();
-        let entries = iter.get_all_entries();
-        assert_eq!(entries.len(), 5);
-        assert!(!iter.is_good());
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:713`
-    /// (`CorruptedTrailingSizeIsRecoveredByForwardScan`).
-    #[tokio::test]
-    async fn corrupted_trailing_size_is_recovered_by_forward_scan() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        mock_wal_file(&wal_file);
-        let offsets = wal_entry_offsets(&wal_file).await;
-        assert!(offsets.len() >= 6);
-
-        let mut buf = std::fs::read(&wal_file).unwrap();
-        let leading =
-            i32::from_le_bytes(buf[offsets[5]..offsets[5] + 4].try_into().unwrap()) as usize;
-        let trail_pos = offsets[5] + leading - 4;
-        buf[trail_pos..trail_pos + 4].copy_from_slice(&1024i32.to_le_bytes());
-        std::fs::write(&wal_file, buf).unwrap();
-
-        let mut iterator = WalListIterator::new(std::slice::from_ref(&wal_file))
-            .await
-            .unwrap();
-        let drained = drain_wal_list(&mut iterator).await;
-        assert_eq!(
-            std::fs::metadata(&wal_file).unwrap().len(),
-            offsets[5] as u64
-        );
-        assert_eq!(drained.len(), 5);
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:735`
-    /// (`EmptyWalFileIsNotAnError`).
-    #[tokio::test]
-    async fn empty_wal_file_is_not_an_error() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        std::fs::write(&wal_file, []).unwrap();
-
-        let mut iter = WalEntryIterator::make(&wal_file, false).await.unwrap();
-        assert!(iter.get_all_entries().is_empty());
-        assert!(iter.is_good());
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:749`
-    /// (`FileShorterThanEntrySize`).
-    #[tokio::test]
-    async fn file_shorter_than_entry_size_is_empty() {
-        let dir = tempdir().unwrap();
-        let wal_file = dir.path().join("wal.log");
-        mock_wal_file(&wal_file);
-        let file = OpenOptions::new().write(true).open(&wal_file).unwrap();
-        file.set_len(2).unwrap();
-
-        let mut forward = WalEntryIterator::make(&wal_file, false).await.unwrap();
-        assert!(forward.get_all_entries().is_empty());
-        assert!(!forward.is_good());
-
-        let mut backward = WalEntryIterator::make(&wal_file, true).await.unwrap();
-        assert!(backward.get_all_entries().is_empty());
-        assert!(!backward.is_good());
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:768`
-    /// (`AllFilesPurgedLeavesEmptyList`).
-    #[tokio::test]
-    async fn all_files_purged_leaves_empty_list() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let offsets1 = mock_wal_file_without_checkpoint(&wal_file1).await;
-        let offsets2 = mock_wal_file_without_checkpoint(&wal_file2).await;
-        assert_eq!(offsets1.len(), 4);
-        assert_eq!(offsets2.len(), 4);
-
-        corrupt_entry(&wal_file1, offsets1[0]);
-        corrupt_entry(&wal_file2, offsets2[0]);
-
-        let mut iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2.clone()])
-            .await
-            .unwrap();
-        assert!(!wal_file1.exists());
-        assert!(!wal_file2.exists());
-        assert!(!iterator.has_next().await);
-        assert!(iterator.next().is_none());
-    }
-
-    /// C++: `src/unit_test/storage/wal/wal_entry_ut.cpp:793`
-    /// (`DamageAccumulatesToCheckpointFile`).
-    #[tokio::test]
-    async fn damage_accumulates_to_checkpoint_file() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let wal_file3 = dir.path().join("wal3.log");
-        let wal_file4 = dir.path().join("wal4.log");
-        let offsets1 = mock_wal_file_without_checkpoint(&wal_file1).await;
-        mock_wal_file_without_checkpoint(&wal_file2).await;
-        let offsets3 = mock_wal_file_without_checkpoint(&wal_file3).await;
-        mock_wal_file(&wal_file4);
-        assert_eq!(offsets1.len(), 4);
-        assert_eq!(offsets3.len(), 4);
-
-        corrupt_entry(&wal_file1, offsets1[2]);
-        corrupt_entry(&wal_file3, offsets3[0]);
-
-        let mut iterator = WalListIterator::new(&[
-            wal_file1.clone(),
-            wal_file2.clone(),
-            wal_file3.clone(),
-            wal_file4.clone(),
-        ])
-        .await
-        .unwrap();
-        assert_eq!(
-            std::fs::metadata(&wal_file1).unwrap().len(),
-            offsets1[2] as u64
-        );
-        assert!(wal_file2.exists());
-        assert!(!wal_file3.exists());
-        assert!(wal_file4.exists());
-        assert_eq!(replay_to_first_checkpoint(&mut iterator).await, 123);
-    }
-
-    /// The purge drops only files it has to; the retained list starts at the
-    /// checkpoint file. C++: `wal_entry_impl.cpp:2532`.
-    #[tokio::test]
-    async fn purge_keeps_the_checkpoint_file_at_the_front() {
-        let dir = tempdir().unwrap();
-        let wal_file1 = dir.path().join("wal.log");
-        let wal_file2 = dir.path().join("wal2.log");
-        let offsets = mock_wal_pair(&wal_file1, &wal_file2).await;
-        corrupt_entry(&wal_file1, offsets[0]);
-
-        let iterator = WalListIterator::new(&[wal_file1.clone(), wal_file2.clone()])
-            .await
-            .unwrap();
-        assert_eq!(iterator.files().len(), 1);
-        assert_eq!(iterator.files()[0], wal_file2);
-    }
-
-    /// A command type the port does not model must not truncate the log.
-    ///
-    /// `ALTER_INDEX_V2` carries an `InitParameter` list; `decode_cmd` used to
-    /// return `None` for it, and `decode_entries` stops at the first `None`, so
-    /// every later commit in that log — the rows a restart has to replay — was
-    /// silently dropped.
-    #[test]
-    fn an_alter_index_frame_does_not_truncate_the_log() {
-        // One frame: ALTER_INDEX_V2 with six strings and one parameter, then a
-        // CHECKPOINT_V2 in the *next* frame.
-        let mut alter = Vec::new();
-        put_i32(&mut alter, 0); // size
-        put_u32(&mut alter, 0); // checksum
-        put_i64(&mut alter, 7); // txn id
-        put_u64(&mut alter, 20); // commit ts
-        put_i32(&mut alter, 1); // one command
-        put_i8(&mut alter, WalCommandType::AlterIndexV2 as i8);
-        for s in ["db", "1", "t", "2", "idx", "3"] {
-            put_str(&mut alter, s);
-        }
-        put_i32(&mut alter, 1); // one parameter
-        put_str(&mut alter, "compress_to_rabitq");
-        put_str(&mut alter, "");
-        put_i32(&mut alter, 0); // trailing size
-        let size = alter.len() as i32;
-        alter[0..4].copy_from_slice(&size.to_le_bytes());
-        let end = alter.len();
-        alter[end - 4..].copy_from_slice(&size.to_le_bytes());
-        let checksum = crc32_ieee(&alter);
-        alter[4..8].copy_from_slice(&checksum.to_le_bytes());
-
-        let mut checkpoint = Vec::new();
-        WalEntry::new(8, 22, vec![WalCmd::Checkpoint { max_commit_ts: 21 }])
-            .write_adv(&mut checkpoint);
-
-        let mut log = alter.clone();
-        log.extend_from_slice(&checkpoint);
-        let mut entries = Vec::new();
-        let mut rest: &[u8] = &log;
-        while let Some((entry, size)) = WalEntry::read_adv(rest) {
-            entries.push(entry);
-            rest = &rest[size..];
-        }
-        assert_eq!(
-            entries.len(),
-            2,
-            "the checkpoint after ALTER INDEX was lost"
-        );
-        assert_eq!(entries[1].commit_ts, 22);
-        assert!(entries[1].is_checkpoint());
-        // The parameters are the command's content: replay applies them, so a
-        // decode that dropped them left a re-optimised index with its old
-        // configuration.
-        assert_eq!(
-            entries[0].cmds,
-            vec![WalCmd::AlterIndex {
-                db_name: "db".into(),
-                db_id: "1".into(),
-                table_name: "t".into(),
-                table_id: "2".into(),
-                index_name: "idx".into(),
-                index_id: "3".into(),
-                params: vec![("compress_to_rabitq".into(), "".into())],
-            }]
-        );
-    }
-
-    /// `ALTER INDEX` must round-trip through the writer unchanged, parameters
-    /// included, and the bytes must be the reference's layout
-    /// (`wal_entry_impl.cpp:1394`).
-    #[test]
-    fn alter_index_roundtrips_through_write_adv() {
-        let cmd = WalCmd::AlterIndex {
-            db_name: "db".into(),
-            db_id: "7".into(),
-            table_name: "t".into(),
-            table_id: "9".into(),
-            index_name: "idx".into(),
-            index_id: "11".into(),
-            params: vec![
-                ("compress_to_lvq".into(), "".into()),
-                ("lvq_avg".into(), "".into()),
-            ],
-        };
-        let entry = WalEntry::new(5, 6, vec![cmd.clone()]);
-        let mut bytes = Vec::new();
-        entry.write_adv(&mut bytes);
-        assert_eq!(WalEntry::read_adv(&bytes), Some((entry, bytes.len())));
-    }
-}
+#[path = "wal_entry_tests_ut.rs"]
+mod tests;

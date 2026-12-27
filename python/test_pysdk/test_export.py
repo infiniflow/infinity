@@ -5,9 +5,9 @@ import pytest
 from common.utils import copy_data, read_fvecs_file
 from infinity.common import ConflictType
 from infinity.errors import ErrorCode
-from infinity.infinity_http import infinity_http
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.fixture(scope="class")

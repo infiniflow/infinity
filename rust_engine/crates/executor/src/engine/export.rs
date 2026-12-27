@@ -74,58 +74,11 @@ impl Engine {
         }
         let mut out: Vec<u8> = Vec::new();
         if fvecs {
-            for row in &selected {
-                let Some(&ci) = indices.first() else { continue };
-                let text = row.get(ci).map(|v| v.to_slt_string()).unwrap_or_default();
-                let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
-                let vals: Vec<f32> = inner
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .filter_map(|v| v.parse::<f32>().ok())
-                    .collect();
-                out.extend_from_slice(&(vals.len() as i32).to_le_bytes());
-                for v in vals {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
+            append_fvecs_rows(&mut out, &selected, &indices);
         } else if jsonl {
-            for row in &selected {
-                let fields: Vec<String> = indices
-                    .iter()
-                    .map(|&i| {
-                        let name = &schema[i];
-                        let ty = column_types.get(i).map(String::as_str).unwrap_or("");
-                        let v = row.get(i).cloned().unwrap_or(Value::Null);
-                        format!("\"{name}\":{}", json_value_typed(&v, ty))
-                    })
-                    .collect();
-                out.extend_from_slice(format!("{{{}}}\n", fields.join(",")).as_bytes());
-            }
+            append_jsonl_rows(&mut out, &selected, &indices, &schema, &column_types);
         } else {
-            for row in &selected {
-                let line = indices
-                    .iter()
-                    .map(|&i| {
-                        let text = match row.get(i) {
-                            Some(v) => v.to_slt_string(),
-                            None => String::new(),
-                        };
-                        let ty = column_types.get(i).map(String::as_str).unwrap_or("");
-                        if is_compound_export_type(ty) {
-                            format!("\"{text}\"")
-                        } else if is_json_type(ty) {
-                            // `JsonManager::escapeQuotes` doubles `"` before wrapping.
-                            format!("\"{}\"", text.replace('"', "\"\""))
-                        } else {
-                            text
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                out.extend_from_slice(line.as_bytes());
-                out.push(b'\n');
-            }
+            append_csv_rows(&mut out, &selected, &indices, &column_types);
         }
         // Tolerate unwritable export paths (statement-level success).
         //
@@ -135,6 +88,78 @@ impl Engine {
         Ok(QueryResult::Inserted {
             count: selected.len(),
         })
+    }
+}
+
+fn append_fvecs_rows(out: &mut Vec<u8>, selected: &[&Vec<Value>], indices: &[usize]) {
+    for row in selected {
+        let Some(&ci) = indices.first() else {
+            continue;
+        };
+        let text = row.get(ci).map(|v| v.to_slt_string()).unwrap_or_default();
+        let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
+        let vals: Vec<f32> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .filter_map(|v| v.parse::<f32>().ok())
+            .collect();
+        out.extend_from_slice(&(vals.len() as i32).to_le_bytes());
+        for v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn append_jsonl_rows(
+    out: &mut Vec<u8>,
+    selected: &[&Vec<Value>],
+    indices: &[usize],
+    schema: &[String],
+    column_types: &[String],
+) {
+    for row in selected {
+        let fields: Vec<String> = indices
+            .iter()
+            .map(|&i| {
+                let name = &schema[i];
+                let ty = column_types.get(i).map(String::as_str).unwrap_or("");
+                let v = row.get(i).cloned().unwrap_or(Value::Null);
+                format!("\"{name}\":{}", json_value_typed(&v, ty))
+            })
+            .collect();
+        out.extend_from_slice(format!("{{{}}}\n", fields.join(",")).as_bytes());
+    }
+}
+
+fn append_csv_rows(
+    out: &mut Vec<u8>,
+    selected: &[&Vec<Value>],
+    indices: &[usize],
+    column_types: &[String],
+) {
+    for row in selected {
+        let line = indices
+            .iter()
+            .map(|&i| {
+                let text = match row.get(i) {
+                    Some(v) => v.to_slt_string(),
+                    None => String::new(),
+                };
+                let ty = column_types.get(i).map(String::as_str).unwrap_or("");
+                if is_compound_export_type(ty) {
+                    format!("\"{text}\"")
+                } else if is_json_type(ty) {
+                    // `JsonManager::escapeQuotes` doubles `"` before wrapping.
+                    format!("\"{}\"", text.replace('"', "\"\""))
+                } else {
+                    text
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
     }
 }
 
@@ -188,13 +213,12 @@ fn export_parquet(
     Ok(())
 }
 
-/// The Arrow type a column exports: scalars keep their type, and the compound
-/// columns get the nested shape the reference writes (`GetArrowType`,
-/// `physical_export_impl.cpp:657`).
-fn arrow_type(type_text: &str) -> DataType {
-    let upper = type_text.trim().to_ascii_uppercase();
-    let head = upper.split(['(', ',', ' ']).next().unwrap_or("").trim();
-    match head {
+pub(super) fn type_head(upper: &str) -> &str {
+    upper.split(['(', ',', ' ']).next().unwrap_or("").trim()
+}
+
+pub(super) fn arrow_scalar_type(head: &str) -> Option<DataType> {
+    Some(match head {
         "BOOLEAN" | "BOOL" => DataType::Boolean,
         "TINYINT" | "INT8" => DataType::Int8,
         "SMALLINT" | "INT16" => DataType::Int16,
@@ -202,6 +226,20 @@ fn arrow_type(type_text: &str) -> DataType {
         "BIGINT" | "INT64" => DataType::Int64,
         "FLOAT" => DataType::Float32,
         "DOUBLE" => DataType::Float64,
+        _ => return None,
+    })
+}
+
+/// The Arrow type a column exports: scalars keep their type, and the compound
+/// columns get the nested shape the reference writes (`GetArrowType`,
+/// `physical_export_impl.cpp:657`).
+fn arrow_type(type_text: &str) -> DataType {
+    let upper = type_text.trim().to_ascii_uppercase();
+    let head = type_head(&upper);
+    if let Some(scalar) = arrow_scalar_type(head) {
+        return scalar;
+    }
+    match head {
         "EMBEDDING" | "VECTOR" => fixed_list_type(&upper, embedding_dim(&upper)),
         "MULTIVECTOR" | "TENSOR" => DataType::List(Arc::new(Field::new(
             "element",
@@ -324,9 +362,7 @@ fn column_array(type_text: &str, cells: &[Option<String>]) -> ArrayRef {
 
 /// `[a,b,c]` -> its top-level tokens.
 fn list_tokens(text: &str) -> Vec<String> {
-    let t = text.trim();
-    let inner = t.strip_prefix('[').unwrap_or(t);
-    let inner = inner.strip_suffix(']').unwrap_or(inner);
+    let inner = crate::engine::state::bracket_inner(text);
     if inner.trim().is_empty() {
         Vec::new()
     } else {
@@ -369,6 +405,25 @@ fn build_fixed_lists(cells: &[Option<String>], elem: &DataType, dim: usize) -> A
     )
 }
 
+fn build_list_array(
+    field: Arc<Field>,
+    offsets: Vec<i32>,
+    values: ArrayRef,
+    cells: &[Option<String>],
+    message: &str,
+) -> ArrayRef {
+    let nulls = NullBuffer::from(cells.iter().map(Option::is_some).collect::<Vec<_>>());
+    Arc::new(
+        ListArray::try_new(
+            field,
+            OffsetBuffer::new(offsets.into()),
+            values,
+            Some(nulls),
+        )
+        .expect(message),
+    )
+}
+
 fn build_list_of_fixed(cells: &[Option<String>], elem: &DataType, dim: usize) -> ArrayRef {
     let mut sink = ScalarSink::new(elem);
     let mut offsets: Vec<i32> = Vec::with_capacity(cells.len() + 1);
@@ -394,22 +449,20 @@ fn build_list_of_fixed(cells: &[Option<String>], elem: &DataType, dim: usize) ->
         None,
     )
     .expect("a fixed-size list over dim elements per vector");
-    let nulls = NullBuffer::from(cells.iter().map(Option::is_some).collect::<Vec<_>>());
-    Arc::new(
-        ListArray::try_new(
-            Arc::new(Field::new(
-                "element",
-                DataType::FixedSizeList(
-                    Arc::new(Field::new("element", elem.clone(), true)),
-                    dim as i32,
-                ),
-                true,
-            )),
-            OffsetBuffer::new(offsets.into()),
-            Arc::new(values),
-            Some(nulls),
-        )
-        .expect("a list of fixed-size vectors"),
+    let field = Arc::new(Field::new(
+        "element",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("element", elem.clone(), true)),
+            dim as i32,
+        ),
+        true,
+    ));
+    build_list_array(
+        field,
+        offsets,
+        Arc::new(values),
+        cells,
+        "a list of fixed-size vectors",
     )
 }
 
@@ -451,23 +504,21 @@ fn build_lists_of_lists(cells: &[Option<String>], elem: &DataType, dim: usize) -
         None,
     )
     .expect("a list of tensor rows");
-    let nulls = NullBuffer::from(cells.iter().map(Option::is_some).collect::<Vec<_>>());
-    Arc::new(
-        ListArray::try_new(
-            Arc::new(Field::new(
-                "element",
-                DataType::List(Arc::new(Field::new(
-                    "element",
-                    DataType::FixedSizeList(Arc::clone(&fixed_field), dim as i32),
-                    true,
-                ))),
-                true,
-            )),
-            OffsetBuffer::new(outer_offsets.into()),
-            Arc::new(tensors),
-            Some(nulls),
-        )
-        .expect("a list of tensors"),
+    let field = Arc::new(Field::new(
+        "element",
+        DataType::List(Arc::new(Field::new(
+            "element",
+            DataType::FixedSizeList(Arc::clone(&fixed_field), dim as i32),
+            true,
+        ))),
+        true,
+    ));
+    build_list_array(
+        field,
+        outer_offsets,
+        Arc::new(tensors),
+        cells,
+        "a list of tensors",
     )
 }
 

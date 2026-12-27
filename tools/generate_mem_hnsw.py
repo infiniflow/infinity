@@ -1,8 +1,10 @@
 # generate 'test/sql/dml/mem_index/insert_with_hnsw_index_big.slt' and 'test/data/csv/insert_with_hnsw_index_big.csv'
 
-import argparse
 import os
 import random
+
+from generate_util.cli import run_generate
+from generate_util.slt import write_ok
 
 
 def generate(generate_if_exist: bool, copy_dir: str):
@@ -30,21 +32,17 @@ def generate(generate_if_exist: bool, copy_dir: str):
         return
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} (c1 INTEGER, c2 EMBEDDING(FLOAT, {dim}));\n"
+        write_ok(
+            slt_file,
+            f"CREATE TABLE {table_name} (c1 INTEGER, c2 EMBEDDING(FLOAT, {dim}));\n",
         )
-        slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE INDEX {index_name} ON {table_name}(c2) USING Hnsw WITH (M = {M}, ef_construction = {ef_construction}, metric = {metric});\n"
+        write_ok(
+            slt_file,
+            f"CREATE INDEX {index_name} ON {table_name}(c2) USING Hnsw WITH (M = {M}, ef_construction = {ef_construction}, metric = {metric});\n",
         )
-        slt_file.write("\n")
 
         row_id = 0
         for i in range(insert_n):
@@ -81,27 +79,8 @@ def generate(generate_if_exist: bool, copy_dir: str):
             slt_file.write(f"{row_id}\n")
             slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate mem hnsw data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

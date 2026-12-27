@@ -38,7 +38,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common::RowMask;
-use index::spann::search::{self, SearchSet};
+use index::spann::search::SearchSet;
 use index::spann::{Member, Options, PartitionKey, SpannError, ROOT_KEY};
 use index::vector::Metric;
 
@@ -387,6 +387,13 @@ impl ChunkChain {
     /// the failure a truncated delta produces (an edge into a page no chunk
     /// holds), which is the one the publisher has to refuse.
     pub fn dangling(&self) -> Vec<PartitionKey> {
+        let mut out = self.dangling_children();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn dangling_children(&self) -> Vec<PartitionKey> {
         let mut out = Vec::new();
         for (key, _) in &self.owners {
             let Some(meta) = self.meta(*key) else {
@@ -398,8 +405,6 @@ impl ChunkChain {
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
         out
     }
 
@@ -424,16 +429,7 @@ impl ChunkChain {
         // Every edge, from every node the chain can reach or name, must land on
         // some layer: an edge to a missing key is what a truncated delta looks
         // like.
-        for (key, _) in &self.owners {
-            let Some(meta) = self.meta(*key) else {
-                continue;
-            };
-            for child in meta.children {
-                if self.owner(child).is_none() {
-                    out.dangling.push(child);
-                }
-            }
-        }
+        out.dangling.extend(self.dangling_children());
         out.dangling.sort_unstable();
         out.dangling.dedup();
         out
@@ -458,61 +454,7 @@ impl ChunkChain {
         out
     }
 
-    /// Approximate k-NN over the whole chain. Same best-first walk as
-    /// [`FileIndex::search`], with every key resolved through [`Self::meta`].
-    pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, None).into_sorted()
-    }
-
-    pub fn search_filtered(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_sorted()
-    }
-
-    pub fn search_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, None).into_intervals()
-    }
-
-    pub fn search_filtered_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        beam: Option<usize>,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, beam, Some(allowed)).into_intervals()
-    }
-
-    /// The admitted rows this chain holds, scored exactly.
-    ///
-    /// `SpannHandle::search_filtered` calls this once its widened beam still
-    /// came back short: the beam is a work bound, not a correctness one, so a
-    /// selective filter must fall back to walking every leaf rather than answer
-    /// fewer than `k` rows while admitted rows exist.
-    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_sorted()
-    }
-
-    pub fn search_admitted_exact_intervals(
-        &self,
-        q: &[f32],
-        k: usize,
-        allowed: &RowMask,
-    ) -> Vec<(u64, f32, f32)> {
-        self.run_search(q, k, Some(usize::MAX), Some(allowed))
-            .into_intervals()
-    }
+    index::spann_search_methods!();
 
     fn run_search(
         &self,
@@ -521,70 +463,32 @@ impl ChunkChain {
         beam: Option<usize>,
         allowed: Option<&RowMask>,
     ) -> SearchSet {
-        let dims = self.dims();
-        if k == 0 || q.len() != dims || self.owners.is_empty() {
+        if self.owners.is_empty() || !index::spann::search::query_fits(q, k, self.dims()) {
             return SearchSet::new(1, 0);
         }
         let metric = self.metric();
-        let prepared = if metric == Metric::Cos {
-            index::vector::cosine_unit(q)
-        } else {
-            std::borrow::Cow::Borrowed(q)
-        };
-        let q = prepared.as_ref();
-        let q_norm = search::query_metric_norm(q, metric);
         let budget = beam.unwrap_or(self.beam).max(1);
-        let mut set = SearchSet::with_default_capacity(k);
-        let mut queue: std::collections::BinaryHeap<search::Candidate> =
-            std::collections::BinaryHeap::new();
-        queue.push(search::Candidate {
-            bound: 0.0,
-            lower: f32::NEG_INFINITY,
-            key: u64::from(self.root),
-        });
-        let mut scanned = 0usize;
-        while let Some(node) = queue.pop() {
-            if let Some(kth) = set.kth_upper() {
-                if !search::score_can_beat(node.lower, kth) {
-                    continue;
+        index::spann::best_first_search(
+            q,
+            k,
+            budget,
+            allowed,
+            metric,
+            u64::from(self.root),
+            |key| self.meta(key).map(|meta| meta.level <= 1),
+            |key, query, set| match self.owner(key) {
+                Some(layer) => self.layers[layer].scan_leaf_into(key, query, allowed, set),
+                None => 0,
+            },
+            |key, emit| {
+                for child in self.children(key) {
+                    if let Some(centroid) = self.centroid(child) {
+                        let radius = self.meta(child).map(|meta| meta.radius).unwrap_or(0.0);
+                        emit(child, &centroid, radius);
+                    }
                 }
-            }
-            let key = node.key as PartitionKey;
-            let Some(meta) = self.meta(key) else {
-                continue;
-            };
-            if meta.level <= 1 {
-                // The budget is checked **before** the scan, so `beam = 1`
-                // scans exactly one leaf. Only a leaf that admits at least one
-                // row is charged: a leaf the mask rejects cannot contribute, and
-                // charging it made a selective filter come back short.
-                if scanned >= budget {
-                    break;
-                }
-                let admitted = match self.owner(key) {
-                    Some(layer) => self.layers[layer].scan_leaf_into(key, q, allowed, &mut set),
-                    None => 0,
-                };
-                if admitted > 0 || allowed.is_none() {
-                    scanned += 1;
-                }
-                continue;
-            }
-            for child in meta.children {
-                let Some(centroid) = self.centroid(child) else {
-                    continue;
-                };
-                let radius = self.meta(child).map(|meta| meta.radius).unwrap_or(0.0);
-                let priority = search::partition_priority(q, &centroid, metric);
-                let lower = search::partition_score_lower(q, q_norm, &centroid, radius, metric);
-                queue.push(search::Candidate {
-                    bound: priority,
-                    lower,
-                    key: u64::from(child),
-                });
-            }
-        }
-        set
+            },
+        )
     }
 }
 impl index::spann::page_tree::PageSource for ChunkChain {
@@ -607,174 +511,5 @@ impl index::spann::page_tree::PageSource for ChunkChain {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::{write_dirty, write_to};
-    use super::*;
-    use index::spann::source::{row_source, Memory};
-    use index::spann::{Encode, SpannIndex};
-
-    fn noise(i: usize, d: usize) -> f32 {
-        let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (d as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x ^= x >> 27;
-        ((x >> 40) as f32 / 16_777_216.0) * 2.0 - 1.0
-    }
-
-    fn rows(range: std::ops::Range<u64>, dim: usize) -> Vec<(u64, Vec<f32>)> {
-        range
-            .map(|id| {
-                let v: Vec<f32> = (0..dim).map(|d| noise(id as usize, d)).collect();
-                (id, v)
-            })
-            .collect()
-    }
-
-    fn opts() -> Options {
-        Options {
-            max_partition_size: 32,
-            min_partition_size: 8,
-            encode: Encode::Rabitq,
-            kmeans_iterations: 4,
-            ..Options::default()
-        }
-    }
-
-    /// §5.2-b: rows are assigned into the **published** tree - the leaf a
-    /// descent picks, not a fresh tree over the new rows - and §5.3/§5.4: a
-    /// checkpoint writes only the pages it touched, and the chain still answers
-    /// for every row with each row exactly once.
-    #[test]
-    fn a_delta_over_a_published_tree_keeps_every_row() {
-        let dim = 64;
-        let all = rows(0..400, dim);
-        let base = SpannIndex::build(all[..300].to_vec(), opts()).unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let base_path = dir.path().join("chunk_0.idx");
-        write_to(&base, &base_path, 0).unwrap();
-        let opened = FileIndex::open(&base_path, &opts()).unwrap();
-
-        // The write path's view: pages on demand, the directory never
-        // materialised. The base chunk is the page source.
-        let base_chain = ChunkChain::from_layers(vec![std::sync::Arc::new(opened)], &opts());
-        let mut tree = index::spann::page_tree::PageTree::new(
-            dim,
-            opts(),
-            index::spann::quantize::Rotation::new(dim, opts().seed),
-            &base_chain,
-            u64::from(base_chain.root()),
-            base_chain.max_key() + 1,
-            64 << 20,
-            512 << 20,
-        )
-        .unwrap();
-
-        // The split path reads a row's raw vector, so the source has to be
-        // wired exactly as the engine wires it.
-        let source = Memory::new(all.clone());
-        let lookup = row_source(&source);
-        for (id, v) in &all[300..] {
-            tree.insert(*id, v).unwrap();
-            if *id % 8 == 0 {
-                tree.run_fixups(Some(&lookup), 4);
-            }
-        }
-        tree.run_fixups(Some(&lookup), usize::MAX);
-
-        let dirty_keys: Vec<PartitionKey> = tree
-            .dirty_keys()
-            .iter()
-            .map(|key| *key as PartitionKey)
-            .collect();
-        assert!(!dirty_keys.is_empty(), "the 100 rows touched some leaves");
-
-        let delta = tree.to_spann_delta().expect("a dirty set publishes");
-        assert_eq!(delta.partitions().len(), dirty_keys.len());
-        let delta_path = dir.path().join("chunk_1.idx");
-        let bytes = write_dirty(&delta, 0, &dirty_keys).unwrap();
-        std::fs::write(&delta_path, &bytes).unwrap();
-
-        // Newest first: the delta shadows the pages it rewrote.
-        let chain = ChunkChain::open(&[delta_path, base_path.clone()], &opts()).unwrap();
-        assert_eq!(chain.layers(), 2);
-        assert!(chain.partitions() > 0);
-
-        let mut ids = chain.row_ids();
-        ids.sort_unstable();
-        assert_eq!(
-            ids,
-            (0..400).collect::<Vec<u64>>(),
-            "the chain answers for every row exactly once"
-        );
-        let live_set: HashSet<u64> = (0..400).collect();
-        let coverage = chain.covers(&live_set);
-        assert!(
-            coverage.is_complete(),
-            "coverage {coverage:?} after a delta publish"
-        );
-        assert_eq!(coverage.rows, 400);
-
-        // A row inserted a moment ago is answered by the chain, and the tree the
-        // rows were assigned into is the one the chain reports.
-        for id in [0u64, 150, 300, 399] {
-            let q = &all[id as usize].1;
-            let hits = chain.search(q, 5, Some(64));
-            assert!(
-                hits.iter().any(|(got, _)| *got == id),
-                "row {id} missing from the chain answer: {hits:?}"
-            );
-        }
-        assert_eq!(chain.height(), tree.height());
-    }
-
-    /// A delta that rewrites only an interior node keeps its children, and the
-    /// coverage check reports a row the chain does not hold instead of letting a
-    /// query answer a shorter list in silence - §5.4's last step.
-    #[test]
-    fn coverage_names_the_rows_the_chain_does_not_hold() {
-        let dim = 32;
-        let all = rows(0..200, dim);
-        let base = SpannIndex::build(all, opts()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let base_path = dir.path().join("chunk_0.idx");
-        write_to(&base, &base_path, 0).unwrap();
-        let opened = FileIndex::open(&base_path, &opts()).unwrap();
-
-        let meta = opened
-            .tree_meta()
-            .into_iter()
-            .find(|meta| !meta.children.is_empty())
-            .expect("a 200-row tree has a branch");
-        let rot = index::spann::quantize::Rotation::new(dim, opts().seed);
-        let branch = index::spann::partition::Partition::from_decoded(
-            meta.key,
-            meta.level,
-            dim,
-            meta.centroid.clone(),
-            meta.radius,
-            rot.apply(&meta.centroid),
-            Vec::new(),
-            meta.children.clone(),
-        );
-        let delta = SpannIndex::from_parts(opts(), dim, rot, vec![branch], meta.level, meta.key);
-        let delta_path = dir.path().join("chunk_1.idx");
-        std::fs::write(&delta_path, write_dirty(&delta, 0, &[meta.key]).unwrap()).unwrap();
-
-        let chain = ChunkChain::open(&[delta_path, base_path], &opts()).unwrap();
-        let mut live_set: HashSet<u64> = (0..200).collect();
-        let coverage = chain.covers(&live_set);
-        assert!(
-            coverage.is_complete(),
-            "a rewritten branch that keeps its children loses nothing: {coverage:?}"
-        );
-
-        // A row the segment has and the chain does not: exactly what a dropped
-        // leaf page looks like from the outside.
-        live_set.insert(9999);
-        let coverage = chain.covers(&live_set);
-        assert_eq!(coverage.missing, vec![9999]);
-        assert!(!coverage.is_complete());
-    }
-}
+#[path = "chain_tests_ut.rs"]
+mod tests;

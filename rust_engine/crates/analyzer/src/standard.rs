@@ -161,17 +161,6 @@ impl StandardAnalyzer {
 
     /// C++: CommonLanguageAnalyzer::AnalyzeImpl + StandardAnalyzer::NextToken.
     pub fn analyze(&self, input: &str) -> Vec<Term> {
-        let mut out = Vec::new();
-        self.for_each_term(input, |term| {
-            out.push(Term {
-                text: term.text.to_string(),
-                word_offset: term.word_offset,
-                char_offset: term.char_offset,
-                end_offset: term.end_offset,
-                is_index: true,
-                payload: 0,
-            })
-        });
-        out
+        crate::tokenizer::collect_terms(input, true, |input, f| self.for_each_term(input, f))
     }
 }

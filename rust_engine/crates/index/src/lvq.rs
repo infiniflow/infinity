@@ -31,240 +31,27 @@ pub enum Metric {
     Cos,
 }
 
-/// Where a record's `i8` code lives.
-///
-/// `Owned` while a store is being built (compressed one vector at a time);
-/// `Mapped` once it is loaded, where the codes are already `i8` bytes inside the
-/// chunk mapping and copying them out means one `Vec` per vector - 8.34M
-/// allocations on the L scenario, for data that never changes.
-///
-/// The `Arc` is the same device `vector::MappedFloats` uses: an index is shared
-/// by `Arc<Store>` across build tasks and held for a segment's lifetime, so a
-/// borrowed slice would need a lifetime parameter on every type that mentions
-/// an index, while the `Arc` states "the file outlives me" and costs a refcount.
-#[derive(Clone, Debug)]
-pub enum Code {
-    Owned(Vec<i8>),
-    Mapped(CodeMapper),
-}
-
-impl Default for Code {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl PartialEq for Code {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Code {
-    pub fn as_slice(&self) -> &[i8] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m.as_slice(),
-        }
-    }
-}
+/// Where a record's `i8` code lives: owned while building, a window once loaded.
+pub type Code = crate::mapped::OwnedMapped<i8, CodeMapper>;
 
 /// The mean vector: owned while building, a window once loaded.
-#[derive(Clone, Debug)]
-pub enum MeanVec {
-    Owned(Vec<f64>),
-    Mapped(MappedF64s),
-}
-
-impl PartialEq for MeanVec {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl std::ops::Deref for MeanVec {
-    type Target = [f64];
-
-    fn deref(&self) -> &[f64] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m,
-        }
-    }
-}
+pub type MeanVec = crate::mapped::OwnedMapped<f64, MappedF64s>;
 
 /// A `f64` array window into a mapping that outlives its owner.
-///
-/// The mean vector: `dim` `f64`s, which the chunk stores as those doubles.
-#[derive(Clone)]
-pub struct MappedF64s {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const f64,
-    len: usize,
-}
-
-impl std::fmt::Debug for MappedF64s {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedF64s")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MappedF64s {
-    pub fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Option<Self> {
-        let v: &[f64] = bytemuck::try_cast_slice(bytes).ok()?;
-        Some(Self {
-            _owner: owner,
-            ptr: v.as_ptr(),
-            len: v.len(),
-        })
-    }
-}
-
-#[allow(unsafe_code)]
-impl std::ops::Deref for MappedF64s {
-    type Target = [f64];
-
-    fn deref(&self) -> &[f64] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`; the bytes are
-        // immutable; `ptr`/`len` were checked by `bytemuck`.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for MappedF64s {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedF64s {}
+pub type MappedF64s = crate::mapped::MappedSlice<f64>;
 
 /// An `f32` array window into a mapping that outlives its owner.
-///
-/// `Deref<Target = [f32]>`; the point is that a store loaded from a chunk reads
-/// the matrix and centroid it was trained with instead of decoding them.
-#[derive(Clone)]
-pub struct MappedF32s {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const f32,
-    len: usize,
-}
-
-impl std::fmt::Debug for MappedF32s {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedF32s")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MappedF32s {
-    /// A window over `bytes`, which must be `f32`s inside `owner`'s mapping.
-    /// `None` for a misaligned buffer, which is what `bytemuck` rejects.
-    pub fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Option<Self> {
-        let floats: &[f32] = bytemuck::try_cast_slice(bytes).ok()?;
-        Some(Self {
-            _owner: owner,
-            ptr: floats.as_ptr(),
-            len: floats.len(),
-        })
-    }
-}
-
-#[allow(unsafe_code)]
-impl std::ops::Deref for MappedF32s {
-    type Target = [f32];
-
-    fn deref(&self) -> &[f32] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`; the bytes are
-        // immutable; `ptr`/`len` were checked by `bytemuck`.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for MappedF32s {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedF32s {}
+pub type MappedF32s = crate::mapped::MappedSlice<f32>;
 
 /// RaBitQ's sign bits: one `u8` per eight dimensions.
-///
-/// Owned while a store is built; a window into the chunk mapping once loaded -
-/// the bits need no decoding, so that is the whole cost of a load.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CodeBytes {
-    Owned(Vec<u8>),
-    Mapped(CodeByteWindow),
+pub type CodeBytes = crate::mapped::OwnedMapped<u8, CodeByteWindow>;
+
+pub type CodeByteWindow = crate::mapped::MappedSlice<u8>;
+
+/// Builds a mapped bit-code window over `bytes`.
+pub fn mapped_code_bytes(owner: common::ByteBacking, bytes: &[u8]) -> CodeBytes {
+    CodeBytes::Mapped(CodeByteWindow::from_raw(owner, bytes.as_ptr(), bytes.len()))
 }
-
-impl Default for CodeBytes {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl std::ops::Deref for CodeBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl CodeBytes {
-    pub fn owned(bytes: Vec<u8>) -> Self {
-        Self::Owned(bytes)
-    }
-
-    pub fn mapped(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Self {
-        Self::Mapped(CodeByteWindow {
-            _owner: owner,
-            ptr: bytes.as_ptr(),
-            len: bytes.len(),
-        })
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Mapped(m) => m.as_slice(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CodeByteWindow {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const u8,
-    len: usize,
-}
-
-impl std::fmt::Debug for CodeByteWindow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodeByteWindow")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for CodeByteWindow {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl CodeByteWindow {
-    #[allow(unsafe_code)]
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `_owner` keeps the mapping alive for `&self`, and the bytes
-        // are immutable.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for CodeByteWindow {}
-#[allow(unsafe_code)]
-unsafe impl Sync for CodeByteWindow {}
 
 /// An `i8` window into a mapping that outlives the store.
 ///
@@ -272,49 +59,7 @@ unsafe impl Sync for CodeByteWindow {}
 /// reachable, and a chunk file is published by rename rather than written in
 /// place, so the bytes behind `ptr` never change under a reader. `ptr`/`len`
 /// came from `bytemuck` in `CodeMapper::new`.
-#[derive(Clone)]
-pub struct CodeMapper {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const i8,
-    len: usize,
-}
-
-impl std::fmt::Debug for CodeMapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodeMapper")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CodeMapper {
-    /// A window over `bytes`, which must be the mapping `owner` holds.
-    ///
-    /// # Panics
-    ///
-    /// Never: `bytemuck` rejects only a misaligned pointer, and `i8` accepts
-    /// every alignment, so the cast cannot fail.
-    fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[i8]) -> Self {
-        let (ptr, len) = (bytes.as_ptr(), bytes.len());
-        Self {
-            _owner: owner,
-            ptr,
-            len,
-        }
-    }
-
-    #[allow(unsafe_code)]
-    pub fn as_slice(&self) -> &[i8] {
-        // SAFETY: see the type's note - `_owner` is alive for `&self` and the
-        // bytes are immutable.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-#[allow(unsafe_code)]
-unsafe impl Send for CodeMapper {}
-#[allow(unsafe_code)]
-unsafe impl Sync for CodeMapper {}
+pub type CodeMapper = crate::mapped::MappedSlice<i8>;
 
 /// The 16-byte numeric prefix of a record: `scale`, `bias`, `local.0`,
 /// `local.1`, in that order and with no padding - the layout the file uses.
@@ -368,7 +113,7 @@ pub enum Header {
 /// checked by `bytemuck` in [`Self::new`].
 #[derive(Clone)]
 pub struct HeaderMapper {
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    _owner: common::ByteBacking,
     ptr: *const LvqHeader,
 }
 
@@ -379,7 +124,7 @@ impl std::fmt::Debug for HeaderMapper {
 }
 
 impl HeaderMapper {
-    fn new(owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>, bytes: &[u8]) -> Option<Self> {
+    fn new(owner: common::ByteBacking, bytes: &[u8]) -> Option<Self> {
         // `LvqHeader` is `repr(C)` over four `f32`, so this is the same 16 bytes
         // the file holds, and `bytemuck` requires the 4-byte alignment an
         // `f32` needs.
@@ -455,39 +200,21 @@ pub struct LvqStore {
 /// out of the mapping on demand. Holding a `Vec<LvqData>` instead meant 509 MB
 /// of descriptors for 8.34M records - two `Arc` pointers and two length fields
 /// per record, describing data that is already laid out in the file.
-#[derive(Clone, Debug, PartialEq)]
-enum Records {
-    Owned(Vec<LvqData>),
-    Mapped(MappedRecords),
-}
+type Records = crate::mapped::RecordSet<LvqData, MappedRecords>;
 
 /// A loaded store's records: the mapping, plus what is needed to address one.
 #[derive(Clone)]
-struct MappedRecords {
-    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    /// Byte offset of record 0 within the mapping.
-    at: usize,
-    record_size: usize,
-    dim: usize,
-    n: usize,
+pub struct MappedRecords {
+    window: crate::mapped::MappedRecordWindow,
 }
 
 impl MappedRecords {
-    fn owner(&self) -> std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> {
-        std::sync::Arc::clone(&self.owner)
-    }
-
     /// The record at `index`, with both halves pointing into the mapping.
     fn record(&self, index: usize) -> Option<LvqData> {
-        if index >= self.n {
-            return None;
-        }
-        let bytes = self.owner.as_ref().as_ref();
-        let start = self.at + index * self.record_size;
-        let prefix = bytes.get(start..start + 16)?;
-        let codes = bytes.get(start + 16..start + 16 + self.dim)?;
-        let header = HeaderMapper::new(self.owner(), prefix)?;
-        let code = CodeMapper::new(self.owner(), bytemuck::cast_slice(codes));
+        let (prefix, codes) = self.window.record_parts(index)?;
+        let owner = self.window.owner();
+        let header = HeaderMapper::new(owner.clone(), prefix)?;
+        let code = CodeMapper::new(owner, codes)?;
         Some(LvqData {
             header: Header::Mapped(header),
             code: Code::Mapped(code),
@@ -495,49 +222,11 @@ impl MappedRecords {
     }
 }
 
-impl std::fmt::Debug for MappedRecords {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MappedRecords")
-            .field("n", &self.n)
-            .field("record_size", &self.record_size)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for MappedRecords {
-    fn eq(&self, other: &Self) -> bool {
-        self.n == other.n && self.record_size == other.record_size && self.dim == other.dim
-    }
-}
-
-impl Records {
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(v) => v.len(),
-            Self::Mapped(m) => m.n,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn get(&self, index: usize) -> Option<LvqData> {
-        match self {
-            Self::Owned(v) => v.get(index).cloned(),
-            Self::Mapped(m) => m.record(index),
-        }
-    }
-
-    fn as_owned(&self) -> Option<&[LvqData]> {
-        match self {
-            Self::Owned(v) => Some(v),
-            Self::Mapped(_) => None,
-        }
-    }
-}
+mapped_records_impl!(MappedRecords, LvqData);
 
 impl LvqStore {
+    quantized_store_methods!();
+
     /// C++ `LVQVecStoreMeta::Make(dim, normalize)`: a zero mean and the
     /// matching global cache.
     pub fn new(dim: usize, metric: Metric, normalize: bool) -> Self {
@@ -556,21 +245,7 @@ impl LvqStore {
         }
     }
 
-    pub fn dim(&self) -> usize {
-        self.dim
-    }
-
-    pub fn metric(&self) -> Metric {
-        self.metric
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
+    quantized_store_accessors!();
 
     pub fn mean(&self) -> &[f64] {
         &self.mean
@@ -608,9 +283,7 @@ impl LvqStore {
         v.iter().map(|x| (*x as f64 / norm) as f32).collect()
     }
 
-    /// C++ `CompressTo`: mean-center, scalar-quantize to i8 and build the
-    /// local cache. `v` must have `dim` elements.
-    pub fn compress(&mut self, v: &[f32]) -> &LvqData {
+    fn encode(&self, v: &[f32]) -> LvqData {
         let src = self.normalize_vec(v);
         let mut lower = f32::MAX;
         let mut upper = -f32::MAX;
@@ -630,7 +303,7 @@ impl LvqStore {
             }
         }
         let local = self.local_cache(&code, scale);
-        let data = LvqData {
+        LvqData {
             header: Header::Owned(LvqHeader {
                 scale,
                 bias,
@@ -638,7 +311,13 @@ impl LvqStore {
                 local_1: local.1,
             }),
             code: Code::Owned(code),
-        };
+        }
+    }
+
+    /// C++ `CompressTo`: mean-center, scalar-quantize to i8 and build the
+    /// local cache. `v` must have `dim` elements.
+    pub fn compress(&mut self, v: &[f32]) -> &LvqData {
+        let data = self.encode(v);
         match &mut self.data {
             Records::Owned(v) => {
                 v.push(data);
@@ -700,16 +379,6 @@ impl LvqStore {
         };
     }
 
-    /// C++ `LVQVecStoreMeta::Optimize`: recenter the store on `vectors` and
-    /// recompress every vector.
-    pub fn build(&mut self, vectors: &[Vec<f32>]) {
-        self.train(vectors);
-        self.data = Records::Owned(Vec::new());
-        for v in vectors {
-            self.compress(v);
-        }
-    }
-
     /// A query built from a stored vector's own code (C++ `GetVecToQuery`).
     pub fn query_at(&self, index: usize) -> Option<LvqQuery> {
         self.data
@@ -719,35 +388,8 @@ impl LvqStore {
 
     /// C++ `LVQVecStoreMeta::MakeQuery`.
     pub fn make_query(&self, v: &[f32]) -> LvqQuery {
-        let src = self.normalize_vec(v);
-        let mut lower = f32::MAX;
-        let mut upper = -f32::MAX;
-        for (j, x) in src.iter().enumerate() {
-            let x = *x - self.mean[j] as f32;
-            lower = lower.min(x);
-            upper = upper.max(x);
-        }
-        let scale = (upper - lower) / 255.0;
-        let bias = lower + 128.0 * scale;
-        let mut code = vec![0i8; self.dim];
-        if scale != 0.0 {
-            let inv = 1.0 / scale;
-            for (j, x) in src.iter().enumerate() {
-                let c = ((*x - self.mean[j] as f32 - bias) * inv + 0.5).floor();
-                code[j] = c.clamp(-128.0, 127.0) as i8;
-            }
-        }
-        let local = self.local_cache(&code, scale);
         LvqQuery {
-            data: LvqData {
-                header: Header::Owned(LvqHeader {
-                    scale,
-                    bias,
-                    local_0: local.0,
-                    local_1: local.1,
-                }),
-                code: Code::Owned(code),
-            },
+            data: self.encode(v),
         }
     }
 
@@ -849,13 +491,6 @@ impl LvqStore {
         out
     }
 
-    /// C++ `LVQVecStoreMeta::Save` + `Inner::Save`.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.meta_bytes();
-        out.extend_from_slice(&self.records_bytes());
-        out
-    }
-
     /// Loads the meta blob alone (C++ `LoadFromPtr`).
     pub fn from_meta(metric: Metric, normalize: bool, bytes: &[u8]) -> Option<(Self, usize)> {
         Self::from_meta_with(metric, normalize, bytes, None)
@@ -866,51 +501,15 @@ impl LvqStore {
         metric: Metric,
         normalize: bool,
         bytes: &[u8],
-        mean_backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        mean_backing: Option<common::ByteBacking>,
     ) -> Option<(Self, usize)> {
         if bytes.len() < 8 {
             return None;
         }
         let dim = u64::from_le_bytes(bytes[0..8].try_into().ok()?) as usize;
         let mut at = 8;
-        let mean_bytes = dim.checked_mul(8)?;
-        if bytes.len() < at + mean_bytes {
-            return None;
-        }
-        let mean_bytes_slice = bytes.get(at..at + mean_bytes)?;
-        at += mean_bytes;
-        let global = match metric {
-            Metric::L2 => None,
-            Metric::Ip => {
-                if bytes.len() < at + 16 {
-                    return None;
-                }
-                let a = f64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
-                let b = f64::from_le_bytes(bytes[at + 8..at + 16].try_into().ok()?);
-                at += 16;
-                Some((a, b))
-            }
-            Metric::Cos => {
-                if bytes.len() < at + 8 {
-                    return None;
-                }
-                let a = f32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
-                let b = f32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?);
-                at += 8;
-                Some((f64::from(a), f64::from(b)))
-            }
-        };
-        let mean = match mean_backing {
-            Some(owner) => MeanVec::Mapped(MappedF64s::new(owner, mean_bytes_slice)?),
-            None => MeanVec::Owned(
-                mean_bytes_slice
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| f64::from_le_bytes(*c))
-                    .collect(),
-            ),
-        };
+        let mean = read_lvq_mean(bytes, &mut at, dim, mean_backing)?;
+        let global = read_lvq_global(metric, bytes, &mut at)?;
         Some((
             Self {
                 dim,
@@ -924,7 +523,7 @@ impl LvqStore {
         ))
     }
 
-    /// Loads the per-vector records into an existing meta.
+    /// Loads the per-vector records into an existing meta.    /// Loads the per-vector records into an existing meta.
     /// Loads `n` records, borrowing their codes from `backing` when one is
     /// given.
     ///
@@ -937,36 +536,25 @@ impl LvqStore {
     pub fn load_records(
         &mut self,
         records: &[u8],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<()> {
-        let record = self.record_size();
-        if records.len() < n * record {
-            return None;
-        }
         // With a mapping, nothing is read here at all: `Records::Mapped` keeps
         // the offset and the stride, and `record(i)` builds the two windows when
         // someone asks for record `i`. That is what a loaded store holds - a few
         // numbers per store instead of 64 bytes per record.
-        if let Some(owner) = backing {
-            let base = owner.as_ref().as_ref().as_ptr() as usize;
-            let at = records.as_ptr() as usize - base;
-            self.data = Records::Mapped(MappedRecords {
-                owner,
-                at,
-                record_size: record,
-                dim: self.dim,
-                n,
-            });
+        let (record, window) =
+            crate::mapped::load_record_backing(records, backing, self.record_size(), self.dim, n)?;
+        if let Some(window) = window {
+            self.data = Records::Mapped(MappedRecords { window });
             return Some(());
         }
         let mut at = 0;
         self.data = Records::Owned(Vec::with_capacity(n));
         for _ in 0..n {
             let prefix = &records[at..at + 16];
-            at += 16;
-            let raw = &records[at..at + self.dim];
-            at += self.dim;
+            let raw = &records[at + 16..at + 16 + self.dim];
+            at += record;
             let header: LvqHeader = bytemuck::pod_read_unaligned(prefix);
             let codes: &[i8] = bytemuck::cast_slice(raw);
             let owned = match &mut self.data {
@@ -989,7 +577,7 @@ impl LvqStore {
         records: &[u8],
         // The mapping `records` points into, when there is one; see
         // `load_records` for what passing it avoids.
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+        backing: Option<common::ByteBacking>,
         n: usize,
     ) -> Option<Self> {
         let (mut store, _) = Self::from_meta_with(metric, normalize, meta, backing.clone())?;
@@ -1004,12 +592,12 @@ impl LvqStore {
         bytes: &[u8],
         n: usize,
     ) -> Option<(Self, usize)> {
-        let (mut store, at) = Self::from_meta(metric, normalize, bytes)?;
-        let record = store.record_size();
-        store.load_records(&bytes[at..], None, n)?;
-        Some((store, at + n * record))
+        let (store, at) = Self::from_meta(metric, normalize, bytes)?;
+        crate::mapped::load_from_bytes(store, at, bytes, n)
     }
 }
+
+quantized_store_load_impl!(LvqStore);
 
 fn global_cache(mean: &[f64]) -> (f64, f64) {
     let mut n1 = 0.0;
@@ -1061,261 +649,55 @@ pub fn i8_ip_residual(a: &[i8], b: &[i8]) -> i32 {
     sum
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Rng(u64);
-    impl Rng {
-        fn next_f32(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let bits = (self.0 >> 33) as u32;
-            bits as f32 / u32::MAX as f32
-        }
-        fn vector(&mut self, dim: usize, lo: f32, hi: f32) -> Vec<f32> {
-            (0..dim).map(|_| lo + (hi - lo) * self.next_f32()).collect()
-        }
+fn read_lvq_mean(
+    bytes: &[u8],
+    at: &mut usize,
+    dim: usize,
+    mean_backing: Option<common::ByteBacking>,
+) -> Option<MeanVec> {
+    let mean_bytes = dim.checked_mul(8)?;
+    if bytes.len() < *at + mean_bytes {
+        return None;
     }
-
-    fn plain_l2(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-    }
-
-    /// Port of `test_lvq_ut.cpp`: the reconstruction error after the batch
-    /// mean and after a recenter is below 2% per element.
-    #[test]
-    fn reconstruction_error_is_below_two_percent() {
-        let dim = 16;
-        let mut rng = Rng(42);
-        let vectors: Vec<Vec<f32>> = (0..32).map(|_| rng.vector(dim, 100.0, 200.0)).collect();
-        let mut store = LvqStore::new(dim, Metric::L2, false);
-        store.build(&vectors);
-        for (i, v) in vectors.iter().enumerate() {
-            let d = store.decompress(i).unwrap();
-            for (j, x) in v.iter().enumerate() {
-                let error = ((d[j] as f32 - x) / x).abs();
-                assert!(error <= 2e-2, "vector {i} dim {j}: error {error}");
-            }
-        }
-    }
-
-    /// `AddVec` after a first batch keeps the mean; the distances stay within
-    /// the quantization error of the plain metric.
-    #[test]
-    fn distances_track_the_plain_metric() {
-        let dim = 16;
-        let mut rng = Rng(7);
-        let vectors: Vec<Vec<f32>> = (0..64).map(|_| rng.vector(dim, -1.0, 1.0)).collect();
-        let mut store = LvqStore::new(dim, Metric::L2, false);
-        store.build(&vectors);
-        for _ in 0..8 {
-            let q = rng.vector(dim, -1.0, 1.0);
-            let query = store.make_query(&q);
-            for (i, v) in vectors.iter().enumerate() {
-                let truth = plain_l2(&q, v);
-                let estimate = store.distance(&query, i).unwrap();
-                let tolerance = truth.abs().max(1.0) * 0.15;
-                assert!(
-                    (estimate - truth).abs() <= tolerance,
-                    "i {i}: truth {truth}, estimate {estimate}"
-                );
-            }
-        }
-    }
-
-    /// The borrowed two-record distance is exactly the `LvqQuery` one.
-    ///
-    /// `distance_between` is the graph builder's path: it is what
-    /// `Store::distance_nodes` calls for every candidate comparison, so it must
-    /// agree with `distance(&query_at(a))` without materialising the clone
-    /// that `query_at` performs.
-    #[test]
-    fn borrowed_distance_matches_the_query_path() {
-        let dim = 16;
-        let mut rng = Rng(21);
-        let vectors: Vec<Vec<f32>> = (0..32).map(|_| rng.vector(dim, -1.0, 1.0)).collect();
-        for metric in [Metric::L2, Metric::Ip, Metric::Cos] {
-            let mut store = LvqStore::new(dim, metric, metric == Metric::Cos);
-            store.build(&vectors);
-            for a in 0..store.len() {
-                let q = store.query_at(a).expect("record a");
-                for b in 0..store.len() {
-                    let via_query = store.distance(&q, b).expect("record b");
-                    let borrowed = store.distance_between(&q.data, &store.record(b).unwrap());
-                    assert_eq!(via_query, borrowed, "{metric:?} a={a} b={b}");
-                }
-            }
-        }
-    }
-
-    /// Save/load round-trips the meta and every record.
-    #[test]
-    fn save_and_load_roundtrip() {
-        let dim = 8;
-        let mut rng = Rng(3);
-        let vectors: Vec<Vec<f32>> = (0..10).map(|_| rng.vector(dim, 1.0, 2.0)).collect();
-        for metric in [Metric::L2, Metric::Ip, Metric::Cos] {
-            let mut store = LvqStore::new(dim, metric, metric == Metric::Cos);
-            store.build(&vectors);
-            let bytes = store.to_bytes();
-            let (loaded, at) =
-                LvqStore::from_bytes(metric, store.normalize, &bytes, store.len()).unwrap();
-            assert_eq!(at, bytes.len());
-            assert_eq!(loaded.mean, store.mean);
-            assert_eq!(loaded.data, store.data);
-            // The cosine global cache is stored as `pair<float,float>` in C++.
-            if let (Some(a), Some(b)) = (store.global, loaded.global) {
-                assert!((a.0 - b.0).abs() <= a.0.abs().max(1.0) * 1e-6);
-                assert!((a.1 - b.1).abs() <= a.1.abs().max(1.0) * 1e-6);
-            }
-        }
-    }
-
-    /// C++: `DistFuncTest.test1` (`test_dist_func_ut.cpp`): the i8 residual
-    /// kernel equals the scalar int32 dot product over random vectors.
-    #[test]
-    fn i8_ip_residual_matches_the_scalar_dot_product() {
-        let dim = 200;
-        let vec_n = 10_000;
-        let mut rng = Rng(11);
-        for _ in 0..vec_n {
-            let mut a = vec![0i8; dim];
-            let mut b = vec![0i8; dim];
-            for j in 0..dim {
-                // `uniform_int_distribution<int8_t>(-128, 127)`.
-                a[j] = ((rng.next_f32() * 255.0).floor() as i32 - 128) as i8;
-                b[j] = ((rng.next_f32() * 255.0).floor() as i32 - 128) as i8;
-            }
-            let mut expected = 0i64;
-            for j in 0..dim {
-                expected += i64::from(a[j]) * i64::from(b[j]);
-            }
-            assert_eq!(i64::from(i8_ip_residual(&a, &b)), expected);
-        }
-    }
-
-    /// Loading with a backing mapping must produce the same distances as
-    /// loading without one.
-    ///
-    /// The mapped path is what a loaded index takes and the copying path is what
-    /// the builder and every existing test take, so a divergence between them
-    /// would mean the codes read out of a chunk are not the codes written into
-    /// it - silently, since a distance is still a number.
-    #[test]
-    fn mapped_codes_match_the_copied_ones() {
-        let dim = 64;
-        let vec_n = 256;
-        let mut rng = Rng(7);
-        let stored: Vec<Vec<f32>> = (0..vec_n).map(|_| rng.vector(dim, 0.0, 1.0)).collect();
-        let mut built = LvqStore::new(dim, Metric::L2, false);
-        for v in &stored {
-            built.compress(v);
-        }
-        let meta = built.meta_bytes();
-        let records = built.records_bytes();
-
-        let copied =
-            LvqStore::from_parts(Metric::L2, false, &meta, &records, None, vec_n).expect("copied");
-        let owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
-            std::sync::Arc::new(records.clone());
-        // The window must point into the same bytes the mapping holds, so the
-        // test hands `from_parts` the `Arc`'s own buffer.
-        let mapped = LvqStore::from_parts(
-            Metric::L2,
-            false,
-            &meta,
-            owner.as_ref().as_ref(),
-            Some(std::sync::Arc::clone(&owner)),
-            vec_n,
-        )
-        .expect("mapped");
-
-        assert_eq!(copied.len(), mapped.len());
-        for (i, vector) in stored.iter().enumerate().take(vec_n) {
-            assert_eq!(
-                copied.record(i).unwrap().code.as_slice(),
-                mapped.record(i).unwrap().code.as_slice(),
-                "vector {i} codes differ"
-            );
-            // All four fields, not just the two that happen to be compared by
-            // the distance: `local_0`/`local_1` are at offsets 8 and 12, which
-            // is exactly where a wrong record stride would show up.
-            assert_eq!(
-                *copied.record(i).unwrap().header,
-                *mapped.record(i).unwrap().header,
-                "vector {i} header differs"
-            );
-            let q = mapped.make_query(vector);
-            assert_eq!(
-                copied.distance(&q, i).unwrap(),
-                mapped.distance(&q, i).unwrap(),
-                "vector {i} distance differs"
-            );
-        }
-    }
-
-    /// Reconstructs the LVQ vector a compressed record represents.
-    fn decode(data: &LvqData, mean: &[f64]) -> Vec<f32> {
-        data.code
-            .as_slice()
-            .iter()
-            .enumerate()
-            .map(|(j, c)| data.header.scale * f32::from(*c) + data.header.bias + mean[j] as f32)
-            .collect()
-    }
-
-    /// C++: `DistFuncTest.test2` (`test_dist_func_ut.cpp`): the LVQ L2 distance
-    /// equals the plain L2 of the two decompressed vectors (relative error
-    /// below 1e-5).
-    #[test]
-    fn lvq_l2_distance_matches_decompressed_vectors() {
-        let dim = 200;
-        let vec_n = 8192;
-        let mut rng = Rng(5);
-        let stored: Vec<Vec<f32>> = (0..vec_n).map(|_| rng.vector(dim, 0.0, 1.0)).collect();
-        let queries: Vec<Vec<f32>> = (0..vec_n).map(|_| rng.vector(dim, 0.0, 1.0)).collect();
-        let mut store = LvqStore::new(dim, Metric::L2, false);
-        for v in &stored {
-            store.compress(v);
-        }
-        for (i, query) in queries.iter().enumerate() {
-            let q = store.make_query(query);
-            let dist1 = store.distance(&q, i).unwrap();
-            let qv1 = decode(q.data(), &store.mean);
-            let qv2 = decode(&store.record(i).unwrap(), &store.mean);
-            let dist2 = plain_l2(&qv1, &qv2);
-            let err = ((dist1 - dist2) / dist1).abs();
-            assert!(
-                err < 1e-5,
-                "vector {i}: dist1 {dist1}, dist2 {dist2}, err {err}"
-            );
-        }
-    }
-
-    /// C++: `DistFuncTest2.test2` (`test_dist_func2_ut.cpp`): the LVQ inner
-    /// product distance equals `-dot` of the decompressed vectors.
-    #[test]
-    fn lvq_ip_distance_matches_decompressed_vectors() {
-        let dim = 128;
-        let vec_n = 8192;
-        let mut rng = Rng(6);
-        let stored: Vec<Vec<f32>> = (0..vec_n).map(|_| rng.vector(dim, 0.0, 1.0)).collect();
-        let queries: Vec<Vec<f32>> = (0..vec_n).map(|_| rng.vector(dim, 0.0, 1.0)).collect();
-        let mut store = LvqStore::new(dim, Metric::Ip, false);
-        for v in &stored {
-            store.compress(v);
-        }
-        for (i, query) in queries.iter().enumerate() {
-            let q = store.make_query(query);
-            let dist1 = store.distance(&q, i).unwrap();
-            let qv1 = decode(q.data(), &store.mean);
-            let qv2 = decode(&store.record(i).unwrap(), &store.mean);
-            let dist2: f32 = -qv1.iter().zip(&qv2).map(|(a, b)| a * b).sum::<f32>();
-            let err = ((dist1 - dist2) / dist1).abs();
-            assert!(
-                err < 1e-5,
-                "vector {i}: dist1 {dist1}, dist2 {dist2}, err {err}"
-            );
-        }
-    }
+    let mean_bytes_slice = bytes.get(*at..*at + mean_bytes)?;
+    *at += mean_bytes;
+    Some(match mean_backing {
+        Some(owner) => MeanVec::Mapped(MappedF64s::new(owner, mean_bytes_slice)?),
+        None => MeanVec::Owned(
+            mean_bytes_slice
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_le_bytes(*c))
+                .collect(),
+        ),
+    })
 }
+
+fn read_lvq_global(metric: Metric, bytes: &[u8], at: &mut usize) -> Option<Option<(f64, f64)>> {
+    Some(match metric {
+        Metric::L2 => None,
+        Metric::Ip => {
+            if bytes.len() < *at + 16 {
+                return None;
+            }
+            let a = f64::from_le_bytes(bytes[*at..*at + 8].try_into().ok()?);
+            let b = f64::from_le_bytes(bytes[*at + 8..*at + 16].try_into().ok()?);
+            *at += 16;
+            Some((a, b))
+        }
+        Metric::Cos => {
+            if bytes.len() < *at + 8 {
+                return None;
+            }
+            let a = f32::from_le_bytes(bytes[*at..*at + 4].try_into().ok()?);
+            let b = f32::from_le_bytes(bytes[*at + 4..*at + 8].try_into().ok()?);
+            *at += 8;
+            Some((f64::from(a), f64::from(b)))
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "lvq_tests_ut.rs"]
+mod tests;

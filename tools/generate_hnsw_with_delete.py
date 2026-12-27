@@ -1,9 +1,53 @@
 # generate 'test/sql/dml/delete/test_delete_with_hnsw_big.slt' and 'test/data/csv/test_delete_with_hnsw_big.csv'
 
 
-import argparse
 import os
 import random
+
+from generate_util.cli import prepare_dirs_and_skip, run_generate
+from generate_util.slt import write_ok
+
+
+def find_nearest(delete_set: set[int], row_n: int) -> dict[int, int]:
+    delete_nearest = {}
+    for v_d in delete_set:
+        v_after = v_d + 1
+        while v_after in delete_set:
+            v_after += 1
+        v_before = v_d - 1
+        while v_before in delete_set:
+            v_before -= 1
+        if v_after >= row_n:
+            assert v_before >= 0
+            delete_nearest[v_d] = v_before
+        elif v_before < 0:
+            delete_nearest[v_d] = v_after
+        else:
+            delete_nearest[v_d] = (
+                v_before if v_d - v_before < v_after - v_d else v_after
+            )
+    return delete_nearest
+
+
+def _write_vector_checks(
+    slt_file,
+    vectors,
+    query_value,
+    table_name,
+    delete_set,
+    nearest,
+    to_sql_embedding,
+    to_result_embedding,
+):
+    for v_x in vectors:
+        slt_file.write("query I\n")
+        slt_file.write(
+            f"SELECT c1 FROM {table_name} SEARCH MATCH VECTOR (c1, {to_sql_embedding(query_value(v_x))}, 'float', 'l2', 1) WITH (ef = 4);\n"
+        )
+        slt_file.write("----\n")
+        expected = nearest[v_x] if v_x in delete_set else v_x
+        slt_file.write(f"[{to_result_embedding(expected)}]\n")
+        slt_file.write("\n")
 
 
 def generate(generate_if_exists: bool, copy: bool):
@@ -34,12 +78,7 @@ def generate(generate_if_exists: bool, copy: bool):
     csv_path = csv_dir + "/" + csv_name
     slt_path = slt_dir + "/" + slt_name
 
-    os.makedirs(csv_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if os.path.exists(csv_path) and os.path.exists(slt_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
-        )
+    if prepare_dirs_and_skip(csv_dir, slt_dir, csv_path, slt_path, generate_if_exists):
         return
 
     x = [i for i in range(row_n)]
@@ -56,28 +95,8 @@ def generate(generate_if_exists: bool, copy: bool):
 
     y = [1 if v in delete_x_1 else (2 if v in delete_x_all else 0) for v in x]
 
-    def find_nearest(delete_set: set[int]) -> dict[int, int]:
-        delete_nearest = {}
-        for v_d in delete_set:
-            v_after = v_d + 1
-            while v_after in delete_set:
-                v_after += 1
-            v_before = v_d - 1
-            while v_before in delete_set:
-                v_before -= 1
-            if v_after >= row_n:
-                assert v_before >= 0
-                delete_nearest[v_d] = v_before
-            elif v_before < 0:
-                delete_nearest[v_d] = v_after
-            else:
-                delete_nearest[v_d] = (
-                    v_before if v_d - v_before < v_after - v_d else v_after
-                )
-        return delete_nearest
-
-    delete_nearest_1 = find_nearest(delete_x_1)
-    delete_nearest_all = find_nearest(delete_x_all)
+    delete_nearest_1 = find_nearest(delete_x_1, row_n)
+    delete_nearest_all = find_nearest(delete_x_all, row_n)
 
     with open(csv_path, "w") as csv_file:
         csv_file.writelines(
@@ -89,15 +108,12 @@ def generate(generate_if_exists: bool, copy: bool):
         os.system(f"cp {csv_path} {copy_path}")
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE TABLE {table_name} (c1 EMBEDDING(FLOAT, {embedding_len}), c2 INTEGER);\n"
+        write_ok(
+            slt_file,
+            f"CREATE TABLE {table_name} (c1 EMBEDDING(FLOAT, {embedding_len}), c2 INTEGER);\n",
         )
-        slt_file.write("\n")
 
         slt_file.write("query I\n")
         slt_file.write(
@@ -106,66 +122,40 @@ def generate(generate_if_exists: bool, copy: bool):
         slt_file.write("----\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DELETE FROM {table_name} WHERE c2 = 1;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DELETE FROM {table_name} WHERE c2 = 1;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(
-            f"CREATE INDEX {index_name} ON {table_name}(c1) USING HNSW WITH (M = 100, ef_construction = 100, metric = l2);\n"
+        write_ok(
+            slt_file,
+            f"CREATE INDEX {index_name} ON {table_name}(c1) USING HNSW WITH (M = 100, ef_construction = 100, metric = l2);\n",
         )
-        slt_file.write("\n")
 
-        for v_x in x:
-            slt_file.write("query I\n")
-            slt_file.write(
-                f"SELECT c1 FROM {table_name} SEARCH MATCH VECTOR (c1, {to_sql_embedding(v_x + diff)}, 'float', 'l2', 1) WITH (ef = 4);\n"
-            )
-            slt_file.write("----\n")
-            if v_x in delete_x_1:
-                slt_file.write(f"[{to_result_embedding(delete_nearest_1[v_x])}]\n")
-            else:
-                slt_file.write(f"[{to_result_embedding(v_x)}]\n")
-            slt_file.write("\n")
+        _write_vector_checks(
+            slt_file,
+            x,
+            lambda v: v + diff,
+            table_name,
+            delete_x_1,
+            delete_nearest_1,
+            to_sql_embedding,
+            to_result_embedding,
+        )
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DELETE FROM {table_name} WHERE c2 = 2;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DELETE FROM {table_name} WHERE c2 = 2;\n")
 
         random.shuffle(x)
-        for v_x in x:
-            slt_file.write("query I\n")
-            slt_file.write(
-                f"SELECT c1 FROM {table_name} SEARCH MATCH VECTOR (c1, {to_sql_embedding(float(v_x) + diff)}, 'float', 'l2', 1) WITH (ef = 4);\n"
-            )
-            slt_file.write("----\n")
-            if v_x in delete_x_all:
-                slt_file.write(f"[{to_result_embedding(delete_nearest_all[v_x])}]\n")
-            else:
-                slt_file.write(f"[{to_result_embedding(v_x)}]\n")
-            slt_file.write("\n")
+        _write_vector_checks(
+            slt_file,
+            x,
+            lambda v: float(v) + diff,
+            table_name,
+            delete_x_all,
+            delete_nearest_all,
+            to_sql_embedding,
+            to_result_embedding,
+        )
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate top data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=bool,
-        default=True,
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

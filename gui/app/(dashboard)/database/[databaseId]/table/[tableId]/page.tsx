@@ -1,8 +1,8 @@
-import { Leaf } from 'app/(dashboard)/database/constants';
+import { Leaf } from '../../../../database/constants';
 import {
   DatabaseRouteParams,
   PureDatabaseRouteParams
-} from 'app/(dashboard)/database/interface';
+} from '../../../../database/interface';
 import React from 'react';
 // import { TableColumns } from './columns';
 import { TableIndexes } from './indexes';

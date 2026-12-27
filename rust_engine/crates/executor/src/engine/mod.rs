@@ -57,6 +57,13 @@ pub(crate) use crate::{
     deferred_catalog, diagnostics, variables, BGTaskProcessor, Batch, BgTask, ColumnData, Scope,
 };
 
+pub(crate) fn phase_mark(label: &str, profile: bool, phase: &mut std::time::Instant, name: &str) {
+    if profile {
+        eprintln!("{label} {name}: {:?}", phase.elapsed());
+    }
+    *phase = std::time::Instant::now();
+}
+
 pub(crate) mod admin;
 mod cleanup;
 pub(crate) mod ddl;

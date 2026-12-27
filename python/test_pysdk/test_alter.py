@@ -3,9 +3,9 @@ import pandas as pd
 import pytest
 from infinity import index
 from infinity.common import ConflictType
-from infinity.infinity_http import infinity_http
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 class TestInfinity:

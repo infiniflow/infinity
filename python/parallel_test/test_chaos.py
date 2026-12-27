@@ -4,9 +4,9 @@ import time
 from threading import Lock, Thread
 
 import pandas
+from connection_pool import ConnectionPool
 from infinity import index
 from infinity.common import ConflictType, InfinityException
-from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
 
 TEST_DATA_DIR = "/test/data/"

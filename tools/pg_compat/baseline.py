@@ -120,20 +120,7 @@ def record_database_cases(run, probe, pg_port, http_port):
         )
 
 
-def check_identity(run, probe, port):
-    import asyncio
-
-    from oracle import capture
-
-    identity_run = run / "identity"
-    identity_run.mkdir()
-    status = asyncio.run(capture(probe, port, identity_run, ("--identity", str(port))))
-    if status:
-        raise RuntimeError(f"identity acceptance failed with status {status}")
-    trace = [
-        json.loads(line)
-        for line in (identity_run / "wire.jsonl").read_text().splitlines()
-    ]
+def _check_identity_frames(trace):
     dbx_connection = max(frame["connection"] for frame in trace)
     dbx = [frame for frame in trace if frame["connection"] == dbx_connection]
     identity = next(
@@ -151,6 +138,23 @@ def check_identity(run, probe, port):
         frame.get("tag") == "SELECT 1" for frame in responses
     ):
         raise RuntimeError("the DBX connection's own identity query did not complete")
+
+
+def check_identity(run, probe, port):
+    import asyncio
+
+    from oracle import capture
+
+    identity_run = run / "identity"
+    identity_run.mkdir()
+    status = asyncio.run(capture(probe, port, identity_run, ("--identity", str(port))))
+    if status:
+        raise RuntimeError(f"identity acceptance failed with status {status}")
+    trace = [
+        json.loads(line)
+        for line in (identity_run / "wire.jsonl").read_text().splitlines()
+    ]
+    _check_identity_frames(trace)
 
 
 def pg_url(port, database="default_db"):
@@ -771,6 +775,136 @@ def record_pg(run, pg_port, probe, record_wire=False):
     return 0
 
 
+def _require_probe_options(parser, args):
+    checks = [
+        ("require-probe-success", args.require_probe_success),
+        ("test-startup", args.test_startup),
+        ("test-identity", args.test_identity),
+        ("test-schema", args.test_schema),
+        ("test-columns", args.test_columns),
+        ("test-values", args.test_values),
+        ("test-autocommit", args.test_autocommit),
+        ("test-locator", args.test_locator),
+    ]
+    for flag, enabled in checks:
+        if enabled and args.probe is None:
+            parser.error(f"--{flag} requires --probe")
+
+
+def _record_build(run, binary, probe, ports):
+    with binary.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    probe_build = None
+    if probe:
+        with probe.open("rb") as source:
+            probe_build = {
+                "binary": str(probe),
+                "sha256": hashlib.file_digest(source, "sha256").hexdigest(),
+            }
+    (run / "build.json").write_text(
+        json.dumps(
+            {
+                "revision": git("rev-parse", "HEAD").strip(),
+                "binary": str(binary),
+                "binary_sha256": digest,
+                "probe": probe_build,
+                "ports": ports,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    (run / "tracked.diff").write_text(git("diff", "HEAD"))
+
+
+def _run_wire_values(run, ports, probe):
+    for test in ("wire-values", "wire-arrays"):
+        with (run / f"{test}.jsonl").open("w") as output:
+            subprocess.run(
+                [probe, pg_url(ports[0]), f"--{test}"],
+                stdout=output,
+                check=True,
+                timeout=15,
+            )
+
+
+def _serve_and_verify(run, process, ports, probe, args):
+    wait_for_server(process, ports[1])
+    seed(ports[1])
+    status = record_pg(run, ports[0], probe, args.test_catalog)
+    if args.require_probe_success and status != 0:
+        raise RuntimeError(f"DBX compatibility probe exited with status {status}")
+    if args.test_startup:
+        record_database_cases(run, probe, ports[0], ports[1])
+    if args.test_read_only:
+        check_read_only(run, ports[0], ports[1])
+    if args.test_cancel:
+        check_cancel(run, ports[0])
+    if args.test_identity:
+        check_identity(run, probe, ports[0])
+    if args.test_schema:
+        with (run / "dbx-schema.jsonl").open("w") as output:
+            subprocess.run(
+                [probe, pg_url(ports[0]), "--schema-path"],
+                stdout=output,
+                check=True,
+                timeout=30,
+            )
+    if args.test_columns:
+        check_columns(run, ports[0], ports[1], probe)
+    if args.test_values:
+        _run_wire_values(run, ports, probe)
+    if not args.test_catalog:
+        return None
+    if probe:
+        check_dbx_table_pages(run)
+        check_completion_tables(run, ports[0], probe)
+        native_sql(ports[1], "CREATE TABLE dbx_compat_write (id INT)")
+        with (run / "catalog-fixtures.jsonl").open("w") as output:
+            subprocess.run(
+                [probe, pg_url(ports[0]), "--catalog-fixtures"],
+                stdout=output,
+                check=True,
+                timeout=20,
+            )
+        assert catalog_query(ports[0], "SELECT id FROM dbx_compat_write") == []
+    return check_catalog(run, ports[0], ports[1], args.test_startup)
+
+
+def _stop_process(process):
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _verify_catalog_reopen(run, binary, config, ports, log, catalog_oids):
+    with subprocess.Popen(
+        [binary, "-f", config], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT
+    ) as process:
+        try:
+            wait_for_server(process, ports[1])
+            reopened_oids = (
+                catalog_table_oid(ports[0], "dbx_compat_a"),
+                catalog_table_oid(ports[0], "dbx_compat_a", "pg_compat_second"),
+            )
+            assert reopened_oids == catalog_oids
+            (run / "catalog-reopen.json").write_text(json.dumps(reopened_oids) + "\n")
+        finally:
+            _stop_process(process)
+
+
+def _run_extra_checks(run, binary, config, probe, ports, args):
+    if args.test_autocommit:
+        check_autocommit(run, binary, config, probe, ports)
+    if args.test_locator:
+        check_locators(run, binary, config, probe, ports)
+    if args.previous_binary:
+        check_oid_reopen(run, binary, args.previous_binary.resolve(strict=True))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -834,142 +968,25 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     probe = args.probe.resolve(strict=True) if args.probe else None
-    if args.require_probe_success and probe is None:
-        parser.error("--require-probe-success requires --probe")
-    if args.test_startup and probe is None:
-        parser.error("--test-startup requires --probe")
-    if args.test_identity and probe is None:
-        parser.error("--test-identity requires --probe")
-    if args.test_schema and probe is None:
-        parser.error("--test-schema requires --probe")
-    if args.test_columns and probe is None:
-        parser.error("--test-columns requires --probe")
-    if args.test_values and probe is None:
-        parser.error("--test-values requires --probe")
-    if args.test_autocommit and probe is None:
-        parser.error("--test-autocommit requires --probe")
-    if args.test_locator and probe is None:
-        parser.error("--test-locator requires --probe")
+    _require_probe_options(parser, args)
     SCRATCH.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="baseline-", dir=SCRATCH))
     print(run, flush=True)
     ports = allocate_ports()
     config = make_config(run, ports)
-    with binary.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-    probe_build = None
-    if probe:
-        with probe.open("rb") as source:
-            probe_build = {
-                "binary": str(probe),
-                "sha256": hashlib.file_digest(source, "sha256").hexdigest(),
-            }
-    (run / "build.json").write_text(
-        json.dumps(
-            {
-                "revision": git("rev-parse", "HEAD").strip(),
-                "binary": str(binary),
-                "binary_sha256": digest,
-                "probe": probe_build,
-                "ports": ports,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    (run / "tracked.diff").write_text(git("diff", "HEAD"))
+    _record_build(run, binary, probe, ports)
+    catalog_oids = None
     with (run / "infinity.log").open("w") as log:
         with subprocess.Popen(
             [binary, "-f", config], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT
         ) as process:
             try:
-                wait_for_server(process, ports[1])
-                seed(ports[1])
-                status = record_pg(run, ports[0], probe, args.test_catalog)
-                if args.require_probe_success and status != 0:
-                    raise RuntimeError(
-                        f"DBX compatibility probe exited with status {status}"
-                    )
-                if args.test_startup:
-                    record_database_cases(run, probe, ports[0], ports[1])
-                if args.test_read_only:
-                    check_read_only(run, ports[0], ports[1])
-                if args.test_cancel:
-                    check_cancel(run, ports[0])
-                if args.test_identity:
-                    check_identity(run, probe, ports[0])
-                if args.test_schema:
-                    with (run / "dbx-schema.jsonl").open("w") as output:
-                        subprocess.run(
-                            [probe, pg_url(ports[0]), "--schema-path"],
-                            stdout=output,
-                            check=True,
-                            timeout=30,
-                        )
-                if args.test_columns:
-                    check_columns(run, ports[0], ports[1], probe)
-                if args.test_values:
-                    for test in ("wire-values", "wire-arrays"):
-                        with (run / f"{test}.jsonl").open("w") as output:
-                            subprocess.run(
-                                [probe, pg_url(ports[0]), f"--{test}"],
-                                stdout=output,
-                                check=True,
-                                timeout=15,
-                            )
-                if args.test_catalog:
-                    if probe:
-                        check_dbx_table_pages(run)
-                        check_completion_tables(run, ports[0], probe)
-                        native_sql(ports[1], "CREATE TABLE dbx_compat_write (id INT)")
-                        with (run / "catalog-fixtures.jsonl").open("w") as output:
-                            subprocess.run(
-                                [probe, pg_url(ports[0]), "--catalog-fixtures"],
-                                stdout=output,
-                                check=True,
-                                timeout=20,
-                            )
-                        assert (
-                            catalog_query(ports[0], "SELECT id FROM dbx_compat_write")
-                            == []
-                        )
-                    catalog_oids = check_catalog(
-                        run, ports[0], ports[1], args.test_startup
-                    )
+                catalog_oids = _serve_and_verify(run, process, ports, probe, args)
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                _stop_process(process)
         if args.test_catalog:
-            with subprocess.Popen(
-                [binary, "-f", config], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT
-            ) as process:
-                try:
-                    wait_for_server(process, ports[1])
-                    reopened_oids = (
-                        catalog_table_oid(ports[0], "dbx_compat_a"),
-                        catalog_table_oid(ports[0], "dbx_compat_a", "pg_compat_second"),
-                    )
-                    assert reopened_oids == catalog_oids
-                    (run / "catalog-reopen.json").write_text(
-                        json.dumps(reopened_oids) + "\n"
-                    )
-                finally:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-    if args.test_autocommit:
-        check_autocommit(run, binary, config, probe, ports)
-    if args.test_locator:
-        check_locators(run, binary, config, probe, ports)
-    if args.previous_binary:
-        check_oid_reopen(run, binary, args.previous_binary.resolve(strict=True))
+            _verify_catalog_reopen(run, binary, config, ports, log, catalog_oids)
+    _run_extra_checks(run, binary, config, probe, ports, args)
 
 
 if __name__ == "__main__":

@@ -147,7 +147,7 @@ def protected_code_points():
     return protected | NOT_COMPOSED
 
 
-def build_tables(protected):
+def _build_compositions(protected):
     decompositions = []  # (cp, first, second), one level
     compositions = []  # (first, second, primary composite)
     for cp in range(0x110000):
@@ -168,6 +168,10 @@ def build_tables(protected):
         decompositions.append((cp, d[0], d[1]))
         compositions.append((d[0], d[1], cp))
     compositions.sort()
+    return decompositions, compositions
+
+
+def _check_composition_assumptions(compositions):
     # _compose() undoes I + U+0307 -> U+0130 by putting U+0307 back among the
     # marks after I. That equals leaving the pair out of the tables only while
     # nothing composes with U+0130, and nothing after U+0307 composes with I:
@@ -191,11 +195,8 @@ def build_tables(protected):
         "a mark of a class above U+0307 composes with I",
     )
 
-    # NFC_Quick_Check: the protected code points are all the No ones, so for
-    # the others it is Maybe for the second code point of a composition and
-    # Yes else.
-    maybe = {second for _, second, _ in compositions} | set(HANGUL_V) | set(HANGUL_T)
 
+def _non_boundary_ranges(protected, maybe):
     # Code points that are not NFC boundaries (ccc != 0 or NFC_Quick_Check !=
     # Yes) as ranges of equal (ccc, quick check is Yes). A protected code point
     # is a boundary.
@@ -210,6 +211,17 @@ def build_tables(protected):
             non_boundary[-1] = (last[0], cp, *props)
         else:
             non_boundary.append((cp, cp, *props))
+    return non_boundary
+
+
+def build_tables(protected):
+    decompositions, compositions = _build_compositions(protected)
+    _check_composition_assumptions(compositions)
+    # NFC_Quick_Check: the protected code points are all the No ones, so for
+    # the others it is Maybe for the second code point of a composition and
+    # Yes else.
+    maybe = {second for _, second, _ in compositions} | set(HANGUL_V) | set(HANGUL_T)
+    non_boundary = _non_boundary_ranges(protected, maybe)
     # Every code point below U+0300 is a boundary: ASCII never reaches a table.
     require(non_boundary[0][0] == 0x300, "a code point below U+0300 is not a boundary")
     return non_boundary, decompositions, compositions
@@ -338,7 +350,7 @@ pub(crate) static NFC_COMPOSITIONS: [(char, char, char); {len(comp)}] = [
 
 
 def python_block(protected):
-    """The _NFC_PROTECTED regex and _compose() of rag_tokenizer.py."""
+    """Rewrite _NFC_PROTECTED in rag_tokenizer.py; the helpers stay single-source."""
     ranges = []
     for cp in sorted(protected):
         if ranges and ranges[-1][1] == cp - 1:
@@ -358,7 +370,7 @@ def python_block(protected):
         line += item
     lines.append(f'    "{line}"')
     class_lines = "\n".join(lines)
-    return f'''\
+    prefix = f"""\
 {BLOCK_BEGIN} from Python's unicodedata
 # (Unicode {UNICODE_VERSION} and {STABLE_UNICODE_VERSION}). Do not edit; regenerate with
 #   uv run tools/generate_unicode_nfc.py
@@ -371,53 +383,9 @@ _NFC_PROTECTED = re.compile(
 {class_lines}
     "]+)"
 )
-
-
-def _compose(line: str) -> str:
-    """unicodedata.normalize("NFC", line), except that the code points of
-    _NFC_PROTECTED stay as they are and nothing composes across them.
-
-    Combining marks are not word characters, so the NFD of 'tiếng' would be
-    cut into 'tie ng'. Precomposed text (U+212A KELVIN SIGN, the CJK
-    compatibility ideographs, U+FB2A) keeps its code points, as it did before
-    NFC. The rest holds only code points assigned in Unicode {STABLE_UNICODE_VERSION}, whose
-    NFC form Unicode keeps stable, so every Python version composes it alike.
-    The C++ analyzer and its Rust port compose the same way, with the tables
-    of tools/generate_unicode_nfc.py.
-    """
-    if unicodedata.is_normalized("NFC", line):
-        return line
-    # split() puts the protected runs, the regex group, at the odd indexes.
-    return "".join(
-        part if i % 2 else _undo_dotted_i(unicodedata.normalize("NFC", part))
-        for i, part in enumerate(_NFC_PROTECTED.split(line))
-    )
-
-
-def _undo_dotted_i(text: str) -> str:
-    """Turn each U+0130 that NFC composed from I + U+0307 back into I, with
-    U+0307 among the marks after it in canonical order. Python lowercases
-    U+0130 to i + U+0307 and the C++ analyzer keeps it, so _compose() does not
-    form it; U+0130 typed as such is protected and never reaches this."""
-    start = text.find("\\u0130")
-    if start == -1:
-        return text
-    out = []
-    done = 0
-    while start != -1:
-        end = start + 1
-        while end < len(text) and unicodedata.combining(text[end]):
-            end += 1
-        marks = sorted("\\u0307" + text[start + 1 : end], key=unicodedata.combining)
-        out.append(text[done:start] + "I" + "".join(marks))
-        done = end
-        start = text.find("\\u0130", end)
-    out.append(text[done:])
-    return "".join(out)
-
-
-{BLOCK_END}
-'''
+"""
+    current = split_python_source()[1]
+    return prefix + current[current.index("\n\ndef _compose(") :]
 
 
 def split_python_source():

@@ -66,6 +66,14 @@ pub(crate) struct VectorColumn {
     blocks: Vec<SourceBlock>,
 }
 
+struct VectorColumnShape {
+    dim: usize,
+    element: i32,
+    layout: storage::definition::format::ColumnLayout,
+    row_bytes: usize,
+    column_id: u64,
+}
+
 struct SourceBlock {
     mapped: std::sync::Arc<MappedBlock>,
     column_id: u64,
@@ -82,12 +90,8 @@ struct SourceBlock {
 }
 
 impl index::source::VectorSource for VectorColumn {
-    fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    fn id(&self, index: usize) -> u64 {
-        self.ids[index]
+    fn ids(&self) -> &[u64] {
+        &self.ids
     }
 
     fn vector(&self, index: usize) -> std::borrow::Cow<'_, [f32]> {
@@ -248,20 +252,7 @@ impl Engine {
         if rows == Rows::Sealed && buffered_rows > 0 {
             return None;
         }
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(&table)
-            .ok()
-            .flatten()?;
-        let type_text = meta.types.get(column)?;
-        let (dim, element) = embedding_shape(type_text)?;
-        let layout = layout_of(type_text, column_type_of(type_text)?)?;
-        let row_bytes = match layout {
-            storage::definition::format::ColumnLayout::Fixed(width) => width,
-            _ => return None,
-        };
-        let column_id = *meta.ids.get(column)?;
+        let shape = self.vector_column_shape(&table, column)?;
         let read_ts = crate::read_ts();
         let root = self.blocks_root();
         let mut ids: Vec<u64> = Vec::new();
@@ -276,260 +267,191 @@ impl Engine {
             if segments.is_some_and(|set| !set.contains(&id.segment_id)) {
                 continue;
             }
-            let Ok(mapped) = self.block_map(&table, &root, id) else {
-                continue;
-            };
-            let version = mapped.version();
-            let created_at = Self::created_at(version, read_ts);
-            let base = ((id.segment_id as u64) << 32)
-                | (id.block_id as u64 * DEFAULT_BLOCK_CAPACITY as u64);
-            let first = ids.len();
-            for slot in 0..created_at {
-                // `Chunk` takes the whole slot range: a tombstone still occupies
-                // a slot of the segment, and the chain's coverage is compared
-                // with that count.
-                if rows != Rows::Chunk && !Self::slot_visible(version, slot, created_at, read_ts) {
-                    continue;
-                }
-                let seq = base + slot as u64;
-                if !seen.insert(seq) {
-                    continue;
-                }
-                ids.push(seq);
-            }
-            if ids.len() == first {
-                continue;
-            }
-            let (body, _outline) = mapped.as_ref().column(column_id)?;
-            let (data, _nulls) =
-                storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
-            // A cell is widened on demand now, so this is where a body that does
-            // not hold every slot it contributes is refused: the block-wide copy
-            // used to catch it row by row, at the price of holding the whole
-            // block's vectors for the rest of the build.
-            let last = (ids[ids.len() - 1] - base) as usize;
-            if row_bytes == 0 || data.len() < (last + 1).saturating_mul(row_bytes) {
-                return None;
-            }
-            blocks.push(SourceBlock {
-                mapped,
-                column_id,
-                layout,
-                first,
-                base,
-                element,
-                row_bytes,
-            });
+            self.collect_block_vectors(
+                &table,
+                &root,
+                id,
+                &shape,
+                rows,
+                read_ts,
+                &mut ids,
+                &mut blocks,
+                &mut seen,
+            )?;
         }
         let sealed = ids.len();
         let mut buffered: Vec<Vec<f32>> = Vec::new();
         if rows != Rows::Sealed && buffered_rows > 0 {
-            use crate::blocks::engine::BufferedVectorCell;
-            for (seq, cell) in self.pending_vector_cells(&table, column, None).ok()? {
-                let seq = seq as u64;
-                if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
-                    continue;
-                }
-                if seen.contains(&seq) {
-                    continue;
-                }
-                // A NULL cell is a zero vector everywhere else in this path (the
-                // block body of a NULL slot is zeroed), so it is one here too -
-                // a row that dropped out of the build would leave the chunk's
-                // row count short and rebuild forever.
-                let vector = match cell {
-                    BufferedVectorCell::Typed(vector) => vector,
-                    BufferedVectorCell::Stored(Value::Null) => vec![0.0; dim],
-                    BufferedVectorCell::Stored(value @ Value::Embedding { .. }) => {
-                        crate::blocks::embedding_value_f32(&value)?
-                    }
-                    BufferedVectorCell::Stored(_) => return None,
-                };
-                if vector.len() != dim {
-                    return None;
-                }
-                seen.insert(seq);
-                ids.push(seq);
-                buffered.push(vector);
-            }
+            self.collect_buffered_vectors(
+                &table,
+                column,
+                shape.dim,
+                segments,
+                &mut seen,
+                &mut ids,
+                &mut buffered,
+            )?;
         }
         if ids.is_empty() {
             return None;
         }
         Some(VectorColumn {
             ids,
-            dim,
+            dim: shape.dim,
             sealed,
             buffered,
             blocks,
         })
     }
+
+    fn vector_column_shape(&self, table: &str, column: usize) -> Option<VectorColumnShape> {
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(table)
+            .ok()
+            .flatten()?;
+        let type_text = meta.types.get(column)?;
+        let (dim, element) = embedding_shape(type_text)?;
+        let layout = layout_of(type_text, column_type_of(type_text)?)?;
+        let row_bytes = match layout {
+            storage::definition::format::ColumnLayout::Fixed(width) => width,
+            _ => return None,
+        };
+        let column_id = *meta.ids.get(column)?;
+        Some(VectorColumnShape {
+            dim,
+            element,
+            layout,
+            row_bytes,
+            column_id,
+        })
+    }
+
+    /// Adds the visible slots of one block to `ids` and its body to `blocks`.
+    /// A mapping that cannot be read is skipped; a body shorter than the slots
+    /// it claims is `None`, refusing the whole column.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_block_vectors(
+        &self,
+        table: &str,
+        root: &std::path::Path,
+        id: BlockId,
+        shape: &VectorColumnShape,
+        rows: Rows,
+        read_ts: u64,
+        ids: &mut Vec<u64>,
+        blocks: &mut Vec<SourceBlock>,
+        seen: &mut std::collections::HashSet<u64>,
+    ) -> Option<()> {
+        let Ok(mapped) = self.block_map(table, root, id) else {
+            return Some(());
+        };
+        let version = mapped.version();
+        let created_at = Self::created_at(version, read_ts);
+        let base =
+            ((id.segment_id as u64) << 32) | (id.block_id as u64 * DEFAULT_BLOCK_CAPACITY as u64);
+        let first = Self::push_block_slots(ids, seen, version, created_at, base, rows, read_ts);
+        if ids.len() == first {
+            return Some(());
+        }
+        let (body, _outline) = mapped.as_ref().column(shape.column_id)?;
+        let (data, _nulls) = storage::definition::format::split_body_refs(
+            body,
+            DEFAULT_BLOCK_CAPACITY,
+            shape.layout,
+        );
+        // A cell is widened on demand now, so this is where a body that does
+        // not hold every slot it contributes is refused: the block-wide copy
+        // used to catch it row by row, at the price of holding the whole
+        // block's vectors for the rest of the build.
+        let last = (ids[ids.len() - 1] - base) as usize;
+        if shape.row_bytes == 0 || data.len() < (last + 1).saturating_mul(shape.row_bytes) {
+            return None;
+        }
+        blocks.push(SourceBlock {
+            mapped,
+            column_id: shape.column_id,
+            layout: shape.layout,
+            first,
+            base,
+            element: shape.element,
+            row_bytes: shape.row_bytes,
+        });
+        Some(())
+    }
+
+    /// Appends the slots of one block that belong to the requested row set.
+    fn push_block_slots(
+        ids: &mut Vec<u64>,
+        seen: &mut std::collections::HashSet<u64>,
+        version: &storage::definition::format::BlockVersionFile,
+        created_at: usize,
+        base: u64,
+        rows: Rows,
+        read_ts: u64,
+    ) -> usize {
+        let first = ids.len();
+        for slot in 0..created_at {
+            // `Chunk` takes the whole slot range: a tombstone still occupies
+            // a slot of the segment, and the chain's coverage is compared
+            // with that count.
+            if rows != Rows::Chunk && !Self::slot_visible(version, slot, created_at, read_ts) {
+                continue;
+            }
+            let seq = base + slot as u64;
+            if seen.insert(seq) {
+                ids.push(seq);
+            }
+        }
+        first
+    }
+
+    /// Appends the rows still in the append buffer, skipping any the sealed
+    /// blocks already contributed.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_buffered_vectors(
+        &self,
+        table: &str,
+        column: usize,
+        dim: usize,
+        segments: Option<&std::collections::HashSet<u32>>,
+        seen: &mut std::collections::HashSet<u64>,
+        ids: &mut Vec<u64>,
+        buffered: &mut Vec<Vec<f32>>,
+    ) -> Option<()> {
+        use crate::blocks::engine::BufferedVectorCell;
+        for (seq, cell) in self.pending_vector_cells(table, column, None).ok()? {
+            let seq = seq as u64;
+            if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
+                continue;
+            }
+            if seen.contains(&seq) {
+                continue;
+            }
+            // A NULL cell is a zero vector everywhere else in this path (the
+            // block body of a NULL slot is zeroed), so it is one here too -
+            // a row that dropped out of the build would leave the chunk's
+            // row count short and rebuild forever.
+            let vector = match cell {
+                BufferedVectorCell::Typed(vector) => vector,
+                BufferedVectorCell::Stored(Value::Null) => vec![0.0; dim],
+                BufferedVectorCell::Stored(value @ Value::Embedding { .. }) => {
+                    crate::blocks::embedding_value_f32(&value)?
+                }
+                BufferedVectorCell::Stored(_) => return None,
+            };
+            if vector.len() != dim {
+                return None;
+            }
+            seen.insert(seq);
+            ids.push(seq);
+            buffered.push(vector);
+        }
+        Some(())
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use index::source::VectorSource;
-
-    /// A sealed `FLOAT` column: the source borrows each vector out of the block
-    /// that holds it, which is what makes the scratch file unnecessary.
-    #[tokio::test]
-    async fn a_sealed_column_is_read_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        engine
-            .execute("CREATE TABLE t (id INT, v EMBEDDING(FLOAT,4));")
-            .await
-            .unwrap();
-        for row in 0..8 {
-            engine
-                .execute(&format!(
-                    "INSERT INTO t VALUES ({row}, [{row}, {}, {}, {}]);",
-                    row + 1,
-                    row + 2,
-                    row + 3
-                ))
-                .await
-                .unwrap();
-        }
-        // The checkpoint writes the append buffer out as a block; a source that
-        // still saw buffered rows would stand down (they have no block body).
-        engine.flush().await.unwrap();
-        let source = engine
-            .vector_column("t", 1, None, Rows::Sealed)
-            .expect("a sealed FLOAT column borrows");
-        assert_eq!(source.len(), 8);
-        for row in 0..8usize {
-            assert_eq!(
-                source.vector(row).as_ref(),
-                &[
-                    row as f32,
-                    (row + 1) as f32,
-                    (row + 2) as f32,
-                    (row + 3) as f32
-                ],
-                "row {row}"
-            );
-            if row > 0 {
-                assert_eq!(source.id(row), source.id(row - 1) + 1, "row ids ascend");
-            }
-        }
-    }
-
-    /// A table with rows still in the append buffer answers `None` when only
-    /// sealed rows were asked for: those rows have no block body, and a caller
-    /// that must cover every row has to ask for them.
-    #[tokio::test]
-    async fn buffered_rows_stand_the_source_down() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        engine
-            .execute("CREATE TABLE t (id INT, v EMBEDDING(FLOAT,4));")
-            .await
-            .unwrap();
-        engine
-            .execute("INSERT INTO t VALUES (1, [1, 2, 3, 4]);")
-            .await
-            .unwrap();
-        assert!(engine.vector_column("t", 1, None, Rows::Sealed).is_none());
-    }
-
-    /// ... and the same rows are served when the buffer is part of the row set:
-    /// that is the case the scratch file existed for, and it needs no file.
-    #[tokio::test]
-    async fn buffered_rows_are_served_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        engine
-            .execute("CREATE TABLE t (id INT, v EMBEDDING(FLOAT,4));")
-            .await
-            .unwrap();
-        for row in 0..5 {
-            engine
-                .execute(&format!("INSERT INTO t VALUES ({row}, [{row}, 0, 0, 0]);"))
-                .await
-                .unwrap();
-        }
-        let source = engine
-            .vector_column("t", 1, None, Rows::Chunk)
-            .expect("the buffer is served");
-        assert_eq!(source.len(), 5);
-        for row in 0..5usize {
-            assert_eq!(
-                source.vector(row).as_ref(),
-                &[row as f32, 0.0, 0.0, 0.0],
-                "buffered row {row}"
-            );
-            // Random access answers for the same rows, which is what a fixup
-            // that only knows the id asks for.
-            let id = source.id(row);
-            assert_eq!(
-                source.at(id).as_deref(),
-                Some(&[row as f32, 0.0, 0.0, 0.0][..])
-            );
-        }
-        assert!(source.at(4_000).is_none(), "a row the column does not hold");
-    }
-
-    /// A `FLOAT16` body is widened one block at a time rather than copied to a
-    /// scratch file; the values are the ones the writer encoded.
-    #[tokio::test]
-    async fn a_widened_element_is_read_without_a_scratch_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        engine
-            .execute("CREATE TABLE t (id INT, v EMBEDDING(FLOAT16,4));")
-            .await
-            .unwrap();
-        for row in 0..6 {
-            engine
-                .execute(&format!(
-                    "INSERT INTO t VALUES ({row}, [{row}.5, 0, 0, 0]);"
-                ))
-                .await
-                .unwrap();
-        }
-        engine.flush().await.unwrap();
-        let source = engine
-            .vector_column("t", 1, None, Rows::Sealed)
-            .expect("a FLOAT16 column is widened");
-        assert_eq!(source.len(), 6);
-        for row in 0..6usize {
-            assert_eq!(
-                source.vector(row).as_ref(),
-                &[row as f32 + 0.5, 0.0, 0.0, 0.0],
-                "row {row}"
-            );
-        }
-    }
-
-    #[test]
-    fn contiguous_prefix_requires_every_slot_from_zero() {
-        let column = |ids: Vec<u64>| VectorColumn {
-            sealed: ids.len(),
-            ids,
-            dim: 4,
-            buffered: Vec::new(),
-            blocks: Vec::new(),
-        };
-        let base = 1u64 << 32;
-        // A full committed prefix: rows 0..3.
-        assert_eq!(
-            column(vec![base, base | 1, base | 2]).contiguous_prefix(1),
-            Some(3)
-        );
-        // A hole in the middle cannot be recorded as one prefix interval.
-        assert_eq!(column(vec![base, base | 2]).contiguous_prefix(1), None);
-        // Another segment's row cannot be part of this prefix.
-        assert_eq!(column(vec![base, 2u64 << 32]).contiguous_prefix(1), None);
-        assert_eq!(column(Vec::new()).contiguous_prefix(1), None);
-    }
-}
+#[path = "vector_column_tests_ut.rs"]
+mod tests;

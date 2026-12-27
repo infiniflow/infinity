@@ -28,29 +28,88 @@ pub(super) async fn serve(
         .map_err(|error| Error::io("<pg>", error))?;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(16 * 1024, reader);
-    let parameters = loop {
-        let payload = match codec::read_startup(&mut reader).await {
+    let Some(parameters) = accept_startup(&mut reader, &mut writer, &backends).await? else {
+        return Ok(());
+    };
+    let Some((session, user, application, backend_id)) = open_startup_session(
+        &engine,
+        budget,
+        &mut writer,
+        parameters,
+        local_addr,
+        autocommit_writes,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let requests = session.requests.clone();
+    let registration = match backends.register(backend_id, requests.clone()) {
+        Ok(registration) => registration,
+        Err(error) => {
+            common::log_warn!("PG backend secret generation failed: {error}");
+            return startup_error(&mut writer, "XX000", "unable to allocate PG backend key").await;
+        }
+    };
+    write(
+        &mut writer,
+        &startup_response(backend_id, registration.secret, &user, &application),
+    )
+    .await?;
+
+    let (sender, receiver) = mpsc::channel(1);
+    let messages = dispatch_messages(receiver, writer, &session);
+    tokio::pin!(messages);
+    tokio::select! {
+        result = &mut messages => result,
+        () = receive_messages(reader, sender) => {
+            requests.disconnect();
+            messages.await
+        }
+    }
+}
+
+async fn accept_startup(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    backends: &Backends,
+) -> Result<Option<codec::StartupParameters>> {
+    loop {
+        let payload = match codec::read_startup(reader).await {
             Ok(Some(payload)) => payload,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(None),
             Err(ReadError::Io(error)) => return Err(Error::io("<pg>", error)),
             Err(ReadError::InvalidLength) => {
-                return fatal_protocol_error(&mut writer, "invalid startup packet length").await;
+                fatal_protocol_error(writer, "invalid startup packet length").await?;
+                return Ok(None);
             }
         };
         match codec::decode_startup(&payload) {
-            Ok(StartupMessage::Connect(parameters)) => break parameters,
-            Ok(StartupMessage::RefuseEncryption) => write(&mut writer, b"N").await?,
-            // CancelRequest is a separate connection and has no response.
+            Ok(StartupMessage::Connect(parameters)) => return Ok(Some(parameters)),
+            Ok(StartupMessage::RefuseEncryption) => write(writer, b"N").await?,
             Ok(StartupMessage::Cancel { pid, secret }) => {
                 backends.cancel(pid, secret);
-                return Ok(());
+                return Ok(None);
             }
-            Err(message) => return fatal_protocol_error(&mut writer, message).await,
+            Err(message) => {
+                fatal_protocol_error(writer, message).await?;
+                return Ok(None);
+            }
         }
-    };
+    }
+}
 
+async fn open_startup_session(
+    engine: &Arc<Engine>,
+    budget: ResidentBudget,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    parameters: codec::StartupParameters,
+    local_addr: std::net::SocketAddr,
+    autocommit_writes: bool,
+) -> Result<Option<(Session, String, String, i32)>> {
     let Some(user) = parameters.user.as_deref().filter(|user| !user.is_empty()) else {
-        return fatal_protocol_error(&mut writer, "Startup requires a user").await;
+        fatal_protocol_error(writer, "Startup requires a user").await?;
+        return Ok(None);
     };
     if parameters
         .client_encoding
@@ -61,40 +120,45 @@ pub(super) async fn serve(
                 .any(|alias| encoding.eq_ignore_ascii_case(alias))
         })
     {
-        return startup_error(&mut writer, "0A000", "the PG listener supports UTF-8 only").await;
+        startup_error(writer, "0A000", "the PG listener supports UTF-8 only").await?;
+        return Ok(None);
     }
     if parameters
         .options
         .as_deref()
         .is_some_and(|options| !options.is_empty())
     {
-        return startup_error(&mut writer, "0A000", "startup options are not supported").await;
+        startup_error(writer, "0A000", "startup options are not supported").await?;
+        return Ok(None);
     }
     let database = parameters
         .database
         .unwrap_or_else(|| "default_db".to_owned());
-    let mut session = match Session::open(engine, database.clone(), budget).await {
+    let mut session = match Session::open(engine.clone(), database.clone(), budget).await {
         Ok(Some(session)) => session,
         Ok(None) => {
-            return startup_error(
-                &mut writer,
+            startup_error(
+                writer,
                 "3D000",
                 &format!("database {database:?} does not exist"),
             )
-            .await;
+            .await?;
+            return Ok(None);
         }
         Err(error) => {
             common::log_warn!("PG startup catalog lookup failed: {error}");
-            return startup_error(&mut writer, "XX000", "unable to open database session").await;
+            startup_error(writer, "XX000", "unable to open database session").await?;
+            return Ok(None);
         }
     };
     let Ok(backend_id) = i32::try_from(session.id) else {
-        return startup_error(
-            &mut writer,
+        startup_error(
+            writer,
             "53300",
             "the PG backend identifier space is exhausted",
         )
-        .await;
+        .await?;
+        return Ok(None);
     };
     let application = parameters.application_name.as_deref().unwrap_or_default();
     session.connection = Some(
@@ -106,34 +170,12 @@ pub(super) async fn serve(
         )
         .with_autocommit_writes(autocommit_writes),
     );
-    let requests = session.requests.clone();
-    let registration = match backends.register(backend_id, requests.clone()) {
-        Ok(registration) => registration,
-        Err(error) => {
-            common::log_warn!("PG backend secret generation failed: {error}");
-            return startup_error(&mut writer, "XX000", "unable to allocate PG backend key").await;
-        }
-    };
-    write(
-        &mut writer,
-        &startup_response(backend_id, registration.secret, user, application),
-    )
-    .await?;
-
-    // Drive both halves on this connection's task. Bound read-ahead to one
-    // queued frame and one frame in progress even if the client pipelines.
-    let (sender, receiver) = mpsc::channel(1);
-    let messages = dispatch_messages(receiver, writer, &session);
-    tokio::pin!(messages);
-    tokio::select! {
-        result = &mut messages => result,
-        () = receive_messages(reader, sender) => {
-            requests.disconnect();
-            // Frames before EOF still run in order. In particular a valid
-            // Sync may already have authorized a write that must finish.
-            messages.await
-        }
-    }
+    Ok(Some((
+        session,
+        user.to_owned(),
+        application.to_owned(),
+        backend_id,
+    )))
 }
 
 type ReadFrame = std::result::Result<(u8, Vec<u8>), ReadError>;
@@ -152,6 +194,12 @@ async fn receive_messages(mut reader: impl AsyncRead + Unpin, sender: mpsc::Send
             return;
         }
     }
+}
+
+enum MessageFlow {
+    Continue,
+    Close,
+    Reply(Vec<u8>),
 }
 
 async fn dispatch_messages(
@@ -174,97 +222,160 @@ async fn dispatch_messages(
             continue;
         }
         let decoded = codec::decode_message(kind, &body);
-        if extended.has_pending_write()
-            && !matches!(
-                &decoded,
-                Ok(FrontendMessage::Sync | FrontendMessage::Terminate)
-            )
-        {
-            extended.finish_cycle();
-            failed_cycle = true;
-            let (code, message) = match decoded {
-                Err(message) => ("08P01", message),
-                Ok(_) => (
-                    "0A000",
-                    "a PostgreSQL write Execute must be followed immediately by Sync",
-                ),
-            };
-            write(&mut writer, &codec::error_frame("ERROR", code, message)).await?;
+        if reject_pending_overrun(&decoded, &mut extended, &mut failed_cycle, &mut writer).await? {
             continue;
         }
-        let reply = match decoded {
-            Ok(FrontendMessage::Query(sql)) => {
-                extended.start_simple_query();
-                simple_query_response_async(session, sql, &mut writer)
-                    .await
-                    .map_err(|error| Error::io("<pg>", error))?;
-                continue;
-            }
-            Ok(FrontendMessage::Sync) => {
-                let pending_result = if extended.has_pending_write() {
-                    session
-                        .requests
-                        .run(false, extended.commit_pending(session))
-                        .await
-                } else {
-                    None
-                };
-                failed_cycle = false;
-                extended.finish_cycle();
-                if let Some(result) = pending_result {
-                    let reply = result.map(|result| {
-                        vec![SimpleResult {
-                            result: Execution::Native(result),
-                            description: None,
-                            resident: None,
-                        }]
-                    });
-                    write_simple_query(reply, &mut writer)
-                        .await
-                        .map_err(|error| Error::io("<pg>", error))?;
-                    continue;
-                }
-                ready_frame()
-            }
-            Ok(FrontendMessage::Flush) => {
-                writer
-                    .flush()
-                    .await
-                    .map_err(|error| Error::io("<pg>", error))?;
-                continue;
-            }
-            Ok(FrontendMessage::Terminate) => return Ok(()),
-            Ok(FrontendMessage::Copy) => {
-                failed_cycle = true;
-                codec::error_frame("ERROR", "08P01", "COPY message received outside COPY")
-            }
-            Ok(message) => match session
-                .requests
-                .run(true, extended.dispatch(message, session, &mut writer))
+        match handle_decoded_message(
+            kind,
+            decoded,
+            &mut extended,
+            &mut failed_cycle,
+            session,
+            &mut writer,
+        )
+        .await?
+        {
+            MessageFlow::Continue => continue,
+            MessageFlow::Close => return Ok(()),
+            MessageFlow::Reply(reply) => write(&mut writer, &reply).await?,
+        }
+    }
+}
+
+async fn reject_pending_overrun(
+    decoded: &std::result::Result<FrontendMessage<'_>, &'static str>,
+    extended: &mut Extended,
+    failed_cycle: &mut bool,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<bool> {
+    if !(extended.has_pending_write()
+        && !matches!(
+            decoded,
+            Ok(FrontendMessage::Sync | FrontendMessage::Terminate)
+        ))
+    {
+        return Ok(false);
+    }
+    extended.finish_cycle();
+    *failed_cycle = true;
+    let (code, message) = match decoded {
+        Err(message) => ("08P01", *message),
+        Ok(_) => (
+            "0A000",
+            "a PostgreSQL write Execute must be followed immediately by Sync",
+        ),
+    };
+    write(writer, &codec::error_frame("ERROR", code, message)).await?;
+    Ok(true)
+}
+
+async fn handle_decoded_message(
+    kind: u8,
+    decoded: std::result::Result<FrontendMessage<'_>, &'static str>,
+    extended: &mut Extended,
+    failed_cycle: &mut bool,
+    session: &Session,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<MessageFlow> {
+    match decoded {
+        Ok(FrontendMessage::Query(sql)) => {
+            extended.start_simple_query();
+            simple_query_response_async(session, sql, writer)
                 .await
-            {
-                Ok(()) => continue,
-                Err(DispatchError::Io(error)) => return Err(Error::io("<pg>", error)),
-                Err(DispatchError::Query(error)) => {
-                    failed_cycle = true;
-                    extended.finish_cycle();
-                    codec::error_frame("ERROR", error.code, &error.message)
-                }
-            },
-            Err(message) if failed_cycle => {
-                return fatal_protocol_error(&mut writer, message).await;
+                .map_err(|error| Error::io("<pg>", error))?;
+            Ok(MessageFlow::Continue)
+        }
+        Ok(FrontendMessage::Sync) => handle_sync(extended, failed_cycle, session, writer).await,
+        Ok(FrontendMessage::Flush) => {
+            writer
+                .flush()
+                .await
+                .map_err(|error| Error::io("<pg>", error))?;
+            Ok(MessageFlow::Continue)
+        }
+        Ok(FrontendMessage::Terminate) => Ok(MessageFlow::Close),
+        Ok(FrontendMessage::Copy) => {
+            *failed_cycle = true;
+            Ok(MessageFlow::Reply(codec::error_frame(
+                "ERROR",
+                "08P01",
+                "COPY message received outside COPY",
+            )))
+        }
+        Ok(message) => {
+            handle_extended_message(message, extended, failed_cycle, session, writer).await
+        }
+        Err(message) if *failed_cycle => {
+            fatal_protocol_error(writer, message).await?;
+            Ok(MessageFlow::Close)
+        }
+        Err(message) => {
+            let mut error = codec::error_frame("ERROR", "08P01", message);
+            if kind == b'Q' {
+                error.extend(ready_frame());
+            } else {
+                *failed_cycle = true;
             }
-            Err(message) => {
-                let mut error = codec::error_frame("ERROR", "08P01", message);
-                if kind == b'Q' {
-                    error.extend(ready_frame());
-                } else {
-                    failed_cycle = true;
-                }
-                error
-            }
-        };
-        write(&mut writer, &reply).await?;
+            Ok(MessageFlow::Reply(error))
+        }
+    }
+}
+
+async fn handle_sync(
+    extended: &mut Extended,
+    failed_cycle: &mut bool,
+    session: &Session,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<MessageFlow> {
+    let pending_result = if extended.has_pending_write() {
+        session
+            .requests
+            .run(false, extended.commit_pending(session))
+            .await
+    } else {
+        None
+    };
+    *failed_cycle = false;
+    extended.finish_cycle();
+    let Some(result) = pending_result else {
+        return Ok(MessageFlow::Reply(ready_frame()));
+    };
+    let reply = result.map(|result| {
+        vec![SimpleResult {
+            result: Execution::Native(result),
+            description: None,
+            resident: None,
+        }]
+    });
+    write_simple_query(reply, writer)
+        .await
+        .map_err(|error| Error::io("<pg>", error))?;
+    Ok(MessageFlow::Continue)
+}
+
+async fn handle_extended_message(
+    message: FrontendMessage<'_>,
+    extended: &mut Extended,
+    failed_cycle: &mut bool,
+    session: &Session,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<MessageFlow> {
+    match session
+        .requests
+        .run(true, extended.dispatch(message, session, writer))
+        .await
+    {
+        Ok(()) => Ok(MessageFlow::Continue),
+        Err(DispatchError::Io(error)) => Err(Error::io("<pg>", error)),
+        Err(DispatchError::Query(error)) => {
+            *failed_cycle = true;
+            extended.finish_cycle();
+            Ok(MessageFlow::Reply(codec::error_frame(
+                "ERROR",
+                error.code,
+                &error.message,
+            )))
+        }
     }
 }
 

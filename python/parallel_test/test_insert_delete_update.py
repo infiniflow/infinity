@@ -2,8 +2,8 @@ import random
 import time
 from threading import Lock, Thread
 
+from connection_pool import ConnectionPool
 from infinity.common import ConflictType
-from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
 
 kRunningTime = 30

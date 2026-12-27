@@ -1,8 +1,8 @@
-import argparse
-import os
 import random
 
 import numpy as np
+from generate_util.cli import prepare_dirs_and_skip, run_generate
+from generate_util.slt import write_csv_import_query
 
 
 def generate(generate_if_exists: bool, copy_dir: str):
@@ -15,30 +15,12 @@ def generate(generate_if_exists: bool, copy_dir: str):
     slt_path = slt_dir + "/big_sort.slt"
     copy_path = copy_dir + "/test_big_sort.csv"
 
-    os.makedirs(sort_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if (
-        os.path.exists(sort_path)
-        and os.path.exists(slt_path)
-        and not generate_if_exists
+    if prepare_dirs_and_skip(
+        sort_dir, slt_dir, sort_path, slt_path, generate_if_exists
     ):
-        print(
-            f"File {slt_path} and {sort_path} already existed exists. Skip Generating."
-        )
         return
     with open(sort_path, "w") as sort_file, open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 int, c2 int);\n")
-        slt_file.write("\n")
-        slt_file.write("query I\n")
-        slt_file.write(
-            f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT CSV );\n"
-        )
-        slt_file.write("----\n")
-        slt_file.write("\n")
+        write_csv_import_query(slt_file, table_name, copy_path)
         slt_file.write("query I\n")
         slt_file.write(f"SELECT * FROM {table_name} order by c1, c2;\n")
         slt_file.write("----\n")
@@ -59,21 +41,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate sort data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

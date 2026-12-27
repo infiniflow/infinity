@@ -53,57 +53,7 @@ pub(crate) fn options_from(opts: &[(String, String)]) -> Result<Options> {
     for (key, value) in opts {
         let key_upper = key.trim().to_ascii_uppercase();
         let value = value.trim().trim_matches('\'').trim_matches('"');
-        match key_upper.as_str() {
-            "METRIC" => {
-                out.metric = match value.to_ascii_lowercase().as_str() {
-                    "l2" => Metric::L2,
-                    "ip" | "inner_product" => Metric::Ip,
-                    "cosine" | "cos" => Metric::Cos,
-                    other => {
-                        return Err(Error::Invalid(format!(
-                            "invalid metric '{other}' for a SPANN index"
-                        )))
-                    }
-                };
-            }
-            "MAX_PARTITION_SIZE" => out.max_partition_size = parse_usize(key, value)?,
-            "MIN_PARTITION_SIZE" => out.min_partition_size = parse_usize(key, value)?,
-            "FILL_FACTOR" => {
-                out.fill_factor = value.parse::<f32>().map_err(|_| {
-                    Error::Invalid(format!(
-                        "invalid fill_factor '{value}' (expected 0.3..=1.0)"
-                    ))
-                })?;
-            }
-            "ENCODE" => {
-                out.encode = Encode::parse(value).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "invalid encode '{value}' (expected 'rabitq' or 'none')"
-                    ))
-                })?;
-            }
-            "NUM_CENTROIDS" => out.root_fanout = parse_usize(key, value)?,
-            "KMEANS_ITERATIONS" => out.kmeans_iterations = parse_usize(key, value)?,
-            "SEED" => {
-                out.seed = value.parse::<u64>().map_err(|_| {
-                    Error::Invalid(format!("invalid seed '{value}' (expected a u64)"))
-                })?;
-            }
-            "BEAM" => out.base_beam = parse_usize(key, value)?,
-            "MIN_ROWS" => out.min_rows = parse_usize(key, value)?,
-            "ADAPTIVE_BEAM" => {
-                out.adaptive_beam = value.parse::<bool>().map_err(|_| {
-                    Error::Invalid(format!(
-                        "invalid adaptive_beam '{value}' (expected 'true' or 'false')"
-                    ))
-                })?;
-            }
-            other => {
-                return Err(Error::Invalid(format!(
-                    "invalid index parameter: unsupported SPANN option '{other}'"
-                )))
-            }
-        }
+        apply_option(&mut out, &key_upper, key, value)?;
     }
     // A caller that only names `max_partition_size` must not trip over the
     // default `min_partition_size` (32): the floor cannot exceed the ceiling.
@@ -114,10 +64,130 @@ pub(crate) fn options_from(opts: &[(String, String)]) -> Result<Options> {
     Ok(out)
 }
 
-fn parse_usize(key: &str, value: &str) -> Result<usize> {
+type OptionSetter = fn(&mut Options, &str, &str) -> Result<()>;
+
+fn apply_option(out: &mut Options, key_upper: &str, key: &str, value: &str) -> Result<()> {
+    let setter = option_setter(key_upper).ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid index parameter: unsupported SPANN option '{key_upper}'"
+        ))
+    })?;
+    setter(out, key, value)
+}
+
+fn option_setter(key_upper: &str) -> Option<OptionSetter> {
+    let setters: &[(&str, OptionSetter)] = &[
+        ("METRIC", set_metric),
+        ("MAX_PARTITION_SIZE", set_max_partition_size),
+        ("MIN_PARTITION_SIZE", set_min_partition_size),
+        ("FILL_FACTOR", set_fill_factor),
+        ("ENCODE", set_encode),
+        ("NUM_CENTROIDS", set_num_centroids),
+        ("KMEANS_ITERATIONS", set_kmeans_iterations),
+        ("SEED", set_seed),
+        ("BEAM", set_beam),
+        ("MIN_ROWS", set_min_rows),
+        ("ADAPTIVE_BEAM", set_adaptive_beam),
+    ];
+    setters
+        .iter()
+        .find_map(|(name, setter)| (*name == key_upper).then_some(*setter))
+}
+
+fn set_metric(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.metric = parse_metric(value)?;
+    Ok(())
+}
+
+fn set_max_partition_size(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.max_partition_size = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_min_partition_size(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.min_partition_size = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_fill_factor(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.fill_factor = parse_fill_factor(value)?;
+    Ok(())
+}
+
+fn set_encode(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.encode = parse_encode(value)?;
+    Ok(())
+}
+
+fn set_num_centroids(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.root_fanout = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_kmeans_iterations(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.kmeans_iterations = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_seed(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.seed = parse_seed(value)?;
+    Ok(())
+}
+
+fn set_beam(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.base_beam = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_min_rows(out: &mut Options, key: &str, value: &str) -> Result<()> {
+    out.min_rows = parse_usize(key, value)?;
+    Ok(())
+}
+
+fn set_adaptive_beam(out: &mut Options, _key: &str, value: &str) -> Result<()> {
+    out.adaptive_beam = parse_adaptive_beam(value)?;
+    Ok(())
+}
+
+fn parse_metric(value: &str) -> Result<Metric> {
+    match value.to_ascii_lowercase().as_str() {
+        "l2" => Ok(Metric::L2),
+        "ip" | "inner_product" => Ok(Metric::Ip),
+        "cosine" | "cos" => Ok(Metric::Cos),
+        other => Err(Error::Invalid(format!(
+            "invalid metric '{other}' for a SPANN index"
+        ))),
+    }
+}
+
+fn parse_setting<T: std::str::FromStr>(key: &str, value: &str, expected: &str) -> Result<T> {
     value
-        .parse::<usize>()
-        .map_err(|_| Error::Invalid(format!("invalid {key} '{value}' (expected an integer)")))
+        .parse::<T>()
+        .map_err(|_| Error::Invalid(format!("invalid {key} '{value}' ({expected})")))
+}
+
+fn parse_fill_factor(value: &str) -> Result<f32> {
+    parse_setting("fill_factor", value, "expected 0.3..=1.0")
+}
+
+fn parse_encode(value: &str) -> Result<Encode> {
+    Encode::parse(value).ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid encode '{value}' (expected 'rabitq' or 'none')"
+        ))
+    })
+}
+
+fn parse_seed(value: &str) -> Result<u64> {
+    parse_setting("seed", value, "expected a u64")
+}
+
+fn parse_adaptive_beam(value: &str) -> Result<bool> {
+    parse_setting("adaptive_beam", value, "expected 'true' or 'false'")
+}
+
+fn parse_usize(key: &str, value: &str) -> Result<usize> {
+    parse_setting(key, value, "expected an integer")
 }
 
 /// How many partitions' worth of rows a spann **mem index** may hold before a
@@ -306,15 +376,25 @@ impl SpannTail {
     /// because the tail is bounded by the dump trigger (`max_partition_size ×
     /// 64` rows) - the same bound the flat candidate list had, without the raw
     /// vectors behind it.
-    #[cfg(test)]
-    pub(crate) fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
+    fn with_tail<R>(
+        &self,
+        beam: Option<usize>,
+        f: impl FnOnce(&IncIndex, &common::RowBitmap, usize) -> R,
+    ) -> R {
         let tree = recover_poisoned(self.tree.read(), "tail tree");
         let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
         let budget = self.budget(&tree, beam);
-        let mut hits = tree.search(q, k + dead.len() as usize, budget);
-        hits.retain(|(id, _)| !dead.contains(*id));
-        hits.truncate(k);
-        hits
+        f(&tree, &dead, budget)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
+        self.with_tail(beam, |tree, dead, budget| {
+            let mut hits = tree.search(q, k + dead.len() as usize, budget);
+            hits.retain(|(id, _)| !dead.contains(*id));
+            hits.truncate(k);
+            hits
+        })
     }
 
     pub(crate) fn search_intervals(
@@ -323,12 +403,11 @@ impl SpannTail {
         k: usize,
         beam: Option<usize>,
     ) -> Vec<(u64, f32, f32)> {
-        let tree = recover_poisoned(self.tree.read(), "tail tree");
-        let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
-        let budget = self.budget(&tree, beam);
-        let mut hits = tree.search_intervals(q, k + dead.len() as usize, budget);
-        hits.retain(|(id, _, _)| !dead.contains(*id));
-        hits
+        self.with_tail(beam, |tree, dead, budget| {
+            let mut hits = tree.search_intervals(q, k + dead.len() as usize, budget);
+            hits.retain(|(id, _, _)| !dead.contains(*id));
+            hits
+        })
     }
 
     pub(crate) fn search_filtered_intervals(
@@ -338,13 +417,12 @@ impl SpannTail {
         beam: Option<usize>,
         allowed: &common::RowMask,
     ) -> Vec<(u64, f32, f32)> {
-        let tree = recover_poisoned(self.tree.read(), "tail tree");
-        let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
-        let budget = self.budget(&tree, beam);
-        let mut hits =
-            tree.search_masked_intervals(q, k + dead.len() as usize, budget, Some(allowed));
-        hits.retain(|(id, _, _)| !dead.contains(*id));
-        hits
+        self.with_tail(beam, |tree, dead, budget| {
+            let mut hits =
+                tree.search_masked_intervals(q, k + dead.len() as usize, budget, Some(allowed));
+            hits.retain(|(id, _, _)| !dead.contains(*id));
+            hits
+        })
     }
 
     /// The leaf budget for a tail query.
@@ -489,6 +567,34 @@ pub(crate) enum SpannHandle {
     File(Vec<Arc<FileChain>>),
 }
 
+fn chain_fanout(
+    chains: &[Arc<FileChain>],
+    q: &[f32],
+) -> (
+    Vec<Arc<storage::knn_index::spann::ChunkChain>>,
+    Arc<[f32]>,
+    usize,
+) {
+    let items = chains
+        .iter()
+        .map(|entry| Arc::clone(&entry.chain))
+        .collect();
+    (items, Arc::from(q), chains.len())
+}
+
+fn chain_search_intervals(
+    entry: &FileChain,
+    q: &[f32],
+    k: usize,
+    beam: Option<usize>,
+    allowed: Option<&common::RowMask>,
+) -> Vec<(u64, f32, f32)> {
+    match allowed {
+        Some(allowed) => entry.chain.search_filtered_intervals(q, k, beam, allowed),
+        None => entry.chain.search_intervals(q, k, beam),
+    }
+}
+
 /// Orders a union of per-chunk answers the way the metric ranks, so truncating
 /// it keeps the global best rather than each chunk's best.
 #[cfg(test)]
@@ -558,12 +664,7 @@ impl SpannHandle {
                 // reason; the callers that used to drive it synchronously now
                 // await it.
                 let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
-                        .iter()
-                        .map(|entry| Arc::clone(&entry.chain))
-                        .collect();
-                    let shared_query: Arc<[f32]> = Arc::from(q);
-                    let workers = chains.len();
+                    let (items, shared_query, workers) = chain_fanout(chains, q);
                     match index::parallel::map_cpu_bound(items, workers, move |chain| {
                         Ok(chain.search(shared_query.as_ref(), k, beam))
                     })
@@ -728,14 +829,9 @@ impl SpannHandle {
             },
             SpannHandle::File(chains) => {
                 let per_chunk: Vec<Vec<(u64, f32, f32)>> = if chains.len() > 1 {
-                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
-                        .iter()
-                        .map(|entry| Arc::clone(&entry.chain))
-                        .collect();
-                    let shared_query: Arc<[f32]> = Arc::from(q);
+                    let (items, shared_query, workers) = chain_fanout(chains, q);
                     let shared_allowed: Option<Arc<common::RowMask>> =
                         allowed.cloned().map(Arc::new);
-                    let workers = chains.len();
                     match index::parallel::map_cpu_bound(items, workers, move |chain| {
                         Ok(match shared_allowed.as_ref() {
                             Some(allowed) => chain.search_filtered_intervals(
@@ -752,23 +848,13 @@ impl SpannHandle {
                         Ok(answers) => answers,
                         Err(_) => chains
                             .iter()
-                            .map(|entry| match allowed {
-                                Some(allowed) => {
-                                    entry.chain.search_filtered_intervals(q, k, beam, allowed)
-                                }
-                                None => entry.chain.search_intervals(q, k, beam),
-                            })
+                            .map(|entry| chain_search_intervals(entry, q, k, beam, allowed))
                             .collect(),
                     }
                 } else {
                     chains
                         .iter()
-                        .map(|entry| match allowed {
-                            Some(allowed) => {
-                                entry.chain.search_filtered_intervals(q, k, beam, allowed)
-                            }
-                            None => entry.chain.search_intervals(q, k, beam),
-                        })
+                        .map(|entry| chain_search_intervals(entry, q, k, beam, allowed))
                         .collect()
                 };
                 index::spann::search::merge_intervals(per_chunk, MAX_INTERVAL_ENTRIES)
@@ -900,6 +986,25 @@ pub(crate) struct SpannStatsSnapshot {
     pub build_progress: u64,
 }
 
+macro_rules! fetch_add_stat {
+    ($method:ident, $field:ident, $arg:ident) => {
+        pub(crate) fn $method(&self, $arg: u64) {
+            self.$field
+                .fetch_add($arg, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+}
+
+macro_rules! record_dead_rows {
+    ($method:ident, $field:ident) => {
+        pub(crate) fn $method(&self, dead_rows: u64) {
+            use std::sync::atomic::Ordering;
+            self.$field.fetch_add(1, Ordering::Relaxed);
+            self.dead_rows.store(dead_rows, Ordering::Relaxed);
+        }
+    };
+}
+
 impl SpannStats {
     pub(crate) fn record(&self, candidates: usize, beam: usize, budget: usize) {
         use std::sync::atomic::Ordering;
@@ -945,39 +1050,19 @@ impl SpannStats {
         }
     }
 
-    /// A segment's tree was rewritten from the column (`superseded` non-empty).
-    pub(crate) fn record_rebuild(&self, dead_rows: u64) {
-        use std::sync::atomic::Ordering;
-        self.rebuilds.fetch_add(1, Ordering::Relaxed);
-        // A rebuild reclaims every dead row of the segment, so the gauge is the
-        // checkpoint's fresh count, not a subtraction from the old one.
-        self.dead_rows.store(dead_rows, Ordering::Relaxed);
-    }
-
-    /// One delta layer was published on top of a chain.
-    pub(crate) fn record_delta(&self, dead_rows: u64) {
-        use std::sync::atomic::Ordering;
-        self.deltas.fetch_add(1, Ordering::Relaxed);
-        self.dead_rows.store(dead_rows, Ordering::Relaxed);
-    }
-
-    /// The coverage/dangling check refused a layer.
+    // A segment's tree was rewritten from the column (`superseded` non-empty).
+    record_dead_rows!(record_rebuild, rebuilds);
+    // One delta layer was published on top of a chain.
+    record_dead_rows!(record_delta, deltas);
+    // The coverage/dangling check refused a layer.
     pub(crate) fn record_refused(&self) {
         self.refused
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-
-    /// Orphan chunk files reclaimed by cleanup.
-    pub(crate) fn record_orphans(&self, files: u64) {
-        self.orphans
-            .fetch_add(files, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Mapped bytes returned to the kernel.
-    pub(crate) fn record_released(&self, bytes: u64) {
-        self.released
-            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Orphan chunk files reclaimed by cleanup.
+    fetch_add_stat!(record_orphans, orphans, files);
+    // Mapped bytes returned to the kernel.
+    fetch_add_stat!(record_released, released, bytes);
 
     /// `permille` of the running build; `0` clears it (build finished or never
     /// started).
@@ -1071,7 +1156,45 @@ pub(crate) fn candidate_budget(topn: usize, beam: usize, multiplier: usize) -> u
     (results + extra).clamp(results, ceiling)
 }
 
+macro_rules! clamped_context_accessors {
+    ($field:ident, $get:ident, $set:ident) => {
+        pub(crate) fn $get(&self) -> usize {
+            self.context
+                .$field
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(1)
+        }
+
+        pub fn $set(&self, value: usize) {
+            self.context
+                .$field
+                .store(value.max(1), std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+}
+
 impl crate::Engine {
+    fn all_spann_tails(&self) -> Vec<Arc<SpannTail>> {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .flat_map(|entry| entry.spann_mem.values().cloned())
+            .collect()
+    }
+
+    fn spann_handles(&self) -> Vec<(u64, Arc<SpannHandle>)> {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .flat_map(|entry| {
+                entry
+                    .spann
+                    .iter()
+                    .map(|(id, handle)| (*id, Arc::clone(handle)))
+            })
+            .collect()
+    }
+
     /// The counters `SHOW INDEX` reads for `index_id`, created on first use.
     pub(crate) fn spann_stats(&self, index_id: u64) -> Arc<SpannStats> {
         let mut map = self.context.spann_stats.lock().unwrap();
@@ -1085,13 +1208,7 @@ impl crate::Engine {
     /// backlog of over-full leaves behind it (visible as a lower recall, not as
     /// an error). Cheap when there is nothing to do - one lock per tail.
     pub(crate) fn spann_drain_fixups(&self, budget: usize) -> usize {
-        let tails: Vec<Arc<SpannTail>> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| entry.spann_mem.values().cloned())
-                .collect()
-        };
+        let tails = self.all_spann_tails();
         let mut total = 0usize;
         for tail in tails {
             total += self.spann_drain_tail_fixups(&tail, budget);
@@ -1172,14 +1289,9 @@ impl crate::Engine {
     /// The tick asks this before it takes a write lock, so an idle engine pays
     /// one short read per tail and nothing else.
     pub(crate) fn has_spann_fixups(&self) -> bool {
-        let tails: Vec<Arc<SpannTail>> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| entry.spann_mem.values().cloned())
-                .collect()
-        };
-        tails.iter().any(|tail| tail.pending_fixups() > 0)
+        self.all_spann_tails()
+            .iter()
+            .any(|tail| tail.pending_fixups() > 0)
     }
 
     /// Drops the resident mapped pages of **every** file-backed index, idle or
@@ -1187,18 +1299,7 @@ impl crate::Engine {
     /// fault its pages back in on the next query, which is the cost of staying
     /// alive.
     pub(crate) fn spann_release_pages_forced(&self) -> usize {
-        let handles: Vec<(u64, Arc<SpannHandle>)> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| {
-                    entry
-                        .spann
-                        .iter()
-                        .map(|(id, handle)| (*id, Arc::clone(handle)))
-                })
-                .collect()
-        };
+        let handles = self.spann_handles();
         let mut total = 0usize;
         for (id, handle) in handles {
             let bytes = handle.release_pages();
@@ -1218,18 +1319,7 @@ impl crate::Engine {
     /// back in on its next query, which is the cost this is meant to avoid. The
     /// chunks are immutable, so a concurrent reader is unaffected either way.
     pub(crate) fn spann_release_pages(&self) -> usize {
-        let handles: Vec<(u64, Arc<SpannHandle>)> = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .values()
-                .flat_map(|entry| {
-                    entry
-                        .spann
-                        .iter()
-                        .map(|(id, handle)| (*id, Arc::clone(handle)))
-                })
-                .collect()
-        };
+        let handles = self.spann_handles();
         let mut total = 0usize;
         for (id, handle) in handles {
             let stats = self.spann_stats(id);
@@ -1246,37 +1336,20 @@ impl crate::Engine {
         total
     }
 
-    /// `max_open_chunks_per_index` (§18): the live-chunk count that makes an
-    /// optimize pass fold a segment's chunks into one.
-    pub(crate) fn max_open_chunks_per_index(&self) -> usize {
-        self.context
-            .max_open_chunks_per_index
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    pub fn set_max_open_chunks_per_index(&self, chunks: usize) {
-        self.context
-            .max_open_chunks_per_index
-            .store(chunks.max(1), std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Rows a PLAID mirror chunk accumulates before a dump starts a new file
-    /// (`chunk_target_rows`): the tail-absorption target.
-    pub(crate) fn plaid_chunk_target_rows(&self) -> usize {
-        self.context
-            .plaid_chunk_target_rows
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    /// Sets the PLAID chunk target for this engine (tests force a second chunk
-    /// out of a small table; a deployment tunes how many files a mirror keeps).
-    pub fn set_plaid_chunk_target_rows(&self, rows: usize) {
-        self.context
-            .plaid_chunk_target_rows
-            .store(rows.max(1), std::sync::atomic::Ordering::Relaxed);
-    }
+    // `max_open_chunks_per_index` (§18): the live-chunk count that makes an
+    // optimize pass fold a segment's chunks into one.
+    clamped_context_accessors!(
+        max_open_chunks_per_index,
+        max_open_chunks_per_index,
+        set_max_open_chunks_per_index
+    );
+    // Rows a PLAID mirror chunk accumulates before a dump starts a new file
+    // (`chunk_target_rows`): the tail-absorption target.
+    clamped_context_accessors!(
+        plaid_chunk_target_rows,
+        plaid_chunk_target_rows,
+        set_plaid_chunk_target_rows
+    );
 
     /// The directory a segment's spann chunk is written to
     /// (`idx_{index_id}/seg_{segment}` - the same layout HNSW uses).
@@ -1286,15 +1359,7 @@ impl crate::Engine {
         index_name: &str,
         segment: u32,
     ) -> Option<std::path::PathBuf> {
-        let table = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
-        let index_id = self.index_position(&table, index_name).ok()?;
-        let db_id = self.database_id_of(&table);
-        Some(
-            self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join(format!("idx_{index_id}/seg_{segment}")),
-        )
+        self.index_mirror_segment_dir(table, index_name, segment)
     }
 
     /// The `SHOW INDEX` telemetry for one spann index (§16.4), appended to the
@@ -1504,348 +1569,5 @@ impl crate::Engine {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod tests {
-    use super::*;
-
-    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-        items
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    /// A file-backed handle holds one chunk per segment, and the query's answer
-    /// is the merge of all of them (§6, §19.3).
-    ///
-    /// Each chunk only covers its own rows, so a handle that looked at one chunk
-    /// would miss half the table - which is what a segment-scoped dump makes
-    /// possible in the first place.
-    #[tokio::test]
-    async fn a_file_handle_merges_every_segment_chunk() {
-        let dir = std::env::temp_dir().join(format!("spann-merge-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let options = options_from(&pairs(&[("max_partition_size", "32")])).unwrap();
-        let dim = 8;
-        let chunk = |name: &str, segment: u32, sign: f32| {
-            // Row ids are `segment << 32 | offset`, and the chunk stores only
-            // the offset (§6.2) - `write_to` refuses an id from another segment.
-            let rows: Vec<(u64, Vec<f32>)> = (0..40)
-                .map(|i| {
-                    let mut v = vec![0.0f32; dim];
-                    v[0] = sign * (1.0 + i as f32 * 0.01);
-                    v[1] = (i % 5) as f32 * 0.1;
-                    ((u64::from(segment) << 32) | i as u64, v)
-                })
-                .collect();
-            let index = SpannIndex::build(rows, options.clone()).unwrap();
-            let path = dir.join(name);
-            storage::knn_index::spann::write_to(&index, &path, segment).unwrap();
-            let opened = storage::knn_index::spann::FileIndex::open(&path, &options).unwrap();
-            Arc::new(FileChain {
-                chain: Arc::new(storage::knn_index::spann::ChunkChain::from_layers(
-                    vec![Arc::new(opened)],
-                    &options,
-                )),
-                covered: 40,
-            })
-        };
-        let handle = SpannHandle::File(vec![chunk("seg0.idx", 0, 1.0), chunk("seg1.idx", 1, -1.0)]);
-        assert_eq!(handle.len(), 80, "coverage is the sum of the chains");
-        // Coverage is the catalog prefix per segment: a larger extent leaves
-        // only the rows beyond it uncovered, and an absent segment is uncovered
-        // in full.
-        assert_eq!(
-            handle.uncovered_ranges(&[(0, 40), (1, 40)]),
-            Some(Vec::new())
-        );
-        assert_eq!(
-            handle.uncovered_ranges(&[(0, 42), (1, 40)]),
-            Some(vec![(40, 42)])
-        );
-        assert_eq!(
-            handle.uncovered_ranges(&[(0, 40), (2, 5)]),
-            Some(vec![(2u64 << 32, (2u64 << 32) | 5)])
-        );
-
-        // The origin is between the two clusters, so the six nearest rows are
-        // three from each side: a merge that stopped at one chunk would answer
-        // with a single sign.
-        let hits = handle.search(&vec![0.0f32; dim], 6, Some(8)).await;
-        assert_eq!(hits.len(), 6);
-        let first = hits.iter().filter(|(id, _)| *id >> 32 == 0).count();
-        let second = hits.iter().filter(|(id, _)| *id >> 32 == 1).count();
-        assert!(
-            first > 0 && second > 0,
-            "both segments must contribute: {hits:?}"
-        );
-        assert_eq!(handle.row_ids().len(), 80);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_every_documented_option() {
-        let opts = options_from(&pairs(&[
-            ("metric", "cosine"),
-            ("max_partition_size", "64"),
-            ("min_partition_size", "16"),
-            ("fill_factor", "0.75"),
-            ("encode", "rabitq"),
-            ("num_centroids", "32"),
-            ("kmeans_iterations", "4"),
-            ("seed", "42"),
-            ("beam", "6"),
-        ]))
-        .unwrap();
-        assert_eq!(opts.metric, Metric::Cos);
-        assert_eq!(opts.max_partition_size, 64);
-        assert_eq!(opts.min_partition_size, 16);
-        assert!((opts.fill_factor - 0.75).abs() < 1e-6);
-        assert_eq!(opts.encode, Encode::Rabitq);
-        assert_eq!(opts.root_fanout, 32);
-        assert_eq!(opts.kmeans_iterations, 4);
-        assert_eq!(opts.seed, 42);
-        assert_eq!(opts.base_beam, 6);
-    }
-
-    #[test]
-    fn defaults_are_the_designs_p0_values() {
-        let opts = options_from(&[]).unwrap();
-        assert_eq!(opts.metric, Metric::L2);
-        assert_eq!(opts.max_partition_size, 128);
-        assert_eq!(opts.base_beam, 8);
-        assert_eq!(opts.encode, Encode::Rabitq);
-    }
-
-    #[test]
-    fn rejects_unknown_and_out_of_range_options() {
-        assert!(options_from(&pairs(&[("M", "16")])).is_err());
-        assert!(options_from(&pairs(&[("METRIC", "hamming")])).is_err());
-        assert!(options_from(&pairs(&[("BEAM", "0")])).is_err());
-        assert!(options_from(&pairs(&[("FILL_FACTOR", "2.0")])).is_err());
-        assert!(options_from(&pairs(&[("SEED", "abc")])).is_err());
-    }
-
-    #[test]
-    fn builds_and_answers() {
-        let rows: Vec<(u64, Vec<f32>)> = (0..200)
-            .map(|i| {
-                (
-                    i as u64,
-                    (0..32).map(|d| ((i * 7 + d * 3) % 29) as f32).collect(),
-                )
-            })
-            .collect();
-        let options = options_from(&pairs(&[("max_partition_size", "32")])).unwrap();
-        let index = SpannIndex::build(rows.clone(), options).unwrap();
-        assert_eq!(index.len(), 200);
-        let hits = index.search(&rows[0].1, 10, None);
-        assert_eq!(hits.len(), 10);
-        assert!(
-            hits.iter().any(|(id, _)| *id == 0),
-            "the row itself is a hit"
-        );
-    }
-
-    #[test]
-    fn empty_input_is_reported_as_invalid() {
-        assert!(SpannIndex::build(Vec::new(), Options::default()).is_err());
-    }
-
-    #[test]
-    fn the_mem_index_row_bound_follows_max_partition_size() {
-        let opts = options_from(&pairs(&[("max_partition_size", "32")])).unwrap();
-        assert_eq!(mem_dump_threshold(&opts), 32 * MEM_INDEX_DUMP_FACTOR);
-        // The default (128) is 8192 rows: small enough that a checkpoint-less
-        // import dumps long before the list dominates the query.
-        assert_eq!(
-            mem_dump_threshold(&Options::default()),
-            128 * MEM_INDEX_DUMP_FACTOR
-        );
-        // Never zero, so the check cannot fire on an empty list forever.
-        let mut tiny = opts.clone();
-        tiny.max_partition_size = 0;
-        assert_eq!(mem_dump_threshold(&tiny), 1);
-    }
-
-    #[test]
-    fn candidate_budget_follows_the_reference_formula() {
-        // k=10, beam=32, multiplier=50: 12 + ⌊5·log2(10)⌋·50 = 812.
-        assert_eq!(candidate_budget(10, 32, 50), 812);
-        // A narrower beam narrows the pool; multiplier 0 keeps only `results`.
-        assert_eq!(candidate_budget(10, 8, 50), 462);
-        assert_eq!(candidate_budget(10, 32, 0), 12);
-        // Never below the requested top-n, never above the I/O ceiling.
-        assert_eq!(candidate_budget(1, 2, 0), 10);
-        assert_eq!(candidate_budget(100, 2048, 100), MAX_RERANK_CANDIDATES);
-    }
-
-    fn tail_rows(n: usize, dim: usize, clusters: usize) -> Vec<(u64, Vec<f32>)> {
-        let mut state = 0x2545_F491_4F6C_DD1Du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 40) as f32 / (1u32 << 24) as f32
-        };
-        let centres: Vec<Vec<f32>> = (0..clusters)
-            .map(|_| (0..dim).map(|_| next() * 2.0 - 1.0).collect())
-            .collect();
-        (0..n)
-            .map(|i| {
-                let centre = &centres[i % clusters];
-                // Spread comparable to the inter-centre distance: a 1-bit code
-                // is a *direction* estimate, so a cluster of near-identical
-                // points measures the quantizer's noise, not the index.
-                let v: Vec<f32> = (0..dim)
-                    .map(|d| centre[d] + (next() * 2.0 - 1.0) * 0.8)
-                    .collect();
-                (i as u64, v)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_tail_answers_for_every_row_it_holds() {
-        let dim = 64;
-        let rows = tail_rows(600, dim, 16);
-        let opts = Options::default();
-        let tail = SpannTail::new(dim, opts).unwrap();
-        for (id, v) in &rows {
-            tail.insert(*id, v).unwrap();
-        }
-        assert_eq!(tail.len(), 600);
-        assert_eq!(tail.row_ids().len(), 600);
-        // A row inserted a moment ago is *visible*: the tail scans to the end
-        // while it is below the dump threshold.
-        // What the engine consumes is a *candidate set*: the executor rescores
-        // every candidate exactly, so the assertion is that a row is among the
-        // candidates its own vector asks for, and that top-1 stays high enough
-        // to catch a broken walk.
-        let mut top1 = 0;
-        let mut found = 0;
-        for (id, v) in &rows {
-            let hits = tail.search(v, 16, None);
-            if hits.first().map(|(got, _)| *got) == Some(*id) {
-                top1 += 1;
-            }
-            if hits.iter().any(|(got, _)| *got == *id) {
-                found += 1;
-            }
-        }
-        assert!(top1 >= 510, "top-1 self-query {top1}/600");
-        assert_eq!(found, 600, "candidate recall {found}/600");
-    }
-
-    #[test]
-    fn publishing_a_segment_keeps_other_pending_rows() {
-        let tail = SpannTail::new(2, Options::default()).unwrap();
-        let next_segment = 1u64 << 32;
-        for id in [0, 1, next_segment] {
-            tail.insert(id, &[1., 0.]).unwrap();
-        }
-        let before = tail.mem_usage();
-        tail.retire_range(0..1);
-        assert!(tail.mem_usage() < before);
-        assert_eq!(tail.row_ids(), [1, next_segment]);
-        tail.retire_range(next_segment..next_segment + 1);
-        assert_eq!(tail.row_ids(), [1]);
-        tail.retire_range(1..2);
-        assert!(tail.row_ids().is_empty());
-    }
-
-    #[test]
-    fn a_deleted_row_leaves_the_tail() {
-        let dim = 32;
-        let rows = tail_rows(200, dim, 8);
-        let tail = SpannTail::new(dim, Options::default()).unwrap();
-        for (id, v) in &rows {
-            tail.insert(*id, v).unwrap();
-        }
-        let gone: std::collections::HashSet<u64> = rows[..50].iter().map(|(id, _)| *id).collect();
-        tail.forget(&gone);
-        assert_eq!(tail.len(), 150);
-        assert_eq!(tail.row_ids().len(), 150);
-        // The deleted rows must not come back through a query either.
-        for (id, v) in &rows[..50] {
-            let answered = tail
-                .search(v, 10, None)
-                .into_iter()
-                .any(|(got, _)| got == *id);
-            assert!(!answered, "row {id} was deleted but a query returned it");
-        }
-    }
-
-    #[test]
-    fn concurrent_inserts_and_queries_keep_every_row() {
-        let dim = 48;
-        let rows = std::sync::Arc::new(tail_rows(1600, dim, 16));
-        let tail = SpannTail::new(
-            dim,
-            Options {
-                kmeans_iterations: 4,
-                ..Options::default()
-            },
-        )
-        .unwrap();
-
-        let writers: Vec<_> = (0..4)
-            .map(|w| {
-                let tail = Arc::clone(&tail);
-                let rows = Arc::clone(&rows);
-                std::thread::spawn(move || {
-                    for (i, (id, v)) in rows.iter().enumerate() {
-                        if i % 4 == w {
-                            tail.insert(*id, v).unwrap();
-                        }
-                    }
-                })
-            })
-            .collect();
-        let readers: Vec<_> = (0..2)
-            .map(|_| {
-                let tail = Arc::clone(&tail);
-                let rows = Arc::clone(&rows);
-                std::thread::spawn(move || {
-                    for probe in 0..64 {
-                        let (id, v) = &rows[(probe * 7) % rows.len()];
-                        let hits = tail.search(v, 3, None);
-                        assert!(hits.len() <= 3);
-                        // A row either is not inserted yet or must be found;
-                        // nothing may be answered with a wrong id, and the
-                        // walk must not panic on a concurrent split.
-                        if !hits.is_empty() {
-                            assert!(hits.iter().all(|(got, _)| *got < rows.len() as u64));
-                        }
-                        let _ = id;
-                    }
-                })
-            })
-            .collect();
-        for handle in writers {
-            handle.join().unwrap();
-        }
-        for handle in readers {
-            handle.join().unwrap();
-        }
-
-        assert_eq!(tail.len(), rows.len(), "no insert may be lost");
-        assert_eq!(tail.row_ids().len(), rows.len());
-        // 1600 rows over 16 clusters at 48d is where a 1-bit code starts to
-        // blur inside a cluster; the engine's own budget is wider than 32
-        // candidates, so this is a floor, not the operating point.
-        let mut found = 0;
-        for (id, v) in rows.iter() {
-            if tail.search(v, 32, None).iter().any(|(got, _)| *got == *id) {
-                found += 1;
-            }
-        }
-        // This test is about concurrency, not the quantizer: it checks that a
-        // parallel insert loses nothing and that a query never panics on a
-        // split. The recall floor is loose on purpose.
-        assert!(
-            found >= rows.len() * 9 / 10,
-            "candidate recall {found}/{}",
-            rows.len()
-        );
-    }
-}
+#[path = "spann_mem_tests_ut.rs"]
+mod tests;

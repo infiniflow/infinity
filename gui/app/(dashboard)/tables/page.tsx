@@ -15,7 +15,9 @@ export const dynamic = 'force-dynamic';
 /// `listTable` answers both shapes: `tables` is an array of
 /// `{name, table_name}` objects, `table_names` a flat array of strings. Using
 /// an object where a name is expected renders `[object Object]`.
-function tableNamesOf(ret: any): string[] {
+function tableNamesOf(
+  ret: { tables?: unknown; table_names?: unknown } | null | undefined
+): string[] {
   const raw = ret?.tables ?? ret?.table_names ?? [];
   return (raw as Array<string | { name?: string; table_name?: string }>)
     .map((x) => (typeof x === 'string' ? x : (x.table_name ?? x.name ?? '')))

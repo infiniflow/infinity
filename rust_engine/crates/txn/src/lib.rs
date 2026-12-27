@@ -46,6 +46,8 @@ use common::{Error, Result, TxnTimeStamp};
 use storage::data_block::{BlockValue, DataBlock};
 use storage::{KvBatchKind, MetaStore, WalCmd, WalEntry, WalEntryIterator, WalManager, WalRowId};
 
+type TableFloors = std::collections::HashMap<String, TxnTimeStamp>;
+
 /// Row record prefix of the engine's KV keys (`row:{table}:{seq:016}`).
 const ROW_PREFIX: &str = "row:";
 /// Tombstone prefix (`del:{table}:{seq:016}`).
@@ -224,6 +226,13 @@ impl Txn {
     /// (`WalCmdCreateTableV2`, …); this channel lets a DDL supply them.
     pub fn set_typed_commands(&mut self, cmds: Vec<WalCmd>) {
         self.typed_commands = cmds;
+    }
+
+    /// Adds typed WAL commands after the ones already set, in the order the
+    /// reference appends them to one transaction (an import's `ImportV2`
+    /// entries are followed by its `DumpIndexV2` entries in the same frame).
+    pub fn append_typed_commands(&mut self, cmds: impl IntoIterator<Item = WalCmd>) {
+        self.typed_commands.extend(cmds);
     }
     /// Records a read of every key under `prefix` (C++ `NewTxn` range read).
     pub fn read_prefix(&mut self, prefix: impl Into<Vec<u8>>) {
@@ -951,8 +960,14 @@ impl TxnManager {
     /// A front end that answers one request per task wraps the whole handler in
     /// this, so the id the handler took is the id the write path reuses.
     pub async fn with_pending_txn<F: std::future::Future>(future: F) -> F::Output {
+        // A nested scope must not hide the id an outer request scope already
+        // took: `service.rs` opens one per RPC and calls `begin_statement`, then
+        // `Engine::execute_parsed` opens another for the statement list. Reset
+        // to `None` there and the second `ensure_statement_id` spends a fresh
+        // id, leaving every write frame one id ahead of the reference's.
+        let pending = get_pending();
         PENDING_TXN_ID
-            .scope(std::cell::RefCell::new(None), future)
+            .scope(std::cell::RefCell::new(pending), future)
             .await
     }
 
@@ -1820,16 +1835,7 @@ impl TxnManager {
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
         note_wal_progress(WalProgress::Appending);
-        let append_seq = match self
-            .wal
-            .run_owned(move |wal| {
-                Box::pin(async move {
-                    wal.append(&entry).await?;
-                    Ok::<u64, Error>(wal.appended_seq())
-                })
-            })
-            .await
-        {
+        let append_seq = match self.append_wal_entry(entry).await {
             Ok(seq) => seq,
             Err(error) => {
                 on_rejection().await?;
@@ -2093,6 +2099,17 @@ impl TxnManager {
         .await
     }
 
+    async fn append_wal_entry(&self, entry: WalEntry) -> Result<u64> {
+        self.wal
+            .run_owned(move |wal| {
+                Box::pin(async move {
+                    wal.append(&entry).await?;
+                    Ok::<u64, Error>(wal.appended_seq())
+                })
+            })
+            .await
+    }
+
     /// [`Self::recover_into`] with a floor **per table**.
     ///
     /// A block's `create` timestamp says what that table's files already hold;
@@ -2107,7 +2124,7 @@ impl TxnManager {
     pub async fn recover_into_floors(
         &self,
         checkpoint_ts: TxnTimeStamp,
-        block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+        block_floors: &TableFloors,
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
         patches: &mut Vec<ReplayedPatch>,
@@ -2129,18 +2146,12 @@ impl TxnManager {
     pub async fn recover_into_floors_with_ids(
         &self,
         checkpoint_ts: TxnTimeStamp,
-        block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
-        block_id_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+        block_floors: &TableFloors,
+        block_id_floors: &TableFloors,
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
         patches: &mut Vec<ReplayedPatch>,
     ) -> Result<usize> {
-        let table_floor = |table: &str| -> TxnTimeStamp {
-            block_floors
-                .get(table)
-                .copied()
-                .unwrap_or_else(|| block_floors.get("").copied().unwrap_or(0))
-        };
         let mut applied = 0;
         // A sealed segment's name carries the timestamp it was sealed at, and
         // every record inside it is at or below that, so a segment both floors
@@ -2163,12 +2174,7 @@ impl TxnManager {
         // The *lowest* table floor, so a segment is only skipped when every
         // table's files really do cover its records.
         let floor = checkpoint_ts.min(block_floors.values().copied().min().unwrap_or(0));
-        let covered: std::collections::HashSet<std::path::PathBuf> =
-            sealed_segments(&self.wal_path)?
-                .into_iter()
-                .filter(|(_, seal_ts)| *seal_ts <= floor)
-                .map(|(path, _)| path)
-                .collect();
+        let covered = covered_segment_paths(&self.wal_path, floor)?;
         for path in segment_paths(&self.wal_path)? {
             if covered.contains(&path) {
                 continue;
@@ -2192,105 +2198,17 @@ impl TxnManager {
                 // the apply step decodes - one frame at a time - so the peak is
                 // the log's own bytes, not a decoded block per row.
                 for cmd in std::mem::take(&mut entry.cmds) {
-                    match cmd {
-                        WalCmd::Append {
-                            db_name,
-                            table_name,
-                            table_id,
-                            row_ranges,
-                            block,
-                            ..
-                        } => {
-                            // Rows live in the block, never in a `row:` key.
-                            if entry.commit_ts > table_floor(&join_table(&db_name, &table_name)) {
-                                let rows = append_rows(&row_ranges, block)?;
-                                appends.push(ReplayedAppend {
-                                    table: join_table(&db_name, &table_name),
-                                    table_id: table_id.parse().unwrap_or(u64::MAX),
-                                    commit_ts: entry.commit_ts,
-                                    rows,
-                                });
-                            }
-                        }
-                        WalCmd::Delete {
-                            db_name,
-                            table_name,
-                            table_id,
-                            row_ids,
-                            ..
-                        } => {
-                            // The tombstone is the block's `version`; the KV
-                            // keeps no `del:` key.
-                            if entry.commit_ts > table_floor(&join_table(&db_name, &table_name)) {
-                                deletes.push(ReplayedDelete {
-                                    table: join_table(&db_name, &table_name),
-                                    table_id: table_id.parse().unwrap_or(u64::MAX),
-                                    commit_ts: entry.commit_ts,
-                                    row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
-                                });
-                            }
-                        }
-                        WalCmd::Patch {
-                            db_name,
-                            db_id,
-                            table_name,
-                            table_id,
-                            row_ids,
-                            columns,
-                            block,
-                            ..
-                        } => {
-                            // In-place update cells live in the patch journal
-                            // (never in a block file until a checkpoint folds
-                            // them), so the table's block floor cannot cover
-                            // them: replay iff the frame is above it. Gate by
-                            // the stable `(db_id, table_id)` identity, not the
-                            // possibly reused table name.
-                            let patch_floor = block_id_floors
-                                .get(&format!("{db_id}:{table_id}"))
-                                .copied()
-                                .unwrap_or(0);
-                            if entry.commit_ts > patch_floor {
-                                patches.push(ReplayedPatch {
-                                    table: join_table(&db_name, &table_name),
-                                    table_id: table_id.parse().unwrap_or(u64::MAX),
-                                    db_id,
-                                    commit_ts: entry.commit_ts,
-                                    row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
-                                    columns,
-                                    block,
-                                });
-                            }
-                        }
-                        WalCmd::KvBatch {
-                            kind: KvBatchKind::Delete,
-                            writes: batch,
-                        } => {
-                            if for_kv {
-                                writes.extend(batch.iter().map(|(k, _)| (k.clone(), None)));
-                            }
-                        }
-                        WalCmd::KvBatch { writes: batch, .. } => {
-                            if for_kv {
-                                writes.extend(batch.iter().cloned().map(|(k, v)| (k, Some(v))))
-                            }
-                        }
-                        WalCmd::Checkpoint { .. } => {}
-                        other => {
-                            // The reference's log carries its catalog DDL
-                            // (`WalCmdCreateDatabaseV2`, `CreateTableV2`,
-                            // `CreateIndexV2`, …). Their effect is already in
-                            // the C++ key space this engine opens the catalog
-                            // from (`Engine::open` -> the C++ layout reader),
-                            // and replaying them needs catalog operations the
-                            // executor owns, so skip them: aborting here made a
-                            // directory the reference had just written
-                            // unopenable ("cannot replay typed command
-                            // CreateDatabaseV2 without the executor"). Only the
-                            // row commands above have to reach the storage.
-                            let _ = other.command_type();
-                        }
-                    }
+                    collect_replay_cmd(
+                        cmd,
+                        entry.commit_ts,
+                        block_floors,
+                        block_id_floors,
+                        for_kv,
+                        appends,
+                        deletes,
+                        patches,
+                        &mut writes,
+                    )?;
                 }
                 apply_split(self.store.as_ref(), self.catalog_store.as_ref(), writes)?;
                 self.max_applied
@@ -2512,15 +2430,7 @@ impl TxnManager {
                 timestamp: begin_ts,
             }],
         );
-        let append_seq = self
-            .wal
-            .run_owned(move |wal| {
-                Box::pin(async move {
-                    wal.append(&entry).await?;
-                    Ok::<u64, Error>(wal.appended_seq())
-                })
-            })
-            .await?;
+        let append_seq = self.append_wal_entry(entry).await?;
         let finalize =
             StandaloneFinalize::new(self, TxnOp::Cleanup, commit_ts, append_seq, begin_ts);
         // Publish the append frontier before waiting for the fsync: a
@@ -2926,64 +2836,94 @@ fn build_commands(
     table_ids: &HashMap<String, (String, String)>,
     typed: &[WalCmd],
 ) -> Vec<WalCmd> {
-    struct AppendGroup {
-        table: String,
-        rows: Vec<(u64, String)>,
-    }
-
     let mut groups: Vec<AppendGroup> = Vec::new();
     let mut kv: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut kv_kind = KvBatchKind::Other;
     let mut del_groups: Vec<(String, Vec<u64>)> = Vec::new();
-
     for (key, value) in writes {
-        // A tombstone **written** as `del:{table}:{seq} = "1"` (compaction
-        // renumbers rows and leaves one per moved row) says the same thing a
-        // `DeleteV2` does; the KV still receives the write, the WAL carries the
-        // reference command instead of a `KvBatch` the reference cannot read.
-        if value == b"1" {
-            if let Some((table, seq)) = parse_row_key(key, DEL_PREFIX) {
-                match del_groups.last_mut() {
-                    Some((name, ids)) if name == table => ids.push(seq),
-                    _ => del_groups.push((table.to_string(), vec![seq])),
-                }
-                continue;
-            }
-        }
-        match (parse_row_key(key, ROW_PREFIX), std::str::from_utf8(value)) {
-            (Some((table, seq)), Ok(text)) => match groups.last_mut() {
-                Some(group) if group.table == table => group.rows.push((seq, text.to_string())),
-                _ => groups.push(AppendGroup {
-                    table: table.to_string(),
-                    rows: vec![(seq, text.to_string())],
-                }),
-            },
-            _ => {
-                kv_kind = batch_kind(key);
-                kv.push((key.clone(), value.clone()));
-            }
-        }
+        collect_write_command(
+            key,
+            value,
+            &mut del_groups,
+            &mut groups,
+            &mut kv,
+            &mut kv_kind,
+        );
     }
-
     let mut cmds: Vec<WalCmd> = groups
         .into_iter()
         .map(|group| build_append(&group.table, &group.rows, table_ids))
         .collect();
-
-    // Non-row deletes are catalog records that must disappear from the KV (the
-    // layout sweep drops a dropped table's keys, the counters and
-    // `meta|version`). They travel as their own `KvBatch` so replay removes the
-    // keys instead of writing the placeholder value.
     let mut kv_deletes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for key in deletes {
-        match parse_row_key(key, DEL_PREFIX) {
-            Some((table, seq)) => match del_groups.last_mut() {
-                Some((name, ids)) if name == table => ids.push(seq),
-                _ => del_groups.push((table.to_string(), vec![seq])),
-            },
-            None => kv_deletes.push((key.clone(), b"1".to_vec())),
+        collect_delete_command(key, &mut del_groups, &mut kv_deletes);
+    }
+    append_delete_commands(&mut cmds, del_groups, table_ids);
+    finish_commands(cmds, kv, kv_kind, kv_deletes, typed)
+}
+
+fn collect_write_command(
+    key: &[u8],
+    value: &[u8],
+    del_groups: &mut Vec<(String, Vec<u64>)>,
+    groups: &mut Vec<AppendGroup>,
+    kv: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    kv_kind: &mut KvBatchKind,
+) {
+    if value == b"1" {
+        if let Some((table, seq)) = parse_row_key(key, DEL_PREFIX) {
+            add_row_group(del_groups, table, seq);
+            return;
         }
     }
+    if let (Some((table, seq)), Ok(text)) =
+        (parse_row_key(key, ROW_PREFIX), std::str::from_utf8(value))
+    {
+        add_append_group(groups, table, seq, text);
+        return;
+    }
+    *kv_kind = batch_kind(key);
+    kv.push((key.to_vec(), value.to_vec()));
+}
+
+fn collect_delete_command(
+    key: &[u8],
+    del_groups: &mut Vec<(String, Vec<u64>)>,
+    kv_deletes: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) {
+    match parse_row_key(key, DEL_PREFIX) {
+        Some((table, seq)) => add_row_group(del_groups, table, seq),
+        None => kv_deletes.push((key.to_vec(), b"1".to_vec())),
+    }
+}
+
+fn add_row_group(del_groups: &mut Vec<(String, Vec<u64>)>, table: &str, seq: u64) {
+    match del_groups.last_mut() {
+        Some((name, ids)) if name == table => ids.push(seq),
+        _ => del_groups.push((table.to_string(), vec![seq])),
+    }
+}
+
+struct AppendGroup {
+    table: String,
+    rows: Vec<(u64, String)>,
+}
+
+fn add_append_group(groups: &mut Vec<AppendGroup>, table: &str, seq: u64, text: &str) {
+    match groups.last_mut() {
+        Some(group) if group.table == table => group.rows.push((seq, text.to_string())),
+        _ => groups.push(AppendGroup {
+            table: table.to_string(),
+            rows: vec![(seq, text.to_string())],
+        }),
+    }
+}
+
+fn append_delete_commands(
+    cmds: &mut Vec<WalCmd>,
+    del_groups: Vec<(String, Vec<u64>)>,
+    table_ids: &HashMap<String, (String, String)>,
+) {
     for (table, seqs) in del_groups {
         let (db_name, table_name) = split_table(&table);
         let (db_id, table_id) = table_ids
@@ -2998,13 +2938,16 @@ fn build_commands(
             row_ids: seqs.into_iter().map(WalRowId::from_u64).collect(),
         });
     }
+}
 
-    // A DDL that prepared typed commands emits them instead of the catalog
-    // `KvBatch`, matching the reference's `WalCmdCreateTableV2`/… .
+fn finish_commands(
+    mut cmds: Vec<WalCmd>,
+    kv: Vec<(Vec<u8>, Vec<u8>)>,
+    kv_kind: KvBatchKind,
+    kv_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    typed: &[WalCmd],
+) -> Vec<WalCmd> {
     if !typed.is_empty() {
-        // The caller supplied the typed commands for this transaction (a DDL's
-        // `WalCmdCreateTableV2`, an INSERT's reference `WalCmdAppendV2`); they
-        // replace the auto-derived ones rather than joining them.
         return typed.to_vec();
     }
     if !kv.is_empty() {
@@ -3288,13 +3231,205 @@ fn row_text(block: &DataBlock, row: usize, row_text_frame: bool) -> Option<Strin
     Some(common::row_text::encode(&cells))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_replay_cmd(
+    cmd: WalCmd,
+    commit_ts: TxnTimeStamp,
+    block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+    block_id_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+    for_kv: bool,
+    appends: &mut Vec<ReplayedAppend>,
+    deletes: &mut Vec<ReplayedDelete>,
+    patches: &mut Vec<ReplayedPatch>,
+    writes: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> Result<()> {
+    match cmd {
+        WalCmd::Append {
+            db_name,
+            table_name,
+            table_id,
+            row_ranges,
+            block,
+            ..
+        } => push_replay_append(
+            commit_ts,
+            block_floors,
+            &db_name,
+            &table_name,
+            &table_id,
+            &row_ranges,
+            block,
+            appends,
+        )?,
+        WalCmd::Delete {
+            db_name,
+            table_name,
+            table_id,
+            row_ids,
+            ..
+        } => push_replay_delete(
+            commit_ts,
+            block_floors,
+            &db_name,
+            &table_name,
+            &table_id,
+            &row_ids,
+            deletes,
+        ),
+        WalCmd::Patch {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            row_ids,
+            columns,
+            block,
+            ..
+        } => push_replay_patch(
+            commit_ts,
+            block_id_floors,
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            &row_ids,
+            columns,
+            block,
+            patches,
+        ),
+        WalCmd::KvBatch {
+            kind: KvBatchKind::Delete,
+            writes: batch,
+        } => {
+            if for_kv {
+                writes.extend(batch.iter().map(|(k, _)| (k.clone(), None)));
+            }
+        }
+        WalCmd::KvBatch { writes: batch, .. } => {
+            if for_kv {
+                writes.extend(batch.iter().cloned().map(|(k, v)| (k, Some(v))));
+            }
+        }
+        WalCmd::Checkpoint { .. } => {}
+        other => {
+            let _ = other.command_type();
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_replay_append(
+    commit_ts: TxnTimeStamp,
+    block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+    db_name: &str,
+    table_name: &str,
+    table_id: &str,
+    row_ranges: &[(WalRowId, u64)],
+    block: Vec<storage::wal::block::BlockColumn>,
+    appends: &mut Vec<ReplayedAppend>,
+) -> Result<()> {
+    let table = join_table(db_name, table_name);
+    if commit_ts > table_floor(block_floors, &table) {
+        let rows = append_rows(row_ranges, block)?;
+        appends.push(ReplayedAppend {
+            table,
+            table_id: table_id.parse().unwrap_or(u64::MAX),
+            commit_ts,
+            rows,
+        });
+    }
+    Ok(())
+}
+
+fn push_replay_delete(
+    commit_ts: TxnTimeStamp,
+    block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+    db_name: &str,
+    table_name: &str,
+    table_id: &str,
+    row_ids: &[WalRowId],
+    deletes: &mut Vec<ReplayedDelete>,
+) {
+    let table = join_table(db_name, table_name);
+    if commit_ts > table_floor(block_floors, &table) {
+        deletes.push(ReplayedDelete {
+            table,
+            table_id: table_id.parse().unwrap_or(u64::MAX),
+            commit_ts,
+            row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_replay_patch(
+    commit_ts: TxnTimeStamp,
+    block_id_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+    db_name: String,
+    db_id: String,
+    table_name: String,
+    table_id: String,
+    row_ids: &[WalRowId],
+    columns: Vec<u64>,
+    block: Vec<storage::wal::block::BlockColumn>,
+    patches: &mut Vec<ReplayedPatch>,
+) {
+    let patch_floor = block_id_floors
+        .get(&format!("{db_id}:{table_id}"))
+        .copied()
+        .unwrap_or(0);
+    if commit_ts > patch_floor {
+        patches.push(ReplayedPatch {
+            table: join_table(&db_name, &table_name),
+            table_id: table_id.parse().unwrap_or(u64::MAX),
+            db_id,
+            commit_ts,
+            row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
+            columns,
+            block,
+        });
+    }
+}
+
+fn table_floor(
+    block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+    table: &str,
+) -> TxnTimeStamp {
+    block_floors
+        .get(table)
+        .copied()
+        .unwrap_or_else(|| block_floors.get("").copied().unwrap_or(0))
+}
+
+fn covered_segment_paths(
+    wal_path: &std::path::Path,
+    floor: TxnTimeStamp,
+) -> Result<std::collections::HashSet<std::path::PathBuf>> {
+    Ok(sealed_segments(wal_path)?
+        .into_iter()
+        .filter(|(_, seal_ts)| *seal_ts <= floor)
+        .map(|(path, _)| path)
+        .collect())
+}
+
 /// `.slt`/storage text of one typed value (`Literal::to_slt_string`).
 ///
 /// Public because the apply step needs the same rendering for the block values
 /// it does not convert directly: the value it buffers has to be the one the text
 /// path would have parsed, bit for bit.
 pub fn cell_text(value: &BlockValue) -> String {
-    match value {
+    if let Some(text) = cell_text_scalar(value) {
+        return text;
+    }
+    if let Some(text) = cell_text_temporal(value) {
+        return text;
+    }
+    cell_text_complex(value)
+}
+
+fn cell_text_scalar(value: &BlockValue) -> Option<String> {
+    Some(match value {
         BlockValue::Null => "null".to_string(),
         BlockValue::Bool(v) => v.to_string(),
         BlockValue::TinyInt(v) => v.to_string(),
@@ -3302,10 +3437,15 @@ pub fn cell_text(value: &BlockValue) -> String {
         BlockValue::Int32(v) => v.to_string(),
         BlockValue::Int(v) => v.to_string(),
         BlockValue::HugeInt(v) => v.to_string(),
-        // Shortest round-trip form of the stored width: an `f32` column keeps
-        // `0.1` as `0.1` instead of the widened `0.10000000149011612`.
         BlockValue::Float(v) => v.to_string(),
         BlockValue::Double(v) => v.to_string(),
+        BlockValue::Str(v) => v.clone(),
+        _ => return None,
+    })
+}
+
+fn cell_text_temporal(value: &BlockValue) -> Option<String> {
+    Some(match value {
         BlockValue::Decimal(v) => {
             if v.scale == 0 {
                 v.value.to_string()
@@ -3321,7 +3461,6 @@ pub fn cell_text(value: &BlockValue) -> String {
                 )
             }
         }
-        BlockValue::Str(v) => v.clone(),
         BlockValue::Date(v) => storage::format::days_to_date(v.value),
         BlockValue::Time(v) => storage::format::secs_to_time(v.value),
         BlockValue::DateTime(v) => format!(
@@ -3335,16 +3474,19 @@ pub fn cell_text(value: &BlockValue) -> String {
             storage::format::secs_to_time(v.time)
         ),
         BlockValue::Interval(v) => v.value.to_string(),
+        _ => return None,
+    })
+}
+
+fn cell_text_complex(value: &BlockValue) -> String {
+    match value {
         BlockValue::Uuid(v) => v.iter().map(|b| format!("{b:02x}")).collect(),
-        // One buffer, no per-element `String`: a 1024-dimension embedding cell
-        // used to allocate a string per element and join them, and a replay
-        // renders one such cell per row - on the L/100 sample (80k rows, one
-        // 1024-wide vector column) that was 6.8 s of the 7.6 s apply.
         BlockValue::Embedding(v) => join_numbers(v.iter()),
         BlockValue::Array(v) => join_numbers(v.iter()),
         BlockValue::Mixed(v) => v.text(),
         BlockValue::Json(v) => v.compact(),
         BlockValue::RowId(v) => format!("{}:{}", v.segment_id, v.segment_offset),
+        _ => String::new(),
     }
 }
 

@@ -1,32 +1,13 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"log"
-	"strconv"
 	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
+	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
 )
-
-func connectDeadline(host string, port int, timeout time.Duration) (*infinity.InfinityConnection, *infinity.Database, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := infinity.Connect(infinity.NetworkAddress{IP: host, Port: port})
-		if err == nil {
-			db, err := conn.GetDatabase("default_db")
-			if err == nil {
-				return conn, db, nil
-			}
-			_, _ = conn.Disconnect()
-		}
-		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("connect %s:%d failed: %w", host, port, err)
-		}
-		time.Sleep(1 * time.Second)
-	}
-}
 
 func makeRow(i int) map[string]interface{} {
 	body := fmt.Sprintf("delta epsilon doc%d", i)
@@ -43,21 +24,7 @@ func makeRow(i int) map[string]interface{} {
 }
 
 func batchInsert(tbl *infinity.Table, rows int) error {
-	const batch = 1000
-	for start := 0; start < rows; start += batch {
-		end := start + batch
-		if end > rows {
-			end = rows
-		}
-		chunk := make([]map[string]interface{}, 0, end-start)
-		for i := start; i < end; i++ {
-			chunk = append(chunk, makeRow(i))
-		}
-		if _, err := tbl.Insert(chunk); err != nil {
-			return err
-		}
-	}
-	return nil
+	return benchutil.InsertRows(tbl, rows, 1000, makeRow)
 }
 
 func runQuery(tbl *infinity.Table, kind string, i int) error {
@@ -80,46 +47,9 @@ func runQuery(tbl *infinity.Table, kind string, i int) error {
 }
 
 func main() {
-	hostFlag := flag.String("host", "127.0.0.1", "server host")
-	portFlag := flag.Int("port", 23917, "server port")
-	rowsFlag := flag.Int("rows", 20000, "number of rows")
-	queriesFlag := flag.Int("queries", 50, "number of queries")
-	flag.Parse()
+	host, port, rows, queries := benchutil.ParseArgs(20000, 50)
 
-	host := *hostFlag
-	port := *portFlag
-	rows := *rowsFlag
-	queries := *queriesFlag
-	args := flag.Args()
-	if len(args) > 0 {
-		host = args[0]
-	}
-	if len(args) > 1 {
-		v, err := strconv.Atoi(args[1])
-		if err != nil {
-			log.Fatalf("invalid port %q: %v", args[1], err)
-		}
-		port = v
-	}
-	if len(args) > 2 {
-		v, err := strconv.Atoi(args[2])
-		if err != nil {
-			log.Fatalf("invalid rows %q: %v", args[2], err)
-		}
-		rows = v
-	}
-	if len(args) > 3 {
-		v, err := strconv.Atoi(args[3])
-		if err != nil {
-			log.Fatalf("invalid queries %q: %v", args[3], err)
-		}
-		queries = v
-	}
-
-	conn, db, err := connectDeadline(host, port, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	conn, db := benchutil.ConnectOrFatal(host, port, false)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	if _, err := db.DropTable("bench_idx", infinity.ConflictTypeIgnore); err != nil {
@@ -139,10 +69,7 @@ func main() {
 	if err := batchInsert(tbl, rows); err != nil {
 		log.Fatalf("insert: %v", err)
 	}
-	if err := conn.FlushData(); err != nil {
-		log.Fatalf("flush: %v", err)
-	}
-	time.Sleep(1 * time.Second)
+	benchutil.FlushAndWait(conn)
 	fmt.Printf("ROWS %d\n", rows)
 
 	indexes := []struct {
@@ -175,15 +102,9 @@ func main() {
 		if err := runQuery(tbl, idx.kind, 0); err != nil {
 			log.Fatalf("warmup query %s: %v", idx.kind, err)
 		}
-		start = time.Now()
-		for i := 0; i < queries; i++ {
-			if err := runQuery(tbl, idx.kind, i); err != nil {
-				log.Fatalf("query %s: %v", idx.kind, err)
-			}
-		}
-		elapsed := time.Since(start).Seconds()
-		fmt.Printf("INDEX %s query %.6f\n", idx.kind, elapsed/float64(queries))
-		fmt.Printf("INDEX %s query_total %.4f\n", idx.kind, elapsed)
+		benchutil.ReportQueries(idx.kind, queries, func(i int) error {
+			return runQuery(tbl, idx.kind, i)
+		})
 	}
 
 	if _, err := db.DropTable("bench_idx", infinity.ConflictTypeError); err != nil {

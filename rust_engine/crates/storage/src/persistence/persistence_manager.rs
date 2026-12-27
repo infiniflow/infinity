@@ -61,6 +61,15 @@ fn align_up(value: usize) -> usize {
     (value + OBJ_ALIGNMENT - 1) & !(OBJ_ALIGNMENT - 1)
 }
 
+/// Reads a quoted-key scalar field from the manager's flat JSON records.
+fn json_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("\"{name}\":");
+    let start = text.find(&key)? + key.len();
+    let rest = &text[start..];
+    let end = rest.find([',', '}'])?;
+    Some(rest[..end].trim())
+}
+
 /// C++ `ObjAddr`: where a persisted part lives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjAddr {
@@ -80,17 +89,10 @@ impl ObjAddr {
 
     /// C++ `ObjAddr::Deserialize` (`persistence_manager_impl.cpp:48`).
     pub fn deserialize(text: &str) -> Option<Self> {
-        let field = |name: &str| -> Option<&str> {
-            let key = format!("\"{name}\":");
-            let start = text.find(&key)? + key.len();
-            let rest = &text[start..];
-            let end = rest.find([',', '}'])?;
-            Some(rest[..end].trim())
-        };
         Some(Self {
-            obj_key: field("obj_key")?.trim_matches('"').to_string(),
-            part_offset: field("part_offset")?.parse().ok()?,
-            part_size: field("part_size")?.parse().ok()?,
+            obj_key: json_field(text, "obj_key")?.trim_matches('"').to_string(),
+            part_offset: json_field(text, "part_offset")?.parse().ok()?,
+            part_size: json_field(text, "part_size")?.parse().ok()?,
         })
     }
 
@@ -181,13 +183,7 @@ impl ObjStat {
 
     /// Parses a `pm|object_stat|` value.
     pub fn from_json(text: &str) -> Option<Self> {
-        let field = |name: &str| -> Option<usize> {
-            let key = format!("\"{name}\":");
-            let start = text.find(&key)? + key.len();
-            let rest = &text[start..];
-            let end = rest.find([',', '}'])?;
-            rest[..end].trim().parse().ok()
-        };
+        let field = |name: &str| json_field(text, name)?.parse().ok();
         let mut stat = Self::new(field("obj_size")?, field("parts")?, 0);
         let mut rest = text;
         while let Some(start) = rest.find("{\"start\":") {
@@ -232,6 +228,85 @@ pub struct PersistenceManager {
     local_data_dir: PathBuf,
     object_size_limit: usize,
     inner: Mutex<Inner>,
+}
+
+fn merge_prev_deleted_range(stat: &mut ObjStat, range: &mut Range, obj_key: &str) -> Result<bool> {
+    let Some(prev) = stat.deleted_ranges.range(..*range).next_back().copied() else {
+        return Ok(false);
+    };
+    if prev.cover(range) {
+        // Cleanup may delete the same local file more than once.
+        return Ok(true);
+    }
+    if prev.intersect(range) {
+        return Err(Error::Unrecoverable(format!(
+            "ObjAddr {} range to delete [{}, {}) intersects with prev one [{}, {})",
+            obj_key, range.start, range.end, prev.start, prev.end
+        )));
+    }
+    if range.start == prev.end {
+        range.start = prev.start;
+        stat.deleted_ranges.remove(&prev);
+    }
+    Ok(false)
+}
+
+fn merge_next_deleted_range(stat: &mut ObjStat, range: &mut Range, obj_key: &str) -> Result<bool> {
+    let Some(next) = stat.deleted_ranges.range(*range..).next().copied() else {
+        return Ok(false);
+    };
+    if next.cover(range) {
+        return Ok(true);
+    }
+    if next.intersect(range) {
+        return Err(Error::Unrecoverable(format!(
+            "ObjAddr {} range to delete [{}, {}) intersects with next one [{}, {})",
+            obj_key, range.start, range.end, next.start, next.end
+        )));
+    }
+    if range.end == next.start {
+        range.end = next.end;
+        stat.deleted_ranges.remove(&next);
+    }
+    Ok(false)
+}
+
+fn restore_missing_file(
+    target: PathBuf,
+    object: PathBuf,
+    addr: ObjAddr,
+    rel: String,
+) -> Result<bool> {
+    match fs::File::open(&target) {
+        Ok(file) => {
+            crate::format::sync_existing_file(&target, &file).map_err(|e| Error::io(&target, e))?;
+            return Ok(false);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::io(&target, error)),
+    }
+    if let Some(parent) = target.parent() {
+        crate::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
+        crate::format::write_synced_direct(&target, b"").map_err(|e| Error::io(&target, e))?;
+        return Ok(true);
+    }
+    let blob = match fs::read(&object) {
+        Ok(blob) => blob,
+        Err(_) => return Ok(false), // no object to restore from
+    };
+    let start = addr.part_offset;
+    let end = start + addr.part_size;
+    if end > blob.len() {
+        return Err(Error::Storage(format!(
+            "object {} is shorter than its record for '{rel}'",
+            addr.obj_key
+        )));
+    }
+    crate::format::write_synced_direct(&target, &blob[start..end])
+        .map_err(|e| Error::io(&target, e))?;
+    Ok(true)
 }
 
 impl PersistenceManager {
@@ -280,33 +355,33 @@ impl PersistenceManager {
 
     /// Writes `pm|object|<rel>`; the in-memory map stays authoritative.
     fn record_file(&self, rel: &str, addr: &ObjAddr) {
-        if let Some(store) = self.store.as_ref() {
-            let key = format!("{PM_OBJECT_PREFIX}{rel}");
-            let _ = store.put(key.as_bytes(), addr.serialize().as_bytes());
-        }
+        self.write_store_record(format!("{PM_OBJECT_PREFIX}{rel}"), &addr.serialize());
     }
 
     fn forget_file(&self, rel: &str) {
-        if let Some(store) = self.store.as_ref() {
-            let key = format!("{PM_OBJECT_PREFIX}{rel}");
-            let _ = store.delete(key.as_bytes());
-        }
+        self.delete_store_record(format!("{PM_OBJECT_PREFIX}{rel}"));
     }
 
     /// Writes `pm|object_stat|<key>`.
     fn record_stat(&self, key: &str, stat: &ObjStat) {
-        if let Some(store) = self.store.as_ref() {
-            if key == KEY_EMPTY {
-                return;
-            }
-            let key = format!("{PM_OBJECT_STAT_PREFIX}{key}");
-            let _ = store.put(key.as_bytes(), stat.to_json().as_bytes());
+        if key == KEY_EMPTY {
+            return;
         }
+        self.write_store_record(format!("{PM_OBJECT_STAT_PREFIX}{key}"), &stat.to_json());
     }
 
     fn forget_stat(&self, key: &str) {
+        self.delete_store_record(format!("{PM_OBJECT_STAT_PREFIX}{key}"));
+    }
+
+    fn write_store_record(&self, key: String, value: &str) {
         if let Some(store) = self.store.as_ref() {
-            let key = format!("{PM_OBJECT_STAT_PREFIX}{key}");
+            let _ = store.put(key.as_bytes(), value.as_bytes());
+        }
+    }
+
+    fn delete_store_record(&self, key: String) {
+        if let Some(store) = self.store.as_ref() {
             let _ = store.delete(key.as_bytes());
         }
     }
@@ -434,65 +509,23 @@ impl PersistenceManager {
         let old = inner.files.get(&local_path).cloned();
 
         if src_size == 0 {
-            fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
-            let obj_addr = ObjAddr {
-                obj_key: KEY_EMPTY.to_string(),
-                part_offset: 0,
-                part_size: 0,
-            };
-            self.record_file(&local_path, &obj_addr);
-            inner.files.insert(local_path, obj_addr.clone());
-            result.persist_keys.push(KEY_EMPTY.to_string());
-            result.obj_addr = obj_addr;
+            self.persist_empty_file(&local_path, tmp_file_path, &mut inner, &mut result)?;
         } else if !try_compose || src_size >= self.object_size_limit {
-            let obj_key = unique_key();
-            let dst_path = self.get_obj_path(&obj_key);
-            fs::rename(tmp_file_path, &dst_path).map_err(|e| Error::io(&dst_path, e))?;
-            // The object is what a reader will map after a crash, so it has to
-            // reach the disk before the mapping that names it is published -
-            // the bytes *and* the directory entry that finds them again.
-            sync_file(&dst_path)?;
-            crate::format::sync_parent(&dst_path).map_err(|e| Error::io(&dst_path, e))?;
-            let obj_addr = ObjAddr {
-                obj_key: obj_key.clone(),
-                part_offset: 0,
-                part_size: src_size,
-            };
-            let stat = ObjStat::new(src_size, 1, 0);
-            self.record_stat(&obj_key, &stat);
-            inner.objects.insert(obj_key.clone(), stat);
-            self.record_file(&local_path, &obj_addr);
-            inner.files.insert(local_path, obj_addr.clone());
-            result.persist_keys.push(obj_key);
-            result.obj_addr = obj_addr;
+            self.persist_dedicated_file(
+                &local_path,
+                tmp_file_path,
+                src_size,
+                &mut inner,
+                &mut result,
+            )?;
         } else {
-            if src_size >= self.current_room(&inner) {
-                self.finalize_locked(&mut inner, &mut result.persist_keys);
-            }
-            inner.current_object_size = align_up(inner.current_object_size);
-            let obj_addr = ObjAddr {
-                obj_key: inner.current_object_key.clone(),
-                part_offset: inner.current_object_size,
-                part_size: src_size,
-            };
-            self.append_locked(&mut inner, tmp_file_path, src_size)?;
-            // Same barrier as the dedicated path: `append_locked` may have just
-            // created the composed object, and the part is only findable once
-            // its directory entry is durable.
-            let object = self.get_obj_path(&obj_addr.obj_key);
-            sync_file(&object)?;
-            crate::format::sync_parent(&object).map_err(|e| Error::io(&object, e))?;
-            fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
-            let stat = ObjStat::new(
-                inner.current_object_size,
-                inner.current_object_parts,
-                inner.current_object_ref_count,
-            );
-            self.record_stat(&obj_addr.obj_key, &stat);
-            inner.objects.insert(obj_addr.obj_key.clone(), stat);
-            self.record_file(&local_path, &obj_addr);
-            inner.files.insert(local_path, obj_addr.clone());
-            result.obj_addr = obj_addr;
+            self.persist_composed_file(
+                &local_path,
+                tmp_file_path,
+                src_size,
+                &mut inner,
+                &mut result,
+            )?;
         }
 
         // The old object of this local path is no longer reachable.
@@ -506,6 +539,95 @@ impl PersistenceManager {
             )?;
         }
         Ok(result)
+    }
+
+    fn persist_empty_file(
+        &self,
+        local_path: &str,
+        tmp_file_path: &Path,
+        inner: &mut Inner,
+        result: &mut PersistWriteResult,
+    ) -> Result<()> {
+        fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
+        let obj_addr = ObjAddr {
+            obj_key: KEY_EMPTY.to_string(),
+            part_offset: 0,
+            part_size: 0,
+        };
+        self.record_file(local_path, &obj_addr);
+        inner.files.insert(local_path.to_string(), obj_addr.clone());
+        result.persist_keys.push(KEY_EMPTY.to_string());
+        result.obj_addr = obj_addr;
+        Ok(())
+    }
+
+    fn persist_dedicated_file(
+        &self,
+        local_path: &str,
+        tmp_file_path: &Path,
+        src_size: usize,
+        inner: &mut Inner,
+        result: &mut PersistWriteResult,
+    ) -> Result<()> {
+        let obj_key = unique_key();
+        let dst_path = self.get_obj_path(&obj_key);
+        fs::rename(tmp_file_path, &dst_path).map_err(|e| Error::io(&dst_path, e))?;
+        // The object is what a reader will map after a crash, so it has to
+        // reach the disk before the mapping that names it is published -
+        // the bytes *and* the directory entry that finds them again.
+        sync_file(&dst_path)?;
+        crate::format::sync_parent(&dst_path).map_err(|e| Error::io(&dst_path, e))?;
+        let obj_addr = ObjAddr {
+            obj_key: obj_key.clone(),
+            part_offset: 0,
+            part_size: src_size,
+        };
+        let stat = ObjStat::new(src_size, 1, 0);
+        self.record_stat(&obj_key, &stat);
+        inner.objects.insert(obj_key.clone(), stat);
+        self.record_file(local_path, &obj_addr);
+        inner.files.insert(local_path.to_string(), obj_addr.clone());
+        result.persist_keys.push(obj_key);
+        result.obj_addr = obj_addr;
+        Ok(())
+    }
+
+    fn persist_composed_file(
+        &self,
+        local_path: &str,
+        tmp_file_path: &Path,
+        src_size: usize,
+        inner: &mut Inner,
+        result: &mut PersistWriteResult,
+    ) -> Result<()> {
+        if src_size >= self.current_room(inner) {
+            self.finalize_locked(inner, &mut result.persist_keys);
+        }
+        inner.current_object_size = align_up(inner.current_object_size);
+        let obj_addr = ObjAddr {
+            obj_key: inner.current_object_key.clone(),
+            part_offset: inner.current_object_size,
+            part_size: src_size,
+        };
+        self.append_locked(inner, tmp_file_path, src_size)?;
+        // Same barrier as the dedicated path: `append_locked` may have just
+        // created the composed object, and the part is only findable once
+        // its directory entry is durable.
+        let object = self.get_obj_path(&obj_addr.obj_key);
+        sync_file(&object)?;
+        crate::format::sync_parent(&object).map_err(|e| Error::io(&object, e))?;
+        fs::remove_file(tmp_file_path).map_err(|e| Error::io(tmp_file_path, e))?;
+        let stat = ObjStat::new(
+            inner.current_object_size,
+            inner.current_object_parts,
+            inner.current_object_ref_count,
+        );
+        self.record_stat(&obj_addr.obj_key, &stat);
+        inner.objects.insert(obj_addr.obj_key.clone(), stat);
+        self.record_file(local_path, &obj_addr);
+        inner.files.insert(local_path.to_string(), obj_addr.clone());
+        result.obj_addr = obj_addr;
+        Ok(())
     }
 
     /// The address of a key, without taking a reference (`GetObjCache` without
@@ -781,37 +903,11 @@ impl PersistenceManager {
             end: align_up(obj_addr.part_offset + obj_addr.part_size),
         };
 
-        if let Some(prev) = stat.deleted_ranges.range(..range).next_back().copied() {
-            if prev.cover(&range) {
-                // Cleanup may delete the same local file more than once.
-                return Ok(());
-            }
-            if prev.intersect(&range) {
-                return Err(Error::Unrecoverable(format!(
-                    "ObjAddr {} range to delete [{}, {}) intersects with prev one [{}, {})",
-                    obj_addr.obj_key, range.start, range.end, prev.start, prev.end
-                )));
-            }
-            if range.start == prev.end {
-                range.start = prev.start;
-                stat.deleted_ranges.remove(&prev);
-            }
+        if merge_prev_deleted_range(&mut stat, &mut range, &obj_addr.obj_key)? {
+            return Ok(());
         }
-
-        if let Some(next) = stat.deleted_ranges.range(range..).next().copied() {
-            if next.cover(&range) {
-                return Ok(());
-            }
-            if next.intersect(&range) {
-                return Err(Error::Unrecoverable(format!(
-                    "ObjAddr {} range to delete [{}, {}) intersects with next one [{}, {})",
-                    obj_addr.obj_key, range.start, range.end, next.start, next.end
-                )));
-            }
-            if range.end == next.start {
-                range.end = next.end;
-                stat.deleted_ranges.remove(&next);
-            }
+        if merge_next_deleted_range(&mut stat, &mut range, &obj_addr.obj_key)? {
+            return Ok(());
         }
 
         stat.deleted_ranges.insert(range);
@@ -856,39 +952,7 @@ impl PersistenceManager {
             let target = self.local_path_of(&rel);
             let object = self.get_obj_path(&addr.obj_key);
             let copied = tokio::task::spawn_blocking(move || {
-                match fs::File::open(&target) {
-                    Ok(file) => {
-                        crate::format::sync_existing_file(&target, &file)
-                            .map_err(|e| Error::io(&target, e))?;
-                        return Ok(false);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(Error::io(&target, error)),
-                }
-                if let Some(parent) = target.parent() {
-                    crate::format::create_dir_all_synced(parent)
-                        .map_err(|e| Error::io(parent, e))?;
-                }
-                if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
-                    crate::format::write_synced_direct(&target, b"")
-                        .map_err(|e| Error::io(&target, e))?;
-                    return Ok(true);
-                }
-                let blob = match fs::read(&object) {
-                    Ok(blob) => blob,
-                    Err(_) => return Ok(false), // no object to restore from
-                };
-                let start = addr.part_offset;
-                let end = start + addr.part_size;
-                if end > blob.len() {
-                    return Err(Error::Storage(format!(
-                        "object {} is shorter than its record for '{rel}'",
-                        addr.obj_key
-                    )));
-                }
-                crate::format::write_synced_direct(&target, &blob[start..end])
-                    .map_err(|e| Error::io(&target, e))?;
-                Ok(true)
+                restore_missing_file(target, object, addr, rel)
             })
             .await
             .map_err(|e| Error::Storage(format!("persistence restore task: {e}")))??;
@@ -1070,373 +1134,5 @@ fn unique_key() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-    use std::io::{Read, Seek, SeekFrom};
-    use tempfile::tempdir;
-
-    const OBJ_SIZE_LIMIT: usize = 128;
-
-    struct Fixture {
-        _tmp: tempfile::TempDir,
-        workspace: PathBuf,
-        file_dir: PathBuf,
-        pm: PersistenceManager,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let tmp = tempdir().unwrap();
-            let workspace = tmp.path().join("persistence");
-            let file_dir = tmp.path().join("persistence_src");
-            fs::create_dir_all(&file_dir).unwrap();
-            let pm = PersistenceManager::new(&workspace, &file_dir, OBJ_SIZE_LIMIT).unwrap();
-            Self {
-                _tmp: tmp,
-                workspace,
-                file_dir,
-                pm,
-            }
-        }
-
-        fn write_file(&self, name: &str, data: &str) -> String {
-            let path = self.file_dir.join(name);
-            fs::write(&path, data).unwrap();
-            path.to_string_lossy().into_owned()
-        }
-
-        /// C++ `PersistenceManagerTest::CheckObjData`.
-        fn check_obj_data(&self, local_file_path: &Path, data: &str) {
-            let result = self.pm.get_obj_cache(local_file_path);
-            let obj_addr = self.pm.resolve_read(result);
-            let obj_path = self.pm.get_obj_path(&obj_addr.obj_key);
-            assert!(obj_path.exists());
-            assert_eq!(obj_addr.part_size, data.len());
-
-            let obj_file_size = fs::metadata(&obj_path).unwrap().len() as usize;
-            assert!(
-                obj_file_size <= OBJ_SIZE_LIMIT,
-                "object {obj_file_size} exceeds {OBJ_SIZE_LIMIT}"
-            );
-
-            let mut file = fs::File::open(&obj_path).unwrap();
-            file.seek(SeekFrom::Start(obj_addr.part_offset as u64))
-                .unwrap();
-            let mut buffer = vec![0u8; obj_addr.part_size];
-            file.read_exact(&mut buffer).unwrap();
-            assert_eq!(String::from_utf8(buffer).unwrap(), data);
-
-            let res = self.pm.put_obj_cache(local_file_path).unwrap();
-            self.pm.apply_write_result(&res).unwrap();
-        }
-    }
-
-    #[test]
-    fn persist_file_basic() {
-        let fixture = Fixture::new();
-        let persist_str = "Persistence Manager Test";
-        let file_path = fixture.write_file("persist_file", persist_str);
-
-        let result = fixture
-            .pm
-            .persist(Path::new(&file_path), Path::new(&file_path))
-            .expect("persist");
-        fixture.pm.apply_write_result(&result).unwrap();
-        let obj_addr = &result.obj_addr;
-        assert!(obj_addr.valid());
-        assert_eq!(obj_addr.part_size, persist_str.len());
-
-        let result2 = fixture.pm.current_obj_finalize();
-        fixture.pm.apply_write_result(&result2).unwrap();
-
-        fixture.check_obj_data(Path::new(&file_path), persist_str);
-    }
-
-    #[test]
-    fn persist_multi_file() {
-        let fixture = Fixture::new();
-        let mut file_paths = Vec::new();
-        let mut persist_strs = Vec::new();
-        let mut obj_addrs = Vec::new();
-
-        for i in 0..10 {
-            let persist_str = format!("Persistence Manager Test {i}");
-            let file_path = fixture.write_file(&format!("persist_file{i}"), &persist_str);
-            file_paths.push(file_path.clone());
-            persist_strs.push(persist_str);
-
-            let result = fixture
-                .pm
-                .persist(Path::new(&file_path), Path::new(&file_path))
-                .expect("persist");
-            fixture.pm.apply_write_result(&result).unwrap();
-            assert!(result.obj_addr.valid());
-            assert_eq!(result.obj_addr.part_size, persist_strs[i].len());
-            obj_addrs.push(result.obj_addr);
-        }
-        assert_eq!(file_paths.len(), persist_strs.len());
-        assert_eq!(file_paths.len(), obj_addrs.len());
-
-        let result = fixture.pm.current_obj_finalize();
-        fixture.pm.apply_write_result(&result).unwrap();
-
-        for (path, data) in file_paths.iter().zip(persist_strs.iter()) {
-            fixture.check_obj_data(Path::new(path), data);
-        }
-    }
-
-    #[test]
-    fn persist_file_multi_thread() {
-        let fixture = Fixture::new();
-        let mut file_paths = Vec::new();
-        let mut persist_strs = Vec::new();
-        let obj_addrs = Mutex::new(HashMap::new());
-
-        for i in 0..10 {
-            let persist_str = format!("Persistence Manager Test {i}");
-            let file_path = fixture.write_file(&format!("persist_file{i}"), &persist_str);
-            file_paths.push(file_path);
-            persist_strs.push(persist_str);
-        }
-
-        std::thread::scope(|scope| {
-            for (file_path, persist_str) in file_paths.iter().zip(persist_strs.iter()) {
-                let obj_addrs = &obj_addrs;
-                let pm = &fixture.pm;
-                scope.spawn(move || {
-                    let result = pm
-                        .persist(Path::new(file_path), Path::new(file_path))
-                        .expect("persist");
-                    pm.apply_write_result(&result).unwrap();
-                    assert!(result.obj_addr.valid());
-                    assert_eq!(result.obj_addr.part_size, persist_str.len());
-                    obj_addrs
-                        .lock()
-                        .unwrap()
-                        .insert(file_path.clone(), result.obj_addr);
-                });
-            }
-        });
-
-        assert_eq!(file_paths.len(), persist_strs.len());
-        assert_eq!(file_paths.len(), obj_addrs.lock().unwrap().len());
-
-        let result = fixture.pm.current_obj_finalize();
-        fixture.pm.apply_write_result(&result).unwrap();
-
-        for (path, data) in file_paths.iter().zip(persist_strs.iter()) {
-            fixture.check_obj_data(Path::new(path), data);
-        }
-    }
-
-    #[test]
-    fn cleanup_basic() {
-        let fixture = Fixture::new();
-        let mut file_paths = Vec::new();
-        let mut persist_strs = Vec::new();
-        let mut obj_addrs = Vec::new();
-        let mut obj_paths = HashSet::new();
-
-        for i in 0..10 {
-            let persist_str = format!("Persistence Manager Test {i}");
-            let file_path = fixture.write_file(&format!("persist_file{i}"), &persist_str);
-            let result = fixture
-                .pm
-                .persist(Path::new(&file_path), Path::new(&file_path))
-                .expect("persist");
-            fixture.pm.apply_write_result(&result).unwrap();
-            assert!(result.obj_addr.valid());
-            assert_eq!(result.obj_addr.part_size, persist_str.len());
-            file_paths.push(file_path);
-            persist_strs.push(persist_str);
-            obj_paths.insert(
-                fixture
-                    .workspace
-                    .join(&result.obj_addr.obj_key)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            obj_addrs.push(result.obj_addr);
-        }
-        assert_eq!(file_paths.len(), persist_strs.len());
-        assert_eq!(file_paths.len(), obj_addrs.len());
-
-        let result = fixture.pm.current_obj_finalize();
-        fixture.pm.apply_write_result(&result).unwrap();
-
-        for (path, data) in file_paths.iter().zip(persist_strs.iter()) {
-            fixture.check_obj_data(Path::new(path), data);
-        }
-        for obj_path in &obj_paths {
-            assert!(Path::new(obj_path).exists());
-        }
-
-        // The reference shuffles the paths; any order is valid because cleanup
-        // only depends on the recorded ranges.
-        file_paths.rotate_left(3);
-        for file_path in &file_paths {
-            let result = fixture.pm.cleanup(Path::new(file_path)).expect("cleanup");
-            fixture.pm.apply_write_result(&result).unwrap();
-        }
-        for obj_path in &obj_paths {
-            assert!(!Path::new(obj_path).exists(), "{obj_path} still exists");
-        }
-    }
-    // -----------------------------------------------------------------------
-    // The records and the compose rules, against the values the reference
-    // wrote (measured on a 100-row table with `storage_type = "local"`).
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn obj_addr_json_matches_the_reference() {
-        let addr = ObjAddr {
-            obj_key: "01a167be-0114-7d50-b77c-82b3a6d8948e".to_string(),
-            part_offset: 65560,
-            part_size: 33816,
-        };
-        let text = addr.serialize();
-        assert_eq!(
-            text,
-            "{\"obj_key\":\"01a167be-0114-7d50-b77c-82b3a6d8948e\",\"part_offset\":65560,\"part_size\":33816}"
-        );
-        assert_eq!(ObjAddr::deserialize(&text), Some(addr));
-    }
-
-    #[test]
-    fn obj_stat_json_matches_the_reference() {
-        let stat = ObjStat::new(231496, 3, 0);
-        assert_eq!(
-            stat.to_json(),
-            "{\"deleted_ranges\":[],\"obj_size\":231496,\"parts\":3}"
-        );
-        let parsed = ObjStat::from_json(&stat.to_json()).unwrap();
-        assert_eq!((parsed.obj_size, parsed.parts), (231496, 3));
-        assert!(parsed.deleted_ranges.is_empty());
-    }
-
-    #[test]
-    fn empty_file_maps_to_key_empty() {
-        let fixture = Fixture::new();
-        let path = fixture.write_file("empty", "");
-        let result = fixture
-            .pm
-            .persist(Path::new(&path), Path::new(&path))
-            .expect("persist");
-        assert_eq!(result.obj_addr.obj_key, KEY_EMPTY);
-        assert_eq!(result.obj_addr.part_size, 0);
-        assert_eq!(result.persist_keys, vec![KEY_EMPTY.to_string()]);
-    }
-
-    #[test]
-    fn a_file_at_the_limit_gets_a_dedicated_object() {
-        let fixture = Fixture::new();
-        let data = "x".repeat(OBJ_SIZE_LIMIT);
-        let path = fixture.write_file("big", &data);
-        let result = fixture
-            .pm
-            .persist(Path::new(&path), Path::new(&path))
-            .expect("persist");
-        assert_ne!(result.obj_addr.obj_key, KEY_EMPTY);
-        assert_eq!(result.obj_addr.part_offset, 0);
-        assert_eq!(result.obj_addr.part_size, OBJ_SIZE_LIMIT);
-        // The object holds exactly that file (no alignment padding, no footer).
-        let object = fixture.pm.get_obj_path(&result.obj_addr.obj_key);
-        assert_eq!(
-            fs::metadata(&object).unwrap().len() as usize,
-            OBJ_SIZE_LIMIT
-        );
-    }
-
-    #[test]
-    fn a_composed_object_ends_with_the_footer() {
-        let fixture = Fixture::new();
-        let first = fixture.write_file("a", "first part");
-        let second = fixture.write_file("b", "second");
-        fixture
-            .pm
-            .persist(Path::new(&first), Path::new(&first))
-            .unwrap();
-        let result = fixture
-            .pm
-            .persist(Path::new(&second), Path::new(&second))
-            .unwrap();
-        let object = fixture.pm.get_obj_path(&result.obj_addr.obj_key);
-        let sealed = fixture.pm.current_obj_finalize();
-        fixture.pm.apply_write_result(&sealed).unwrap();
-        let bytes = fs::read(&object).unwrap();
-        // Two parts -> a `u32 = 1` footer after the aligned payload.
-        assert_eq!(&bytes[bytes.len() - 4..], &1u32.to_le_bytes());
-        // The footer starts at `current_object_size_`, the end of the last
-        // part, not at the next aligned offset (`CurrentObjFinalizeNoLock`).
-        assert_eq!(
-            bytes.len(),
-            (result.obj_addr.part_offset + result.obj_addr.part_size) + 4
-        );
-    }
-
-    #[test]
-    fn a_full_object_is_sealed_and_a_second_one_starts() {
-        let fixture = Fixture::new();
-        let chunk = "y".repeat(70);
-        let first = fixture.write_file("c1", &chunk);
-        let second = fixture.write_file("c2", &chunk);
-        let a = fixture
-            .pm
-            .persist(Path::new(&first), Path::new(&first))
-            .unwrap()
-            .obj_addr;
-        // 70 + 70 > 128: the second file does not fit in the current object.
-        let b = fixture
-            .pm
-            .persist(Path::new(&second), Path::new(&second))
-            .unwrap()
-            .obj_addr;
-        assert_ne!(a.obj_key, b.obj_key);
-        assert_eq!(b.part_offset, 0);
-        let stat = fixture.pm.inner.lock().unwrap();
-        assert_eq!(stat.objects.get(&a.obj_key).map(|s| s.parts), Some(1));
-    }
-
-    #[tokio::test]
-    async fn catalog_records_round_trip() {
-        let tmp = tempdir().unwrap();
-        let workspace = tmp.path().join("persistence");
-        let data_dir = tmp.path().join("data");
-        fs::create_dir_all(data_dir.join("db_1/tbl_0/seg_0/blk_0")).unwrap();
-        let catalog = tmp.path().join("catalog");
-        fs::create_dir_all(&catalog).unwrap();
-        let store = Arc::new(crate::RocksMetaStore::open(&catalog).unwrap());
-
-        let file = data_dir.join("db_1/tbl_0/seg_0/blk_0/version");
-        fs::write(&file, b"payload").unwrap();
-        // `persist` consumes the spool file, as the reference does.
-        let spool = tmp.path().join("spool");
-        fs::write(&spool, b"payload").unwrap();
-
-        {
-            let pm = PersistenceManager::with_catalog(
-                store.clone() as Arc<dyn MetaStore>,
-                &workspace,
-                &data_dir,
-                OBJ_SIZE_LIMIT,
-            )
-            .unwrap();
-            let result = pm.persist(&file, &spool).unwrap();
-            assert!(!result.obj_addr.obj_key.is_empty());
-        }
-
-        // A second manager sees the record and can rebuild the data file.
-        let pm = PersistenceManager::with_catalog(
-            store.clone() as Arc<dyn MetaStore>,
-            &workspace,
-            &data_dir,
-            OBJ_SIZE_LIMIT,
-        )
-        .unwrap();
-        assert_eq!(pm.get_file_size(&file).unwrap(), 7);
-        fs::remove_file(&file).unwrap();
-        assert_eq!(pm.restore_missing_files().await.unwrap(), 1);
-        assert_eq!(fs::read(&file).unwrap(), b"payload");
-    }
-}
+#[path = "persistence_manager_tests_ut.rs"]
+mod tests;

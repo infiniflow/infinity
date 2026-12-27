@@ -62,15 +62,16 @@ pub enum MultiVectorStorage {
 
 impl MultiVectorStorage {
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Raw => "RAW",
-            Self::F16 => "F16",
-            Self::BFloat16 => "BF16",
-            Self::ScalarU8 => "SCALAR_U8",
-            Self::ScalarU16 => "SCALAR_U16",
-            Self::Pq => "PQ",
-            Self::IvfPq => "IVFPQ",
-        }
+        const NAMES: [&str; 7] = [
+            "RAW",
+            "F16",
+            "BF16",
+            "SCALAR_U8",
+            "SCALAR_U16",
+            "PQ",
+            "IVFPQ",
+        ];
+        NAMES[self as usize]
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -333,132 +334,160 @@ fn parse_u32(value: &str, key: &str) -> Result<u32> {
 
 /// Parses the inside of `WITH ( … )` for a multivector column.
 pub fn parse_type_options(inner: &str) -> Result<MultiVectorCodec> {
-    let mut storage = None;
-    let mut min: Option<f32> = None;
-    let mut max: Option<f32> = None;
-    let mut subspaces: Option<u32> = None;
-    let mut bits: Option<u32> = None;
-    let mut coarse: Option<u32> = None;
-    let mut norms: Option<bool> = None;
-    let mut train_tokens: Option<u32> = None;
+    let mut options = ParsedOptions::default();
     for part in inner.split(',') {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
-        let Some((key, value)) = part.split_once('=') else {
-            return Err(Error::Invalid(format!(
-                "multivector storage option '{part}' must be key = value"
-            )));
-        };
-        let key = key.trim().to_ascii_uppercase();
-        let value = value.trim().trim_matches(['\'', '"']);
-        match key.as_str() {
-            "STORAGE" => {
-                if storage.is_some() {
-                    return Err(Error::Invalid(
-                        "duplicate multivector STORAGE option".to_string(),
-                    ));
-                }
-                storage = Some(MultiVectorStorage::parse(value).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "unknown multivector storage codec '{value}' \
-                         (expected RAW, F16, BF16, SCALAR_U8, SCALAR_U16, PQ or IVFPQ)"
-                    ))
-                })?);
-            }
-            "MIN" => {
-                let parsed = value.parse::<f32>().map_err(|_| {
-                    Error::Invalid(format!("invalid multivector MIN value '{value}'"))
-                })?;
-                min = Some(parsed);
-            }
-            "MAX" => {
-                let parsed = value.parse::<f32>().map_err(|_| {
-                    Error::Invalid(format!("invalid multivector MAX value '{value}'"))
-                })?;
-                max = Some(parsed);
-            }
-            "SUBSPACES" => {
-                subspaces = Some(parse_u32(value, "SUBSPACES")?);
-            }
-            "BITS" => {
-                bits = Some(parse_u32(value, "BITS")?);
-            }
-            "COARSE_CENTROIDS" => {
-                coarse = Some(parse_u32(value, "COARSE_CENTROIDS")?);
-            }
-            "NORMS" => {
-                norms = Some(parse_bool(value, "NORMS")?);
-            }
-            "TRAIN_TOKENS" => {
-                train_tokens = Some(parse_u32(value, "TRAIN_TOKENS")?);
-            }
+        let (key, value) = parse_option_pair(part)?;
+        options.set(&key, &value)?;
+    }
+    options.finish()
+}
+
+#[derive(Default)]
+struct ParsedOptions {
+    storage: Option<MultiVectorStorage>,
+    min: Option<f32>,
+    max: Option<f32>,
+    subspaces: Option<u32>,
+    bits: Option<u32>,
+    coarse: Option<u32>,
+    norms: Option<bool>,
+    train_tokens: Option<u32>,
+}
+
+fn parse_option_pair(part: &str) -> Result<(String, String)> {
+    let Some((key, value)) = part.split_once('=') else {
+        return Err(Error::Invalid(format!(
+            "multivector storage option '{part}' must be key = value"
+        )));
+    };
+    let key = key.trim().to_ascii_uppercase();
+    let value = value.trim().trim_matches(['\'', '"']).to_owned();
+    Ok((key, value))
+}
+
+impl ParsedOptions {
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        if self.set_pq_option(key, value)? {
+            return Ok(());
+        }
+        match key {
+            "STORAGE" => self.storage = Some(parse_storage_option(value)?),
+            "MIN" => self.min = Some(parse_f32_option(value, "MIN")?),
+            "MAX" => self.max = Some(parse_f32_option(value, "MAX")?),
             other => {
                 return Err(Error::Invalid(format!(
                     "unknown multivector storage option '{other}'"
                 )));
             }
         }
+        Ok(())
     }
-    let storage = storage.unwrap_or(MultiVectorStorage::Raw);
-    let default_coarse = if storage == MultiVectorStorage::IvfPq {
-        64
-    } else {
-        0
-    };
-    let mut codec = MultiVectorCodec {
-        storage,
-        min: min.unwrap_or(-1.0),
-        max: max.unwrap_or(1.0),
-        subspaces: subspaces.unwrap_or(8) as u16,
-        bits: bits.unwrap_or(8) as u8,
-        coarse_centroids: coarse.unwrap_or(default_coarse),
-        norms: norms.unwrap_or(false),
-        train_tokens: train_tokens.unwrap_or(65536),
-    };
-    if let Some(subspaces) = subspaces {
-        if subspaces > u32::from(u16::MAX) {
-            return Err(Error::Invalid(format!(
-                "multivector SUBSPACES={subspaces} is too large"
-            )));
+
+    fn set_pq_option(&mut self, key: &str, value: &str) -> Result<bool> {
+        match key {
+            "SUBSPACES" => self.subspaces = Some(parse_u32(value, "SUBSPACES")?),
+            "BITS" => self.bits = Some(parse_u32(value, "BITS")?),
+            "COARSE_CENTROIDS" => self.coarse = Some(parse_u32(value, "COARSE_CENTROIDS")?),
+            "NORMS" => self.norms = Some(parse_bool(value, "NORMS")?),
+            "TRAIN_TOKENS" => self.train_tokens = Some(parse_u32(value, "TRAIN_TOKENS")?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> Result<MultiVectorCodec> {
+        self.check_ranges()?;
+        let storage = self.storage.unwrap_or(MultiVectorStorage::Raw);
+        let mut codec = self.build_codec(storage);
+        self.check_storage_rules(storage)?;
+        if !storage.is_scalar() {
+            codec.min = -1.0;
+            codec.max = 1.0;
+        }
+        codec.validate()?;
+        Ok(codec)
+    }
+
+    fn check_ranges(&self) -> Result<()> {
+        if let Some(subspaces) = self.subspaces {
+            if subspaces > u32::from(u16::MAX) {
+                return Err(Error::Invalid(format!(
+                    "multivector SUBSPACES={subspaces} is too large"
+                )));
+            }
+        }
+        if let Some(bits) = self.bits {
+            if bits > u32::from(u8::MAX) {
+                return Err(Error::Invalid(format!(
+                    "multivector BITS={bits} is too large"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_storage_rules(&self, storage: MultiVectorStorage) -> Result<()> {
+        let pq_option = self.subspaces.is_some()
+            || self.bits.is_some()
+            || self.coarse.is_some()
+            || self.norms.is_some()
+            || self.train_tokens.is_some();
+        if pq_option && !storage.is_pq() {
+            return Err(Error::Invalid(
+                "SUBSPACES/BITS/COARSE_CENTROIDS/NORMS/TRAIN_TOKENS are only valid with \
+                 STORAGE = PQ or IVFPQ"
+                    .to_string(),
+            ));
+        }
+        if !storage.is_scalar() && (self.min.is_some() || self.max.is_some()) {
+            return Err(Error::Invalid(
+                "MIN/MAX are only valid with STORAGE = SCALAR_U8 or SCALAR_U16".to_string(),
+            ));
+        }
+        if storage == MultiVectorStorage::Pq && self.coarse.is_some() {
+            return Err(Error::Invalid(
+                "COARSE_CENTROIDS is only valid with STORAGE = IVFPQ".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn build_codec(&self, storage: MultiVectorStorage) -> MultiVectorCodec {
+        let default_coarse = if storage == MultiVectorStorage::IvfPq {
+            64
+        } else {
+            0
+        };
+        MultiVectorCodec {
+            storage,
+            min: self.min.unwrap_or(-1.0),
+            max: self.max.unwrap_or(1.0),
+            subspaces: self.subspaces.unwrap_or(8) as u16,
+            bits: self.bits.unwrap_or(8) as u8,
+            coarse_centroids: self.coarse.unwrap_or(default_coarse),
+            norms: self.norms.unwrap_or(false),
+            train_tokens: self.train_tokens.unwrap_or(65536),
         }
     }
-    if let Some(bits) = bits {
-        if bits > u32::from(u8::MAX) {
-            return Err(Error::Invalid(format!(
-                "multivector BITS={bits} is too large"
-            )));
-        }
-    }
-    let pq_option = subspaces.is_some()
-        || bits.is_some()
-        || coarse.is_some()
-        || norms.is_some()
-        || train_tokens.is_some();
-    if pq_option && !storage.is_pq() {
-        return Err(Error::Invalid(
-            "SUBSPACES/BITS/COARSE_CENTROIDS/NORMS/TRAIN_TOKENS are only valid with \
-             STORAGE = PQ or IVFPQ"
-                .to_string(),
-        ));
-    }
-    if !storage.is_scalar() && (min.is_some() || max.is_some()) {
-        return Err(Error::Invalid(
-            "MIN/MAX are only valid with STORAGE = SCALAR_U8 or SCALAR_U16".to_string(),
-        ));
-    }
-    if !storage.is_scalar() {
-        codec.min = -1.0;
-        codec.max = 1.0;
-    }
-    if storage == MultiVectorStorage::Pq && coarse.is_some() {
-        return Err(Error::Invalid(
-            "COARSE_CENTROIDS is only valid with STORAGE = IVFPQ".to_string(),
-        ));
-    }
-    codec.validate()?;
-    Ok(codec)
+}
+
+fn parse_storage_option(value: &str) -> Result<MultiVectorStorage> {
+    MultiVectorStorage::parse(value).ok_or_else(|| {
+        Error::Invalid(format!(
+            "unknown multivector storage codec '{value}' \
+             (expected RAW, F16, BF16, SCALAR_U8, SCALAR_U16, PQ or IVFPQ)"
+        ))
+    })
+}
+
+fn parse_f32_option(value: &str, key: &str) -> Result<f32> {
+    value
+        .parse::<f32>()
+        .map_err(|_| Error::Invalid(format!("invalid multivector {key} value '{value}'")))
 }
 
 /// Appends the canonical `WITH (STORAGE=…)` suffix to a bare type text.
@@ -543,84 +572,96 @@ pub fn encode_body(
         return Ok(storage_slot(count, offset));
     }
     if codec.is_pq() {
-        codec.validate_for_dim(dim)?;
-        if count == 0 {
-            return Ok(storage_slot(0, offset));
-        }
-        let codebook = codebook.ok_or_else(|| {
-            Error::Invalid(format!(
-                "multivector {} column has no trained codebook",
-                codec.storage.name()
-            ))
-        })?;
-        if !codebook.matches(codec, dim) {
-            return Err(Error::Invalid(format!(
-                "multivector {} codebook does not match the column codec (dimension {dim}, \
-                 SUBSPACES={}, BITS={})",
-                codec.storage.name(),
-                codec.subspaces,
-                codec.bits
-            )));
-        }
-        let token_bytes = codec.token_width(dim);
-        let total = count
-            .checked_mul(token_bytes)
-            .ok_or_else(|| Error::Invalid("multivector row is too large".to_string()))?;
-        outline.try_reserve(total).map_err(|_| {
-            Error::Storage(format!(
-                "multivector codec cannot reserve {total} bytes for one row"
-            ))
-        })?;
-        let mut work = vec![0.0f32; dim];
-        let mut residual = vec![0.0f32; dim];
-        for vector in vectors {
-            work.fill(0.0);
-            for (slot, value) in work.iter_mut().zip(vector.iter()) {
-                *slot = *value as f32;
-            }
-            codebook.encode_token(&work, dim, &mut residual, outline)?;
-        }
+        encode_pq_body(vectors, dim, codec, codebook, outline, offset)?;
         return Ok(storage_slot(count, offset));
     }
     let width = codec.storage.element_bytes();
     let token_bytes = dim
         .checked_mul(width)
         .ok_or_else(|| Error::Invalid("multivector row is too wide".to_string()))?;
-    let total = count
-        .checked_mul(token_bytes)
-        .ok_or_else(|| Error::Invalid("multivector row is too large".to_string()))?;
-    outline.try_reserve(total).map_err(|_| {
-        Error::Storage(format!(
-            "multivector codec cannot reserve {total} bytes for one row"
+    reserve_row_bytes(outline, count, token_bytes)?;
+    encode_scalar_elements(vectors, dim, codec, outline);
+    Ok(storage_slot(count, offset))
+}
+
+fn encode_pq_body(
+    vectors: &[Vec<f64>],
+    dim: usize,
+    codec: MultiVectorCodec,
+    codebook: Option<&MultiVectorCodebook>,
+    outline: &mut Vec<u8>,
+    offset: u64,
+) -> Result<()> {
+    codec.validate_for_dim(dim)?;
+    if vectors.is_empty() {
+        return Ok(());
+    }
+    let codebook = codebook.ok_or_else(|| {
+        Error::Invalid(format!(
+            "multivector {} column has no trained codebook",
+            codec.storage.name()
         ))
     })?;
+    if !codebook.matches(codec, dim) {
+        return Err(Error::Invalid(format!(
+            "multivector {} codebook does not match the column codec (dimension {dim}, \
+             SUBSPACES={}, BITS={})",
+            codec.storage.name(),
+            codec.subspaces,
+            codec.bits
+        )));
+    }
+    let token_bytes = codec.token_width(dim);
+    reserve_row_bytes(outline, vectors.len(), token_bytes)?;
+    let mut work = vec![0.0f32; dim];
+    let mut residual = vec![0.0f32; dim];
+    for vector in vectors {
+        work.fill(0.0);
+        for (slot, value) in work.iter_mut().zip(vector.iter()) {
+            *slot = *value as f32;
+        }
+        codebook.encode_token(&work, dim, &mut residual, outline)?;
+    }
+    let _ = offset;
+    Ok(())
+}
+
+fn encode_scalar_elements(
+    vectors: &[Vec<f64>],
+    dim: usize,
+    codec: MultiVectorCodec,
+    outline: &mut Vec<u8>,
+) {
     let range = codec.max - codec.min;
     for vector in vectors {
         for k in 0..dim {
             let v = vector.get(k).copied().unwrap_or(0.0) as f32;
-            match codec.storage {
-                MultiVectorStorage::Raw | MultiVectorStorage::Pq | MultiVectorStorage::IvfPq => {
-                    unreachable!("handled above")
-                }
-                MultiVectorStorage::F16 => {
-                    outline.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-                }
-                MultiVectorStorage::BFloat16 => {
-                    let bits = (v.to_bits() >> 16) as u16;
-                    outline.extend_from_slice(&bits.to_le_bytes());
-                }
-                MultiVectorStorage::ScalarU8 => {
-                    let q = quantize_unit(v, codec.min, range, 255.0).min(255.0);
-                    outline.push(q as u8);
-                }
-                MultiVectorStorage::ScalarU16 => {
-                    let q = quantize_unit(v, codec.min, range, 65535.0);
-                    outline.extend_from_slice(&(q as u16).to_le_bytes());
-                }
-            }
+            encode_scalar_element(v, codec, range, outline);
         }
     }
-    Ok(storage_slot(count, offset))
+}
+
+fn encode_scalar_element(v: f32, codec: MultiVectorCodec, range: f32, outline: &mut Vec<u8>) {
+    match codec.storage {
+        MultiVectorStorage::Raw | MultiVectorStorage::Pq | MultiVectorStorage::IvfPq => {
+            unreachable!("handled above")
+        }
+        MultiVectorStorage::F16 => {
+            outline.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        MultiVectorStorage::BFloat16 => {
+            let bits = (v.to_bits() >> 16) as u16;
+            outline.extend_from_slice(&bits.to_le_bytes());
+        }
+        MultiVectorStorage::ScalarU8 => {
+            let q = quantize_unit(v, codec.min, range, 255.0).min(255.0);
+            outline.push(q as u8);
+        }
+        MultiVectorStorage::ScalarU16 => {
+            let q = quantize_unit(v, codec.min, range, 65535.0);
+            outline.extend_from_slice(&(q as u16).to_le_bytes());
+        }
+    }
 }
 
 fn quantize_unit(v: f32, min: f32, range: f32, levels: f32) -> f32 {
@@ -629,6 +670,18 @@ fn quantize_unit(v: f32, min: f32, range: f32, levels: f32) -> f32 {
     }
     let unit = ((v - min) / range).clamp(0.0, 1.0);
     (unit * levels + 0.5).floor().clamp(0.0, levels)
+}
+
+fn reserve_row_bytes(outline: &mut Vec<u8>, count: usize, token_bytes: usize) -> Result<()> {
+    let total = count
+        .checked_mul(token_bytes)
+        .ok_or_else(|| Error::Invalid("multivector row is too large".to_string()))?;
+    outline.try_reserve(total).map_err(|_| {
+        Error::Storage(format!(
+            "multivector codec cannot reserve {total} bytes for one row"
+        ))
+    })?;
+    Ok(())
 }
 
 fn storage_slot(count: usize, offset: u64) -> [u8; 8] {
@@ -652,45 +705,89 @@ pub fn decode_row_f32(
     let total = count.checked_mul(token_width)?;
     let end = offset.checked_add(total)?;
     let bytes = outline.get(offset..end)?;
-    let values = count.checked_mul(dim)?;
     out.clear();
-    out.try_reserve(values).ok()?;
+    out.try_reserve(count.checked_mul(dim)?).ok()?;
     if codec.is_pq() {
-        if count == 0 {
-            return Some(());
-        }
-        let codebook = codebook?;
-        if !codebook.matches(codec, dim) {
-            return None;
-        }
-        for token in 0..count {
-            let at = token * token_width;
-            let slot = bytes.get(at..at + token_width)?;
-            codebook.decode_token(slot, dim, out)?;
-        }
-        return Some(());
+        return decode_pq_row(bytes, token_width, count, dim, codec, codebook, out);
     }
     if codec.is_raw() {
-        if elem == 0 {
-            for token in 0..count {
-                let base = token * token_width;
-                for k in 0..dim {
-                    let byte = *bytes.get(base + k / 8)?;
-                    out.push(f32::from(byte & (1 << (k % 8)) != 0));
-                }
-            }
-            return Some(());
-        }
-        let width = element_width(elem);
-        for token in 0..count {
-            for k in 0..dim {
-                let at = (token * dim + k) * width;
-                let slot = bytes.get(at..at + width)?;
-                out.push(read_embedding_element(slot, elem)? as f32);
-            }
-        }
+        return decode_raw_row(bytes, token_width, count, dim, elem, out);
+    }
+    decode_scalar_row(bytes, token_width, count, dim, codec, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_pq_row(
+    bytes: &[u8],
+    token_width: usize,
+    count: usize,
+    dim: usize,
+    codec: MultiVectorCodec,
+    codebook: Option<&MultiVectorCodebook>,
+    out: &mut Vec<f32>,
+) -> Option<()> {
+    if count == 0 {
         return Some(());
     }
+    let codebook = codebook?;
+    if !codebook.matches(codec, dim) {
+        return None;
+    }
+    for token in 0..count {
+        let at = token * token_width;
+        let slot = bytes.get(at..at + token_width)?;
+        codebook.decode_token(slot, dim, out)?;
+    }
+    Some(())
+}
+
+fn decode_raw_row(
+    bytes: &[u8],
+    token_width: usize,
+    count: usize,
+    dim: usize,
+    elem: i32,
+    out: &mut Vec<f32>,
+) -> Option<()> {
+    if elem == 0 {
+        return decode_bit_row(bytes, token_width, count, dim, out);
+    }
+    let width = element_width(elem);
+    for token in 0..count {
+        for k in 0..dim {
+            let at = (token * dim + k) * width;
+            let slot = bytes.get(at..at + width)?;
+            out.push(read_embedding_element(slot, elem)? as f32);
+        }
+    }
+    Some(())
+}
+
+fn decode_bit_row(
+    bytes: &[u8],
+    token_width: usize,
+    count: usize,
+    dim: usize,
+    out: &mut Vec<f32>,
+) -> Option<()> {
+    for token in 0..count {
+        let base = token * token_width;
+        for k in 0..dim {
+            let byte = *bytes.get(base + k / 8)?;
+            out.push(f32::from(byte & (1 << (k % 8)) != 0));
+        }
+    }
+    Some(())
+}
+
+fn decode_scalar_row(
+    bytes: &[u8],
+    token_width: usize,
+    count: usize,
+    dim: usize,
+    codec: MultiVectorCodec,
+    out: &mut Vec<f32>,
+) -> Option<()> {
     let width = codec.storage.element_bytes();
     let range = codec.max - codec.min;
     let scale = match codec.storage {
@@ -703,28 +800,31 @@ pub fn decode_row_f32(
         for k in 0..dim {
             let at = base + k * width;
             let slot = bytes.get(at..at + width)?;
-            let value = match codec.storage {
-                MultiVectorStorage::Raw | MultiVectorStorage::Pq | MultiVectorStorage::IvfPq => {
-                    unreachable!("handled above")
-                }
-                MultiVectorStorage::F16 => {
-                    let bits = u16::from_le_bytes(slot.try_into().ok()?);
-                    ::common::fp16::f16_bits_to_f32(bits)
-                }
-                MultiVectorStorage::BFloat16 => {
-                    let bits = u16::from_le_bytes(slot.try_into().ok()?);
-                    ::common::fp16::bf16_bits_to_f32(bits)
-                }
-                MultiVectorStorage::ScalarU8 => codec.min + f32::from(slot[0]) * scale,
-                MultiVectorStorage::ScalarU16 => {
-                    let q = u16::from_le_bytes(slot.try_into().ok()?);
-                    codec.min + f32::from(q) * scale
-                }
-            };
-            out.push(value);
+            out.push(decode_scalar_element(slot, codec, scale)?);
         }
     }
     Some(())
+}
+
+fn decode_scalar_element(slot: &[u8], codec: MultiVectorCodec, scale: f32) -> Option<f32> {
+    Some(match codec.storage {
+        MultiVectorStorage::Raw | MultiVectorStorage::Pq | MultiVectorStorage::IvfPq => {
+            unreachable!("handled above")
+        }
+        MultiVectorStorage::F16 => {
+            let bits = u16::from_le_bytes(slot.try_into().ok()?);
+            ::common::fp16::f16_bits_to_f32(bits)
+        }
+        MultiVectorStorage::BFloat16 => {
+            let bits = u16::from_le_bytes(slot.try_into().ok()?);
+            ::common::fp16::bf16_bits_to_f32(bits)
+        }
+        MultiVectorStorage::ScalarU8 => codec.min + f32::from(slot[0]) * scale,
+        MultiVectorStorage::ScalarU16 => {
+            let q = u16::from_le_bytes(slot.try_into().ok()?);
+            codec.min + f32::from(q) * scale
+        }
+    })
 }
 
 /// MaxSim of one row against `query`, decoding straight from the outline.
@@ -984,6 +1084,13 @@ impl MultiVectorCodebook {
         Ok(codebook)
     }
 
+    fn pq_layout(&self, dim: usize) -> (usize, usize, usize, usize) {
+        let subspaces = usize::from(self.subspaces);
+        let ksub = 1usize << self.bits;
+        let code_bytes = (subspaces * usize::from(self.bits)).div_ceil(8);
+        (subspaces, ksub, code_bytes, dim / subspaces)
+    }
+
     fn encode_token(
         &self,
         vector: &[f32],
@@ -991,10 +1098,7 @@ impl MultiVectorCodebook {
         residual: &mut [f32],
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let subspaces = usize::from(self.subspaces);
-        let ksub = 1usize << self.bits;
-        let code_bytes = (subspaces * usize::from(self.bits)).div_ceil(8);
-        let dsub = dim / subspaces;
+        let (subspaces, ksub, code_bytes, dsub) = self.pq_layout(dim);
         let token_bytes = (if self.coarse_centroids > 0 { 4 } else { 0 })
             + code_bytes
             + if self.norms { 2 } else { 0 };
@@ -1048,10 +1152,7 @@ impl MultiVectorCodebook {
     }
 
     fn decode_token(&self, token: &[u8], dim: usize, out: &mut Vec<f32>) -> Option<()> {
-        let subspaces = usize::from(self.subspaces);
-        let ksub = 1usize << self.bits;
-        let code_bytes = (subspaces * usize::from(self.bits)).div_ceil(8);
-        let dsub = dim / subspaces;
+        let (subspaces, ksub, code_bytes, dsub) = self.pq_layout(dim);
         let coarse_at = if self.coarse_centroids > 0 { 4 } else { 0 };
         let token_bytes = coarse_at + code_bytes + if self.norms { 2 } else { 0 };
         if token.len() != token_bytes {
@@ -1164,6 +1265,31 @@ fn assign_nearest(
 fn kmeans_l2(samples: &[f32], n: usize, dim: usize, k: usize) -> Vec<f32> {
     debug_assert!(k >= 1 && k <= n && dim > 0);
     let mut centroids = vec![0.0f32; k * dim];
+    seed_centroids(samples, n, dim, k, &mut centroids);
+
+    let mut assignment = vec![0u32; n];
+    let mut sums = vec![0.0f32; k * dim];
+    let mut counts = vec![0u32; k];
+    for _ in 0..KMEANS_ITERATIONS {
+        assign_nearest(samples, n, dim, &centroids, k, &mut assignment);
+        let moved = update_centroids(
+            samples,
+            n,
+            dim,
+            k,
+            &assignment,
+            &mut sums,
+            &mut counts,
+            &mut centroids,
+        );
+        if !moved {
+            break;
+        }
+    }
+    centroids
+}
+
+fn seed_centroids(samples: &[f32], n: usize, dim: usize, k: usize, centroids: &mut [f32]) {
     // Deterministic farthest-point seeding: start from the first sample, then
     // repeatedly pick the sample farthest from every chosen centroid.
     let mut min_distance = vec![f32::INFINITY; n];
@@ -1171,68 +1297,88 @@ fn kmeans_l2(samples: &[f32], n: usize, dim: usize, k: usize) -> Vec<f32> {
     let mut next = 0usize;
     for c in 0..k {
         if c > 0 {
-            let mut best = 0usize;
-            let mut best_distance = f32::NEG_INFINITY;
-            for (i, distance) in min_distance.iter().enumerate() {
-                if !chosen[i] && *distance > best_distance {
-                    best_distance = *distance;
-                    best = i;
-                }
-            }
+            let (best, _) = farthest_sample(&min_distance, &chosen);
             next = best;
         }
         chosen[next] = true;
         centroids[c * dim..(c + 1) * dim].copy_from_slice(&samples[next * dim..(next + 1) * dim]);
         let center = &samples[next * dim..(next + 1) * dim];
-        for i in 0..n {
-            if chosen[i] {
-                continue;
-            }
-            let point = &samples[i * dim..(i + 1) * dim];
-            let distance = squared_distance(point, center);
-            if distance < min_distance[i] {
-                min_distance[i] = distance;
-            }
-        }
+        update_min_distances(samples, n, dim, center, &chosen, &mut min_distance);
     }
+}
 
-    let mut assignment = vec![0u32; n];
-    let mut sums = vec![0.0f32; k * dim];
-    let mut counts = vec![0u32; k];
-    for _ in 0..KMEANS_ITERATIONS {
-        assign_nearest(samples, n, dim, &centroids, k, &mut assignment);
-        sums.fill(0.0);
-        counts.fill(0);
-        for (i, &cluster) in assignment.iter().enumerate() {
-            let c = cluster as usize;
-            counts[c] += 1;
-            let row = &samples[i * dim..(i + 1) * dim];
-            let dst = &mut sums[c * dim..(c + 1) * dim];
-            for d in 0..dim {
-                dst[d] += row[d];
-            }
-        }
-        let mut moved = false;
-        for c in 0..k {
-            if counts[c] == 0 {
-                continue;
-            }
-            let inv = 1.0 / counts[c] as f32;
-            let dst = &mut centroids[c * dim..(c + 1) * dim];
-            let src = &sums[c * dim..(c + 1) * dim];
-            for d in 0..dim {
-                let value = src[d] * inv;
-                if (value - dst[d]).abs() > 1e-6 {
-                    moved = true;
-                }
-                dst[d] = value;
-            }
-        }
-        if !moved {
-            break;
+fn farthest_sample(min_distance: &[f32], chosen: &[bool]) -> (usize, f32) {
+    let mut best = 0usize;
+    let mut best_distance = f32::NEG_INFINITY;
+    for (i, distance) in min_distance.iter().enumerate() {
+        if !chosen[i] && *distance > best_distance {
+            best_distance = *distance;
+            best = i;
         }
     }
-    centroids
+    (best, best_distance)
+}
+
+fn update_min_distances(
+    samples: &[f32],
+    n: usize,
+    dim: usize,
+    center: &[f32],
+    chosen: &[bool],
+    min_distance: &mut [f32],
+) {
+    for i in 0..n {
+        if chosen[i] {
+            continue;
+        }
+        let point = &samples[i * dim..(i + 1) * dim];
+        let distance = squared_distance(point, center);
+        if distance < min_distance[i] {
+            min_distance[i] = distance;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_centroids(
+    samples: &[f32],
+    n: usize,
+    dim: usize,
+    k: usize,
+    assignment: &[u32],
+    sums: &mut [f32],
+    counts: &mut [u32],
+    centroids: &mut [f32],
+) -> bool {
+    sums.fill(0.0);
+    counts.fill(0);
+    for (i, &cluster) in assignment.iter().enumerate() {
+        let c = cluster as usize;
+        counts[c] += 1;
+        let row = &samples[i * dim..(i + 1) * dim];
+        let dst = &mut sums[c * dim..(c + 1) * dim];
+        for d in 0..dim {
+            dst[d] += row[d];
+        }
+    }
+    let mut moved = false;
+    for c in 0..k {
+        if counts[c] == 0 {
+            continue;
+        }
+        let inv = 1.0 / counts[c] as f32;
+        let dst = &mut centroids[c * dim..(c + 1) * dim];
+        let src = &sums[c * dim..(c + 1) * dim];
+        for d in 0..dim {
+            let value = src[d] * inv;
+            if (value - dst[d]).abs() > 1e-6 {
+                moved = true;
+            }
+            dst[d] = value;
+        }
+    }
+    let _ = n;
+    moved
 }
 
 fn squared_distance(a: &[f32], b: &[f32]) -> f32 {
@@ -1245,289 +1391,5 @@ fn squared_distance(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn type_suffix_round_trips() {
-        for (text, want) in [
-            ("MULTIVECTOR(FLOAT,4)", MultiVectorCodec::raw()),
-            (
-                "MULTIVECTOR(FLOAT,4) WITH (STORAGE=F16)",
-                MultiVectorCodec {
-                    storage: MultiVectorStorage::F16,
-                    ..MultiVectorCodec::raw()
-                },
-            ),
-            (
-                "MULTIVECTOR(FLOAT,4) WITH (STORAGE=SCALAR_U8, MIN=-2, MAX=2)",
-                MultiVectorCodec::scalar(MultiVectorStorage::ScalarU8, -2.0, 2.0),
-            ),
-            (
-                "MULTIVECTOR(FLOAT,8) WITH (STORAGE=PQ, SUBSPACES=4, BITS=8, TRAIN_TOKENS=1024)",
-                MultiVectorCodec {
-                    storage: MultiVectorStorage::Pq,
-                    subspaces: 4,
-                    bits: 8,
-                    coarse_centroids: 0,
-                    train_tokens: 1024,
-                    ..MultiVectorCodec::raw()
-                },
-            ),
-            (
-                "MULTIVECTOR(FLOAT,8) WITH (STORAGE=IVFPQ, SUBSPACES=4, BITS=4, \
-                 COARSE_CENTROIDS=16, NORMS=TRUE, TRAIN_TOKENS=2048)",
-                MultiVectorCodec {
-                    storage: MultiVectorStorage::IvfPq,
-                    subspaces: 4,
-                    bits: 4,
-                    coarse_centroids: 16,
-                    norms: true,
-                    train_tokens: 2048,
-                    ..MultiVectorCodec::raw()
-                },
-            ),
-        ] {
-            assert_eq!(codec_of_type_text(text).unwrap(), want, "{text}");
-            let canonical = append_type_suffix(bare_type_text(text), want);
-            assert_eq!(codec_of_type_text(&canonical).unwrap(), want, "{canonical}");
-        }
-        let bare = "MULTIVECTOR(FLOAT,4)";
-        let codec = MultiVectorCodec::scalar(MultiVectorStorage::ScalarU16, -1.5, 2.5);
-        let text = append_type_suffix(bare, codec);
-        assert_eq!(
-            text,
-            "MULTIVECTOR(FLOAT,4) WITH (STORAGE=SCALAR_U16, MIN=-1.5, MAX=2.5)"
-        );
-        assert_eq!(codec_of_type_text(&text).unwrap(), codec);
-        assert_eq!(bare_type_text(&text), bare);
-        let codec = MultiVectorCodec {
-            storage: MultiVectorStorage::IvfPq,
-            subspaces: 8,
-            bits: 8,
-            coarse_centroids: 32,
-            norms: true,
-            train_tokens: 4096,
-            ..MultiVectorCodec::raw()
-        };
-        let text = append_type_suffix(bare, codec);
-        assert_eq!(
-            text,
-            "MULTIVECTOR(FLOAT,4) WITH (STORAGE=IVFPQ, SUBSPACES=8, BITS=8, \
-             COARSE_CENTROIDS=32, NORMS=TRUE, TRAIN_TOKENS=4096)"
-        );
-        assert_eq!(codec_of_type_text(&text).unwrap(), codec);
-    }
-
-    #[test]
-    fn compact_codecs_shrink_and_approximate_the_raw_row() {
-        let dim = 3;
-        let rows = vec![vec![0.25, -0.5, 1.0], vec![-1.0, 0.0, 0.75]];
-        let raw = MultiVectorCodec::raw();
-        let mut raw_body = Vec::new();
-        let raw_slot = encode_body(&rows, dim, 6, raw, None, &mut raw_body).unwrap();
-        assert_eq!(raw_body.len(), rows.len() * dim * 4);
-
-        for codec in [
-            MultiVectorCodec {
-                storage: MultiVectorStorage::F16,
-                ..MultiVectorCodec::raw()
-            },
-            MultiVectorCodec {
-                storage: MultiVectorStorage::BFloat16,
-                ..MultiVectorCodec::raw()
-            },
-            MultiVectorCodec::scalar(MultiVectorStorage::ScalarU8, -1.0, 1.0),
-            MultiVectorCodec::scalar(MultiVectorStorage::ScalarU16, -1.0, 1.0),
-        ] {
-            let mut body = Vec::new();
-            let slot = encode_body(&rows, dim, 6, codec, None, &mut body).unwrap();
-            let word = u64::from_le_bytes(slot);
-            assert_eq!((word & 0xffff) as usize, rows.len());
-            assert_eq!((word >> 16) as usize, 0);
-            let width = row_width(dim, 6, codec).unwrap();
-            assert_eq!(body.len(), rows.len() * width);
-            let mut decoded = Vec::new();
-            decode_row_f32(&body, 0, rows.len(), dim, 6, codec, None, &mut decoded).unwrap();
-            for (got, want) in decoded.iter().zip(rows.iter().flatten()) {
-                assert!(
-                    (got - *want as f32).abs() < 0.05,
-                    "{}: {got} vs {want}",
-                    codec.storage.name()
-                );
-            }
-        }
-        let _ = raw_slot;
-    }
-
-    #[test]
-    fn raw_decode_matches_the_packed_bytes() {
-        let dim = 2;
-        let rows = vec![vec![1.25, -3.5], vec![0.0, 2.0]];
-        let raw = MultiVectorCodec::raw();
-        let mut body = Vec::new();
-        encode_body(&rows, dim, 6, raw, None, &mut body).unwrap();
-        let mut decoded = Vec::new();
-        decode_row_f32(&body, 0, 2, dim, 6, raw, None, &mut decoded).unwrap();
-        assert_eq!(decoded, vec![1.25, -3.5, 0.0, 2.0]);
-    }
-
-    #[test]
-    fn scoring_uses_decoded_values() {
-        let dim = 2;
-        let query = vec![vec![1.0, 2.0]];
-        let rows = vec![vec![0.5, 0.5], vec![-1.0, 0.25]];
-        let codec = MultiVectorCodec {
-            storage: MultiVectorStorage::F16,
-            ..MultiVectorCodec::raw()
-        };
-        let mut body = Vec::new();
-        encode_body(&rows, dim, 6, codec, None, &mut body).unwrap();
-        let mut scratch = Vec::new();
-        let got = score_row(&query, &body, 0, 2, dim, 6, codec, None, &mut scratch).unwrap();
-        assert!((got - 1.5).abs() < 1e-3, "{got}");
-    }
-
-    fn sample_tokens(dim: usize, count: usize) -> Vec<Vec<f32>> {
-        let mut out = Vec::with_capacity(count);
-        let mut state = 0x1234_5678u64;
-        for i in 0..count {
-            let mut token = Vec::with_capacity(dim);
-            for d in 0..dim {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let noise = ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-                token.push((i % 7) as f32 * 0.25 + d as f32 * 0.05 + noise);
-            }
-            out.push(token);
-        }
-        out
-    }
-
-    #[test]
-    fn pq_and_ivfpq_codebooks_round_trip_and_preserve_ranking() {
-        let dim = 16;
-        let samples = sample_tokens(dim, 96);
-        for codec in [
-            MultiVectorCodec {
-                storage: MultiVectorStorage::Pq,
-                subspaces: 4,
-                bits: 8,
-                coarse_centroids: 0,
-                norms: false,
-                train_tokens: 256,
-                ..MultiVectorCodec::raw()
-            },
-            MultiVectorCodec {
-                storage: MultiVectorStorage::IvfPq,
-                subspaces: 4,
-                bits: 8,
-                coarse_centroids: 16,
-                norms: true,
-                train_tokens: 256,
-                ..MultiVectorCodec::raw()
-            },
-        ] {
-            let codebook = MultiVectorCodebook::train(codec, dim, &samples).unwrap();
-            let saved = codebook.codebook_bytes(dim).unwrap();
-            let loaded = MultiVectorCodebook::from_codebook_bytes(&saved, codec, dim).unwrap();
-            assert_eq!(loaded, codebook);
-            let rows: Vec<Vec<f64>> = samples
-                .iter()
-                .map(|t| t.iter().map(|v| f64::from(*v)).collect())
-                .collect();
-            let mut body = Vec::new();
-            let slot = encode_body(&rows, dim, 6, codec, Some(&loaded), &mut body).unwrap();
-            let word = u64::from_le_bytes(slot);
-            let count = (word & 0xffff) as usize;
-            let offset = (word >> 16) as usize;
-            assert_eq!(count, rows.len());
-            assert_eq!(body.len(), rows.len() * codec.token_width(dim));
-            let mut decoded = Vec::new();
-            decode_row_f32(
-                &body,
-                offset,
-                count,
-                dim,
-                6,
-                codec,
-                Some(&loaded),
-                &mut decoded,
-            )
-            .unwrap();
-            let mut total_error = 0.0f32;
-            for (got, want) in decoded.iter().zip(samples.iter().flatten()) {
-                total_error += (got - want).abs();
-            }
-            assert!(
-                total_error / (decoded.len() as f32) < 0.25,
-                "{} average error too large: {}",
-                codec.storage.name(),
-                total_error / decoded.len() as f32
-            );
-            // The token with the highest exact dot product still wins the
-            // quantized one-query MaxSim.
-            let query = vec![samples[13].clone()];
-            let exact_best = samples
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| {
-                    let da: f32 = samples[13].iter().zip(a.iter()).map(|(x, y)| x * y).sum();
-                    let db: f32 = samples[13].iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-                    da.partial_cmp(&db).unwrap()
-                })
-                .map(|(i, _)| i)
-                .unwrap();
-            let token_width = codec.token_width(dim);
-            let mut best = (0usize, f32::NEG_INFINITY);
-            for i in 0..rows.len() {
-                let mut row_scratch = Vec::new();
-                let row_score = score_row(
-                    &query,
-                    &body,
-                    i * token_width,
-                    1,
-                    dim,
-                    6,
-                    codec,
-                    Some(&loaded),
-                    &mut row_scratch,
-                )
-                .unwrap();
-                if row_score > best.1 {
-                    best = (i, row_score);
-                }
-            }
-            assert_eq!(
-                best.0,
-                exact_best,
-                "{} ranked the wrong token",
-                codec.storage.name()
-            );
-        }
-    }
-
-    #[test]
-    fn training_rejects_empty_samples_or_bad_geometry() {
-        let codec = MultiVectorCodec {
-            storage: MultiVectorStorage::Pq,
-            subspaces: 4,
-            bits: 8,
-            ..MultiVectorCodec::raw()
-        };
-        assert!(MultiVectorCodebook::train(codec, 8, &[]).is_err());
-        assert!(codec.validate_for_dim(6).is_err());
-        assert!(MultiVectorCodebook::train(codec, 6, &[vec![0.0; 6]]).is_err());
-    }
-
-    #[test]
-    fn invalid_options_are_rejected() {
-        assert!(parse_type_options("STORAGE=ZLIB").is_err());
-        assert!(parse_type_options("STORAGE=SCALAR_U8, MIN=2, MAX=1").is_err());
-        assert!(parse_type_options("STORAGE=F16, MIN=-1, MAX=1").is_err());
-        assert!(parse_type_options("BOGUS=1").is_err());
-        assert!(parse_type_options("STORAGE=PQ, BITS=6").is_err());
-        assert!(parse_type_options("STORAGE=PQ, COARSE_CENTROIDS=4").is_err());
-        assert!(parse_type_options("STORAGE=F16, SUBSPACES=4").is_err());
-        assert!(parse_type_options("STORAGE=IVFPQ, COARSE_CENTROIDS=0").is_err());
-    }
-}
+#[path = "multivector_tests_ut.rs"]
+mod tests;

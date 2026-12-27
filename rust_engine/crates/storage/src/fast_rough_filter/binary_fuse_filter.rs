@@ -113,6 +113,17 @@ fn hash_batch(hash: u64, filter: &Fuse8) -> [u32; 3] {
     ]
 }
 
+/// The three hash slots repeated round-robin, indexed by `found + n`.
+fn fuse_h012(hash: u64, filter: &Fuse8) -> [u32; 5] {
+    [
+        hash_index(0, hash, filter),
+        hash_index(1, hash, filter),
+        hash_index(2, hash, filter),
+        hash_index(0, hash, filter),
+        hash_index(1, hash, filter),
+    ]
+}
+
 fn mod3(x: u8) -> u8 {
     if x > 2 {
         x - 3
@@ -200,55 +211,22 @@ impl Fuse8 {
             let mut t2count = vec![0u8; capacity];
             reverse_h = vec![0u8; size as usize];
             let mut t2hash = vec![0u64; capacity];
-            let mut start_pos = vec![0u32; block as usize];
+            fill_fuse_reverse_order(
+                &keys,
+                size,
+                filter.seed,
+                &mut reverse_order,
+                block_bits,
+                mask_block,
+            );
 
-            for (i, slot) in start_pos.iter_mut().enumerate() {
-                *slot = ((i as u64 * size as u64) >> block_bits) as u32;
-            }
-
-            for key in keys.iter().take(size as usize) {
-                let hash = murmur64(key.wrapping_add(filter.seed));
-                let mut segment_index = (hash >> (64 - block_bits)) as u32;
-                while reverse_order[start_pos[segment_index as usize] as usize] != 0 {
-                    segment_index = segment_index.wrapping_add(1) & mask_block;
-                }
-                reverse_order[start_pos[segment_index as usize] as usize] = hash;
-                start_pos[segment_index as usize] += 1;
-            }
-
-            let mut error = false;
-            let mut duplicates = 0u32;
-            for &hash in reverse_order.iter().take(size as usize) {
-                let h0 = hash_index(0, hash, filter);
-                t2count[h0 as usize] = t2count[h0 as usize].wrapping_add(4);
-                t2hash[h0 as usize] ^= hash;
-                let h1 = hash_index(1, hash, filter);
-                t2count[h1 as usize] = t2count[h1 as usize].wrapping_add(4);
-                t2count[h1 as usize] ^= 1;
-                t2hash[h1 as usize] ^= hash;
-                let h2 = hash_index(2, hash, filter);
-                t2count[h2 as usize] = t2count[h2 as usize].wrapping_add(4);
-                t2count[h2 as usize] ^= 2;
-                t2hash[h2 as usize] ^= hash;
-                if (t2hash[h0 as usize] & t2hash[h1 as usize] & t2hash[h2 as usize]) == 0
-                    && ((t2hash[h0 as usize] == 0 && t2count[h0 as usize] == 8)
-                        || (t2hash[h1 as usize] == 0 && t2count[h1 as usize] == 8)
-                        || (t2hash[h2 as usize] == 0 && t2count[h2 as usize] == 8))
-                {
-                    duplicates += 1;
-                    t2count[h0 as usize] = t2count[h0 as usize].wrapping_sub(4);
-                    t2hash[h0 as usize] ^= hash;
-                    t2count[h1 as usize] = t2count[h1 as usize].wrapping_sub(4);
-                    t2count[h1 as usize] ^= 1;
-                    t2hash[h1 as usize] ^= hash;
-                    t2count[h2 as usize] = t2count[h2 as usize].wrapping_sub(4);
-                    t2count[h2 as usize] ^= 2;
-                    t2hash[h2 as usize] ^= hash;
-                }
-                error |= t2count[h0 as usize] < 4;
-                error |= t2count[h1 as usize] < 4;
-                error |= t2count[h2 as usize] < 4;
-            }
+            let (error, duplicates) = count_fuse_hashes(
+                &reverse_order,
+                size as usize,
+                filter,
+                &mut t2count,
+                &mut t2hash,
+            );
             if error {
                 filter.seed = splitmix64(&mut rng_counter);
                 continue;
@@ -259,39 +237,15 @@ impl Fuse8 {
                 alone[qsize] = i as u32;
                 qsize += usize::from((count >> 2) == 1);
             }
-            let mut stacksize = 0usize;
-            while qsize > 0 {
-                qsize -= 1;
-                let index = alone[qsize] as usize;
-                if (t2count[index] >> 2) == 1 {
-                    let hash = t2hash[index];
-                    let h012 = [
-                        hash_index(0, hash, filter),
-                        hash_index(1, hash, filter),
-                        hash_index(2, hash, filter),
-                        hash_index(0, hash, filter),
-                        hash_index(1, hash, filter),
-                    ];
-                    let found = t2count[index] & 3;
-                    reverse_h[stacksize] = found;
-                    reverse_order[stacksize] = hash;
-                    stacksize += 1;
-
-                    let other1 = h012[(found + 1) as usize] as usize;
-                    alone[qsize] = other1 as u32;
-                    qsize += usize::from((t2count[other1] >> 2) == 2);
-                    t2count[other1] = t2count[other1].wrapping_sub(4);
-                    t2count[other1] ^= mod3(found + 1);
-                    t2hash[other1] ^= hash;
-
-                    let other2 = h012[(found + 2) as usize] as usize;
-                    alone[qsize] = other2 as u32;
-                    qsize += usize::from((t2count[other2] >> 2) == 2);
-                    t2count[other2] = t2count[other2].wrapping_sub(4);
-                    t2count[other2] ^= mod3(found + 2);
-                    t2hash[other2] ^= hash;
-                }
-            }
+            let stacksize = peel_fuse_stack(
+                filter,
+                &mut reverse_order,
+                &mut reverse_h,
+                &mut t2count,
+                &mut t2hash,
+                &mut alone,
+                qsize,
+            );
 
             if stacksize + duplicates as usize == size as usize {
                 size = stacksize as u32;
@@ -308,13 +262,7 @@ impl Fuse8 {
             let hash = reverse_order[i];
             let xor2 = fingerprint(hash);
             let found = reverse_h[i];
-            let h012 = [
-                hash_index(0, hash, filter),
-                hash_index(1, hash, filter),
-                hash_index(2, hash, filter),
-                hash_index(0, hash, filter),
-                hash_index(1, hash, filter),
-            ];
+            let h012 = fuse_h012(hash, filter);
             filter.fingerprints[h012[found as usize] as usize] = xor2
                 ^ filter.fingerprints[h012[found as usize + 1] as usize]
                 ^ filter.fingerprints[h012[found as usize + 2] as usize];
@@ -332,6 +280,112 @@ impl Fuse8 {
             ^ self.fingerprints[h2 as usize]
             == 0
     }
+}
+
+fn fill_fuse_reverse_order(
+    keys: &[u64],
+    size: u32,
+    seed: u64,
+    reverse_order: &mut [u64],
+    block_bits: u32,
+    mask_block: u32,
+) {
+    let block = 1usize << block_bits;
+    let mut start_pos = vec![0u32; block];
+    for (i, slot) in start_pos.iter_mut().enumerate() {
+        *slot = ((i as u64 * size as u64) >> block_bits) as u32;
+    }
+    for key in keys.iter().take(size as usize) {
+        let hash = murmur64(key.wrapping_add(seed));
+        let mut segment_index = (hash >> (64 - block_bits)) as u32;
+        while reverse_order[start_pos[segment_index as usize] as usize] != 0 {
+            segment_index = segment_index.wrapping_add(1) & mask_block;
+        }
+        reverse_order[start_pos[segment_index as usize] as usize] = hash;
+        start_pos[segment_index as usize] += 1;
+    }
+}
+
+fn count_fuse_hashes(
+    reverse_order: &[u64],
+    size: usize,
+    filter: &Fuse8,
+    t2count: &mut [u8],
+    t2hash: &mut [u64],
+) -> (bool, u32) {
+    let mut error = false;
+    let mut duplicates = 0u32;
+    for &hash in reverse_order.iter().take(size) {
+        let h0 = hash_index(0, hash, filter);
+        t2count[h0 as usize] = t2count[h0 as usize].wrapping_add(4);
+        t2hash[h0 as usize] ^= hash;
+        let h1 = hash_index(1, hash, filter);
+        t2count[h1 as usize] = t2count[h1 as usize].wrapping_add(4);
+        t2count[h1 as usize] ^= 1;
+        t2hash[h1 as usize] ^= hash;
+        let h2 = hash_index(2, hash, filter);
+        t2count[h2 as usize] = t2count[h2 as usize].wrapping_add(4);
+        t2count[h2 as usize] ^= 2;
+        t2hash[h2 as usize] ^= hash;
+        if (t2hash[h0 as usize] & t2hash[h1 as usize] & t2hash[h2 as usize]) == 0
+            && ((t2hash[h0 as usize] == 0 && t2count[h0 as usize] == 8)
+                || (t2hash[h1 as usize] == 0 && t2count[h1 as usize] == 8)
+                || (t2hash[h2 as usize] == 0 && t2count[h2 as usize] == 8))
+        {
+            duplicates += 1;
+            t2count[h0 as usize] = t2count[h0 as usize].wrapping_sub(4);
+            t2hash[h0 as usize] ^= hash;
+            t2count[h1 as usize] = t2count[h1 as usize].wrapping_sub(4);
+            t2count[h1 as usize] ^= 1;
+            t2hash[h1 as usize] ^= hash;
+            t2count[h2 as usize] = t2count[h2 as usize].wrapping_sub(4);
+            t2count[h2 as usize] ^= 2;
+            t2hash[h2 as usize] ^= hash;
+        }
+        error |= t2count[h0 as usize] < 4;
+        error |= t2count[h1 as usize] < 4;
+        error |= t2count[h2 as usize] < 4;
+    }
+    (error, duplicates)
+}
+
+fn peel_fuse_stack(
+    filter: &Fuse8,
+    reverse_order: &mut [u64],
+    reverse_h: &mut [u8],
+    t2count: &mut [u8],
+    t2hash: &mut [u64],
+    alone: &mut [u32],
+    mut qsize: usize,
+) -> usize {
+    let mut stacksize = 0usize;
+    while qsize > 0 {
+        qsize -= 1;
+        let index = alone[qsize] as usize;
+        if (t2count[index] >> 2) == 1 {
+            let hash = t2hash[index];
+            let h012 = fuse_h012(hash, filter);
+            let found = t2count[index] & 3;
+            reverse_h[stacksize] = found;
+            reverse_order[stacksize] = hash;
+            stacksize += 1;
+
+            let other1 = h012[(found + 1) as usize] as usize;
+            alone[qsize] = other1 as u32;
+            qsize += usize::from((t2count[other1] >> 2) == 2);
+            t2count[other1] = t2count[other1].wrapping_sub(4);
+            t2count[other1] ^= mod3(found + 1);
+            t2hash[other1] ^= hash;
+
+            let other2 = h012[(found + 2) as usize] as usize;
+            alone[qsize] = other2 as u32;
+            qsize += usize::from((t2count[other2] >> 2) == 2);
+            t2count[other2] = t2count[other2].wrapping_sub(4);
+            t2count[other2] ^= mod3(found + 2);
+            t2hash[other2] ^= hash;
+        }
+    }
+    stacksize
 }
 
 /// C++ `BinaryFuse`: a lazily built fuse-8 filter with a build timestamp.
@@ -390,45 +444,5 @@ impl BinaryFuse {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_2000() {
-        const NUM: u64 = 2000;
-        let mut data = vec![0u64; NUM as usize];
-        for (i, slot) in data.iter_mut().enumerate() {
-            *slot = i as u64 * NUM;
-        }
-        let mut filter = BinaryFuse::new();
-        // test build
-        filter.build(0, &data).expect("build");
-        // test contain
-        for i in 0..NUM {
-            let item = i * NUM;
-            assert!(filter.contain(1, item), "missing {item}");
-        }
-        // test fake contain
-        let mut fake_contain = 0u64;
-        let mut total_cnt = 0u64;
-        for i in 0..NUM * NUM {
-            if i % NUM != 0 {
-                total_cnt += 1;
-                if filter.contain(1, i) {
-                    fake_contain += 1;
-                }
-            }
-        }
-        let ratio = fake_contain as f64 / total_cnt as f64;
-        assert!(ratio < 0.005, "false positive ratio {ratio}");
-    }
-
-    #[test]
-    fn query_at_or_before_build_time_skips_the_filter() {
-        let mut filter = BinaryFuse::new();
-        filter.build(10, &[1, 2, 3]).expect("build");
-        assert!(filter.contain(10, 999));
-        assert!(!filter.contain(11, 999));
-        assert!(filter.build(12, &[4]).is_err());
-    }
-}
+#[path = "binary_fuse_filter_tests_ut.rs"]
+mod tests;

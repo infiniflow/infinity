@@ -132,24 +132,13 @@ pub fn extract_typed(text: &str, path: &str, kind: &str) -> Value {
         return Value::Null;
     };
     let found = extract(&root, path);
+    extract_found_typed(found, kind)
+}
+
+fn extract_found_typed(found: Option<&Json>, kind: &str) -> Value {
     match kind {
-        "json_extract" => match found {
-            None => Value::Null,
-            Some(Json::Null) => Value::Null,
-            Some(Json::Int(i)) => Value::Int(*i),
-            Some(Json::Float(f)) => Value::Float(*f),
-            Some(Json::Bool(b)) => Value::Bool(*b),
-            Some(Json::Str(s)) => Value::Str(format!("\"{s}\"")),
-            Some(other) => Value::Str(other.compact()),
-        },
-        "json_extract_string" => match found {
-            Some(Json::Int(i)) => Value::Str(i.to_string()),
-            Some(Json::Float(f)) => Value::Str(Json::Float(*f).compact()),
-            Some(Json::Str(s)) => Value::Str(s.clone()),
-            Some(Json::Bool(b)) => Value::Str(b.to_string()),
-            Some(Json::Arr(_)) | Some(Json::Obj(_)) => Value::Str(found.unwrap().compact()),
-            _ => Value::Null,
-        },
+        "json_extract" => json_extract_value(found),
+        "json_extract_string" => json_extract_string_value(found),
         "json_extract_int" => match found {
             Some(Json::Int(i)) => Value::Int(*i),
             _ => Value::Null,
@@ -159,70 +148,51 @@ pub fn extract_typed(text: &str, path: &str, kind: &str) -> Value {
             Some(Json::Float(f)) => Value::Float(*f),
             _ => Value::Null,
         },
-        "json_extract_bool" => match found {
-            Some(Json::Bool(b)) => Value::Bool(*b),
-            _ => Value::Null,
-        },
-        "json_extract_isnull" => match found {
-            None => Value::Null,
-            Some(Json::Null) => Value::Bool(true),
-            _ => Value::Bool(false),
-        },
+        "json_extract_bool" => json_extract_bool_value(found),
+        "json_extract_isnull" => json_extract_isnull_value(found),
         "json_exists_path" => Value::Bool(found.is_some()),
         _ => Value::Null,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn object_float(doc: &str, key: &str) -> f32 {
-        let Json::Obj(entries) = parse(doc).expect("valid JSON") else {
-            panic!("expected a JSON object");
-        };
-        let (_, value) = entries
-            .into_iter()
-            .find(|(k, _)| k == key)
-            .expect("key present");
-        let value = match value {
-            Json::Float(value) => value,
-            Json::Int(value) => value as f64,
-            other => panic!("expected a number, got {other:?}"),
-        };
-        value as f32
-    }
-
-    // C++: src/unit_test/parser/float_serialize_ut.cpp:test_json
-    #[test]
-    fn float_serialize_test_json() {
-        let f1 = f32::from_bits(0x447f_fffe);
-        let f2 = f32::from_bits(0x447f_ffff);
-        // Decimal renderings of the two hex floats.
-        let doc = r#"{ "f1": 1023.9999, "f2": 1023.99994 }"#;
-        assert_eq!(object_float(doc, "f1"), f1);
-        assert_eq!(object_float(doc, "f2"), f2);
-        assert_eq!(f64::from(f1), 1023.9998779296875);
-        assert_eq!(f64::from(f2), 1023.9999389648438);
-    }
-
-    // C++: src/unit_test/parser/float_serialize_ut.cpp:test_json_hex_float
-    #[test]
-    fn float_serialize_test_json_hex_float() {
-        // JSON has no hex-float literals; the reference rejects them.
-        assert!(parse(r#"{ "f1": 0x1.fffffcp+9, "f2": 0x1.fffffep+9 }"#).is_none());
-
-        let f1 = f32::from_bits(0x447f_fffe);
-        let f2 = f32::from_bits(0x447f_ffff);
-        for doc in [
-            r#"{ "f1": 1023.9999, "f2": 1023.99994 }"#,
-            r#"{ "f1": 1.0239999e+3, "f2": 1.02399994e+3 }"#,
-        ] {
-            assert_eq!(object_float(doc, "f1"), f1, "{doc}");
-            assert_eq!(object_float(doc, "f2"), f2, "{doc}");
-        }
-        let doc = r#"{ "f1": 1, "f2": 1.0 }"#;
-        assert_eq!(object_float(doc, "f1"), 1.0);
-        assert_eq!(object_float(doc, "f2"), 1.0);
+fn json_extract_value(found: Option<&Json>) -> Value {
+    match found {
+        None => Value::Null,
+        Some(Json::Null) => Value::Null,
+        Some(Json::Int(i)) => Value::Int(*i),
+        Some(Json::Float(f)) => Value::Float(*f),
+        Some(Json::Bool(b)) => Value::Bool(*b),
+        Some(Json::Str(s)) => Value::Str(format!("\"{s}\"")),
+        Some(other) => Value::Str(other.compact()),
     }
 }
+
+fn json_extract_string_value(found: Option<&Json>) -> Value {
+    match found {
+        Some(Json::Int(i)) => Value::Str(i.to_string()),
+        Some(Json::Float(f)) => Value::Str(Json::Float(*f).compact()),
+        Some(Json::Str(s)) => Value::Str(s.clone()),
+        Some(Json::Bool(b)) => Value::Str(b.to_string()),
+        Some(other @ (Json::Arr(_) | Json::Obj(_))) => Value::Str(other.compact()),
+        _ => Value::Null,
+    }
+}
+
+fn json_extract_bool_value(found: Option<&Json>) -> Value {
+    match found {
+        Some(Json::Bool(b)) => Value::Bool(*b),
+        _ => Value::Null,
+    }
+}
+
+fn json_extract_isnull_value(found: Option<&Json>) -> Value {
+    match found {
+        None => Value::Null,
+        Some(Json::Null) => Value::Bool(true),
+        _ => Value::Bool(false),
+    }
+}
+
+#[cfg(test)]
+#[path = "json_tests_ut.rs"]
+mod tests;

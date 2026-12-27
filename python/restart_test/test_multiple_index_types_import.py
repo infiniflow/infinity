@@ -6,7 +6,6 @@ from threading import Thread
 
 import pytest
 from infinity.common import ConflictType, SparseVector
-from infinity.connection_pool import ConnectionPool
 from infinity_runner import (
     InfinityRunner,
     infinity_runner_decorator_factory,
@@ -15,6 +14,7 @@ from infinity_runner import (
 from restart_util import MultiIndexTypesGenerator
 
 from common import common_values
+from python.parallel_test.connection_pool import ConnectionPool
 
 
 class TestMultipleIndexTypesImport:

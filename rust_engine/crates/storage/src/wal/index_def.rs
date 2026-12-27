@@ -45,22 +45,7 @@ pub enum IndexType {
 }
 
 impl IndexType {
-    fn from_i32(v: i32) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Ivf,
-            1 => Self::Hnsw,
-            2 => Self::Bmp,
-            3 => Self::FullText,
-            4 => Self::Secondary,
-            5 => Self::SecondaryFunctional,
-            6 => Self::Emvb,
-            7 => Self::Plaid,
-            8 => Self::Smve,
-            9 => Self::Invalid,
-            10 => Self::DiskAnn,
-            _ => return Err(Error::Storage(format!("bad IndexType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i32, i32, "IndexType", 0 => Ivf, 1 => Hnsw, 2 => Bmp, 3 => FullText, 4 => Secondary, 5 => SecondaryFunctional, 6 => Emvb, 7 => Plaid, 8 => Smve, 9 => Invalid, 10 => DiskAnn);
 }
 
 /// `MetricType` (`storage/definition/index_base.cppm:32`, `int8_t`).
@@ -74,15 +59,7 @@ pub enum MetricType {
 }
 
 impl MetricType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Cosine,
-            1 => Self::InnerProduct,
-            2 => Self::L2,
-            3 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad MetricType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "MetricType", 0 => Cosine, 1 => InnerProduct, 2 => L2, 3 => Invalid);
 }
 
 /// `HnswEncodeType` (`storage/definition/index_hnsw.cppm:28`).
@@ -96,15 +73,7 @@ pub enum HnswEncodeType {
 }
 
 impl HnswEncodeType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Plain,
-            1 => Self::Lvq,
-            2 => Self::Rabitq,
-            3 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad HnswEncodeType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "HnswEncodeType", 0 => Plain, 1 => Lvq, 2 => Rabitq, 3 => Invalid);
 }
 
 /// `HnswBuildType` (`storage/definition/index_hnsw.cppm:39`).
@@ -117,14 +86,7 @@ pub enum HnswBuildType {
 }
 
 impl HnswBuildType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Plain,
-            1 => Self::Lsg,
-            2 => Self::Invalid,
-            _ => return Err(Error::Storage(format!("bad HnswBuildType {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "HnswBuildType", 0 => Plain, 1 => Lsg, 2 => Invalid);
 }
 
 /// `IndexIVFStorageOption::Type` (`storage/definition/index_ivf.cppm:39`, `i8`).
@@ -137,14 +99,7 @@ pub enum IvfStorageType {
 }
 
 impl IvfStorageType {
-    fn from_i8(v: i8) -> Result<Self> {
-        Ok(match v {
-            0 => Self::Plain,
-            1 => Self::ScalarQuantization,
-            2 => Self::ProductQuantization,
-            _ => return Err(Error::Storage(format!("bad IVF storage type {v}"))),
-        })
-    }
+    repr_enum_from!(from_i8, i8, "IVF storage type", 0 => Plain, 1 => ScalarQuantization, 2 => ProductQuantization);
 }
 
 /// The base every index shares (`IndexBase::WriteAdv`).
@@ -381,245 +336,148 @@ impl IndexDef {
 
     pub(crate) fn read_adv(r: &mut Reader<'_>) -> Result<Self> {
         let base = IndexBase::read_adv(r)?;
-        Ok(match base.index_type {
-            IndexType::Secondary => IndexDef::Secondary {
-                base,
-                cardinality: r.u8()?,
-                is_json: r.u8()? != 0,
-            },
-            IndexType::SecondaryFunctional => IndexDef::Secondary {
-                base,
-                cardinality: r.u8()?,
-                is_json: r.u8()? != 0,
-            },
-            IndexType::FullText => IndexDef::FullText {
-                base,
-                analyzer: r.string()?,
-                flag: r.u8()?,
-            },
-            IndexType::Bmp => IndexDef::Bmp {
-                base,
-                block_size: r.i64()? as u64,
-                compress_type: r.u8()? as i8,
-            },
-            IndexType::Hnsw => {
-                let metric_type = MetricType::from_i8(r.u8()? as i8)?;
-                let encode_type = HnswEncodeType::from_i8(r.i32()? as i8)?;
-                let build_type = HnswBuildType::from_i8(r.i32()? as i8)?;
-                let m = r.i64()? as u64;
-                let ef_construction = r.i64()? as u64;
-                let block_size = r.i64()? as u64;
-                // `IndexHnsw::ReadAdv` mirrors `WriteAdv`: a presence byte and,
-                // when set, the `LSGConfig` body. A frame that carries one used
-                // to fail here, which dropped the whole `CreateIndex` command
-                // on replay and left the index missing after recovery.
-                let lsg = if r.u8()? != 0 {
-                    Some(LsgConfig {
-                        sample_ratio: r.f32()?,
-                        ls_k: r.u64()? as usize,
-                        alpha: r.f32()?,
-                    })
-                } else {
-                    None
-                };
-                IndexDef::Hnsw {
-                    base,
-                    metric_type,
-                    encode_type,
-                    build_type,
-                    m,
-                    ef_construction,
-                    block_size,
-                    lsg,
-                }
-            }
-            IndexType::Emvb => IndexDef::Emvb {
-                base,
-                residual_pq_subspace_num: r.u32()?,
-                residual_pq_subspace_bits: r.u32()?,
-            },
-            IndexType::Plaid => IndexDef::Plaid {
-                base,
-                nbits: r.u32()?,
-                n_centroids: r.u32()?,
-                colbertsar_mode: r.u8()? != 0,
-            },
-            IndexType::Smve => IndexDef::Smve {
-                base,
-                width: r.u32()?,
-                topk: r.u32()?,
-            },
-            IndexType::Ivf => {
-                let metric_type = MetricType::from_i8(r.u8()? as i8)?;
-                let _padding = r.take(3)?;
-                let centroids_num_ratio = r.f32()?;
-                let min_points_per_centroid = r.u32()?;
-                let max_points_per_centroid = r.u32()?;
-                let storage_type = IvfStorageType::from_i8(r.u8()? as i8)?;
-                let plain_storage_data_type = EmbeddingDataType::from_discriminant(r.u8()? as i8);
-                let _padding = r.take(2)?;
-                let scalar_quantization_bits = r.u32()?;
-                let product_quantization_subspace_num = r.u32()?;
-                let product_quantization_subspace_bits = r.u32()?;
-                IndexDef::Ivf {
-                    base,
-                    metric_type,
-                    centroids_num_ratio,
-                    min_points_per_centroid,
-                    max_points_per_centroid,
-                    storage_type,
-                    plain_storage_data_type,
-                    scalar_quantization_bits,
-                    product_quantization_subspace_num,
-                    product_quantization_subspace_bits,
-                }
-            }
-            other => {
-                return Err(Error::Storage(format!(
-                    "index type {other:?} is not ported yet"
-                )))
-            }
-        })
+        if let Some(def) = read_primary_index_def(&base, r)? {
+            return Ok(def);
+        }
+        if let Some(def) = read_vector_index_def(&base, r)? {
+            return Ok(def);
+        }
+        Err(Error::Storage(format!(
+            "index type {:?} is not ported yet",
+            base.index_type
+        )))
     }
+}
+
+fn read_primary_index_def(base: &IndexBase, r: &mut Reader<'_>) -> Result<Option<IndexDef>> {
+    Ok(Some(match base.index_type {
+        IndexType::Secondary | IndexType::SecondaryFunctional => {
+            read_secondary_def(base.clone(), r)?
+        }
+        IndexType::FullText => read_fulltext_def(base.clone(), r)?,
+        IndexType::Bmp => read_bmp_def(base.clone(), r)?,
+        IndexType::Plaid => read_plaid_def(base.clone(), r)?,
+        _ => return Ok(None),
+    }))
+}
+
+fn read_vector_index_def(base: &IndexBase, r: &mut Reader<'_>) -> Result<Option<IndexDef>> {
+    Ok(Some(match base.index_type {
+        IndexType::Hnsw => read_hnsw_def(base.clone(), r)?,
+        IndexType::Emvb => read_emvb_def(base.clone(), r)?,
+        IndexType::Smve => read_smve_def(base.clone(), r)?,
+        IndexType::Ivf => read_ivf_def(base.clone(), r)?,
+        _ => return Ok(None),
+    }))
+}
+
+fn read_secondary_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Secondary {
+        base,
+        cardinality: r.u8()?,
+        is_json: r.u8()? != 0,
+    })
+}
+
+fn read_fulltext_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::FullText {
+        base,
+        analyzer: r.string()?,
+        flag: r.u8()?,
+    })
+}
+
+fn read_bmp_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Bmp {
+        base,
+        block_size: r.i64()? as u64,
+        compress_type: r.u8()? as i8,
+    })
+}
+
+fn read_hnsw_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let metric_type = MetricType::from_i8(r.u8()? as i8)?;
+    let encode_type = HnswEncodeType::from_i8(r.i32()? as i8)?;
+    let build_type = HnswBuildType::from_i8(r.i32()? as i8)?;
+    let m = r.i64()? as u64;
+    let ef_construction = r.i64()? as u64;
+    let block_size = r.i64()? as u64;
+    // `IndexHnsw::ReadAdv` mirrors `WriteAdv`: a presence byte and, when set,
+    // the `LSGConfig` body.
+    let lsg = if r.u8()? != 0 {
+        Some(LsgConfig {
+            sample_ratio: r.f32()?,
+            ls_k: r.u64()? as usize,
+            alpha: r.f32()?,
+        })
+    } else {
+        None
+    };
+    Ok(IndexDef::Hnsw {
+        base,
+        metric_type,
+        encode_type,
+        build_type,
+        m,
+        ef_construction,
+        block_size,
+        lsg,
+    })
+}
+
+fn read_u32_pair(r: &mut Reader<'_>) -> Result<(u32, u32)> {
+    Ok((r.u32()?, r.u32()?))
+}
+
+fn read_emvb_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let (residual_pq_subspace_num, residual_pq_subspace_bits) = read_u32_pair(r)?;
+    Ok(IndexDef::Emvb {
+        base,
+        residual_pq_subspace_num,
+        residual_pq_subspace_bits,
+    })
+}
+
+fn read_plaid_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    Ok(IndexDef::Plaid {
+        base,
+        nbits: r.u32()?,
+        n_centroids: r.u32()?,
+        colbertsar_mode: r.u8()? != 0,
+    })
+}
+
+fn read_smve_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let (width, topk) = read_u32_pair(r)?;
+    Ok(IndexDef::Smve { base, width, topk })
+}
+
+fn read_ivf_def(base: IndexBase, r: &mut Reader<'_>) -> Result<IndexDef> {
+    let metric_type = MetricType::from_i8(r.u8()? as i8)?;
+    let _padding = r.take(3)?;
+    let centroids_num_ratio = r.f32()?;
+    let min_points_per_centroid = r.u32()?;
+    let max_points_per_centroid = r.u32()?;
+    let storage_type = IvfStorageType::from_i8(r.u8()? as i8)?;
+    let plain_storage_data_type = EmbeddingDataType::from_discriminant(r.u8()? as i8);
+    let _padding = r.take(2)?;
+    let scalar_quantization_bits = r.u32()?;
+    let product_quantization_subspace_num = r.u32()?;
+    let product_quantization_subspace_bits = r.u32()?;
+    Ok(IndexDef::Ivf {
+        base,
+        metric_type,
+        centroids_num_ratio,
+        min_points_per_centroid,
+        max_points_per_centroid,
+        storage_type,
+        plain_storage_data_type,
+        scalar_quantization_bits,
+        product_quantization_subspace_num,
+        product_quantization_subspace_bits,
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn base(t: IndexType, name: &str, col: &str) -> IndexBase {
-        IndexBase {
-            index_type: t,
-            index_name: name.into(),
-            index_comment: String::new(),
-            file_name: format!("{name}_file"),
-            column_names: vec![col.into()],
-        }
-    }
-
-    fn roundtrip(def: IndexDef) {
-        let mut bytes = Vec::new();
-        def.write_adv(&mut bytes);
-        let mut r = Reader::new(&bytes);
-        assert_eq!(IndexDef::read_adv(&mut r).unwrap(), def);
-    }
-
-    #[test]
-    fn secondary_is_the_base() {
-        roundtrip(IndexDef::Secondary {
-            base: base(IndexType::Secondary, "sec", "title"),
-            cardinality: 0,
-            is_json: false,
-        });
-    }
-
-    #[test]
-    fn fulltext_roundtrips() {
-        roundtrip(IndexDef::FullText {
-            base: base(IndexType::FullText, "ft", "body"),
-            analyzer: "standard".into(),
-            flag: 1,
-        });
-    }
-
-    #[test]
-    fn bmp_roundtrips() {
-        roundtrip(IndexDef::Bmp {
-            base: base(IndexType::Bmp, "sp_idx", "sp"),
-            block_size: 16,
-            compress_type: 0,
-        });
-    }
-
-    #[test]
-    fn emvb_plaid_smve_roundtrip() {
-        roundtrip(IndexDef::Emvb {
-            base: base(IndexType::Emvb, "e", "c"),
-            residual_pq_subspace_num: 2,
-            residual_pq_subspace_bits: 8,
-        });
-        roundtrip(IndexDef::Plaid {
-            base: base(IndexType::Plaid, "p", "c"),
-            nbits: 8,
-            n_centroids: 4,
-            colbertsar_mode: true,
-        });
-        roundtrip(IndexDef::Smve {
-            base: base(IndexType::Smve, "s", "c"),
-            width: 2048,
-            topk: 8,
-        });
-    }
-
-    /// The IVF option is a 32-byte blob with five zero padding bytes; the tail
-    /// must be zeros, not whatever the struct happened to hold.
-    #[test]
-    fn ivf_option_is_the_reference_blob() {
-        let def = IndexDef::Ivf {
-            base: base(IndexType::Ivf, "ivf_idx", "vec"),
-            metric_type: MetricType::L2,
-            centroids_num_ratio: 1.0,
-            min_points_per_centroid: 32,
-            max_points_per_centroid: 256,
-            storage_type: IvfStorageType::Plain,
-            plain_storage_data_type: EmbeddingDataType::Float,
-            scalar_quantization_bits: 0,
-            product_quantization_subspace_num: 0,
-            product_quantization_subspace_bits: 0,
-        };
-        let mut bytes = Vec::new();
-        def.write_adv(&mut bytes);
-        let option = &bytes[bytes.len() - 32..];
-        assert_eq!(option.len(), 32);
-        assert_eq!(option[0], MetricType::L2 as i8 as u8);
-        assert_eq!(&option[1..4], &[0, 0, 0]);
-        assert_eq!(&option[16..18], &[0, 5]); // plain + float
-        assert_eq!(&option[18..20], &[0, 0]);
-        roundtrip(def);
-    }
-
-    #[test]
-    fn hnsw_roundtrips() {
-        roundtrip(IndexDef::Hnsw {
-            base: base(IndexType::Hnsw, "vec_idx", "vec"),
-            metric_type: MetricType::L2,
-            encode_type: HnswEncodeType::Plain,
-            build_type: HnswBuildType::Plain,
-            m: 16,
-            ef_construction: 20,
-            block_size: 16,
-            lsg: None,
-        });
-    }
-
-    /// `IndexHnsw::WriteAdv` appends the `LSGConfig` body after the presence
-    /// byte: `f32 sample_ratio`, `size_t ls_k`, `f32 alpha`. A frame carrying
-    /// it used to be rejected outright, which dropped the whole `CreateIndex`
-    /// command during replay.
-    #[test]
-    fn hnsw_lsg_body_roundtrips_and_has_the_reference_layout() {
-        let def = IndexDef::Hnsw {
-            base: base(IndexType::Hnsw, "vec_idx", "vec"),
-            metric_type: MetricType::L2,
-            encode_type: HnswEncodeType::Lvq,
-            build_type: HnswBuildType::Lsg,
-            m: 16,
-            ef_construction: 200,
-            block_size: 8192,
-            lsg: Some(LsgConfig {
-                sample_ratio: 0.25,
-                ls_k: 7,
-                alpha: 0.5,
-            }),
-        };
-        let mut bytes = Vec::new();
-        def.write_adv(&mut bytes);
-        // Presence byte + `f32 + u64 + f32` = 17 bytes of LSG payload.
-        let tail = &bytes[bytes.len() - 17..];
-        assert_eq!(tail[0], 1);
-        assert_eq!(f32::from_le_bytes(tail[1..5].try_into().unwrap()), 0.25);
-        assert_eq!(u64::from_le_bytes(tail[5..13].try_into().unwrap()), 7);
-        assert_eq!(f32::from_le_bytes(tail[13..17].try_into().unwrap()), 0.5);
-        roundtrip(def);
-    }
-}
+#[path = "index_def_tests_ut.rs"]
+mod tests;

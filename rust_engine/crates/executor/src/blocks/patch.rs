@@ -311,18 +311,25 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Where `table`'s persisted patch replay floor lives (next to its blocks).
-    fn patch_floor_path(&self, table: &str) -> Result<Option<PathBuf>> {
+    /// The table's directory under the blocks root, or `None` if the catalog
+    /// has no record for it.
+    pub(crate) fn table_blocks_dir(&self, table: &str) -> Result<Option<PathBuf>> {
         let qualified = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+        let Some(meta) = self.table_meta_lookup(&qualified)? else {
             return Ok(None);
         };
         let db_id = self.database_id_of(&qualified);
         Ok(Some(
             self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join("patch_floor"),
+                .join(format!("db_{db_id}/tbl_{}", meta.id)),
         ))
+    }
+
+    /// Where `table`'s persisted patch replay floor lives (next to its blocks).
+    fn patch_floor_path(&self, table: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .table_blocks_dir(table)?
+            .map(|dir| dir.join("patch_floor")))
     }
 
     /// Loads the persisted replay-floor cap for one table (recovery) and
@@ -414,16 +421,9 @@ impl Engine {
     /// is read-only for upgrade compatibility; new checkpoints write only
     /// per-block revision files beside the blocks they rewrite.
     fn legacy_row_revisions_path(&self, table: &str) -> Result<Option<PathBuf>> {
-        let qualified = self.qualified_table(table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
-            return Ok(None);
-        };
-        let db_id = self.database_id_of(&qualified);
-        Ok(Some(
-            self.blocks_root()
-                .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join(ROW_REVISIONS_FILE),
-        ))
+        Ok(self
+            .table_blocks_dir(table)?
+            .map(|dir| dir.join(ROW_REVISIONS_FILE)))
     }
 
     /// Parse the 16-byte `(row_id, revision)` records from a revision sidecar.
@@ -445,28 +445,37 @@ impl Engine {
         Ok(rows)
     }
 
+    fn read_revision_sidecar(path: &std::path::Path) -> Result<Option<Vec<(u64, u64)>>> {
+        match storage::chunk_store::chunk_store().read(path) {
+            Ok(bytes) => Self::parse_row_revisions(&bytes, path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Storage(format!(
+                "row revisions {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn merge_row_revisions(out: &mut HashMap<u64, u64>, rows: Vec<(u64, u64)>) {
+        for (row, ts) in rows {
+            let slot = out.entry(row).or_insert(0);
+            if ts > *slot {
+                *slot = ts;
+            }
+        }
+    }
+
     /// Loads a block's revision file into `out`, taking the max per row.
     pub(crate) fn load_block_row_revisions(
         &self,
         path: &std::path::Path,
         out: &mut HashMap<u64, u64>,
     ) -> Result<()> {
-        match storage::chunk_store::chunk_store().read(path) {
-            Ok(bytes) => {
-                for (row, ts) in Self::parse_row_revisions(&bytes, path)? {
-                    let slot = out.entry(row).or_insert(0);
-                    if ts > *slot {
-                        *slot = ts;
-                    }
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Storage(format!(
-                "row revisions {}: {e}",
-                path.display()
-            ))),
-        }
+        let Some(rows) = Self::read_revision_sidecar(path)? else {
+            return Ok(());
+        };
+        Self::merge_row_revisions(out, rows);
+        Ok(())
     }
 
     /// Merges a legacy table-level revision sidecar into the table's current
@@ -475,26 +484,14 @@ impl Engine {
         let Some(path) = self.legacy_row_revisions_path(table)? else {
             return Ok(());
         };
-        match storage::chunk_store::chunk_store().read(&path) {
-            Ok(bytes) => {
-                let rows = Self::parse_row_revisions(&bytes, &path)?;
-                let key = self.table_key(table);
-                let mut all = self.inner.patch_row_revisions.lock().unwrap();
-                let map = all.entry(key).or_default();
-                for (row, ts) in rows {
-                    let slot = map.entry(row).or_insert(0);
-                    if ts > *slot {
-                        *slot = ts;
-                    }
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::Storage(format!(
-                "row revisions {}: {e}",
-                path.display()
-            ))),
-        }
+        let Some(rows) = Self::read_revision_sidecar(&path)? else {
+            return Ok(());
+        };
+        let key = self.table_key(table);
+        let mut all = self.inner.patch_row_revisions.lock().unwrap();
+        let map = all.entry(key).or_default();
+        Self::merge_row_revisions(map, rows);
+        Ok(())
     }
 
     /// Replaces one table's in-memory revision map during startup loading.
@@ -876,107 +873,5 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn visibility_follows_commit_ts() {
-        let mut j = PatchJournal::new();
-        j.put(7, 100, Value::Int(1), 10);
-        j.put(7, 100, Value::Int(2), 20);
-        assert_eq!(j.get(7, 100, 5), None);
-        assert_eq!(j.get(7, 100, 10), Some(&Value::Int(1)));
-        assert_eq!(j.get(7, 100, 19), Some(&Value::Int(1)));
-        assert_eq!(j.get(7, 100, 20), Some(&Value::Int(2)));
-        // Another column of the same row is independent.
-        assert_eq!(j.get(7, 101, 20), None);
-        // Another row is independent.
-        assert_eq!(j.get(8, 100, 20), None);
-    }
-
-    #[test]
-    fn a_later_update_of_the_same_cell_keeps_the_earlier_version() {
-        let mut j = PatchJournal::new();
-        j.put(3, 9, Value::Int(1), 10);
-        j.put(3, 9, Value::Int(2), 20);
-        // A reader between the two commits sees the first update, and one at
-        // the second commit's ts sees the second.
-        assert_eq!(j.get(3, 9, 15), Some(&Value::Int(1)));
-        assert_eq!(j.get(3, 9, 20), Some(&Value::Int(2)));
-        // A re-applied frame (same ts) replaces rather than duplicates.
-        j.put(3, 9, Value::Int(2), 20);
-        assert_eq!(j.row_cells(3).unwrap().len(), 2);
-        assert_eq!(j.max_ts(), 20);
-
-        // 100 updates keep 100 versions until a fold collapses them to one.
-        let mut j = PatchJournal::new();
-        for k in 1..=100u64 {
-            j.put(3, 9, Value::Int(k as i64), k * 2);
-        }
-        assert_eq!(j.row_cells(3).unwrap().len(), 100);
-        assert_eq!(j.max_ts(), 200);
-        assert_eq!(j.get(3, 9, u64::MAX), Some(&Value::Int(100)));
-        assert_eq!(j.fold_rows(&[3], 198), 99);
-        assert_eq!(j.row_cells(3).unwrap().len(), 1);
-        assert_eq!(j.get(3, 9, 198), None);
-        assert_eq!(j.get(3, 9, u64::MAX), Some(&Value::Int(100)));
-    }
-
-    #[test]
-    fn fold_keeps_cells_newer_than_the_watermark() {
-        let mut j = PatchJournal::new();
-        j.put(1, 5, Value::Int(10), 4);
-        j.put(2, 5, Value::Int(20), 8);
-        let mut folded = Vec::new();
-        j.for_each_folded(5, |row, ts| folded.push((row, ts)));
-        assert_eq!(folded, vec![(1, 4)]);
-        assert_eq!(j.fold_rows(&[1, 2], 5), 1);
-        assert_eq!(j.get(1, 5, u64::MAX), None);
-        assert_eq!(j.get(2, 5, u64::MAX), Some(&Value::Int(20)));
-        assert!(j.has_column(5));
-        assert_eq!(j.fold_rows(&[2], 5), 0);
-        assert_eq!(j.fold_rows(&[2], 8), 1);
-        assert!(j.is_empty());
-        assert!(!j.has_column(5));
-    }
-
-    #[test]
-    fn bytes_follow_puts_replacements_and_folds() {
-        let mut j = PatchJournal::new();
-        assert_eq!(j.bytes(), 0);
-        let one = cell_bytes(&Value::Int(1));
-        j.put(1, 5, Value::Int(1), 10);
-        assert_eq!(j.bytes(), one);
-        // A same-ts replacement swaps the charge, not adds it.
-        j.put(1, 5, Value::Str("abcdef".into()), 10);
-        let long = cell_bytes(&Value::Str("abcdef".into()));
-        assert_eq!(j.bytes(), long);
-        j.put(1, 5, Value::Str("ab".into()), 10);
-        let short = cell_bytes(&Value::Str("ab".into()));
-        assert_eq!(j.bytes(), short);
-        assert!(long > short && short > 0);
-        // A new version adds; folding it frees exactly its charge.
-        j.put(2, 5, Value::Int(3), 20);
-        assert_eq!(j.bytes(), short + one);
-        assert_eq!(j.fold_rows(&[2], 20), 1);
-        assert_eq!(j.bytes(), short);
-        assert_eq!(j.prune_rows(|row| row == 99), 1);
-        assert_eq!(j.bytes(), 0);
-        assert_eq!(j.bytes(), 0);
-        j.put(4, 5, Value::Int(1), 30);
-        assert!(j.bytes() > 0);
-        j.clear();
-        assert_eq!(j.bytes(), 0);
-    }
-
-    #[test]
-    fn prune_drops_retired_segments() {
-        let mut j = PatchJournal::new();
-        j.put((1u64 << 32) | 3, 1, Value::Int(1), 6);
-        j.put((2u64 << 32) | 4, 1, Value::Int(2), 8);
-        assert_eq!(j.prune_rows(|row| row >> 32 == 2), 1);
-        assert_eq!(j.get((1u64 << 32) | 3, 1, u64::MAX), None);
-        assert_eq!(j.get((2u64 << 32) | 4, 1, u64::MAX), Some(&Value::Int(2)));
-        assert_eq!(j.max_ts(), 8);
-    }
-}
+#[path = "patch_tests_ut.rs"]
+mod tests;

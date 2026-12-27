@@ -1,11 +1,11 @@
 import infinity
 import pytest
 from infinity.errors import ErrorCode
-from infinity.infinity_http import infinity_http
 from infinity.remote_thrift.table import traverse_conditions
 from sqlglot import condition
 
 from common import common_values
+from python.benchmark.clients.infinity_http import infinity_http
 
 
 @pytest.mark.usefixtures("http")

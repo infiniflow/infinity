@@ -172,67 +172,107 @@ impl Engine {
         let system = super::locator::references_system_columns(statement);
         match statement {
             ast::Statement::Query(query) => {
-                let ast::SetExpr::Select(select) = query.body.as_ref() else {
-                    return Err(Error::NotSupport(
-                        "PostgreSQL set operation description".into(),
-                    ));
-                };
-                if query.with.is_some() || select.into.is_some() {
-                    return Err(Error::NotSupport(
-                        "PostgreSQL WITH or SELECT INTO description".into(),
-                    ));
-                }
-                match select.from.as_slice() {
-                    [] => Ok(Vec::new()),
-                    [input] => {
-                        let (name, alias) = table_factor(&input.relation)?;
-                        let first = self
-                            .postgres_table(&database, name, alias, connection, system)
-                            .await?;
-                        let mut relations = vec![first];
-                        for join in &input.joins {
-                            let (_, left_outer) = join_on(join)?;
-                            let (name, alias) = table_factor(&join.relation)?;
-                            let mut relation = self
-                                .postgres_table(&database, name, alias, connection, system)
-                                .await?;
-                            if left_outer {
-                                for column in &mut relation.columns {
-                                    column.nullable = true;
-                                }
-                            }
-                            if relations
-                                .iter()
-                                .any(|existing| existing.name == relation.name)
-                            {
-                                return Err(Error::Invalid(format!(
-                                    "duplicate relation name {}",
-                                    relation.name.join(".")
-                                )));
-                            }
-                            relations.push(relation);
-                        }
-                        if relations.len() > 1
-                            && relations
-                                .iter()
-                                .any(|relation| CatalogRelation::from_binding(relation).is_none())
-                        {
-                            return Err(Error::NotSupport(
-                                "PostgreSQL joins involving native tables".into(),
-                            ));
-                        }
-                        Ok(relations)
-                    }
-                    _ => Err(Error::NotSupport("PostgreSQL join description".into())),
-                }
+                self.postgres_query_relations(query, &database, connection, system)
+                    .await
             }
-            _ => match super::write::write_target(statement)? {
-                Some((name, alias)) => Ok(vec![
-                    self.postgres_table(&database, name, alias, connection, system)
-                        .await?,
-                ]),
-                None => Ok(Vec::new()),
-            },
+            _ => {
+                self.postgres_write_relations(statement, &database, connection, system)
+                    .await
+            }
+        }
+    }
+
+    async fn postgres_query_relations(
+        self: &Arc<Self>,
+        query: &ast::Query,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Vec<Relation>> {
+        let ast::SetExpr::Select(select) = query.body.as_ref() else {
+            return Err(Error::NotSupport(
+                "PostgreSQL set operation description".into(),
+            ));
+        };
+        if query.with.is_some() || select.into.is_some() {
+            return Err(Error::NotSupport(
+                "PostgreSQL WITH or SELECT INTO description".into(),
+            ));
+        }
+        match select.from.as_slice() {
+            [] => Ok(Vec::new()),
+            [input] => {
+                self.postgres_from_relations(input, database, connection, system)
+                    .await
+            }
+            _ => Err(Error::NotSupport("PostgreSQL join description".into())),
+        }
+    }
+
+    async fn postgres_from_relations(
+        self: &Arc<Self>,
+        input: &ast::TableWithJoins,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Vec<Relation>> {
+        let (name, alias) = table_factor(&input.relation)?;
+        let first = self
+            .postgres_table(database, name, alias, connection, system)
+            .await?;
+        let mut relations = vec![first];
+        for join in &input.joins {
+            let relation = self
+                .postgres_join_relation(join, database, connection, system)
+                .await?;
+            ensure_unique_relation(&relations, &relation)?;
+            relations.push(relation);
+        }
+        if relations.len() > 1
+            && relations
+                .iter()
+                .any(|relation| CatalogRelation::from_binding(relation).is_none())
+        {
+            return Err(Error::NotSupport(
+                "PostgreSQL joins involving native tables".into(),
+            ));
+        }
+        Ok(relations)
+    }
+
+    async fn postgres_join_relation(
+        self: &Arc<Self>,
+        join: &ast::Join,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Relation> {
+        let (_, left_outer) = join_on(join)?;
+        let (name, alias) = table_factor(&join.relation)?;
+        let mut relation = self
+            .postgres_table(database, name, alias, connection, system)
+            .await?;
+        if left_outer {
+            for column in &mut relation.columns {
+                column.nullable = true;
+            }
+        }
+        Ok(relation)
+    }
+
+    async fn postgres_write_relations(
+        self: &Arc<Self>,
+        statement: &ast::Statement,
+        database: &str,
+        connection: Option<&ConnectionInfo>,
+        system: bool,
+    ) -> Result<Vec<Relation>> {
+        match super::write::write_target(statement)? {
+            Some((name, alias)) => Ok(vec![
+                self.postgres_table(database, name, alias, connection, system)
+                    .await?,
+            ]),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -420,6 +460,52 @@ pub(super) fn describe_statement(
     .map(Some)
 }
 
+fn ensure_unique_relation(relations: &[Relation], relation: &Relation) -> Result<()> {
+    if relations
+        .iter()
+        .any(|existing| existing.name == relation.name)
+    {
+        return Err(Error::Invalid(format!(
+            "duplicate relation name {}",
+            relation.name.join(".")
+        )));
+    }
+    Ok(())
+}
+
+fn native_pg_type(logical_type: LogicalType) -> Option<Type> {
+    use LogicalType as Native;
+    const TABLE: &[(Native, Type)] = &[
+        (Native::Boolean, Type::Bool),
+        (Native::TinyInt, Type::Int2),
+        (Native::SmallInt, Type::Int2),
+        (Native::Integer, Type::Int4),
+        (Native::BigInt, Type::Int8),
+        (Native::HugeInt, Type::Numeric),
+        (Native::Decimal, Type::Numeric),
+        (Native::Float, Type::Float4),
+        (Native::Float16, Type::Float4),
+        (Native::BFloat16, Type::Float4),
+        (Native::Double, Type::Float8),
+        (Native::Varchar, Type::Varchar),
+        (Native::Date, Type::Date),
+        (Native::Time, Type::Time),
+        (Native::DateTime, Type::Timestamp),
+        (Native::Timestamp, Type::Timestamp),
+        (Native::Array, Type::Text),
+        (Native::Embedding, Type::Text),
+        (Native::Tensor, Type::Text),
+        (Native::TensorArray, Type::Text),
+        (Native::MultiVector, Type::Text),
+        (Native::Sparse, Type::Text),
+        (Native::Json, Type::Text),
+        (Native::Mixed, Type::Text),
+    ];
+    TABLE
+        .iter()
+        .find_map(|(candidate, ty)| (*candidate == logical_type).then_some(*ty))
+}
+
 pub(super) fn describe_declared_column(
     name: String,
     declaration: &str,
@@ -427,33 +513,8 @@ pub(super) fn describe_declared_column(
 ) -> Result<ResultColumn> {
     let data_type = crate::wal_bridge::data_type_of_text(declaration)
         .ok_or_else(|| Error::NotSupport(format!("PostgreSQL representation of {declaration}")))?;
-    use LogicalType as Native;
-    let pg_type = match data_type.logical_type {
-        Native::Boolean => Type::Bool,
-        Native::TinyInt | Native::SmallInt => Type::Int2,
-        Native::Integer => Type::Int4,
-        Native::BigInt => Type::Int8,
-        Native::HugeInt | Native::Decimal => Type::Numeric,
-        Native::Float | Native::Float16 | Native::BFloat16 => Type::Float4,
-        Native::Double => Type::Float8,
-        Native::Varchar => Type::Varchar,
-        Native::Date => Type::Date,
-        Native::Time => Type::Time,
-        Native::DateTime | Native::Timestamp => Type::Timestamp,
-        Native::Array
-        | Native::Embedding
-        | Native::Tensor
-        | Native::TensorArray
-        | Native::MultiVector
-        | Native::Sparse
-        | Native::Json
-        | Native::Mixed => Type::Text,
-        _ => {
-            return Err(Error::NotSupport(format!(
-                "PostgreSQL representation of {declaration}"
-            )))
-        }
-    };
+    let pg_type = native_pg_type(data_type.logical_type)
+        .ok_or_else(|| Error::NotSupport(format!("PostgreSQL representation of {declaration}")))?;
     let mut column = ResultColumn::expression(name, pg_type, nullable);
     // The native catalog persists variable-length strings as unconstrained
     // VARCHAR, even when native DDL supplies a length.
@@ -468,262 +529,5 @@ pub(super) fn describe_declared_column(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn descriptions_use_declared_types_for_empty_and_null_results() {
-        let scratch =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let directory = tempfile::Builder::new()
-            .prefix("describe-")
-            .tempdir_in(scratch)
-            .unwrap();
-        let engine = Arc::new(
-            Engine::open_async(directory.path(), Default::default())
-                .await
-                .unwrap(),
-        );
-        engine.execute("CREATE TABLE empty (id SMALLINT NOT NULL, amount FLOAT, recorded DATE, description VARCHAR(20));").await.unwrap();
-        let session = engine.open_session("default_db");
-        let statement = parser::postgres::parse("SELECT id AS \"Identifier\", amount, recorded, description, description::varchar(20) AS limited, NULL::bigint AS n, 1 + 2 AS total FROM public.empty").unwrap().pop().unwrap();
-        let columns = engine
-            .describe_postgres(session, &statement, &[])
-            .await
-            .unwrap()
-            .unwrap();
-        let actual: Vec<_> = columns
-            .iter()
-            .map(|c| {
-                (
-                    c.name.as_str(),
-                    c.data_type.oid(),
-                    c.type_modifier,
-                    c.nullable,
-                )
-            })
-            .collect();
-        assert_eq!(
-            actual,
-            [
-                ("Identifier", 21, -1, false),
-                ("amount", 700, -1, true),
-                ("recorded", 1082, -1, true),
-                ("description", 1043, -1, true),
-                ("limited", 1043, 24, true),
-                ("n", 20, -1, true),
-                ("total", 23, -1, false),
-            ]
-        );
-        let update = parser::postgres::parse("INSERT INTO empty (id) VALUES (1)")
-            .unwrap()
-            .pop()
-            .unwrap();
-        assert_eq!(
-            engine
-                .describe_postgres(session, &update, &[])
-                .await
-                .unwrap(),
-            None
-        );
-        let result = engine.execute("SELECT id FROM empty").await.unwrap();
-        let [crate::QueryResult::Rows { rows, .. }] = result.as_slice() else {
-            panic!("expected rows");
-        };
-        assert!(rows.is_empty(), "describing an INSERT must not execute it");
-        engine
-            .execute("INSERT INTO empty (id) VALUES (3)")
-            .await
-            .unwrap();
-        let populated = engine
-            .describe_postgres(session, &statement, &[])
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            populated, columns,
-            "NULL values have no effect on the declared schema"
-        );
-
-        let read = engine
-            .prepare_postgres(
-                session,
-                "SELECT $1::bigint AS n FROM empty WHERE id = $2".to_owned(),
-                &[],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(read.parameters, [Type::Int8, Type::Int2]);
-        assert_eq!(read.columns.unwrap()[0].name, "n");
-
-        let inferred = engine
-            .prepare_postgres(
-                session,
-                "SELECT $1 = $2 WHERE ($3)".to_owned(),
-                &[23, 0, 0],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(inferred.parameters, [Type::Int4, Type::Int4, Type::Bool]);
-        let privilege = engine
-            .prepare_postgres(
-                session,
-                "SELECT has_schema_privilege($1, 'USAGE')".to_owned(),
-                &[],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(privilege.parameters, [Type::Text]);
-        let granted = engine
-            .execute_postgres(
-                session,
-                &privilege,
-                &[expression::Value::Str("public".into())],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(granted.rows_text(), [["true"]]);
-        let invalid = engine
-            .prepare_postgres(session, "SELECT $1 IS NULL".to_owned(), &[], None)
-            .await
-            .unwrap_err();
-        assert!(matches!(invalid, Error::SqlState { code: "42P18", .. }));
-        let invalid = engine
-            .prepare_postgres(session, "SELECT COALESCE(1, 'bad')".to_owned(), &[], None)
-            .await
-            .unwrap_err();
-        assert!(matches!(invalid, Error::SqlState { code: "22P02", .. }));
-        let scalar = engine
-            .prepare_postgres(session, "SELECT (SELECT 1) AS value".to_owned(), &[], None)
-            .await
-            .unwrap();
-        let columns = scalar.columns.as_deref().unwrap();
-        assert_eq!(columns[0].data_type, Type::Int4);
-        assert!(columns[0].nullable);
-        let rows = engine
-            .execute_postgres(session, &scalar, &[], None)
-            .await
-            .unwrap();
-        assert_eq!(rows.rows_text(), [["1"]]);
-        let peer = engine
-            .prepare_postgres(session, "SELECT $1 = (SELECT 1)".to_owned(), &[], None)
-            .await
-            .unwrap();
-        assert_eq!(peer.parameters, [Type::Int4]);
-        let unsupported = engine
-            .prepare_postgres(
-                session,
-                "SELECT (SELECT 1) FROM empty".to_owned(),
-                &[],
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(unsupported, Error::NotSupport(_)));
-        let typed = engine
-            .prepare_postgres(session, "SELECT 1.0 = '1'::text".to_owned(), &[], None)
-            .await
-            .unwrap_err();
-        assert!(matches!(typed, Error::SqlState { code: "42883", .. }));
-        let comparisons = engine.prepare_postgres(session, "SELECT (1e39::numeric + 0::float4) = 1e39::float8, 1.0 IN ('1'), CASE 1.0 WHEN '1' THEN 1 ELSE 0 END".to_owned(), &[], None).await.unwrap();
-        let result = engine
-            .execute_postgres(session, &comparisons, &[], None)
-            .await
-            .unwrap();
-        assert_eq!(result.rows_text(), [["true", "true", "1"]]);
-        let underflow = engine
-            .prepare_postgres(
-                session,
-                "SELECT 1e-1000::numeric = 0::float8".to_owned(),
-                &[],
-                None,
-            )
-            .await
-            .unwrap();
-        let error = engine
-            .execute_postgres(session, &underflow, &[], None)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "22003");
-        for sql in [
-            "SELECT 1.0 IN ('1', 'bad')",
-            "SELECT CASE 1.0 WHEN '1' THEN 1 WHEN 'bad' THEN 0 END",
-        ] {
-            let error = engine
-                .prepare_postgres(session, sql.to_owned(), &[], None)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, Error::SqlState { code: "22P02", .. }));
-        }
-        let case = engine
-            .prepare_postgres(
-                session,
-                "SELECT CASE '1' WHEN 1.0 THEN 1 ELSE 0 END".to_owned(),
-                &[],
-                None,
-            )
-            .await;
-        let error = match case {
-            Ok(case) => engine
-                .execute_postgres(session, &case, &[], None)
-                .await
-                .unwrap_err(),
-            Err(error) => error.into(),
-        };
-        assert_eq!(error.code, "42883");
-        let cast = engine
-            .prepare_postgres(
-                session,
-                "SELECT 1.0000000596046448::float4".to_owned(),
-                &[],
-                None,
-            )
-            .await
-            .unwrap();
-        let crate::QueryResult::Rows { rows, .. } = engine
-            .execute_postgres(session, &cast, &[], None)
-            .await
-            .unwrap()
-        else {
-            panic!("expected Float4 row");
-        };
-        assert!(
-            matches!(rows.data[0].value_at(0), expression::Value::Float(value) if (value as f32).to_bits() == 0x3f80_0001)
-        );
-
-        let write = engine
-            .prepare_postgres(
-                session,
-                "INSERT INTO empty (id, description) VALUES ($1, $2)".to_owned(),
-                &[],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(write.parameters, [Type::Int2, Type::Varchar]);
-        assert_eq!(write.columns, None);
-        let values = super::super::decode_parameters(
-            &write.parameters,
-            &[],
-            &[Some(b"4"), Some(b"a'; SELECT 1; --")],
-        )
-        .unwrap();
-        assert_eq!(
-            values,
-            [
-                expression::Value::Int(4),
-                expression::Value::Str("a'; SELECT 1; --".to_owned())
-            ]
-        );
-        assert!(engine
-            .prepare_postgres(session, "SELECT 1; SELECT 2".to_owned(), &[], None)
-            .await
-            .is_err());
-        engine.close_session(session);
-    }
-}
+#[path = "describe_tests_ut.rs"]
+mod tests;

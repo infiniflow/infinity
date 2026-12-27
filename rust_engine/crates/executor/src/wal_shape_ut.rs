@@ -266,15 +266,13 @@ async fn an_indexed_import_logs_its_published_chunks_after_the_import() {
                 .any(|cmd| matches!(cmd, WalCmd::Import { .. }))
         })
         .unwrap();
-    assert!(matches!(
-        entries[import].cmds.as_slice(),
-        [WalCmd::Import { .. }]
-    ));
-    let cmds = &entries[import + 1].cmds;
-    assert_eq!(cmds.len(), 2);
+    let cmds = &entries[import].cmds;
+    assert!(matches!(cmds.first(), Some(WalCmd::Import { .. })));
+    assert_eq!(cmds.len(), 3);
     let key = e.table_catalog_key("default_db.t").unwrap();
     let dumps: Vec<_> = cmds
         .iter()
+        .skip(1)
         .filter_map(|c| match c {
             WalCmd::DumpIndex {
                 index_name,

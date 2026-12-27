@@ -54,7 +54,7 @@ DATASETS = {
 SCRATCH = os.path.join(REPO_ROOT, ".scratch")
 
 
-def read_fvecs(path, limit=None):
+def read_vecs(path, fmt, limit=None):
     out = []
     with open(path, "rb") as f:
         while True:
@@ -65,27 +65,18 @@ def read_fvecs(path, limit=None):
             body = f.read(4 * dim)
             if len(body) < 4 * dim:
                 break
-            out.append(struct.unpack(f"<{dim}f", body))
+            out.append(struct.unpack(f"<{dim}{fmt}", body))
             if limit and len(out) >= limit:
                 break
     return out
+
+
+def read_fvecs(path, limit=None):
+    return read_vecs(path, "f", limit)
 
 
 def read_ivecs(path, limit=None):
-    out = []
-    with open(path, "rb") as f:
-        while True:
-            head = f.read(4)
-            if len(head) < 4:
-                break
-            dim = struct.unpack("<i", head)[0]
-            body = f.read(4 * dim)
-            if len(body) < 4 * dim:
-                break
-            out.append(struct.unpack(f"<{dim}i", body))
-            if limit and len(out) >= limit:
-                break
-    return out
+    return read_vecs(path, "i", limit)
 
 
 def subset_fvecs(src, dst, rows, dims):
@@ -177,6 +168,163 @@ def knn_sql(table, vec, topk, ef, use_index):
     return stmt + ";"
 
 
+def _dataset_paths(args):
+    spec = DATASETS[args.dataset]
+    dims = spec["dim"]
+    table = spec["table"]
+    prefix = spec["prefix"]
+    data_dir = args.data_dir or spec["dir"]
+    base_path = os.path.join(data_dir, f"{prefix}_base.fvecs")
+    query_path = os.path.join(data_dir, f"{prefix}_query.fvecs")
+    truth_path = os.path.join(data_dir, f"{prefix}_groundtruth.ivecs")
+    for path in (base_path, query_path, truth_path):
+        if not os.path.exists(path):
+            raise SystemExit(
+                f"missing {os.path.basename(path)}: {path} "
+                f"(set {args.dataset.upper()}_DIR or --data-dir)"
+            )
+    return dims, table, prefix, base_path, query_path, truth_path
+
+
+def _vec_literal(vec):
+    return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
+
+
+def _parse_doc_ids(text):
+    ids = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ids.add(int(line))
+        except ValueError:
+            pass
+    return ids
+
+
+def _build_index(port, table, args):
+    if args.no_index:
+        return 0.0
+    params = f"M = 16, ef_construction = 200, metric = l2, encode = {args.encode}"
+    if args.build_type == "lsg":
+        params += ", build_type = 'lsg'"
+    t0 = time.time()
+    r = sql(
+        port,
+        f"CREATE INDEX hnsw_index ON {table} (col1) USING Hnsw WITH ({params});",
+        timeout=7200,
+    )
+    if r.returncode != 0:
+        raise SystemExit(f"create index: {r.stderr[-2000:]}")
+    return round(time.time() - t0, 3)
+
+
+def _run_batch_queries(port, table, queries, truth, args, use_index, latencies):
+    import re as _re
+
+    # One session for every timed query: the per-query form pays psql's
+    # startup and a fresh connection each time, which is client cost, not
+    # engine cost. `\timing on` reports each statement's server-side
+    # elapsed time, which is the number a long-lived client sees.
+    vecs = [_vec_literal(q) for q in queries]
+    stmts = [knn_sql(table, vec, 100, args.ef, use_index) for vec in vecs] * args.times
+    r = sql_batch(port, stmts, timeout=args.queries * 60 + 60)
+    if r.returncode != 0:
+        raise SystemExit(f"batch query: {r.stderr[-2000:]}")
+    # psql prints the rows of a statement, then `Time: x ms`. Split the
+    # output on those markers to attribute rows to statements.
+    chunks = _re.split(r"^Time: ([0-9.]+) ms$", r.stdout, flags=_re.MULTILINE)
+    # chunks = [rows0, t0, rows1, t1, ...]; the last element is the
+    # trailing text after the final marker.
+    times = [float(x) for x in chunks[1::2]]
+    bodies = chunks[0::2]
+    latencies.extend(t / 1000.0 for t in times)
+    hits = 0
+    total = 0
+    for i in range(min(len(truth) * args.times, len(bodies))):
+        got = _parse_doc_ids(bodies[i])
+        qi = i % len(truth)
+        total += len(truth[qi])
+        hits += len(got & set(truth[qi]))
+    return hits, total
+
+
+def _run_serial_queries(port, table, queries, truth, args, use_index, latencies):
+    hits = 0
+    total = 0
+    for _ in range(args.times):
+        for qi, q in enumerate(queries):
+            vec = _vec_literal(q)
+            t0 = time.time()
+            r = sql(port, knn_sql(table, vec, 100, args.ef, use_index))
+            latencies.append(time.time() - t0)
+            if r.returncode != 0:
+                raise SystemExit(f"query: {r.stderr[-1000:]}")
+            got = _parse_doc_ids(r.stdout)
+            total += len(truth[qi])
+            hits += len(got & set(truth[qi]))
+    return hits, total
+
+
+def _start_engine(args, root, port, log):
+    bc._write_config(args.engine, root, port)
+    binary = (
+        bc.CPP_BIN
+        if args.engine == "cpp"
+        else "rust_engine/scripts/infinity_rust_shim.sh"
+    )
+    child_env = dict(os.environ, INFINITY_DATA=root)
+    if args.workers:
+        child_env["INFINITY_HNSW_BUILD_WORKERS"] = str(args.workers)
+    return subprocess.Popen(
+        [binary, f"--config={root}/engine.toml"],
+        stdout=open(log, "w"),
+        stderr=subprocess.STDOUT,
+        env=child_env,
+        start_new_session=True,
+    )
+
+
+def _prepare_base(args, base_path, dims, prefix):
+    if not args.rows:
+        return base_path
+    return subset_fvecs(
+        base_path,
+        os.path.join(SCRATCH, f"{prefix}_base_{args.rows}.fvecs"),
+        args.rows,
+        dims,
+    )
+
+
+def _result_spec(args):
+    return {
+        "engine": args.engine,
+        "dataset": args.dataset,
+        "index": "none" if args.no_index else "hnsw",
+        "build_type": None if args.no_index else args.build_type,
+        "workers": args.workers or None,
+        "encode": None if args.no_index else args.encode,
+        "rows": args.rows or 1_000_000,
+        "ef": args.ef,
+        "queries": args.queries,
+        "times": args.times,
+        "batch": args.batch,
+    }
+
+
+def _summarize_result(result, latencies, hits, total):
+    latencies.sort()
+    result["qps"] = round(len(latencies) / sum(latencies), 2) if latencies else 0
+    result["lat_p50_ms"] = (
+        round(latencies[len(latencies) // 2] * 1000, 3) if latencies else 0
+    )
+    result["lat_p95_ms"] = (
+        round(latencies[int(len(latencies) * 0.95)] * 1000, 3) if latencies else 0
+    )
+    result["recall_at_100"] = round(hits / total, 4) if total else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("engine", choices=["cpp", "rust"])
@@ -212,65 +360,16 @@ def main():
     )
     args = ap.parse_args()
 
-    spec = DATASETS[args.dataset]
-    dims = spec["dim"]
-    table = spec["table"]
-    prefix = spec["prefix"]
-    data_dir = args.data_dir or spec["dir"]
-    base_path = os.path.join(data_dir, f"{prefix}_base.fvecs")
-    query_path = os.path.join(data_dir, f"{prefix}_query.fvecs")
-    truth_path = os.path.join(data_dir, f"{prefix}_groundtruth.ivecs")
-    for path in (base_path, query_path, truth_path):
-        if not os.path.exists(path):
-            raise SystemExit(
-                f"missing {os.path.basename(path)}: {path} "
-                f"(set {args.dataset.upper()}_DIR or --data-dir)"
-            )
+    dims, table, prefix, base_path, query_path, truth_path = _dataset_paths(args)
 
     port = args.port or (5432 if args.engine == "cpp" else 23817)
     root = os.path.join(SCRATCH, f"perf-{args.engine}")
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
-    bc._write_config(args.engine, root, port)
-    binary = (
-        bc.CPP_BIN
-        if args.engine == "cpp"
-        else "rust_engine/scripts/infinity_rust_shim.sh"
-    )
     log = os.path.join(root, "engine.log")
-    child_env = dict(os.environ, INFINITY_DATA=root)
-    if args.workers:
-        child_env["INFINITY_HNSW_BUILD_WORKERS"] = str(args.workers)
-    proc = subprocess.Popen(
-        [binary, f"--config={root}/engine.toml"],
-        stdout=open(log, "w"),
-        stderr=subprocess.STDOUT,
-        env=child_env,
-        start_new_session=True,
-    )
-
-    base = base_path
-    if args.rows:
-        base = subset_fvecs(
-            base_path,
-            os.path.join(SCRATCH, f"{prefix}_base_{args.rows}.fvecs"),
-            args.rows,
-            dims,
-        )
-
-    result = {
-        "engine": args.engine,
-        "dataset": args.dataset,
-        "index": "none" if args.no_index else "hnsw",
-        "build_type": None if args.no_index else args.build_type,
-        "workers": args.workers or None,
-        "encode": None if args.no_index else args.encode,
-        "rows": args.rows or 1_000_000,
-        "ef": args.ef,
-        "queries": args.queries,
-        "times": args.times,
-        "batch": args.batch,
-    }
+    proc = _start_engine(args, root, port, log)
+    base = _prepare_base(args, base_path, dims, prefix)
+    result = _result_spec(args)
     try:
         wait_ready(port, proc, log)
         time.sleep(1)
@@ -293,98 +392,26 @@ def main():
             sql(port, f"SELECT count(*) FROM {table};").stdout.strip().splitlines()[-1]
         )
 
-        if args.no_index:
-            result["index_s"] = 0.0
-        else:
-            params = (
-                f"M = 16, ef_construction = 200, metric = l2, encode = {args.encode}"
-            )
-            if args.build_type == "lsg":
-                params += ", build_type = 'lsg'"
-            t0 = time.time()
-            r = sql(
-                port,
-                f"CREATE INDEX hnsw_index ON {table} (col1) USING Hnsw WITH ({params});",
-                timeout=7200,
-            )
-            result["index_s"] = round(time.time() - t0, 3)
-            if r.returncode != 0:
-                raise SystemExit(f"create index: {r.stderr[-2000:]}")
+        result["index_s"] = _build_index(port, table, args)
 
         queries = read_fvecs(query_path, args.queries)
         truth = read_ivecs(truth_path, args.queries)
 
         latencies = []
-        hits = 0
-        total = 0
         warmup = queries[: min(5, len(queries))]
         use_index = not args.no_index
         for q in warmup:
-            vec = "[" + ",".join(f"{x:.6f}" for x in q) + "]"
-            sql(port, knn_sql(table, vec, 100, args.ef, use_index))
+            sql(port, knn_sql(table, _vec_literal(q), 100, args.ef, use_index))
         if args.batch:
-            # One session for every timed query: the per-query form pays psql's
-            # startup and a fresh connection each time, which is client cost, not
-            # engine cost. `\timing on` reports each statement's server-side
-            # elapsed time, which is the number a long-lived client sees.
-            import re as _re
-
-            vecs = ["[" + ",".join(f"{x:.6f}" for x in q) + "]" for q in queries]
-            stmts = [
-                knn_sql(table, vec, 100, args.ef, use_index) for vec in vecs
-            ] * args.times
-            r = sql_batch(port, stmts, timeout=args.queries * 60 + 60)
-            if r.returncode != 0:
-                raise SystemExit(f"batch query: {r.stderr[-2000:]}")
-            # psql prints the rows of a statement, then `Time: x ms`. Split the
-            # output on those markers to attribute rows to statements.
-            chunks = _re.split(r"^Time: ([0-9.]+) ms$", r.stdout, flags=_re.MULTILINE)
-            # chunks = [rows0, t0, rows1, t1, ...]; the last element is the
-            # trailing text after the final marker.
-            times = [float(x) for x in chunks[1::2]]
-            bodies = chunks[0::2]
-            latencies.extend(t / 1000.0 for t in times)
-            for i in range(min(len(truth) * args.times, len(bodies))):
-                got = set()
-                for line in bodies[i].splitlines():
-                    line = line.strip()
-                    if line:
-                        try:
-                            got.add(int(line))
-                        except ValueError:
-                            pass
-                qi = i % len(truth)
-                total += len(truth[qi])
-                hits += len(got & set(truth[qi]))
+            hits, total = _run_batch_queries(
+                port, table, queries, truth, args, use_index, latencies
+            )
         else:
-            for _ in range(args.times):
-                for qi, q in enumerate(queries):
-                    vec = "[" + ",".join(f"{x:.6f}" for x in q) + "]"
-                    t0 = time.time()
-                    r = sql(port, knn_sql(table, vec, 100, args.ef, use_index))
-                    latencies.append(time.time() - t0)
-                    if r.returncode != 0:
-                        raise SystemExit(f"query: {r.stderr[-1000:]}")
-                    got = set()
-                    for line in r.stdout.splitlines():
-                        line = line.strip()
-                        if line:
-                            try:
-                                got.add(int(line))
-                            except ValueError:
-                                pass
-                    total += len(truth[qi])
-                    hits += len(got & set(truth[qi]))
+            hits, total = _run_serial_queries(
+                port, table, queries, truth, args, use_index, latencies
+            )
 
-        latencies.sort()
-        result["qps"] = round(len(latencies) / sum(latencies), 2) if latencies else 0
-        result["lat_p50_ms"] = (
-            round(latencies[len(latencies) // 2] * 1000, 3) if latencies else 0
-        )
-        result["lat_p95_ms"] = (
-            round(latencies[int(len(latencies) * 0.95)] * 1000, 3) if latencies else 0
-        )
-        result["recall_at_100"] = round(hits / total, 4) if total else 0
+        _summarize_result(result, latencies, hits, total)
     finally:
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)

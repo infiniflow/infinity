@@ -210,8 +210,8 @@ impl TermIds {
 
     fn len(&self) -> usize {
         match self {
-            Self::U16(v) => v.len(),
-            Self::U32(v) => v.len(),
+            Self::U16(values) => values.len(),
+            Self::U32(values) => values.len(),
         }
     }
 
@@ -575,6 +575,24 @@ impl BlockFwd {
     /// codes can have hundreds of terms) merges the whole block once
     /// (O(Q + U)). Scanning every block term for an 8-term query dominated
     /// dense-code block scoring when pruning had to visit most blocks.
+    fn accumulate_term_postings(
+        &self,
+        block_id: usize,
+        ti: usize,
+        term_end: usize,
+        quant: BlockQuant,
+        q_score: f32,
+        scores: &mut [f32],
+    ) {
+        for p in self.post_range(block_id, ti, term_end) {
+            let offset = usize::from(self.offsets[p]);
+            if let Some(slot) = scores.get_mut(offset) {
+                let value = quant.base + quant.step * f32::from(self.q_at(p));
+                *slot += q_score * value;
+            }
+        }
+    }
+
     fn accumulate_block_scores(&self, block_id: usize, query: &[(u32, f32)], scores: &mut [f32]) {
         let range = self.block_term_range(block_id);
         let u = range.len();
@@ -588,13 +606,7 @@ impl BlockFwd {
                 let Ok(ti) = self.term_ids.binary_search_range(range.clone(), term) else {
                     continue;
                 };
-                for p in self.post_range(block_id, ti, term_end) {
-                    let offset = usize::from(self.offsets[p]);
-                    if let Some(slot) = scores.get_mut(offset) {
-                        let value = quant.base + quant.step * f32::from(self.q_at(p));
-                        *slot += q_score * value;
-                    }
-                }
+                self.accumulate_term_postings(block_id, ti, term_end, quant, q_score, scores);
             }
             return;
         }
@@ -609,13 +621,7 @@ impl BlockFwd {
             }
             if query[qi].0 == term {
                 let q_score = query[qi].1;
-                for p in self.post_range(block_id, ti, term_end) {
-                    let offset = usize::from(self.offsets[p]);
-                    if let Some(slot) = scores.get_mut(offset) {
-                        let value = quant.base + quant.step * f32::from(self.q_at(p));
-                        *slot += q_score * value;
-                    }
-                }
+                self.accumulate_term_postings(block_id, ti, term_end, quant, q_score, scores);
             }
         }
     }
@@ -984,7 +990,7 @@ impl BmpAlg {
         topk: usize,
         options: BmpSearchOptions,
     ) -> Vec<(usize, f32)> {
-        self.search_impl(query, topk, options, |_| true, false)
+        self.search_knn_filtered(query, topk, options, None)
     }
 
     /// C++: `BMPAlgBase::SearchKnn` with the reference's per-document filter
@@ -1036,40 +1042,69 @@ impl BmpAlg {
             return Vec::new();
         }
         let topk = topk.min(self.doc_count);
-
-        // `beta < 1` keeps the strongest query terms.
-        let mut q: Vec<(u32, f32)> = query.to_vec();
-        if options.beta < 1.0 {
-            let keep = ((query.len() as f32) * options.beta).ceil() as usize;
-            q.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            q.truncate(keep.max(1));
-        }
-        q.sort_by_key(|(term, _)| *term);
-        // Merge duplicate query terms: scoring walks block terms once and
-        // takes one weight per term, so duplicate entries must be summed first.
-        let mut merged: Vec<(u32, f32)> = Vec::with_capacity(q.len());
-        for (term, value) in q {
-            match merged.last_mut() {
-                Some(last) if last.0 == term => last.1 += value,
-                _ => merged.push((term, value)),
-            }
-        }
-        let q = merged;
-
+        let q = prepare_search_query(query, options);
         let block_size = self.fwd.block_size();
         let block_num = self.fwd.block_num();
-        let mut upper_bounds = vec![0.0f32; block_num];
-        let mut threshold = 0.0f32;
         // K-th threshold pruning requires every contribution to be
         // non-negative; otherwise a later block with negative terms can make
         // the total score fall below the per-term bound. Filtered searches
         // disable it too: the threshold is computed over all documents, and a
         // filter can exclude the documents that attain it.
-        let threshold_allowed = self.optimized
-            && !self.has_negative
-            && !filtered
-            && q.iter().all(|(_, q_score)| *q_score >= 0.0);
-        for &(term, q_score) in &q {
+        let threshold_allowed =
+            self.optimized && !self.has_negative && !self.allow_threshold(&q) && !filtered;
+        let (upper_bounds, threshold) = self.compute_upper_bounds(&q, topk, threshold_allowed);
+        let cutoff = if threshold > 0.0 {
+            threshold * (1.0 - 1e-6)
+        } else {
+            0.0
+        };
+        // Linear radix ordering of candidate block upper bounds, descending
+        // bound and ascending block id on ties.
+        let block_order = order_blocks_by_bound(&upper_bounds, cutoff);
+
+        // Min-heap of the current best (score, doc); `Reverse` keeps the worst
+        // on top, matching `HeapResultHandler<CompareMin>`.
+        let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
+        let mut scores = vec![0.0f32; block_size];
+        self.scan_blocks(
+            &q,
+            options,
+            topk,
+            &block_order,
+            &mut allow,
+            &mut best,
+            &mut scores,
+        );
+        // The tail is a candidate source of its own: the block loop's early
+        // stop says nothing about tail rows, so it is scored unconditionally
+        // when `use_tail` is set (`bmp_alg.cppm:140`).
+        if options.use_tail {
+            self.scan_tail(&q, topk, block_num * block_size, &mut allow, &mut best);
+        }
+        // Zero-bound blocks were skipped above. If the heap is still short
+        // (fewer than `topk` rows matched, or `topk` is large) fill with their
+        // zero-score rows in document order, matching the reference's `ub >=
+        // threshold` candidate set.
+        if best.len() < topk {
+            self.fill_zero_bound_blocks(&upper_bounds, topk, &mut allow, &mut best);
+        }
+        collect_search_results(best)
+    }
+
+    fn allow_threshold(&self, q: &[(u32, f32)]) -> bool {
+        !q.iter().all(|(_, q_score)| *q_score >= 0.0)
+    }
+
+    fn compute_upper_bounds(
+        &self,
+        q: &[(u32, f32)],
+        topk: usize,
+        threshold_allowed: bool,
+    ) -> (Vec<f32>, f32) {
+        let block_num = self.fwd.block_num();
+        let mut upper_bounds = vec![0.0f32; block_num];
+        let mut threshold = 0.0f32;
+        for &(term, q_score) in q {
             let Some(postings) = self.ivt.get_postings(term) else {
                 continue;
             };
@@ -1085,29 +1120,31 @@ impl BmpAlg {
                 }
             }
         }
+        (upper_bounds, threshold)
+    }
 
-        let cutoff = if threshold > 0.0 {
-            threshold * (1.0 - 1e-6)
-        } else {
-            0.0
-        };
-        // Linear radix ordering of candidate block upper bounds, descending
-        // bound and ascending block id on ties.
-        let block_order = order_blocks_by_bound(&upper_bounds, cutoff);
-
-        // Min-heap of the current best (score, doc); `Reverse` keeps the worst
-        // on top, matching `HeapResultHandler<CompareMin>`.
-        let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
-        let mut scores = vec![0.0f32; block_size];
-
-        for &(ub_score, block_id) in &block_order {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_blocks<F>(
+        &self,
+        q: &[(u32, f32)],
+        options: BmpSearchOptions,
+        topk: usize,
+        block_order: &[(f32, usize)],
+        allow: &mut F,
+        best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
+        scores: &mut [f32],
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        let block_size = self.fwd.block_size();
+        for &(ub_score, block_id) in block_order {
             scores.fill(0.0);
-            self.fwd.accumulate_block_scores(block_id, &q, &mut scores);
+            self.fwd.accumulate_block_scores(block_id, q, scores);
             let start = block_id * block_size;
             for (offset, &score) in scores.iter().enumerate() {
                 let doc = start + offset;
                 if doc < self.doc_count && allow(doc) {
-                    push_topk(&mut best, score, doc, topk);
+                    push_topk(best, score, doc, topk);
                 }
             }
             if best.len() == topk {
@@ -1117,51 +1154,76 @@ impl BmpAlg {
                 }
             }
         }
+    }
 
-        // The tail is a candidate source of its own: the block loop's early
-        // stop says nothing about tail rows, so it is scored unconditionally
-        // when `use_tail` is set (`bmp_alg.cppm:140`).
-        if options.use_tail {
-            for (i, score) in self.fwd.get_scores_tail(&q).into_iter().enumerate() {
-                let doc = block_num * block_size + i;
-                if doc < self.doc_count && allow(doc) {
-                    push_topk(&mut best, score, doc, topk);
-                }
+    fn scan_tail<F>(
+        &self,
+        q: &[(u32, f32)],
+        topk: usize,
+        tail_start: usize,
+        allow: &mut F,
+        best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        for (i, score) in self.fwd.get_scores_tail(q).into_iter().enumerate() {
+            let doc = tail_start + i;
+            if doc < self.doc_count && allow(doc) {
+                push_topk(best, score, doc, topk);
             }
         }
+    }
 
-        // Zero-bound blocks were skipped above. If the heap is still short
-        // (fewer than `topk` rows matched, or `topk` is large) fill with their
-        // zero-score rows in document order, matching the reference's `ub >=
-        // threshold` candidate set.
-        if best.len() < topk {
-            for (block_id, &upper_bound) in upper_bounds.iter().enumerate() {
-                if upper_bound > 0.0 {
-                    continue;
-                }
-                let start = block_id * block_size;
-                for offset in 0..block_size {
-                    let doc = start + offset;
-                    if doc >= self.doc_count {
-                        break;
-                    }
-                    if allow(doc) {
-                        push_topk(&mut best, 0.0, doc, topk);
-                        if best.len() == topk {
-                            break;
-                        }
-                    }
-                }
-                if best.len() == topk {
+    fn fill_zero_bound_blocks<F>(
+        &self,
+        upper_bounds: &[f32],
+        topk: usize,
+        allow: &mut F,
+        best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        let block_size = self.fwd.block_size();
+        for (block_id, &upper_bound) in upper_bounds.iter().enumerate() {
+            if upper_bound > 0.0 {
+                continue;
+            }
+            let start = block_id * block_size;
+            for offset in 0..block_size {
+                let doc = start + offset;
+                if doc >= self.doc_count {
                     break;
                 }
+                if allow(doc) {
+                    push_topk(best, 0.0, doc, topk);
+                    if best.len() == topk {
+                        break;
+                    }
+                }
+            }
+            if best.len() == topk {
+                break;
             }
         }
-
-        let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        out
     }
+}
+
+fn prepare_search_query(query: &[(u32, f32)], options: BmpSearchOptions) -> Vec<(u32, f32)> {
+    // `beta < 1` keeps the strongest query terms.
+    let mut q: Vec<(u32, f32)> = query.to_vec();
+    if options.beta < 1.0 {
+        let keep = ((query.len() as f32) * options.beta).ceil() as usize;
+        q.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        q.truncate(keep.max(1));
+    }
+    q.sort_by_key(|(term, _)| *term);
+    // Merge duplicate query terms: scoring walks block terms once and
+    // takes one weight per term, so duplicate entries must be summed first.
+    common::utility::merge_adjacent_terms(&q)
+}
+
+fn collect_search_results(best: BinaryHeap<std::cmp::Reverse<OrdF32>>) -> Vec<(usize, f32)> {
+    common::utility::sorted_ranked_heap(best)
 }
 
 /// Orders candidate blocks by descending upper bound (ties by ascending block
@@ -1211,16 +1273,7 @@ fn push_topk(
     doc: usize,
     topk: usize,
 ) {
-    let entry = OrdF32(score, doc);
-    if best.len() < topk {
-        best.push(std::cmp::Reverse(entry));
-    } else if let Some(worst) = best.peek() {
-        if entry > worst.0 {
-            if let Some(mut top) = best.peek_mut() {
-                *top = std::cmp::Reverse(entry);
-            }
-        }
-    }
+    common::utility::push_topk(best, OrdF32(score, doc), topk);
 }
 
 /// `(score, doc)` ordered so that the *smallest* value is the worst result the
@@ -1229,6 +1282,11 @@ fn push_topk(
 /// (`result_handler.cppm:33`): `a < b || (a == b && i > j)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OrdF32(f32, usize);
+impl common::utility::RankedScore for OrdF32 {
+    fn into_ranked(self) -> (usize, f32) {
+        (self.1, self.0)
+    }
+}
 impl Eq for OrdF32 {}
 impl PartialOrd for OrdF32 {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -1244,683 +1302,13 @@ impl Ord for OrdF32 {
     }
 }
 
-/// Inner product of two index-sorted sparse vectors.
 #[cfg(test)]
-fn dot(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
-    let (mut i, mut j, mut s) = (0usize, 0usize, 0.0f32);
-    while i < a.len() && j < b.len() {
-        match a[i].0.cmp(&b[j].0) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                s += a[i].1 * b[j].1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    s
-}
+use crate::vector::sparse_ip as dot;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dataset(n: usize, nnz: usize, seed: u64) -> Vec<SparseVec> {
-        let mut state = seed | 1;
-        let mut next = || -> u64 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        (0..n)
-            .map(|_| {
-                let mut terms: Vec<(u32, f32)> = (0..nnz)
-                    .map(|_| ((next() % 64) as u32, ((next() % 100) as f32) / 100.0))
-                    .collect();
-                terms.sort_by_key(|(t, _)| *t);
-                terms.dedup_by_key(|(t, _)| *t);
-                terms
-            })
-            .collect()
-    }
-
-    /// Ported from `test_bmp_fwd_ut.cpp`: every document's terms must be
-    /// recoverable from the block terms, and only complete blocks are kept.
-    #[test]
-    fn block_fwd_groups_docs_into_blocks() {
-        let data = dataset(1000, 5, 3);
-        let mut fwd = BlockFwd::new(BMP_BLOCK_SIZE);
-        let mut completed = 0;
-        for doc in &data {
-            if fwd.add_doc(doc).is_some() {
-                completed += 1;
-            }
-        }
-        assert_eq!(fwd.block_size(), BMP_BLOCK_SIZE);
-        assert_eq!(fwd.block_num(), 1000 / BMP_BLOCK_SIZE);
-        assert_eq!(completed, fwd.block_num());
-
-        for block_id in 0..fwd.block_num() {
-            let terms = fwd.get_block_terms(block_id);
-            let mut rebuilt: Vec<SparseVec> = vec![Vec::new(); BMP_BLOCK_SIZE];
-            for term in &terms {
-                for (offset, value) in term.block_offsets.iter().zip(&term.values) {
-                    rebuilt[*offset as usize].push((term.term_id, *value));
-                }
-            }
-            for (offset, doc) in rebuilt.iter_mut().enumerate() {
-                doc.sort_by_key(|(t, _)| *t);
-                let src = &data[block_id * BMP_BLOCK_SIZE + offset];
-                assert_eq!(doc.len(), src.len(), "block {block_id} offset {offset}");
-                for (got, want) in doc.iter().zip(src.iter()) {
-                    assert_eq!(got.0, want.0, "block {block_id} offset {offset}");
-                    assert!(
-                        (got.1 - want.1).abs() < 1e-6,
-                        "block {block_id} offset {offset}: {got:?} vs {want:?}"
-                    );
-                }
-            }
-            // Terms are sorted so `GetScores` can walk the query once.
-            assert!(terms.windows(2).all(|w| w[0].term_id < w[1].term_id));
-        }
-        // The partial block stays in the tail.
-        assert_eq!(fwd.take_tail_fwd().len(), 1000 % BMP_BLOCK_SIZE);
-    }
-
-    /// Ported from `test_bmp_ivt_ut.cpp`: per term the postings keep the block
-    /// ids, the block maxima and the k-th score.
-    /// C++: `BMPIndexTest.test2` (`test_bmp_index_ut.cpp`): six documents in
-    /// blocks of two; the first document has the strongest match.
-    #[test]
-    fn bmp_index_ranks_documents_across_blocks() {
-        let options = BmpSearchOptions {
-            alpha: 1.0,
-            beta: 1.0,
-            use_tail: true,
-        };
-        let mut index = BmpAlg::new(2);
-        index.add_doc(&[(0, 3.0)]);
-        index.add_doc(&[(1, 1.0)]);
-        for _ in 0..4 {
-            index.add_doc(&[(0, 1.0), (1, 1.0)]);
-        }
-        index.build();
-        let hits = index.search_knn(&[(0, 1.0), (1, 1.0)], 5, options);
-        let ids: Vec<usize> = hits.iter().map(|(doc, _)| *doc).collect();
-        let scores: Vec<f32> = hits.iter().map(|(_, score)| *score).collect();
-        assert_eq!(ids, vec![0, 2, 3, 4, 5]);
-        assert_eq!(scores, vec![3.0, 2.0, 2.0, 2.0, 2.0]);
-    }
-
-    /// `CompareMin` breaks a score tie by keeping the *lower* document id
-    /// (`result_handler.cppm:33`: `a == b && i > j`). With two identical
-    /// documents and `topk=1` the first one wins, so a sparse index and the
-    /// full-text/vector indexes all point at the same row.
-    #[test]
-    fn bmp_topk_ties_keep_the_lower_doc_id() {
-        let mut index = BmpAlg::new(BMP_BLOCK_SIZE);
-        index.add_doc(&[(10000, 1.0)]);
-        index.add_doc(&[(10000, 1.0)]);
-        index.build();
-        let hits = index.search_knn(&[(10000, 1.0)], 1, BmpSearchOptions::default());
-        assert_eq!(hits, vec![(0, 1.0)]);
-
-        // The tie-break also applies inside a single block, not just in the
-        // tail/block split above.
-        let mut index = BmpAlg::new(2);
-        index.add_doc(&[(0, 1.0)]);
-        index.add_doc(&[(0, 1.0)]);
-        index.add_doc(&[(0, 1.0)]);
-        index.build();
-        let hits = index.search_knn(&[(0, 1.0)], 2, BmpSearchOptions::default());
-        assert_eq!(
-            hits.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-    }
-
-    #[test]
-    fn bmp_ivt_keeps_block_maxima_and_kth() {
-        let data = dataset(1000, 5, 5);
-        let mut alg = BmpAlg::new(BMP_BLOCK_SIZE);
-        for doc in &data {
-            alg.add_doc(doc);
-        }
-        alg.build();
-
-        // Recompute the expected per-term block maxima from the raw documents.
-        let block_num = alg.fwd.block_num();
-        let mut expected: HashMap<u32, Vec<f32>> = HashMap::new();
-        for block_id in 0..block_num {
-            let mut max: HashMap<u32, f32> = HashMap::new();
-            for doc in &data[block_id * BMP_BLOCK_SIZE..(block_id + 1) * BMP_BLOCK_SIZE] {
-                for &(term, score) in doc {
-                    let e = max.entry(term).or_insert(score);
-                    if score > *e {
-                        *e = score;
-                    }
-                }
-            }
-            for (term, score) in max {
-                expected.entry(term).or_default().push(score);
-            }
-        }
-        for (term, maxima) in expected {
-            let postings = alg.ivt.get_postings(term).expect("term present");
-            assert_eq!(postings.block_ids().len(), maxima.len());
-            for (i, block) in postings.block_ids().iter().enumerate() {
-                let got = alg
-                    .fwd
-                    .decode_upper_bound(*block as usize, postings.max_q(i));
-                let want = maxima[i];
-                assert!(
-                    got >= want * 0.999 && got <= want * 1.01 + 1e-4,
-                    "term {term} block {block}: bound {got} vs max {want}"
-                );
-            }
-            // `kth` is the k-th largest term score across the *complete* blocks
-            // (`Optimize` is fed `GetIvtScores`, which excludes the tail).
-            let mut all: Vec<f32> = data[..block_num * BMP_BLOCK_SIZE]
-                .iter()
-                .map(|d| {
-                    d.iter()
-                        .find(|(t, _)| *t == term)
-                        .map(|(_, s)| *s)
-                        .unwrap_or(0.0)
-                })
-                .collect();
-            all.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            for k in [1usize, 10, 100, 1000] {
-                if k > all.len() {
-                    continue;
-                }
-                assert!(
-                    (postings.kth(k) - all[k - 1]).abs() < 1e-5,
-                    "term {term} k {k}: {} vs {}",
-                    postings.kth(k),
-                    all[k - 1]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn matches_brute_force() {
-        let data = dataset(500, 8, 7);
-        let mut index = BmpAlg::new(BMP_BLOCK_SIZE);
-        for d in &data {
-            index.add_doc(d);
-        }
-        index.build();
-
-        let mut state = 99u64;
-        for _ in 0..20 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // One term: the block bound equals the term's max, so pruning is
-            // exact and the result must match the brute-force top-k.
-            let mut query: Vec<(u32, f32)> =
-                vec![((state % 64) as u32, ((state % 90) as f32 + 10.0) / 100.0)];
-            query.sort_by_key(|(t, _)| *t);
-            query.dedup_by_key(|(t, _)| *t);
-
-            let mut exact: Vec<(usize, f32)> = data
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (i, dot(&query, d)))
-                .filter(|(_, s)| *s > 0.0)
-                .collect();
-            exact.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.0.cmp(&b.0))
-            });
-            exact.truncate(10);
-
-            let got: Vec<(usize, f32)> = index
-                .search_knn(&query, 10, BmpSearchOptions::default())
-                .into_iter()
-                .filter(|(_, s)| *s > 0.0)
-                .collect();
-            // Block pruning may resolve equal-score ties differently from the
-            // brute-force order (both are valid), so compare the score profile.
-            assert_eq!(got.len(), exact.len());
-            for (g, e) in got.iter().zip(exact.iter()) {
-                assert!((g.1 - e.1).abs() < 1e-5, "got={got:?} exact={exact:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn beta_keeps_the_strongest_terms() {
-        let data = dataset(200, 4, 11);
-        let mut index = BmpAlg::new(BMP_BLOCK_SIZE);
-        for d in &data {
-            index.add_doc(d);
-        }
-        index.build();
-        let query = vec![(1u32, 0.9f32), (2, 0.1), (3, 0.2)];
-        let all = index.search_knn(&query, 5, BmpSearchOptions::default());
-        // beta = 0.34 keeps only the first term; the result must still be a
-        // prefix-consistent top-k over that reduced query.
-        let reduced = index.search_knn(
-            &query,
-            5,
-            BmpSearchOptions {
-                beta: 0.34,
-                ..Default::default()
-            },
-        );
-        assert!(reduced.len() <= all.len());
-        assert!(reduced
-            .iter()
-            .all(|(doc, _)| all.iter().any(|(d, _)| d == doc)));
-    }
-
-    #[test]
-    fn tail_documents_are_scored_when_the_block_does_not_fill() {
-        let data = dataset(BMP_BLOCK_SIZE + 3, 4, 13);
-        let mut index = BmpAlg::new(BMP_BLOCK_SIZE);
-        for d in &data {
-            index.add_doc(d);
-        }
-        index.build();
-        assert_eq!(index.fwd.block_num(), 1);
-
-        let query = vec![(7u32, 1.0f32)];
-        let mut exact: Vec<(usize, f32)> = data
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (i, dot(&query, d)))
-            .filter(|(_, s)| *s > 0.0)
-            .collect();
-        exact.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        let got = index.search_knn(&query, exact.len(), BmpSearchOptions::default());
-        assert_eq!(got.len(), exact.len());
-        for (g, e) in got.iter().zip(exact.iter()) {
-            assert_eq!(g.0, e.0);
-            assert!((g.1 - e.1).abs() < 1e-6);
-        }
-    }
-
-    /// C++: `BMPIndexTest.test2` (`test_bmp_index_ut.cpp`): a hand-built index
-    /// over two columns, searched before `Optimize`, keeps the tie order by
-    /// row id and drops the lower-scoring document.
-    #[test]
-    fn bmp_index_two_columns_topk() {
-        let query = [(0u32, 1.0f32), (1, 1.0)];
-        let mut index = BmpAlg::new(2);
-        index.add_doc(&[(0, 3.0)]);
-        index.add_doc(&[(1, 1.0)]);
-        index.add_doc(&[(0, 1.0), (1, 1.0)]);
-        index.add_doc(&[(0, 1.0), (1, 1.0)]);
-        index.add_doc(&[(0, 1.0), (1, 1.0)]);
-        index.add_doc(&[(0, 1.0), (1, 1.0)]);
-
-        // C++ `SearchKnn(..., 0, ...)` returns an empty result.
-        assert!(index
-            .search_knn(&query, 0, BmpSearchOptions::default())
-            .is_empty());
-
-        let got = index.search_knn(&query, 5, BmpSearchOptions::default());
-        assert_eq!(
-            got.iter().map(|(doc, _)| *doc).collect::<Vec<_>>(),
-            vec![0, 2, 3, 4, 5]
-        );
-        let scores: Vec<f32> = got.iter().map(|(_, score)| *score).collect();
-        assert_eq!(scores, vec![3.0, 2.0, 2.0, 2.0, 2.0]);
-    }
-}
+#[path = "sparse_tests_ut.rs"]
+mod tests;
 
 #[cfg(test)]
-mod bmp_reference_suite {
-    //! Ports of `BMPIndexTest.test1` (`test_bmp_index_ut.cpp`): search
-    //! accuracy against the exact ground truth, before and after a disk
-    //! round trip. The C++ test instantiates four type/compression
-    //! combinations; the Rust implementation is type-erased, so the two block
-    //! layouts are exercised instead.
-
-    use super::*;
-    use storage::bmp::{write_bmp_file, BmpReader, IdxWidth};
-
-    fn dataset(rows: usize, cols: usize, sparsity: f32) -> Vec<Vec<(u32, f32)>> {
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || -> u64 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        (0..rows)
-            .map(|_| {
-                let count = (cols as f32 * sparsity) as usize;
-                let mut seen = std::collections::HashSet::new();
-                let mut row = Vec::with_capacity(count);
-                while row.len() < count {
-                    let term = (next() % cols as u64) as u32;
-                    if seen.insert(term) {
-                        let value = (next() % 10_000) as f32 / 1000.0;
-                        row.push((term, value));
-                    }
-                }
-                row.sort_by_key(|(term, _)| *term);
-                row
-            })
-            .collect()
-    }
-
-    fn groundtruth(
-        dataset: &[Vec<(u32, f32)>],
-        query: &[(u32, f32)],
-        topk: usize,
-        cols: usize,
-    ) -> Vec<u32> {
-        let mut scores = vec![0.0f32; dataset.len()];
-        for &(term, value) in query {
-            let _ = cols;
-            for (row, doc) in dataset.iter().enumerate() {
-                if let Some((_, doc_value)) = doc.iter().find(|(t, _)| *t == term) {
-                    scores[row] += value * doc_value;
-                }
-            }
-        }
-        let mut hits: Vec<(u32, f32)> = scores
-            .into_iter()
-            .enumerate()
-            .map(|(row, score)| (row as u32, score))
-            .collect();
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
-        hits.truncate(topk);
-        hits.into_iter().map(|(row, _)| row).collect()
-    }
-
-    fn assert_accuracy(hits: &[(usize, f32)], gt: &[u32]) -> (usize, usize) {
-        let got: std::collections::HashSet<u32> = hits.iter().map(|(doc, _)| *doc as u32).collect();
-        (gt.iter().filter(|row| got.contains(row)).count(), gt.len())
-    }
-
-    /// C++: `BMPIndexTest.test1`.
-    ///
-    /// The C++ case instantiates four `(DataType, IdxType, BMPCompressType)`
-    /// combinations; this port is type-erased to `f32` and always uses the
-    /// compressed block layout, so the two block sizes that change the block
-    /// layout are exercised. `test_query` runs before and after `Optimize`,
-    /// rejects `topk == 0`, and every save/load/mmap variant must still answer
-    /// with the same top-k as the in-memory index.
-    #[test]
-    fn bmp_index_accuracy_and_disk_roundtrip() {
-        let rows = 1000;
-        let cols = 1000;
-        let corpus = dataset(rows, cols, 0.05);
-        let queries = dataset(100, cols, 0.05);
-        let gt: Vec<Vec<u32>> = queries
-            .iter()
-            .map(|q| groundtruth(&corpus, q, 10, cols))
-            .collect();
-
-        let accuracy = |index: &BmpAlg| -> (usize, usize) {
-            let mut hit = 0;
-            let mut total = 0;
-            for (q, gt) in queries.iter().zip(&gt) {
-                let hits = index.search_knn(q, 10, BmpSearchOptions::default());
-                let (h, t) = assert_accuracy(&hits, gt);
-                hit += h;
-                total += t;
-            }
-            (hit, total)
-        };
-
-        for block_size in [8usize, 64] {
-            let options = BmpSearchOptions {
-                alpha: 1.0,
-                beta: 1.0,
-                use_tail: true,
-            };
-            let mut index = BmpAlg::new(block_size);
-            for doc in &corpus {
-                index.add_doc(doc);
-            }
-            // C++ `test_query`: an empty top-k asks for nothing.
-            assert!(index.search_knn(&queries[0], 0, options).is_empty());
-
-            // C++ runs `test_query` once before `Optimize` (no k-th score
-            // table yet, so every block is a candidate).
-            let (hit, total) = accuracy(&index);
-            assert!(
-                hit as f32 >= total as f32 * 0.9,
-                "pre-optimize block {block_size}: {hit}/{total}"
-            );
-
-            index.build();
-            let (hit, total) = accuracy(&index);
-            assert!(
-                hit as f32 >= total as f32 * 0.9,
-                "block {block_size}: {hit}/{total}"
-            );
-
-            // Disk round trip: the same corpus through the C++ BMP layout, and
-            // every query must return the same top-k as the memory index.
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("bmp.idx");
-            let docs: Vec<storage::bmp::SparseDoc> = corpus
-                .iter()
-                .enumerate()
-                .map(|(row, doc)| {
-                    (
-                        row as u64,
-                        doc.iter().map(|(t, v)| (*t as i32, *v)).collect(),
-                    )
-                })
-                .collect();
-            write_bmp_file(&path, block_size, IdxWidth::I32, &docs, cols).unwrap();
-            let reader = BmpReader::open(&path, IdxWidth::I32).unwrap();
-            assert_eq!(reader.doc_count(), rows);
-            assert!(reader.search(&[], 0, Default::default()).is_empty());
-
-            let mut hit = 0;
-            let mut total = 0;
-            for (q, gt) in queries.iter().zip(&gt) {
-                let mem_hits = index.search_knn(q, 10, options);
-                let query: Vec<(i32, f32)> = q.iter().map(|(t, v)| (*t as i32, *v)).collect();
-                let disk_hits = reader.search(&query, 10, Default::default());
-                assert_eq!(disk_hits.len(), mem_hits.len());
-                for (mem, disk) in mem_hits.iter().zip(&disk_hits) {
-                    assert_eq!(mem.0, disk.0, "doc id differs across the round trip");
-                    // Scores are quantized to u8/u16 in both backings; the
-                    // remaining difference is one f32 rounding step from the
-                    // block accumulation order, not a posting mismatch.
-                    assert!(
-                        (mem.1 - disk.1).abs() < 1e-3,
-                        "score differs across the round trip block {block_size} doc {}: {:?} vs {:?}",
-                        mem.0,
-                        mem.1,
-                        disk.1
-                    );
-                }
-                let (h, t) = assert_accuracy(&disk_hits, gt);
-                hit += h;
-                total += t;
-            }
-            assert!(
-                hit as f32 >= total as f32 * 0.9,
-                "disk block {block_size}: {hit}/{total}"
-            );
-        }
-    }
-
-    /// The tail is scored against the query, independently of the block loop.
-    ///
-    /// The tail's scores never enter `upper_bounds` (accumulated per posting
-    /// block), so the block loop's early stop carries no information about it.
-    /// Gating the tail scoring on that flag dropped tail rows that beat every
-    /// block document. This pins the invariant: the best tail document wins
-    /// top-1 even though a full block already filled the heap.
-    #[test]
-    fn bmp_tail_documents_are_scored_after_a_full_heap() {
-        let options = BmpSearchOptions {
-            alpha: 1.0,
-            beta: 1.0,
-            use_tail: true,
-        };
-        let mut index = BmpAlg::new(16);
-        // The first block fills top-1 at 10. The second block's upper bound
-        // is 5, so it triggers the early stop before the tail is scored.
-        for _ in 0..16 {
-            index.add_doc(&[(0, 10.0)]);
-        }
-        for _ in 0..16 {
-            index.add_doc(&[(0, 5.0)]);
-        }
-        // The tail's first document scores far higher than any block document.
-        index.add_doc(&[(0, 1000.0)]);
-        index.add_doc(&[(0, 1.0)]);
-        index.add_doc(&[(0, 1.0)]);
-        // A live memory index has no precomputed k-th score. Both blocks reach
-        // the loop, including the weaker one that stops it.
-
-        let hits = index.search_knn(&[(0, 1.0)], 1, options);
-        assert_eq!(
-            hits.first().map(|(doc, _)| *doc),
-            Some(32),
-            "the tail's strongest document must win top-1: {hits:?}"
-        );
-        // And with `use_tail` off it is not consulted, as the flag says.
-        let off = BmpSearchOptions {
-            use_tail: false,
-            ..options
-        };
-        let hits = index.search_knn(&[(0, 1.0)], 1, off);
-        assert_eq!(hits.first().map(|(doc, _)| *doc), Some(0));
-    }
-
-    #[test]
-    fn signed_values_and_queries_match_brute_force() {
-        // Values and query weights of both signs: the old `max` block bound
-        // was not an upper bound, so pruning could drop the true top-k.
-        let docs: Vec<SparseVec> = vec![
-            vec![(0, -10.0), (1, 2.0)],
-            vec![(0, 5.0), (1, -3.0)],
-            vec![(0, -2.0), (1, 4.0)],
-            vec![(0, 1.0), (1, 1.0)],
-            vec![(0, 8.0)],
-            vec![(1, -8.0)],
-        ];
-        let queries = [
-            vec![(0u32, 1.0f32), (1, 1.0)],
-            vec![(0, -1.0), (1, -1.0)],
-            vec![(0, 2.0), (1, -0.5)],
-            vec![(1, 1.0)],
-        ];
-        let mut index = BmpAlg::new(2);
-        for doc in &docs {
-            index.add_doc(doc);
-        }
-        index.build();
-        for query in &queries {
-            let got = index.search_knn(query, 4, BmpSearchOptions::default());
-            let mut exact: Vec<(usize, f32)> = docs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (i, dot(query, d)))
-                .collect();
-            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            exact.truncate(4);
-            assert_eq!(got.len(), exact.len(), "query {query:?}: {got:?}");
-            for (g, e) in got.iter().zip(&exact) {
-                assert!(
-                    (g.1 - e.1).abs() < 1e-5,
-                    "query {query:?}: {got:?} vs {exact:?}"
-                );
-                assert_eq!(g.0, e.0, "query {query:?}: {got:?} vs {exact:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn filtered_search_does_not_prune_pruned_by_all_document_threshold() {
-        // Block 0 has the high-score rows that attain the k-th threshold;
-        // block 1 holds the only allowed row. Disabling the threshold for
-        // filtered searches is required or the answer is empty.
-        let mut index = BmpAlg::new(16);
-        for _ in 0..16 {
-            index.add_doc(&[(0, 10.0)]);
-        }
-        for _ in 0..16 {
-            index.add_doc(&[(0, 1.0)]);
-        }
-        index.build();
-        let mut allowed = vec![false; 32];
-        allowed[16] = true;
-        let got =
-            index.search_knn_filtered(&[(0, 1.0)], 1, BmpSearchOptions::default(), Some(&allowed));
-        assert_eq!(got, vec![(16, 1.0)]);
-
-        // Unfiltered top-1 still comes from block 0.
-        let got = index.search_knn(&[(0, 1.0)], 1, BmpSearchOptions::default());
-        assert_eq!(got.first().map(|(doc, _)| *doc), Some(0));
-    }
-
-    #[test]
-    fn incremental_appends_after_build_are_searchable() {
-        let mut index = BmpAlg::new(4);
-        for i in 0..20 {
-            index.add_doc(&[(0, i as f32)]);
-        }
-        index.build();
-        // Append enough rows to form new blocks and cross a threshold refresh.
-        for i in 20..600 {
-            index.add_doc(&[(0, i as f32)]);
-        }
-        let got = index.search_knn(&[(0, 1.0)], 1, BmpSearchOptions::default());
-        assert_eq!(got, vec![(599, 599.0)]);
-        assert!(index.heap_bytes() > 0);
-    }
-
-    #[test]
-    fn large_incremental_appends_match_brute_force() {
-        let mut docs = dataset(1024, 64, 0.25);
-        let mut index = BmpAlg::new(16);
-        for doc in &docs {
-            index.add_doc(doc);
-        }
-        index.build();
-        // Cross two threshold-refresh doublings after build.
-        let extra = dataset(2048, 64, 0.25);
-        for doc in &extra {
-            index.add_doc(doc);
-        }
-        docs.extend(extra);
-        assert_eq!(index.len(), docs.len());
-        let state_seed: u64 = 0xDEAD_BEEF;
-        for qn in 0..8u64 {
-            let mut q: SparseVec = (0..4)
-                .map(|k| {
-                    let t = ((state_seed.wrapping_mul(qn + 1).wrapping_add(k * 17)) % 64) as u32;
-                    (t, 0.5 + (k as f32) * 0.25)
-                })
-                .collect();
-            q.sort_by_key(|(t, _)| *t);
-            q.dedup_by_key(|(t, _)| *t);
-            let mut exact: Vec<(usize, f32)> = docs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (i, dot(&q, d)))
-                .collect();
-            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            exact.truncate(10);
-            let got = index.search_knn(&q, 10, BmpSearchOptions::default());
-            assert_eq!(got.len(), exact.len(), "query {qn}");
-            for (g, e) in got.iter().zip(&exact) {
-                assert!((g.1 - e.1).abs() < 1e-5, "query {qn}: {got:?} vs {exact:?}");
-                assert_eq!(g.0, e.0, "query {qn}: {got:?} vs {exact:?}");
-            }
-        }
-    }
-}
+#[path = "sparse_bmp_reference_suite_ut.rs"]
+mod bmp_reference_suite;

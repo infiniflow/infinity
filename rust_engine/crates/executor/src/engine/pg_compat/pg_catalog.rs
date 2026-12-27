@@ -1,7 +1,11 @@
 // Copyright(C) 2026 InfiniFlow, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use catalog::{layout, value_format::ColumnDefValue, PgObject};
+use catalog::{
+    layout,
+    value_format::{ColumnDefValue, IndexDefValue},
+    PgObject,
+};
 use expression::Value;
 use storage::wal::ddl_def::ConstraintType;
 
@@ -176,8 +180,8 @@ pub(super) fn default_rows(
     budget: &mut Materialization,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (tables, oids) = table_oids(snapshot, budget)?;
-    let mut identities = Vec::new();
     let mut defaults = Vec::new();
+    let mut identities = Vec::new();
     for (table, oid) in tables.iter().zip(oids) {
         for column in &table.columns {
             let Some(native) = &column.default else {
@@ -217,37 +221,14 @@ pub(super) fn index_rows(
     budget: &mut Materialization,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (tables, oids) = table_oids(snapshot, budget)?;
-    let mut identities = Vec::new();
     let mut keys = Vec::new();
+    let mut identities = Vec::new();
     for (table, table_oid) in tables.iter().zip(oids) {
         for index in snapshot.indexes(table)?.iter() {
             let id = index
                 .index_id
                 .ok_or_else(|| QueryError::new("XX000", "index has no catalog identity"))?;
-            let expression = index.base.index_type == "SECONDARYFUNCTIONAL"
-                || index.extra.iter().any(|(key, value)| {
-                    key == "is_json_index" && value == &expression::json::Json::Bool(true)
-                });
-            let mut columns = Vec::new();
-            for name in &index.base.column_names {
-                let number = if expression {
-                    0
-                } else {
-                    let column = table
-                        .columns
-                        .iter()
-                        .find(|column| &column.column_name == name)
-                        .ok_or_else(|| {
-                            QueryError::new("XX000", "index references an absent column")
-                        })?;
-                    attribute_number(column.column_id)?
-                };
-                columns.push(number.to_string());
-            }
-            let width = i16::try_from(columns.len()).map_err(|_| {
-                QueryError::new("54000", "PostgreSQL index has too many attributes")
-            })?;
-            let encoded = columns.join(" ");
+            let (width, encoded) = index_key_columns(table, index)?;
             reserve_row(budget, INDEX.len(), encoded.len())?;
             identities.push(PgObject::Index(table.db_id, table.table_id, id));
             keys.push((table_oid, width, encoded));
@@ -274,13 +255,44 @@ pub(super) fn index_rows(
         .collect())
 }
 
+fn index_key_columns(
+    table: &layout::TableLayout,
+    index: &IndexDefValue,
+) -> Result<(i16, String), QueryError> {
+    let expression = index.base.index_type == "SECONDARYFUNCTIONAL"
+        || index.extra.iter().any(|(key, value)| {
+            key == "is_json_index" && value == &expression::json::Json::Bool(true)
+        });
+    let mut columns = Vec::new();
+    for name in &index.base.column_names {
+        let number = if expression {
+            0
+        } else {
+            index_column_number(table, name)?
+        };
+        columns.push(number.to_string());
+    }
+    let width = i16::try_from(columns.len())
+        .map_err(|_| QueryError::new("54000", "PostgreSQL index has too many attributes"))?;
+    Ok((width, columns.join(" ")))
+}
+
+fn index_column_number(table: &layout::TableLayout, name: &str) -> Result<i64, QueryError> {
+    let column = table
+        .columns
+        .iter()
+        .find(|column| column.column_name == name)
+        .ok_or_else(|| QueryError::new("XX000", "index references an absent column"))?;
+    attribute_number(column.column_id)
+}
+
 pub(super) fn constraint_rows(
     snapshot: &CatalogSnapshot<'_>,
     budget: &mut Materialization,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     let (tables, oids) = table_oids(snapshot, budget)?;
-    let mut identities = Vec::new();
     let mut constraints_data = Vec::new();
+    let mut identities = Vec::new();
     for (table, table_oid) in tables.iter().zip(oids) {
         for constraint in constraints(table) {
             let kind = if constraint.kind == ConstraintType::PrimaryKey {
@@ -375,11 +387,16 @@ fn table_oids<'a>(
     Ok((tables, snapshot.oids(&identities)?))
 }
 
-fn catalog_column(column: &ColumnDefValue) -> Result<ResultColumn, QueryError> {
+pub(super) fn column_declaration(column: &ColumnDefValue) -> Result<(String, bool), QueryError> {
     let declared = layout::type_text_of(&column.column_type)
         .ok_or_else(|| QueryError::new("XX000", "unrecognized native catalog data type"))?;
     let nullable = !has_constraint(column, ConstraintType::NotNull)
         && !has_constraint(column, ConstraintType::PrimaryKey);
+    Ok((declared, nullable))
+}
+
+fn catalog_column(column: &ColumnDefValue) -> Result<ResultColumn, QueryError> {
+    let (declared, nullable) = column_declaration(column)?;
     Ok(describe_declared_column(
         column.column_name.clone(),
         &declared,

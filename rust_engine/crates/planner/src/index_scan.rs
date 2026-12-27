@@ -39,8 +39,6 @@ use common::{Error, Result};
 use expression::{Expr, Value};
 use parser::CmpOp;
 
-use roaring::RoaringBitmap;
-
 use crate::regex_rewrite::{RegexIndexCatalog, RegexIndexRewrite};
 use crate::LogicalPlan;
 
@@ -337,20 +335,12 @@ impl FilterExpressionPushDownHelper {
 
     /// C++ `EncodeJsonInteger`.
     pub fn encode_json_integer(value: i64) -> String {
-        let sortable = (value as u64) ^ (1u64 << 63);
-        format!("{sortable:016X}")
+        common::json::encode_sortable_integer(value)
     }
 
     /// C++ `EncodeJsonDouble`.
     pub fn encode_json_double(value: f64) -> String {
-        let value = if value == 0.0 { 0.0 } else { value };
-        let bits = value.to_bits();
-        let sortable = if bits & (1u64 << 63) != 0 {
-            !bits
-        } else {
-            bits ^ (1u64 << 63)
-        };
-        format!("{sortable:016X}")
+        common::json::encode_sortable_double(value)
     }
 
     /// C++ `SimplifyCompareTypeAndValue` (`<` → `<= prev`, `>` → `>= next`).
@@ -404,105 +394,7 @@ impl FilterExpressionPushDownHelper {
                 compare_type,
             }),
             Expr::Func { .. } if cast_target(expr).is_some() => {
-                let Expr::Func { args, .. } = expr else {
-                    unreachable!()
-                };
-                let source = &args[0];
-                let target = kind_from_type_name(cast_target(expr).unwrap()).ok_or_else(|| {
-                    Error::Invalid("unsupported cast target in filter push-down".into())
-                })?;
-                let source_kind = match source {
-                    Expr::Column(i) => catalog.kind(*i),
-                    _ => None,
-                };
-                if source_kind == Some(target) {
-                    return Self::unwind_cast(source, value, compare_type, catalog);
-                }
-                match (source_kind, target) {
-                    (Some(kind), ColumnKind::BigInt) => {
-                        let raw = match value {
-                            Value::Int(i) => i,
-                            _ => {
-                                return Ok(UnwindCast {
-                                    column_id: 0,
-                                    value: Value::Null,
-                                    functional: None,
-                                    compare_type: FilterCompareType::Invalid,
-                                })
-                            }
-                        };
-                        let (ok, next) = integral_continue_bigint(raw, kind, compare_type);
-                        if !ok {
-                            return Ok(UnwindCast {
-                                column_id: 0,
-                                value: Value::Null,
-                                functional: None,
-                                compare_type: next,
-                            });
-                        }
-                        Self::unwind_cast(source, Value::Int(raw), next, catalog)
-                    }
-                    (Some(kind), ColumnKind::Double) => {
-                        let raw = match value {
-                            Value::Float(f) => f,
-                            Value::Int(i) => i as f64,
-                            _ => {
-                                return Ok(UnwindCast {
-                                    column_id: 0,
-                                    value: Value::Null,
-                                    functional: None,
-                                    compare_type: FilterCompareType::Invalid,
-                                })
-                            }
-                        };
-                        if kind == ColumnKind::Float {
-                            return Self::unwind_cast(
-                                source,
-                                Value::Float(raw as f32 as f64),
-                                compare_type,
-                                catalog,
-                            );
-                        }
-                        // A `BIGINT` of magnitude 2^53 or more rounds when cast
-                        // to `DOUBLE` (`2^53 + 1` casts to `2^53`), so no
-                        // integer bound selects exactly the rows whose cast
-                        // meets a bound that large. The scan evaluates it.
-                        if kind == ColumnKind::BigInt && raw.abs() >= (1u64 << 53) as f64 {
-                            return Ok(UnwindCast {
-                                column_id: 0,
-                                value: Value::Null,
-                                functional: None,
-                                compare_type: FilterCompareType::Invalid,
-                            });
-                        }
-                        match integral_continue_double(raw, kind, compare_type) {
-                            DoubleNarrow::Value(next_value) => Self::unwind_cast(
-                                source,
-                                Value::Int(next_value),
-                                compare_type,
-                                catalog,
-                            ),
-                            DoubleNarrow::AlwaysTrue => Ok(UnwindCast {
-                                column_id: 0,
-                                value: Value::Null,
-                                functional: None,
-                                compare_type: FilterCompareType::AlwaysTrue,
-                            }),
-                            DoubleNarrow::AlwaysFalse => Ok(UnwindCast {
-                                column_id: 0,
-                                value: Value::Null,
-                                functional: None,
-                                compare_type: FilterCompareType::AlwaysFalse,
-                            }),
-                        }
-                    }
-                    _ => Ok(UnwindCast {
-                        column_id: 0,
-                        value: Value::Null,
-                        functional: None,
-                        compare_type: FilterCompareType::Invalid,
-                    }),
-                }
+                Self::unwind_cast_cast_expr(expr, value, compare_type, catalog)
             }
             Expr::Func { .. } => {
                 let column_id = find_column(expr).ok_or_else(|| {
@@ -518,6 +410,126 @@ impl FilterExpressionPushDownHelper {
             _ => Err(Error::Invalid(
                 "UnwindCast(): unsupported expression type".into(),
             )),
+        }
+    }
+
+    fn unwind_cast_cast_expr(
+        expr: &Expr,
+        value: Value,
+        compare_type: FilterCompareType,
+        catalog: &IndexCatalog,
+    ) -> Result<UnwindCast> {
+        let Expr::Func { args, .. } = expr else {
+            unreachable!()
+        };
+        let source = &args[0];
+        let target = kind_from_type_name(cast_target(expr).unwrap())
+            .ok_or_else(|| Error::Invalid("unsupported cast target in filter push-down".into()))?;
+        let source_kind = match source {
+            Expr::Column(i) => catalog.kind(*i),
+            _ => None,
+        };
+        if source_kind == Some(target) {
+            return Self::unwind_cast(source, value, compare_type, catalog);
+        }
+        match (source_kind, target) {
+            (Some(kind), ColumnKind::BigInt) => {
+                Self::unwind_cast_bigint(source, kind, value, compare_type, catalog)
+            }
+            (Some(kind), ColumnKind::Double) => {
+                Self::unwind_cast_double(source, kind, value, compare_type, catalog)
+            }
+            _ => Ok(UnwindCast {
+                column_id: 0,
+                value: Value::Null,
+                functional: None,
+                compare_type: FilterCompareType::Invalid,
+            }),
+        }
+    }
+
+    fn unwind_cast_bigint(
+        source: &Expr,
+        kind: ColumnKind,
+        value: Value,
+        compare_type: FilterCompareType,
+        catalog: &IndexCatalog,
+    ) -> Result<UnwindCast> {
+        let raw = match value {
+            Value::Int(i) => i,
+            _ => {
+                return Ok(UnwindCast {
+                    column_id: 0,
+                    value: Value::Null,
+                    functional: None,
+                    compare_type: FilterCompareType::Invalid,
+                })
+            }
+        };
+        let (ok, next) = integral_continue_bigint(raw, kind, compare_type);
+        if !ok {
+            return Ok(UnwindCast {
+                column_id: 0,
+                value: Value::Null,
+                functional: None,
+                compare_type: next,
+            });
+        }
+        Self::unwind_cast(source, Value::Int(raw), next, catalog)
+    }
+
+    fn unwind_cast_double(
+        source: &Expr,
+        kind: ColumnKind,
+        value: Value,
+        compare_type: FilterCompareType,
+        catalog: &IndexCatalog,
+    ) -> Result<UnwindCast> {
+        let raw = match value {
+            Value::Float(f) => f,
+            Value::Int(i) => i as f64,
+            _ => {
+                return Ok(UnwindCast {
+                    column_id: 0,
+                    value: Value::Null,
+                    functional: None,
+                    compare_type: FilterCompareType::Invalid,
+                })
+            }
+        };
+        if kind == ColumnKind::Float {
+            return Self::unwind_cast(
+                source,
+                Value::Float(raw as f32 as f64),
+                compare_type,
+                catalog,
+            );
+        }
+        // A `BIGINT` of magnitude 2^53 or more rounds when cast to `DOUBLE`.
+        if kind == ColumnKind::BigInt && raw.abs() >= (1u64 << 53) as f64 {
+            return Ok(UnwindCast {
+                column_id: 0,
+                value: Value::Null,
+                functional: None,
+                compare_type: FilterCompareType::Invalid,
+            });
+        }
+        match integral_continue_double(raw, kind, compare_type) {
+            DoubleNarrow::Value(next_value) => {
+                Self::unwind_cast(source, Value::Int(next_value), compare_type, catalog)
+            }
+            DoubleNarrow::AlwaysTrue => Ok(UnwindCast {
+                column_id: 0,
+                value: Value::Null,
+                functional: None,
+                compare_type: FilterCompareType::AlwaysTrue,
+            }),
+            DoubleNarrow::AlwaysFalse => Ok(UnwindCast {
+                column_id: 0,
+                value: Value::Null,
+                functional: None,
+                compare_type: FilterCompareType::AlwaysFalse,
+            }),
         }
     }
 
@@ -591,6 +603,24 @@ impl FilterExpressionPushDownHelper {
         }
     }
 
+    fn json_value_term(
+        func_name: &str,
+        path: &str,
+        type_tag: &str,
+        value: &Value,
+    ) -> Option<String> {
+        match func_name {
+            "json_extract_int" => match value {
+                Value::Int(i) => Some(format!("{path}{type_tag}{}", Self::encode_json_integer(*i))),
+                _ => None,
+            },
+            "json_extract_double" => Self::json_number(value)
+                .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f))),
+            "json_extract_string" => Some(format!("{path}{type_tag}{}", value.to_slt_string())),
+            _ => None,
+        }
+    }
+
     /// C++ `BuildJsonTerm`.
     pub fn build_json_term(
         func_name: &str,
@@ -599,112 +629,104 @@ impl FilterExpressionPushDownHelper {
         compare_type: &mut FilterCompareType,
     ) -> String {
         if func_name == "json_contains" {
-            // C++ parses the token as a JSON literal and takes the tag from the
-            // parse (`filter_expression_push_down_helper_impl.cpp:541-600`), so
-            // `json_contains(meta, '$.data.inner', 50)` probes the `:i:` term
-            // the flattener wrote and `'"Alice"'` probes `:s:Alice`. Always
-            // emitting `:s:` with the raw token matched neither.
-            let token = value.to_slt_string();
-            let (tag, encoded) = Self::json_token(&token).unwrap_or((":s:", token));
-            return path.to_string() + tag + &encoded;
+            return json_contains_term(path, value);
         }
-        let type_tag = match func_name {
-            "json_extract_int" | "json_extract_isnull" => ":i:",
-            "json_extract_double" => ":d:",
-            "json_extract_bool" => ":b:",
-            "json_extract_string" => ":s:",
-            "json_exists_path" => ":p:",
-            _ => return String::new(),
+        let Some(type_tag) = json_type_tag(func_name) else {
+            return String::new();
         };
         match *compare_type {
-            FilterCompareType::Equal => match func_name {
-                "json_extract_int" => match value {
-                    Value::Int(i) => format!("{path}{type_tag}{}", Self::encode_json_integer(*i)),
-                    _ => String::new(),
-                },
-                "json_extract_double" => Self::json_number(value)
-                    .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f)))
-                    .unwrap_or_default(),
-                "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                "json_extract_bool" => match value {
-                    Value::Bool(b) => format!("{path}{type_tag}{}", u8::from(*b)),
-                    _ => String::new(),
-                },
-                "json_exists_path" => format!("{path}{type_tag}"),
-                "json_extract_isnull" => format!("{path}:n:"),
-                _ => String::new(),
-            },
+            FilterCompareType::Equal => json_equal_term(func_name, path, type_tag, value),
             FilterCompareType::Greater => {
                 *compare_type = FilterCompareType::GreaterEqual;
-                match func_name {
-                    "json_extract_int" => match value {
-                        Value::Int(i) if *i == i64::MAX => {
-                            *compare_type = FilterCompareType::AlwaysFalse;
-                            String::new()
-                        }
-                        Value::Int(i) => {
-                            format!("{path}{type_tag}{}", Self::encode_json_integer(i + 1))
-                        }
-                        _ => String::new(),
-                    },
-                    "json_extract_double" => Self::json_number(value)
-                        .map(|f| {
-                            format!("{path}{type_tag}{}", Self::encode_json_double(next_up(f)))
-                        })
-                        .unwrap_or_default(),
-                    "json_extract_string" => {
-                        format!("{path}{type_tag}{}\u{1}", value.to_slt_string())
-                    }
-                    _ => String::new(),
-                }
+                json_bound_term(func_name, path, type_tag, value, compare_type, true)
             }
-            FilterCompareType::GreaterEqual => match func_name {
-                "json_extract_int" => match value {
-                    Value::Int(i) => format!("{path}{type_tag}{}", Self::encode_json_integer(*i)),
-                    _ => String::new(),
-                },
-                "json_extract_double" => Self::json_number(value)
-                    .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f)))
-                    .unwrap_or_default(),
-                "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                _ => String::new(),
-            },
+            FilterCompareType::GreaterEqual | FilterCompareType::LessEqual => {
+                Self::json_value_term(func_name, path, type_tag, value).unwrap_or_default()
+            }
             FilterCompareType::Less => {
                 *compare_type = FilterCompareType::LessEqual;
-                match func_name {
-                    "json_extract_int" => match value {
-                        Value::Int(i) if *i == i64::MIN => {
-                            *compare_type = FilterCompareType::AlwaysFalse;
-                            String::new()
-                        }
-                        Value::Int(i) => {
-                            format!("{path}{type_tag}{}", Self::encode_json_integer(i - 1))
-                        }
-                        _ => String::new(),
-                    },
-                    "json_extract_double" => Self::json_number(value)
-                        .map(|f| {
-                            format!("{path}{type_tag}{}", Self::encode_json_double(next_down(f)))
-                        })
-                        .unwrap_or_default(),
-                    "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                    _ => String::new(),
-                }
+                json_bound_term(func_name, path, type_tag, value, compare_type, false)
             }
-            FilterCompareType::LessEqual => match func_name {
-                "json_extract_int" => match value {
-                    Value::Int(i) => format!("{path}{type_tag}{}", Self::encode_json_integer(*i)),
-                    _ => String::new(),
-                },
-                "json_extract_double" => Self::json_number(value)
-                    .map(|f| format!("{path}{type_tag}{}", Self::encode_json_double(f)))
-                    .unwrap_or_default(),
-                "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
-                _ => String::new(),
-            },
             _ => String::new(),
         }
     }
+}
+
+fn json_contains_term(path: &str, value: &Value) -> String {
+    // C++ parses the token as a JSON literal and takes the tag from the parse.
+    let token = value.to_slt_string();
+    let (tag, encoded) =
+        FilterExpressionPushDownHelper::json_token(&token).unwrap_or((":s:", token));
+    path.to_string() + tag + &encoded
+}
+
+fn json_type_tag(func_name: &str) -> Option<&'static str> {
+    Some(match func_name {
+        "json_extract_int" | "json_extract_isnull" => ":i:",
+        "json_extract_double" => ":d:",
+        "json_extract_bool" => ":b:",
+        "json_extract_string" => ":s:",
+        "json_exists_path" => ":p:",
+        _ => return None,
+    })
+}
+
+fn json_equal_term(func_name: &str, path: &str, type_tag: &str, value: &Value) -> String {
+    if let Some(term) =
+        FilterExpressionPushDownHelper::json_value_term(func_name, path, type_tag, value)
+    {
+        return term;
+    }
+    match func_name {
+        "json_extract_bool" => match value {
+            Value::Bool(b) => format!("{path}{type_tag}{}", u8::from(*b)),
+            _ => String::new(),
+        },
+        "json_exists_path" => format!("{path}{type_tag}"),
+        "json_extract_isnull" => format!("{path}:n:"),
+        _ => String::new(),
+    }
+}
+
+fn json_bound_term(
+    func_name: &str,
+    path: &str,
+    type_tag: &str,
+    value: &Value,
+    compare_type: &mut FilterCompareType,
+    greater: bool,
+) -> String {
+    let term = match func_name {
+        "json_extract_int" => match value {
+            Value::Int(i) if greater && *i == i64::MAX || !greater && *i == i64::MIN => {
+                *compare_type = FilterCompareType::AlwaysFalse;
+                String::new()
+            }
+            Value::Int(i) => {
+                let moved = if greater { i + 1 } else { i - 1 };
+                format!(
+                    "{path}{type_tag}{}",
+                    FilterExpressionPushDownHelper::encode_json_integer(moved)
+                )
+            }
+            _ => String::new(),
+        },
+        "json_extract_double" => FilterExpressionPushDownHelper::json_number(value)
+            .map(|f| {
+                let moved = if greater { next_up(f) } else { next_down(f) };
+                format!(
+                    "{path}{type_tag}{}",
+                    FilterExpressionPushDownHelper::encode_json_double(moved)
+                )
+            })
+            .unwrap_or_default(),
+        "json_extract_string" if greater => {
+            format!("{path}{type_tag}{}\u{1}", value.to_slt_string())
+        }
+        "json_extract_string" => format!("{path}{type_tag}{}", value.to_slt_string()),
+        _ => String::new(),
+    };
+    term
 }
 
 fn rewrite_compare(value: &mut Value, compare_type: &mut FilterCompareType, greater: bool) {
@@ -909,118 +931,162 @@ impl ExpressionInfoTree<IndexScanInfo> {
         };
         match expr {
             Expr::Literal(_) => tree.info = IndexScanInfo::ValueExpr,
-            Expr::Column(i) => {
-                if let Some(name) = catalog.column_names.get(*i) {
-                    if let Some(info) = catalog.secondary.get(name) {
-                        tree.info = if info.kind.is_varchar() {
-                            IndexScanInfo::VarcharSecondaryIndexColumnExpr
-                        } else {
-                            IndexScanInfo::SecondaryIndexColumnExpr
-                        };
-                    }
-                }
-            }
+            Expr::Column(i) => tree.info = column_scan_info(catalog, *i),
             Expr::FullText(..) => tree.info = IndexScanInfo::FilterFulltextExpr,
             Expr::Cmp(a, op, b) => {
                 tree.children = vec![Self::build(a, catalog), Self::build(b, catalog)];
-                tree.info = if *op == CmpOp::Ne {
-                    IndexScanInfo::UnknownExpr
-                } else {
-                    classify_compare(
-                        tree.children[0].info,
-                        tree.children[1].info,
-                        *op == CmpOp::Eq,
-                    )
-                };
+                tree.info = compare_scan_info(&tree.children, *op);
             }
             Expr::And(a, b) | Expr::Or(a, b) => {
                 tree.children = vec![Self::build(a, catalog), Self::build(b, catalog)];
-                let all_column_like = tree.children.iter().all(|c| is_column_like(c.info));
-                let all_value = tree
-                    .children
-                    .iter()
-                    .all(|c| c.info == IndexScanInfo::ValueExpr);
-                if all_value {
-                    tree.info = IndexScanInfo::ValueExpr;
-                } else if !all_column_like {
-                    tree.info = if matches!(expr, Expr::And(..)) {
-                        IndexScanInfo::AndExpr
-                    } else {
-                        IndexScanInfo::OrExpr
-                    };
-                }
+                tree.info = logical_scan_info(&tree.children, matches!(expr, Expr::And(..)));
             }
             Expr::Func { name, args } => {
                 tree.children = args.iter().map(|a| Self::build(a, catalog)).collect();
-                let all_value = tree
-                    .children
-                    .iter()
-                    .all(|c| c.info == IndexScanInfo::ValueExpr);
-                if all_value {
-                    tree.info = IndexScanInfo::ValueExpr;
-                    return tree;
-                }
-                let upper = name.to_ascii_uppercase();
-                if upper == "AND" || upper == "OR" {
-                    let all_column_like = tree.children.iter().all(|c| is_column_like(c.info));
-                    if !all_column_like {
-                        tree.info = if upper == "AND" {
-                            IndexScanInfo::AndExpr
-                        } else {
-                            IndexScanInfo::OrExpr
-                        };
-                    }
-                    return tree;
-                }
-                if let Some(op) = compare_op(name) {
-                    if tree.children.len() == 2 {
-                        tree.info = classify_compare(
-                            tree.children[0].info,
-                            tree.children[1].info,
-                            op == CmpOp::Eq,
-                        );
-                    }
-                    return tree;
-                }
-                if is_json_index_function(name) {
-                    if let Some(Expr::Column(i)) = args.first() {
-                        if let Some(col) = catalog.column_names.get(*i) {
-                            if let Some(info) = catalog.secondary.get(col) {
-                                if info.json {
-                                    tree.info = IndexScanInfo::JsonSecondaryIndexFunctionExpr;
-                                }
-                            }
-                        }
-                    }
-                    return tree;
-                }
-                if cast_target(expr).is_some() {
-                    if let Some(child) = tree.children.first() {
-                        let child_info = child.info;
-                        if cast_valid(catalog, expr, child_info) {
-                            tree.info = child_info;
-                        }
-                    }
-                    return tree;
-                }
-                if !(matches!(upper.as_str(), "NOT" | "<>" | "!=")
-                    || (name == "-" && args.len() == 1))
-                {
-                    if let Some(key) = function_key(expr) {
-                        if let Some(info) = catalog.functional.get(&key) {
-                            tree.info = if info.kind == ColumnKind::Varchar {
-                                IndexScanInfo::VarcharSecondaryIndexFunctionExpr
-                            } else {
-                                IndexScanInfo::SecondaryIndexFunctionExpr
-                            };
-                        }
-                    }
-                }
+                tree.info = function_scan_info(name, args, &tree.children, catalog, expr);
             }
             _ => {}
         }
         tree
     }
+}
+
+fn column_scan_info(catalog: &IndexCatalog, index: usize) -> IndexScanInfo {
+    let Some(name) = catalog.column_names.get(index) else {
+        return IndexScanInfo::UnknownExpr;
+    };
+    let Some(info) = catalog.secondary.get(name) else {
+        return IndexScanInfo::UnknownExpr;
+    };
+    if info.kind.is_varchar() {
+        IndexScanInfo::VarcharSecondaryIndexColumnExpr
+    } else {
+        IndexScanInfo::SecondaryIndexColumnExpr
+    }
+}
+
+fn compare_scan_info(children: &[ExpressionInfoTree<IndexScanInfo>], op: CmpOp) -> IndexScanInfo {
+    if op == CmpOp::Ne {
+        return IndexScanInfo::UnknownExpr;
+    }
+    classify_compare(children[0].info, children[1].info, op == CmpOp::Eq)
+}
+
+fn logical_scan_info(
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+    is_and: bool,
+) -> IndexScanInfo {
+    let all_column_like = children.iter().all(|c| is_column_like(c.info));
+    let all_value = children.iter().all(|c| c.info == IndexScanInfo::ValueExpr);
+    if all_value {
+        IndexScanInfo::ValueExpr
+    } else if !all_column_like {
+        if is_and {
+            IndexScanInfo::AndExpr
+        } else {
+            IndexScanInfo::OrExpr
+        }
+    } else {
+        IndexScanInfo::UnknownExpr
+    }
+}
+
+fn function_scan_info(
+    name: &str,
+    args: &[Expr],
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+    catalog: &IndexCatalog,
+    expr: &Expr,
+) -> IndexScanInfo {
+    let all_value = children.iter().all(|c| c.info == IndexScanInfo::ValueExpr);
+    if all_value {
+        return IndexScanInfo::ValueExpr;
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(info) = logical_function_info(&upper, children) {
+        return info;
+    }
+    if let Some(info) = compare_function_info(name, children) {
+        return info;
+    }
+    if is_json_index_function(name) {
+        return json_index_function_info(args, catalog).unwrap_or(IndexScanInfo::UnknownExpr);
+    }
+    if cast_target(expr).is_some() {
+        return cast_function_info(expr, children, catalog).unwrap_or(IndexScanInfo::UnknownExpr);
+    }
+    named_function_info(name, &upper, args, expr, catalog).unwrap_or(IndexScanInfo::UnknownExpr)
+}
+
+fn logical_function_info(
+    upper: &str,
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+) -> Option<IndexScanInfo> {
+    if upper != "AND" && upper != "OR" {
+        return None;
+    }
+    let all_column_like = children.iter().all(|c| is_column_like(c.info));
+    Some(if !all_column_like {
+        if upper == "AND" {
+            IndexScanInfo::AndExpr
+        } else {
+            IndexScanInfo::OrExpr
+        }
+    } else {
+        IndexScanInfo::UnknownExpr
+    })
+}
+
+fn compare_function_info(
+    name: &str,
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+) -> Option<IndexScanInfo> {
+    let op = compare_op(name)?;
+    Some(if children.len() == 2 {
+        classify_compare(children[0].info, children[1].info, op == CmpOp::Eq)
+    } else {
+        IndexScanInfo::UnknownExpr
+    })
+}
+
+fn named_function_info(
+    name: &str,
+    upper: &str,
+    args: &[Expr],
+    expr: &Expr,
+    catalog: &IndexCatalog,
+) -> Option<IndexScanInfo> {
+    let excluded = matches!(upper, "NOT" | "<>" | "!=") || (name == "-" && args.len() == 1);
+    if excluded {
+        return None;
+    }
+    let key = function_key(expr)?;
+    let info = catalog.functional.get(&key)?;
+    Some(if info.kind == ColumnKind::Varchar {
+        IndexScanInfo::VarcharSecondaryIndexFunctionExpr
+    } else {
+        IndexScanInfo::SecondaryIndexFunctionExpr
+    })
+}
+
+fn json_index_function_info(args: &[Expr], catalog: &IndexCatalog) -> Option<IndexScanInfo> {
+    let Expr::Column(i) = args.first()? else {
+        return None;
+    };
+    let col = catalog.column_names.get(*i)?;
+    let info = catalog.secondary.get(col)?;
+    info.json
+        .then_some(IndexScanInfo::JsonSecondaryIndexFunctionExpr)
+}
+
+fn cast_function_info(
+    expr: &Expr,
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+    catalog: &IndexCatalog,
+) -> Option<IndexScanInfo> {
+    let child = children.first()?;
+    let child_info = child.info;
+    cast_valid(catalog, expr, child_info).then_some(child_info)
 }
 
 fn cast_valid(catalog: &IndexCatalog, cast: &Expr, child: IndexScanInfo) -> bool {
@@ -1113,94 +1179,7 @@ fn classify_compare(left: IndexScanInfo, right: IndexScanInfo, is_eq: bool) -> I
 // Bitmask
 // ---------------------------------------------------------------------------
 
-/// A row bitmask with the all-true fast path the C++ `Bitmask` carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bitmask {
-    count: u32,
-    all_true: bool,
-    values: RoaringBitmap,
-}
-
-impl Bitmask {
-    /// C++ `Bitmask(count)` (all true by default).
-    pub fn all_true(count: u32) -> Self {
-        Self {
-            count,
-            all_true: true,
-            values: RoaringBitmap::new(),
-        }
-    }
-
-    pub fn all_false(count: u32) -> Self {
-        Self {
-            count,
-            all_true: false,
-            values: RoaringBitmap::new(),
-        }
-    }
-
-    pub fn set_true(&mut self, row: u32) {
-        if row < self.count && !self.all_true {
-            self.values.insert(row);
-            if self.values.len() as u32 == self.count {
-                self.all_true = true;
-                self.values.clear();
-            }
-        }
-    }
-
-    pub fn set_all_false(&mut self) {
-        self.all_true = false;
-        self.values.clear();
-    }
-
-    pub fn is_true(&self, row: u32) -> bool {
-        row < self.count && (self.all_true || self.values.contains(row))
-    }
-
-    pub fn count_true(&self) -> u32 {
-        if self.all_true {
-            self.count
-        } else {
-            self.values.len() as u32
-        }
-    }
-
-    pub fn count_false(&self) -> u32 {
-        self.count - self.count_true()
-    }
-
-    pub fn is_all_true(&self) -> bool {
-        self.all_true
-    }
-
-    pub fn merge_and(&mut self, other: &Bitmask) {
-        if self.all_true {
-            *self = other.clone();
-            return;
-        }
-        if other.all_true {
-            return;
-        }
-        self.values &= &other.values;
-    }
-
-    pub fn merge_or(&mut self, other: &Bitmask) {
-        if other.all_true {
-            self.all_true = true;
-            self.values.clear();
-            return;
-        }
-        if self.all_true {
-            return;
-        }
-        self.values |= &other.values;
-        if self.values.len() as u32 == self.count {
-            self.all_true = true;
-            self.values.clear();
-        }
-    }
-}
+pub use common::bitmask::Bitmask;
 
 // ---------------------------------------------------------------------------
 // Evaluators
@@ -1341,6 +1320,11 @@ impl FulltextQuery {
     }
 }
 
+fn fulltext_index_of<'a>(ctx: &IndexEvalContext<'a>) -> Result<&'a dyn FulltextIndex> {
+    ctx.fulltext
+        .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))
+}
+
 /// C++ `IndexFilterEvaluatorFulltext`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFilterEvaluatorFulltext {
@@ -1360,6 +1344,59 @@ pub struct IndexFilterEvaluatorFulltext {
     pub threshold_group: Option<u64>,
     pub similarity: FulltextSimilarity,
     pub optimized: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DocCombine {
+    And,
+    Or,
+}
+
+fn combine_doc_lists(
+    combine: DocCombine,
+    minimum_should_match: usize,
+    children: &[FulltextQuery],
+    query_set: &mut impl FnMut(&FulltextQuery) -> Result<BTreeSet<u32>>,
+    reserve: &impl Fn(usize) -> Result<()>,
+) -> Result<Vec<u32>> {
+    match combine {
+        DocCombine::And => {
+            let mut acc: Option<BTreeSet<u32>> = None;
+            for child in children {
+                let set = query_set(child)?;
+                acc = Some(match acc {
+                    None => set,
+                    Some(prev) => {
+                        reserve_fulltext_rows(reserve, prev.len().min(set.len()))?;
+                        prev.intersection(&set).copied().collect()
+                    }
+                });
+            }
+            let intersection = acc.unwrap_or_default();
+            reserve(intersection.len().saturating_mul(size_of::<u32>()))?;
+            Ok(intersection.into_iter().collect())
+        }
+        DocCombine::Or => {
+            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for child in children {
+                for doc in query_set(child)? {
+                    if let Some(count) = counts.get_mut(&doc) {
+                        *count += 1;
+                    } else {
+                        reserve_fulltext_rows(reserve, 1)?;
+                        counts.insert(doc, 1);
+                    }
+                }
+            }
+            let minimum = minimum_should_match.min(children.len()).max(1);
+            reserve(counts.len().saturating_mul(size_of::<u32>()))?;
+            Ok(counts
+                .into_iter()
+                .filter(|(_, n)| *n >= minimum)
+                .map(|(doc, _)| doc)
+                .collect())
+        }
+    }
 }
 
 impl IndexFilterEvaluatorFulltext {
@@ -1405,9 +1442,7 @@ impl IndexFilterEvaluatorFulltext {
         ctx: &IndexEvalContext<'_>,
         reserve: impl Fn(usize) -> Result<()>,
     ) -> Result<Bitmask> {
-        let index = ctx
-            .fulltext
-            .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
+        let index = fulltext_index_of(ctx)?;
         self.evaluate_tree(&self.query_tree, index, ctx.row_count, &reserve)
     }
 
@@ -1426,57 +1461,13 @@ impl IndexFilterEvaluatorFulltext {
             let mask = self.term_mask(&terms, minimum, index, row_count, reserve)?;
             return self.apply_threshold(query, index, row_count, mask, reserve);
         }
-        let set_for = |child: &FulltextQuery| -> Result<BTreeSet<u32>> {
-            if let FulltextQuery::Term(term) = child {
-                if term.is_empty() {
-                    return Ok(BTreeSet::new());
-                }
-                let rows = index.postings(self.column, self.index.as_deref(), term);
-                reserve_fulltext_rows(reserve, rows.len())?;
-                Ok(rows.into_iter().collect())
-            } else {
-                let mask = self.evaluate_tree(child, index, row_count, reserve)?;
-                reserve_fulltext_rows(reserve, mask.count_true() as usize)?;
-                Ok((0..row_count).filter(|row| mask.is_true(*row)).collect())
-            }
-        };
         let docs: Vec<u32> = match query {
             FulltextQuery::Term(_) => unreachable!("single terms use the streaming path"),
             FulltextQuery::And(children) => {
-                let mut acc: Option<BTreeSet<u32>> = None;
-                for child in children {
-                    let set = set_for(child)?;
-                    acc = Some(match acc {
-                        None => set,
-                        Some(prev) => {
-                            reserve_fulltext_rows(reserve, prev.len().min(set.len()))?;
-                            prev.intersection(&set).copied().collect()
-                        }
-                    });
-                }
-                let intersection = acc.unwrap_or_default();
-                reserve(intersection.len().saturating_mul(size_of::<u32>()))?;
-                intersection.into_iter().collect()
+                self.query_docs(children, index, row_count, reserve, DocCombine::And)?
             }
             FulltextQuery::Or(children) => {
-                let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-                for child in children {
-                    for doc in set_for(child)? {
-                        if let Some(count) = counts.get_mut(&doc) {
-                            *count += 1;
-                        } else {
-                            reserve_fulltext_rows(reserve, 1)?;
-                            counts.insert(doc, 1);
-                        }
-                    }
-                }
-                let minimum = self.minimum_should_match.min(children.len()).max(1);
-                reserve(counts.len().saturating_mul(size_of::<u32>()))?;
-                counts
-                    .into_iter()
-                    .filter(|(_, n)| *n >= minimum)
-                    .map(|(doc, _)| doc)
-                    .collect()
+                self.query_docs(children, index, row_count, reserve, DocCombine::Or)?
             }
         };
         // Providers with an infallible postings method can latch a budget
@@ -1489,6 +1480,45 @@ impl IndexFilterEvaluatorFulltext {
             }
         }
         self.apply_threshold(query, index, row_count, mask, reserve)
+    }
+
+    fn query_doc_set(
+        &self,
+        child: &FulltextQuery,
+        index: &dyn FulltextIndex,
+        row_count: u32,
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<BTreeSet<u32>> {
+        if let FulltextQuery::Term(term) = child {
+            if term.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            let rows = index.postings(self.column, self.index.as_deref(), term);
+            reserve_fulltext_rows(reserve, rows.len())?;
+            return Ok(rows.into_iter().collect());
+        }
+        let mask = self.evaluate_tree(child, index, row_count, reserve)?;
+        reserve_fulltext_rows(reserve, mask.count_true() as usize)?;
+        Ok((0..row_count).filter(|row| mask.is_true(*row)).collect())
+    }
+
+    fn query_docs(
+        &self,
+        children: &[FulltextQuery],
+        index: &dyn FulltextIndex,
+        row_count: u32,
+        reserve: &impl Fn(usize) -> Result<()>,
+        combine: DocCombine,
+    ) -> Result<Vec<u32>> {
+        let mut query_set =
+            |child: &FulltextQuery| self.query_doc_set(child, index, row_count, reserve);
+        combine_doc_lists(
+            combine,
+            self.minimum_should_match,
+            children,
+            &mut query_set,
+            reserve,
+        )
     }
 
     /// Flat unions and intersections can stream postings into sparse bitmaps.
@@ -1630,9 +1660,7 @@ impl IndexFilterEvaluatorFulltextGroup {
         ctx: &IndexEvalContext<'_>,
         reserve: impl Fn(usize) -> Result<()>,
     ) -> Result<Bitmask> {
-        let index = ctx
-            .fulltext
-            .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
+        let index = fulltext_index_of(ctx)?;
         if self.can_union_masks() {
             return self.union_masks(ctx, &reserve);
         }
@@ -1739,61 +1767,15 @@ impl IndexFilterEvaluatorSecondary {
         if self.column_id != other.column_id {
             return Err(Error::Unexpected("merge of different columns".into()));
         }
-        let mut merged = Vec::new();
         let mut left = self.ranges.clone();
         let mut right = other.ranges.clone();
         left.sort_by(|a, b| cmp_value(&a.0, &b.0));
         right.sort_by(|a, b| cmp_value(&a.0, &b.0));
-        match op {
-            EvaluatorType::Or => {
-                let mut all = left;
-                all.extend(right);
-                all.sort_by(|a, b| cmp_value(&a.0, &b.0));
-                for range in all {
-                    match merged.last_mut() {
-                        Some((_, end)) if cmp_value(&range.0, end) != Ordering::Greater => {
-                            if cmp_value(&range.1, end) == Ordering::Greater {
-                                *end = range.1;
-                            }
-                        }
-                        _ => merged.push(range),
-                    }
-                }
-            }
-            EvaluatorType::And => {
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < left.len() && j < right.len() {
-                    let (s1, e1) = &left[i];
-                    let (s2, e2) = &right[j];
-                    if cmp_value(e1, s2) == Ordering::Less {
-                        i += 1;
-                        continue;
-                    }
-                    if cmp_value(e2, s1) == Ordering::Less {
-                        j += 1;
-                        continue;
-                    }
-                    let start = if cmp_value(s1, s2) == Ordering::Less {
-                        s2.clone()
-                    } else {
-                        s1.clone()
-                    };
-                    let end = if cmp_value(e1, e2) == Ordering::Less {
-                        e1.clone()
-                    } else {
-                        e2.clone()
-                    };
-                    merged.push((start, end));
-                    if cmp_value(e1, e2) != Ordering::Greater {
-                        i += 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-            }
+        self.ranges = match op {
+            EvaluatorType::Or => merge_secondary_or(left, right),
+            EvaluatorType::And => merge_secondary_and(&left, &right),
             _ => return Err(Error::Invalid("merge only supports AND/OR".into())),
-        }
-        self.ranges = merged;
+        };
         Ok(())
     }
 
@@ -1812,6 +1794,61 @@ impl IndexFilterEvaluatorSecondary {
         }
         Ok(mask)
     }
+}
+
+fn merge_secondary_or(
+    left: Vec<(Value, Value)>,
+    right: Vec<(Value, Value)>,
+) -> Vec<(Value, Value)> {
+    let mut all = left;
+    all.extend(right);
+    all.sort_by(|a, b| cmp_value(&a.0, &b.0));
+    let mut merged: Vec<(Value, Value)> = Vec::new();
+    for range in all {
+        match merged.last_mut() {
+            Some((_, end)) if cmp_value(&range.0, end) != Ordering::Greater => {
+                if cmp_value(&range.1, end) == Ordering::Greater {
+                    *end = range.1;
+                }
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+fn merge_secondary_and(left: &[(Value, Value)], right: &[(Value, Value)]) -> Vec<(Value, Value)> {
+    let mut merged = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        let (s1, e1) = &left[i];
+        let (s2, e2) = &right[j];
+        if cmp_value(e1, s2) == Ordering::Less {
+            i += 1;
+            continue;
+        }
+        if cmp_value(e2, s1) == Ordering::Less {
+            j += 1;
+            continue;
+        }
+        let start = if cmp_value(s1, s2) == Ordering::Less {
+            s2.clone()
+        } else {
+            s1.clone()
+        };
+        let end = if cmp_value(e1, e2) == Ordering::Less {
+            e1.clone()
+        } else {
+            e2.clone()
+        };
+        merged.push((start, end));
+        if cmp_value(e1, e2) != Ordering::Greater {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    merged
 }
 
 fn cmp_value(a: &Value, b: &Value) -> Ordering {
@@ -2037,36 +2074,49 @@ fn merge_fulltext(
         *target = Some(input);
         return;
     };
-    let mergeable = current.column == input.column
+    if !fulltext_mergeable(current, &input) {
+        other.push(IndexFilterEvaluator::Fulltext(input));
+        return;
+    }
+    let left = std::mem::replace(&mut current.query_tree, FulltextQuery::Term(String::new()));
+    let Some(new_tree) = combine_fulltext_query(left, input.query_tree.clone(), op) else {
+        return;
+    };
+    current.query_tree = new_tree;
+    current.src_expr = combine_fulltext_expr(current.src_expr.clone(), input.src_expr.clone(), op);
+    current.optimized = false;
+}
+
+fn fulltext_mergeable(
+    current: &IndexFilterEvaluatorFulltext,
+    input: &IndexFilterEvaluatorFulltext,
+) -> bool {
+    current.column == input.column
         && current.index == input.index
         && !current.have_minimum_should_match_option()
         && !input.have_minimum_should_match_option()
         && current.score_threshold <= 0.0
         && input.score_threshold <= 0.0
-        && current.similarity == input.similarity;
-    if !mergeable {
-        other.push(IndexFilterEvaluator::Fulltext(input));
-        return;
+        && current.similarity == input.similarity
+}
+
+fn combine_fulltext_query(
+    left: FulltextQuery,
+    right: FulltextQuery,
+    op: EvaluatorType,
+) -> Option<FulltextQuery> {
+    Some(match op {
+        EvaluatorType::And => FulltextQuery::And(vec![left, right]),
+        EvaluatorType::Or => FulltextQuery::Or(vec![left, right]),
+        _ => return None,
+    })
+}
+
+fn combine_fulltext_expr(left: Expr, right: Expr, op: EvaluatorType) -> Expr {
+    match op {
+        EvaluatorType::And => Expr::And(Box::new(left), Box::new(right)),
+        _ => Expr::Or(Box::new(left), Box::new(right)),
     }
-    let left = std::mem::replace(&mut current.query_tree, FulltextQuery::Term(String::new()));
-    let new_tree = match op {
-        EvaluatorType::And => FulltextQuery::And(vec![left, input.query_tree.clone()]),
-        EvaluatorType::Or => FulltextQuery::Or(vec![left, input.query_tree.clone()]),
-        _ => return,
-    };
-    current.query_tree = new_tree;
-    let combined = match op {
-        EvaluatorType::And => Expr::And(
-            Box::new(current.src_expr.clone()),
-            Box::new(input.src_expr.clone()),
-        ),
-        _ => Expr::Or(
-            Box::new(current.src_expr.clone()),
-            Box::new(input.src_expr.clone()),
-        ),
-    };
-    current.src_expr = combined;
-    current.optimized = false;
 }
 
 /// The first `filter_fulltext` column in `expr`.
@@ -2079,6 +2129,39 @@ fn first_fulltext_column(expr: &Expr) -> Option<usize> {
         Expr::Not(a) => first_fulltext_column(a),
         _ => None,
     }
+}
+
+fn finish_logical_evaluator(
+    mut secondary: Vec<IndexFilterEvaluatorSecondary>,
+    fulltext: Option<Box<IndexFilterEvaluatorFulltext>>,
+    mut other: Vec<IndexFilterEvaluator>,
+    combine: EvaluatorType,
+    empty_children: IndexFilterEvaluator,
+    simplify_failure: IndexFilterEvaluator,
+    wrap: impl FnOnce(IndexFilterEvaluatorLogicalChildren) -> IndexFilterEvaluator,
+) -> IndexFilterEvaluator {
+    if !simplify_secondary(&mut secondary, combine) {
+        return simplify_failure;
+    }
+    if secondary.is_empty() && other.is_empty() && fulltext.is_none() {
+        return empty_children;
+    }
+    if secondary.is_empty() && other.is_empty() {
+        return IndexFilterEvaluator::Fulltext(fulltext.unwrap());
+    }
+    if fulltext.is_none() {
+        if secondary.is_empty() && other.len() == 1 {
+            return other.pop().unwrap();
+        }
+        if secondary.len() == 1 && other.is_empty() {
+            return IndexFilterEvaluator::Secondary(secondary.pop().unwrap());
+        }
+    }
+    wrap(IndexFilterEvaluatorLogicalChildren {
+        secondary,
+        fulltext,
+        other,
+    })
 }
 
 /// C++ `IndexFilterEvaluatorBuildFromAnd`.
@@ -2113,28 +2196,15 @@ pub fn index_filter_evaluator_build_from_and(
             other_child => other.push(other_child),
         }
     }
-    if !simplify_secondary(&mut secondary, combine) {
-        return IndexFilterEvaluator::AllFalse;
-    }
-    if secondary.is_empty() && other.is_empty() && fulltext.is_none() {
-        return IndexFilterEvaluator::AllTrue;
-    }
-    if secondary.is_empty() && other.is_empty() {
-        return IndexFilterEvaluator::Fulltext(fulltext.unwrap());
-    }
-    if fulltext.is_none() {
-        if secondary.is_empty() && other.len() == 1 {
-            return other.pop().unwrap();
-        }
-        if secondary.len() == 1 && other.is_empty() {
-            return IndexFilterEvaluator::Secondary(secondary.pop().unwrap());
-        }
-    }
-    IndexFilterEvaluator::And(IndexFilterEvaluatorLogicalChildren {
+    finish_logical_evaluator(
         secondary,
         fulltext,
         other,
-    })
+        combine,
+        IndexFilterEvaluator::AllTrue,
+        IndexFilterEvaluator::AllFalse,
+        IndexFilterEvaluator::And,
+    )
 }
 
 fn add_fulltext_group_fields(
@@ -2168,55 +2238,89 @@ pub fn index_filter_evaluator_build_from_or(
     }
     candidates.retain(|c| c.kind() != EvaluatorType::AllFalse);
     for child in candidates {
-        match child {
-            IndexFilterEvaluator::Secondary(s) => secondary.push(s),
-            IndexFilterEvaluator::Fulltext(f) if f.threshold_group.is_some() => {
-                let id = f.threshold_group.unwrap();
-                let score_threshold = f.score_threshold;
-                add_fulltext_group_fields(&mut groups, id, score_threshold, std::iter::once(*f));
+        add_or_candidate(
+            child,
+            &mut secondary,
+            &mut fulltext,
+            &mut other,
+            &mut groups,
+        );
+    }
+    other.extend(finish_fulltext_groups(groups));
+    finish_logical_evaluator(
+        secondary,
+        fulltext,
+        other,
+        combine,
+        IndexFilterEvaluator::AllFalse,
+        IndexFilterEvaluator::AllTrue,
+        IndexFilterEvaluator::Or,
+    )
+}
+
+fn add_or_candidate(
+    child: IndexFilterEvaluator,
+    secondary: &mut Vec<IndexFilterEvaluatorSecondary>,
+    fulltext: &mut Option<Box<IndexFilterEvaluatorFulltext>>,
+    other: &mut Vec<IndexFilterEvaluator>,
+    groups: &mut BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)>,
+) {
+    let combine = EvaluatorType::Or;
+    match child {
+        IndexFilterEvaluator::Secondary(s) => secondary.push(s),
+        IndexFilterEvaluator::Fulltext(f) if f.threshold_group.is_some() => {
+            let id = f.threshold_group.unwrap();
+            let score_threshold = f.score_threshold;
+            add_fulltext_group_fields(groups, id, score_threshold, std::iter::once(*f));
+        }
+        IndexFilterEvaluator::Fulltext(f) => merge_fulltext(fulltext, other, f, combine),
+        IndexFilterEvaluator::FulltextGroup(g) => {
+            if let Some(id) = g.threshold_group {
+                let score_threshold = g.score_threshold;
+                add_fulltext_group_fields(groups, id, score_threshold, g.fields);
+            } else {
+                other.push(IndexFilterEvaluator::FulltextGroup(g));
             }
-            IndexFilterEvaluator::Fulltext(f) => {
-                merge_fulltext(&mut fulltext, &mut other, f, combine)
-            }
-            IndexFilterEvaluator::FulltextGroup(g) => {
-                if let Some(id) = g.threshold_group {
-                    let score_threshold = g.score_threshold;
-                    add_fulltext_group_fields(&mut groups, id, score_threshold, g.fields);
+        }
+        IndexFilterEvaluator::Or(c) => {
+            secondary.extend(c.secondary);
+            if let Some(f) = c.fulltext {
+                if let Some(id) = f.threshold_group {
+                    let score_threshold = f.score_threshold;
+                    add_fulltext_group_fields(groups, id, score_threshold, std::iter::once(*f));
                 } else {
-                    other.push(IndexFilterEvaluator::FulltextGroup(g));
+                    merge_fulltext(fulltext, other, f, combine);
                 }
             }
-            IndexFilterEvaluator::Or(c) => {
-                secondary.extend(c.secondary);
-                if let Some(f) = c.fulltext {
-                    if let Some(id) = f.threshold_group {
-                        let score_threshold = f.score_threshold;
-                        add_fulltext_group_fields(
-                            &mut groups,
-                            id,
-                            score_threshold,
-                            std::iter::once(*f),
-                        );
-                    } else {
-                        merge_fulltext(&mut fulltext, &mut other, f, combine);
-                    }
-                }
-                for nested in c.other {
-                    if let IndexFilterEvaluator::FulltextGroup(g) = nested {
-                        if let Some(id) = g.threshold_group {
-                            let score_threshold = g.score_threshold;
-                            add_fulltext_group_fields(&mut groups, id, score_threshold, g.fields);
-                            continue;
-                        }
-                        other.push(IndexFilterEvaluator::FulltextGroup(g));
-                    } else {
-                        other.push(nested);
-                    }
-                }
+            extend_or_nested_children(c.other, other, groups);
+        }
+        other_child => other.push(other_child),
+    }
+}
+
+fn extend_or_nested_children(
+    nested: Vec<IndexFilterEvaluator>,
+    other: &mut Vec<IndexFilterEvaluator>,
+    groups: &mut BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)>,
+) {
+    for nested in nested {
+        if let IndexFilterEvaluator::FulltextGroup(g) = nested {
+            if let Some(id) = g.threshold_group {
+                let score_threshold = g.score_threshold;
+                add_fulltext_group_fields(groups, id, score_threshold, g.fields);
+                continue;
             }
-            other_child => other.push(other_child),
+            other.push(IndexFilterEvaluator::FulltextGroup(g));
+        } else {
+            other.push(nested);
         }
     }
+}
+
+fn finish_fulltext_groups(
+    groups: BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)>,
+) -> Vec<IndexFilterEvaluator> {
+    let mut out = Vec::with_capacity(groups.len());
     for (id, (score_threshold, fields)) in groups {
         let mut normalized = Vec::with_capacity(fields.len());
         for mut field in fields {
@@ -2224,7 +2328,7 @@ pub fn index_filter_evaluator_build_from_or(
             field.threshold_group = None;
             normalized.push(field);
         }
-        other.push(IndexFilterEvaluator::FulltextGroup(Box::new(
+        out.push(IndexFilterEvaluator::FulltextGroup(Box::new(
             IndexFilterEvaluatorFulltextGroup {
                 fields: normalized,
                 score_threshold,
@@ -2232,28 +2336,7 @@ pub fn index_filter_evaluator_build_from_or(
             },
         )));
     }
-    if !simplify_secondary(&mut secondary, combine) {
-        return IndexFilterEvaluator::AllTrue;
-    }
-    if secondary.is_empty() && other.is_empty() && fulltext.is_none() {
-        return IndexFilterEvaluator::AllFalse;
-    }
-    if secondary.is_empty() && other.is_empty() {
-        return IndexFilterEvaluator::Fulltext(fulltext.unwrap());
-    }
-    if fulltext.is_none() {
-        if secondary.is_empty() && other.len() == 1 {
-            return other.pop().unwrap();
-        }
-        if secondary.len() == 1 && other.is_empty() {
-            return IndexFilterEvaluator::Secondary(secondary.pop().unwrap());
-        }
-    }
-    IndexFilterEvaluator::Or(IndexFilterEvaluatorLogicalChildren {
-        secondary,
-        fulltext,
-        other,
-    })
+    out
 }
 
 /// C++ `SimplifySecondaryIndexEvaluators`: merge intervals per column.
@@ -2301,7 +2384,7 @@ pub struct IndexScanFilterExpressionPushDownResult {
     pub index_filter_evaluator: IndexFilterEvaluator,
 }
 
-fn and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
+pub(crate) fn and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
     match exprs.len() {
         0 => None,
         1 => exprs.pop(),
@@ -2396,56 +2479,16 @@ fn parse_fulltext_query(
     options: &str,
     catalog: &IndexCatalog,
 ) -> (FulltextQuery, Option<String>) {
-    // C++ `SearchDriver::ParseSingleWithFields` builds a boolean expression
-    // when the text has the query syntax (`a AND b`, `a OR b`), and an
-    // `OrQueryNode` over the analyzed terms otherwise; only `operator=and`
-    // asks for an `AndQueryNode`. The boolean keywords are operators in that
-    // grammar, not terms.
     let and = options
         .split(';')
         .any(|p| p.trim().eq_ignore_ascii_case("operator=and"));
     let wanted_index = crate::fulltext_index_option(options);
-    let analyzed = catalog
-        .fulltext_terms
-        .iter()
-        .find(|ft| {
-            Some(ft.column.as_str()) == column
-                && ft.text == text
-                && ft.index.as_deref() == wanted_index
-        })
-        .or_else(|| {
-            // An explicit named index must not adopt the unnamed analysis:
-            // that entry describes a different analyzer and a different index.
-            if wanted_index.is_some() {
-                return None;
-            }
-            catalog.fulltext_terms.iter().find(|ft| {
-                Some(ft.column.as_str()) == column && ft.text == text && ft.index.is_none()
-            })
-        });
+    let analyzed = find_fulltext_analysis(catalog, column, text, wanted_index);
     let effective_index = match analyzed {
         Some(ft) => ft.index.clone(),
         None => wanted_index.map(str::to_owned),
     };
-    let literal_terms = || -> Vec<String> {
-        text.split_whitespace()
-            .map(|t| {
-                t.trim_matches(|c| c == '"' || c == '\'' || c == '(' || c == ')')
-                    .to_ascii_lowercase()
-            })
-            .filter(|t| !t.is_empty() && t != "or" && t != "and" && t != "not")
-            .collect()
-    };
-    let terms: Vec<String> = match analyzed.map(|ft| ft.terms.as_slice()) {
-        Some(terms) if !terms.is_empty() => terms.to_vec(),
-        // A named sparse-gram index emits no gram for a run shorter than its
-        // minimum: keep that index, but let the provider test the literal run
-        // against the row instead of turning the empty analysis into a
-        // predicate that matches nothing.
-        Some(_) if effective_index.is_some() => literal_terms(),
-        Some(_) => Vec::new(),
-        None => literal_terms(),
-    };
+    let terms = choose_fulltext_terms(analyzed, text, effective_index.as_deref());
     let queries: Vec<FulltextQuery> = terms.into_iter().map(FulltextQuery::Term).collect();
     let query = if queries.is_empty() {
         FulltextQuery::Term(String::new())
@@ -2455,6 +2498,53 @@ fn parse_fulltext_query(
         FulltextQuery::Or(queries)
     };
     (query, effective_index)
+}
+
+fn find_fulltext_analysis<'a>(
+    catalog: &'a IndexCatalog,
+    column: Option<&str>,
+    text: &str,
+    wanted_index: Option<&str>,
+) -> Option<&'a FulltextTerms> {
+    catalog
+        .fulltext_terms
+        .iter()
+        .find(|ft| {
+            Some(ft.column.as_str()) == column
+                && ft.text == text
+                && ft.index.as_deref() == wanted_index
+        })
+        .or_else(|| {
+            if wanted_index.is_some() {
+                return None;
+            }
+            catalog.fulltext_terms.iter().find(|ft| {
+                Some(ft.column.as_str()) == column && ft.text == text && ft.index.is_none()
+            })
+        })
+}
+
+fn choose_fulltext_terms(
+    analyzed: Option<&FulltextTerms>,
+    text: &str,
+    effective_index: Option<&str>,
+) -> Vec<String> {
+    match analyzed.map(|ft| ft.terms.as_slice()) {
+        Some(terms) if !terms.is_empty() => terms.to_vec(),
+        Some(_) if effective_index.is_some() => literal_fulltext_terms(text),
+        Some(_) => Vec::new(),
+        None => literal_fulltext_terms(text),
+    }
+}
+
+fn literal_fulltext_terms(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c| c == '"' || c == '\'' || c == '(' || c == ')')
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty() && t != "or" && t != "and" && t != "not")
+        .collect()
 }
 
 fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilterEvaluatorFulltext> {
@@ -2552,6 +2642,16 @@ fn secondary_from_compare(
     Ok(IndexFilterEvaluator::Secondary(evaluator))
 }
 
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        other => other,
+    }
+}
+
 fn json_compare_evaluator(
     tree: &ExpressionInfoTree<IndexScanInfo>,
     catalog: &IndexCatalog,
@@ -2560,32 +2660,16 @@ fn json_compare_evaluator(
     let Some((a, op, b)) = compare_parts(&tree.expr) else {
         return Ok(IndexFilterEvaluator::AllTrue);
     };
-    let op = if reverse {
-        match op {
-            CmpOp::Lt => CmpOp::Gt,
-            CmpOp::Le => CmpOp::Ge,
-            CmpOp::Gt => CmpOp::Lt,
-            CmpOp::Ge => CmpOp::Le,
-            other => other,
-        }
-    } else {
-        op
-    };
+    let op = if reverse { flip_cmp(op) } else { op };
     let (json_expr, value_expr) = if reverse { (b, a) } else { (a, b) };
     let Expr::Func { name, args } = json_expr else {
         return Ok(IndexFilterEvaluator::AllTrue);
     };
     let func_name = name.to_ascii_lowercase();
-    let path = args
-        .get(1)
-        .and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
-        .map(|v| v.to_slt_string())
-        .unwrap_or_else(|| "$".to_string());
+    let path = json_path_value(args, "$");
     let raw = FilterExpressionPushDownHelper::calc_value_result(value_expr)?;
     let mut compare = filter_compare_of(op)
         .ok_or_else(|| Error::Invalid("cannot push '<>' into a JSON index".into()))?;
-    // `build_json_term` rewrites `>` into `>=` of the neighbouring value, so the
-    // comparison the statement wrote is kept for the integer fallback below.
     let original_compare = compare;
     let term =
         FilterExpressionPushDownHelper::build_json_term(&func_name, &path, &raw, &mut compare);
@@ -2593,35 +2677,57 @@ fn json_compare_evaluator(
         return Ok(IndexFilterEvaluator::AllFalse);
     }
     if term.is_empty() {
-        // The operand is not a value this path can hold (`json_extract_int` of a
-        // string, say). Answering from an empty term would select nothing at
-        // all, so let the residual predicate decide instead.
         return Ok(IndexFilterEvaluator::AllTrue);
     }
+    let mut evaluator = json_secondary_for(&tree.expr, json_expr, term, compare, catalog)?;
+    add_json_double_int_range(&mut evaluator, &func_name, &path, &raw, original_compare);
+    Ok(IndexFilterEvaluator::Secondary(evaluator))
+}
+
+fn json_path_value(args: &[Expr], default: &str) -> String {
+    args.get(1)
+        .and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
+        .map(|v| v.to_slt_string())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn json_secondary_for(
+    src_expr: &Expr,
+    json_expr: &Expr,
+    term: String,
+    compare: FilterCompareType,
+    catalog: &IndexCatalog,
+) -> Result<IndexFilterEvaluatorSecondary> {
     let column = find_column(json_expr)
         .ok_or_else(|| Error::Invalid("JSON index expression has no column".into()))?;
     let info = catalog.secondary_for(column).ok_or_else(|| {
         Error::Invalid("no JSON secondary index for the pushed-down column".into())
     })?;
-    let mut evaluator = IndexFilterEvaluatorSecondary::make(
-        tree.expr.clone(),
+    IndexFilterEvaluatorSecondary::make(
+        src_expr.clone(),
         column,
         info.kind,
         true,
         compare,
         Value::Str(term),
-    )?;
-    // C++ `filter_expression_push_down_indexscanfilter_impl.cpp:771-820`: a JSON
-    // number written as an integer (`{"score": 1}`) is read back as `1.0`, so
-    // the flattener wrote a `:i:` term and the `:d:` range alone misses it.
-    if func_name == "json_extract_double" {
-        if let Some(value) = FilterExpressionPushDownHelper::json_number(&raw) {
-            if let Some(range) = json_int_term_range(&path, value, original_compare) {
-                evaluator.add_range(range);
-            }
+    )
+}
+
+fn add_json_double_int_range(
+    evaluator: &mut IndexFilterEvaluatorSecondary,
+    func_name: &str,
+    path: &str,
+    raw: &Value,
+    original_compare: FilterCompareType,
+) {
+    if func_name != "json_extract_double" {
+        return;
+    }
+    if let Some(value) = FilterExpressionPushDownHelper::json_number(raw) {
+        if let Some(range) = json_int_term_range(path, value, original_compare) {
+            evaluator.add_range(range);
         }
     }
-    Ok(IndexFilterEvaluator::Secondary(evaluator))
 }
 
 /// The `:i:` range a `json_extract_double` predicate has to probe as well.
@@ -2682,61 +2788,62 @@ fn json_function_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Result<IndexF
         return Ok(IndexFilterEvaluator::AllTrue);
     };
     let func_name = name.to_ascii_lowercase();
-    let column = find_column(expr)
-        .ok_or_else(|| Error::Invalid("JSON index function has no column".into()))?;
-    let info = catalog.secondary_for(column).ok_or_else(|| {
-        Error::Invalid("no JSON secondary index for the pushed-down column".into())
-    })?;
+    let (column, kind) = json_column_kind(expr, catalog)?;
     let mut compare = FilterCompareType::Equal;
-    let (path, value) = match func_name.as_str() {
-        "json_contains" if args.len() >= 3 => (
-            FilterExpressionPushDownHelper::calc_value_result(&args[1])?.to_slt_string(),
-            FilterExpressionPushDownHelper::calc_value_result(&args[2])?,
-        ),
-        "json_contains" if args.len() >= 2 => (
-            "$".to_string(),
-            FilterExpressionPushDownHelper::calc_value_result(&args[1])?,
-        ),
-        "json_exists_path" => (
-            args.get(1)
-                .and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
-                .map(|v| v.to_slt_string())
-                .unwrap_or_default(),
-            Value::Bool(true),
-        ),
-        _ => (
-            args.get(1)
-                .and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
-                .map(|v| v.to_slt_string())
-                .unwrap_or_default(),
-            args.get(2)
-                .and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
-                .unwrap_or(Value::Bool(true)),
-        ),
-    };
+    let (path, value) = json_function_args(&func_name, args)?;
     let term =
         FilterExpressionPushDownHelper::build_json_term(&func_name, &path, &value, &mut compare);
     if term.is_empty() {
-        // Nothing the index could key on (an operand of another type, a
-        // non-finite number): the row filter answers it.
         return Ok(IndexFilterEvaluator::AllTrue);
     }
     let mut evaluator = IndexFilterEvaluatorSecondary::make(
         expr.clone(),
         column,
-        info.kind,
+        kind,
         true,
         compare,
         Value::Str(term),
     )?;
-    // `json_contains` matches `50` and `50.0` alike, and the flattener writes a
-    // numeric element under both tags, so the probe covers the other one too.
     if func_name == "json_contains" {
         if let Some(alias) = FilterExpressionPushDownHelper::json_contains_alias(&path, &value) {
             evaluator.add_range((Value::Str(alias.clone()), Value::Str(alias)));
         }
     }
     Ok(IndexFilterEvaluator::Secondary(evaluator))
+}
+
+fn json_column_kind(expr: &Expr, catalog: &IndexCatalog) -> Result<(usize, ColumnKind)> {
+    let column = find_column(expr)
+        .ok_or_else(|| Error::Invalid("JSON index function has no column".into()))?;
+    let info = catalog.secondary_for(column).ok_or_else(|| {
+        Error::Invalid("no JSON secondary index for the pushed-down column".into())
+    })?;
+    Ok((column, info.kind))
+}
+
+fn json_function_args(func_name: &str, args: &[Expr]) -> Result<(String, Value)> {
+    let path_or_string = |expr: Option<&Expr>| {
+        expr.and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
+            .map(|v| v.to_slt_string())
+            .unwrap_or_default()
+    };
+    Ok(match func_name {
+        "json_contains" if args.len() >= 3 => (
+            json_path_value(args, "$"),
+            FilterExpressionPushDownHelper::calc_value_result(&args[2])?,
+        ),
+        "json_contains" if args.len() >= 2 => (
+            "$".to_string(),
+            FilterExpressionPushDownHelper::calc_value_result(&args[1])?,
+        ),
+        "json_exists_path" => (path_or_string(args.get(1)), Value::Bool(true)),
+        _ => (
+            path_or_string(args.get(1)),
+            args.get(2)
+                .and_then(|p| FilterExpressionPushDownHelper::calc_value_result(p).ok())
+                .unwrap_or(Value::Bool(true)),
+        ),
+    })
 }
 
 fn collect_or_leaves<'a>(
@@ -2757,49 +2864,12 @@ fn build_evaluator(
     catalog: &IndexCatalog,
 ) -> Result<IndexFilterEvaluator> {
     match tree.info {
-        IndexScanInfo::ValueExpr => {
-            let value = FilterExpressionPushDownHelper::calc_value_result(&tree.expr)?;
-            Ok(match value {
-                Value::Bool(true) => IndexFilterEvaluator::AllTrue,
-                Value::Bool(false) => IndexFilterEvaluator::AllFalse,
-                // `TRUE`/`FALSE` reach here as their text form (the literal
-                // parser keeps them as strings), and NULL is UNKNOWN — the
-                // reference treats both as a constant predicate rather than a
-                // type error.
-                Value::Str(s) if s.eq_ignore_ascii_case("true") => IndexFilterEvaluator::AllTrue,
-                Value::Str(s) if s.eq_ignore_ascii_case("false") => IndexFilterEvaluator::AllFalse,
-                Value::Null => IndexFilterEvaluator::AllTrue,
-                _ => {
-                    return Err(Error::Invalid(
-                        "index filter expression must be boolean".into(),
-                    ))
-                }
-            })
-        }
+        IndexScanInfo::ValueExpr => constant_evaluator(&tree.expr),
         IndexScanInfo::SecondaryIndexValueCompareExpr
         | IndexScanInfo::ValueSecondaryIndexCompareExpr
         | IndexScanInfo::SecondaryFunctionalIndexValueCompareExpr
         | IndexScanInfo::ValueSecondaryFunctionalIndexCompareExpr => {
-            let Some((a, op, b)) = compare_parts(&tree.expr) else {
-                return Ok(IndexFilterEvaluator::AllTrue);
-            };
-            let reverse = matches!(
-                tree.info,
-                IndexScanInfo::ValueSecondaryIndexCompareExpr
-                    | IndexScanInfo::ValueSecondaryFunctionalIndexCompareExpr
-            );
-            if reverse {
-                let reversed = match op {
-                    CmpOp::Lt => CmpOp::Gt,
-                    CmpOp::Le => CmpOp::Ge,
-                    CmpOp::Gt => CmpOp::Lt,
-                    CmpOp::Ge => CmpOp::Le,
-                    other => other,
-                };
-                secondary_from_compare(b, reversed, a, catalog)
-            } else {
-                secondary_from_compare(a, op, b, catalog)
-            }
+            build_compare_evaluator(tree, catalog)
         }
         IndexScanInfo::JsonSecondaryIndexValueCompareExpr => {
             json_compare_evaluator(tree, catalog, false)
@@ -2814,48 +2884,94 @@ fn build_evaluator(
             fulltext_evaluator(&tree.expr, catalog)
                 .ok_or_else(|| Error::Invalid("malformed filter_fulltext expression".into()))?,
         ))),
-        IndexScanInfo::AndExpr => {
-            let mut candidates = Vec::new();
-            for child in &tree.children {
-                let evaluator = build_evaluator(child, catalog)?;
-                match evaluator {
-                    IndexFilterEvaluator::AllFalse => return Ok(IndexFilterEvaluator::AllFalse),
-                    IndexFilterEvaluator::AllTrue => {}
-                    other => candidates.push(other),
-                }
-            }
-            Ok(match candidates.len() {
-                0 => IndexFilterEvaluator::AllTrue,
-                1 => candidates.pop().unwrap(),
-                _ => {
-                    let mut acc = candidates.remove(0);
-                    for next in candidates {
-                        acc = index_filter_evaluator_build_from_and(vec![acc, next]);
-                    }
-                    acc
-                }
-            })
-        }
-        IndexScanInfo::OrExpr => {
-            let mut leaves = Vec::new();
-            collect_or_leaves(tree, &mut leaves);
-            let mut candidates = Vec::new();
-            for child in leaves {
-                let evaluator = build_evaluator(child, catalog)?;
-                match evaluator {
-                    IndexFilterEvaluator::AllTrue => return Ok(IndexFilterEvaluator::AllTrue),
-                    IndexFilterEvaluator::AllFalse => {}
-                    other => candidates.push(other),
-                }
-            }
-            Ok(match candidates.len() {
-                0 => IndexFilterEvaluator::AllFalse,
-                1 => candidates.pop().unwrap(),
-                _ => index_filter_evaluator_build_from_or(candidates),
-            })
-        }
+        IndexScanInfo::AndExpr => build_and_evaluator(tree, catalog),
+        IndexScanInfo::OrExpr => build_or_evaluator(tree, catalog),
         _ => Ok(IndexFilterEvaluator::AllTrue),
     }
+}
+
+fn constant_evaluator(expr: &Expr) -> Result<IndexFilterEvaluator> {
+    let value = FilterExpressionPushDownHelper::calc_value_result(expr)?;
+    Ok(match value {
+        Value::Bool(true) => IndexFilterEvaluator::AllTrue,
+        Value::Bool(false) => IndexFilterEvaluator::AllFalse,
+        Value::Str(s) if s.eq_ignore_ascii_case("true") => IndexFilterEvaluator::AllTrue,
+        Value::Str(s) if s.eq_ignore_ascii_case("false") => IndexFilterEvaluator::AllFalse,
+        Value::Null => IndexFilterEvaluator::AllTrue,
+        _ => {
+            return Err(Error::Invalid(
+                "index filter expression must be boolean".into(),
+            ))
+        }
+    })
+}
+
+fn build_compare_evaluator(
+    tree: &ExpressionInfoTree<IndexScanInfo>,
+    catalog: &IndexCatalog,
+) -> Result<IndexFilterEvaluator> {
+    let Some((a, op, b)) = compare_parts(&tree.expr) else {
+        return Ok(IndexFilterEvaluator::AllTrue);
+    };
+    let reverse = matches!(
+        tree.info,
+        IndexScanInfo::ValueSecondaryIndexCompareExpr
+            | IndexScanInfo::ValueSecondaryFunctionalIndexCompareExpr
+    );
+    if reverse {
+        let reversed = flip_cmp(op);
+        secondary_from_compare(b, reversed, a, catalog)
+    } else {
+        secondary_from_compare(a, op, b, catalog)
+    }
+}
+
+fn build_and_evaluator(
+    tree: &ExpressionInfoTree<IndexScanInfo>,
+    catalog: &IndexCatalog,
+) -> Result<IndexFilterEvaluator> {
+    let mut candidates = Vec::new();
+    for child in &tree.children {
+        let evaluator = build_evaluator(child, catalog)?;
+        match evaluator {
+            IndexFilterEvaluator::AllFalse => return Ok(IndexFilterEvaluator::AllFalse),
+            IndexFilterEvaluator::AllTrue => {}
+            other => candidates.push(other),
+        }
+    }
+    Ok(match candidates.len() {
+        0 => IndexFilterEvaluator::AllTrue,
+        1 => candidates.pop().unwrap(),
+        _ => {
+            let mut acc = candidates.remove(0);
+            for next in candidates {
+                acc = index_filter_evaluator_build_from_and(vec![acc, next]);
+            }
+            acc
+        }
+    })
+}
+
+fn build_or_evaluator(
+    tree: &ExpressionInfoTree<IndexScanInfo>,
+    catalog: &IndexCatalog,
+) -> Result<IndexFilterEvaluator> {
+    let mut leaves = Vec::new();
+    collect_or_leaves(tree, &mut leaves);
+    let mut candidates = Vec::new();
+    for child in leaves {
+        let evaluator = build_evaluator(child, catalog)?;
+        match evaluator {
+            IndexFilterEvaluator::AllTrue => return Ok(IndexFilterEvaluator::AllTrue),
+            IndexFilterEvaluator::AllFalse => {}
+            other => candidates.push(other),
+        }
+    }
+    Ok(match candidates.len() {
+        0 => IndexFilterEvaluator::AllFalse,
+        1 => candidates.pop().unwrap(),
+        _ => index_filter_evaluator_build_from_or(candidates),
+    })
 }
 
 /// C++ `FilterExpressionPushDown`.
@@ -2946,18 +3062,13 @@ pub struct IndexScanPlan {
 
 /// The predicate directly above a `Scan` node, if the plan has one.
 pub fn scan_predicate_of(plan: &LogicalPlan) -> Option<Expr> {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => match &**input {
+    if let LogicalPlan::Filter { input, predicate } = plan {
+        return match &**input {
             LogicalPlan::Scan { .. } => Some(predicate.clone()),
             _ => scan_predicate_of(input),
-        },
-        LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => scan_predicate_of(input),
-        _ => None,
+        };
     }
+    plan.single_input().and_then(scan_predicate_of)
 }
 
 /// Drops the `filter_fulltext` conjunctions from a predicate.
@@ -3199,48 +3310,7 @@ fn rewrite(
 ) -> Result<LogicalPlan> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
-            let input = rewrite(*input, catalog, regex, candidates)?;
-            // C++ rewrites `regex()` into full-text narrowing before the
-            // push-down (`index_scan_builder_impl.cpp:74`).
-            let predicate = match regex {
-                Some(regex) if !regex.columns.is_empty() => {
-                    RegexIndexRewrite::rewrite(&predicate, regex)
-                }
-                _ => predicate,
-            };
-            if let LogicalPlan::Scan { table, columns } = &input {
-                let pushed =
-                    FilterExpressionPushDown::push_down_to_index_scan(&predicate, catalog)?;
-                // An evaluator that admits every row cannot replace the
-                // predicate: the column has no index (C++ only visits tables
-                // that have candidate index columns).
-                let answered = pushed.index_filter_evaluator.kind() != EvaluatorType::AllTrue;
-                if let Some(index_filter) = pushed.index_filter.as_ref().filter(|_| answered) {
-                    let candidate = std::sync::Arc::new(IndexScanCandidate {
-                        table: table.clone(),
-                        index_filter: index_filter.clone(),
-                        leftover_filter: pushed.leftover_filter.clone(),
-                        evaluator: pushed.index_filter_evaluator,
-                    });
-                    candidates.push((*candidate).clone());
-                    let scan = LogicalPlan::IndexScan {
-                        table: table.clone(),
-                        columns: columns.clone(),
-                        candidate,
-                    };
-                    return Ok(match pushed.leftover_filter {
-                        Some(leftover) => LogicalPlan::Filter {
-                            input: Box::new(scan),
-                            predicate: leftover,
-                        },
-                        None => scan,
-                    });
-                }
-            }
-            Ok(LogicalPlan::Filter {
-                input: Box::new(input),
-                predicate,
-            })
+            rewrite_filter(*input, predicate, catalog, regex, candidates)
         }
         LogicalPlan::Projection {
             input,
@@ -3289,6 +3359,55 @@ fn rewrite(
         }),
         other => Ok(other),
     }
+}
+
+fn rewrite_filter(
+    input: LogicalPlan,
+    predicate: Expr,
+    catalog: &IndexCatalog,
+    regex: Option<&RegexIndexCatalog>,
+    candidates: &mut Vec<IndexScanCandidate>,
+) -> Result<LogicalPlan> {
+    let input = rewrite(input, catalog, regex, candidates)?;
+    // C++ rewrites `regex()` into full-text narrowing before the push-down.
+    let predicate = match regex {
+        Some(regex) if !regex.columns.is_empty() => RegexIndexRewrite::rewrite(&predicate, regex),
+        _ => predicate,
+    };
+    let LogicalPlan::Scan { table, columns } = &input else {
+        return Ok(LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        });
+    };
+    let pushed = FilterExpressionPushDown::push_down_to_index_scan(&predicate, catalog)?;
+    // An evaluator that admits every row cannot replace the predicate.
+    let answered = pushed.index_filter_evaluator.kind() != EvaluatorType::AllTrue;
+    let Some(index_filter) = pushed.index_filter.as_ref().filter(|_| answered) else {
+        return Ok(LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        });
+    };
+    let candidate = std::sync::Arc::new(IndexScanCandidate {
+        table: table.clone(),
+        index_filter: index_filter.clone(),
+        leftover_filter: pushed.leftover_filter.clone(),
+        evaluator: pushed.index_filter_evaluator,
+    });
+    candidates.push((*candidate).clone());
+    let scan = LogicalPlan::IndexScan {
+        table: table.clone(),
+        columns: columns.clone(),
+        candidate,
+    };
+    Ok(match pushed.leftover_filter {
+        Some(leftover) => LogicalPlan::Filter {
+            input: Box::new(scan),
+            predicate: leftover,
+        },
+        None => scan,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3398,91 +3517,103 @@ fn collect_rough(plan: &LogicalPlan, catalog: &IndexCatalog, out: &mut Vec<Rough
             }
             collect_rough(input, catalog, out);
         }
-        LogicalPlan::Projection { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Offset { input, .. } => collect_rough(input, catalog, out),
         LogicalPlan::Join { left, right, .. } => {
             collect_rough(left, catalog, out);
             collect_rough(right, catalog, out);
         }
-        _ => {}
+        _ => {
+            if let Some(input) = plan.single_input() {
+                collect_rough(input, catalog, out);
+            }
+        }
     }
 }
 
 fn build_rough(expr: &Expr, catalog: &IndexCatalog) -> FastRoughFilterEvaluator {
     match expr {
-        Expr::And(a, b) => {
-            let left = build_rough(a, catalog);
-            if left.tag() == FastRoughFilterTag::AlwaysFalse {
-                return left;
-            }
-            let right = build_rough(b, catalog);
-            if right.tag() == FastRoughFilterTag::AlwaysFalse {
-                return right;
-            }
-            if left.tag() == FastRoughFilterTag::AlwaysTrue {
-                return right;
-            }
-            if right.tag() == FastRoughFilterTag::AlwaysTrue {
-                return left;
-            }
-            FastRoughFilterEvaluator::CombineAnd(Box::new(left), Box::new(right))
-        }
-        Expr::Or(a, b) => {
-            let left = build_rough(a, catalog);
-            if left.tag() == FastRoughFilterTag::AlwaysTrue {
-                return left;
-            }
-            let right = build_rough(b, catalog);
-            if right.tag() == FastRoughFilterTag::AlwaysTrue {
-                return right;
-            }
-            if left.tag() == FastRoughFilterTag::AlwaysFalse {
-                return right;
-            }
-            if right.tag() == FastRoughFilterTag::AlwaysFalse {
-                return left;
-            }
-            FastRoughFilterEvaluator::CombineOr(Box::new(left), Box::new(right))
-        }
+        Expr::And(a, b) => combine_rough_and(build_rough(a, catalog), build_rough(b, catalog)),
+        Expr::Or(a, b) => combine_rough_or(build_rough(a, catalog), build_rough(b, catalog)),
         Expr::Literal(Value::Bool(false)) => FastRoughFilterEvaluator::AlwaysFalse,
         Expr::Literal(Value::Bool(true)) => FastRoughFilterEvaluator::AlwaysTrue,
-        Expr::Cmp(..) | Expr::Func { .. } => {
-            let Some((a, op, b)) = compare_parts(expr) else {
-                return FastRoughFilterEvaluator::AlwaysTrue;
-            };
-            let (column, value_expr, op) = match (a, b) {
-                (col @ Expr::Column(_), val) => (col, val, op),
-                (val, col @ Expr::Column(_)) => (
-                    col,
-                    val,
-                    match op {
-                        CmpOp::Lt => CmpOp::Gt,
-                        CmpOp::Le => CmpOp::Ge,
-                        CmpOp::Gt => CmpOp::Lt,
-                        CmpOp::Ge => CmpOp::Le,
-                        other => other,
-                    },
-                ),
-                _ => return FastRoughFilterEvaluator::AlwaysTrue,
-            };
-            let Ok(value) = FilterExpressionPushDownHelper::calc_value_result(value_expr) else {
-                return FastRoughFilterEvaluator::AlwaysTrue;
-            };
-            let Some(compare) = filter_compare_of(op) else {
-                return FastRoughFilterEvaluator::AlwaysTrue;
-            };
-            let Ok(unwound) =
-                FilterExpressionPushDownHelper::unwind_cast(column, value, compare, catalog)
-            else {
-                return FastRoughFilterEvaluator::AlwaysTrue;
-            };
-            rough_for_unwound(&unwound, catalog)
-        }
+        Expr::Cmp(..) | Expr::Func { .. } => rough_for_compare(expr, catalog),
         _ => FastRoughFilterEvaluator::AlwaysTrue,
     }
+}
+
+fn combine_rough_and(
+    left: FastRoughFilterEvaluator,
+    right: FastRoughFilterEvaluator,
+) -> FastRoughFilterEvaluator {
+    if left.tag() == FastRoughFilterTag::AlwaysFalse {
+        return left;
+    }
+    if right.tag() == FastRoughFilterTag::AlwaysFalse {
+        return right;
+    }
+    if left.tag() == FastRoughFilterTag::AlwaysTrue {
+        return right;
+    }
+    if right.tag() == FastRoughFilterTag::AlwaysTrue {
+        return left;
+    }
+    FastRoughFilterEvaluator::CombineAnd(Box::new(left), Box::new(right))
+}
+
+fn combine_rough_or(
+    left: FastRoughFilterEvaluator,
+    right: FastRoughFilterEvaluator,
+) -> FastRoughFilterEvaluator {
+    if left.tag() == FastRoughFilterTag::AlwaysTrue {
+        return left;
+    }
+    if right.tag() == FastRoughFilterTag::AlwaysTrue {
+        return right;
+    }
+    if left.tag() == FastRoughFilterTag::AlwaysFalse {
+        return right;
+    }
+    if right.tag() == FastRoughFilterTag::AlwaysFalse {
+        return left;
+    }
+    FastRoughFilterEvaluator::CombineOr(Box::new(left), Box::new(right))
+}
+
+fn rough_for_compare(expr: &Expr, catalog: &IndexCatalog) -> FastRoughFilterEvaluator {
+    let Some((a, op, b)) = compare_parts(expr) else {
+        return FastRoughFilterEvaluator::AlwaysTrue;
+    };
+    let (column, value_expr, op) = match (a, b) {
+        (col @ Expr::Column(_), val) => (col, val, op),
+        (val, col @ Expr::Column(_)) => (col, val, flip_cmp(op)),
+        _ => return FastRoughFilterEvaluator::AlwaysTrue,
+    };
+    let Ok(value) = FilterExpressionPushDownHelper::calc_value_result(value_expr) else {
+        return FastRoughFilterEvaluator::AlwaysTrue;
+    };
+    let Some(compare) = filter_compare_of(op) else {
+        return FastRoughFilterEvaluator::AlwaysTrue;
+    };
+    let Ok(unwound) = FilterExpressionPushDownHelper::unwind_cast(column, value, compare, catalog)
+    else {
+        return FastRoughFilterEvaluator::AlwaysTrue;
+    };
+    rough_for_unwound(&unwound, catalog)
+}
+
+fn min_max_range(unwound: &UnwindCast) -> FastRoughFilterEvaluator {
+    use FastRoughFilterEvaluator::*;
+    CombineAnd(
+        Box::new(MinMaxFilter {
+            column_id: unwound.column_id,
+            value: unwound.value.clone(),
+            compare_type: FilterCompareType::LessEqual,
+        }),
+        Box::new(MinMaxFilter {
+            column_id: unwound.column_id,
+            value: unwound.value.clone(),
+            compare_type: FilterCompareType::GreaterEqual,
+        }),
+    )
 }
 
 fn rough_for_unwound(unwound: &UnwindCast, catalog: &IndexCatalog) -> FastRoughFilterEvaluator {
@@ -3499,35 +3630,13 @@ fn rough_for_unwound(unwound: &UnwindCast, catalog: &IndexCatalog) -> FastRoughF
                     column_id: unwound.column_id,
                     value: unwound.value.clone(),
                 },
-                k if k.is_float() => CombineAnd(
-                    Box::new(MinMaxFilter {
-                        column_id: unwound.column_id,
-                        value: unwound.value.clone(),
-                        compare_type: FilterCompareType::LessEqual,
-                    }),
-                    Box::new(MinMaxFilter {
-                        column_id: unwound.column_id,
-                        value: unwound.value.clone(),
-                        compare_type: FilterCompareType::GreaterEqual,
-                    }),
-                ),
+                k if k.is_float() => min_max_range(unwound),
                 _ => CombineAnd(
                     Box::new(ProbabilisticDataFilter {
                         column_id: unwound.column_id,
                         value: unwound.value.clone(),
                     }),
-                    Box::new(CombineAnd(
-                        Box::new(MinMaxFilter {
-                            column_id: unwound.column_id,
-                            value: unwound.value.clone(),
-                            compare_type: FilterCompareType::LessEqual,
-                        }),
-                        Box::new(MinMaxFilter {
-                            column_id: unwound.column_id,
-                            value: unwound.value.clone(),
-                            compare_type: FilterCompareType::GreaterEqual,
-                        }),
-                    )),
+                    Box::new(min_max_range(unwound)),
                 ),
             }
         }
@@ -3541,647 +3650,5 @@ fn rough_for_unwound(unwound: &UnwindCast, catalog: &IndexCatalog) -> FastRoughF
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use expression::Value;
-    use parser::CmpOp;
-
-    fn catalog() -> IndexCatalog {
-        IndexCatalog::new(&[
-            ("id", ColumnKind::BigInt),
-            ("name", ColumnKind::Varchar),
-            ("score", ColumnKind::Double),
-            ("ok", ColumnKind::Boolean),
-            ("small", ColumnKind::Integer),
-        ])
-        .with_secondary("id", false)
-        .with_secondary("name", false)
-        .with_secondary("ok", false)
-    }
-
-    fn col(i: usize) -> Expr {
-        Expr::Column(i)
-    }
-
-    fn cmp(a: Expr, op: CmpOp, b: Expr) -> Expr {
-        Expr::Cmp(Box::new(a), op, Box::new(b))
-    }
-
-    /// C++ `FilterExpressionPushDownHelper::CalcValueResult` and
-    /// `SimplifyCompareTypeAndValue`: a strict comparison becomes inclusive
-    /// with the adjacent value.
-    #[test]
-    fn helper_folds_constants_and_rewrites_strict_bounds() {
-        let e = Expr::Binary(
-            Box::new(Expr::Literal(Value::Int(2))),
-            parser::BinOp::Add,
-            Box::new(Expr::Literal(Value::Int(3))),
-        );
-        assert_eq!(
-            FilterExpressionPushDownHelper::calc_value_result(&e).unwrap(),
-            Value::Int(5)
-        );
-        let mut value = Value::Int(10);
-        let mut cmp = FilterCompareType::Greater;
-        FilterExpressionPushDownHelper::simplify_compare_type_and_value(&mut value, &mut cmp);
-        assert_eq!(
-            (value, cmp),
-            (Value::Int(11), FilterCompareType::GreaterEqual)
-        );
-        let mut value = Value::Str("abc".into());
-        let mut cmp = FilterCompareType::Greater;
-        FilterExpressionPushDownHelper::simplify_compare_type_and_value(&mut value, &mut cmp);
-        assert_eq!(cmp, FilterCompareType::GreaterEqual);
-        assert_eq!(value, Value::Str("abc\0".into()));
-    }
-
-    /// C++ `UnwindCast`: `CAST(int_col AS BIGINT) >= 5` narrows back to the
-    /// underlying integer column.
-    #[test]
-    fn helper_unwinds_a_cast_to_the_source_column() {
-        let cast = Expr::Func {
-            name: "cast".into(),
-            args: vec![col(4), Expr::Literal(Value::Str("BigInt".into()))],
-        };
-        let got = FilterExpressionPushDownHelper::unwind_cast(
-            &cast,
-            Value::Int(5),
-            FilterCompareType::GreaterEqual,
-            &catalog(),
-        )
-        .unwrap();
-        assert_eq!(got.column_id, 4);
-        assert_eq!(got.value, Value::Int(5));
-        assert_eq!(got.functional, None);
-        // A value outside the source range is always false.
-        let got = FilterExpressionPushDownHelper::unwind_cast(
-            &cast,
-            Value::Int(i64::MIN),
-            FilterCompareType::LessEqual,
-            &catalog(),
-        )
-        .unwrap();
-        assert_eq!(got.compare_type, FilterCompareType::AlwaysFalse);
-    }
-
-    /// C++ `EncodeJsonInteger` / `EncodeJsonDouble` / `BuildJsonTerm`.
-    #[test]
-    fn helper_encodes_json_terms_in_sortable_order() {
-        let neg = FilterExpressionPushDownHelper::encode_json_integer(-1);
-        let zero = FilterExpressionPushDownHelper::encode_json_integer(0);
-        assert!(neg < zero);
-        assert_eq!(zero, "8000000000000000");
-        let neg = FilterExpressionPushDownHelper::encode_json_double(-1.0);
-        let pos = FilterExpressionPushDownHelper::encode_json_double(1.0);
-        assert!(neg < pos);
-        let mut cmp = FilterCompareType::Equal;
-        assert_eq!(
-            FilterExpressionPushDownHelper::build_json_term(
-                "json_extract_int",
-                "$.a",
-                &Value::Int(1),
-                &mut cmp
-            ),
-            "$.a:i:8000000000000001"
-        );
-        let mut cmp = FilterCompareType::Greater;
-        let term = FilterExpressionPushDownHelper::build_json_term(
-            "json_extract_string",
-            "$.a",
-            &Value::Str("x".into()),
-            &mut cmp,
-        );
-        assert_eq!(cmp, FilterCompareType::GreaterEqual);
-        assert_eq!(term, "$.a:s:x\u{1}");
-    }
-
-    /// C++ `ExpressionIndexScanInfo::BuildTree`: a column/value comparison on
-    /// an indexed column is `kSecondaryIndexValueCompareExpr`; an unindexed
-    /// column stays unknown.
-    #[test]
-    fn expression_info_tree_classifies_secondary_comparisons() {
-        let e = cmp(col(0), CmpOp::Gt, Expr::Literal(Value::Int(3)));
-        let tree = ExpressionInfoTree::build(&e, &catalog());
-        assert_eq!(tree.info, IndexScanInfo::SecondaryIndexValueCompareExpr);
-        let e = cmp(Expr::Literal(Value::Int(3)), CmpOp::Lt, col(0));
-        let tree = ExpressionInfoTree::build(&e, &catalog());
-        assert_eq!(tree.info, IndexScanInfo::ValueSecondaryIndexCompareExpr);
-        // Varchar only supports equality.
-        let e = cmp(col(1), CmpOp::Gt, Expr::Literal(Value::Str("m".into())));
-        let tree = ExpressionInfoTree::build(&e, &catalog());
-        assert_eq!(tree.info, IndexScanInfo::UnknownExpr);
-        let e = cmp(col(1), CmpOp::Eq, Expr::Literal(Value::Str("m".into())));
-        let tree = ExpressionInfoTree::build(&e, &catalog());
-        assert_eq!(tree.info, IndexScanInfo::SecondaryIndexValueCompareExpr);
-    }
-
-    /// `FilterExpressionPushDown::PushDownToIndexScan`: AND splits into an
-    /// index filter and a leftover; the evaluator covers the index part.
-    #[test]
-    fn pushdown_splits_index_and_leftover_filters() {
-        let indexed = cmp(col(0), CmpOp::Gt, Expr::Literal(Value::Int(3)));
-        let leftover = Expr::IsNull(Box::new(col(3)), false);
-        let expression = Expr::And(Box::new(indexed.clone()), Box::new(leftover.clone()));
-        let result =
-            FilterExpressionPushDown::push_down_to_index_scan(&expression, &catalog()).unwrap();
-        assert_eq!(result.index_filter, Some(indexed));
-        assert_eq!(result.leftover_filter, Some(leftover));
-        assert_eq!(
-            result.index_filter_evaluator.kind(),
-            EvaluatorType::SecondaryIndex
-        );
-    }
-
-    /// C++ `IndexScanBuilder`: `Filter(Scan)` yields a candidate whose evaluator
-    /// is `AllTrue` when nothing is indexable.
-    #[test]
-    fn index_scan_builder_reports_candidates_and_leftover() {
-        let scan = LogicalPlan::Scan {
-            table: "t".into(),
-            columns: vec!["id".into(), "ok".into()],
-        };
-        let predicate = cmp(col(0), CmpOp::Ge, Expr::Literal(Value::Int(1)));
-        let plan = LogicalPlan::Filter {
-            input: Box::new(scan.clone()),
-            predicate: predicate.clone(),
-        };
-        let built = IndexScanBuilder::build(plan, &catalog()).unwrap();
-        assert_eq!(built.candidates.len(), 1);
-        assert_eq!(built.candidates[0].table, "t");
-        assert_eq!(built.candidates[0].index_filter, predicate);
-        assert_eq!(built.candidates[0].leftover_filter, None);
-        assert!(matches!(built.plan, LogicalPlan::IndexScan { .. }));
-
-        // A non-indexed predicate keeps the filter and reports no candidate.
-        let plan = LogicalPlan::Filter {
-            input: Box::new(scan),
-            predicate: Expr::IsNull(Box::new(col(1)), false),
-        };
-        let built = IndexScanBuilder::build(plan, &catalog()).unwrap();
-        assert!(built.candidates.is_empty());
-        assert!(matches!(built.plan, LogicalPlan::Filter { .. }));
-    }
-
-    /// A `filter_fulltext` conjunct is answered by the evaluator **alone**. C++
-    /// consumes the `FilterFulltextExpression` into the index scan, and keeping
-    /// it above the scan made the expression interpreter's raw-word matcher the
-    /// final answer: the index matched `family` through the stem `famili` and the
-    /// residual then threw the row away. A comparison conjunct stays - a
-    /// secondary index's ranges only narrow candidates.
-    #[test]
-    fn the_index_scan_rule_drops_the_answered_fulltext_predicate() {
-        let scan = || LogicalPlan::Scan {
-            table: "t".into(),
-            columns: vec!["id".into(), "name".into()],
-        };
-        let fulltext = Expr::FullText(1, "family".into(), String::new());
-        // Alone: the plan is the index scan, nothing is left to re-check.
-        let plan = LogicalPlan::Filter {
-            input: Box::new(scan()),
-            predicate: fulltext.clone(),
-        };
-        let mut optimizer = crate::optimize::Optimizer::new();
-        optimizer.add_rule(Box::new(IndexScanRule::new(catalog(), None)));
-        let out = optimizer.optimize(plan).unwrap();
-        assert!(
-            matches!(out, LogicalPlan::IndexScan { .. }),
-            "the fulltext predicate is the index scan's, got {out:?}"
-        );
-        // Conjoined with a comparison: only the comparison stays above it.
-        let compare = cmp(col(0), CmpOp::Ge, Expr::Literal(Value::Int(1)));
-        let plan = LogicalPlan::Filter {
-            input: Box::new(scan()),
-            predicate: Expr::And(Box::new(compare.clone()), Box::new(fulltext)),
-        };
-        let out = optimizer.optimize(plan).unwrap();
-        let LogicalPlan::Filter {
-            input,
-            predicate: residual,
-        } = &out
-        else {
-            panic!("expected the comparison to stay above the scan, got {out:?}");
-        };
-        assert_eq!(residual, &compare);
-        assert!(matches!(input.as_ref(), LogicalPlan::IndexScan { .. }));
-    }
-
-    /// `IndexScanRule` is the optimizer-rule form of the builder: it rewrites
-    /// the plan (the answered predicate is pushed down, the original stays as
-    /// the residual above the scan) and publishes the candidate for the
-    /// executor.
-    #[test]
-    fn the_index_scan_rule_writes_the_candidate_into_the_plan() {
-        let scan = LogicalPlan::Scan {
-            table: "t".into(),
-            columns: vec!["id".into(), "ok".into()],
-        };
-        let predicate = cmp(col(0), CmpOp::Ge, Expr::Literal(Value::Int(1)));
-        let plan = LogicalPlan::Filter {
-            input: Box::new(scan),
-            predicate: predicate.clone(),
-        };
-        let rule = IndexScanRule::new(catalog(), None);
-        let mut optimizer = crate::optimize::Optimizer::new();
-        optimizer.add_rule(Box::new(rule));
-        let out = optimizer.optimize(plan).unwrap();
-        // The scan answers the predicate by narrowing candidates, so the
-        // predicate stays above it: the port's index evaluator refines a row
-        // set, it does not stand in for the comparison itself.
-        let LogicalPlan::Filter {
-            input,
-            predicate: residual,
-        } = &out
-        else {
-            panic!("expected a filter over an index scan, got {out:?}");
-        };
-        assert_eq!(residual, &predicate);
-        let LogicalPlan::IndexScan {
-            candidate,
-            table,
-            columns,
-        } = input.as_ref()
-        else {
-            panic!("expected an index scan, got {input:?}");
-        };
-        assert_eq!(table, "t");
-        assert_eq!(columns, &vec!["id".to_string(), "ok".to_string()]);
-        assert_eq!(candidate.index_filter, predicate);
-        // A predicate nothing can answer leaves a plain scan.
-        let rule = IndexScanRule::new(catalog(), None);
-        let mut optimizer = crate::optimize::Optimizer::new();
-        optimizer.add_rule(Box::new(rule));
-        let plan = LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::Scan {
-                table: "t".into(),
-                columns: vec!["id".into(), "ok".into()],
-            }),
-            predicate: Expr::IsNull(Box::new(col(1)), false),
-        };
-        let out = optimizer.optimize(plan).unwrap();
-        assert!(matches!(out, LogicalPlan::Filter { .. }));
-        let LogicalPlan::Filter { input, .. } = out else {
-            unreachable!()
-        };
-        assert!(matches!(*input, LogicalPlan::Scan { .. }));
-    }
-
-    struct RangeIndex {
-        rows: Vec<(usize, Value, u32)>,
-    }
-
-    impl SecondaryIndexProvider for RangeIndex {
-        fn range_rows(&self, column_id: usize, start: &Value, end: &Value) -> Vec<u32> {
-            self.rows
-                .iter()
-                .filter(|(c, v, _)| {
-                    *c == column_id
-                        && cmp_value(v, start) != Ordering::Less
-                        && cmp_value(v, end) != Ordering::Greater
-                })
-                .map(|(_, _, r)| *r)
-                .collect()
-        }
-    }
-
-    /// C++ `IndexFilterEvaluatorSecondary::Evaluate`: only rows inside the
-    /// range survive. `Merge` merges intervals per column.
-    #[test]
-    fn secondary_evaluator_merges_ranges_and_filters_rows() {
-        let mut a = IndexFilterEvaluatorSecondary::make(
-            col(0),
-            0,
-            ColumnKind::BigInt,
-            false,
-            FilterCompareType::GreaterEqual,
-            Value::Int(2),
-        )
-        .unwrap();
-        let b = IndexFilterEvaluatorSecondary::make(
-            col(0),
-            0,
-            ColumnKind::BigInt,
-            false,
-            FilterCompareType::LessEqual,
-            Value::Int(3),
-        )
-        .unwrap();
-        a.merge(&b, EvaluatorType::And).unwrap();
-        assert_eq!(a.ranges, vec![(Value::Int(2), Value::Int(3))]);
-        let index = RangeIndex {
-            rows: vec![
-                (0, Value::Int(1), 0),
-                (0, Value::Int(2), 1),
-                (0, Value::Int(3), 2),
-                (0, Value::Int(4), 3),
-            ],
-        };
-        let ctx = IndexEvalContext::new(4).with_secondary(&index);
-        let mask = a.evaluate(&ctx).unwrap();
-        assert_eq!(mask.count_true(), 2);
-        assert!(mask.is_true(1) && mask.is_true(2));
-    }
-
-    struct TestFulltext {
-        docs: Vec<(&'static str, Vec<u32>)>,
-    }
-
-    impl FulltextIndex for TestFulltext {
-        fn postings(&self, _column: usize, _index: Option<&str>, term: &str) -> Vec<u32> {
-            self.docs
-                .iter()
-                .find(|(t, _)| *t == term)
-                .map(|(_, d)| d.clone())
-                .unwrap_or_default()
-        }
-    }
-
-    /// C++ `IndexFilterEvaluatorFulltext::Evaluate`: AND/OR query trees over
-    /// the term postings, plus `minimum_should_match` for OR.
-    #[test]
-    fn fulltext_evaluator_combines_term_postings() {
-        let index = TestFulltext {
-            docs: vec![("rust", vec![0, 1]), ("db", vec![1, 2])],
-        };
-        let mut evaluator = IndexFilterEvaluatorFulltext::new(
-            Expr::FullText(0, "rust db".into(), String::new()),
-            FulltextQuery::And(vec![
-                FulltextQuery::Term("rust".into()),
-                FulltextQuery::Term("db".into()),
-            ]),
-        );
-        evaluator.optimize_query_tree();
-        let ctx = IndexEvalContext::new(3).with_fulltext(&index);
-        let mask = evaluator.evaluate(&ctx).unwrap();
-        assert_eq!(mask.count_true(), 1);
-        assert!(mask.is_true(1));
-
-        let mut or_evaluator = evaluator.clone();
-        or_evaluator.query_tree = FulltextQuery::Or(vec![
-            FulltextQuery::Term("rust".into()),
-            FulltextQuery::Term("db".into()),
-        ]);
-        or_evaluator.minimum_should_match = 2;
-        let mask = or_evaluator.evaluate(&ctx).unwrap();
-        assert_eq!(mask.count_true(), 1);
-        assert!(mask.is_true(1));
-    }
-
-    #[test]
-    fn fulltext_group_scores_infinite_boosts_even_at_zero_threshold() {
-        let index = TestFulltext {
-            docs: vec![("rare", vec![0])],
-        };
-        let ctx = IndexEvalContext::new(1).with_fulltext(&index);
-        let mut field = IndexFilterEvaluatorFulltext::new(
-            Expr::FullText(0, "rare".into(), String::new()),
-            FulltextQuery::Term("rare".into()),
-        );
-        field.boost = f32::INFINITY;
-        let group = IndexFilterEvaluatorFulltextGroup {
-            fields: vec![field],
-            score_threshold: 0.0,
-            threshold_group: None,
-        };
-        let mask = group.evaluate_with_budget(&ctx, |_| Ok(())).unwrap();
-        assert!(!mask.is_true(0));
-    }
-
-    #[test]
-    fn sparse_multi_term_filters_charge_for_postings_only() {
-        use std::cell::Cell;
-        let terms = vec![
-            FulltextQuery::Term("a".into()),
-            FulltextQuery::Term("b".into()),
-        ];
-        let mut any_two = terms.clone();
-        any_two.push(FulltextQuery::Term("c".into()));
-        for query in [
-            FulltextQuery::And(terms.clone()),
-            FulltextQuery::Or(terms),
-            FulltextQuery::Or(any_two),
-        ] {
-            let mut evaluator = IndexFilterEvaluatorFulltext::new(
-                Expr::FullText(0, "a b".into(), String::new()),
-                query,
-            );
-            evaluator.minimum_should_match = 2;
-            let empty = TestFulltext { docs: Vec::new() };
-            let ctx = IndexEvalContext::new(1_000_000).with_fulltext(&empty);
-            let remaining = Cell::new(0usize);
-            let reserve = |bytes| {
-                let left = remaining
-                    .get()
-                    .checked_sub(bytes)
-                    .ok_or_else(|| Error::ResourceLimit("postings".into()))?;
-                remaining.set(left);
-                Ok(())
-            };
-            let mask = evaluator.evaluate_with_budget(&ctx, reserve).unwrap();
-            assert_eq!(mask.count_true(), 0);
-
-            let index = TestFulltext {
-                docs: vec![("a", vec![1, 999_999]), ("b", vec![999_999])],
-            };
-            let ctx = ctx.with_fulltext(&index);
-            assert!(matches!(
-                evaluator.evaluate_with_budget(&ctx, reserve),
-                Err(Error::ResourceLimit(_))
-            ));
-            remaining.set(512);
-            let mask = evaluator.evaluate_with_budget(&ctx, reserve).unwrap();
-            assert_eq!(mask.count_true(), 1);
-            assert!(mask.is_true(999_999));
-        }
-    }
-
-    /// Full-text evaluators on different columns must not merge into one tree.
-    #[test]
-    fn fulltext_evaluators_on_different_columns_do_not_merge() {
-        let left = IndexFilterEvaluatorFulltext::new(
-            Expr::FullText(0, "alpha".into(), String::new()),
-            FulltextQuery::Term("alpha".into()),
-        );
-        let right = IndexFilterEvaluatorFulltext::new(
-            Expr::FullText(1, "beta".into(), String::new()),
-            FulltextQuery::Term("beta".into()),
-        );
-        let same = IndexFilterEvaluatorFulltext::new(
-            Expr::FullText(0, "beta".into(), String::new()),
-            FulltextQuery::Term("beta".into()),
-        );
-        for build in [
-            index_filter_evaluator_build_from_and
-                as fn(Vec<IndexFilterEvaluator>) -> IndexFilterEvaluator,
-            index_filter_evaluator_build_from_or,
-        ] {
-            let combined = build(vec![
-                IndexFilterEvaluator::Fulltext(Box::new(left.clone())),
-                IndexFilterEvaluator::Fulltext(Box::new(right.clone())),
-            ]);
-            match combined {
-                IndexFilterEvaluator::And(c) | IndexFilterEvaluator::Or(c) => {
-                    assert!(c.fulltext.is_some());
-                    assert_eq!(c.other.len(), 1);
-                    assert!(matches!(&c.other[0], IndexFilterEvaluator::Fulltext(_)));
-                }
-                other => panic!("expected logical evaluator, got {other:?}"),
-            }
-        }
-        let merged = index_filter_evaluator_build_from_and(vec![
-            IndexFilterEvaluator::Fulltext(Box::new(left)),
-            IndexFilterEvaluator::Fulltext(Box::new(same)),
-        ]);
-        match merged {
-            IndexFilterEvaluator::Fulltext(f) => {
-                assert_eq!(
-                    f.query_tree,
-                    FulltextQuery::And(vec![
-                        FulltextQuery::Term("alpha".into()),
-                        FulltextQuery::Term("beta".into()),
-                    ])
-                );
-            }
-            other => panic!("expected one merged fulltext evaluator, got {other:?}"),
-        }
-    }
-
-    /// Regrouping an existing threshold group under an OR must keep its
-    /// threshold, both as a direct child and when nested inside an OR node.
-    #[test]
-    fn or_regrouping_preserves_fulltext_group_threshold() {
-        let field = |column| {
-            IndexFilterEvaluatorFulltext::new(
-                Expr::FullText(column, "x".into(), String::new()),
-                FulltextQuery::Term("x".into()),
-            )
-        };
-        let group = |id| {
-            IndexFilterEvaluator::FulltextGroup(Box::new(IndexFilterEvaluatorFulltextGroup {
-                fields: vec![field(0)],
-                score_threshold: 2.0,
-                threshold_group: Some(id),
-            }))
-        };
-        match index_filter_evaluator_build_from_or(vec![group(7)]) {
-            IndexFilterEvaluator::FulltextGroup(g) => assert_eq!(g.score_threshold, 2.0),
-            other => panic!("expected direct group, got {other:?}"),
-        }
-        let nested = IndexFilterEvaluator::Or(IndexFilterEvaluatorLogicalChildren {
-            secondary: vec![],
-            fulltext: None,
-            other: vec![group(9)],
-        });
-        match index_filter_evaluator_build_from_or(vec![nested]) {
-            IndexFilterEvaluator::FulltextGroup(g) => assert_eq!(g.score_threshold, 2.0),
-            other => panic!("expected nested group, got {other:?}"),
-        }
-    }
-
-    /// `IndexFilterEvaluatorBuildFromAnd`/`Or`: all-true/all-false children are
-    /// eliminated, and same-column ranges merge.
-    #[test]
-    fn logical_evaluator_builders_simplify_children() {
-        let a = IndexFilterEvaluatorSecondary::make(
-            col(0),
-            0,
-            ColumnKind::BigInt,
-            false,
-            FilterCompareType::GreaterEqual,
-            Value::Int(1),
-        )
-        .unwrap();
-        let b = IndexFilterEvaluatorSecondary::make(
-            col(0),
-            0,
-            ColumnKind::BigInt,
-            false,
-            FilterCompareType::LessEqual,
-            Value::Int(5),
-        )
-        .unwrap();
-        let combined = index_filter_evaluator_build_from_and(vec![
-            IndexFilterEvaluator::AllTrue,
-            IndexFilterEvaluator::Secondary(a),
-            IndexFilterEvaluator::Secondary(b),
-        ]);
-        match combined {
-            IndexFilterEvaluator::Secondary(s) => {
-                assert_eq!(s.ranges, vec![(Value::Int(1), Value::Int(5))])
-            }
-            other => panic!("expected one merged secondary evaluator, got {other:?}"),
-        }
-        assert_eq!(
-            index_filter_evaluator_build_from_or(vec![
-                IndexFilterEvaluator::AllTrue,
-                IndexFilterEvaluator::AllFalse
-            ])
-            .kind(),
-            EvaluatorType::AllTrue
-        );
-    }
-
-    /// `IndexScanBuilder::build_with_regex`: a `regex()` predicate on a
-    /// sparse-gram column is rewritten into full-text narrowing, and the regex
-    /// itself stays as the residual filter.
-    #[test]
-    fn builder_rewrites_regex_into_an_index_filter() {
-        use crate::regex_rewrite::RegexIndexCatalog;
-        let catalog = IndexCatalog::new(&[("doc", ColumnKind::Varchar)]);
-        let regex = RegexIndexCatalog::new().with_column(0, "idx_regex", 3, 12, false);
-        let plan = LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::Scan {
-                table: "t".into(),
-                columns: vec!["doc".into()],
-            }),
-            predicate: Expr::Regex(
-                0,
-                Box::new(Expr::Literal(Value::Str(
-                    "error (reading|writing) file".into(),
-                ))),
-            ),
-        };
-        let indexed =
-            IndexScanBuilder::build_with_regex(plan.clone(), &catalog, Some(&regex)).unwrap();
-        // Without the regex catalog the predicate cannot be narrowed.
-        let plain = IndexScanBuilder::build(plan, &catalog).unwrap();
-        assert!(plain.candidates.is_empty());
-        assert_eq!(indexed.candidates.len(), 1);
-        assert!(matches!(indexed.candidates[0].index_filter, Expr::And(..)));
-        // The original regex survives as the residual filter.
-        assert!(matches!(
-            indexed.plan,
-            LogicalPlan::Filter {
-                predicate: Expr::Regex(..),
-                ..
-            }
-        ));
-    }
-
-    /// C++ `ApplyFastRoughFilter`: an equality becomes bloom + min/max, an
-    /// ordered comparison becomes a min/max filter.
-    #[test]
-    fn apply_fast_rough_filter_builds_minmax_evaluators() {
-        let scan = LogicalPlan::Scan {
-            table: "t".into(),
-            columns: vec!["id".into()],
-        };
-        let eq = LogicalPlan::Filter {
-            input: Box::new(scan.clone()),
-            predicate: cmp(col(0), CmpOp::Eq, Expr::Literal(Value::Int(2))),
-        };
-        let bindings = ApplyFastRoughFilter::build(&eq, &catalog());
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0].table, "t");
-        assert_eq!(bindings[0].evaluator.tag(), FastRoughFilterTag::CombineAnd);
-
-        let range = LogicalPlan::Filter {
-            input: Box::new(scan),
-            predicate: cmp(col(0), CmpOp::Ge, Expr::Literal(Value::Int(2))),
-        };
-        let bindings = ApplyFastRoughFilter::build(&range, &catalog());
-        assert_eq!(
-            bindings[0].evaluator.tag(),
-            FastRoughFilterTag::MinMaxFilter
-        );
-    }
-}
+#[path = "index_scan_tests_ut.rs"]
+mod tests;

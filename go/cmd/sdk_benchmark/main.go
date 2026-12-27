@@ -1,63 +1,19 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"log"
 	"os"
-	"strconv"
 	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
+	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
 )
 
-func connectDeadline(host string, port int, timeout time.Duration) (*infinity.InfinityConnection, *infinity.Database, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := infinity.Connect(infinity.NetworkAddress{IP: host, Port: port})
-		if err == nil {
-			db, err := conn.GetDatabase("default_db")
-			if err == nil {
-				return conn, db, nil
-			}
-			_, _ = conn.Disconnect()
-		}
-		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("connect %s:%d failed: %w", host, port, err)
-		}
-		time.Sleep(1 * time.Second)
-	}
-}
-
 func main() {
-	hostFlag := flag.String("host", "127.0.0.1", "server host")
-	portFlag := flag.Int("port", 23917, "server port")
-	rowsFlag := flag.Int("rows", 20000, "number of rows")
-	flag.Parse()
+	host, port, rows := benchutil.ParseHostPortRows(20000)
 
-	host := *hostFlag
-	port := *portFlag
-	rows := *rowsFlag
-	args := flag.Args()
-	if len(args) > 0 {
-		host = args[0]
-	}
-	if len(args) > 1 {
-		v, err := strconv.Atoi(args[1])
-		if err != nil {
-			log.Fatalf("invalid port %q: %v", args[1], err)
-		}
-		port = v
-	}
-	if len(args) > 2 {
-		v, err := strconv.Atoi(args[2])
-		if err != nil {
-			log.Fatalf("invalid rows %q: %v", args[2], err)
-		}
-		rows = v
-	}
-
-	conn, db, err := connectDeadline(host, port, 120*time.Second)
+	conn, db, err := benchutil.ConnectDeadline(host, port, 120*time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -48,59 +48,18 @@ static void dump(RAGAnalyzerHandle h, const char *tag, const char *text) {
     printf("\n");
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2)
-        return 2;
-    RAGAnalyzerHandle h = RAGAnalyzer_Create(argv[1]);
-    if (!h) {
-        printf("R create failed\n");
-        return 3;
-    }
-    if (RAGAnalyzer_Load(h) != 0) {
-        printf("R load failed\n");
-        return 4;
-    }
-
+static void dump_tagged(RAGAnalyzerHandle h, const char *prefix) {
     for (int i = 0; i < TEXT_COUNT; ++i) {
-        char tag[32];
-        snprintf(tag, sizeof tag, "coarse-%d", i);
+        char tag[64];
+        snprintf(tag, sizeof tag, "%s-%d", prefix, i);
         dump(h, tag, TEXTS[i]);
     }
-    RAGAnalyzer_SetEnablePosition(h, 1);
-    for (int i = 0; i < TEXT_COUNT; ++i) {
-        char tag[32];
-        snprintf(tag, sizeof tag, "position-%d", i);
-        dump(h, tag, TEXTS[i]);
-    }
-    RAGAnalyzer_SetFineGrained(h, 1);
-    for (int i = 0; i < TEXT_COUNT; ++i) {
-        char tag[32];
-        snprintf(tag, sizeof tag, "fine-%d", i);
-        dump(h, tag, TEXTS[i]);
-    }
-    RAGAnalyzer_SetFineGrained(h, 0);
-    RAGAnalyzer_SetEnablePosition(h, 0);
+}
 
-    for (int i = 0; i < TEXT_COUNT; ++i) {
-        char *tokens = RAGAnalyzer_Tokenize(h, TEXTS[i]);
-        char tag[32];
-        snprintf(tag, sizeof tag, "fgt-%d", i);
-        char *fine = RAGAnalyzer_FineGrainedTokenize(h, tokens ? tokens : "");
-        printf("R fine-tokenize %s | %s\n", tag, fine ? fine : "(null)");
-        free(tokens);
-        free(fine);
-    }
+static void dump_fine_tokenize(RAGAnalyzerHandle h) {
+    dump_fine_tokenize(h);
 
-    const char *langs[] = {"English", "Dutch", "German", "Slovak", "Czech", "French", "Turkish"};
-    for (int i = 0; i < 7; ++i) {
-        RAGAnalyzer_SetLanguage(h, langs[i]);
-        for (int t = 0; t < TEXT_COUNT; ++t) {
-            char tag[64];
-            snprintf(tag, sizeof tag, "%s-%d", langs[i], t);
-            dump(h, tag, TEXTS[t]);
-        }
-    }
-    RAGAnalyzer_SetLanguage(h, "English");
+    dump_languages(h);
 
     for (int i = 0; i < WORD_COUNT; ++i) {
         char *tag = RAGAnalyzer_GetTermTag(h, WORDS[i]);

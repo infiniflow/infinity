@@ -40,7 +40,7 @@ use std::collections::HashMap;
 
 use ::common::{Error, Result};
 use expression::Value;
-use parser::{CmpOp, ExprAst, Literal, Predicate, SelectItem, Statement};
+use parser::{CmpOp, ExprAst, Literal, OrderKey, Predicate, SelectItem, Statement};
 
 use crate::{subquery_sql_arg, substitute_outer_row};
 
@@ -277,10 +277,32 @@ impl Builder<'_> {
         };
         // Only an aggregating query restricts what a projected column may read;
         // a plain scan evaluates the hidden column per row.
-        let grouped = !group_by.is_empty()
+        let grouped = Self::is_grouped(items, group_by);
+        self.rewrite_items(items, o_items, group_by, o_group, grouped)?;
+        if let Some(pred) = where_pred {
+            *o_where = Some(self.pred(pred)?);
+        }
+        self.rewrite_group_by(group_by, o_group)?;
+        self.rewrite_having(having.as_deref(), o_having, grouped, group_by, o_group)?;
+        self.rewrite_order_by(order_by, o_order, grouped, group_by, o_group)?;
+        Ok(out)
+    }
+
+    fn is_grouped(items: &[SelectItem], group_by: &[ExprAst]) -> bool {
+        !group_by.is_empty()
             || items
                 .iter()
-                .any(|item| matches!(item, SelectItem::Aggregate(_)));
+                .any(|item| matches!(item, SelectItem::Aggregate(_)))
+    }
+
+    fn rewrite_items(
+        &mut self,
+        items: &[SelectItem],
+        o_items: &mut [SelectItem],
+        group_by: &[ExprAst],
+        o_group: &mut Vec<ExprAst>,
+        grouped: bool,
+    ) -> Result<()> {
         for (item, out) in items.iter().zip(o_items.iter_mut()) {
             let before = self.columns.len();
             *out = self.item(item)?;
@@ -292,19 +314,43 @@ impl Builder<'_> {
                 self.group_the_columns(before, group_by, o_group)?;
             }
         }
-        if let Some(pred) = where_pred {
-            *o_where = Some(self.pred(pred)?);
-        }
+        Ok(())
+    }
+
+    fn rewrite_group_by(&mut self, group_by: &[ExprAst], o_group: &mut [ExprAst]) -> Result<()> {
         for (expr, out) in group_by.iter().zip(o_group.iter_mut()) {
             *out = self.expr(expr)?;
         }
-        if let Some(pred) = having.as_deref() {
-            let before = self.columns.len();
-            *o_having = Some(Box::new(self.pred(pred)?));
-            if grouped {
-                self.group_the_columns(before, group_by, o_group)?;
-            }
+        Ok(())
+    }
+
+    fn rewrite_having(
+        &mut self,
+        having: Option<&Predicate>,
+        o_having: &mut Option<Box<Predicate>>,
+        grouped: bool,
+        group_by: &[ExprAst],
+        o_group: &mut Vec<ExprAst>,
+    ) -> Result<()> {
+        let Some(pred) = having else {
+            return Ok(());
+        };
+        let before = self.columns.len();
+        *o_having = Some(Box::new(self.pred(pred)?));
+        if grouped {
+            self.group_the_columns(before, group_by, o_group)?;
         }
+        Ok(())
+    }
+
+    fn rewrite_order_by(
+        &mut self,
+        order_by: &[OrderKey],
+        o_order: &mut [OrderKey],
+        grouped: bool,
+        group_by: &[ExprAst],
+        o_group: &mut Vec<ExprAst>,
+    ) -> Result<()> {
         for (key, out) in order_by.iter().zip(o_order.iter_mut()) {
             if let Some(expr) = key.expr.as_ref() {
                 let before = self.columns.len();
@@ -314,7 +360,7 @@ impl Builder<'_> {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Adds the hidden columns created since `before` to `GROUP BY`, or refuses
@@ -349,15 +395,18 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn map_args(&mut self, args: &[ExprAst]) -> Result<Vec<ExprAst>> {
+        args.iter()
+            .map(|arg| self.expr(arg))
+            .collect::<Result<Vec<_>>>()
+    }
+
     fn item(&mut self, item: &SelectItem) -> Result<SelectItem> {
         Ok(match item {
             SelectItem::Expr(expr) => SelectItem::Expr(self.expr(expr)?),
             SelectItem::Func { name, args } => SelectItem::Func {
                 name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.expr(arg))
-                    .collect::<Result<Vec<_>>>()?,
+                args: self.map_args(args)?,
             },
             SelectItem::Aggregate(agg) => {
                 let mut agg = agg.clone();
@@ -374,37 +423,16 @@ impl Builder<'_> {
         Ok(match expr {
             ExprAst::Func { name, args } if name.eq_ignore_ascii_case("SUBQUERY") => {
                 let sql = subquery_sql_arg(args)?.to_string();
-                match self.column(&sql, Kind::Scalar)? {
-                    Some(column) => ExprAst::Column(column),
-                    None => expr.clone(),
-                }
+                self.subquery_expr(expr, &sql, Kind::Scalar)?
             }
             ExprAst::Func { name, args } if name.eq_ignore_ascii_case("EXISTS") => {
                 let sql = crate::exists_subquery_sql(args)?.to_string();
-                match self.column(&sql, Kind::Exists)? {
-                    Some(column) => ExprAst::Column(column),
-                    None => expr.clone(),
-                }
+                self.subquery_expr(expr, &sql, Kind::Exists)?
             }
             ExprAst::Func { name, args } => ExprAst::Func {
                 name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|arg| self.expr(arg))
-                    .collect::<Result<Vec<_>>>()?,
+                args: self.map_args(args)?,
             },
-            ExprAst::Binary(a, op, b) => {
-                ExprAst::Binary(Box::new(self.expr(a)?), *op, Box::new(self.expr(b)?))
-            }
-            ExprAst::Cmp(a, op, b) => {
-                ExprAst::Cmp(Box::new(self.expr(a)?), *op, Box::new(self.expr(b)?))
-            }
-            ExprAst::Not(a) => ExprAst::Not(Box::new(self.expr(a)?)),
-            ExprAst::And(a, b) => ExprAst::And(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
-            ExprAst::Or(a, b) => ExprAst::Or(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
-            // An aggregate keeps its own node, so its DISTINCT flag and
-            // computed arguments survive the rewrite; only the arguments can
-            // carry a correlated column.
             ExprAst::Agg {
                 func,
                 args,
@@ -419,7 +447,39 @@ impl Builder<'_> {
                 distinct: *distinct,
                 star: *star,
             },
-            ExprAst::Column(_) | ExprAst::Literal(_) => expr.clone(),
+            other => self.other_expr(other)?,
+        })
+    }
+
+    fn subquery_expr(&mut self, expr: &ExprAst, sql: &str, kind: Kind) -> Result<ExprAst> {
+        match self.column(sql, kind)? {
+            Some(column) => Ok(ExprAst::Column(column)),
+            None => Ok(expr.clone()),
+        }
+    }
+
+    fn other_expr(&mut self, expr: &ExprAst) -> Result<ExprAst> {
+        Ok(match expr {
+            ExprAst::Binary(a, op, b) => {
+                ExprAst::Binary(Box::new(self.expr(a)?), *op, Box::new(self.expr(b)?))
+            }
+            ExprAst::Cmp(a, op, b) => {
+                ExprAst::Cmp(Box::new(self.expr(a)?), *op, Box::new(self.expr(b)?))
+            }
+            ExprAst::Not(a) => ExprAst::Not(Box::new(self.expr(a)?)),
+            ExprAst::And(..) | ExprAst::Or(..) => self.boolean_expr(expr)?,
+            other => other.clone(),
+        })
+    }
+
+    fn boolean_expr(&mut self, expr: &ExprAst) -> Result<ExprAst> {
+        Ok(match expr {
+            ExprAst::And(a, b) => ExprAst::And(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
+            ExprAst::Or(a, b) => ExprAst::Or(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
+            // An aggregate keeps its own node, so its DISTINCT flag and
+            // computed arguments survive the rewrite; only the arguments can
+            // carry a correlated column.
+            other => other.clone(),
         })
     }
 
@@ -432,14 +492,7 @@ impl Builder<'_> {
                 if name.eq_ignore_ascii_case("EXISTS") =>
             {
                 let sql = crate::exists_subquery_sql(args)?.to_string();
-                match self.column(&sql, Kind::Exists)? {
-                    Some(column) => Predicate::Cmp(
-                        ExprAst::Column(column),
-                        CmpOp::Eq,
-                        ExprAst::Literal(Literal::Int(1)),
-                    ),
-                    None => pred.clone(),
-                }
+                self.exists_pred(pred, &sql, Kind::Exists)?
             }
             // `x IN (SELECT …)`: the inner rows are cached per key, the
             // membership test runs per row.
@@ -455,34 +508,74 @@ impl Builder<'_> {
                     left: Box::new(self.expr(left)?),
                     negated: *negated,
                 };
-                match self.column(&sql, kind)? {
-                    Some(column) => Predicate::Cmp(
-                        ExprAst::Column(column),
-                        CmpOp::Eq,
-                        ExprAst::Literal(Literal::Int(1)),
-                    ),
-                    None => pred.clone(),
-                }
+                self.exists_pred(pred, &sql, kind)?
             }
-            Predicate::Cmp(a, op, b) => Predicate::Cmp(self.expr(a)?, *op, self.expr(b)?),
+            other => self.plain_pred(other)?,
+        })
+    }
+
+    fn exists_pred(&mut self, pred: &Predicate, sql: &str, kind: Kind) -> Result<Predicate> {
+        match self.column(sql, kind)? {
+            Some(column) => Ok(Predicate::Cmp(
+                ExprAst::Column(column),
+                CmpOp::Eq,
+                ExprAst::Literal(Literal::Int(1)),
+            )),
+            None => Ok(pred.clone()),
+        }
+    }
+
+    fn plain_pred(&mut self, pred: &Predicate) -> Result<Predicate> {
+        Ok(match pred {
+            Predicate::Cmp(a, op, b) => self.pred_cmp(a, *op, b)?,
             Predicate::IsTrue(expr) => Predicate::IsTrue(self.expr(expr)?),
-            Predicate::IsNull(expr, negated) => Predicate::IsNull(self.expr(expr)?, *negated),
+            Predicate::IsNull(expr, negated) => self.pred_is_null(expr, *negated)?,
             Predicate::Like(a, pattern, escape, negated) => {
-                Predicate::Like(self.expr(a)?, self.expr(pattern)?, *escape, *negated)
+                self.pred_like(a, pattern, *escape, *negated)?
             }
-            Predicate::In(a, values, negated) => Predicate::In(
-                self.expr(a)?,
-                values
-                    .iter()
-                    .map(|value| self.expr(value))
-                    .collect::<Result<Vec<_>>>()?,
-                *negated,
-            ),
-            Predicate::Bool(a, op, b) => {
-                Predicate::Bool(Box::new(self.pred(a)?), *op, Box::new(self.pred(b)?))
-            }
+            Predicate::In(a, values, negated) => self.pred_in(a, values, *negated)?,
+            Predicate::Bool(a, op, b) => self.pred_bool(a, *op, b)?,
             Predicate::Not(a) => Predicate::Not(Box::new(self.pred(a)?)),
         })
+    }
+
+    fn pred_cmp(&mut self, a: &ExprAst, op: CmpOp, b: &ExprAst) -> Result<Predicate> {
+        Ok(Predicate::Cmp(self.expr(a)?, op, self.expr(b)?))
+    }
+
+    fn pred_is_null(&mut self, expr: &ExprAst, negated: bool) -> Result<Predicate> {
+        Ok(Predicate::IsNull(self.expr(expr)?, negated))
+    }
+
+    fn pred_like(
+        &mut self,
+        a: &ExprAst,
+        pattern: &ExprAst,
+        escape: Option<char>,
+        negated: bool,
+    ) -> Result<Predicate> {
+        Ok(Predicate::Like(
+            self.expr(a)?,
+            self.expr(pattern)?,
+            escape,
+            negated,
+        ))
+    }
+
+    fn pred_in(&mut self, a: &ExprAst, values: &[ExprAst], negated: bool) -> Result<Predicate> {
+        let values = values
+            .iter()
+            .map(|value| self.expr(value))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Predicate::In(self.expr(a)?, values, negated))
+    }
+
+    fn pred_bool(&mut self, a: &Predicate, op: parser::BoolOp, b: &Predicate) -> Result<Predicate> {
+        Ok(Predicate::Bool(
+            Box::new(self.pred(a)?),
+            op,
+            Box::new(self.pred(b)?),
+        ))
     }
 }
 

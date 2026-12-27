@@ -23,8 +23,22 @@
 
 use std::collections::HashMap;
 
+fn nearest_centroid(v: &[f32], centroids: &[Vec<f32>]) -> usize {
+    let mut best = 0usize;
+    let mut best_d = f32::INFINITY;
+    for (ci, c) in centroids.iter().enumerate() {
+        let d: f32 = c.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
+        if d < best_d {
+            best_d = d;
+            best = ci;
+        }
+    }
+    best
+}
+
 /// Per-segment multi-vector index.
 #[derive(Debug, Default)]
+
 pub struct MultiVectorIndex {
     dims: usize,
     /// Document token vectors, in insertion order.
@@ -78,11 +92,7 @@ impl MultiVectorIndex {
         let mut scored: Vec<(usize, f32)> = (0..self.docs.len())
             .map(|d| (d, self.maxsim(query, d, inner_topn)))
             .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut scored);
         scored.truncate(k);
         scored
     }
@@ -104,11 +114,7 @@ pub fn merge_topk(per_segment: Vec<Vec<(usize, f32)>>, k: usize) -> Vec<(usize, 
         }
     }
     let mut out: Vec<(usize, f32)> = best.into_iter().collect();
-    out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    common::utility::sort_desc_then_id(&mut out);
     out.truncate(k);
     out
 }
@@ -164,15 +170,7 @@ impl PqCodebook {
                     if v.is_empty() {
                         continue;
                     }
-                    let mut best = 0usize;
-                    let mut best_d = f32::INFINITY;
-                    for (ci, c) in cs.iter().enumerate() {
-                        let d: f32 = c.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
-                        if d < best_d {
-                            best_d = d;
-                            best = ci;
-                        }
-                    }
+                    let best = nearest_centroid(v, &cs);
                     counts[best] += 1;
                     for (acc, x) in sums[best].iter_mut().zip(v) {
                         *acc += x;
@@ -208,15 +206,7 @@ impl PqCodebook {
                 continue;
             }
             let v = &token[lo..hi.min(token.len())];
-            let mut best = 0usize;
-            let mut best_d = f32::INFINITY;
-            for (ci, c) in self.centroids[s].iter().enumerate() {
-                let d: f32 = c.iter().zip(v).map(|(a, b)| (a - b) * (a - b)).sum();
-                if d < best_d {
-                    best_d = d;
-                    best = ci;
-                }
-            }
+            let best = nearest_centroid(v, &self.centroids[s]);
             out.push(best as u8);
         }
         out
@@ -256,79 +246,12 @@ impl PqCodebook {
             }
             scored.push((d, total));
         }
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut scored);
         scored.truncate(n_candidates);
         scored.into_iter().map(|(d, _)| d).collect()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maxsim_matches_definition() {
-        let mut index = MultiVectorIndex::new(2);
-        let d0 = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        let d1 = vec![vec![0.5, 0.5]];
-        index.add(d0.clone());
-        index.add(d1.clone());
-        let q = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        // d0: 1 + 1 = 2; d1: 0.5 + 0.5 = 1.
-        assert!((index.maxsim(&q, 0, 0) - 2.0).abs() < 1e-6);
-        assert!((index.maxsim(&q, 1, 0) - 1.0).abs() < 1e-6);
-        let hits = index.search(&q, 2, 0);
-        assert_eq!(hits[0].0, 0);
-        assert_eq!(hits[1].0, 1);
-    }
-
-    #[test]
-    fn pq_prefilter_keeps_the_true_topk() {
-        let dims = 16usize;
-        let mut state = 7u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let docs: Vec<Vec<Vec<f32>>> = (0..300)
-            .map(|_| {
-                (0..4)
-                    .map(|_| {
-                        (0..dims)
-                            .map(|_| ((next() % 1000) as f32) / 500.0 - 1.0)
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
-        let all: Vec<&[f32]> = docs.iter().flatten().map(|t| t.as_slice()).collect();
-        let pq = PqCodebook::train(dims, 4, 8, &all);
-        let mut index = MultiVectorIndex::new(dims);
-        for d in &docs {
-            index.add(d.clone());
-        }
-        let query = vec![(0..dims)
-            .map(|i| (i as f32) / 16.0 - 0.5)
-            .collect::<Vec<f32>>()];
-        let exact: Vec<usize> = index
-            .search(&query, 5, 0)
-            .into_iter()
-            .map(|(d, _)| d)
-            .collect();
-        let cands = pq.prefilter(&query, &docs, 40);
-        let hits = exact.iter().filter(|d| cands.contains(d)).count();
-        assert!(hits >= 4, "recall {hits}/5, candidates {cands:?}");
-    }
-
-    #[test]
-    fn merge_keeps_best_per_row() {
-        let merged = merge_topk(vec![vec![(7, 0.5), (9, 0.2)], vec![(7, 0.9), (3, 0.4)]], 2);
-        assert_eq!(merged, vec![(7, 0.9), (3, 0.4)]);
-    }
-}
+#[path = "multivector_tests_ut.rs"]
+mod tests;

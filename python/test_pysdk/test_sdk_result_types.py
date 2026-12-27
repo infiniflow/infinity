@@ -9,7 +9,8 @@ import os
 import sys
 
 import pytest
-from infinity.infinity_http import database_result
+
+from python.benchmark.clients.infinity_http import database_result
 
 
 def test_database_result_compares_its_fields():

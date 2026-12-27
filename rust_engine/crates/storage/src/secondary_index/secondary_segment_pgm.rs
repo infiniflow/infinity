@@ -202,6 +202,30 @@ pub enum Key {
     Bool(bool),
 }
 
+pub(crate) fn decode_key(kind: KeyKind, bytes: &[u8]) -> Key {
+    match kind {
+        KeyKind::U64 => Key::U64(u64::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::I64 => Key::I64(i64::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::F64 => Key::F64(f64::from_bits(u64::from_le_bytes(
+            bytes.try_into().unwrap(),
+        ))),
+        KeyKind::I32 => Key::I32(i32::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::F32 => Key::F32(f32::from_bits(u32::from_le_bytes(
+            bytes.try_into().unwrap(),
+        ))),
+        KeyKind::I16 => Key::I16(i16::from_le_bytes(bytes.try_into().unwrap())),
+        KeyKind::I8 => Key::I8(bytes[0] as i8),
+        KeyKind::Bool => Key::Bool(bytes[0] != 0),
+        KeyKind::Bytes => Key::U64(0),
+    }
+}
+
+/// Decodes the fixed-width key stored at byte offset `at`.
+pub(crate) fn decode_key_at(kind: KeyKind, map: &[u8], at: usize) -> Key {
+    let width = kind.key_width();
+    decode_key(kind, &map[at..at + width])
+}
+
 impl Key {
     pub fn kind(self) -> KeyKind {
         match self {
@@ -268,48 +292,66 @@ impl Key {
 
     /// Inverse of [`Self::ordered_bytes`] for a column's key kind.
     pub fn from_ordered_bytes(kind: KeyKind, bytes: &[u8]) -> Option<Key> {
-        Some(match kind {
-            KeyKind::U64 => Key::U64(u64::from_be_bytes(bytes.try_into().ok()?)),
-            KeyKind::I64 => {
-                Key::I64((u64::from_be_bytes(bytes.try_into().ok()?) ^ (1 << 63)) as i64)
+        match kind {
+            KeyKind::U64 | KeyKind::I64 | KeyKind::I32 | KeyKind::I8 | KeyKind::I16 => {
+                from_ordered_int(kind, bytes)
             }
-            KeyKind::I32 => {
-                Key::I32(((u32::from_be_bytes(bytes.try_into().ok()?)) ^ (1 << 31)) as i32)
-            }
-            KeyKind::F32 => Key::F32(f32::from_bits(unordered_u32_bits(u32::from_be_bytes(
-                bytes.try_into().ok()?,
-            )))),
-            KeyKind::F64 => Key::F64(f64::from_bits(unordered_u64_bits(u64::from_be_bytes(
-                bytes.try_into().ok()?,
-            )))),
-            KeyKind::I8 => Key::I8((*bytes.first()? ^ 0x80) as i8),
-            KeyKind::I16 => {
-                let raw = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?);
-                Key::I16((raw ^ 0x8000) as i16)
-            }
-            KeyKind::Bool => Key::Bool(*bytes.first()? != 0),
+            KeyKind::F32 | KeyKind::F64 => from_ordered_float(kind, bytes),
+            KeyKind::Bool => Some(Key::Bool(*bytes.first()? != 0)),
             // A term is not a fixed-width ordered key; the JSON path keeps it
             // as [`crate::secondary_lowcard::LowCardKey::Bytes`].
-            KeyKind::Bytes => return None,
-        })
+            KeyKind::Bytes => None,
+        }
     }
+}
+
+fn from_ordered_int(kind: KeyKind, bytes: &[u8]) -> Option<Key> {
+    Some(match kind {
+        KeyKind::U64 => Key::U64(be_u64(bytes)?),
+        KeyKind::I64 => Key::I64((be_u64(bytes)? ^ (1 << 63)) as i64),
+        KeyKind::I32 => Key::I32((be_u32(bytes)? ^ (1 << 31)) as i32),
+        KeyKind::I8 => Key::I8((*bytes.first()? ^ 0x80) as i8),
+        KeyKind::I16 => Key::I16((be_u16(bytes)? ^ 0x8000) as i16),
+        _ => return None,
+    })
+}
+
+fn from_ordered_float(kind: KeyKind, bytes: &[u8]) -> Option<Key> {
+    Some(match kind {
+        KeyKind::F32 => Key::F32(f32::from_bits(unordered_u32_bits(be_u32(bytes)?))),
+        KeyKind::F64 => Key::F64(f64::from_bits(unordered_u64_bits(be_u64(bytes)?))),
+        _ => return None,
+    })
+}
+
+fn be_u16(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?))
+}
+
+fn be_u32(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
+}
+
+fn be_u64(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
 /// Sortable-bits transform: maps `f64` bit patterns onto ascending `u64` order,
 /// which is exactly `f64::total_cmp`'s order (`-0.0 < +0.0`, NaN last).
 fn ordered_u64_bits(bits: u64) -> u64 {
-    if bits & (1u64 << 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    }
+    transform_u64_bits(bits, false)
 }
 
 fn unordered_u64_bits(bits: u64) -> u64 {
-    if bits & (1u64 << 63) != 0 {
-        bits ^ (1u64 << 63)
-    } else {
+    transform_u64_bits(bits, true)
+}
+
+fn transform_u64_bits(bits: u64, invert_sign: bool) -> u64 {
+    let negative = bits & (1u64 << 63) != 0;
+    if negative != invert_sign {
         !bits
+    } else {
+        bits ^ (1u64 << 63)
     }
 }
 
@@ -360,120 +402,45 @@ trait IntegralKey: Copy + Default + PartialEq + Eq + PartialOrd + std::fmt::Debu
     fn from_key(key: Key) -> Self;
 }
 
-impl IntegralKey for u64 {
-    const SENTINEL: Self = u64::MAX;
-    const SENTINEL_PREV: Self = u64::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        self.wrapping_sub(key) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::U64(v) => v,
-            other => other.as_f64() as u64,
+macro_rules! from_key_method {
+    ($variant:ident, $ty:ty) => {
+        fn from_key(key: Key) -> Self {
+            match key {
+                Key::$variant(v) => v,
+                other => other.as_f64() as $ty,
+            }
         }
-    }
+    };
 }
 
-impl IntegralKey for i32 {
-    const SENTINEL: Self = i32::MAX;
-    const SENTINEL_PREV: Self = i32::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u32).wrapping_sub(key as u32) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I32(v) => v,
-            other => other.as_f64() as i32,
+macro_rules! impl_integral_key {
+    ($ty:ty, $unsigned:ty, $variant:ident, $sentinel:expr, $prev:expr) => {
+        impl IntegralKey for $ty {
+            const SENTINEL: Self = $sentinel;
+            const SENTINEL_PREV: Self = $prev;
+            fn next(self) -> Self {
+                self.wrapping_add(1)
+            }
+            fn as_i128(self) -> i128 {
+                self as i128
+            }
+            fn approx_diff(self, key: Self) -> f64 {
+                (self as $unsigned).wrapping_sub(key as $unsigned) as f64
+            }
+            fn push_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+            from_key_method!($variant, $ty);
         }
-    }
+    };
 }
 
-impl IntegralKey for i16 {
-    const SENTINEL: Self = i16::MAX;
-    const SENTINEL_PREV: Self = i16::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u16).wrapping_sub(key as u16) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I16(v) => v,
-            other => other.as_f64() as i16,
-        }
-    }
-}
+impl_integral_key!(u64, u64, U64, u64::MAX, u64::MAX - 1);
+impl_integral_key!(i32, u32, I32, i32::MAX, i32::MAX - 1);
+impl_integral_key!(i16, u16, I16, i16::MAX, i16::MAX - 1);
+impl_integral_key!(i64, u64, I64, i64::MAX, i64::MAX - 1);
 
-impl IntegralKey for i8 {
-    const SENTINEL: Self = i8::MAX;
-    const SENTINEL_PREV: Self = i8::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u8).wrapping_sub(key as u8) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.push(self as u8);
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I8(v) => v,
-            other => other.as_f64() as i8,
-        }
-    }
-}
-
-impl IntegralKey for i64 {
-    const SENTINEL: Self = i64::MAX;
-    const SENTINEL_PREV: Self = i64::MAX - 1;
-    fn next(self) -> Self {
-        self.wrapping_add(1)
-    }
-    fn as_i128(self) -> i128 {
-        self as i128
-    }
-    fn approx_diff(self, key: Self) -> f64 {
-        (self as u64).wrapping_sub(key as u64) as f64
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::I64(v) => v,
-            other => other.as_f64() as i64,
-        }
-    }
-}
+impl_integral_key!(i8, u8, I8, i8::MAX, i8::MAX - 1);
 
 /// One piecewise-linear segment: a key, a slope and an intercept.
 ///
@@ -484,6 +451,11 @@ struct PgmSegment<X> {
     key: X,
     slope: f32,
     intercept: u32,
+}
+impl<X: IntegralKey> SegmentWithKey<X> for PgmSegment<X> {
+    fn key_of(&self) -> X {
+        self.key
+    }
 }
 
 impl<X: IntegralKey> PgmSegment<X> {
@@ -564,67 +536,39 @@ fn next_up_f64(x: f64) -> f64 {
     }
 }
 
-impl FloatKey for f32 {
-    const SENTINEL: Self = f32::INFINITY;
-    fn next_after(self) -> Self {
-        next_up_f32(self)
-    }
-    fn as_f64(self) -> f64 {
-        f64::from(self)
-    }
-    fn from_f64(value: f64) -> Self {
-        value as f32
-    }
-    fn approx_delta(self, key: Self) -> f64 {
-        f64::from(self - key)
-    }
-    fn narrow_slope(slope: f64) -> f64 {
-        f64::from(slope as f32)
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_bits().to_le_bytes());
-    }
-    fn push_slope(slope: f64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(slope as f32).to_bits().to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::F32(v) => v,
-            other => other.as_f64() as f32,
+macro_rules! impl_float_key {
+    ($ty:ty, $variant:ident, $next_after:ident) => {
+        impl FloatKey for $ty {
+            const SENTINEL: Self = <$ty>::INFINITY;
+            fn next_after(self) -> Self {
+                $next_after(self)
+            }
+            fn as_f64(self) -> f64 {
+                self as f64
+            }
+            fn from_f64(value: f64) -> Self {
+                value as $ty
+            }
+            fn approx_delta(self, key: Self) -> f64 {
+                (self - key) as f64
+            }
+            fn narrow_slope(slope: f64) -> f64 {
+                f64::from(slope as $ty)
+            }
+            fn push_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_bits().to_le_bytes());
+            }
+            fn push_slope(slope: f64, out: &mut Vec<u8>) {
+                let narrowed: $ty = slope as $ty;
+                out.extend_from_slice(&narrowed.to_bits().to_le_bytes());
+            }
+            from_key_method!($variant, $ty);
         }
-    }
+    };
 }
 
-impl FloatKey for f64 {
-    const SENTINEL: Self = f64::INFINITY;
-    fn next_after(self) -> Self {
-        next_up_f64(self)
-    }
-    fn as_f64(self) -> f64 {
-        self
-    }
-    fn from_f64(value: f64) -> Self {
-        value
-    }
-    fn approx_delta(self, key: Self) -> f64 {
-        self - key
-    }
-    fn narrow_slope(slope: f64) -> f64 {
-        slope
-    }
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_bits().to_le_bytes());
-    }
-    fn push_slope(slope: f64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&slope.to_bits().to_le_bytes());
-    }
-    fn from_key(key: Key) -> Self {
-        match key {
-            Key::F64(v) => v,
-            other => other.as_f64(),
-        }
-    }
-}
+impl_float_key!(f32, F32, next_up_f32);
+impl_float_key!(f64, F64, next_up_f64);
 
 /// `(#pragma pack(1)) Segment { K key; Floating slope; uint32_t intercept; }`
 /// for a floating-point `K`. The slope is kept widened and already narrowed to
@@ -634,6 +578,11 @@ struct PgmFloatSegment<K> {
     key: K,
     slope: f64,
     intercept: u32,
+}
+impl<K: Copy> SegmentWithKey<K> for PgmFloatSegment<K> {
+    fn key_of(&self) -> K {
+        self.key
+    }
 }
 
 impl<K: FloatKey> PgmFloatSegment<K> {
@@ -841,6 +790,149 @@ struct FloatModel<K> {
     rectangle: [FloatPoint<K>; 4],
 }
 
+macro_rules! hull_model_methods {
+    ($model:ident, $key:ident, $key_bound:path, $point:ident, $diff:ident, $cross:ident) => {
+        impl<$key: $key_bound> $model<$key> {
+            /// `add_point`: returns `false` when `(x, y)` no longer fits the corridor.
+            fn add_point(&mut self, x: $key, y: u64) -> bool {
+                debug_assert!(self.points_in_hull == 0 || x > self.last_x);
+                self.last_x = x;
+                let (p1, p2) = self.boundary_points(x, y);
+                if self.points_in_hull == 0 {
+                    self.seed_first_point(x, y, p1, p2);
+                    return true;
+                }
+                if self.points_in_hull == 1 {
+                    self.seed_second_point(p1, p2);
+                    return true;
+                }
+                let slope1 = $diff(self.rectangle[2], self.rectangle[0]);
+                let slope2 = $diff(self.rectangle[3], self.rectangle[1]);
+                let outside_line1 = $diff(p1, self.rectangle[2]).lt(&slope1);
+                let outside_line2 = $diff(p2, self.rectangle[3]).gt(&slope2);
+                if outside_line1 || outside_line2 {
+                    self.points_in_hull = 0;
+                    return false;
+                }
+                if $diff(p1, self.rectangle[1]).lt(&slope2) {
+                    self.extend_upper_side(p1);
+                }
+                if $diff(p2, self.rectangle[0]).gt(&slope1) {
+                    self.extend_lower_side(p2);
+                }
+                self.points_in_hull += 1;
+                true
+            }
+
+            fn boundary_points(&self, x: $key, y: u64) -> ($point<$key>, $point<$key>) {
+                let max_y = u64::MAX;
+                let min_y = 0u64;
+                let p1 = $point {
+                    x,
+                    y: if y >= max_y - self.epsilon {
+                        max_y
+                    } else {
+                        y + self.epsilon
+                    },
+                };
+                let p2 = $point {
+                    x,
+                    y: if y <= min_y + self.epsilon {
+                        min_y
+                    } else {
+                        y - self.epsilon
+                    },
+                };
+                (p1, p2)
+            }
+
+            fn seed_first_point(&mut self, x: $key, y: u64, p1: $point<$key>, p2: $point<$key>) {
+                self.first_x = x;
+                self.first_y = y;
+                self.rectangle[0] = p1;
+                self.rectangle[1] = p2;
+                self.upper.clear();
+                self.lower.clear();
+                self.upper.push(p1);
+                self.lower.push(p2);
+                self.upper_start = 0;
+                self.lower_start = 0;
+                self.points_in_hull += 1;
+            }
+
+            fn seed_second_point(&mut self, p1: $point<$key>, p2: $point<$key>) {
+                self.rectangle[2] = p2;
+                self.rectangle[3] = p1;
+                self.upper.push(p1);
+                self.lower.push(p2);
+                self.points_in_hull += 1;
+            }
+
+            fn extend_upper_side(&mut self, p1: $point<$key>) {
+                // Find extreme slope.
+                let mut min = $diff(self.lower[self.lower_start], p1);
+                let mut min_i = self.lower_start;
+                for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
+                    let val = $diff(*point, p1);
+                    if val.gt(&min) {
+                        break;
+                    }
+                    min = val;
+                    min_i = i;
+                }
+                self.rectangle[1] = self.lower[min_i];
+                self.rectangle[3] = p1;
+                self.lower_start = min_i;
+                // Hull update.
+                let mut end = self.upper.len();
+                while end >= self.upper_start + 2
+                    && $cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
+                {
+                    end -= 1;
+                }
+                self.upper.truncate(end);
+                self.upper.push(p1);
+            }
+
+            fn extend_lower_side(&mut self, p2: $point<$key>) {
+                // Find extreme slope.
+                let mut max = $diff(self.upper[self.upper_start], p2);
+                let mut max_i = self.upper_start;
+                for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
+                    let val = $diff(*point, p2);
+                    if val.lt(&max) {
+                        break;
+                    }
+                    max = val;
+                    max_i = i;
+                }
+                self.rectangle[0] = self.upper[max_i];
+                self.rectangle[2] = p2;
+                self.upper_start = max_i;
+                // Hull update.
+                let mut end = self.lower.len();
+                while end >= self.lower_start + 2
+                    && $cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
+                {
+                    end -= 1;
+                }
+                self.lower.truncate(end);
+                self.lower.push(p2);
+            }
+        }
+    };
+}
+
+hull_model_methods!(
+    FloatModel,
+    K,
+    FloatKey,
+    FloatPoint,
+    float_point_diff,
+    float_cross
+);
+hull_model_methods!(OptimalModel, X, IntegralKey, Point, point_diff, cross);
+
 impl<K: FloatKey> FloatModel<K> {
     fn new(epsilon: u64) -> Self {
         let zero = FloatPoint {
@@ -859,123 +951,6 @@ impl<K: FloatKey> FloatModel<K> {
             points_in_hull: 0,
             rectangle: [zero; 4],
         }
-    }
-
-    /// `add_point`: returns `false` when `(x, y)` no longer fits the corridor.
-    fn add_point(&mut self, x: K, y: u64) -> bool {
-        debug_assert!(self.points_in_hull == 0 || x > self.last_x);
-        self.last_x = x;
-        let max_y = u64::MAX;
-        let min_y = 0u64;
-        let p1 = FloatPoint {
-            x,
-            y: if y >= max_y - self.epsilon {
-                max_y
-            } else {
-                y + self.epsilon
-            },
-        };
-        let p2 = FloatPoint {
-            x,
-            y: if y <= min_y + self.epsilon {
-                min_y
-            } else {
-                y - self.epsilon
-            },
-        };
-
-        if self.points_in_hull == 0 {
-            self.first_x = x;
-            self.first_y = y;
-            self.rectangle[0] = p1;
-            self.rectangle[1] = p2;
-            self.upper.clear();
-            self.lower.clear();
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.upper_start = 0;
-            self.lower_start = 0;
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        if self.points_in_hull == 1 {
-            self.rectangle[2] = p2;
-            self.rectangle[3] = p1;
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        let slope1 = float_point_diff(self.rectangle[2], self.rectangle[0]);
-        let slope2 = float_point_diff(self.rectangle[3], self.rectangle[1]);
-        let outside_line1 = float_point_diff(p1, self.rectangle[2]).lt(&slope1);
-        let outside_line2 = float_point_diff(p2, self.rectangle[3]).gt(&slope2);
-
-        if outside_line1 || outside_line2 {
-            self.points_in_hull = 0;
-            return false;
-        }
-
-        if float_point_diff(p1, self.rectangle[1]).lt(&slope2) {
-            // Find extreme slope.
-            let mut min = float_point_diff(self.lower[self.lower_start], p1);
-            let mut min_i = self.lower_start;
-            for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
-                let val = float_point_diff(*point, p1);
-                if val.gt(&min) {
-                    break;
-                }
-                min = val;
-                min_i = i;
-            }
-
-            self.rectangle[1] = self.lower[min_i];
-            self.rectangle[3] = p1;
-            self.lower_start = min_i;
-
-            // Hull update.
-            let mut end = self.upper.len();
-            while end >= self.upper_start + 2
-                && float_cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
-            {
-                end -= 1;
-            }
-            self.upper.truncate(end);
-            self.upper.push(p1);
-        }
-
-        if float_point_diff(p2, self.rectangle[0]).gt(&slope1) {
-            // Find extreme slope.
-            let mut max = float_point_diff(self.upper[self.upper_start], p2);
-            let mut max_i = self.upper_start;
-            for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
-                let val = float_point_diff(*point, p2);
-                if val.lt(&max) {
-                    break;
-                }
-                max = val;
-                max_i = i;
-            }
-
-            self.rectangle[0] = self.upper[max_i];
-            self.rectangle[2] = p2;
-            self.upper_start = max_i;
-
-            // Hull update.
-            let mut end = self.lower.len();
-            while end >= self.lower_start + 2
-                && float_cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
-            {
-                end -= 1;
-            }
-            self.lower.truncate(end);
-            self.lower.push(p2);
-        }
-
-        self.points_in_hull += 1;
-        true
     }
 
     fn get_segment(&self) -> CanonicalFloatSegment<K> {
@@ -1011,10 +986,13 @@ struct CanonicalFloatSegment<K> {
     first_y: u64,
 }
 
+fn rectangle_one_point<P: PartialEq>(r: &[P; 4]) -> bool {
+    r[0] == r[2] && r[1] == r[3]
+}
+
 impl<K: FloatKey> CanonicalFloatSegment<K> {
     fn one_point(&self) -> bool {
-        let r = &self.rectangle;
-        r[0].x == r[2].x && r[0].y == r[2].y && r[1].x == r[3].x && r[1].y == r[3].y
+        rectangle_one_point(&self.rectangle)
     }
 
     /// `get_intersection()`: the point where the two corridor edges meet.
@@ -1024,18 +1002,13 @@ impl<K: FloatKey> CanonicalFloatSegment<K> {
     /// finite for keys that span most of the double range
     /// (`piecewise_linear_model.hpp:298-321`).
     ///
-    /// The reference is compiled with `-ffp-contract=on` (clang's default),
-    /// but only `get_floating_point_segment`'s `i_y - (i_x - origin) * slope`
-    /// is actually contracted: the two cross products of `a` and `b` and the
-    /// `p0.x + b * slope1.dx` of `i_x`/`i_y` are evaluated as written.
-    ///
-    /// Measured, not assumed — a 65-key linear run (step 10) and a 100-key one
-    /// (step 0.5) disagree about which of the five sites is fused:
-    /// fusing `a`/`b`/`i_x`/`i_y` gives intercepts 31 and **32** (the 100-key
-    /// case then differs from the reference by one byte), while fusing only
-    /// the intercept gives 31 and 31, and fusing nothing gives 32 and 31. See
+    /// The reference is compiled with clang's default `-ffp-contract=on`, so
+    /// the cross products of `a` and `b` and the `p0.x + b * slope1.dx` of
+    /// `i_x`/`i_y` are fused as well. Both linear probes the tests pin — 65
+    /// keys at step 10 and 100 keys at step 0.5 — come out 31 and 32, matching
+    /// the reference binary built by this repository's CMake flags. See
     /// `float_intercept_matches_contracted_reference_fit` and
-    /// `float_intercept_is_not_contracted_in_the_cross_products`.
+    /// `float_intercept_contracts_the_cross_products`.
     fn get_intersection(&self) -> (f64, f64) {
         let r = &self.rectangle;
         let (p0, p1, p2, p3) = (r[0], r[1], r[2], r[3]);
@@ -1049,10 +1022,10 @@ impl<K: FloatKey> CanonicalFloatSegment<K> {
         let p0p1 = float_point_diff(p1, p0);
         let (_, exponent) = frexp(p0p1.dx.abs().max(slope1.dx.abs()).max(slope2.dx.abs()));
         let scaled = |dx: f64| ldexp(dx, -exponent);
-        let a = scaled(slope1.dx) * slope2.dy - slope1.dy * scaled(slope2.dx);
-        let b = (scaled(p0p1.dx) * slope2.dy - p0p1.dy * scaled(slope2.dx)) / a;
-        let i_x = p0.x.as_f64() + b * slope1.dx;
-        let i_y = p0.y as f64 + b * slope1.dy;
+        let a = scaled(slope1.dx).mul_add(slope2.dy, -slope1.dy * scaled(slope2.dx));
+        let b = scaled(p0p1.dx).mul_add(slope2.dy, -p0p1.dy * scaled(slope2.dx)) / a;
+        let i_x = b.mul_add(slope1.dx, p0.x.as_f64());
+        let i_y = b.mul_add(slope1.dy, p0.y as f64);
         (i_x, i_y)
     }
 
@@ -1129,51 +1102,73 @@ fn make_segmentation_float<K: FloatKey>(
     input: &dyn Fn(usize) -> K,
     out: &mut dyn FnMut(CanonicalFloatSegment<K>),
 ) -> usize {
-    let mut c = 0usize;
-    let mut model = FloatModel::new(epsilon);
+    make_segmentation_generic(n, start, end, input, out, FloatModel::new(epsilon), |key| {
+        key.next_after()
+    })
+}
 
-    fn add_point<K: FloatKey>(
-        model: &mut FloatModel<K>,
-        out: &mut dyn FnMut(CanonicalFloatSegment<K>),
-        c: &mut usize,
-        x: K,
-        y: u64,
-    ) {
-        if !model.add_point(x, y) {
-            out(model.get_segment());
-            model.add_point(x, y);
-            *c += 1;
-        }
-    }
+trait SegmentWithKey<K> {
+    fn key_of(&self) -> K;
+}
 
-    add_point(&mut model, out, &mut c, input(start), start as u64);
-    for i in start + 1..end - 1 {
-        if input(i) == input(i - 1) {
-            // At the end of a run of duplicate keys `x` such that
-            // `nextafter(x, +inf) != in(i + 1)`, map the keys in between to
-            // rank `i`.
-            let next = input(i).next_after();
-            if next < input(i + 1) {
-                add_point(&mut model, out, &mut c, next, i as u64);
-            }
-        } else {
-            add_point(&mut model, out, &mut c, input(i), i as u64);
-        }
-    }
-    if end >= start + 2 && input(end - 1) != input(end - 2) {
-        add_point(&mut model, out, &mut c, input(end - 1), (end - 1) as u64);
-    }
-    if end == n {
-        // Ensure values greater than the last one are mapped to `n`.
-        add_point(&mut model, out, &mut c, input(n - 1).next_after(), n as u64);
-    }
+type BuildLevelFn<K, Seg> = fn(&mut Vec<Seg>, usize, u64, &dyn Fn(usize) -> K, K) -> usize;
 
-    out(model.get_segment());
-    c + 1
+fn build_pgm_levels<K: Copy, Seg>(
+    keys: &[K],
+    key_after_last: K,
+    build_level: BuildLevelFn<K, Seg>,
+) -> (Vec<Seg>, Vec<u64>)
+where
+    Seg: SegmentWithKey<K>,
+{
+    let mut segments = Vec::new();
+    let mut levels_offsets = vec![0u64];
+    let bottom = |i: usize| keys[i];
+    let mut last_n = build_level(
+        &mut segments,
+        keys.len(),
+        PGM_EPSILON,
+        &bottom,
+        key_after_last,
+    );
+    levels_offsets.push(segments.len() as u64);
+    while PGM_EPSILON_RECURSIVE > 0 && last_n > 1 {
+        let offset = levels_offsets[levels_offsets.len() - 2] as usize;
+        let level_keys: Vec<K> = (0..last_n).map(|i| segments[offset + i].key_of()).collect();
+        let input = |i: usize| level_keys[i];
+        last_n = build_level(
+            &mut segments,
+            last_n,
+            PGM_EPSILON_RECURSIVE,
+            &input,
+            key_after_last,
+        );
+        levels_offsets.push(segments.len() as u64);
+    }
+    (segments, levels_offsets)
 }
 
 /// A multi-level PGM over ascending floating-point keys, exactly as
 /// `PGMIndex<K, 64, 4, Floating>`.
+macro_rules! encode_pgm_body {
+    ($self:ident, $write_slope:expr) => {{
+        let mut out = Vec::new();
+        out.extend_from_slice(&$self.n.to_le_bytes());
+        $self.first_key.push_le(&mut out);
+        out.extend_from_slice(&($self.segments.len() as u32).to_le_bytes());
+        for s in &$self.segments {
+            s.key.push_le(&mut out);
+            ($write_slope)(s, &mut out);
+            out.extend_from_slice(&s.intercept.to_le_bytes());
+        }
+        out.extend_from_slice(&($self.levels_offsets.len() as u32).to_le_bytes());
+        for offset in &$self.levels_offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        out
+    }};
+}
+
 #[derive(Debug)]
 struct PgmFloat<K> {
     n: u32,
@@ -1196,33 +1191,7 @@ impl<K: FloatKey> PgmFloat<K> {
         // `key_after_last`: the reference always takes the next representable
         // key after the *input's* last key, at every level (`pgm_index.hpp:107`).
         let key_after_last = keys[keys.len() - 1].next_after();
-        let mut segments = Vec::new();
-        let mut levels_offsets = vec![0u64];
-
-        let bottom = |i: usize| keys[i];
-        let mut last_n = Self::build_level(
-            &mut segments,
-            keys.len(),
-            PGM_EPSILON,
-            &bottom,
-            key_after_last,
-        );
-        levels_offsets.push(segments.len() as u64);
-
-        while PGM_EPSILON_RECURSIVE > 0 && last_n > 1 {
-            let offset = levels_offsets[levels_offsets.len() - 2] as usize;
-            let level_keys: Vec<K> = (0..last_n).map(|i| segments[offset + i].key).collect();
-            let input = |i: usize| level_keys[i];
-            last_n = Self::build_level(
-                &mut segments,
-                last_n,
-                PGM_EPSILON_RECURSIVE,
-                &input,
-                key_after_last,
-            );
-            levels_offsets.push(segments.len() as u64);
-        }
-
+        let (segments, levels_offsets) = build_pgm_levels(keys, key_after_last, Self::build_level);
         Self {
             n: keys.len() as u32,
             first_key: keys[0],
@@ -1268,20 +1237,9 @@ impl<K: FloatKey> PgmFloat<K> {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.n.to_le_bytes());
-        self.first_key.push_le(&mut out);
-        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        for s in &self.segments {
-            s.key.push_le(&mut out);
-            K::push_slope(s.slope, &mut out);
-            out.extend_from_slice(&s.intercept.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.levels_offsets.len() as u32).to_le_bytes());
-        for offset in &self.levels_offsets {
-            out.extend_from_slice(&offset.to_le_bytes());
-        }
-        out
+        encode_pgm_body!(self, |s: &PgmFloatSegment<K>, out: &mut Vec<u8>| {
+            K::push_slope(s.slope, out);
+        })
     }
 }
 
@@ -1335,6 +1293,8 @@ struct OptimalModel<X> {
     lower: Vec<Point<X>>,
     upper: Vec<Point<X>>,
     first_x: X,
+    #[allow(dead_code)]
+    first_y: u64,
     last_x: X,
     lower_start: usize,
     upper_start: usize,
@@ -1349,128 +1309,13 @@ impl<X: IntegralKey> OptimalModel<X> {
             lower: Vec::new(),
             upper: Vec::new(),
             first_x: X::default(),
+            first_y: 0,
             last_x: X::default(),
             lower_start: 0,
             upper_start: 0,
             points_in_hull: 0,
             rectangle: [Point::default(); 4],
         }
-    }
-
-    /// `add_point`: returns `false` when `(x, y)` no longer fits the corridor.
-    fn add_point(&mut self, x: X, y: u64) -> bool {
-        debug_assert!(self.points_in_hull == 0 || x > self.last_x);
-        self.last_x = x;
-        let max_y = u64::MAX;
-        let min_y = 0u64;
-        let p1 = Point {
-            x,
-            y: if y >= max_y - self.epsilon {
-                max_y
-            } else {
-                y + self.epsilon
-            },
-        };
-        let p2 = Point {
-            x,
-            y: if y <= min_y + self.epsilon {
-                min_y
-            } else {
-                y - self.epsilon
-            },
-        };
-
-        if self.points_in_hull == 0 {
-            self.first_x = x;
-            self.rectangle[0] = p1;
-            self.rectangle[1] = p2;
-            self.upper.clear();
-            self.lower.clear();
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.upper_start = 0;
-            self.lower_start = 0;
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        if self.points_in_hull == 1 {
-            self.rectangle[2] = p2;
-            self.rectangle[3] = p1;
-            self.upper.push(p1);
-            self.lower.push(p2);
-            self.points_in_hull += 1;
-            return true;
-        }
-
-        let slope1 = point_diff(self.rectangle[2], self.rectangle[0]);
-        let slope2 = point_diff(self.rectangle[3], self.rectangle[1]);
-        let outside_line1 = point_diff(p1, self.rectangle[2]).lt(&slope1);
-        let outside_line2 = point_diff(p2, self.rectangle[3]).gt(&slope2);
-
-        if outside_line1 || outside_line2 {
-            self.points_in_hull = 0;
-            return false;
-        }
-
-        if point_diff(p1, self.rectangle[1]).lt(&slope2) {
-            // Find extreme slope.
-            let mut min = point_diff(self.lower[self.lower_start], p1);
-            let mut min_i = self.lower_start;
-            for (i, point) in self.lower.iter().enumerate().skip(self.lower_start + 1) {
-                let val = point_diff(*point, p1);
-                if val.gt(&min) {
-                    break;
-                }
-                min = val;
-                min_i = i;
-            }
-
-            self.rectangle[1] = self.lower[min_i];
-            self.rectangle[3] = p1;
-            self.lower_start = min_i;
-
-            // Hull update.
-            let mut end = self.upper.len();
-            while end >= self.upper_start + 2
-                && cross(self.upper[end - 2], self.upper[end - 1], p1) <= 0
-            {
-                end -= 1;
-            }
-            self.upper.truncate(end);
-            self.upper.push(p1);
-        }
-
-        if point_diff(p2, self.rectangle[0]).gt(&slope1) {
-            // Find extreme slope.
-            let mut max = point_diff(self.upper[self.upper_start], p2);
-            let mut max_i = self.upper_start;
-            for (i, point) in self.upper.iter().enumerate().skip(self.upper_start + 1) {
-                let val = point_diff(*point, p2);
-                if val.lt(&max) {
-                    break;
-                }
-                max = val;
-                max_i = i;
-            }
-
-            self.rectangle[0] = self.upper[max_i];
-            self.rectangle[2] = p2;
-            self.upper_start = max_i;
-
-            // Hull update.
-            let mut end = self.lower.len();
-            while end >= self.lower_start + 2
-                && cross(self.lower[end - 2], self.lower[end - 1], p2) >= 0
-            {
-                end -= 1;
-            }
-            self.lower.truncate(end);
-            self.lower.push(p2);
-        }
-
-        self.points_in_hull += 1;
-        true
     }
 
     fn get_segment(&self) -> CanonicalSegment<X> {
@@ -1502,8 +1347,7 @@ struct CanonicalSegment<X> {
 
 impl<X: IntegralKey> CanonicalSegment<X> {
     fn one_point(&self) -> bool {
-        let r = &self.rectangle;
-        r[0].x == r[2].x && r[0].y == r[2].y && r[1].x == r[3].x && r[1].y == r[3].y
+        rectangle_one_point(&self.rectangle)
     }
 
     /// `get_floating_point_segment(origin)` for integral `X` and `Y`:
@@ -1553,43 +1397,89 @@ fn make_segmentation<X: IntegralKey>(
     input: &dyn Fn(usize) -> X,
     out: &mut dyn FnMut(CanonicalSegment<X>),
 ) -> usize {
-    let mut c = 0usize;
-    let mut model = OptimalModel::new(epsilon);
+    make_segmentation_generic(
+        n,
+        start,
+        end,
+        input,
+        out,
+        OptimalModel::new(epsilon),
+        |key| key.next(),
+    )
+}
+trait SegmentModel<K, Seg> {
+    fn add_point(&mut self, x: K, y: u64) -> bool;
+    fn get_segment(&self) -> Seg;
+}
 
-    fn add_point<X: IntegralKey>(
-        model: &mut OptimalModel<X>,
-        out: &mut dyn FnMut(CanonicalSegment<X>),
-        c: &mut usize,
-        x: X,
-        y: u64,
-    ) {
-        if !model.add_point(x, y) {
-            out(model.get_segment());
-            model.add_point(x, y);
-            *c += 1;
-        }
+impl<K: FloatKey> SegmentModel<K, CanonicalFloatSegment<K>> for FloatModel<K> {
+    fn add_point(&mut self, x: K, y: u64) -> bool {
+        FloatModel::add_point(self, x, y)
     }
 
-    add_point(&mut model, out, &mut c, input(start), start as u64);
+    fn get_segment(&self) -> CanonicalFloatSegment<K> {
+        FloatModel::get_segment(self)
+    }
+}
+
+impl<X: IntegralKey> SegmentModel<X, CanonicalSegment<X>> for OptimalModel<X> {
+    fn add_point(&mut self, x: X, y: u64) -> bool {
+        OptimalModel::add_point(self, x, y)
+    }
+
+    fn get_segment(&self) -> CanonicalSegment<X> {
+        OptimalModel::get_segment(self)
+    }
+}
+
+fn push_segmentation_point<K, M, Seg>(
+    model: &mut M,
+    out: &mut dyn FnMut(Seg),
+    c: &mut usize,
+    x: K,
+    y: u64,
+) where
+    K: Copy,
+    M: SegmentModel<K, Seg>,
+{
+    if !model.add_point(x, y) {
+        out(model.get_segment());
+        model.add_point(x, y);
+        *c += 1;
+    }
+}
+
+fn make_segmentation_generic<K, M, Seg>(
+    n: usize,
+    start: usize,
+    end: usize,
+    input: &dyn Fn(usize) -> K,
+    out: &mut dyn FnMut(Seg),
+    mut model: M,
+    next_key: impl Fn(K) -> K,
+) -> usize
+where
+    K: Copy + PartialOrd,
+    M: SegmentModel<K, Seg>,
+{
+    let mut c = 0usize;
+    push_segmentation_point(&mut model, out, &mut c, input(start), start as u64);
     for i in start + 1..end - 1 {
         if input(i) == input(i - 1) {
-            // At the end of a run of duplicate keys `x` such that
-            // `x + 1 != in(i + 1)`, map `x + 1 .. in(i + 1) - 1` to rank `i`.
-            if input(i).next() < input(i + 1) {
-                add_point(&mut model, out, &mut c, input(i).next(), i as u64);
+            let next = next_key(input(i));
+            if next < input(i + 1) {
+                push_segmentation_point(&mut model, out, &mut c, next, i as u64);
             }
         } else {
-            add_point(&mut model, out, &mut c, input(i), i as u64);
+            push_segmentation_point(&mut model, out, &mut c, input(i), i as u64);
         }
     }
     if end >= start + 2 && input(end - 1) != input(end - 2) {
-        add_point(&mut model, out, &mut c, input(end - 1), (end - 1) as u64);
+        push_segmentation_point(&mut model, out, &mut c, input(end - 1), (end - 1) as u64);
     }
     if end == n {
-        // Ensure values greater than the last one are mapped to `n`.
-        add_point(&mut model, out, &mut c, input(n - 1).next(), n as u64);
+        push_segmentation_point(&mut model, out, &mut c, next_key(input(n - 1)), n as u64);
     }
-
     out(model.get_segment());
     c + 1
 }
@@ -1624,34 +1514,8 @@ impl<X: IntegralKey> Pgm<X> {
             };
         }
         let last_key_plus_one = keys[keys.len() - 1].next();
-        let mut segments = Vec::new();
-        let mut levels_offsets = vec![0u64];
-
-        let bottom = |i: usize| keys[i];
-        let mut last_n = Self::build_level(
-            &mut segments,
-            keys.len(),
-            PGM_EPSILON,
-            &bottom,
-            last_key_plus_one,
-        );
-        levels_offsets.push(segments.len() as u64);
-
-        while PGM_EPSILON_RECURSIVE > 0 && last_n > 1 {
-            // `in_fun_rec(i) = segments[levels_offsets[len - 2] + i].key`
-            let offset = levels_offsets[levels_offsets.len() - 2] as usize;
-            let level_keys: Vec<X> = (0..last_n).map(|i| segments[offset + i].key).collect();
-            let input = |i: usize| level_keys[i];
-            last_n = Self::build_level(
-                &mut segments,
-                last_n,
-                PGM_EPSILON_RECURSIVE,
-                &input,
-                last_key_plus_one,
-            );
-            levels_offsets.push(segments.len() as u64);
-        }
-
+        let (segments, levels_offsets) =
+            build_pgm_levels(keys, last_key_plus_one, Self::build_level);
         Self {
             n: keys.len() as u32,
             first_key: keys[0],
@@ -1739,20 +1603,9 @@ impl<X: IntegralKey> Pgm<X> {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.n.to_le_bytes());
-        self.first_key.push_le(&mut out);
-        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        for s in &self.segments {
-            s.key.push_le(&mut out);
+        encode_pgm_body!(self, |s: &PgmSegment<X>, out: &mut Vec<u8>| {
             out.extend_from_slice(&s.slope.to_le_bytes());
-            out.extend_from_slice(&s.intercept.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.levels_offsets.len() as u32).to_le_bytes());
-        for offset in &self.levels_offsets {
-            out.extend_from_slice(&offset.to_le_bytes());
-        }
-        out
+        })
     }
 }
 
@@ -1894,51 +1747,33 @@ pub fn write_secondary_segment_typed(
     }
 }
 
-/// Writes an integral-key chunk: `[key][offset]…` followed by the reference's
-/// own PGM tail over those keys.
-fn write_integral_segment<X: IntegralKey>(
-    path: &Path,
-    entries: &[(Key, u32)],
-) -> Result<(), FormatError> {
-    let keys: Vec<X> = entries.iter().map(|(key, _)| X::from_key(*key)).collect();
-    let pgm = Pgm::<X>::build(&keys);
-    let mut out = Vec::with_capacity(entries.len() * (std::mem::size_of::<X>() + 4) + 64);
-    for key in &keys {
-        key.push_le(&mut out);
-    }
-    for (_, off) in entries {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    out.extend_from_slice(&pgm.encode());
-    write_chunk(path, &out)
+macro_rules! write_pgm_segment {
+    ($name:ident, $key:ident, $bound:path, $pgm:ident) => {
+        fn $name<$key: $bound>(path: &Path, entries: &[(Key, u32)]) -> Result<(), FormatError> {
+            let keys: Vec<$key> = entries
+                .iter()
+                .map(|(key, _)| <$key>::from_key(*key))
+                .collect();
+            let pgm = $pgm::<$key>::build(&keys);
+            let mut out =
+                Vec::with_capacity(entries.len() * (std::mem::size_of::<$key>() + 4) + 64);
+            for key in &keys {
+                key.push_le(&mut out);
+            }
+            for (_, off) in entries {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+            out.extend_from_slice(&pgm.encode());
+            write_chunk(path, &out)
+        }
+    };
 }
 
-/// Writes a floating-point chunk: the raw `K` keys, their offsets and the
-/// reference's own PGM tail over those keys.
-fn write_float_segment<K: FloatKey>(
-    path: &Path,
-    entries: &[(Key, u32)],
-) -> Result<(), FormatError> {
-    let keys: Vec<K> = entries.iter().map(|(key, _)| K::from_key(*key)).collect();
-    let pgm = PgmFloat::<K>::build(&keys);
-    let mut out = Vec::with_capacity(entries.len() * (std::mem::size_of::<K>() + 4) + 64);
-    for key in &keys {
-        key.push_le(&mut out);
-    }
-    for (_, off) in entries {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    out.extend_from_slice(&pgm.encode());
-    write_chunk(path, &out)
-}
+write_pgm_segment!(write_integral_segment, X, IntegralKey, Pgm);
+write_pgm_segment!(write_float_segment, K, FloatKey, PgmFloat);
 
 fn write_chunk(path: &Path, out: &[u8]) -> Result<(), FormatError> {
-    if let Some(parent) = path.parent() {
-        crate::format::create_dir_all_synced(parent)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    crate::format::write_synced_direct(path, out)
-        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_format_file(path, out, true)
 }
 
 /// Structurally validates a `PGMWithExtraFunction<K>::Save` tail at `at`
@@ -2088,23 +1923,7 @@ impl SecondarySegmentReader {
     }
 
     fn key(&self, i: usize) -> Key {
-        let at = i * self.kind.key_width();
-        match self.kind {
-            KeyKind::U64 => Key::U64(u64::from_le_bytes(self.map[at..at + 8].try_into().unwrap())),
-            KeyKind::F32 => Key::F32(f32::from_bits(u32::from_le_bytes(
-                self.map[at..at + 4].try_into().unwrap(),
-            ))),
-            KeyKind::F64 => Key::F64(f64::from_bits(u64::from_le_bytes(
-                self.map[at..at + 8].try_into().unwrap(),
-            ))),
-            KeyKind::I32 => Key::I32(i32::from_le_bytes(self.map[at..at + 4].try_into().unwrap())),
-            KeyKind::I64 => Key::I64(i64::from_le_bytes(self.map[at..at + 8].try_into().unwrap())),
-            KeyKind::I8 => Key::I8(self.map[at] as i8),
-            KeyKind::I16 => Key::I16(i16::from_le_bytes(self.map[at..at + 2].try_into().unwrap())),
-            KeyKind::Bool => Key::Bool(self.map[at] != 0),
-            // Rejected by `open_with_kind`: a JSON chunk is low-cardinality.
-            KeyKind::Bytes => Key::U64(0),
-        }
+        decode_key_at(self.kind, &self.map, i * self.kind.key_width())
     }
 
     fn offset(&self, i: usize) -> u32 {
@@ -2201,27 +2020,30 @@ impl SecondarySegmentReader {
     /// `partition_point` over the mapped keys: first index in `[lo, hi)` whose
     /// key is `>= key`.
     fn lower_bound(&self, lo: usize, hi: usize, key: &Key) -> usize {
-        let (mut lo, mut hi) = (lo, hi);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.key(mid).order(key) == Ordering::Less {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
+        self.partition_bound(lo, hi, key, |order| order == Ordering::Less)
     }
 
     /// First index in `[lo, hi)` whose key is `> key`.
     fn upper_bound(&self, lo: usize, hi: usize, key: &Key) -> usize {
+        self.partition_bound(lo, hi, key, |order| order != Ordering::Greater)
+    }
+
+    /// Binary-searches `[lo, hi)`, discarding the left half while `discard_left`
+    /// holds for the midpoint's key order.
+    fn partition_bound(
+        &self,
+        lo: usize,
+        hi: usize,
+        key: &Key,
+        discard_left: impl Fn(Ordering) -> bool,
+    ) -> usize {
         let (mut lo, mut hi) = (lo, hi);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.key(mid).order(key) == Ordering::Greater {
-                hi = mid;
-            } else {
+            if discard_left(self.key(mid).order(key)) {
                 lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
         lo
@@ -2246,841 +2068,5 @@ impl SecondarySegmentReader {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A chunk whose offsets make a *smaller* row count look valid: the reader
-    /// used to pick `n = 3` here (offset[2] is 3 and the bytes after it happened
-    /// to look like a tail), so the last row's key never came back and
-    /// `where c2 = 10` over three matching rows answered two.
-    #[test]
-    fn typed_chunk_keeps_every_row_when_an_offset_mimics_the_row_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("seg_0_0_4.idx");
-        let entries = vec![
-            (Key::I32(10), 0u32),
-            (Key::I32(10), 1),
-            (Key::I32(10), 3),
-            (Key::I32(20), 2),
-        ];
-        write_secondary_segment_typed(&path, KeyKind::I32, &entries).unwrap();
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I32).unwrap();
-        assert_eq!(
-            reader.row_count(),
-            4,
-            "the tail header repeats the real count"
-        );
-        assert_eq!(reader.lookup(Key::I32(10)), vec![0, 1, 3]);
-        assert_eq!(reader.lookup(Key::I32(20)), vec![2]);
-    }
-
-    fn u64_lookup(reader: &SecondarySegmentReader, key: u64) -> Vec<u32> {
-        reader.lookup(Key::U64(key))
-    }
-
-    fn u64_range(reader: &SecondarySegmentReader, lo: u64, hi: u64) -> Vec<u32> {
-        reader.range(Key::U64(lo), Key::U64(hi))
-    }
-
-    #[test]
-    fn varchar_hash_matches_libstdcxx() {
-        // Reference values from g++ `std::hash<std::string_view>`.
-        assert_eq!(hash_varchar(""), 6142509188972423790);
-        assert_eq!(hash_varchar("a"), 4993892634952068459);
-        assert_eq!(hash_varchar("abc"), 3663726644998027833);
-        assert_eq!(hash_varchar("hello world"), 5577293430985752569);
-        assert_eq!(hash_varchar("default text"), 7918694999526961961);
-    }
-
-    /// PGM tail emitted by `PGMWithExtraFunction<u64>::Save` for the keys
-    /// `3, 10, 17, ...` (500 keys, one level of segments).
-    const CPP_LINEAR_TAIL: &[u8] = &[
-        244, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 61, 12, 37, 62,
-        0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 244, 1, 0, 0, 2, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
-    ];
-
-    /// PGM tail emitted by `PGMWithExtraFunction<u64>::Save` for the keys
-    /// `2, 3, 6, 11, ...` (`i * i + 2`, 1000 keys). Three levels:
-    /// `levels_offsets = [0, 3, 5]`.
-    const CPP_QUADRATIC_TAIL: &[u8] = &[
-        232, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 59, 64,
-        0, 0, 0, 3, 4, 4, 0, 0, 0, 0, 0, 161, 134, 88, 58, 200, 1, 0, 0, 255, 255, 255, 255, 255,
-        255, 255, 255, 0, 0, 0, 0, 232, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 120, 96, 159, 55, 0, 0, 0,
-        0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
-    ];
-
-    fn linear_keys(n: u64) -> Vec<u64> {
-        (0..n).map(|i| i * 7 + 3).collect()
-    }
-
-    fn quadratic_keys(n: u64) -> Vec<u64> {
-        (0..n).map(|i| i * i + 2).collect()
-    }
-
-    /// The writer must emit the reference's `pgm_index_->Save` bytes verbatim.
-    #[test]
-    fn pgm_bytes_match_cpp_reference() {
-        let keys = linear_keys(500);
-        assert_eq!(Pgm::build(&keys).encode(), CPP_LINEAR_TAIL);
-
-        let keys = quadratic_keys(1000);
-        let pgm = Pgm::build(&keys);
-        assert_eq!(pgm.levels_offsets, vec![0, 3, 5]);
-        assert_eq!(pgm.encode(), CPP_QUADRATIC_TAIL);
-    }
-
-    /// The packed `Segment` array of a floating-point index, i.e. what the
-    /// reference's `PGMIndex::segments` holds (`#pragma pack(1)`).
-    fn float_segment_bytes<K: FloatKey>(pgm: &PgmFloat<K>) -> Vec<u8> {
-        let mut out = Vec::new();
-        for s in &pgm.segments {
-            s.key.push_le(&mut out);
-            K::push_slope(s.slope, &mut out);
-            out.extend_from_slice(&s.intercept.to_le_bytes());
-        }
-        out
-    }
-
-    /// `0, 10, …, 990` for `FLOAT`, pinned by the reference's
-    /// `TestPGMModel.LinearFloatKeys` (`src/unit_test/storage/secondary_index/
-    /// test_pgm_ut.cpp`): the fit is not the ideal line, so the intercept is
-    /// 31 rather than 0 and the guard key is `nextafter(990, +inf)`.
-    ///
-    /// `Segment` is `{f32, f32, u32}` = 12 bytes.
-    const CPP_FLOAT_LINEAR_SEGMENTS: &[u8] = &[
-        0x00, 0x00, 0x00, 0x00, 0xe9, 0xa2, 0x8b, 0x3d, 0x1f, 0x00, 0x00, 0x00, //
-        0x01, 0x80, 0x77, 0x44, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, //
-        0x00, 0x00, 0x80, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-    ];
-
-    /// The `DOUBLE` twin, pinned by `TestPGMModel.LinearDoubleKeys`. Its fit
-    /// lands on intercept 32 — the same keys, a different `Floating`.
-    ///
-    /// `Segment` is `{f64, f64, u32}` = 20 bytes.
-    const CPP_DOUBLE_LINEAR_SEGMENTS: &[u8] = &[
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0xd1, 0x45, 0x17, 0x5d, 0x74, 0xb1,
-        0x3f, 0x20, 0x00, 0x00, 0x00, //
-        0x01, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x8e, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x64, 0x00, 0x00, 0x00, //
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x64, 0x00, 0x00, 0x00,
-    ];
-
-    #[test]
-    fn float_pgm_bytes_match_cpp_reference() {
-        let keys: Vec<f32> = (0..100).map(|i| i as f32 * 10.0).collect();
-        let pgm = PgmFloat::build(&keys);
-        // One fitted segment, the guard segment and the `+inf` sentinel; the
-        // recursive level has a single segment, so there is only one level.
-        assert_eq!(pgm.segments.len(), 3);
-        assert_eq!(pgm.levels_offsets, vec![0, 3]);
-        assert_eq!(float_segment_bytes(&pgm), CPP_FLOAT_LINEAR_SEGMENTS);
-        assert_eq!(pgm.first_key.to_bits(), 0f32.to_bits());
-        // `n`, `first_key`, the segment count, the segments, the level table.
-        assert_eq!(pgm.encode().len(), 4 + 4 + 4 + 3 * 12 + 4 + 2 * 8);
-    }
-
-    #[test]
-    fn double_pgm_bytes_match_cpp_reference() {
-        let keys: Vec<f64> = (0..100).map(|i| i as f64 * 10.0).collect();
-        let pgm = PgmFloat::build(&keys);
-        assert_eq!(pgm.segments.len(), 3);
-        assert_eq!(pgm.levels_offsets, vec![0, 3]);
-        assert_eq!(float_segment_bytes(&pgm), CPP_DOUBLE_LINEAR_SEGMENTS);
-        assert_eq!(pgm.encode().len(), 4 + 8 + 4 + 3 * 20 + 4 + 2 * 8);
-    }
-
-    /// The same `FLOAT` keys truncated to 65 rows, a length at which the fit is
-    /// sensitive to the reference's FMA contraction: the shipped `-O3` build
-    /// (`-ffp-contract=on`) reports intercept 31, a `-ffp-contract=off` build
-    /// 32. `TestPGMModel` does not cover this shape, so these bytes were taken
-    /// from the reference build itself.
-    ///
-    /// `Segment` is `{f32, f32, u32}` = 12 bytes.
-    const CPP_FLOAT_LINEAR_CONTRACTED_SEGMENTS: &[u8] = &[
-        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x50, 0x3d, 0x1f, 0x00, 0x00, 0x00, //
-        0x01, 0x00, 0x20, 0x44, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, //
-        0x00, 0x00, 0x80, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00,
-    ];
-
-    #[test]
-    fn float_intercept_matches_contracted_reference_fit() {
-        let keys: Vec<f32> = (0..65).map(|i| i as f32 * 10.0).collect();
-        let pgm = PgmFloat::build(&keys);
-        assert_eq!(pgm.segments.len(), 3);
-        assert_eq!(
-            float_segment_bytes(&pgm),
-            CPP_FLOAT_LINEAR_CONTRACTED_SEGMENTS
-        );
-        assert_eq!(pgm.segments[0].intercept, 31);
-    }
-
-    /// Only the intercept is contracted, measured on a second dataset.
-    ///
-    /// 100 keys of `i * 0.5` (a `FLOAT` secondary key over a two-segment
-    /// table) put the same first intercept one ulp away from the 65-key case:
-    /// fusing the cross products of `a`/`b` gives 32 here while the reference
-    /// writes 31, and the reference's own bytes are stable across runs. With
-    /// only the intercept fused both datasets match.
-    #[test]
-    fn float_intercept_is_not_contracted_in_the_cross_products() {
-        let keys: Vec<f32> = (0..100).map(|i| i as f32 * 0.5).collect();
-        let pgm = PgmFloat::build(&keys);
-        assert_eq!(pgm.segments[0].intercept, 31);
-        assert_eq!(
-            float_segment_bytes(&pgm),
-            [
-                0u8, 0, 0, 0, 163, 139, 174, 63, 31, 0, 0, 0, 1, 0, 70, 66, 0, 0, 0, 0, 100, 0, 0,
-                0, 0, 0, 128, 127, 0, 0, 0, 0, 100, 0, 0, 0
-            ]
-        );
-    }
-
-    /// Keys at a magnitude where `last + 1` would round back to `last`: the
-    /// guard segment's key must be the next *representable* key, otherwise it
-    /// is unreachable and the model carries a dead entry
-    /// (`TestPGMModel.GuardKeyFollowsLastKey`).
-    #[test]
-    fn float_guard_key_follows_last_key() {
-        let f32_keys: Vec<f32> = (0..100).map(|i| 1e30f32 + i as f32 * 1e24f32).collect();
-        let pgm = PgmFloat::build(&f32_keys);
-        assert!(pgm.segments.len() >= 3);
-        for pair in pgm.segments.windows(2) {
-            assert!(pair[0].key < pair[1].key);
-        }
-        assert_eq!(
-            pgm.segments[pgm.segments.len() - 2].key,
-            next_up_f32(1e30f32 + 99.0 * 1e24f32)
-        );
-
-        let f64_keys: Vec<f64> = (0..100).map(|i| 1e300f64 + i as f64 * 1e285f64).collect();
-        let pgm = PgmFloat::build(&f64_keys);
-        assert!(pgm.segments.len() >= 3);
-        for pair in pgm.segments.windows(2) {
-            assert!(pair[0].key < pair[1].key);
-        }
-        assert_eq!(
-            pgm.segments[pgm.segments.len() - 2].key,
-            next_up_f64(1e300f64 + 99.0 * 1e285f64)
-        );
-    }
-
-    #[test]
-    fn pgm_lookup_matches_binary_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_0.idx");
-        let entries: Vec<(u64, u32)> = (0..500u64).map(|i| (i * 7 + 3, i as u32)).collect();
-        write_secondary_segment(&path, &entries).unwrap();
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-        assert_eq!(reader.len(), 500);
-        for i in [0usize, 1, 63, 64, 250, 499] {
-            let key = entries[i].0;
-            let hits = u64_lookup(&reader, key);
-            assert_eq!(hits, vec![entries[i].1], "key {key}");
-        }
-        assert!(u64_lookup(&reader, 1).is_empty());
-        assert!(u64_lookup(&reader, u64::MAX).is_empty());
-    }
-
-    #[test]
-    fn duplicate_keys_return_every_offset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_1.idx");
-        let entries = vec![(1u64, 10u32), (1, 11), (2, 12), (3, 13)];
-        write_secondary_segment(&path, &entries).unwrap();
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-        assert_eq!(u64_lookup(&reader, 1), vec![10, 11]);
-        assert_eq!(u64_lookup(&reader, 3), vec![13]);
-    }
-
-    /// A chunk laid out by the reference (`keys`, `offsets`, then the PGM tail
-    /// above) must open and answer lookups.
-    #[test]
-    fn opens_cpp_shaped_multi_level_chunk() {
-        let keys = quadratic_keys(1000);
-        let mut chunk = Vec::with_capacity(keys.len() * 12 + CPP_QUADRATIC_TAIL.len());
-        for key in &keys {
-            chunk.extend_from_slice(&key.to_le_bytes());
-        }
-        for i in 0..keys.len() as u32 {
-            chunk.extend_from_slice(&i.to_le_bytes());
-        }
-        chunk.extend_from_slice(CPP_QUADRATIC_TAIL);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_cpp.idx");
-        std::fs::write(&path, &chunk).unwrap();
-
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-        assert_eq!(reader.len(), 1000);
-        assert_eq!(reader.first_key(), Key::U64(2));
-        assert_eq!(u64_lookup(&reader, 2), vec![0]);
-        assert_eq!(u64_lookup(&reader, 250_002), vec![500]);
-        assert_eq!(u64_lookup(&reader, 998_003), vec![999]);
-        for (i, key) in keys.iter().enumerate() {
-            assert_eq!(u64_lookup(&reader, *key), vec![i as u32], "key {key}");
-        }
-        assert!(u64_lookup(&reader, 4).is_empty());
-        assert!(u64_lookup(&reader, 0).is_empty());
-    }
-
-    /// An empty index writes only the empty PGM header; the reference's
-    /// `build()` returns before pushing any segment or level.
-    #[test]
-    fn empty_chunk_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("empty.idx");
-        write_secondary_segment(&path, &[]).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap().len(), 20);
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-        assert_eq!(reader.len(), 0);
-        assert!(reader.is_empty());
-        assert!(u64_lookup(&reader, 7).is_empty());
-        assert!(u64_range(&reader, 0, u64::MAX).is_empty());
-    }
-
-    /// `range` is inclusive at both ends and reports the offsets in stored
-    /// order.
-    #[test]
-    fn range_is_inclusive_at_both_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_range.idx");
-        let entries = vec![(1u64, 10u32), (2, 11), (3, 12), (5, 13), (8, 14)];
-        write_secondary_segment(&path, &entries).unwrap();
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-
-        assert_eq!(u64_range(&reader, 2, 5), vec![11, 12, 13]);
-        assert_eq!(u64_range(&reader, 2, 2), vec![11]);
-        assert_eq!(u64_range(&reader, 1, 8), vec![10, 11, 12, 13, 14]);
-        // Bounds that fall between two keys still cover the keys between them.
-        assert_eq!(u64_range(&reader, 3, 4), vec![12]);
-        assert_eq!(u64_range(&reader, 4, 7), vec![13]);
-        // Both ends outside the key domain.
-        assert!(u64_range(&reader, 0, 0).is_empty());
-        assert!(u64_range(&reader, 9, 100).is_empty());
-        // An unbounded upper end.
-        assert_eq!(u64_range(&reader, 5, u64::MAX), vec![13, 14]);
-        // An inverted range is empty, not the whole chunk.
-        assert!(u64_range(&reader, 5, 2).is_empty());
-    }
-
-    /// Every offset of a duplicated key is reported by `range`, as by
-    /// `lookup`.
-    #[test]
-    fn range_returns_every_offset_of_a_duplicated_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_range_dup.idx");
-        let entries = vec![(1u64, 10u32), (2, 11), (2, 12), (2, 13), (3, 14)];
-        write_secondary_segment(&path, &entries).unwrap();
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-        assert_eq!(u64_range(&reader, 2, 2), vec![11, 12, 13]);
-        assert_eq!(u64_range(&reader, 2, 3), vec![11, 12, 13, 14]);
-        assert_eq!(u64_range(&reader, 1, 3), vec![10, 11, 12, 13, 14]);
-    }
-
-    /// The binary searches must also answer over a multi-level PGM chunk
-    /// written by the reference.
-    #[test]
-    fn range_walks_a_cpp_shaped_multi_level_chunk() {
-        let keys = quadratic_keys(1000);
-        let mut chunk = Vec::with_capacity(keys.len() * 12 + CPP_QUADRATIC_TAIL.len());
-        for key in &keys {
-            chunk.extend_from_slice(&key.to_le_bytes());
-        }
-        for i in 0..keys.len() as u32 {
-            chunk.extend_from_slice(&i.to_le_bytes());
-        }
-        chunk.extend_from_slice(CPP_QUADRATIC_TAIL);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_cpp_range.idx");
-        std::fs::write(&path, &chunk).unwrap();
-        let reader = SecondarySegmentReader::open(&path).unwrap();
-
-        // `i * i + 2` for i in 3..=5 is 11, 18, 27.
-        assert_eq!(u64_range(&reader, 11, 27), vec![3, 4, 5]);
-        assert_eq!(u64_range(&reader, 2, 2), vec![0]);
-        // Keys 3 (i = 1) and 6 (i = 2) both fall inside.
-        assert_eq!(u64_range(&reader, 3, 6), vec![1, 2]);
-        // Everything, and nothing.
-        assert_eq!(u64_range(&reader, 0, u64::MAX).len(), 1000);
-        assert!(u64_range(&reader, 999_000, u64::MAX).is_empty());
-    }
-
-    fn f32_entries() -> Vec<(Key, u32)> {
-        vec![
-            (Key::F32(-3.5), 10),
-            (Key::F32(-1.0), 11),
-            (Key::F32(1.5), 12),
-            (Key::F32(2.5), 13),
-        ]
-    }
-
-    /// A `FLOAT` chunk stores 4-byte raw IEEE keys, not the 8-byte order-mapped
-    /// key the integer path uses: this is the layout the reference's
-    /// `ConvertToOrderedType<FloatT>` = `float` produces, and what the old
-    /// reader could not parse.
-    #[test]
-    fn float_chunk_keeps_raw_ordered_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_f32.idx");
-        let entries = f32_entries();
-        write_secondary_segment_typed(&path, KeyKind::F32, &entries).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-
-        let n = entries.len();
-        // Key region: n * 4 bytes of raw f32.
-        let keys: Vec<u8> = entries
-            .iter()
-            .flat_map(|(key, _)| match key {
-                Key::F32(v) => v.to_bits().to_le_bytes(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(&bytes[..n * 4], &keys[..]);
-        assert_eq!(
-            &bytes[..4],
-            &(-3.5f32).to_bits().to_le_bytes()[..],
-            "raw f32 LE"
-        );
-        // Offsets follow, 4 bytes each.
-        for (i, (_, off)) in entries.iter().enumerate() {
-            let at = n * 4 + i * 4;
-            assert_eq!(&bytes[at..at + 4], &off.to_le_bytes()[..]);
-        }
-        // The tail starts with `n`, then a 4-byte `first_key`.
-        let tail_at = n * 4 + n * 4;
-        assert_eq!(&bytes[tail_at..tail_at + 4], &(n as u32).to_le_bytes()[..]);
-        assert_eq!(
-            &bytes[tail_at + 4..tail_at + 8],
-            &(-3.5f32).to_bits().to_le_bytes()[..]
-        );
-        // `fitted segments, a guard segment for keys after the last one, then
-        // the +inf sentinel`, 12 bytes each.
-        let seg_count =
-            u32::from_le_bytes(bytes[tail_at + 8..tail_at + 12].try_into().unwrap()) as usize;
-        assert_eq!(
-            bytes.len(),
-            tail_at + 4 + 4 + 4 + seg_count * 12 + 4 + 2 * 8
-        );
-        assert!(seg_count >= 2);
-
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::F32).unwrap();
-        assert_eq!(reader.len(), n);
-        assert_eq!(reader.kind(), KeyKind::F32);
-        assert_eq!(reader.first_key(), Key::F32(-3.5));
-    }
-
-    /// Same for `DOUBLE`, whose key is 8 bytes but *raw* (not order-mapped) and
-    /// whose `Segment` is 24 bytes because `double slope` pads the struct.
-    #[test]
-    fn double_chunk_keeps_raw_ordered_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_f64.idx");
-        let entries = vec![
-            (Key::F64(-3.5), 10u32),
-            (Key::F64(1.5), 11),
-            (Key::F64(2.5), 12),
-        ];
-        write_secondary_segment_typed(&path, KeyKind::F64, &entries).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let n = entries.len();
-
-        let keys: Vec<u8> = entries
-            .iter()
-            .flat_map(|(key, _)| match key {
-                Key::F64(v) => v.to_bits().to_le_bytes(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(&bytes[..n * 8], &keys[..]);
-        let tail_at = n * 8 + n * 4;
-        assert_eq!(&bytes[tail_at..tail_at + 4], &(n as u32).to_le_bytes()[..]);
-        // 20 bytes each (`#pragma pack(1)`: no padding).
-        let seg_count =
-            u32::from_le_bytes(bytes[tail_at + 12..tail_at + 16].try_into().unwrap()) as usize;
-        assert_eq!(
-            bytes.len(),
-            tail_at + 4 + 8 + 4 + seg_count * 20 + 4 + 2 * 8
-        );
-        assert!(seg_count >= 2);
-
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::F64).unwrap();
-        assert_eq!(reader.len(), n);
-        assert_eq!(reader.first_key(), Key::F64(-3.5));
-    }
-
-    /// Typed keys compare as floats: negatives sort before positives (a raw
-    /// `to_bits` integer comparison would invert them), both range bounds are
-    /// inclusive, and a duplicated key yields every offset.
-    #[test]
-    fn float_lookup_and_range_compare_as_floats() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_f32_range.idx");
-        let entries = vec![
-            (Key::F32(-3.5), 10u32),
-            (Key::F32(-1.0), 11),
-            (Key::F32(1.0), 12),
-            (Key::F32(1.0), 13),
-            (Key::F32(2.0), 14),
-            (Key::F32(3.5), 15),
-        ];
-        write_secondary_segment_typed(&path, KeyKind::F32, &entries).unwrap();
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::F32).unwrap();
-        let range = |lo: f32, hi: f32| reader.range(Key::F32(lo), Key::F32(hi));
-
-        // The sign-bit trap: -3.5 must come before -1.0, and both before 1.0.
-        assert_eq!(range(-4.0, -1.0), vec![10, 11]);
-        assert_eq!(range(-3.5, -3.5), vec![10]);
-        // Inclusive at both ends, and a duplicated key reports every offset.
-        assert_eq!(range(1.0, 2.0), vec![12, 13, 14]);
-        assert_eq!(reader.lookup(Key::F32(1.0)), vec![12, 13]);
-        assert_eq!(reader.lookup(Key::F32(1.5)), Vec::<u32>::new());
-        // Across zero, and past the last key.
-        assert_eq!(range(-1.0, 1.0), vec![11, 12, 13]);
-        assert!(range(4.0, 10.0).is_empty());
-        assert!(range(2.0, 1.0).is_empty(), "inverted range");
-    }
-
-    /// A chunk laid out the way `PGMWithExtraFunction<float>::Save` writes it
-    /// (`secondary_index_pgm.cppm:129`): `f32` keys, then offsets, then `n`,
-    /// `first_key`, `{f32 key, f32 slope, u32 intercept}` segments and the
-    /// level table. Opens and answers lookups and ranges.
-    ///
-    /// The model's slope/intercept are synthetic (0), not what
-    /// `PGMIndex<float, 64, 4, float>` would fit: producing genuine reference
-    /// output needs the C++ toolchain. The reader binary-searches a typed
-    /// chunk, so what this fixture proves is that the *layout* (key width,
-    /// segment width, level table) is the reference's.
-    #[test]
-    fn cpp_shaped_float_chunk_opens() {
-        let keys = [-3.5f32, 1.5, 2.5];
-        let mut chunk = Vec::new();
-        for key in keys {
-            chunk.extend_from_slice(&key.to_bits().to_le_bytes());
-        }
-        for off in 0..keys.len() as u32 {
-            chunk.extend_from_slice(&off.to_le_bytes());
-        }
-        chunk.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_bits().to_le_bytes());
-        chunk.extend_from_slice(&1u32.to_le_bytes()); // one segment
-        chunk.extend_from_slice(&keys[0].to_bits().to_le_bytes());
-        chunk.extend_from_slice(&0.0f32.to_bits().to_le_bytes());
-        chunk.extend_from_slice(&0u32.to_le_bytes());
-        chunk.extend_from_slice(&2u32.to_le_bytes()); // level table
-        chunk.extend_from_slice(&0u64.to_le_bytes());
-        chunk.extend_from_slice(&1u64.to_le_bytes());
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_cpp_f32.idx");
-        std::fs::write(&path, &chunk).unwrap();
-
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::F32).unwrap();
-        assert_eq!(reader.len(), 3);
-        assert_eq!(reader.lookup(Key::F32(1.5)), vec![1]);
-        assert_eq!(reader.range(Key::F32(-4.0), Key::F32(2.0)), vec![0, 1]);
-        assert_eq!(reader.range(Key::F32(-4.0), Key::F32(3.0)), vec![0, 1, 2]);
-
-        // The kind is not in the file: reading the same bytes as u64 keys must
-        // not silently succeed with garbage.
-        assert!(SecondarySegmentReader::open(&path).is_err());
-    }
-
-    /// The `DOUBLE` twin of `cpp_shaped_float_chunk_opens`: 8-byte keys and
-    /// 20-byte packed `{f64, f64, u32}` segments (`pgm_index.hpp:225`).
-    #[test]
-    fn cpp_shaped_double_chunk_opens() {
-        let keys = [-3.5f64, 1.5, 2.5];
-        let mut chunk = Vec::new();
-        for key in keys {
-            chunk.extend_from_slice(&key.to_bits().to_le_bytes());
-        }
-        for off in 0..keys.len() as u32 {
-            chunk.extend_from_slice(&off.to_le_bytes());
-        }
-        chunk.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_bits().to_le_bytes());
-        chunk.extend_from_slice(&1u32.to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_bits().to_le_bytes());
-        chunk.extend_from_slice(&0.0f64.to_bits().to_le_bytes());
-        chunk.extend_from_slice(&0u32.to_le_bytes());
-        chunk.extend_from_slice(&2u32.to_le_bytes());
-        chunk.extend_from_slice(&0u64.to_le_bytes());
-        chunk.extend_from_slice(&1u64.to_le_bytes());
-        assert_eq!(chunk.len(), 3 * 8 + 3 * 4 + 4 + 8 + 4 + 20 + 4 + 16);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_cpp_f64.idx");
-        std::fs::write(&path, &chunk).unwrap();
-
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::F64).unwrap();
-        assert_eq!(reader.len(), 3);
-        assert_eq!(reader.lookup(Key::F64(2.5)), vec![2]);
-        assert_eq!(reader.range(Key::F64(-4.0), Key::F64(2.0)), vec![0, 1]);
-    }
-
-    /// `DATE`/`TIME` (`ConvertToOrderedI32`) is a raw signed 4-byte key and
-    /// `DATETIME`/`TIMESTAMP` (`ConvertToOrderedI64`) a raw signed 8-byte one.
-    /// Negative keys — dates before 1970 — must sort first, and both bounds of
-    /// a range are inclusive.
-    #[test]
-    fn i32_chunk_keeps_raw_signed_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_i32.idx");
-        let entries = vec![
-            (Key::I32(-20), 10u32),
-            (Key::I32(0), 11),
-            (Key::I32(19_000), 12),
-        ];
-        write_secondary_segment_typed(&path, KeyKind::I32, &entries).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let n = entries.len();
-        let keys: Vec<u8> = entries
-            .iter()
-            .flat_map(|(key, _)| match key {
-                Key::I32(v) => v.to_le_bytes(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(&bytes[..n * 4], &keys[..], "raw i32 LE, 4 bytes each");
-        let tail_at = n * 4 + n * 4;
-        assert_eq!(&bytes[tail_at..tail_at + 4], &(n as u32).to_le_bytes()[..]);
-        assert_eq!(
-            &bytes[tail_at + 4..tail_at + 8],
-            &(-20i32).to_le_bytes()[..]
-        );
-        // 1 segment + sentinel, 12 bytes each (`{i32, f32, u32}`).
-        assert_eq!(bytes.len(), tail_at + 4 + 4 + 4 + 2 * 12 + 4 + 2 * 8);
-
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I32).unwrap();
-        assert_eq!(reader.len(), n);
-        assert_eq!(reader.first_key(), Key::I32(-20));
-        assert_eq!(reader.lookup(Key::I32(-20)), vec![10]);
-        // The sign-bit trap again: -20 sorts before 0 and 19000.
-        assert_eq!(reader.range(Key::I32(-20), Key::I32(0)), vec![10, 11]);
-        assert_eq!(reader.range(Key::I32(0), Key::I32(19_000)), vec![11, 12]);
-        // Nothing between 1 and 18999.
-        assert!(reader.range(Key::I32(1), Key::I32(18_999)).is_empty());
-        assert!(
-            SecondarySegmentReader::open(&path).is_err(),
-            "kind is required"
-        );
-    }
-
-    /// The `DATETIME`/`TIMESTAMP` twin: 8-byte signed keys, 16-byte
-    /// `{i64, f32, u32}` segments.
-    #[test]
-    fn i64_chunk_keeps_raw_signed_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_i64.idx");
-        let entries = vec![
-            (Key::I64(-86_400), 10u32),
-            (Key::I64(0), 11),
-            (Key::I64(1_700_000_000), 12),
-        ];
-        write_secondary_segment_typed(&path, KeyKind::I64, &entries).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let n = entries.len();
-        let keys: Vec<u8> = entries
-            .iter()
-            .flat_map(|(key, _)| match key {
-                Key::I64(v) => v.to_le_bytes(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(&bytes[..n * 8], &keys[..], "raw i64 LE, 8 bytes each");
-        let tail_at = n * 8 + n * 4;
-        // 1 segment + sentinel, 16 bytes each (`{i64, f32, u32}`).
-        assert_eq!(bytes.len(), tail_at + 4 + 8 + 4 + 2 * 16 + 4 + 2 * 8);
-
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I64).unwrap();
-        assert_eq!(reader.first_key(), Key::I64(-86_400));
-        assert_eq!(reader.range(Key::I64(-86_400), Key::I64(0)), vec![10, 11]);
-        assert_eq!(reader.lookup(Key::I64(1_700_000_000)), vec![12]);
-    }
-
-    /// C++-shaped `DATE`/`TIME` chunk (`PGMWithExtraFunction<i32>::Save`):
-    /// 4-byte keys, 12-byte packed segments.
-    #[test]
-    fn cpp_shaped_i32_chunk_opens() {
-        let keys = [-20i32, 0, 19_000];
-        let mut chunk = Vec::new();
-        for key in keys {
-            chunk.extend_from_slice(&key.to_le_bytes());
-        }
-        for off in 0..keys.len() as u32 {
-            chunk.extend_from_slice(&off.to_le_bytes());
-        }
-        chunk.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_le_bytes());
-        chunk.extend_from_slice(&1u32.to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_le_bytes());
-        chunk.extend_from_slice(&0.0f32.to_bits().to_le_bytes());
-        chunk.extend_from_slice(&0u32.to_le_bytes());
-        chunk.extend_from_slice(&2u32.to_le_bytes());
-        chunk.extend_from_slice(&0u64.to_le_bytes());
-        chunk.extend_from_slice(&1u64.to_le_bytes());
-        assert_eq!(chunk.len(), 3 * 4 + 3 * 4 + 4 + 4 + 4 + 12 + 4 + 16);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_cpp_i32.idx");
-        std::fs::write(&path, &chunk).unwrap();
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I32).unwrap();
-        assert_eq!(reader.len(), 3);
-        assert_eq!(reader.lookup(Key::I32(0)), vec![1]);
-        assert_eq!(reader.range(Key::I32(-20), Key::I32(0)), vec![0, 1]);
-    }
-
-    /// C++-shaped `DATETIME`/`TIMESTAMP` chunk: 8-byte keys, 16-byte segments.
-    #[test]
-    fn cpp_shaped_i64_chunk_opens() {
-        let keys = [-86_400i64, 0, 1_700_000_000];
-        let mut chunk = Vec::new();
-        for key in keys {
-            chunk.extend_from_slice(&key.to_le_bytes());
-        }
-        for off in 0..keys.len() as u32 {
-            chunk.extend_from_slice(&off.to_le_bytes());
-        }
-        chunk.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_le_bytes());
-        chunk.extend_from_slice(&1u32.to_le_bytes());
-        chunk.extend_from_slice(&keys[0].to_le_bytes());
-        chunk.extend_from_slice(&0.0f32.to_bits().to_le_bytes());
-        chunk.extend_from_slice(&0u32.to_le_bytes());
-        chunk.extend_from_slice(&2u32.to_le_bytes());
-        chunk.extend_from_slice(&0u64.to_le_bytes());
-        chunk.extend_from_slice(&1u64.to_le_bytes());
-        assert_eq!(chunk.len(), 3 * 8 + 3 * 4 + 4 + 8 + 4 + 16 + 4 + 16);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunk_cpp_i64.idx");
-        std::fs::write(&path, &chunk).unwrap();
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I64).unwrap();
-        assert_eq!(reader.len(), 3);
-        assert_eq!(reader.lookup(Key::I64(1_700_000_000)), vec![2]);
-        assert_eq!(reader.range(Key::I64(-86_400), Key::I64(0)), vec![0, 1]);
-    }
-
-    /// An empty typed chunk round-trips. `PGMIndex::build` returns before it
-    /// pushes a segment or a level (`pgm_index.hpp:97-99`), so the tail is
-    /// `n = 0`, `first_key = 0`, no segments and no levels: 16 bytes for an
-    /// `f32` key, the reference's own empty model.
-    #[test]
-    fn empty_typed_chunk_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("empty_f32.idx");
-        write_secondary_segment_typed(&path, KeyKind::F32, &[]).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap().len(), 4 + 4 + 4 + 4);
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::F32).unwrap();
-        assert_eq!(reader.len(), 0);
-        assert!(reader.lookup(Key::F32(1.0)).is_empty());
-        assert!(reader.range(Key::F32(-1.0), Key::F32(1.0)).is_empty());
-    }
-
-    /// TINYINT/SMALLINT chunks store `int8_t`/`int16_t` keys - one and two bytes,
-    /// the reference's `KeepOrderedSelf` width - and the PGM tail's stride
-    /// follows it.
-    #[test]
-    fn narrow_integer_chunks_use_their_own_width() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let i8_entries: Vec<(Key, u32)> = [(-128i8, 0u32), (-1, 1), (0, 2), (127, 3)]
-            .into_iter()
-            .map(|(key, offset)| (Key::I8(key), offset))
-            .collect();
-        let path = dir.path().join("i8.idx");
-        write_secondary_segment_typed(&path, KeyKind::I8, &i8_entries).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes[0] as i8, -128);
-        assert_eq!(bytes[1] as i8, -1);
-        assert_eq!(bytes[3] as i8, 127);
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I8).unwrap();
-        assert_eq!(reader.len(), 4);
-        assert_eq!(reader.lookup(Key::I8(-1)), vec![1]);
-        assert_eq!(reader.range(Key::I8(0), Key::I8(127)), vec![2, 3]);
-
-        let i16_entries: Vec<(Key, u32)> = [(-32768i16, 0u32), (7, 1), (32767, 2)]
-            .into_iter()
-            .map(|(key, offset)| (Key::I16(key), offset))
-            .collect();
-        let path = dir.path().join("i16.idx");
-        write_secondary_segment_typed(&path, KeyKind::I16, &i16_entries).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(i16::from_le_bytes([bytes[0], bytes[1]]), -32768);
-        assert_eq!(i16::from_le_bytes([bytes[2], bytes[3]]), 7);
-        let reader = SecondarySegmentReader::open_with_kind(&path, KeyKind::I16).unwrap();
-        assert_eq!(reader.len(), 3);
-        assert_eq!(reader.lookup(Key::I16(7)), vec![1]);
-        assert_eq!(reader.range(Key::I16(-32768), Key::I16(0)), vec![0]);
-    }
-
-    /// BOOL and JSON chunks are low-cardinality only; the high-cardinality
-    /// writer refuses them instead of writing a chunk the reference cannot read.
-    #[test]
-    fn bool_and_json_chunks_are_refused_by_the_pgm_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bool.idx");
-        assert!(
-            write_secondary_segment_typed(&path, KeyKind::Bool, &[(Key::Bool(true), 0)]).is_err()
-        );
-        let path = dir.path().join("json.idx");
-        assert!(write_secondary_segment_typed(&path, KeyKind::Bytes, &[]).is_err());
-    }
-
-    /// `ordered_bytes` is the order of the memory tail and of every bitmap
-    /// build, so two keys of one kind compare byte-wise as `Key::order`
-    /// compares them, and decode back to themselves. An `i64` once took the
-    /// float mapping, which flips a negative value's other bits: `-2` sorted
-    /// after `-1`.
-    #[test]
-    fn ordered_bytes_sort_as_keys_compare() {
-        let kinds: [Vec<Key>; 8] = [
-            [
-                i64::MIN,
-                i64::MIN + 1,
-                -(1 << 53) - 1,
-                -(1 << 53),
-                -2,
-                -1,
-                0,
-                1,
-                1 << 53,
-                i64::MAX,
-            ]
-            .map(Key::I64)
-            .to_vec(),
-            [i32::MIN, i32::MIN + 1, -2, -1, 0, 1, i32::MAX]
-                .map(Key::I32)
-                .to_vec(),
-            [i16::MIN, -2, -1, 0, 1, i16::MAX].map(Key::I16).to_vec(),
-            [i8::MIN, -2, -1, 0, 1, i8::MAX].map(Key::I8).to_vec(),
-            [0, 1, 1 << 63, u64::MAX].map(Key::U64).to_vec(),
-            [f64::MIN, -2.5, -1.0, 0.0, 1.0, f64::MAX]
-                .map(Key::F64)
-                .to_vec(),
-            [f32::MIN, -2.5, -1.0, 0.0, 1.0, f32::MAX]
-                .map(Key::F32)
-                .to_vec(),
-            [false, true].map(Key::Bool).to_vec(),
-        ];
-        for keys in kinds {
-            for a in &keys {
-                for b in &keys {
-                    assert_eq!(
-                        a.ordered_bytes().cmp(&b.ordered_bytes()),
-                        a.order(b),
-                        "{a:?} against {b:?}"
-                    );
-                }
-                assert_eq!(
-                    Key::from_ordered_bytes(a.kind(), &a.ordered_bytes()),
-                    Some(*a)
-                );
-            }
-        }
-    }
-}
+#[path = "secondary_segment_pgm_tests_ut.rs"]
+mod tests;

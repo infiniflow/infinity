@@ -73,26 +73,29 @@ impl Type {
         self as u32
     }
 
-    pub const fn sql_name(self) -> &'static str {
-        match self {
-            Self::Bool => "boolean",
-            Self::Int2 => "smallint",
-            Self::Int4 => "integer",
-            Self::Int8 => "bigint",
-            Self::Float4 => "real",
-            Self::Float8 => "double precision",
-            Self::Varchar => "character varying",
-            Self::Timestamp => "timestamp without time zone",
-            Self::TimestampTz => "timestamp with time zone",
-            Self::Time => "time without time zone",
-            Self::NameArray => "name[]",
-            Self::TextArray => "text[]",
-            Self::Int8Array => "bigint[]",
-            Self::Int2Array => "smallint[]",
-            Self::Int4Array => "integer[]",
-            Self::Char => "\"char\"",
-            other => other.cast_label(),
-        }
+    pub fn sql_name(self) -> &'static str {
+        const NAMES: &[(Type, &str)] = &[
+            (Type::Bool, "boolean"),
+            (Type::Int2, "smallint"),
+            (Type::Int4, "integer"),
+            (Type::Int8, "bigint"),
+            (Type::Float4, "real"),
+            (Type::Float8, "double precision"),
+            (Type::Varchar, "character varying"),
+            (Type::Timestamp, "timestamp without time zone"),
+            (Type::TimestampTz, "timestamp with time zone"),
+            (Type::Time, "time without time zone"),
+            (Type::NameArray, "name[]"),
+            (Type::TextArray, "text[]"),
+            (Type::Int8Array, "bigint[]"),
+            (Type::Int2Array, "smallint[]"),
+            (Type::Int4Array, "integer[]"),
+            (Type::Char, "\"char\""),
+        ];
+        NAMES
+            .iter()
+            .find_map(|(candidate, name)| (*candidate == self).then_some(*name))
+            .unwrap_or_else(|| self.cast_label())
     }
 
     pub const BUILTINS: &'static [Self] = &[
@@ -133,7 +136,7 @@ impl Type {
             .find(|data_type| data_type.oid() == oid)
     }
 
-    pub const fn catalog_name(self) -> &'static str {
+    pub fn catalog_name(self) -> &'static str {
         match self {
             Self::NameArray => "_name",
             Self::TextArray => "_text",
@@ -174,32 +177,41 @@ impl Type {
         }
     }
 
-    const fn cast_label(self) -> &'static str {
-        match self {
-            Self::Bool => "bool",
-            Self::Char => "char",
-            Self::Name | Self::NameArray => "name",
-            Self::Int8 | Self::Int8Array => "int8",
-            Self::Int2 | Self::Int2Array => "int2",
-            Self::Int2Vector => "int2vector",
-            Self::Int4 | Self::Int4Array => "int4",
-            Self::Text | Self::TextArray => "text",
-            Self::Oid => "oid",
-            Self::Tid => "tid",
-            Self::Xid => "xid",
-            Self::PgNodeTree => "pg_node_tree",
-            Self::Regclass => "regclass",
-            Self::Void => "void",
-            Self::Float4 => "float4",
-            Self::Float8 => "float8",
-            Self::Inet => "inet",
-            Self::Varchar => "varchar",
-            Self::Date => "date",
-            Self::Time => "time",
-            Self::Timestamp => "timestamp",
-            Self::TimestampTz => "timestamptz",
-            Self::Numeric => "numeric",
-        }
+    fn cast_label(self) -> &'static str {
+        const LABELS: &[(Type, &str)] = &[
+            (Type::Bool, "bool"),
+            (Type::Char, "char"),
+            (Type::Name, "name"),
+            (Type::NameArray, "name"),
+            (Type::Int8, "int8"),
+            (Type::Int8Array, "int8"),
+            (Type::Int2, "int2"),
+            (Type::Int2Array, "int2"),
+            (Type::Int2Vector, "int2vector"),
+            (Type::Int4, "int4"),
+            (Type::Int4Array, "int4"),
+            (Type::Text, "text"),
+            (Type::TextArray, "text"),
+            (Type::Oid, "oid"),
+            (Type::Tid, "tid"),
+            (Type::Xid, "xid"),
+            (Type::PgNodeTree, "pg_node_tree"),
+            (Type::Regclass, "regclass"),
+            (Type::Void, "void"),
+            (Type::Float4, "float4"),
+            (Type::Float8, "float8"),
+            (Type::Inet, "inet"),
+            (Type::Varchar, "varchar"),
+            (Type::Date, "date"),
+            (Type::Time, "time"),
+            (Type::Timestamp, "timestamp"),
+            (Type::TimestampTz, "timestamptz"),
+            (Type::Numeric, "numeric"),
+        ];
+        LABELS
+            .iter()
+            .find_map(|(candidate, label)| (*candidate == self).then_some(*label))
+            .unwrap_or("unknown")
     }
 }
 
@@ -400,7 +412,7 @@ fn describe_without_catalog(
     relations: &[Relation],
     parameter_type: &dyn Fn(usize) -> Option<Type>,
 ) -> Result<ResultColumn> {
-    describe_expression_context(expr, relations, parameter_type, &|query| {
+    let describe_subquery = |query: &ast::Query| {
         let select = query
             .body
             .as_select()
@@ -419,7 +431,13 @@ fn describe_without_catalog(
         column.origin = None;
         column.nullable = true;
         Ok(column)
-    })
+    };
+    let ctx = DescribeCtx {
+        relations,
+        parameter_type,
+        describe_subquery: &describe_subquery,
+    };
+    describe_expression_context(expr, &ctx)
 }
 
 pub fn describe_expression_with(
@@ -428,96 +446,102 @@ pub fn describe_expression_with(
     parameters: &[Type],
     describe_subquery: &dyn Fn(&ast::Query) -> Result<ResultColumn>,
 ) -> Result<ResultColumn> {
-    describe_expression_context(
-        expr,
+    let parameter_type = |index: usize| parameters.get(index).copied();
+    let ctx = DescribeCtx {
         relations,
-        &|index| parameters.get(index).copied(),
+        parameter_type: &parameter_type,
         describe_subquery,
-    )
+    };
+    describe_expression_context(expr, &ctx)
 }
 
-fn describe_expression_context(
-    expr: &ast::Expr,
-    relations: &[Relation],
-    parameter_type: &dyn Fn(usize) -> Option<Type>,
-    describe_subquery: &dyn Fn(&ast::Query) -> Result<ResultColumn>,
-) -> Result<ResultColumn> {
-    use ast::Expr;
+struct DescribeCtx<'a> {
+    relations: &'a [Relation],
+    parameter_type: &'a dyn Fn(usize) -> Option<Type>,
+    describe_subquery: &'a dyn Fn(&ast::Query) -> Result<ResultColumn>,
+}
 
-    let describe = |expr: &ast::Expr| {
-        describe_expression_context(expr, relations, parameter_type, describe_subquery)
-    };
-    match expr {
+fn describe_expression_context(expr: &ast::Expr, ctx: &DescribeCtx<'_>) -> Result<ResultColumn> {
+    if let Some(column) = describe_leaf_expression(expr, ctx)? {
+        return Ok(column);
+    }
+    describe_operator_expression(expr, ctx)
+}
+
+fn describe_leaf_expression(
+    expr: &ast::Expr,
+    ctx: &DescribeCtx<'_>,
+) -> Result<Option<ResultColumn>> {
+    use ast::Expr;
+    let DescribeCtx {
+        relations,
+        parameter_type,
+        describe_subquery,
+    } = *ctx;
+    let describe = |e: &ast::Expr| describe_expression_context(e, ctx);
+    let result = match expr {
         Expr::Subquery(query) => describe_subquery(query),
         Expr::Identifier(ident) => resolve_column(std::slice::from_ref(ident), relations),
         Expr::CompoundIdentifier(parts) => resolve_column(parts, relations),
-        Expr::Nested(expr) => describe(expr),
+        Expr::Nested(inner) => describe(inner),
         Expr::Value(value) => describe_value(&value.value, parameter_type),
-        Expr::Array(array) => {
-            if array.elem.is_empty() {
-                return Err(Error::Invalid(
-                    "empty PostgreSQL ARRAY requires an explicit type".into(),
-                ));
-            }
-            let columns = array
-                .elem
-                .iter()
-                .map(&describe)
-                .collect::<Result<Vec<_>>>()?;
-            let element = functions::common_type(array.elem.iter().zip(&columns))?;
-            let data_type = element.array_type().ok_or_else(|| {
-                Error::NotSupport("unsupported PostgreSQL ARRAY element type".into())
-            })?;
-            Ok(ResultColumn::expression("array", data_type, false))
-        }
-        Expr::Function(function) => {
-            if is_count_star(function) {
-                return Ok(ResultColumn::expression("count", Type::Int8, false));
-            }
-            let (function, args) = scalar_function(function)?;
-            let types = args
-                .iter()
-                .map(|arg| describe(arg))
-                .collect::<Result<Vec<_>>>()?;
-            function.describe(&args, &types)
-        }
-        Expr::Cast {
-            expr, data_type, ..
-        } => {
-            if matches!(expr.as_ref(), Expr::Array(_)) {
-                let target = describe_type(data_type, "array", false)?;
-                if target.data_type != Type::Int2Vector
-                    && target.data_type.array_element().is_some()
-                {
-                    return Ok(target);
-                }
-            }
-            let inner = describe(expr)?;
-            let mut column = describe_type(data_type, &inner.name, inner.nullable)?;
-            if inner.name == "?column?" {
-                column.name = column.data_type.cast_label().to_owned();
-            }
-            if inner.data_type == column.data_type && inner.type_modifier == column.type_modifier {
-                column.origin = inner.origin;
-            }
-            Ok(column)
-        }
         Expr::TypedString(value) => {
             let mut column = describe_type(&value.data_type, "?column?", false)?;
             column.name = column.data_type.cast_label().to_owned();
             Ok(column)
         }
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            describe(expr)?;
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+            describe(inner)?;
             Ok(ResultColumn::expression("?column?", Type::Bool, false))
         }
-        Expr::InList { expr, list, .. } => {
-            let mut nullable = describe(expr)?.nullable;
-            for item in list {
-                nullable |= describe(item)?.nullable;
-            }
-            Ok(ResultColumn::expression("?column?", Type::Bool, nullable))
+        Expr::InList { expr, list, .. } => describe_in_list(expr, list, &describe),
+        Expr::Exists { .. } => Ok(ResultColumn::expression("exists", Type::Bool, false)),
+        Expr::CompoundFieldAccess { root, access_chain }
+            if matches!(
+                access_chain.as_slice(),
+                [ast::AccessExpr::Subscript(ast::Subscript::Index { .. })]
+            ) =>
+        {
+            describe_array_subscript(root, &describe)
         }
+        _ => return Ok(None),
+    };
+    result.map(Some)
+}
+
+fn describe_in_list(
+    expr: &ast::Expr,
+    list: &[ast::Expr],
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    let mut nullable = describe(expr)?.nullable;
+    for item in list {
+        nullable |= describe(item)?.nullable;
+    }
+    Ok(ResultColumn::expression("?column?", Type::Bool, nullable))
+}
+
+fn describe_array_subscript(
+    root: &ast::Expr,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    let array = describe(root)?;
+    let element = array
+        .data_type
+        .array_element()
+        .ok_or_else(|| Error::Invalid("array subscript requires an array".into()))?;
+    Ok(ResultColumn::expression(array.name, element, true))
+}
+
+fn describe_operator_expression(expr: &ast::Expr, ctx: &DescribeCtx<'_>) -> Result<ResultColumn> {
+    use ast::Expr;
+    let describe = |e: &ast::Expr| describe_expression_context(e, ctx);
+    match expr {
+        Expr::Array(array) => describe_array_expr(array, &describe),
+        Expr::Function(function) => describe_function_expr(function, &describe),
+        Expr::Cast {
+            expr, data_type, ..
+        } => describe_cast_expr(expr, data_type, &describe),
         Expr::Like {
             expr,
             pattern,
@@ -529,169 +553,292 @@ fn describe_expression_context(
             pattern,
             any: false,
             ..
-        } => {
-            let expr = describe(expr)?;
-            let pattern = describe(pattern)?;
-            Ok(ResultColumn::expression(
-                "?column?",
-                Type::Bool,
-                expr.nullable || pattern.nullable,
-            ))
-        }
+        } => describe_like_expr(expr, pattern, &describe),
         Expr::Case {
             operand,
             conditions,
             else_result,
             ..
-        } => {
-            if let Some(operand) = operand {
-                describe(operand)?;
-            }
-            for when in conditions {
-                let condition = describe(&when.condition)?;
-                if operand.is_none()
-                    && condition.data_type != Type::Bool
-                    && !is_untyped_null(&when.condition)
-                {
-                    return Err(Error::Invalid("CASE WHEN must have type boolean".into()));
-                }
-            }
-            let results = else_result
-                .iter()
-                .map(Box::as_ref)
-                .chain(conditions.iter().map(|when| &when.result));
-            let results = results
-                .map(|expr| Ok((expr, describe(expr)?)))
-                .collect::<Result<Vec<_>>>()?;
-            let data_type =
-                functions::common_type(results.iter().map(|(expr, column)| (*expr, column)))?;
-            let nullable =
-                else_result.is_none() || results.iter().any(|(_, column)| column.nullable);
-            Ok(ResultColumn::expression("case", data_type, nullable))
-        }
-        Expr::CompoundFieldAccess { root, access_chain }
-            if matches!(
-                access_chain.as_slice(),
-                [ast::AccessExpr::Subscript(ast::Subscript::Index { .. })]
-            ) =>
-        {
-            let array = describe(root)?;
-            let element = array
-                .data_type
-                .array_element()
-                .ok_or_else(|| Error::Invalid("array subscript requires an array".into()))?;
-            Ok(ResultColumn::expression(array.name, element, true))
-        }
-        Expr::AnyOp { left, right, .. } => {
-            describe(left)?;
-            let array = describe(right)?;
-            if array.data_type.array_element().is_none() {
-                return Err(Error::Invalid("ANY requires an array".into()));
-            }
-            Ok(ResultColumn::expression("?column?", Type::Bool, true))
-        }
-        Expr::Exists { .. } => Ok(ResultColumn::expression("exists", Type::Bool, false)),
-        Expr::UnaryOp { op, expr } => {
-            if let ast::UnaryOperator::Plus | ast::UnaryOperator::Minus = op {
-                if let Expr::Value(ast::ValueWithSpan {
-                    value: ast::Value::Number(number, _),
-                    ..
-                }) = expr.as_ref()
-                {
-                    let data_type = number_type(number, matches!(op, ast::UnaryOperator::Minus));
-                    return Ok(ResultColumn::expression("?column?", data_type, false));
-                }
-            }
-            let arg = describe(expr)?;
-            let data_type = match op {
-                ast::UnaryOperator::Plus | ast::UnaryOperator::Minus => arg.data_type,
-                ast::UnaryOperator::Not => Type::Bool,
-                _ => return Err(Error::NotSupport(format!("PostgreSQL unary operator {op}"))),
-            };
-            Ok(ResultColumn::expression(
-                "?column?",
-                data_type,
-                arg.nullable,
-            ))
-        }
+        } => describe_case_expr(
+            operand.as_deref(),
+            conditions,
+            else_result.as_deref(),
+            &describe,
+        ),
+        Expr::AnyOp { left, right, .. } => describe_any_op(left, right, &describe),
+        Expr::UnaryOp { op, expr } => describe_unary_expr(*op, expr, &describe),
         Expr::BinaryOp { left, op, right } => {
-            let left_column = describe(left)?;
-            let right_column = describe(right)?;
-            if matches!(op, ast::BinaryOperator::And | ast::BinaryOperator::Or) {
-                check_boolean_argument(left, left_column.data_type)?;
-                check_boolean_argument(right, right_column.data_type)?;
-            }
-            use ast::BinaryOperator as Op;
-            if matches!(
-                op,
-                Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq
-            ) {
-                let is_typed_text = |expr, ty| {
-                    matches!(ty, Type::Text | Type::Varchar | Type::Name)
-                        && !is_untyped_null(expr)
-                        && parser::postgres::untyped_string(expr).is_none()
-                };
-                if (left_column.data_type == Type::Numeric
-                    && is_typed_text(right, right_column.data_type))
-                    || (right_column.data_type == Type::Numeric
-                        && is_typed_text(left, left_column.data_type))
-                {
-                    return Err(Error::SqlState {
-                        code: "42883",
-                        message: "incomparable PostgreSQL numeric and text values".into(),
-                    });
-                }
-            }
-            let left = left_column;
-            let right = right_column;
-            let data_type = match op {
-                ast::BinaryOperator::Eq
-                | ast::BinaryOperator::NotEq
-                | ast::BinaryOperator::Gt
-                | ast::BinaryOperator::GtEq
-                | ast::BinaryOperator::Lt
-                | ast::BinaryOperator::LtEq
-                | ast::BinaryOperator::And
-                | ast::BinaryOperator::Or => Type::Bool,
-                ast::BinaryOperator::StringConcat => Type::Text,
-                ast::BinaryOperator::Plus
-                | ast::BinaryOperator::Minus
-                | ast::BinaryOperator::Multiply
-                | ast::BinaryOperator::Divide
-                | ast::BinaryOperator::Modulo => {
-                    if matches!(
-                        (left.data_type, right.data_type),
-                        (Type::Numeric, Type::Float4) | (Type::Float4, Type::Numeric)
-                    ) {
-                        Type::Float8
-                    } else {
-                        arithmetic_type(left.data_type, right.data_type)?
-                    }
-                }
-                ast::BinaryOperator::BitwiseAnd | ast::BinaryOperator::PGBitwiseShiftRight
-                    if matches!(left.data_type, Type::Int2 | Type::Int4 | Type::Int8)
-                        && matches!(right.data_type, Type::Int2 | Type::Int4 | Type::Int8) =>
-                {
-                    if matches!(op, ast::BinaryOperator::PGBitwiseShiftRight) {
-                        left.data_type
-                    } else {
-                        arithmetic_type(left.data_type, right.data_type)?
-                    }
-                }
-                _ => {
-                    return Err(Error::NotSupport(format!(
-                        "PostgreSQL binary operator {op}"
-                    )))
-                }
-            };
-            Ok(ResultColumn::expression(
-                "?column?",
-                data_type,
-                left.nullable || right.nullable,
-            ))
+            describe_binary_expr(left, op.clone(), right, &describe)
         }
         _ => Err(Error::NotSupport(format!(
             "unsupported PostgreSQL result expression {expr}"
+        ))),
+    }
+}
+
+fn describe_like_expr(
+    expr: &ast::Expr,
+    pattern: &ast::Expr,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    let expr = describe(expr)?;
+    let pattern = describe(pattern)?;
+    Ok(ResultColumn::expression(
+        "?column?",
+        Type::Bool,
+        expr.nullable || pattern.nullable,
+    ))
+}
+
+fn describe_any_op(
+    left: &ast::Expr,
+    right: &ast::Expr,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    describe(left)?;
+    let array = describe(right)?;
+    if array.data_type.array_element().is_none() {
+        return Err(Error::Invalid("ANY requires an array".into()));
+    }
+    Ok(ResultColumn::expression("?column?", Type::Bool, true))
+}
+
+fn describe_array_expr(
+    array: &ast::Array,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    if array.elem.is_empty() {
+        return Err(Error::Invalid(
+            "empty PostgreSQL ARRAY requires an explicit type".into(),
+        ));
+    }
+    let columns = array
+        .elem
+        .iter()
+        .map(describe)
+        .collect::<Result<Vec<_>>>()?;
+    let element = functions::common_type(array.elem.iter().zip(&columns))?;
+    let data_type = element
+        .array_type()
+        .ok_or_else(|| Error::NotSupport("unsupported PostgreSQL ARRAY element type".into()))?;
+    Ok(ResultColumn::expression("array", data_type, false))
+}
+
+fn describe_function_expr(
+    function: &ast::Function,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    if is_count_star(function) {
+        return Ok(ResultColumn::expression("count", Type::Int8, false));
+    }
+    let (function, args) = scalar_function(function)?;
+    let types = args
+        .iter()
+        .map(|arg| describe(arg))
+        .collect::<Result<Vec<_>>>()?;
+    function.describe(&args, &types)
+}
+
+fn describe_cast_expr(
+    expr: &ast::Expr,
+    data_type: &ast::DataType,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    if matches!(expr, ast::Expr::Array(_)) {
+        let target = describe_type(data_type, "array", false)?;
+        if target.data_type != Type::Int2Vector && target.data_type.array_element().is_some() {
+            return Ok(target);
+        }
+    }
+    let inner = describe(expr)?;
+    let mut column = describe_type(data_type, &inner.name, inner.nullable)?;
+    if inner.name == "?column?" {
+        column.name = column.data_type.cast_label().to_owned();
+    }
+    if inner.data_type == column.data_type && inner.type_modifier == column.type_modifier {
+        column.origin = inner.origin;
+    }
+    Ok(column)
+}
+
+fn describe_case_expr(
+    operand: Option<&ast::Expr>,
+    conditions: &[ast::CaseWhen],
+    else_result: Option<&ast::Expr>,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    if let Some(operand) = operand {
+        describe(operand)?;
+    }
+    describe_case_conditions(operand, conditions, describe)?;
+    let results = else_result
+        .into_iter()
+        .chain(conditions.iter().map(|when| &when.result));
+    let results = results
+        .map(|expr| Ok((expr, describe(expr)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let data_type = functions::common_type(results.iter().map(|(expr, column)| (*expr, column)))?;
+    let nullable = else_result.is_none() || results.iter().any(|(_, column)| column.nullable);
+    Ok(ResultColumn::expression("case", data_type, nullable))
+}
+
+fn describe_case_conditions(
+    operand: Option<&ast::Expr>,
+    conditions: &[ast::CaseWhen],
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<()> {
+    for when in conditions {
+        let condition = describe(&when.condition)?;
+        if operand.is_none()
+            && condition.data_type != Type::Bool
+            && !is_untyped_null(&when.condition)
+        {
+            return Err(Error::Invalid("CASE WHEN must have type boolean".into()));
+        }
+    }
+    Ok(())
+}
+
+fn describe_unary_expr(
+    op: ast::UnaryOperator,
+    expr: &ast::Expr,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    use ast::Expr;
+    if let ast::UnaryOperator::Plus | ast::UnaryOperator::Minus = op {
+        if let Expr::Value(ast::ValueWithSpan {
+            value: ast::Value::Number(number, _),
+            ..
+        }) = expr
+        {
+            let data_type = number_type(number, matches!(op, ast::UnaryOperator::Minus));
+            return Ok(ResultColumn::expression("?column?", data_type, false));
+        }
+    }
+    let arg = describe(expr)?;
+    let data_type = match op {
+        ast::UnaryOperator::Plus | ast::UnaryOperator::Minus => arg.data_type,
+        ast::UnaryOperator::Not => Type::Bool,
+        _ => return Err(Error::NotSupport(format!("PostgreSQL unary operator {op}"))),
+    };
+    Ok(ResultColumn::expression(
+        "?column?",
+        data_type,
+        arg.nullable,
+    ))
+}
+
+fn describe_binary_expr(
+    left: &ast::Expr,
+    op: ast::BinaryOperator,
+    right: &ast::Expr,
+    describe: &dyn Fn(&ast::Expr) -> Result<ResultColumn>,
+) -> Result<ResultColumn> {
+    let left_column = describe(left)?;
+    let right_column = describe(right)?;
+    check_binary_operands(
+        left,
+        op.clone(),
+        left_column.data_type,
+        right,
+        right_column.data_type,
+    )?;
+    check_numeric_text_comparison(
+        op.clone(),
+        left,
+        left_column.data_type,
+        right,
+        right_column.data_type,
+    )?;
+    let data_type = describe_binary_type(op, left_column.data_type, right_column.data_type)?;
+    Ok(ResultColumn::expression(
+        "?column?",
+        data_type,
+        left_column.nullable || right_column.nullable,
+    ))
+}
+
+fn check_binary_operands(
+    left: &ast::Expr,
+    op: ast::BinaryOperator,
+    left_type: Type,
+    right: &ast::Expr,
+    right_type: Type,
+) -> Result<()> {
+    if matches!(op, ast::BinaryOperator::And | ast::BinaryOperator::Or) {
+        check_boolean_argument(left, left_type)?;
+        check_boolean_argument(right, right_type)?;
+    }
+    Ok(())
+}
+
+fn check_numeric_text_comparison(
+    op: ast::BinaryOperator,
+    left: &ast::Expr,
+    left_type: Type,
+    right: &ast::Expr,
+    right_type: Type,
+) -> Result<()> {
+    use ast::BinaryOperator as Op;
+    if !matches!(
+        op,
+        Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq
+    ) {
+        return Ok(());
+    }
+    let is_typed_text = |expr: &ast::Expr, ty: Type| {
+        matches!(ty, Type::Text | Type::Varchar | Type::Name)
+            && !is_untyped_null(expr)
+            && parser::postgres::untyped_string(expr).is_none()
+    };
+    if (left_type == Type::Numeric && is_typed_text(right, right_type))
+        || (right_type == Type::Numeric && is_typed_text(left, left_type))
+    {
+        return Err(Error::SqlState {
+            code: "42883",
+            message: "incomparable PostgreSQL numeric and text values".into(),
+        });
+    }
+    Ok(())
+}
+
+fn describe_binary_type(op: ast::BinaryOperator, left: Type, right: Type) -> Result<Type> {
+    match op {
+        ast::BinaryOperator::Eq
+        | ast::BinaryOperator::NotEq
+        | ast::BinaryOperator::Gt
+        | ast::BinaryOperator::GtEq
+        | ast::BinaryOperator::Lt
+        | ast::BinaryOperator::LtEq
+        | ast::BinaryOperator::And
+        | ast::BinaryOperator::Or => Ok(Type::Bool),
+        ast::BinaryOperator::StringConcat => Ok(Type::Text),
+        ast::BinaryOperator::Plus
+        | ast::BinaryOperator::Minus
+        | ast::BinaryOperator::Multiply
+        | ast::BinaryOperator::Divide
+        | ast::BinaryOperator::Modulo => {
+            if matches!(
+                (left, right),
+                (Type::Numeric, Type::Float4) | (Type::Float4, Type::Numeric)
+            ) {
+                Ok(Type::Float8)
+            } else {
+                arithmetic_type(left, right)
+            }
+        }
+        ast::BinaryOperator::BitwiseAnd | ast::BinaryOperator::PGBitwiseShiftRight
+            if matches!(left, Type::Int2 | Type::Int4 | Type::Int8)
+                && matches!(right, Type::Int2 | Type::Int4 | Type::Int8) =>
+        {
+            if matches!(op, ast::BinaryOperator::PGBitwiseShiftRight) {
+                Ok(left)
+            } else {
+                arithmetic_type(left, right)
+            }
+        }
+        _ => Err(Error::NotSupport(format!(
+            "PostgreSQL binary operator {op}"
         ))),
     }
 }
@@ -722,12 +869,7 @@ fn check_boolean_argument(expr: &ast::Expr, data_type: Type) -> Result<()> {
 }
 
 pub fn is_count_star(function: &ast::Function) -> bool {
-    if function.over.is_some()
-        || function.filter.is_some()
-        || function.null_treatment.is_some()
-        || !function.within_group.is_empty()
-        || !matches!(function.parameters, ast::FunctionArguments::None)
-    {
+    if functions::function_has_modifiers(function) {
         return false;
     }
     let Ok(name) = relation_name(&function.name) else {
@@ -844,9 +986,25 @@ pub fn describe_type(
     name: &str,
     nullable: bool,
 ) -> Result<ResultColumn> {
-    use ast::{DataType, ExactNumberInfo};
+    let pg_type = pg_type_of(data_type)?;
+    let mut column = ResultColumn::expression(name, pg_type, nullable);
+    apply_type_modifier(data_type, &mut column)?;
+    Ok(column)
+}
 
-    let pg_type = match data_type {
+fn pg_type_of(data_type: &ast::DataType) -> Result<Type> {
+    if let Some(ty) = numeric_type_of(data_type) {
+        return Ok(ty);
+    }
+    if let Some(ty) = temporal_type_of(data_type) {
+        return Ok(ty);
+    }
+    container_type_of(data_type)
+}
+
+fn numeric_type_of(data_type: &ast::DataType) -> Option<Type> {
+    use ast::{DataType, ExactNumberInfo};
+    Some(match data_type {
         DataType::Bool | DataType::Boolean => Type::Bool,
         DataType::SmallInt(_) | DataType::Int2(_) => Type::Int2,
         DataType::Int(_) | DataType::Int4(_) | DataType::Integer(_) => Type::Int4,
@@ -858,17 +1016,16 @@ pub fn describe_type(
         | DataType::Float(ExactNumberInfo::None | ExactNumberInfo::Precision(25..=53))
         | DataType::Double(_)
         | DataType::DoublePrecision => Type::Float8,
-        DataType::Float(_) => {
-            return Err(Error::Invalid(
-                "FLOAT precision must be between 1 and 53".into(),
-            ))
-        }
         DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_) => Type::Numeric,
         DataType::Text => Type::Text,
         DataType::Regclass => Type::Regclass,
-        DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) => {
-            Type::Varchar
-        }
+        _ => return None,
+    })
+}
+
+fn temporal_type_of(data_type: &ast::DataType) -> Option<Type> {
+    use ast::DataType;
+    Some(match data_type {
         DataType::Date => Type::Date,
         DataType::Time(_, ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone) => {
             Type::Time
@@ -877,51 +1034,66 @@ pub fn describe_type(
             Type::TimestampTz
         }
         DataType::Timestamp(_, _) => Type::Timestamp,
+        _ => return None,
+    })
+}
+
+fn container_type_of(data_type: &ast::DataType) -> Result<Type> {
+    use ast::DataType;
+    match data_type {
+        DataType::Float(_) => Err(Error::Invalid(
+            "FLOAT precision must be between 1 and 53".into(),
+        )),
+        DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) => {
+            Ok(Type::Varchar)
+        }
         DataType::Array(ast::ArrayElemTypeDef::SquareBracket(element, None)) => {
-            describe_type(element, "", true)?
-                .data_type
-                .array_type()
-                .ok_or_else(|| {
-                    Error::NotSupport(format!("unsupported PostgreSQL array type {data_type}"))
-                })?
+            describe_array_element_type(data_type, element)
         }
-        DataType::Custom(ident, modifiers) if modifiers.is_empty() => {
-            let parts = relation_name(ident)?;
-            let name = match parts.as_slice() {
-                [name] => name,
-                [schema, name] if schema == "pg_catalog" => name,
-                _ => {
-                    return Err(Error::NotSupport(format!(
-                        "unsupported PostgreSQL type {data_type}"
-                    )))
-                }
-            };
-            match name.as_str() {
-                "inet" => Type::Inet,
-                "name" => Type::Name,
-                "oid" => Type::Oid,
-                "int2vector" => Type::Int2Vector,
-                "tid" => Type::Tid,
-                "xid" => Type::Xid,
-                "regclass" => Type::Regclass,
-                _ => {
-                    return Err(Error::NotSupport(format!(
-                        "unsupported PostgreSQL type {data_type}"
-                    )))
-                }
-            }
-        }
-        _ => {
-            return Err(Error::NotSupport(format!(
-                "unsupported PostgreSQL type {data_type}"
-            )))
-        }
+        DataType::Custom(ident, modifiers) if modifiers.is_empty() => custom_type(data_type, ident),
+        _ => Err(unsupported_type(data_type)),
+    }
+}
+
+fn describe_array_element_type(data_type: &ast::DataType, element: &ast::DataType) -> Result<Type> {
+    describe_type(element, "", true)?
+        .data_type
+        .array_type()
+        .ok_or_else(|| unsupported_type(data_type))
+}
+
+fn custom_type(data_type: &ast::DataType, ident: &ast::ObjectName) -> Result<Type> {
+    let parts = relation_name(ident)?;
+    let name = match parts.as_slice() {
+        [name] => name,
+        [schema, name] if schema == "pg_catalog" => name,
+        _ => return Err(unsupported_type(data_type)),
     };
-    let mut column = ResultColumn::expression(name, pg_type, nullable);
+    const CUSTOM: &[(&str, Type)] = &[
+        ("inet", Type::Inet),
+        ("name", Type::Name),
+        ("oid", Type::Oid),
+        ("int2vector", Type::Int2Vector),
+        ("tid", Type::Tid),
+        ("xid", Type::Xid),
+        ("regclass", Type::Regclass),
+    ];
+    CUSTOM
+        .iter()
+        .find_map(|(candidate, ty)| (*candidate == name.as_str()).then_some(*ty))
+        .ok_or_else(|| unsupported_type(data_type))
+}
+
+fn unsupported_type(data_type: &ast::DataType) -> Error {
+    Error::NotSupport(format!("unsupported PostgreSQL type {data_type}"))
+}
+
+fn apply_type_modifier(data_type: &ast::DataType, column: &mut ResultColumn) -> Result<()> {
+    use ast::{DataType, ExactNumberInfo};
     match data_type {
         DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
             let (precision, scale) = match *info {
-                ExactNumberInfo::None => return Ok(column),
+                ExactNumberInfo::None => return Ok(()),
                 ExactNumberInfo::Precision(precision) => (precision, 0),
                 ExactNumberInfo::PrecisionAndScale(precision, scale) => (precision, scale),
             };
@@ -950,7 +1122,7 @@ pub fn describe_type(
         }
         _ => {}
     }
-    Ok(column)
+    Ok(())
 }
 
 fn arithmetic_type(left: Type, right: Type) -> Result<Type> {
@@ -973,37 +1145,5 @@ fn arithmetic_type(left: Type, right: Type) -> Result<Type> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn postgres_describes_literal_and_cast_projections() {
-        let sql = "SELECT 1::text, (1)::int8, (NULL)::bigint, 1.0, (-2147483648), NULL";
-        let statements = parser::postgres::parse(sql).unwrap();
-        let [ast::Statement::Query(query)] = statements.as_slice() else {
-            panic!("expected query");
-        };
-        let ast::SetExpr::Select(select) = query.body.as_ref() else {
-            panic!("expected SELECT");
-        };
-        let columns = describe_projection(&select.projection, &[], &[]).unwrap();
-        let described: Vec<_> = columns
-            .iter()
-            .map(|column| (column.name.as_str(), column.data_type))
-            .collect();
-        assert_eq!(
-            described,
-            [
-                ("text", Type::Text),
-                ("int8", Type::Int8),
-                ("int8", Type::Int8),
-                ("?column?", Type::Numeric),
-                ("?column?", Type::Int4),
-                ("?column?", Type::Text),
-            ]
-        );
-        assert!(columns[2].nullable);
-        assert!(!columns[3].nullable);
-        assert!(columns[5].nullable);
-    }
-}
+#[path = "postgres_tests_ut.rs"]
+mod tests;

@@ -14,6 +14,22 @@
 
 //! C++-compatible shortest float rendering (`std::to_chars` / `std::format("{}")`).
 
+fn non_finite_or_zero(v: f64, negative: bool) -> Option<&'static str> {
+    if v == 0.0 {
+        return Some(if negative { "-0" } else { "0" });
+    }
+    if !v.is_finite() {
+        return Some(if v.is_nan() {
+            "nan"
+        } else if v > 0.0 {
+            "inf"
+        } else {
+            "-inf"
+        });
+    }
+    None
+}
+
 /// Shortest float rendering (`1.0` → `1`, `0.40` → `0.4`).
 ///
 /// Matches C++'s three-argument `std::to_chars` (used by
@@ -21,36 +37,16 @@
 /// round-trip representation, choosing whichever of the fixed and scientific
 /// spellings is shorter (fixed wins a tie).
 pub fn fmt_f32_cpp(v: f32) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
+    if let Some(text) = non_finite_or_zero(f64::from(v), v.is_sign_negative()) {
+        return text.to_string();
     }
     fmt_cpp_float(&shortest_sci_f32(v), v.is_sign_negative(), v)
 }
 
 /// The same for a `double` cell or a half-precision element widened to `f64`.
 pub fn fmt_f64_cpp(v: f64) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
+    if let Some(text) = non_finite_or_zero(v, v.is_sign_negative()) {
+        return text.to_string();
     }
     fmt_cpp_float(&shortest_sci_f64(v), v.is_sign_negative(), v)
 }
@@ -119,19 +115,14 @@ fn fmt_cpp_float<T: std::fmt::Display>(sci: &str, negative: bool, value: T) -> S
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{fmt_f32_cpp, fmt_f64_cpp};
+#[path = "float_fmt_tests_ut.rs"]
+mod tests;
 
-    #[test]
-    #[allow(clippy::excessive_precision)]
-    fn matches_three_argument_std_to_chars_at_boundaries() {
-        assert_eq!(fmt_f64_cpp(0.0001), "1e-04");
-        assert_eq!(fmt_f64_cpp(1234567890123450.0), "1234567890123450");
-        assert_eq!(fmt_f64_cpp(12345678901234568.0), "12345678901234568");
-        assert_eq!(fmt_f64_cpp(1703388266810180352.0), "1703388266810180352");
-        assert_eq!(fmt_f64_cpp(0.0001234567890123456), "0.0001234567890123456");
-        assert_eq!(fmt_f32_cpp(123456792.0), "123456792");
-        assert_eq!(fmt_f32_cpp(1.5e9), "1.5e+09");
-        assert_eq!(fmt_f32_cpp(0.470703125), "0.47070312");
+/// A double rendered as an integer when it is one, else via `Display`.
+pub fn fmt_num(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{}", f as i64)
+    } else {
+        format!("{f}")
     }
 }

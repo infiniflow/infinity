@@ -86,6 +86,16 @@ fn trim() {
     let name = format!("arena.{MALLCTL_ARENAS_ALL}.purge\0");
     // SAFETY: the name is NUL-terminated and lives for the call; every value
     // pointer is null, which `purge` accepts.
+    unsafe { mallctl_command(name.as_bytes()) };
+}
+
+/// Runs a command-style `mallctl` name that takes no value and returns none.
+///
+/// # Safety
+/// `name` must be a NUL-terminated byte string valid for the duration of the
+/// call.
+#[allow(unsafe_code)]
+unsafe fn mallctl_command(name: &[u8]) {
     unsafe {
         tikv_jemalloc_sys::mallctl(
             name.as_ptr() as *const _,
@@ -108,15 +118,7 @@ fn dump_profile() {
     let name = b"prof.dump\0";
     // SAFETY: `prof.dump` takes no value; the name is a static NUL-terminated
     // literal.
-    unsafe {
-        tikv_jemalloc_sys::mallctl(
-            name.as_ptr() as *const _,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        );
-    }
+    unsafe { mallctl_command(name) };
 }
 
 /// jemalloc's own accounting.

@@ -17,59 +17,41 @@ import warnings
 from infinity.common import InfinityException
 from infinity.errors import ErrorCode
 
+_BINARY_EXPR_TO_PASER = {
+    "eq": "=",
+    "gt": ">",
+    "lt": "<",
+    "gte": ">=",
+    "lte": "<=",
+    "neq": "!=",
+    "and": "and",
+    "or": "or",
+    "add": "+",
+    "sub": "-",
+    "mul": "*",
+    "div": "/",
+    "mod": "%",
+    "jsonextract": "json_extract",
+    "jsonextractstring": "json_extract_string",
+    "jsonextractint": "json_extract_int",
+    "jsonextractdouble": "json_extract_double",
+    "jsonextractbool": "json_extract_bool",
+    "jsonextractisnull": "json_extract_isnull",
+    "jsonexistspath": "json_exists_path",
+    "jsoncontains": "json_contains",
+    "like": "like",
+    "notlike": "not_like",
+}
+
 
 def binary_exp_to_paser_exp(binary_expr_key) -> str:
-    if binary_expr_key == "eq":
-        return "="
-    elif binary_expr_key == "gt":
-        return ">"
-    elif binary_expr_key == "lt":
-        return "<"
-    elif binary_expr_key == "gte":
-        return ">="
-    elif binary_expr_key == "lte":
-        return "<="
-    elif binary_expr_key == "neq":
-        return "!="
-    elif binary_expr_key == "and":
-        return "and"
-    elif binary_expr_key == "or":
-        return "or"
-    elif binary_expr_key == "add":
-        return "+"
-    elif binary_expr_key == "sub":
-        return "-"
-    elif binary_expr_key == "mul":
-        return "*"
-    elif binary_expr_key == "div":
-        return "/"
-    elif binary_expr_key == "mod":
-        return "%"
-    elif binary_expr_key == "jsonextract":
-        return "json_extract"
-    elif binary_expr_key == "jsonextractstring":
-        return "json_extract_string"
-    elif binary_expr_key == "jsonextractint":
-        return "json_extract_int"
-    elif binary_expr_key == "jsonextractdouble":
-        return "json_extract_double"
-    elif binary_expr_key == "jsonextractbool":
-        return "json_extract_bool"
-    elif binary_expr_key == "jsonextractisnull":
-        return "json_extract_isnull"
-    elif binary_expr_key == "jsonexistspath":
-        return "json_exists_path"
-    elif binary_expr_key == "jsoncontains":
-        return "json_contains"
-    elif binary_expr_key == "like":
-        return "like"
-    elif binary_expr_key == "notlike":
-        return "not_like"
-    else:
+    result = _BINARY_EXPR_TO_PASER.get(binary_expr_key)
+    if result is None:
         raise InfinityException(
             ErrorCode.INVALID_EXPRESSION,
             f"unknown binary expression: {binary_expr_key}",
         )
+    return result
 
 
 def deprecated_api(message):

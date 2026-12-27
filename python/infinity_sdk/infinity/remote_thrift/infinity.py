@@ -20,9 +20,14 @@ from typing import Any
 from infinity import InfinityConnection
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
-from infinity.remote_thrift.client import ThriftInfinityClient
+from infinity.remote_thrift.client import ThriftInfinityClient, disconnect_on_gc
 from infinity.remote_thrift.db import RemoteDatabase
 from infinity.remote_thrift.infinity_thrift_rpc import ttypes
+from infinity.remote_thrift.protocol_helpers import (
+    check_response,
+    to_create_conflict,
+    to_drop_conflict,
+)
 from infinity.remote_thrift.utils import name_validity_check
 
 
@@ -44,11 +49,7 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
         self._is_connected = True
 
     def __del__(self):
-        try:
-            if hasattr(self, "_is_connected") and self._is_connected:
-                self.disconnect()
-        except Exception:
-            pass  # Ignore errors in destructor
+        disconnect_on_gc(self)
 
     @name_validity_check("db_name", "DB")
     def create_database(
@@ -57,17 +58,7 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
         conflict_type: ConflictType = ConflictType.Error,
         comment: str = None,
     ):
-        create_database_conflict: ttypes.CreateConflict
-        if conflict_type == ConflictType.Error:
-            create_database_conflict = ttypes.CreateConflict.Error
-        elif conflict_type == ConflictType.Ignore:
-            create_database_conflict = ttypes.CreateConflict.Ignore
-        elif conflict_type == ConflictType.Replace:
-            create_database_conflict = ttypes.CreateConflict.Replace
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_CONFLICT_TYPE, "Invalid conflict type"
-            )
+        create_database_conflict = to_create_conflict(conflict_type)
 
         res = self._client.create_database(
             db_name=db_name, conflict_type=create_database_conflict, comment=comment
@@ -79,40 +70,23 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
 
     def list_databases(self):
         res = self._client.list_databases()
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     @name_validity_check("db_name", "DB")
     def show_database(self, db_name: str):
         res = self._client.show_database(db_name=db_name)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     @name_validity_check("db_name", "DB")
     def drop_database(
         self, db_name: str, conflict_type: ConflictType = ConflictType.Error
     ):
-        drop_database_conflict: ttypes.DropConflict
-        if conflict_type == ConflictType.Error:
-            drop_database_conflict = ttypes.DropConflict.Error
-        elif conflict_type == ConflictType.Ignore:
-            drop_database_conflict = ttypes.DropConflict.Ignore
-        else:
-            raise InfinityException(
-                ErrorCode.INVALID_CONFLICT_TYPE, "Invalid conflict type"
-            )
+        drop_database_conflict = to_drop_conflict(conflict_type)
 
         res = self._client.drop_database(
             db_name=db_name, conflict_type=drop_database_conflict
         )
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     @name_validity_check("db_name", "DB")
     def get_database(self, db_name: str):
@@ -124,33 +98,21 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
 
     def show_current_node(self):
         res = self._client.show_current_node()
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def cleanup(self):
         res = self._client.cleanup()
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def optimize(self, db_name: str, table_name: str):
         res = self._client.optimize(db_name, table_name)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def alter_index(
         self, db_name: str, table_name: str, alter_index_opt: ttypes.AlterIndexOptions
     ):
         res = self._client.alter_index(db_name, table_name, alter_index_opt)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def test_command(self, command_content: str):
         command = ttypes.CommandRequest()
@@ -174,10 +136,7 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
         # instead of raising. Discarding it here made a failed flush look like a
         # successful one.
         res = self._client.flush(flush_request)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def disconnect(self):
         res = self._client.disconnect()
@@ -191,61 +150,37 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
         res = self._client.create_database_snapshot(
             snapshot_name=snapshot_name, db_name=db_name
         )
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def restore_database_snapshot(self, snapshot_name: str):
         res = self._client.restore_snapshot(
             snapshot_name=snapshot_name, scope="database"
         )
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def create_system_snapshot(self, snapshot_name: str):
         res = self._client.create_system_snapshot(snapshot_name=snapshot_name)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def restore_system_snapshot(self, snapshot_name: str):
         res = self._client.restore_snapshot(snapshot_name=snapshot_name, scope="system")
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def list_snapshots(self):
         res = self._client.list_snapshots()
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def show_snapshot(self, snapshot_name: str):
         res = self._client.show_snapshot(snapshot_name=snapshot_name)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def drop_snapshot(self, snapshot_name: str):
         res = self._client.drop_snapshot(snapshot_name=snapshot_name)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def set_config(self, config_name: str, config_value: Any):
         res = self._client.set_config(config_name, config_value)
-        if res.error_code == ErrorCode.OK:
-            return res
-        else:
-            raise InfinityException(res.error_code, res.error_msg)
+        return check_response(res)
 
     def show_config(self, config_name: str):
         res = self._client.show_config(config_name)

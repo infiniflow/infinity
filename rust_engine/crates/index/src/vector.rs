@@ -61,6 +61,18 @@ pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
     crate::simd::l2_sq(a, b)
 }
 
+/// Replaces each non-empty centroid with the mean of its member sums.
+pub fn set_centroid_means(centroids: &mut [Vec<f32>], sums: &[Vec<f64>], counts: &[usize]) {
+    for (c, centroid) in centroids.iter_mut().enumerate() {
+        if counts[c] > 0 {
+            *centroid = sums[c]
+                .iter()
+                .map(|s| (*s / counts[c] as f64) as f32)
+                .collect();
+        }
+    }
+}
+
 /// Inner product `⟨a, b⟩`.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
@@ -107,7 +119,7 @@ impl FlatIndex {
     pub fn new(dims: usize) -> Self {
         Self {
             dims,
-            data: Vec::new(),
+            data: Default::default(),
         }
     }
 
@@ -180,15 +192,23 @@ impl Metric {
     }
 }
 
-impl From<Metric> for crate::lsg::Metric {
-    fn from(metric: Metric) -> Self {
-        match metric {
-            Metric::L2 => crate::lsg::Metric::L2,
-            Metric::Ip => crate::lsg::Metric::Ip,
-            Metric::Cos => crate::lsg::Metric::Cos,
+macro_rules! impl_metric_from {
+    ($target:path) => {
+        impl From<Metric> for $target {
+            fn from(metric: Metric) -> Self {
+                match metric {
+                    Metric::L2 => <$target>::L2,
+                    Metric::Ip => <$target>::Ip,
+                    Metric::Cos => <$target>::Cos,
+                }
+            }
         }
-    }
+    };
 }
+
+impl_metric_from!(crate::lsg::Metric);
+impl_metric_from!(crate::lvq::Metric);
+impl_metric_from!(crate::rabitq::Metric);
 
 /// How the vectors are stored in the graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,21 +242,7 @@ pub(crate) enum HnswQuery<'a> {
 ///
 /// C++: `SparseVecUtil::DistanceIP` (`sparse_util.cppm:162`). Both inputs are
 /// sorted by dimension; higher is closer, so the index stores `-IP`.
-fn sparse_ip(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
-    let (mut i, mut j, mut dot) = (0usize, 0usize, 0.0f32);
-    while i < a.len() && j < b.len() {
-        match a[i].0.cmp(&b[j].0) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                dot += a[i].1 * b[j].1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    dot
-}
+pub(crate) use common::utility::sparse_ip;
 
 /// The per-search working set of one `SearchLayer` call.
 ///
@@ -366,43 +372,7 @@ thread_local! {
 ///   on for every block it serves.
 /// * `ptr`/`len` came from `bytemuck::try_cast_slice`, so the alignment and the
 ///   element count were checked; `len` is how many `f32` the cast produced.
-#[derive(Clone)]
-#[allow(unsafe_code)]
-struct MappedFloats {
-    /// Holds the mapping open. Never read, and that is the point: dropping it
-    /// would unmap the pages `ptr` points at, so it exists purely for its Drop.
-    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ptr: *const f32,
-    len: usize,
-}
-
-impl std::fmt::Debug for MappedFloats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The owner is a type-erased mapping; what a reader wants here is the
-        // shape, not the bytes.
-        f.debug_struct("MappedFloats")
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-#[allow(unsafe_code)]
-impl MappedFloats {
-    fn as_slice(&self) -> &[f32] {
-        // SAFETY: see the type's note - `owner` is alive for `&self`, the bytes
-        // are immutable, and `ptr`/`len` were validated by `bytemuck` when this
-        // value was built.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-// SAFETY: the only shared state is `owner` (already `Send + Sync`) and the
-// pointer, whose referent is immutable and kept alive by that owner. Sending or
-// sharing the window cannot invalidate it.
-#[allow(unsafe_code)]
-unsafe impl Send for MappedFloats {}
-#[allow(unsafe_code)]
-unsafe impl Sync for MappedFloats {}
+type MappedFloats = crate::mapped::MappedSlice<f32>;
 
 /// Owned or mapped storage for a plain index's vectors.
 ///
@@ -471,17 +441,11 @@ impl PlainVecs {
     /// the store holds a pointer and a refcount instead of a copy. Without it
     /// (the unit-test entry points, which pass a `&[u8]` with no owner) the
     /// floats are copied - correctness first, and those callers are small.
-    fn from_borrowed(
-        dims: usize,
-        flat: &[f32],
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
-    ) -> Self {
+    fn from_borrowed(dims: usize, flat: &[f32], backing: Option<common::ByteBacking>) -> Self {
         let data = match backing {
-            Some(owner) => PlainData::Mapped(MappedFloats {
-                _owner: owner,
-                ptr: flat.as_ptr(),
-                len: flat.len(),
-            }),
+            Some(owner) => {
+                PlainData::Mapped(MappedFloats::from_raw(owner, flat.as_ptr(), flat.len()))
+            }
             None => PlainData::Owned(flat.to_vec()),
         };
         Self { dims, data }
@@ -566,25 +530,18 @@ impl Store {
                 data: PlainVecs::new(dims),
             },
             HnswEncoding::Lvq => {
-                let metric = match metric {
-                    Metric::L2 => crate::lvq::Metric::L2,
-                    Metric::Ip => crate::lvq::Metric::Ip,
-                    Metric::Cos => crate::lvq::Metric::Cos,
-                };
+                let metric = crate::lvq::Metric::from(metric);
                 Store::Lvq(crate::lvq::LvqStore::new(
                     dims,
                     metric,
                     metric == crate::lvq::Metric::Cos,
                 ))
             }
-            HnswEncoding::Rabitq => {
-                let metric = match metric {
-                    Metric::L2 => crate::rabitq::Metric::L2,
-                    Metric::Ip => crate::rabitq::Metric::Ip,
-                    Metric::Cos => crate::rabitq::Metric::Cos,
-                };
-                Store::Rabitq(crate::rabitq::RabitqStore::new(dims, metric, 0x5EED))
-            }
+            HnswEncoding::Rabitq => Store::Rabitq(crate::rabitq::RabitqStore::new(
+                dims,
+                crate::rabitq::Metric::from(metric),
+                0x5EED,
+            )),
         }
     }
 
@@ -820,7 +777,7 @@ impl Store {
 /// (`HnswIndex::links`); the two are kept apart because only the loaded one can
 /// be read-only.
 pub struct MappedGraph {
-    backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    backing: common::ByteBacking,
     /// Offset of the graph region inside the mapping.
     region_at: usize,
     /// `sizeof(VertexL0) + 4 * mmax0`.
@@ -852,7 +809,7 @@ impl MappedGraph {
     /// `backing`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        backing: common::ByteBacking,
         region_at: usize,
         l0_stride: usize,
         lx_stride: usize,
@@ -1028,6 +985,45 @@ impl FlatLayer {
 }
 
 /// Approximate kNN via a multi-layer navigable graph.
+pub(crate) fn with_locked_neighbors<R>(
+    links: &[Vec<std::sync::RwLock<Vec<u32>>>],
+    layer: usize,
+    node: usize,
+    f: impl FnOnce(&[u32]) -> R,
+) -> R {
+    match links.get(layer).and_then(|l| l.get(node)) {
+        Some(cell) => {
+            let list = cell.read().unwrap_or_else(|e| e.into_inner());
+            f(&list)
+        }
+        None => f(&[]),
+    }
+}
+
+pub(crate) fn neighbor_candidates(
+    target: usize,
+    node: usize,
+    list: &mut Vec<u32>,
+    max_m: usize,
+    mut distance: impl FnMut(usize, usize) -> f32,
+) -> Option<Vec<(f32, usize)>> {
+    if list.len() < max_m {
+        list.push(node as u32);
+        return None;
+    }
+    let mut cands: Vec<(f32, usize)> = Vec::with_capacity(list.len() + 1);
+    cands.push((distance(target, node), node));
+    for &nb in list.iter() {
+        let nb = nb as usize;
+        cands.push((distance(target, nb), nb));
+    }
+    Some(cands)
+}
+
+pub(crate) fn candidate_within(d: f32, worst: f32, len: usize, ef: usize) -> bool {
+    len < ef || d <= worst
+}
+
 pub struct HnswIndex {
     dims: usize,
     m: usize,
@@ -1071,13 +1067,89 @@ pub struct ChunkParts<'a> {
     /// The mapping `records` points into, when there is one. Passing it lets a
     /// `Plain` store take the floats from it; `None` is the unit-test entry
     /// points, which hand over owned buffers.
-    pub backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+    pub backing: Option<common::ByteBacking>,
     pub n: usize,
     pub levels: Vec<usize>,
     /// The chunk's CSR adjacency, taken as decoded.
     pub graph: MappedGraph,
     pub entry: Option<usize>,
     pub max_level: usize,
+}
+
+fn read_sparse_header(
+    reader: &mut SparseReader<'_>,
+) -> Result<(usize, usize, usize, usize, usize)> {
+    let dims = reader.u64()? as usize;
+    let m = reader.u64()? as usize;
+    let ef_search = reader.u64()? as usize;
+    let max_level = reader.u64()? as usize;
+    let n = reader.u64()? as usize;
+    Ok((dims, m, ef_search, max_level, n))
+}
+
+fn read_sparse_data(reader: &mut SparseReader<'_>, n: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+    let mut data = Vec::with_capacity(n);
+    for _ in 0..n {
+        let nnz = reader.u64()? as usize;
+        let mut doc = Vec::with_capacity(nnz);
+        for _ in 0..nnz {
+            let idx = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
+            let weight = f32::from_le_bytes(reader.take(4)?.try_into().unwrap());
+            doc.push((idx, weight));
+        }
+        data.push(doc);
+    }
+    Ok(data)
+}
+
+fn read_sparse_levels(reader: &mut SparseReader<'_>, n: usize) -> Result<Vec<usize>> {
+    let mut levels = Vec::with_capacity(n);
+    for _ in 0..n {
+        levels.push(reader.u64()? as usize);
+    }
+    Ok(levels)
+}
+
+fn read_sparse_entry(reader: &mut SparseReader<'_>) -> Result<Option<usize>> {
+    let entry_raw = reader.u64()?;
+    Ok((entry_raw != u64::MAX).then_some(entry_raw as usize))
+}
+
+fn read_sparse_links(
+    reader: &mut SparseReader<'_>,
+    layer_count: usize,
+) -> Result<Vec<Vec<Vec<usize>>>> {
+    let mut links = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        let rows = reader.u64()? as usize;
+        let mut layer = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let len = reader.u64()? as usize;
+            let mut neighbors = Vec::with_capacity(len);
+            for _ in 0..len {
+                neighbors.push(u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize);
+            }
+            layer.push(neighbors);
+        }
+        links.push(layer);
+    }
+    Ok(links)
+}
+
+fn update_result_heap(result: &mut std::collections::BinaryHeap<Cand>, value: Cand) {
+    if let Some(mut top) = result.peek_mut() {
+        if value < *top {
+            *top = value;
+        }
+    }
+}
+
+fn collect_search_layer_results(
+    result: &mut std::collections::BinaryHeap<Cand>,
+) -> Vec<(f32, usize)> {
+    let mut out: Vec<(f32, usize)> = result.drain().map(|c| (c.0, c.1)).collect();
+    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
 }
 
 impl HnswIndex {
@@ -1294,13 +1366,7 @@ impl HnswIndex {
         // The building graph keeps its neighbour lists as `u32` behind a lock;
         // only this path needs a contiguous copy, and it is never the one a
         // loaded index takes (`flat_links` is, above).
-        match self.links.get(layer).and_then(|l| l.get(node)) {
-            Some(cell) => {
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                f(&list)
-            }
-            None => f(&[]),
-        }
+        with_locked_neighbors(&self.links, layer, node, f)
     }
 
     /// The stored (decompressed) vector of `node`.
@@ -1448,48 +1514,12 @@ impl HnswIndex {
         if reader.take(8)? != b"SPHNSW1\0" {
             return Err(Error::Invalid("bad sparse HNSW magic".to_string()));
         }
-        let dims = reader.u64()? as usize;
-        let m = reader.u64()? as usize;
-        let ef_search = reader.u64()? as usize;
-        let max_level = reader.u64()? as usize;
-        let n = reader.u64()? as usize;
-        let mut data = Vec::with_capacity(n);
-        for _ in 0..n {
-            let nnz = reader.u64()? as usize;
-            let mut doc = Vec::with_capacity(nnz);
-            for _ in 0..nnz {
-                let idx = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
-                let weight = f32::from_le_bytes(reader.take(4)?.try_into().unwrap());
-                doc.push((idx, weight));
-            }
-            data.push(doc);
-        }
-        let mut levels = Vec::with_capacity(n);
-        for _ in 0..n {
-            levels.push(reader.u64()? as usize);
-        }
-        let entry_raw = reader.u64()?;
-        let entry = if entry_raw == u64::MAX {
-            None
-        } else {
-            Some(entry_raw as usize)
-        };
+        let (dims, m, ef_search, max_level, n) = read_sparse_header(&mut reader)?;
+        let data = read_sparse_data(&mut reader, n)?;
+        let levels = read_sparse_levels(&mut reader, n)?;
+        let entry = read_sparse_entry(&mut reader)?;
         let layer_count = reader.u64()? as usize;
-        let mut links = Vec::with_capacity(layer_count);
-        for _ in 0..layer_count {
-            let rows = reader.u64()? as usize;
-            let mut layer = Vec::with_capacity(rows);
-            for _ in 0..rows {
-                let len = reader.u64()? as usize;
-                let mut neighbors = Vec::with_capacity(len);
-                for _ in 0..len {
-                    neighbors
-                        .push(u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize);
-                }
-                layer.push(neighbors);
-            }
-            links.push(layer);
-        }
+        let links = read_sparse_links(&mut reader, layer_count)?;
         let index = Self::from_store_parts(
             dims,
             m,
@@ -1505,7 +1535,7 @@ impl HnswIndex {
         Ok(index)
     }
 
-    /// The entry point, if any vectors were added.
+    /// The entry point, if any vectors were added.    /// The entry point, if any vectors were added.
     pub fn entry_point(&self) -> Option<usize> {
         self.entry
     }
@@ -1663,6 +1693,10 @@ impl HnswIndex {
         self.flat_links = GraphLinks::Owned(Vec::new());
     }
 
+    fn decompressed_vectors(&self) -> Vec<Vec<f32>> {
+        (0..self.len()).map(|i| self.store.decompress(i)).collect()
+    }
+
     /// C++ `KnnHnsw::CompressToLVQ`: re-encode the stored vectors with an LVQ
     /// store trained on them, keeping the graph and labels unchanged.
     ///
@@ -1673,12 +1707,8 @@ impl HnswIndex {
         if matches!(self.store, Store::SparseIp { .. }) {
             return;
         }
-        let vectors: Vec<Vec<f32>> = (0..self.len()).map(|i| self.store.decompress(i)).collect();
-        let metric = match self.store.metric() {
-            Metric::L2 => crate::lvq::Metric::L2,
-            Metric::Ip => crate::lvq::Metric::Ip,
-            Metric::Cos => crate::lvq::Metric::Cos,
-        };
+        let vectors = self.decompressed_vectors();
+        let metric = crate::lvq::Metric::from(self.store.metric());
         let mut store =
             crate::lvq::LvqStore::new(self.dims, metric, metric == crate::lvq::Metric::Cos);
         store.build(&vectors);
@@ -1694,12 +1724,8 @@ impl HnswIndex {
         if matches!(self.store, Store::Rabitq(_) | Store::SparseIp { .. }) {
             return;
         }
-        let vectors: Vec<Vec<f32>> = (0..self.len()).map(|i| self.store.decompress(i)).collect();
-        let metric = match self.store.metric() {
-            Metric::L2 => crate::rabitq::Metric::L2,
-            Metric::Ip => crate::rabitq::Metric::Ip,
-            Metric::Cos => crate::rabitq::Metric::Cos,
-        };
+        let vectors = self.decompressed_vectors();
+        let metric = crate::rabitq::Metric::from(self.store.metric());
         let mut store = crate::rabitq::RabitqStore::new(self.dims, metric, 0x5EED);
         store.build(&vectors);
         self.store = Store::Rabitq(store);
@@ -1882,11 +1908,7 @@ impl HnswIndex {
                 }
             }
             HnswEncoding::Lvq => {
-                let lvq_metric = match metric {
-                    Metric::L2 => crate::lvq::Metric::L2,
-                    Metric::Ip => crate::lvq::Metric::Ip,
-                    Metric::Cos => crate::lvq::Metric::Cos,
-                };
+                let lvq_metric = crate::lvq::Metric::from(metric);
                 // `backing` is moved in: the codes borrow the mapping, so the
                 // store has to keep it alive.
                 Store::Lvq(crate::lvq::LvqStore::from_parts(
@@ -1899,11 +1921,7 @@ impl HnswIndex {
                 )?)
             }
             HnswEncoding::Rabitq => {
-                let rabitq_metric = match metric {
-                    Metric::L2 => crate::rabitq::Metric::L2,
-                    Metric::Ip => crate::rabitq::Metric::Ip,
-                    Metric::Cos => crate::rabitq::Metric::Cos,
-                };
+                let rabitq_metric = crate::rabitq::Metric::from(metric);
                 Store::Rabitq(crate::rabitq::RabitqStore::from_parts_with(
                     rabitq_metric,
                     meta,
@@ -1977,16 +1995,11 @@ impl HnswIndex {
         let mut list = self.links[layer][target]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if list.len() < max_m {
-            list.push(node as u32);
+        let Some(cands) = neighbor_candidates(target, node, &mut list, max_m, |a, b| {
+            self.distance_nodes(a, b)
+        }) else {
             return;
-        }
-        let mut cands: Vec<(f32, usize)> = Vec::with_capacity(list.len() + 1);
-        cands.push((self.distance_nodes(target, node), node));
-        for &nb in list.iter() {
-            let nb = nb as usize;
-            cands.push((self.distance_nodes(target, nb), nb));
-        }
+        };
         let kept = self.select_neighbors_heuristic(&cands, max_m);
         // Rewrite in place: `ensure` reserved `2M`/`M` slots, so replacing the
         // vector (as the reference's in-slab write does not) would throw that
@@ -2291,41 +2304,44 @@ impl HnswIndex {
                 return cur;
             }
             loop {
-                let mut changed = false;
-                if let Some(list) = self.flat_links.get(layer, cur) {
-                    for &nb in list.iter().rev() {
-                        let nb = nb as usize;
-                        let d = self.distance_query(q, self_id, nb);
-                        if d < cur_d {
-                            cur = nb;
-                            cur_d = d;
-                            changed = true;
-                        }
-                    }
-                }
+                let changed = match self.flat_links.get(layer, cur) {
+                    Some(list) => self.tighten_nearest(q, self_id, list, &mut cur, &mut cur_d),
+                    None => false,
+                };
                 if !changed {
                     return cur;
                 }
             }
         }
         loop {
-            let mut changed = false;
-            if let Some(cell) = self.links.get(layer).and_then(|l| l.get(cur)) {
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                for &nb in list.iter().rev() {
-                    let nb = nb as usize;
-                    let d = self.distance_query(q, self_id, nb);
-                    if d < cur_d {
-                        cur = nb;
-                        cur_d = d;
-                        changed = true;
-                    }
-                }
-            }
+            let changed = with_locked_neighbors(&self.links, layer, cur, |list| {
+                self.tighten_nearest(q, self_id, list, &mut cur, &mut cur_d)
+            });
             if !changed {
                 return cur;
             }
         }
+    }
+
+    fn tighten_nearest(
+        &self,
+        q: &HnswQuery<'_>,
+        self_id: Option<usize>,
+        list: &[u32],
+        cur: &mut usize,
+        cur_d: &mut f32,
+    ) -> bool {
+        let mut changed = false;
+        for &nb in list.iter().rev() {
+            let nb = nb as usize;
+            let d = self.distance_query(q, self_id, nb);
+            if d < *cur_d {
+                *cur = nb;
+                *cur_d = d;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn search_layer(
@@ -2423,61 +2439,95 @@ impl HnswIndex {
                 break;
             }
             to_visit.clear();
-            if mapped {
-                let Some(list) = self.flat_links.get(layer, c) else {
-                    continue;
-                };
-                for &nb in list {
-                    let nb = nb as usize;
-                    if nb < nodes && visited.visit(nb) {
-                        to_visit.push(nb);
-                    }
-                }
-            } else {
-                let Some(cell) = self.links.get(layer).and_then(|l| l.get(c)) else {
-                    continue;
-                };
-                let list = cell.read().unwrap_or_else(|e| e.into_inner());
-                for &nb in list.iter() {
-                    let nb = nb as usize;
-                    if nb < nodes && visited.visit(nb) {
-                        to_visit.push(nb);
-                    }
+            if !self.collect_layer_neighbors(layer, c, nodes, mapped, visited, to_visit) {
+                continue;
+            }
+            self.expand_search_neighbors(
+                q,
+                self_id,
+                allowed,
+                ef,
+                candidate,
+                result,
+                to_visit,
+                PREFETCH_STEP,
+            );
+        }
+        collect_search_layer_results(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_layer_neighbors(
+        &self,
+        layer: usize,
+        c: usize,
+        nodes: usize,
+        mapped: bool,
+        visited: &mut Visited,
+        to_visit: &mut Vec<usize>,
+    ) -> bool {
+        if mapped {
+            let Some(list) = self.flat_links.get(layer, c) else {
+                return false;
+            };
+            for &nb in list {
+                let nb = nb as usize;
+                if nb < nodes && visited.visit(nb) {
+                    to_visit.push(nb);
                 }
             }
-            for &nb in to_visit.iter().take(PREFETCH_STEP) {
-                self.store.prefetch_node(nb);
+            return true;
+        }
+        let Some(cell) = self.links.get(layer).and_then(|l| l.get(c)) else {
+            return false;
+        };
+        let list = cell.read().unwrap_or_else(|e| e.into_inner());
+        for &nb in list.iter() {
+            let nb = nb as usize;
+            if nb < nodes && visited.visit(nb) {
+                to_visit.push(nb);
             }
-            for (idx, &nb) in to_visit.iter().enumerate() {
-                if let Some(&ahead) = to_visit.get(idx + PREFETCH_STEP) {
-                    self.store.prefetch_node(ahead);
-                }
-                let d = self.distance_query(q, self_id, nb);
-                let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
-                if result.len() < ef || d <= worst {
-                    candidate.push(Reverse(Cand(d, nb)));
-                    if allowed(nb) {
-                        // `HeapResultHandler::AddResult`: replace the root when
-                        // the new entry is better under `CompareMax`, else drop.
-                        if result.len() == ef {
-                            if let Some(mut top) = result.peek_mut() {
-                                if Cand(d, nb) < *top {
-                                    *top = Cand(d, nb);
-                                }
-                            }
-                        } else {
-                            result.push(Cand(d, nb));
-                        }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_search_neighbors(
+        &self,
+        q: &HnswQuery<'_>,
+        self_id: Option<usize>,
+        allowed: &dyn Fn(usize) -> bool,
+        ef: usize,
+        candidate: &mut std::collections::BinaryHeap<std::cmp::Reverse<Cand>>,
+        result: &mut std::collections::BinaryHeap<Cand>,
+        to_visit: &[usize],
+        prefetch_step: usize,
+    ) {
+        for &nb in to_visit.iter().take(prefetch_step) {
+            self.store.prefetch_node(nb);
+        }
+        for (idx, &nb) in to_visit.iter().enumerate() {
+            if let Some(&ahead) = to_visit.get(idx + prefetch_step) {
+                self.store.prefetch_node(ahead);
+            }
+            let d = self.distance_query(q, self_id, nb);
+            let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
+            if candidate_within(d, worst, result.len(), ef) {
+                candidate.push(Reverse(Cand(d, nb)));
+                if allowed(nb) {
+                    // `HeapResultHandler::AddResult`: replace the root when
+                    // the new entry is better under `CompareMax`, else drop.
+                    if result.len() == ef {
+                        update_result_heap(result, Cand(d, nb));
+                    } else {
+                        result.push(Cand(d, nb));
                     }
                 }
             }
         }
-        let mut out: Vec<(f32, usize)> = result.drain().map(|c| (c.0, c.1)).collect();
-        out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        out
     }
 
-    /// Approximate heap bytes held by the graph, for the memindex budget.
+    /// Approximate heap bytes held by the graph, for the memindex budget.    /// Approximate heap bytes held by the graph, for the memindex budget.
     pub fn mem_usage(&self) -> usize {
         let data = self.store.mem_bytes();
         let levels = self.levels.capacity() * std::mem::size_of::<usize>();
@@ -2634,1061 +2684,15 @@ impl<'a> SparseReader<'a> {
 /// production chunk writer lives in `infinity-storage`.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-pub(crate) mod chunk_file {
-    use super::{put_u64, HnswEncoding, HnswIndex, Metric};
-    use std::io::Write;
-    use std::path::Path;
-
-    const MAGIC: &[u8; 8] = b"RINFHNSW";
-
-    fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-        put_u64(out, bytes.len() as u64);
-        out.extend_from_slice(bytes);
-    }
-
-    /// Writes `index` to `path` atomically through a sibling temp file.
-    pub(crate) fn save(index: &HnswIndex, path: &Path) {
-        let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
-        put_u64(&mut out, index.dims() as u64);
-        put_u64(&mut out, index.m() as u64);
-        put_u64(
-            &mut out,
-            match index.metric() {
-                Metric::L2 => 0,
-                Metric::Ip => 1,
-                Metric::Cos => 2,
-            },
-        );
-        put_u64(
-            &mut out,
-            match index.encoding() {
-                HnswEncoding::Plain => 0,
-                HnswEncoding::Lvq => 1,
-                HnswEncoding::Rabitq => 2,
-            },
-        );
-        let n = index.len();
-        put_u64(&mut out, n as u64);
-        put_u64(
-            &mut out,
-            index.entry_point().map_or(u64::MAX, |entry| entry as u64),
-        );
-        put_u64(&mut out, index.max_level() as u64);
-        put_bytes(&mut out, &index.store_meta_bytes());
-        put_bytes(&mut out, &index.store_records_bytes());
-        for node in 0..n {
-            put_u64(&mut out, index.level_of(node) as u64);
-        }
-        for layer in 0..=index.max_level() {
-            for node in 0..n {
-                let neighbors = index.neighbors(layer, node);
-                put_u64(&mut out, neighbors.len() as u64);
-                for neighbor in &neighbors {
-                    put_u64(&mut out, *neighbor as u64);
-                }
-            }
-        }
-        let temp = path.with_extension("tmp");
-        {
-            let mut file = std::fs::File::create(&temp).expect("create HNSW file");
-            file.write_all(&out).expect("write HNSW file");
-        }
-        std::fs::rename(&temp, path).expect("rename HNSW file");
-    }
-
-    struct Reader {
-        bytes: Vec<u8>,
-        pos: usize,
-    }
-
-    impl Reader {
-        fn take(&mut self, n: usize) -> &[u8] {
-            let end = self.pos + n;
-            let slice = self.bytes.get(self.pos..end).expect("truncated HNSW file");
-            self.pos = end;
-            slice
-        }
-
-        fn u64(&mut self) -> u64 {
-            u64::from_le_bytes(self.take(8).try_into().unwrap())
-        }
-
-        fn bytes(&mut self) -> Vec<u8> {
-            let len = self.u64() as usize;
-            self.take(len).to_vec()
-        }
-    }
-
-    /// Reads the parts written by [`save`] and rebuilds the index.
-    pub(crate) fn load(path: &Path, ef_search: usize) -> HnswIndex {
-        let mut reader = Reader {
-            bytes: std::fs::read(path).expect("read HNSW file"),
-            pos: 0,
-        };
-        assert_eq!(reader.take(MAGIC.len()), MAGIC, "bad HNSW magic");
-        let dims = reader.u64() as usize;
-        let m = reader.u64() as usize;
-        let metric = match reader.u64() {
-            0 => Metric::L2,
-            1 => Metric::Ip,
-            _ => Metric::Cos,
-        };
-        let encoding = match reader.u64() {
-            0 => HnswEncoding::Plain,
-            1 => HnswEncoding::Lvq,
-            _ => HnswEncoding::Rabitq,
-        };
-        let n = reader.u64() as usize;
-        let entry = match reader.u64() {
-            u64::MAX => None,
-            entry => Some(entry as usize),
-        };
-        let max_level = reader.u64() as usize;
-        let meta = reader.bytes();
-        let records = reader.bytes();
-        let levels: Vec<usize> = (0..n).map(|_| reader.u64() as usize).collect();
-        let mut links = vec![vec![Vec::new(); n]; max_level + 1];
-        for layer in links.iter_mut() {
-            for node in layer.iter_mut() {
-                let degree = reader.u64() as usize;
-                *node = (0..degree).map(|_| reader.u64() as usize).collect();
-            }
-        }
-        assert_eq!(reader.pos, reader.bytes.len(), "trailing HNSW bytes");
-        // The test reconstructions start from nested lists, which is the
-        // builder's shape; only a real load has a graph region to map.
-        // Decoded per encoding: the file stores each store's own record layout,
-        // so a plain `f32` decode is only right for `Plain`.
-        let store = match encoding {
-            HnswEncoding::Plain => super::Store::Plain {
-                metric,
-                data: super::PlainVecs::from_rows(
-                    dims,
-                    (0..n)
-                        .map(|i| {
-                            records[i * dims * 4..(i + 1) * dims * 4]
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|c| f32::from_le_bytes(*c))
-                                .collect()
-                        })
-                        .collect(),
-                ),
-            },
-            HnswEncoding::Lvq => super::Store::Lvq(
-                crate::lvq::LvqStore::from_parts(
-                    match metric {
-                        Metric::L2 => crate::lvq::Metric::L2,
-                        Metric::Ip => crate::lvq::Metric::Ip,
-                        Metric::Cos => crate::lvq::Metric::Cos,
-                    },
-                    metric == Metric::Cos,
-                    &meta,
-                    &records,
-                    None,
-                    n,
-                )
-                .expect("lvq store"),
-            ),
-            HnswEncoding::Rabitq => super::Store::Rabitq(
-                crate::rabitq::RabitqStore::from_parts(
-                    match metric {
-                        Metric::L2 => crate::rabitq::Metric::L2,
-                        Metric::Ip => crate::rabitq::Metric::Ip,
-                        Metric::Cos => crate::rabitq::Metric::Cos,
-                    },
-                    &meta,
-                    &records,
-                    n,
-                )
-                .expect("rabitq store"),
-            ),
-        };
-        HnswIndex::from_store_parts(
-            dims, m, ef_search, store, None, levels, links, entry, max_level,
-        )
-    }
-}
+#[path = "vector_chunk_file_ut.rs"]
+pub(crate) mod chunk_file;
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod tests {
-    use super::*;
-
-    fn dataset(n: usize, dims: usize) -> Vec<Vec<f32>> {
-        let mut rng = Rng::new(42);
-        (0..n)
-            .map(|_| (0..dims).map(|_| (rng.unit() as f32) * 10.0).collect())
-            .collect()
-    }
-
-    #[test]
-    fn flat_exact_top1() {
-        let data = dataset(50, 4);
-        let mut f = FlatIndex::new(4);
-        for v in &data {
-            f.add(v);
-        }
-        let r = f.search(&data[7], 1);
-        assert_eq!(r[0].0, 7);
-        assert!(r[0].1 < 1e-5);
-    }
-
-    #[test]
-    fn hnsw_finds_exact_vector() {
-        let data = dataset(300, 8);
-        let mut h = HnswIndex::new(8, 16, 64, 64);
-        for v in &data {
-            h.add(v);
-        }
-        let r = h.search(&data[123], 1);
-        assert_eq!(r[0].0, 123);
-    }
-
-    /// `add_batch` must answer the same queries as `add`, including the metric
-    /// variants: the parallel path samples the levels up front and builds the
-    /// top vertex first, so a mistake there shows up as a wrong answer rather
-    /// than a crash.
-    #[tokio::test]
-    async fn batch_build_matches_serial_answers() {
-        let data = dataset(1200, 8);
-        let mut serial = HnswIndex::new(8, 16, 100, 64);
-        let mut parallel = HnswIndex::new(8, 16, 100, 64);
-        for v in &data {
-            serial.add(v);
-        }
-        // The batch takes the bucket-parallel path, on the blocking pool.
-        let built = parallel.add_batch(&data, 4).await;
-        assert_eq!(built, data.len());
-        assert_eq!(parallel.len(), serial.len());
-        let mut rng = Rng::new(11);
-        let mut hits = 0usize;
-        for _ in 0..40 {
-            let q: Vec<f32> = (0..8).map(|_| (rng.unit() as f32) * 10.0).collect();
-            let want: Vec<usize> = serial
-                .search_with_ef(&q, 5, 100)
-                .into_iter()
-                .map(|(i, _)| i)
-                .collect();
-            let got: Vec<usize> = parallel
-                .search_with_ef(&q, 5, 100)
-                .into_iter()
-                .map(|(i, _)| i)
-                .collect();
-            let want: HashSet<usize> = want.into_iter().collect();
-            hits += got.iter().filter(|i| want.contains(i)).count();
-        }
-        let recall = hits as f64 / (40 * 5) as f64;
-        assert!(recall >= 0.9, "parallel graph diverged: recall {recall}");
-        parallel.check().expect("parallel graph is well formed");
-
-        // A search can descend through any upper-layer neighbour. Each must
-        // exist on that layer and have a path back into the base graph.
-        for node in 0..parallel.len() {
-            for layer in 1..=parallel.level_of(node) {
-                for neighbor in parallel.neighbors(layer, node) {
-                    assert!(
-                        parallel.level_of(neighbor) >= layer,
-                        "{node} -> {neighbor} on layer {layer}"
-                    );
-                }
-            }
-        }
-        let reachable = parallel.search_candidates(&data[0], data.len());
-        assert_eq!(reachable.len(), data.len(), "unreachable layer-0 vertices");
-    }
-
-    /// A quantized store takes the same bucket-parallel build as the plain one.
-    ///
-    /// `HnswHandler::InsertVecs` does not branch on the store type: it stores
-    /// the batch and builds `[start, end)` in buckets. Keeping LVQ/RaBitQ on
-    /// the serial path made an LVQ index build on one core, so this pins both
-    /// the parallelism (the batch path is entered, the graph is well formed)
-    /// and the answers (they match a serial build of the same data).
-    #[tokio::test]
-    async fn quantized_batch_build_matches_serial_answers() {
-        let data = dataset(1200, 8);
-        for encoding in [HnswEncoding::Lvq, HnswEncoding::Rabitq] {
-            let mut serial = HnswIndex::with_encoding(8, 16, 100, 64, Metric::L2, encoding);
-            serial.train_store(&data, None);
-            for v in &data {
-                serial.add(v);
-            }
-            let mut parallel = HnswIndex::with_encoding(8, 16, 100, 64, Metric::L2, encoding);
-            parallel.train_store(&data, None);
-            let built = parallel.add_batch(&data, 4).await;
-            assert_eq!(built, data.len());
-            assert_eq!(parallel.len(), serial.len());
-            // A serial build must not have been taken: with 1200 vertices and 4
-            // threads the batch path splits into buckets, and every one of them
-            // is reachable from the entry point.
-            parallel.check().expect("parallel graph is well formed");
-            let mut rng = Rng::new(11);
-            let mut hits = 0usize;
-            for _ in 0..40 {
-                let q: Vec<f32> = (0..8).map(|_| (rng.unit() as f32) * 10.0).collect();
-                let want: HashSet<usize> = serial
-                    .search_with_ef(&q, 5, 100)
-                    .into_iter()
-                    .map(|(i, _)| i)
-                    .collect();
-                hits += parallel
-                    .search_with_ef(&q, 5, 100)
-                    .into_iter()
-                    .filter(|(i, _)| want.contains(i))
-                    .count();
-            }
-            let recall = hits as f64 / (40 * 5) as f64;
-            assert!(
-                recall >= 0.9,
-                "{encoding:?} parallel graph diverged: recall {recall}"
-            );
-        }
-    }
-
-    /// A batch added to a non-empty index must not build the entry vertex
-    /// twice.
-    ///
-    /// `add_batch` builds the batch's highest-level vertex first (Phase A) and
-    /// then runs the buckets. Covering `[base, n)` outright scheduled that
-    /// vertex a second time, and a second `Build` replaces its neighbour list -
-    /// so the links Phase A established could disappear, and reverse pruning
-    /// while rebuilding it could drop other vertices' links to it.
-    ///
-    /// Asserted on the bucket plan rather than on the finished graph: whether a
-    /// rebuild actually loses a link depends on the data, so a graph-shaped
-    /// assertion can pass on a broken plan.
-    #[test]
-    fn a_batch_on_a_populated_index_builds_each_vertex_once() {
-        // A batch over several buckets where the entry sits in the middle of
-        // one of them - the case that used to schedule it twice.
-        let (base, n, entry, threads) = (1200, 5000, 2600usize, 2);
-        let buckets = crate::parallel_build::build_buckets(base, n, Some(entry), threads);
-
-        // Every bucket is one contiguous run, and the batch is covered exactly
-        // once except for the prebuilt vertex. Cutting the entry out (instead
-        // of skipping it inside its bucket) would put two adjacent ranges in
-        // flight, whose reverse-link writes are what makes a build
-        // order-dependent.
-        let whole = crate::parallel_build::buckets_of(base, n, threads);
-        assert_eq!(
-            buckets.iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(),
-            whole,
-            "bucket boundaries must be the reference's"
-        );
-        assert_eq!(
-            buckets
-                .iter()
-                .filter_map(|(_, _, skip)| *skip)
-                .collect::<Vec<_>>(),
-            vec![entry],
-            "the prebuilt entry is skipped by exactly one bucket"
-        );
-        for (start, end, skip) in &buckets {
-            assert!(start < end, "empty bucket {start}..{end}");
-            assert!(
-                skip.is_none_or(|p| *start <= p && p < *end),
-                "a bucket skips a vertex outside its range"
-            );
-        }
-
-        // An entry from an older batch is below `base`: no bucket skips it.
-        let older = crate::parallel_build::build_buckets(base, n, None, threads);
-        assert_eq!(
-            older.iter().map(|(s, e, _)| (*s, *e)).collect::<Vec<_>>(),
-            whole
-        );
-        assert!(older.iter().all(|(_, _, skip)| skip.is_none()));
-    }
-    #[test]
-    fn hnsw_recall_vs_flat() {
-        let data = dataset(400, 8);
-        let mut flat = FlatIndex::new(8);
-        let mut hnsw = HnswIndex::new(8, 16, 100, 100);
-        for v in &data {
-            flat.add(v);
-            hnsw.add(v);
-        }
-        let mut rng = Rng::new(7);
-        let mut hits = 0;
-        let mut total = 0;
-        for _ in 0..30 {
-            let q: Vec<f32> = (0..8).map(|_| (rng.unit() as f32) * 10.0).collect();
-            let exact: HashSet<usize> = flat.search(&q, 5).into_iter().map(|(i, _)| i).collect();
-            let approx: HashSet<usize> = hnsw.search(&q, 5).into_iter().map(|(i, _)| i).collect();
-            hits += exact.intersection(&approx).count();
-            total += 5;
-        }
-        let recall = hits as f64 / total as f64;
-        assert!(recall >= 0.8, "recall too low: {recall}");
-    }
-}
+#[path = "vector_tests_ut.rs"]
+mod tests;
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod reference_suite {
-    //! Ports of `src/unit_test/storage/knnindex/knn_hnsw/test_hnsw_ut.cpp`
-    //! (`HnswAlgTest`): 1280 vectors of dim 16, M=8, ef_construction=200,
-    //! ef_search=10, and self-query recall@10 >= 0.95 over the whole set.
-
-    use super::*;
-
-    const DIM: usize = 16;
-    const M: usize = 8;
-    const EF_CONSTRUCTION: usize = 200;
-    const EF_SEARCH: usize = 10;
-    const N: usize = 1280;
-
-    fn data() -> Vec<Vec<f32>> {
-        let mut rng = Rng::new(42);
-        (0..N)
-            .map(|_| (0..DIM).map(|_| rng.unit() as f32).collect())
-            .collect()
-    }
-
-    fn build(metric: Metric, encoding: HnswEncoding, data: &[Vec<f32>]) -> HnswIndex {
-        let mut index =
-            HnswIndex::with_encoding(DIM, M, EF_CONSTRUCTION, EF_SEARCH, metric, encoding);
-        index.train_store(data, None);
-        for v in data {
-            index.add(v);
-        }
-        index
-    }
-
-    /// The metric `HnswAlgTest::TestSimple`/`TestLoad` actually assert: the
-    /// query's own label anywhere in the returned candidate list. C++
-    /// `KnnSearchSorted` never truncates to `k` when `ef_` is set, so even
-    /// `KnnSearchSorted(q, 1, {.ef_ = 10})` yields 10 candidates and the loop
-    /// scans all of them.
-    fn candidate_recall(index: &HnswIndex, data: &[Vec<f32>]) -> f32 {
-        let mut correct = 0usize;
-        for (i, q) in data.iter().enumerate() {
-            // The reference's `KnnSearchSorted(q, 1, {.ef_ = 10})` returns up
-            // to `ef` candidates, so the test scans that whole list.
-            let candidates = index.search_candidates(q, EF_SEARCH);
-            assert!(candidates.len() <= EF_SEARCH);
-            if candidates.iter().any(|(id, _)| *id == i) {
-                correct += 1;
-            }
-        }
-        correct as f32 / data.len() as f32
-    }
-
-    /// Strict top-1 recall: the nearest returned neighbour must be the query
-    /// itself. Used where the reference's store preserves enough precision
-    /// (Plain/LVQ); see [`candidate_recall`] for why the C++ load/compress tests'
-    /// `KnnSearchSorted(q, 1, {.ef_ = 10})` is not literally top-1: `k` is
-    /// ignored whenever `ef_` is set (`hnsw_alg.cppm:314-327` passes `ef` to
-    /// `SearchLayerHelper`, and `KnnSearchSorted` never truncates to `k`).
-    fn self_recall(index: &HnswIndex, data: &[Vec<f32>]) -> f32 {
-        let mut correct = 0usize;
-        for (i, q) in data.iter().enumerate() {
-            if index
-                .search_with_ef(q, 1, EF_SEARCH)
-                .first()
-                .is_some_and(|(id, _)| *id == i)
-            {
-                correct += 1;
-            }
-        }
-        correct as f32 / data.len() as f32
-    }
-
-    /// C++ `KnnSearchSorted(q, 1, {.ef_ = 10})` returns up to `ef` candidates
-    /// and does not truncate to `k` (`hnsw_alg.cppm:448-456`).
-    #[test]
-    fn search_candidates_keeps_the_reference_ef_semantics() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Plain, &data);
-        let candidates = index.search_candidates(&data[0], EF_SEARCH);
-        assert!(candidates.len() <= EF_SEARCH);
-        assert!(candidates.len() > 1, "{candidates:?}");
-        assert_eq!(candidates[0].0, 0);
-        // The k-limited API still truncates.
-        assert_eq!(index.search_with_ef(&data[0], 1, EF_SEARCH).len(), 1);
-    }
-
-    /// C++: `HnswAlgTest.test_plain_1`.
-    #[test]
-    fn plain_l2_self_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Plain, &data);
-        let recall = self_recall(&index, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++: `HnswAlgTest.test_plain_2`.
-    #[test]
-    fn plain_cos_self_recall() {
-        let data = data();
-        let index = build(Metric::Cos, HnswEncoding::Plain, &data);
-        let recall = self_recall(&index, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++: `HnswAlgTest.test_lvq_1`.
-    #[test]
-    fn lvq_l2_self_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Lvq, &data);
-        let recall = self_recall(&index, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++: `HnswAlgTest.test_rabitq_1`.
-    ///
-    /// The reference counts a hit anywhere in the `ef_search` result list, not
-    /// only at rank 1: `KnnSearchSorted(q, ef_search_, {.ef_ = ef_search_})`
-    /// returns `ef_search_` candidates and the loop scans all of them. Strict
-    /// top-1 recall for RaBitQ's 1-bit estimator on this dataset is ~0.89,
-    /// below the reference threshold; `self_recall` covers the exact
-    /// stores, and this case keeps the reference's own metric.
-    #[test]
-    fn rabitq_l2_self_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Rabitq, &data);
-        let recall = candidate_recall(&index, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++: `HnswAlgTest.test_plain_4` (save/load through the chunk layout).
-    #[test]
-    fn chunk_roundtrip_preserves_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Plain, &data);
-        let restored = chunk_roundtrip(&index, Metric::L2, HnswEncoding::Plain);
-        let recall = self_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// Serializes `index` into the chunk's meta/records/graph parts and loads
-    /// them back, as `SaveToPtr` + `LoadFromPtr` do.
-    fn chunk_roundtrip(index: &HnswIndex, metric: Metric, encoding: HnswEncoding) -> HnswIndex {
-        let meta = index.store_meta_bytes();
-        let records = index.store_records_bytes();
-        let levels: Vec<usize> = (0..index.len()).map(|i| index.level_of(i)).collect();
-        let max_level = index.max_level();
-        let mut links = vec![vec![Vec::new(); index.len()]; max_level + 1];
-        for node in 0..index.len() {
-            for (layer, at) in links.iter_mut().enumerate() {
-                at[node] = index.neighbors(layer, node).to_vec();
-            }
-        }
-        // Decoded from the bytes `store_meta_bytes`/`store_records_bytes` just
-        // produced, which is what a load does. Re-encoding the vectors instead
-        // would retrain a quantizer (RaBitQ's rotation is seeded), so the
-        // round trip has to read the file's own bytes.
-        let store = match encoding {
-            HnswEncoding::Plain => Store::Plain {
-                metric,
-                data: PlainVecs::from_rows(
-                    DIM,
-                    (0..index.len())
-                        .map(|i| {
-                            records[i * DIM * 4..(i + 1) * DIM * 4]
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|c| f32::from_le_bytes(*c))
-                                .collect()
-                        })
-                        .collect(),
-                ),
-            },
-            HnswEncoding::Lvq => Store::Lvq(
-                crate::lvq::LvqStore::from_parts(
-                    match metric {
-                        Metric::L2 => crate::lvq::Metric::L2,
-                        Metric::Ip => crate::lvq::Metric::Ip,
-                        Metric::Cos => crate::lvq::Metric::Cos,
-                    },
-                    metric == Metric::Cos,
-                    &meta,
-                    &records,
-                    None,
-                    index.len(),
-                )
-                .expect("lvq store"),
-            ),
-            HnswEncoding::Rabitq => Store::Rabitq(
-                crate::rabitq::RabitqStore::from_parts(
-                    match metric {
-                        Metric::L2 => crate::rabitq::Metric::L2,
-                        Metric::Ip => crate::rabitq::Metric::Ip,
-                        Metric::Cos => crate::rabitq::Metric::Cos,
-                    },
-                    &meta,
-                    &records,
-                    index.len(),
-                )
-                .expect("rabitq store"),
-            ),
-        };
-        HnswIndex::from_store_parts(
-            DIM,
-            M,
-            EF_SEARCH,
-            store,
-            None,
-            levels,
-            links,
-            index.entry_point(),
-            max_level,
-        )
-    }
-
-    /// C++: `HnswAlgTest.test_lvq_3` (LVQ save/load, top-1 recall ≥ 0.95).
-    #[test]
-    fn lvq_chunk_roundtrip_preserves_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Lvq, &data);
-        let restored = chunk_roundtrip(&index, Metric::L2, HnswEncoding::Lvq);
-        let recall = self_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++: `HnswAlgTest.test_rabitq_2` (RaBitQ save/load; see
-    /// [`candidate_recall`] for the reference's actual top-`ef` metric).
-    #[test]
-    fn rabitq_chunk_roundtrip_preserves_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Rabitq, &data);
-        // RaBitQ keeps the reference's top-`ef` metric (see
-        // `rabitq_l2_self_recall`): its 1-bit estimator ranks the true
-        // neighbour first only ~89% of the time on this dataset, and C++
-        // `test_rabitq_2` also scans every returned candidate.
-        let restored = chunk_roundtrip(&index, Metric::L2, HnswEncoding::Rabitq);
-        let recall = candidate_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// `SaveToPtr`/`LoadFromPtr` through a real file (the reference writes the
-    /// chunk to disk and reopens or mmaps it). Kept separate from
-    /// [`chunk_roundtrip`], which only exercises the in-memory parts.
-    fn file_roundtrip(index: &HnswIndex) -> HnswIndex {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("test_hnsw.bin");
-        chunk_file::save(index, &path);
-        assert!(path.metadata().expect("saved file").len() > 0);
-        chunk_file::load(&path, EF_SEARCH)
-    }
-
-    /// C++ `HnswAlgTest.test_plain_4`: save the plain graph to a file, load it
-    /// back, and require the same top-1 self-recall.
-    #[test]
-    fn plain_file_persistence_preserves_top1_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Plain, &data);
-        let restored = file_roundtrip(&index);
-        assert_eq!(restored.len(), N);
-        assert_eq!(restored.encoding(), HnswEncoding::Plain);
-        let recall = self_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++ `HnswAlgTest.test_lvq_3`: LVQ save/load through a file.
-    #[test]
-    fn lvq_file_persistence_preserves_top1_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Lvq, &data);
-        let restored = file_roundtrip(&index);
-        assert_eq!(restored.len(), N);
-        assert_eq!(restored.encoding(), HnswEncoding::Lvq);
-        let recall = self_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++ `HnswAlgTest.test_rabitq_2`: RaBitQ save/load through a file
-    /// (reference candidate recall; see [`candidate_recall`]).
-    #[test]
-    fn rabitq_file_persistence_preserves_top1_recall() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Rabitq, &data);
-        let restored = file_roundtrip(&index);
-        assert_eq!(restored.len(), N);
-        assert_eq!(restored.encoding(), HnswEncoding::Rabitq);
-        // Reference metric for RaBitQ; see `rabitq_l2_self_recall`.
-        let recall = candidate_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// C++: `HnswAlgTest.test_lvq_4` (`CompressToLVQ`, then save/load).
-    #[test]
-    fn plain_index_compresses_to_lvq() {
-        let data = data();
-        let mut index = build(Metric::L2, HnswEncoding::Plain, &data);
-        index.compress_to_lvq();
-        assert_eq!(index.encoding(), HnswEncoding::Lvq);
-        let recall = self_recall(&index, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-        let restored = chunk_roundtrip(&index, Metric::L2, HnswEncoding::Lvq);
-        let recall = self_recall(&restored, &data);
-        assert!(recall >= 0.95, "recall {recall}");
-    }
-
-    /// `TestParallel`: four readers query while a writer keeps inserting (the
-    /// reference's read path with a shared lock). Iteration count is the
-    /// reference's one pass over the data set per reader.
-    fn parallel_readers(metric: Metric, encoding: HnswEncoding) {
-        use std::sync::{Arc, RwLock};
-        let data = data();
-        let half = data.len() / 2;
-        let mut index =
-            HnswIndex::with_encoding(DIM, M, EF_CONSTRUCTION, EF_SEARCH, metric, encoding);
-        index.train_store(&data, None);
-        for v in &data[..half] {
-            index.add(v);
-        }
-        let index = Arc::new(RwLock::new(index));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let writer = {
-            let index = Arc::clone(&index);
-            let data = data.clone();
-            std::thread::spawn(move || {
-                for v in &data[half..] {
-                    index.write().unwrap().add(v);
-                }
-            })
-        };
-        let mut readers = Vec::new();
-        for _ in 0..4 {
-            let index = Arc::clone(&index);
-            let stop = Arc::clone(&stop);
-            let data = data.clone();
-            readers.push(std::thread::spawn(move || {
-                loop {
-                    for (i, q) in data.iter().enumerate() {
-                        let result = index.read().unwrap().search_with_ef(q, 1, EF_SEARCH);
-                        // The reference leaves recall unasserted here; the
-                        // point is that the graph stays readable throughout.
-                        assert!(result.len() <= 1, "query {i} returned {}", result.len());
-                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            return;
-                        }
-                    }
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                }
-            }));
-        }
-        writer.join().unwrap();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        for reader in readers {
-            reader.join().unwrap();
-        }
-        let index = index.read().unwrap();
-        assert_eq!(index.len(), data.len());
-        // The reference does not assert recall here (approximate stores may
-        // reorder the top-1 during concurrent inserts); any search must simply
-        // return a valid, bounded result.
-        assert!(index.search_with_ef(&data[0], 1, EF_SEARCH).len() <= 1);
-    }
-
-    /// C++: `HnswAlgTest.test_plain_3`.
-    #[test]
-    fn plain_parallel_insert_and_search() {
-        parallel_readers(Metric::L2, HnswEncoding::Plain);
-    }
-
-    /// `build_type=lsg` must produce the same graph as a plain build.
-    ///
-    /// The reference parses and persists the LSG parameters and even builds an
-    /// `HnswLSGBuilder` for them, but no production path trains it
-    /// (`InsertSampleVecs`/`InsertLSAvg`/`SetLSGParam` are called only from
-    /// `test_lsg_build_ut.cpp`), so `LSGDistWrapper::avg_` stays null and the
-    /// graph's distances are the raw ones. Applying the scaling instead made
-    /// recall@10 drop from 0.998 to 0.860 at 200k x 128 against the raw-L2
-    /// ground truth, because the wrapper returns the *raw* distance for a
-    /// query vector.
-    #[test]
-    fn lsg_config_leaves_the_graph_plain() {
-        let dims = 32;
-        let n = 300;
-        let data: Vec<Vec<f32>> = (0..n)
-            .map(|i| {
-                let mut state = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
-                (0..dims)
-                    .map(|_| {
-                        state = state
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        (state >> 40) as f32 / 1000.0
-                    })
-                    .collect()
-            })
-            .collect();
-        let build = |lsg: Option<crate::lsg::LsgConfig>| {
-            let mut index =
-                HnswIndex::with_encoding(dims, 8, 64, 32, Metric::L2, HnswEncoding::Plain);
-            index.train_store(&data, lsg);
-            for v in &data {
-                index.add(v);
-            }
-            index
-        };
-        let plain = build(None);
-        let lsg = build(Some(crate::lsg::LsgConfig {
-            sample_ratio: 0.25,
-            ls_k: 7,
-            alpha: 0.5,
-        }));
-        assert!(lsg.lsg().is_none(), "the scaling must not be trained");
-        for q in data.iter().take(32) {
-            assert_eq!(
-                plain.search_with_ef(q, 5, 32),
-                lsg.search_with_ef(q, 5, 32),
-                "the LSG build answered differently from the plain one"
-            );
-        }
-    }
-
-    /// C++: `HnswAlgTest.test_lvq_2`.
-    #[test]
-    fn lvq_parallel_insert_and_search() {
-        parallel_readers(Metric::L2, HnswEncoding::Lvq);
-    }
-
-    /// C++: `HnswAlgTest.test_rabitq_3`.
-    #[test]
-    fn rabitq_parallel_insert_and_search() {
-        parallel_readers(Metric::L2, HnswEncoding::Rabitq);
-    }
-
-    /// C++: `HnswAlgBitmaskTest.test1` (`test_hnsw_bitmask_ut.cpp`): the
-    /// filtered search drops `SetFalse` labels while still traversing them.
-    #[test]
-    fn filtered_search_honours_the_bitmask() {
-        use crate::plaid::Bitmask;
-
-        let base = [
-            [0.1f32, 0.2, 0.3, 0.4],
-            [0.2, 0.1, 0.3, 0.4],
-            [0.3, 0.2, 0.1, 0.4],
-            [0.4, 0.3, 0.2, 0.1],
-        ];
-        let query = [0.1f32, 0.2, 0.3, 0.4];
-        let mut index = HnswIndex::with_encoding(4, 16, 200, 8, Metric::L2, HnswEncoding::Lvq);
-        for v in &base {
-            index.add(v);
-        }
-        let ef = 8;
-        let unfiltered = index.search_filtered(&query, 4, ef, &|_| true);
-        let pairs: Vec<(usize, f32)> = unfiltered.iter().map(|(id, d)| (*id, *d)).collect();
-        assert_eq!(pairs[0].0, 0);
-        assert!((pairs[0].1 - 0.0).abs() < 1e-4);
-        assert_eq!(pairs[1].0, 1);
-        assert!((pairs[1].1 - 0.02).abs() < 1e-4);
-        assert_eq!(pairs[2].0, 2);
-        assert!((pairs[2].1 - 0.08).abs() < 1e-4);
-        assert_eq!(pairs[3].0, 3);
-        assert!((pairs[3].1 - 0.2).abs() < 1e-4);
-
-        let mut mask = Bitmask::new_all_true(base.len());
-        mask.set_false(1);
-        let allowed = |id: usize| mask.is_true(id as u32);
-        let got = index.search_filtered(&query, 3, ef, &allowed);
-        assert_eq!(
-            got.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![0, 2, 3]
-        );
-
-        mask.set_false(0);
-        let got = index.search_filtered(&query, 2, ef, &|id| mask.is_true(id as u32));
-        assert_eq!(
-            got.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![2, 3]
-        );
-
-        mask.set_false(2);
-        let got = index.search_filtered(&query, 1, ef, &|id| mask.is_true(id as u32));
-        assert_eq!(got[0].0, 3);
-        assert!((got[0].1 - 0.2).abs() < 1e-4);
-    }
-    /// C++: `HnswSparseTest.test1`
-    /// (`src/unit_test/storage/knnindex/knn_hnsw/test_hnsw_sparse_ut.cpp:126`).
-    ///
-    /// `KnnHnsw<SparseIPVecStoreType<float, i32>, u64>` over the reference's
-    /// generated sparse matrix: 1280 documents, 1600 dimensions, 1% density,
-    /// M=16, ef_construction=200, ef=50. The reference's ground-truth checks
-    /// are commented out upstream; this port asserts the surface it does keep
-    /// (build, `Check`, `Dump`, `Save`/`Load`) plus the real contract of every
-    /// search result: a valid label whose returned distance is exactly
-    /// `-IP(query, stored_doc)`.
-    #[test]
-    fn sparse_ip_hnsw_roundtrip() {
-        use std::collections::HashSet;
-        use tempfile::tempdir;
-
-        const MAX_DIM: u32 = 1600;
-        const M: usize = 16;
-        const EF_CONSTRUCTION: usize = 200;
-        const EF_SEARCH: usize = 50;
-        const CHUNK_SIZE: usize = 128;
-        const MAX_CHUNK_N: usize = 10;
-
-        struct SparseRng(u64);
-        impl SparseRng {
-            fn new(seed: u64) -> Self {
-                Self(seed | 1)
-            }
-            fn next(&mut self) -> u64 {
-                let mut x = self.0;
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                self.0 = x;
-                x
-            }
-            fn below(&mut self, n: u32) -> u32 {
-                (self.next() % n as u64) as u32
-            }
-            fn unit(&mut self) -> f32 {
-                (self.next() >> 40) as f32 / (1u64 << 24) as f32
-            }
-        }
-
-        fn generate_dataset(nrow: u32, ncol: u32, sparsity: f32) -> Vec<Vec<(u32, f32)>> {
-            let mut rng = SparseRng::new(0x5EED_5EED);
-            let nnz = (nrow as usize * ncol as usize) as f32 * sparsity;
-            let nnz = nnz as usize;
-            let mut indptr = vec![0usize; nrow as usize + 1];
-            loop {
-                indptr[0] = 0;
-                indptr[nrow as usize] = nnz;
-                for slot in indptr.iter_mut().take(nrow as usize).skip(1) {
-                    *slot = rng.below(nnz as u32 + 1) as usize;
-                }
-                indptr[..nrow as usize].sort_unstable();
-                if indptr
-                    .windows(2)
-                    .all(|pair| pair[1] - pair[0] <= ncol as usize)
-                {
-                    break;
-                }
-            }
-            let mut docs = Vec::with_capacity(nrow as usize);
-            for row in 0..nrow as usize {
-                let count = indptr[row + 1] - indptr[row];
-                let mut indices = HashSet::with_capacity(count);
-                while indices.len() < count {
-                    indices.insert(rng.below(ncol));
-                }
-                let mut indices: Vec<u32> = indices.into_iter().collect();
-                indices.sort_unstable();
-                docs.push(
-                    indices
-                        .into_iter()
-                        .map(|idx| (idx, rng.unit()))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            docs
-        }
-
-        fn exact_scores(query: &[(u32, f32)], docs: &[Vec<(u32, f32)>]) -> Vec<f32> {
-            docs.iter().map(|doc| sparse_ip(query, doc)).collect()
-        }
-
-        fn assert_results_are_exact(index: &HnswIndex, docs: &[Vec<(u32, f32)>]) -> f64 {
-            let mut queries = 0usize;
-            let mut top1 = 0usize;
-            for query in docs {
-                if query.is_empty() {
-                    continue;
-                }
-                let scores = exact_scores(query, docs);
-                let best = scores.iter().copied().fold(f32::MIN, f32::max);
-                if best == 0.0 {
-                    continue;
-                }
-                queries += 1;
-                let result = index.search_sparse(query, 1, EF_SEARCH);
-                assert_eq!(result.len(), 1, "one neighbour for a non-zero query");
-                let (label, distance) = result[0];
-                assert!(label < docs.len(), "label {label} outside the dataset");
-                let stored = index.sparse_vector(label).expect("sparse store");
-                assert_eq!(stored, docs[label].as_slice());
-                let ip = sparse_ip(query, stored);
-                assert!(
-                    (-distance - ip).abs() < 1e-4,
-                    "distance {distance} does not match -IP {ip}"
-                );
-                let exact_best = scores
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .map(|(id, _)| id)
-                    .unwrap();
-                if label == exact_best {
-                    top1 += 1;
-                }
-            }
-            assert!(queries > 0, "no non-zero queries in the generated set");
-            top1 as f64 / queries as f64
-        }
-
-        assert_eq!(CHUNK_SIZE * MAX_CHUNK_N, 1280);
-        let docs = generate_dataset((CHUNK_SIZE * MAX_CHUNK_N) as u32, MAX_DIM, 0.01);
-        assert_eq!(docs.len(), 1280);
-
-        let mut index = HnswIndex::sparse_ip(MAX_DIM as usize, M, EF_CONSTRUCTION, EF_SEARCH);
-        for doc in &docs {
-            index.add_sparse(doc);
-        }
-        assert_eq!(index.len(), docs.len());
-        index.check().unwrap();
-
-        // `Dump`: one line per node.
-        let dir = tempdir().unwrap();
-        let dump_path = dir.path().join("dump.txt");
-        {
-            let mut file = std::fs::File::create(&dump_path).unwrap();
-            index.dump(&mut file).unwrap();
-        }
-        let dump = std::fs::read_to_string(&dump_path).unwrap();
-        assert_eq!(dump.lines().count(), docs.len());
-
-        let recall = assert_results_are_exact(&index, &docs);
-        assert!(
-            recall >= 0.9,
-            "top-1 recall against brute-force IP too low: {recall}"
-        );
-
-        let save_path = dir.path().join("test_hnsw_sparse.bin");
-        index.save_sparse(&save_path).unwrap();
-        let loaded = HnswIndex::load_sparse(&save_path).unwrap();
-        assert_eq!(loaded.len(), docs.len());
-        assert_eq!(loaded.dims(), MAX_DIM as usize);
-        assert_eq!(loaded.m(), M);
-        loaded.check().unwrap();
-        let restored_recall = assert_results_are_exact(&loaded, &docs);
-        assert!(
-            restored_recall >= 0.9,
-            "top-1 recall after load too low: {restored_recall}"
-        );
-    }
-
-    /// C++: `HnswHandlerTest.DISABLED_SLOW_test_load` — build, save to the chunk
-    /// layout, load and search. Run it with `--ignored`.
-    #[test]
-    #[ignore = "slow: C++ HnswHandlerTest.DISABLED_SLOW_test_load"]
-    fn hnsw_save_load_search() {
-        let data = data();
-        let index = build(Metric::L2, HnswEncoding::Plain, &data);
-        let restored = chunk_roundtrip(&index, Metric::L2, HnswEncoding::Plain);
-        assert!(candidate_recall(&restored, &data) >= 0.95);
-    }
-
-    /// C++: `HnswHandlerTest.DISABLED_RANDOME_test_parallel` — readers query
-    /// while a writer inserts. Run it with `--ignored`.
-    #[test]
-    #[ignore = "slow: C++ HnswHandlerTest.DISABLED_RANDOME_test_parallel"]
-    fn hnsw_concurrent_read_write() {
-        parallel_readers(Metric::L2, HnswEncoding::Plain);
-    }
-}
+#[path = "vector_reference_suite_ut.rs"]
+mod reference_suite;

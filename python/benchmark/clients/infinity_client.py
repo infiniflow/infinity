@@ -7,10 +7,10 @@ import h5py
 import infinity
 from infinity import NetworkAddress, index
 from infinity.common import SparseVector
-from infinity.infinity_http import infinity_http
 from infinity.remote_thrift.query_builder import InfinityThriftQueryBuilder
 
 from .base_client import BaseClient
+from .infinity_http import infinity_http
 
 
 class InfinityClient(BaseClient):

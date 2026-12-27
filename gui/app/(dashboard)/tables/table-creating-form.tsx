@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 
+import { CreateOptionField, TextFormField } from '@/components/form-fields';
 import { toast } from '@/components/hooks/use-toast';
 import {
   Form,
@@ -14,14 +15,6 @@ import {
   FormLabel,
   FormMessage
 } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue
-} from '@/components/ui/select';
 import { CreateOption } from '@/lib/constant/common';
 import { createTable } from '../actions';
 
@@ -114,38 +107,24 @@ export function TableCreatingForm({ databaseName, hide }: IProps) {
         className="w-2/3 space-y-6"
         id="table-creating"
       >
-        <FormField
+        <TextFormField
           control={form.control}
           name="database_name"
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>Name</FormLabel>
-              <FormControl>
-                <Input placeholder="name" {...field} />
-              </FormControl>
-              <FormMessage />
-            </FormItem>
-          )}
+          label="Name"
+          placeholder="name"
         />
-        <FormField
+        <TextFormField
           control={form.control}
           name="table_name"
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>Table name</FormLabel>
-              <FormControl>
-                <Input placeholder="table name" {...field} />
-              </FormControl>
-              <FormMessage />
-            </FormItem>
-          )}
+          label="Table name"
+          placeholder="table name"
         />
         <FormField
           control={form.control}
           name="fields"
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Fields (one "name type" per line)</FormLabel>
+              <FormLabel>{'Fields (one "name type" per line)'}</FormLabel>
               <FormControl>
                 <textarea
                   className="flex min-h-[80px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
@@ -157,29 +136,7 @@ export function TableCreatingForm({ databaseName, hide }: IProps) {
             </FormItem>
           )}
         />
-        <FormField
-          control={form.control}
-          name="create_option"
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>Create option</FormLabel>
-              <Select onValueChange={field.onChange} defaultValue={field.value}>
-                <FormControl>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select a conflict type" />
-                  </SelectTrigger>
-                </FormControl>
-                <SelectContent>
-                  <SelectItem value="error">error</SelectItem>
-                  <SelectItem value="ignore_if_exists">
-                    ignore_if_exists
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
+        <CreateOptionField control={form.control} />
       </form>
     </Form>
   );

@@ -14,6 +14,25 @@
 
 //! The write-ahead log (reference: src/storage/wal/).
 
+macro_rules! repr_enum_from {
+    ($name:ident, $vty:ty, $label:literal, $($code:literal => $variant:ident),+ $(,)?) => {
+        fn $name(v: $vty) -> Result<Self> {
+            Ok(match v {
+                $($code => Self::$variant,)+
+                _ => return Err(Error::Storage(format!("bad {} {}", $label, v))),
+            })
+        }
+    };
+}
+
+macro_rules! discriminant_ctor {
+    () => {
+        pub fn from_discriminant(v: i8) -> Self {
+            Self::from_i8(v).unwrap_or(Self::Invalid)
+        }
+    };
+}
+
 pub mod block;
 pub mod bottom_executor;
 pub mod ddl_def;

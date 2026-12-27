@@ -23,7 +23,7 @@
 //! reports session id `0`.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use parser::Statement;
 
@@ -255,42 +255,7 @@ pub fn elapsed_to_string(elapsed: Duration) -> String {
 
 /// Renders `ts` as C++'s `BaseProfiler::BeginTime` (`HH:MM:SS:mmm:uuu:nnn`).
 fn local_time(ts: SystemTime, with_date: bool) -> String {
-    let dur = ts.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-    let secs = dur.as_secs() as i64;
-    let nanos = dur.subsec_nanos();
-    let (year, month, day, hour, minute, second) = civil(secs);
-    if with_date {
-        format!(
-            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:03}.{:03}",
-            nanos / 1_000_000,
-            (nanos / 1_000) % 1_000
-        )
-    } else {
-        format!(
-            "{hour:02}:{minute:02}:{second:02}:{:03}:{:03}:{:03}",
-            nanos / 1_000_000,
-            (nanos / 1_000) % 1_000,
-            nanos % 1_000
-        )
-    }
-}
-
-/// Days-since-epoch to a civil UTC date (Howard Hinnant's algorithm), the same
-/// conversion `profiler.rs` uses.
-fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400) as u32;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d, rem / 3_600, (rem % 3_600) / 60, rem % 60)
+    common::datetime::format_system_time(ts, with_date)
 }
 
 /// The statement kind `SHOW QUERIES` reports, as `StatementType2Str`
@@ -335,60 +300,5 @@ pub fn statement_kind(stmt: &Statement) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registry_hands_out_increasing_ids_and_tracks_running_queries() {
-        let mut registry = QueryRegistry::new(2);
-        let id = registry.next_id();
-        assert_eq!(id, 1);
-        registry.add_running(RunningQuery {
-            query_id: id,
-            query_kind: "SELECT".to_string(),
-            query_text: "select 1".to_string(),
-            started: Instant::now(),
-            started_wall: SystemTime::now(),
-        });
-        let running = registry.running();
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0].session_id, SESSION_ID);
-        assert_eq!(running[0].query_kind, "SELECT");
-        assert_eq!(registry.next_id(), 2);
-        registry.remove_running(id);
-        assert!(registry.running().is_empty());
-    }
-
-    #[test]
-    fn profile_history_keeps_the_newest_capacity_entries() {
-        let mut registry = QueryRegistry::new(2);
-        for id in 1..=3 {
-            registry.push_finished(ProfileRow {
-                query_id: id,
-                query_kind: "SELECT".to_string(),
-                query_text: format!("select {id}"),
-                duration_ns: 1_000,
-            });
-        }
-        let profiles = registry.profiles();
-        assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0].query_id, 3);
-        registry.resize(1);
-        assert_eq!(registry.capacity(), 1);
-        assert_eq!(registry.profiles().len(), 1);
-        // A finished query is still addressable by id.
-        assert_eq!(
-            registry.query(3).map(|q| q.query_kind),
-            Some("SELECT".into())
-        );
-        assert!(registry.query(1).is_none());
-    }
-
-    #[test]
-    fn elapsed_string_matches_the_reference_units() {
-        assert_eq!(elapsed_to_string(Duration::from_nanos(500)), "500ns");
-        assert_eq!(elapsed_to_string(Duration::from_micros(3)), "3us");
-        assert_eq!(elapsed_to_string(Duration::from_millis(3)), "3ms");
-        assert_eq!(elapsed_to_string(Duration::from_secs(2)), "2s");
-    }
-}
+#[path = "diagnostics_tests_ut.rs"]
+mod tests;

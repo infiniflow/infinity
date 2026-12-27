@@ -110,15 +110,17 @@ pub enum ExprAst {
     Or(Box<ExprAst>, Box<ExprAst>),
 }
 
+macro_rules! contains_subquery_method {
+    () => {
+        pub fn contains_subquery(&self) -> bool {
+            self.contains_function(&is_subquery_function)
+        }
+    };
+}
+
 impl ExprAst {
-    /// True when this expression still carries an unresolved nested query: the
-    /// parser represents `EXISTS (SELECT …)` and a scalar subquery as the
-    /// `EXISTS`/`SUBQUERY` pseudo-functions whose argument is the nested SQL
-    /// text. A planner must not treat those as ordinary functions, because an
-    /// unknown function evaluates to `NULL` (i.e. silently false).
-    pub fn contains_subquery(&self) -> bool {
-        self.contains_function(&is_subquery_function)
-    }
+    // Unresolved nested-query check.
+    contains_subquery_method!();
 
     pub fn contains_function(&self, matches: &impl Fn(&str, &[ExprAst]) -> bool) -> bool {
         match self {
@@ -167,10 +169,8 @@ pub enum Predicate {
 }
 
 impl Predicate {
-    /// True when any leaf expression still carries an unresolved nested query.
-    pub fn contains_subquery(&self) -> bool {
-        self.contains_function(&is_subquery_function)
-    }
+    // Unresolved nested-query check.
+    contains_subquery_method!();
 
     pub fn contains_function(&self, matches: &impl Fn(&str, &[ExprAst]) -> bool) -> bool {
         match self {
@@ -222,6 +222,19 @@ impl CmpOp {
             CmpOp::Le => "<=",
             CmpOp::Gt => ">",
             CmpOp::Ge => ">=",
+        }
+    }
+
+    /// Whether an [`std::cmp::Ordering`] satisfies `self` (the `Cmp` truth table).
+    pub fn matches(self, ord: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering;
+        match self {
+            CmpOp::Eq => ord == Ordering::Equal,
+            CmpOp::Ne => ord != Ordering::Equal,
+            CmpOp::Lt => ord == Ordering::Less,
+            CmpOp::Le => ord != Ordering::Greater,
+            CmpOp::Gt => ord == Ordering::Greater,
+            CmpOp::Ge => ord != Ordering::Less,
         }
     }
 }
@@ -378,11 +391,8 @@ pub enum SelectItem {
 }
 
 impl SelectItem {
-    /// True when the projected expression still carries an unresolved nested
-    /// query (see [`ExprAst::contains_subquery`]).
-    pub fn contains_subquery(&self) -> bool {
-        self.contains_function(&is_subquery_function)
-    }
+    // Unresolved nested-query check.
+    contains_subquery_method!();
 
     pub fn contains_function(&self, matches: &impl Fn(&str, &[ExprAst]) -> bool) -> bool {
         match self {

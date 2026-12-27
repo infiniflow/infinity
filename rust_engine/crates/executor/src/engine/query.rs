@@ -15,6 +15,430 @@
 use super::*;
 use crate::engine::pg_compat::materialization;
 
+enum SelectColumnOut {
+    Column { pos: usize, label: String },
+    Expr { expr: Expr, label: String },
+}
+
+const COLUMNAR_TYPES: &[&str] = &[
+    "BOOL",
+    "BOOLEAN",
+    "TINYINT",
+    "SMALLINT",
+    "INT",
+    "INTEGER",
+    "BIGINT",
+    "UINT8",
+    "UINT16",
+    "UINT32",
+    "UINT64",
+    "FLOAT",
+    "FLOAT32",
+    "DOUBLE",
+    "FLOAT64",
+    "FLOAT16",
+    "BFLOAT16",
+    "VARCHAR",
+    "CHAR",
+    "TEXT",
+    "STRING",
+    "JSON",
+    "DATE",
+    "TIME",
+    "DATETIME",
+    "TIMESTAMP",
+];
+
+struct SelectColumnsPlan {
+    table: String,
+    schema_len: usize,
+    projection: Vec<SelectColumnOut>,
+    predicate: Option<Expr>,
+    keys: Vec<(Expr, bool)>,
+    needed: Vec<usize>,
+    indexed_rows: Option<Vec<u64>>,
+    scan_bounds: Option<crate::blocks::ColumnBounds>,
+    page_end: Option<usize>,
+    filter_columns: Vec<usize>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
+enum DropIndexTarget {
+    Table(String),
+    NotExisted,
+}
+
+struct InPlaceUpdate {
+    cells: Vec<(u64, u64, Value)>,
+    column_ids: Vec<u64>,
+    changed_names: Vec<String>,
+    patch_block: Vec<storage::wal::block::BlockColumn>,
+}
+
+struct PreparedUpdate {
+    table: String,
+    schema: Vec<String>,
+    types: Vec<String>,
+    canonical_wal: bool,
+    asg: Vec<(usize, Expr)>,
+    to_del: Vec<usize>,
+    matched: Vec<(usize, Vec<Value>)>,
+    located: bool,
+    txn: Txn,
+}
+
+struct CreateIndexEffect {
+    table: String,
+    column: String,
+    name: String,
+    index_type: String,
+    effective_type: String,
+    opts: Vec<(String, String)>,
+    functional: Option<(String, String)>,
+    returns: Option<String>,
+}
+
+fn select_has_subquery(stmt: &Statement) -> bool {
+    let Statement::Select {
+        items,
+        where_pred,
+        group_by,
+        having,
+        order_by,
+        search,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    items.iter().any(SelectItem::contains_subquery)
+        || where_pred
+            .as_ref()
+            .is_some_and(Predicate::contains_subquery)
+        || group_by.iter().any(ExprAst::contains_subquery)
+        || having.as_ref().is_some_and(|h| h.contains_subquery())
+        || order_by
+            .iter()
+            .any(|k| k.expr.as_ref().is_some_and(ExprAst::contains_subquery))
+        || search.as_ref().is_some_and(|s| search_has_subquery(s))
+}
+
+fn qualified_table_name(db: &str, table: &str) -> String {
+    // Identifiers are case-insensitive: the catalog keeps lower-case names,
+    // so every table reference is normalised before it reaches it.
+    let t = table.to_ascii_lowercase();
+    if t.is_empty() || t.contains('.') {
+        t
+    } else {
+        format!("{db}.{t}")
+    }
+}
+
+fn validate_create_table_columns(columns: &[ColumnDef]) -> Result<()> {
+    for c in columns {
+        let _ = multivector_storage_codec(&c.type_text)?;
+    }
+    for c in columns {
+        validate_sparse_column_type(c)?;
+    }
+    for c in columns {
+        Engine::validate_declared_dimension(&c.name, &c.type_text)?;
+    }
+    Ok(())
+}
+
+fn validate_sparse_column_type(c: &ColumnDef) -> Result<()> {
+    let up = c.type_text.to_ascii_uppercase();
+    if !up.starts_with("SPARSE(") {
+        return Ok(());
+    }
+    let inner = c.type_text[c.type_text.find('(').unwrap() + 1..].trim_end_matches(')');
+    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    // Two spellings reach us: `SPARSE(elem, dim)` (the
+    // reference DDL) and `Sparse(elem, index_type, dim)` (the
+    // REST physical type). The three-part form's index type
+    // must be an integer width.
+    let (idx_ty, dim_part) = if parts.len() >= 3 {
+        (Some(parts[1]), parts[2])
+    } else {
+        (None, parts[1])
+    };
+    if let Some(idx_ty) = idx_ty {
+        validate_sparse_index_type(idx_ty, &c.name)?;
+    }
+    if parts.len() >= 2 {
+        validate_sparse_dimension(dim_part, parts.len(), &c.name)?;
+    }
+    Ok(())
+}
+
+fn validate_sparse_index_type(idx_ty: &str, name: &str) -> Result<()> {
+    let t = idx_ty.to_ascii_lowercase();
+    let int_like = [
+        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "tinyint",
+        "smallint", "int", "bigint",
+    ]
+    .contains(&t.as_str());
+    if !int_like {
+        return Err(Error::Invalid(format!(
+            "invalid sparse index type '{idx_ty}' for column '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sparse_dimension(dim_part: &str, parts_len: usize, name: &str) -> Result<()> {
+    let dim: i64 = dim_part.parse().unwrap_or(0);
+    // The reference rejects a zero bound at DDL time, but
+    // the SDK's `sparse,0,…` column type (physical type
+    // dimension 0) is accepted.
+    let allow_zero = ALLOW_ZERO_SPARSE
+        .try_with(|allowed| *allowed)
+        .unwrap_or(false)
+        // the REST physical-type spelling declares an
+        // unknown bound as 0
+        || parts_len >= 3;
+    if dim < 0 || (dim == 0 && !allow_zero) {
+        return Err(Error::Invalid(format!(
+            "invalid sparse dimension {dim} for column '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn create_table_bloom_cmd(
+    batch: &[(Vec<u8>, Option<Vec<u8>>)],
+    cmd_name: &str,
+    bloom: &[bool],
+) -> Option<storage::WalCmd> {
+    let (db, bare) = split_table_name(cmd_name);
+    let cmd = crate::wal_bridge::create_table_command_from_batch(batch, &db, &bare)?;
+    match cmd {
+        storage::WalCmd::CreateTable {
+            db_name,
+            db_id,
+            table_id,
+            mut table_def,
+        } => {
+            for (i, column) in table_def.columns.iter_mut().enumerate() {
+                column.build_bloom_filter = bloom.get(i).copied().unwrap_or(false);
+            }
+            Some(storage::WalCmd::CreateTable {
+                db_name,
+                db_id,
+                table_id,
+                table_def,
+            })
+        }
+        other => Some(other),
+    }
+}
+
+fn parse_single_select(sql: &str, message: &str) -> Result<Option<Statement>> {
+    let Some(stmt) = parse(sql)?.into_iter().next() else {
+        return Ok(None);
+    };
+    if !matches!(stmt, Statement::Select { .. }) {
+        return Err(Error::Invalid(message.into()));
+    }
+    Ok(Some(stmt))
+}
+
+struct ColumnSpecArrays {
+    names: Vec<String>,
+    defaults: Vec<Option<String>>,
+    not_nulls: Vec<bool>,
+    types: Vec<String>,
+    comments: Vec<Option<String>>,
+}
+
+fn column_spec_arrays(
+    columns: &[ColumnDef],
+    default_text: impl Fn(&ColumnDef, &Literal) -> String,
+) -> ColumnSpecArrays {
+    ColumnSpecArrays {
+        names: columns.iter().map(|c| c.name.clone()).collect(),
+        defaults: columns
+            .iter()
+            .map(|c| c.default.as_ref().map(|l| default_text(c, l)))
+            .collect(),
+        not_nulls: columns.iter().map(|c| c.not_null).collect(),
+        types: columns.iter().map(|c| c.type_text.clone()).collect(),
+        comments: columns.iter().map(|c| c.comment.clone()).collect(),
+    }
+}
+
+fn row_matches(row: &[Value], pred: &Option<Expr>) -> bool {
+    match pred {
+        Some(e) => e.eval_predicate(row),
+        None => true,
+    }
+}
+
+fn matching_delete_seqs(rows: Vec<(usize, Vec<Value>)>, pred: &Option<Expr>) -> Vec<usize> {
+    let mut to_del = Vec::new();
+    for (seq, row) in rows {
+        if row_matches(&row, pred) {
+            to_del.push(seq);
+        }
+    }
+    to_del
+}
+
+fn validate_added_columns(existing: &[String], columns: &[ColumnDef]) -> Result<()> {
+    let mut seen: Vec<String> = existing.to_vec();
+    for c in columns {
+        if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
+            return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
+        }
+        Engine::validate_declared_dimension(&c.name, &c.type_text)?;
+        let _ = multivector_storage_codec(&c.type_text)?;
+        seen.push(c.name.clone());
+    }
+    // `ADD COLUMN … NOT NULL` requires a default for existing rows.
+    for c in columns {
+        if c.not_null && c.default.is_none() {
+            return Err(Error::Invalid(format!(
+                "column '{}' is NOT NULL but has no default",
+                c.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn added_column_cells(defaults: &[Option<String>]) -> Vec<Value> {
+    (0..defaults.len())
+        .map(|k| match defaults.get(k) {
+            Some(Some(d)) => Value::from_literal(&default_literal(d)),
+            _ => Value::Null,
+        })
+        .collect()
+}
+
+fn indexed_scan_positions(
+    plan: &LogicalPlan,
+    source_columns: Option<&[String]>,
+    has_candidate: bool,
+) -> Option<Vec<usize>> {
+    if !has_candidate {
+        return None;
+    }
+    scan_index_positions(plan, source_columns)
+}
+
+fn scan_index_positions(
+    plan: &LogicalPlan,
+    source_columns: Option<&[String]>,
+) -> Option<Vec<usize>> {
+    let full = source_columns?;
+    plan_scan_of(plan).map(|(_, columns)| {
+        columns
+            .iter()
+            .map(|column| {
+                full.iter()
+                    .position(|name| name == column)
+                    .unwrap_or(usize::MAX)
+            })
+            .collect()
+    })
+}
+
+fn plan_fulltext_index_columns(
+    plan: &LogicalPlan,
+    candidate: Option<&planner::index_scan::IndexScanCandidate>,
+) -> Vec<(usize, String, Option<String>)> {
+    candidate
+        .map(|candidate| {
+            let scan_columns = plan_scan_of(plan)
+                .map(|(_, columns)| columns)
+                .unwrap_or_default();
+            candidate
+                .evaluator
+                .fulltext_selections()
+                .into_iter()
+                .filter_map(|(i, index)| scan_columns.get(i).cloned().map(|name| (i, name, index)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn optimize_search_plan(
+    plan: LogicalPlan,
+    catalog: Option<planner::index_scan::IndexCatalog>,
+    rough_filter_done: bool,
+    has_search: bool,
+) -> Result<LogicalPlan> {
+    let optimizer = match (catalog, rough_filter_done) {
+        (_, true) => planner::optimize::Optimizer::after_rough_filter(),
+        (Some(catalog), false) => planner::optimize::Optimizer::with_catalog(catalog, None),
+        (None, false) => planner::optimize::Optimizer::with_default_rules(),
+    };
+    let plan = optimizer.optimize(plan)?;
+    // SEARCH already applied its WHERE predicate through the exact
+    // index-aware row mask. Leaving the planner's Filter in place
+    // re-evaluates full-text leaves with the raw tokenizer fallback.
+    if has_search {
+        Ok(strip_search_where_filter(plan))
+    } else {
+        Ok(plan)
+    }
+}
+
+fn direct_projection_allowed(
+    bounded: bool,
+    cacheable: bool,
+    has_candidate: bool,
+    unmatchable: bool,
+    fulltext_substring: bool,
+) -> bool {
+    !bounded && !cacheable && !has_candidate && !unmatchable && !fulltext_substring
+}
+
+fn reserve_bounded_rows(rows: &[Vec<Value>], bounded: bool) -> Result<()> {
+    if bounded {
+        for row in rows {
+            crate::engine::pg_compat::materialization::reserve_row(row)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_scan_spec(
+    plan: &LogicalPlan,
+    table: String,
+    columns: Vec<String>,
+    source_columns: Option<Vec<String>>,
+    override_rows: Option<Vec<Vec<Value>>>,
+    candidate: Option<planner::index_scan::IndexScanCandidate>,
+    index_positions: Option<Vec<usize>>,
+    fulltext_index_columns: Vec<(usize, String, Option<String>)>,
+    fulltext_substring: bool,
+) -> crate::operator::scan::SourceSpec {
+    // The block prefilter answers the predicate's range/equality
+    // comparisons: they are what a min/max record can refute.
+    let prune = scan_predicate_of(plan)
+        .map(|pred| prune_conditions(&pred, &columns))
+        .unwrap_or_default();
+    // The index filter names `columns[i]` for the evaluator's
+    // `column_id`, exactly the layout `index_positions` maps.
+    let index_columns = Some(columns.clone());
+    crate::operator::scan::SourceSpec::Table(Box::new(crate::operator::scan::TableScan {
+        table,
+        columns,
+        source_columns,
+        override_rows,
+        candidate,
+        index_positions,
+        index_columns,
+        fulltext_index_columns,
+        fulltext_substring,
+        prune,
+    }))
+}
+
 impl Engine {
     /// Runs a derived-table subquery (`FROM (SELECT …)`), returning its columns
     /// and rows so the outer query can scan them.
@@ -39,14 +463,9 @@ impl Engine {
     /// * the result cache and the conflict retry loop - skipped: a read cannot
     ///   conflict, and a cache miss runs the same `run_select`.
     pub(crate) async fn derived_table(&self, sql: &str) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-        let Some(stmt) = parse(sql)?.into_iter().next() else {
+        let Some(stmt) = parse_single_select(sql, "a derived table must be a SELECT")? else {
             return Ok((Vec::new(), Vec::new()));
         };
-        // The caller's prefix check already restricts this to SELECT; keep the
-        // guard so a future caller cannot hand a DML statement to a read path.
-        if !matches!(stmt, Statement::Select { .. }) {
-            return Err(Error::Invalid("a derived table must be a SELECT".into()));
-        }
         let qualified = self.qualify_tables(&stmt);
         // A derived table is an inner query: `total_hits_count` belongs to the
         // outermost SELECT, so its LIMIT keeps its early stop.
@@ -66,12 +485,9 @@ impl Engine {
         ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
         outer: &[String],
     ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-        let Some(stmt) = parse(sql)?.into_iter().next() else {
+        let Some(stmt) = parse_single_select(sql, "subquery must be a SELECT")? else {
             return Ok((Vec::new(), Vec::new()));
         };
-        if !matches!(stmt, Statement::Select { .. }) {
-            return Err(Error::Invalid("subquery must be a SELECT".into()));
-        }
         // A correlated subquery is executed by the dependent join
         // (`dependent.rs`), which substitutes the outer values and caches the
         // inner rows per key. Reaching this point with an outer reference left
@@ -218,52 +634,103 @@ impl Engine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ExprAst>> + Send + 'a>> {
         // Boxing the recursion: the rewrite walks an expression tree, so the
         // future's type would otherwise contain itself.
-        Box::pin(async move {
-            Ok(match e {
-                ExprAst::Func { name, args } if name.eq_ignore_ascii_case("SUBQUERY") => {
-                    let sql = subquery_sql_arg(args)?;
-                    ExprAst::Literal(value_to_literal(
-                        self.scalar_subquery_value(sql, ctes, outer).await?,
-                    ))
-                }
-                ExprAst::Func { name, args } if name.eq_ignore_ascii_case("EXISTS") => {
-                    let sql = exists_subquery_sql(args)?;
-                    boolean_expr(self.subquery_exists(sql, ctes, outer).await?)
-                }
-                ExprAst::Func { name, args } => {
-                    let mut resolved = Vec::with_capacity(args.len());
-                    for a in args {
-                        resolved.push(self.resolve_subquery_expr(a, ctes, outer).await?);
-                    }
-                    ExprAst::Func {
-                        name: name.clone(),
-                        args: resolved,
-                    }
-                }
-                ExprAst::Binary(a, op, b) => ExprAst::Binary(
-                    Box::new(self.resolve_subquery_expr(a, ctes, outer).await?),
-                    *op,
-                    Box::new(self.resolve_subquery_expr(b, ctes, outer).await?),
-                ),
-                ExprAst::Cmp(a, op, b) => ExprAst::Cmp(
-                    Box::new(self.resolve_subquery_expr(a, ctes, outer).await?),
-                    *op,
-                    Box::new(self.resolve_subquery_expr(b, ctes, outer).await?),
-                ),
-                ExprAst::Not(a) => {
-                    ExprAst::Not(Box::new(self.resolve_subquery_expr(a, ctes, outer).await?))
-                }
-                ExprAst::And(a, b) => ExprAst::And(
-                    Box::new(self.resolve_subquery_expr(a, ctes, outer).await?),
-                    Box::new(self.resolve_subquery_expr(b, ctes, outer).await?),
-                ),
-                ExprAst::Or(a, b) => ExprAst::Or(
-                    Box::new(self.resolve_subquery_expr(a, ctes, outer).await?),
-                    Box::new(self.resolve_subquery_expr(b, ctes, outer).await?),
-                ),
-                other => other.clone(),
-            })
+        Box::pin(async move { self.resolve_subquery_expr_inner(e, ctes, outer).await })
+    }
+
+    async fn resolve_subquery_expr_inner<'a>(
+        &'a self,
+        e: &'a ExprAst,
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<ExprAst> {
+        if let ExprAst::Func { name, args } = e {
+            return self.resolve_subquery_func(name, args, ctes, outer).await;
+        }
+        if let Some(result) = self.resolve_subquery_pair_op(e, ctes, outer).await? {
+            return Ok(result);
+        }
+        match e {
+            ExprAst::Not(a) => Ok(ExprAst::Not(Box::new(
+                self.resolve_subquery_expr(a, ctes, outer).await?,
+            ))),
+            other => Ok(other.clone()),
+        }
+    }
+
+    async fn resolve_subquery_func<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a [ExprAst],
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<ExprAst> {
+        if name.eq_ignore_ascii_case("SUBQUERY") {
+            let sql = subquery_sql_arg(args)?;
+            return Ok(ExprAst::Literal(value_to_literal(
+                self.scalar_subquery_value(sql, ctes, outer).await?,
+            )));
+        }
+        if name.eq_ignore_ascii_case("EXISTS") {
+            let sql = exists_subquery_sql(args)?;
+            return Ok(boolean_expr(self.subquery_exists(sql, ctes, outer).await?));
+        }
+        let resolved = self.resolve_subquery_expr_list(args, ctes, outer).await?;
+        Ok(ExprAst::Func {
+            name: name.to_string(),
+            args: resolved,
         })
+    }
+
+    async fn resolve_subquery_pair_op<'a>(
+        &'a self,
+        e: &'a ExprAst,
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<Option<ExprAst>> {
+        Ok(match e {
+            ExprAst::Binary(a, op, b) => {
+                let (ra, rb) = self.resolve_subquery_pair(a, b, ctes, outer).await?;
+                Some(ExprAst::Binary(Box::new(ra), *op, Box::new(rb)))
+            }
+            ExprAst::Cmp(a, op, b) => {
+                let (ra, rb) = self.resolve_subquery_pair(a, b, ctes, outer).await?;
+                Some(ExprAst::Cmp(Box::new(ra), *op, Box::new(rb)))
+            }
+            ExprAst::And(a, b) => {
+                let (ra, rb) = self.resolve_subquery_pair(a, b, ctes, outer).await?;
+                Some(ExprAst::And(Box::new(ra), Box::new(rb)))
+            }
+            ExprAst::Or(a, b) => {
+                let (ra, rb) = self.resolve_subquery_pair(a, b, ctes, outer).await?;
+                Some(ExprAst::Or(Box::new(ra), Box::new(rb)))
+            }
+            _ => None,
+        })
+    }
+
+    async fn resolve_subquery_pair<'a>(
+        &'a self,
+        a: &'a ExprAst,
+        b: &'a ExprAst,
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<(ExprAst, ExprAst)> {
+        let ra = self.resolve_subquery_expr(a, ctes, outer).await?;
+        let rb = self.resolve_subquery_expr(b, ctes, outer).await?;
+        Ok((ra, rb))
+    }
+
+    async fn resolve_subquery_expr_list<'a>(
+        &'a self,
+        exprs: &'a [ExprAst],
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<Vec<ExprAst>> {
+        let mut resolved = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            resolved.push(self.resolve_subquery_expr(expr, ctes, outer).await?);
+        }
+        Ok(resolved)
     }
 
     pub(crate) fn resolve_subquery_pred<'a>(
@@ -272,61 +739,73 @@ impl Engine {
         ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
         outer: &'a [String],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Predicate>> + Send + 'a>> {
-        Box::pin(async move {
-            Ok(match p {
-                // The parser wraps `EXISTS` as `IsTrue(EXISTS(SUBQUERY))`.
-                // Rewrite the whole predicate (not the inner expression) so the
-                // result is a comparison, which `validate_where_predicate`
-                // accepts.
-                Predicate::IsTrue(ExprAst::Func { name, args })
-                    if name.eq_ignore_ascii_case("EXISTS") =>
-                {
-                    let sql = exists_subquery_sql(args)?;
-                    Predicate::Cmp(
-                        ExprAst::Literal(Literal::Int(1)),
-                        CmpOp::Eq,
-                        ExprAst::Literal(Literal::Int(i64::from(
-                            self.subquery_exists(sql, ctes, outer).await?,
-                        ))),
-                    )
-                }
-                Predicate::Cmp(a, op, b) => Predicate::Cmp(
-                    self.resolve_subquery_expr(a, ctes, outer).await?,
-                    *op,
-                    self.resolve_subquery_expr(b, ctes, outer).await?,
-                ),
-                Predicate::IsTrue(e) => {
-                    Predicate::IsTrue(self.resolve_subquery_expr(e, ctes, outer).await?)
-                }
-                Predicate::IsNull(e, neg) => {
-                    Predicate::IsNull(self.resolve_subquery_expr(e, ctes, outer).await?, *neg)
-                }
-                Predicate::Like(a, pat, esc, neg) => Predicate::Like(
-                    self.resolve_subquery_expr(a, ctes, outer).await?,
-                    self.resolve_subquery_expr(pat, ctes, outer).await?,
-                    *esc,
-                    *neg,
-                ),
-                Predicate::In(a, vals, neg) => {
-                    let mut resolved = Vec::with_capacity(vals.len());
-                    for v in vals {
-                        resolved.push(self.resolve_subquery_expr(v, ctes, outer).await?);
-                    }
-                    Predicate::In(
-                        self.resolve_subquery_expr(a, ctes, outer).await?,
-                        resolved,
-                        *neg,
-                    )
-                }
-                Predicate::Bool(a, op, b) => Predicate::Bool(
-                    Box::new(self.resolve_subquery_pred(a, ctes, outer).await?),
-                    *op,
-                    Box::new(self.resolve_subquery_pred(b, ctes, outer).await?),
-                ),
-                Predicate::Not(a) => {
-                    Predicate::Not(Box::new(self.resolve_subquery_pred(a, ctes, outer).await?))
-                }
-            })
+        Box::pin(async move { self.resolve_subquery_pred_inner(p, ctes, outer).await })
+    }
+
+    async fn resolve_subquery_pred_inner<'a>(
+        &'a self,
+        p: &'a Predicate,
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<Predicate> {
+        // The parser wraps `EXISTS` as `IsTrue(EXISTS(SUBQUERY))`.
+        // Rewrite the whole predicate (not the inner expression) so the
+        // result is a comparison, which `validate_where_predicate`
+        // accepts.
+        if let Predicate::IsTrue(ExprAst::Func { name, args }) = p {
+            if name.eq_ignore_ascii_case("EXISTS") {
+                let sql = exists_subquery_sql(args)?;
+                return Ok(Predicate::Cmp(
+                    ExprAst::Literal(Literal::Int(1)),
+                    CmpOp::Eq,
+                    ExprAst::Literal(Literal::Int(i64::from(
+                        self.subquery_exists(sql, ctes, outer).await?,
+                    ))),
+                ));
+            }
+        }
+        match p {
+            Predicate::Bool(a, op, b) => {
+                let ra = self.resolve_subquery_pred(a, ctes, outer).await?;
+                let rb = self.resolve_subquery_pred(b, ctes, outer).await?;
+                Ok(Predicate::Bool(Box::new(ra), *op, Box::new(rb)))
+            }
+            Predicate::Not(a) => Ok(Predicate::Not(Box::new(
+                self.resolve_subquery_pred(a, ctes, outer).await?,
+            ))),
+            leaf => self.resolve_subquery_pred_leaf(leaf, ctes, outer).await,
+        }
+    }
+
+    async fn resolve_subquery_pred_leaf<'a>(
+        &'a self,
+        p: &'a Predicate,
+        ctes: &'a HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &'a [String],
+    ) -> Result<Predicate> {
+        Ok(match p {
+            Predicate::Cmp(a, op, b) => {
+                let ra = self.resolve_subquery_expr(a, ctes, outer).await?;
+                let rb = self.resolve_subquery_expr(b, ctes, outer).await?;
+                Predicate::Cmp(ra, *op, rb)
+            }
+            Predicate::IsTrue(e) => {
+                Predicate::IsTrue(self.resolve_subquery_expr(e, ctes, outer).await?)
+            }
+            Predicate::IsNull(e, neg) => {
+                Predicate::IsNull(self.resolve_subquery_expr(e, ctes, outer).await?, *neg)
+            }
+            Predicate::Like(a, pat, esc, neg) => {
+                let ra = self.resolve_subquery_expr(a, ctes, outer).await?;
+                let rb = self.resolve_subquery_expr(pat, ctes, outer).await?;
+                Predicate::Like(ra, rb, *esc, *neg)
+            }
+            Predicate::In(a, vals, neg) => {
+                let resolved = self.resolve_subquery_expr_list(vals, ctes, outer).await?;
+                let left = self.resolve_subquery_expr(a, ctes, outer).await?;
+                Predicate::In(left, resolved, *neg)
+            }
+            _ => return Err(Error::Invalid("unexpected predicate".into())),
         })
     }
 
@@ -338,29 +817,7 @@ impl Engine {
         ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
         outer: &[String],
     ) -> Result<Option<Statement>> {
-        let Statement::Select {
-            items,
-            where_pred,
-            group_by,
-            having,
-            order_by,
-            search,
-            ..
-        } = stmt
-        else {
-            return Ok(None);
-        };
-        let changed = items.iter().any(SelectItem::contains_subquery)
-            || where_pred
-                .as_ref()
-                .is_some_and(Predicate::contains_subquery)
-            || group_by.iter().any(ExprAst::contains_subquery)
-            || having.as_ref().is_some_and(|h| h.contains_subquery())
-            || order_by
-                .iter()
-                .any(|k| k.expr.as_ref().is_some_and(ExprAst::contains_subquery))
-            || search.as_ref().is_some_and(|s| search_has_subquery(s));
-        if !changed {
+        if !select_has_subquery(stmt) {
             return Ok(None);
         }
         let mut s = stmt.clone();
@@ -376,6 +833,29 @@ impl Engine {
         else {
             unreachable!()
         };
+        self.resolve_select_items(items, ctes, outer).await?;
+        if let Some(p) = where_pred {
+            *p = self.resolve_subquery_pred(p, ctes, outer).await?;
+        }
+        self.resolve_expr_slice(group_by, ctes, outer).await?;
+        if let Some(h) = having.as_mut() {
+            **h = self.resolve_subquery_pred(h, ctes, outer).await?;
+        }
+        for k in order_by.iter_mut() {
+            if let Some(e) = k.expr.as_mut() {
+                *e = self.resolve_subquery_expr(e, ctes, outer).await?;
+            }
+        }
+        self.resolve_select_search(search, ctes, outer).await?;
+        Ok(Some(s))
+    }
+
+    async fn resolve_select_items(
+        &self,
+        items: &mut [SelectItem],
+        ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &[String],
+    ) -> Result<()> {
         for it in items.iter_mut() {
             match it {
                 SelectItem::Func { args, .. } => {
@@ -392,20 +872,27 @@ impl Engine {
                 _ => {}
             }
         }
-        if let Some(p) = where_pred {
-            *p = self.resolve_subquery_pred(p, ctes, outer).await?;
+        Ok(())
+    }
+
+    async fn resolve_expr_slice(
+        &self,
+        exprs: &mut [ExprAst],
+        ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &[String],
+    ) -> Result<()> {
+        for e in exprs {
+            *e = self.resolve_subquery_expr(e, ctes, outer).await?;
         }
-        for g in group_by.iter_mut() {
-            *g = self.resolve_subquery_expr(g, ctes, outer).await?;
-        }
-        if let Some(h) = having.as_mut() {
-            **h = self.resolve_subquery_pred(h, ctes, outer).await?;
-        }
-        for k in order_by.iter_mut() {
-            if let Some(e) = k.expr.as_mut() {
-                *e = self.resolve_subquery_expr(e, ctes, outer).await?;
-            }
-        }
+        Ok(())
+    }
+
+    async fn resolve_select_search(
+        &self,
+        search: &mut Option<Box<SearchClause>>,
+        ctes: &HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        outer: &[String],
+    ) -> Result<()> {
         // `SEARCH MATCH (…) WHERE <filter>` is compiled directly by the search
         // path, so an unresolved subquery there would never reach the planner's
         // guard and would evaluate as an unknown function (NULL).
@@ -419,7 +906,7 @@ impl Engine {
                 }
             }
         }
-        Ok(Some(s))
+        Ok(())
     }
 
     /// Evaluates a constant `LIMIT`/`OFFSET` expression. A subquery is not a
@@ -462,7 +949,7 @@ impl Engine {
         // The reference rolls the transaction back on a failing DDL, and a
         // rollback spends no timestamp: reject before the DDL transaction is
         // opened.
-        if !if_exists && self.storage.catalog.get_table_by_name(name)?.is_none() {
+        if !if_exists && self.table_meta_lookup(name)?.is_none() {
             return Err(Error::Invalid(format!("table '{name}' does not exist")));
         }
         let drop_cmd = self.drop_table_command(name)?;
@@ -474,7 +961,7 @@ impl Engine {
                     table: name.to_string(),
                 },
                 || {
-                    let Some(meta) = self.storage.catalog.get_table_by_name(name)? else {
+                    let Some(meta) = self.table_meta_lookup(name)? else {
                         return Ok(None);
                     };
                     self.storage.catalog.drop_table_meta(name, Some(&meta))?;
@@ -586,25 +1073,7 @@ impl Engine {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // `USE <db>` switches the session database for later statements.
             if let Statement::Use { name } = &s {
-                // The reference rejects `USE` of an unregistered database
-                // instead of switching the session into it.
-                if !self
-                    .storage
-                    .catalog
-                    .list_databases()?
-                    .iter()
-                    .any(|db| db.eq_ignore_ascii_case(name))
-                {
-                    return Err(Error::NotFound(format!("database '{name}'")));
-                }
-                // Inside a session the switch is that session's, not the
-                // process-wide default (§6.1).
-                match crate::engine::statements::active_session() {
-                    Some(id) => {
-                        self.sessions.lock().unwrap().insert(id, name.clone());
-                    }
-                    None => *self.current_db.lock().unwrap() = name.clone(),
-                }
+                self.switch_database(name)?;
                 out.push(QueryResult::values(vec![], Vec::new()));
                 self.txn.end_statement();
                 continue;
@@ -636,31 +1105,8 @@ impl Engine {
                 && !crate::engine::pg_compat::materialization::active()
                 && !select_reads_clock(&qualified)
             {
-                // Key on the statement, not the whole input: a multi-statement
-                // string must not serve the first SELECT's rows for the second.
-                // Include total_hits flag so cached results don't cross requests with/without counts.
-                let key = format!(
-                    "{qualified:?}\u{0}total_hits={}",
-                    crate::engine::state::total_hits_enabled()
-                );
-                if let Some(hit) = self.result_cache.lock().unwrap().get(&key).cloned() {
-                    out.extend(hit);
-                    self.txn.end_statement();
-                    continue;
-                }
-                let res = self.execute_stmt_retrying(&qualified, text).await?;
-                // Only small results are worth caching: retaining (and later
-                // cloning on a hit) a whole-table `SELECT *` keeps hundreds of
-                // megabytes to gigabytes alive.
-                if cacheable_result(&res)
-                    && self.result_cache.lock().unwrap().len() < self.result_cache_capacity()
-                {
-                    self.result_cache
-                        .lock()
-                        .unwrap()
-                        .insert(key, vec![res.clone()]);
-                }
-                out.push(res);
+                let results = self.cached_select_results(&qualified, text).await?;
+                out.extend(results);
                 self.txn.end_statement();
                 continue;
             }
@@ -685,6 +1131,59 @@ impl Engine {
             // `Engine::flush_storage`.
         }
         Ok(out)
+    }
+
+    fn switch_database(&self, name: &str) -> Result<()> {
+        // The reference rejects `USE` of an unregistered database
+        // instead of switching the session into it.
+        if !self
+            .storage
+            .catalog
+            .list_databases()?
+            .iter()
+            .any(|db| db.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::NotFound(format!("database '{name}'")));
+        }
+        // Inside a session the switch is that session's, not the
+        // process-wide default (§6.1).
+        match crate::engine::statements::active_session() {
+            Some(id) => {
+                self.sessions.lock().unwrap().insert(id, name.to_string());
+            }
+            None => *self.current_db.lock().unwrap() = name.to_string(),
+        }
+        Ok(())
+    }
+
+    async fn cached_select_results(
+        &self,
+        qualified: &Statement,
+        text: &str,
+    ) -> Result<Vec<QueryResult>> {
+        // Key on the statement, not the whole input: a multi-statement
+        // string must not serve the first SELECT's rows for the second.
+        // Include total_hits flag so cached results don't cross requests with/without counts.
+        let key = format!(
+            "{qualified:?}\u{0}total_hits={}",
+            crate::engine::state::total_hits_enabled()
+        );
+        if let Some(hit) = self.result_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(hit);
+        }
+        let res = self.execute_stmt_retrying(qualified, text).await?;
+        // Only small results are worth caching: retaining (and later
+        // cloning on a hit) a whole-table `SELECT *` keeps hundreds of
+        // megabytes to gigabytes alive.
+        if cacheable_result(&res)
+            && self.result_cache.lock().unwrap().len() < self.result_cache_capacity()
+        {
+            self.result_cache
+                .lock()
+                .unwrap()
+                .insert(key, vec![res.clone()]);
+        }
+        Ok(vec![res])
     }
 
     /// The columnar fast path the thrift writer uses: a single-table `SELECT`
@@ -737,6 +1236,106 @@ impl Engine {
         >,
     ) -> Result<Option<(Batch, usize)>> {
         let bounded = materialization.is_some();
+        let Some(plan) = self.prepare_select_columns(statement, bounded)? else {
+            return Ok(None);
+        };
+        // The same statement prologue as `execute`: an id for the statement,
+        // visibility at `current_ts + 1`, and the query registry entry.
+        self.txn.ensure_statement_id();
+        self.context
+            .query_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _query = self.begin_query(statement, text);
+        let (read_ts, _active_read) = self.begin_read_snapshot();
+        let _read = ReadTsGuard::enter(read_ts);
+        let page = plan.page_end.map(|end| crate::blocks::BoundedPage {
+            end,
+            predicate: plan.predicate.as_ref(),
+            predicate_columns: &plan.filter_columns,
+        });
+        let batch = self.read_selected_batch(
+            &plan.table,
+            &plan.needed,
+            &mut materialization,
+            &plan.indexed_rows,
+            plan.scan_bounds.as_ref(),
+            page.as_ref(),
+        );
+        self.txn.end_statement();
+        let Some(mut batch) = batch? else {
+            return Ok(None);
+        };
+        use crate::engine::pg_compat::materialization::limit_error;
+        let mut reserve = |bytes: usize| -> Result<()> {
+            match materialization.as_deref_mut() {
+                Some(limit) => limit.charge(bytes).ok_or_else(limit_error),
+                None => Ok(()),
+            }
+        };
+        let row_workspace = if bounded {
+            batch.row_workspace_bytes()
+        } else {
+            0
+        };
+        reserve(row_workspace.saturating_mul(2))?;
+
+        // One row buffer, filled from the decoded columns, for the predicate,
+        // the sort keys and the projected expressions.
+        let width = plan.schema_len;
+        let mut scratch = vec![Value::Null; width];
+        if let Some(pred) = plan.predicate.as_ref().filter(|_| page.is_none()) {
+            Self::apply_select_predicate(
+                pred,
+                &mut batch,
+                &plan.needed,
+                &mut scratch,
+                width,
+                bounded,
+                &mut reserve,
+            )?;
+        }
+        Self::apply_select_order(
+            &plan.keys,
+            &mut batch,
+            &plan.needed,
+            &mut scratch,
+            width,
+            bounded,
+            &mut reserve,
+        )?;
+        // For unbounded runs (`materialization` is `None`), `page` above was
+        // `None`, so `batch` holds every matching row before OFFSET/LIMIT.
+        let total_hits_count = batch.row_count;
+        Self::apply_select_offset_limit(
+            &mut batch,
+            plan.limit,
+            plan.offset,
+            bounded,
+            &mut reserve,
+        )?;
+        // Projection: hand over the decoded column, or evaluate the expression
+        // per row into a new buffer.
+        let Some(batch) = Self::project_select_batch(
+            &plan.projection,
+            &plan.needed,
+            batch,
+            &mut scratch,
+            width,
+            row_workspace,
+            bounded,
+            &mut reserve,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((batch, total_hits_count)))
+    }
+
+    fn prepare_select_columns(
+        &self,
+        statement: &Statement,
+        bounded: bool,
+    ) -> Result<Option<SelectColumnsPlan>> {
         let Statement::Select {
             items,
             from: Some(from),
@@ -759,60 +1358,136 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if join.is_some()
-            || !group_by.is_empty()
-            || having.is_some()
-            || search.is_some()
-            || *distinct
-            || !highlight.is_empty()
-            || !ctes.is_empty()
-            || !cross_tables.is_empty()
-            || limit_expr.is_some()
-            || offset_expr.is_some()
-        {
+        if !Self::select_columns_eligible(
+            join,
+            group_by,
+            having,
+            search,
+            *distinct,
+            highlight,
+            ctes,
+            cross_tables,
+            limit_expr,
+            offset_expr,
+        ) {
             return Ok(None);
         }
         let table = self.qualified_table(from);
         let schema = self.table_schema(&table)?;
         let binder = planner::binder::QueryBinder::new();
-
-        // One output column: a table column, or a scalar expression evaluated
-        // per row.
-        enum Out {
-            Column { pos: usize, label: String },
-            Expr { expr: Expr, label: String },
+        let Some(projection) =
+            Self::select_plan_projection(items, aliases, &schema, bounded, &binder)?
+        else {
+            return Ok(None);
+        };
+        let Some(predicate) = Self::select_plan_predicate(where_pred.as_ref(), &schema)? else {
+            return Ok(None);
+        };
+        let Some(keys) = Self::select_plan_keys(order_by, &schema, &binder)? else {
+            return Ok(None);
+        };
+        let Some(needed) =
+            Self::select_needed_columns(&projection, predicate.as_ref(), &keys, bounded)
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = self.table_meta_lookup(&table)? else {
+            return Ok(None);
+        };
+        if !Self::select_types_supported(&meta, &needed, bounded) {
+            return Ok(None);
         }
-        let mut projection: Vec<Out> = Vec::with_capacity(items.len());
+        // A predicate the secondary index can answer already names its rows.
+        let indexed_rows = self.select_indexed_rows(&table, &schema, predicate.as_ref(), bounded);
+        // No index answered: the scan still narrows itself. A predicate on one
+        // fixed-width column is checked against the block's bytes.
+        let scan_bounds = match &indexed_rows {
+            Some(_) => None,
+            None => predicate
+                .as_ref()
+                .and_then(crate::blocks::ColumnBounds::from_expr),
+        };
+        let page_end = Self::select_page_end(bounded, order_by.is_empty(), *limit, *offset);
+        let filter_columns = Self::select_filter_columns(page_end, predicate.as_ref());
+        Ok(Some(SelectColumnsPlan {
+            table,
+            schema_len: schema.len(),
+            projection,
+            predicate,
+            keys,
+            needed,
+            indexed_rows,
+            scan_bounds,
+            page_end,
+            filter_columns,
+            limit: *limit,
+            offset: *offset,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_columns_eligible(
+        join: &Option<parser::JoinClause>,
+        group_by: &[parser::ExprAst],
+        having: &Option<Box<parser::Predicate>>,
+        search: &Option<Box<parser::SearchClause>>,
+        distinct: bool,
+        highlight: &[String],
+        ctes: &[parser::Cte],
+        cross_tables: &[String],
+        limit_expr: &Option<parser::ExprAst>,
+        offset_expr: &Option<parser::ExprAst>,
+    ) -> bool {
+        join.is_none()
+            && group_by.is_empty()
+            && having.is_none()
+            && search.is_none()
+            && !distinct
+            && highlight.is_empty()
+            && ctes.is_empty()
+            && cross_tables.is_empty()
+            && limit_expr.is_none()
+            && offset_expr.is_none()
+    }
+
+    fn select_plan_projection(
+        items: &[parser::SelectItem],
+        aliases: &[Option<String>],
+        schema: &[String],
+        bounded: bool,
+        binder: &planner::binder::QueryBinder,
+    ) -> Result<Option<Vec<SelectColumnOut>>> {
+        let mut projection: Vec<SelectColumnOut> = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             let label = aliases.get(i).cloned().flatten();
             match item {
-                SelectItem::Star => {
+                parser::SelectItem::Star => {
                     for (pos, name) in schema.iter().enumerate() {
-                        projection.push(Out::Column {
+                        projection.push(SelectColumnOut::Column {
                             pos,
                             label: name.clone(),
                         });
                     }
                 }
-                SelectItem::Column(name) => {
+                parser::SelectItem::Column(name) => {
                     let base = name.rsplit('.').next().unwrap_or(name.as_str());
                     let Some(pos) = schema.iter().position(|c| c == base) else {
                         return Ok(None);
                     };
-                    projection.push(Out::Column {
+                    projection.push(SelectColumnOut::Column {
                         pos,
                         label: label.unwrap_or_else(|| base.to_string()),
                     });
                 }
-                SelectItem::Expr(ast) => {
-                    let expr = binder.bind_expression(ast, &schema)?;
-                    projection.push(Out::Expr {
+                parser::SelectItem::Expr(ast) => {
+                    let expr = binder.bind_expression(ast, schema)?;
+                    projection.push(SelectColumnOut::Expr {
                         expr,
                         label: label.unwrap_or_else(|| planner::item_label(item)),
                     });
                 }
-                SelectItem::Literal(literal) if bounded => {
-                    projection.push(Out::Expr {
+                parser::SelectItem::Literal(literal) if bounded => {
+                    projection.push(SelectColumnOut::Expr {
                         expr: Expr::Literal(Value::from_literal(literal)),
                         label: label.unwrap_or_else(|| planner::item_label(item)),
                     });
@@ -823,26 +1498,35 @@ impl Engine {
         if projection.is_empty() {
             return Ok(None);
         }
+        Ok(Some(projection))
+    }
 
+    fn select_plan_predicate(
+        where_pred: Option<&parser::Predicate>,
+        schema: &[String],
+    ) -> Result<Option<Option<Expr>>> {
         // `filter_text`/`filter_fulltext` are answered by a full-text index and
         // may carry an `@index` hint. The columnar path below evaluates the
         // predicate row by row against the column, which silently ignores the
-        // hint (a sparse-gram query then matches like the default analyzer), so
-        // hand these statements to the general path.
-        if let Some(pred) = where_pred.as_ref() {
-            if has_fulltext_call(pred) {
-                return Ok(None);
-            }
-        }
-        let predicate = match where_pred.as_ref() {
-            Some(pred) => Some(planner::predicate_expr(pred, &schema)?),
-            None => None,
+        // hint, so hand these statements to the general path.
+        let Some(pred) = where_pred else {
+            return Ok(Some(None));
         };
-        // Sort keys: a plain column, or the expression when there is one.
+        if has_fulltext_call(pred) {
+            return Ok(None);
+        }
+        Ok(Some(Some(planner::predicate_expr(pred, schema)?)))
+    }
+
+    fn select_plan_keys(
+        order_by: &[parser::OrderKey],
+        schema: &[String],
+        binder: &planner::binder::QueryBinder,
+    ) -> Result<Option<Vec<(Expr, bool)>>> {
         let mut keys: Vec<(Expr, bool)> = Vec::with_capacity(order_by.len());
         for key in order_by {
             let expr = match &key.expr {
-                Some(ast) => binder.bind_expression(ast, &schema)?,
+                Some(ast) => binder.bind_expression(ast, schema)?,
                 None => {
                     let base = key.column.rsplit('.').next().unwrap_or(key.column.as_str());
                     let Some(pos) = schema.iter().position(|c| c == base) else {
@@ -853,38 +1537,43 @@ impl Engine {
             };
             keys.push((expr, key.asc));
         }
+        Ok(Some(keys))
+    }
 
-        // The columns the work needs, in table order.
+    fn select_needed_columns(
+        projection: &[SelectColumnOut],
+        predicate: Option<&Expr>,
+        keys: &[(Expr, bool)],
+        bounded: bool,
+    ) -> Option<Vec<usize>> {
         let mut needed: Vec<usize> = Vec::new();
-        for out in &projection {
+        for out in projection {
             match out {
-                Out::Column { pos, .. } => needed.push(*pos),
+                SelectColumnOut::Column { pos, .. } => needed.push(*pos),
                 // An expression reads columns the projection does not name.
-                Out::Expr { expr, .. } => predicate_columns(expr, &mut needed),
+                SelectColumnOut::Expr { expr, .. } => predicate_columns(expr, &mut needed),
             }
         }
-        if let Some(pred) = &predicate {
+        if let Some(pred) = predicate {
             predicate_columns(pred, &mut needed);
         }
-        for (key, _) in &keys {
+        for (key, _) in keys {
             predicate_columns(key, &mut needed);
         }
         needed.sort_unstable();
         needed.dedup();
         if needed.is_empty() && !bounded {
-            return Ok(None);
+            return None;
         }
+        Some(needed)
+    }
+
+    fn select_types_supported(meta: &catalog::TableMeta, needed: &[usize], bounded: bool) -> bool {
         // Only scalar and text columns are packed from column buffers; an
         // embedding / tensor / sparse / array column has its own wire encoding.
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
-            return Ok(None);
-        };
-        // A whitelist, not a blacklist: the columnar reader knows the scalar and
-        // text layouts, and anything else (embedding, tensor, tensor array,
-        // sparse, array, multi-vector) has a wire encoding of its own.
-        for pos in &needed {
+        for pos in needed {
             let Some(declared) = meta.types.get(*pos) else {
-                return Ok(None);
+                return false;
             };
             let up = declared.trim().to_ascii_uppercase();
             let base = up
@@ -895,264 +1584,278 @@ impl Engine {
                 .next()
                 .unwrap_or("")
                 .trim();
-            let known = matches!(
-                base,
-                "BOOL"
-                    | "BOOLEAN"
-                    | "TINYINT"
-                    | "SMALLINT"
-                    | "INT"
-                    | "INTEGER"
-                    | "BIGINT"
-                    | "UINT8"
-                    | "UINT16"
-                    | "UINT32"
-                    | "UINT64"
-                    | "FLOAT"
-                    | "FLOAT32"
-                    | "DOUBLE"
-                    | "FLOAT64"
-                    | "FLOAT16"
-                    | "BFLOAT16"
-                    | "VARCHAR"
-                    | "CHAR"
-                    | "TEXT"
-                    | "STRING"
-                    | "JSON"
-                    | "DATE"
-                    | "TIME"
-                    | "DATETIME"
-                    | "TIMESTAMP"
-            );
+            let known = COLUMNAR_TYPES.contains(&base);
             if !known && !(bounded && crate::blocks::column_type_of(declared).is_some()) {
-                return Ok(None);
+                return false;
             }
         }
+        true
+    }
 
-        // The same statement prologue as `execute`: an id for the statement,
-        // visibility at `current_ts + 1`, and the query registry entry.
-        self.txn.ensure_statement_id();
-        self.context
-            .query_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _query = self.begin_query(statement, text);
-        let (read_ts, _active_read) = self.begin_read_snapshot();
-        let _read = ReadTsGuard::enter(read_ts);
-        // A predicate the secondary index can answer already names its rows:
-        // decoding the whole table first made every indexed lookup cost the
-        // same as a full scan. An equality probes the key, a conjunction of
-        // bounds scans the key range - both land in `read_columns_batch_for_rows`.
-        let indexed_rows = (!bounded)
-            .then(|| {
-                predicate
-                    .as_ref()
-                    .and_then(|expr| self.indexed_predicate_rows(&table, schema.as_slice(), expr))
-            })
-            .flatten();
-        // No index answered: the scan still narrows itself. A predicate on one
-        // fixed-width column is checked against the block's bytes, so the rows
-        // it excludes are never decoded - the difference between a filtered
-        // scan costing more than an unfiltered one (it did: everything was
-        // materialised, then filtered) and costing what it returns.
-        let scan_bounds = match &indexed_rows {
-            Some(_) => None,
-            None => predicate
-                .as_ref()
-                .and_then(crate::blocks::ColumnBounds::from_expr),
-        };
-        let page_end = if bounded && order_by.is_empty() {
-            limit.map(|limit| {
-                if limit == 0 {
-                    0
-                } else {
-                    (offset.unwrap_or(0) as usize).saturating_add(limit as usize)
-                }
-            })
-        } else {
-            None
-        };
+    fn select_indexed_rows(
+        &self,
+        table: &str,
+        schema: &[String],
+        predicate: Option<&Expr>,
+        bounded: bool,
+    ) -> Option<Vec<u64>> {
+        if bounded {
+            return None;
+        }
+        let expr = predicate?;
+        self.indexed_predicate_rows(table, schema, expr)
+    }
+
+    fn select_page_end(
+        bounded: bool,
+        order_empty: bool,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Option<usize> {
+        if !bounded || !order_empty {
+            return None;
+        }
+        limit.map(|limit| {
+            if limit == 0 {
+                0
+            } else {
+                (offset.unwrap_or(0) as usize).saturating_add(limit as usize)
+            }
+        })
+    }
+
+    fn select_filter_columns(page_end: Option<usize>, predicate: Option<&Expr>) -> Vec<usize> {
         let mut filter_columns = Vec::new();
-        if page_end.is_some() {
-            if let Some(predicate) = &predicate {
-                predicate_columns(predicate, &mut filter_columns);
-                filter_columns.sort_unstable();
-                filter_columns.dedup();
-            }
+        if page_end.is_none() {
+            return filter_columns;
         }
-        let page = page_end.map(|end| crate::blocks::BoundedPage {
-            end,
-            predicate: predicate.as_ref(),
-            predicate_columns: &filter_columns,
-        });
-        let batch = match (materialization.as_deref_mut(), &indexed_rows) {
-            (Some(limit), _) => self.read_columns_batch_bounded(
-                &table,
-                &needed,
-                scan_bounds.as_ref(),
-                limit,
-                page.as_ref(),
-            ),
-            (None, Some(ids)) => match self.read_columns_batch_for_rows(&table, &needed, ids)? {
+        let Some(predicate) = predicate else {
+            return filter_columns;
+        };
+        predicate_columns(predicate, &mut filter_columns);
+        filter_columns.sort_unstable();
+        filter_columns.dedup();
+        filter_columns
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_selected_batch(
+        &self,
+        table: &str,
+        needed: &[usize],
+        materialization: &mut Option<
+            &mut crate::engine::pg_compat::materialization::Materialization,
+        >,
+        indexed_rows: &Option<Vec<u64>>,
+        scan_bounds: Option<&crate::blocks::ColumnBounds>,
+        page: Option<&crate::blocks::BoundedPage<'_>>,
+    ) -> Result<Option<Batch>> {
+        match (materialization.as_deref_mut(), indexed_rows) {
+            (Some(limit), _) => {
+                self.read_columns_batch_bounded(table, needed, scan_bounds, limit, page)
+            }
+            (None, Some(ids)) => match self.read_columns_batch_for_rows(table, needed, ids)? {
                 Some(batch) => Ok(Some(batch)),
-                None => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
+                None => self.read_columns_batch(table, needed, scan_bounds),
             },
-            (None, None) => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
-        };
-        self.txn.end_statement();
-        let Some(mut batch) = batch? else {
-            return Ok(None);
-        };
-        use crate::engine::pg_compat::materialization::limit_error;
-        let mut reserve = |bytes| match materialization.as_deref_mut() {
-            Some(limit) => limit.charge(bytes).ok_or_else(limit_error),
-            None => Ok(()),
-        };
-        let row_workspace = if bounded {
-            batch.row_workspace_bytes()
-        } else {
-            0
-        };
-        reserve(row_workspace.saturating_mul(2))?;
+            (None, None) => self.read_columns_batch(table, needed, scan_bounds),
+        }
+    }
 
-        // One row buffer, filled from the decoded columns, for the predicate,
-        // the sort keys and the projected expressions.
-        let width = schema.len();
-        let mut scratch = vec![Value::Null; width];
-        let fill_row = |scratch: &mut Vec<Value>, batch: &Batch, r: usize| {
-            for (c, pos) in needed.iter().enumerate() {
-                if *pos < width {
-                    scratch[*pos] = batch.data[c].value_at(r);
+    fn fill_select_row(
+        scratch: &mut [Value],
+        batch: &Batch,
+        needed: &[usize],
+        r: usize,
+        width: usize,
+    ) {
+        for (c, pos) in needed.iter().enumerate() {
+            if *pos < width {
+                scratch[*pos] = batch.data[c].value_at(r);
+            }
+        }
+    }
+
+    fn apply_select_predicate<R: FnMut(usize) -> Result<()>>(
+        pred: &Expr,
+        batch: &mut Batch,
+        needed: &[usize],
+        scratch: &mut [Value],
+        width: usize,
+        bounded: bool,
+        reserve: &mut R,
+    ) -> Result<()> {
+        reserve(batch.row_count.saturating_mul(8))?;
+        // Column-at-a-time first, including LIKE with a simple literal pattern.
+        // Other LIKE patterns, IN, functions, and comparisons of two columns
+        // fall back to the row path.
+        let column_of = |pos: usize| needed.iter().position(|p| *p == pos);
+        let mask = match crate::columnar_filter::select_predicate_mask(pred, batch, &column_of) {
+            Some(mask) => crate::columnar_filter::matches(&mask),
+            None => {
+                let mut mask = Vec::with_capacity(batch.row_count);
+                for r in 0..batch.row_count {
+                    Self::fill_select_row(scratch, batch, needed, r, width);
+                    mask.push(pred.eval_predicate(scratch));
                 }
+                mask
             }
         };
+        if !mask.iter().any(|k| !k) {
+            return Ok(());
+        }
+        if bounded {
+            reserve(batch.allocated_bytes())?;
+        }
+        batch.retain(&mask);
+        Ok(())
+    }
 
-        if let Some(pred) = predicate.as_ref().filter(|_| page.is_none()) {
-            reserve(batch.row_count.saturating_mul(8))?;
-            // Column-at-a-time first, including LIKE with a simple literal
-            // pattern. Other LIKE patterns, IN, functions, and comparisons of
-            // two columns fall back to the row path.
-            let column_of = |pos: usize| needed.iter().position(|p| *p == pos);
-            let mask = match crate::columnar_filter::select_predicate_mask(pred, &batch, &column_of)
-            {
-                Some(mask) => crate::columnar_filter::matches(&mask),
-                None => {
-                    let mut mask = Vec::with_capacity(batch.row_count);
-                    for r in 0..batch.row_count {
-                        fill_row(&mut scratch, &batch, r);
-                        mask.push(pred.eval_predicate(&scratch));
-                    }
-                    mask
-                }
-            };
-            if mask.iter().any(|k| !k) {
+    fn apply_select_order<R: FnMut(usize) -> Result<()>>(
+        keys: &[(Expr, bool)],
+        batch: &mut Batch,
+        needed: &[usize],
+        scratch: &mut [Value],
+        width: usize,
+        bounded: bool,
+        reserve: &mut R,
+    ) -> Result<()> {
+        if keys.is_empty() || batch.row_count <= 1 {
+            return Ok(());
+        }
+        reserve(batch.row_count.saturating_mul(size_of::<usize>() * 2))?;
+        let mut order: Vec<usize> = (0..batch.row_count).collect();
+        let column_of = |pos: usize| needed.iter().position(|p| *p == pos);
+        // A key that is a plain column is read straight off its decoded buffer
+        // (`crate::columnar_order`): no row materialisation, no `Value` clone,
+        // and varchar keys are borrowed rather than copied per row.
+        let sort_keys: Option<Vec<crate::columnar_order::SortKey>> = keys
+            .iter()
+            .map(|(key, _)| crate::columnar_order::sort_key(key, batch, &column_of))
+            .collect();
+        match sort_keys {
+            Some(sort_keys) => {
+                order.sort_by(|a, b| Self::compare_columnar_order(*a, *b, keys, &sort_keys));
+            }
+            None => {
                 if bounded {
-                    reserve(batch.allocated_bytes())?;
+                    let keys_bytes = batch
+                        .allocated_bytes()
+                        .saturating_add(batch.row_count.saturating_mul(size_of::<Value>()));
+                    reserve(keys_bytes.saturating_mul(keys.len()))?;
                 }
-                batch.retain(&mask);
+                let values = Self::select_order_values(keys, batch, needed, scratch, width);
+                order.sort_by(|a, b| Self::compare_value_order(*a, *b, keys, &values));
             }
         }
-
-        if !keys.is_empty() && batch.row_count > 1 {
-            reserve(batch.row_count.saturating_mul(size_of::<usize>() * 2))?;
-            let mut order: Vec<usize> = (0..batch.row_count).collect();
-            let column_of = |pos: usize| needed.iter().position(|p| *p == pos);
-            // A key that is a plain column is read straight off its decoded
-            // buffer (`crate::columnar_order`): no row materialisation, no
-            // `Value` clone, and varchar keys are borrowed rather than copied per
-            // row. An expression key (`ORDER BY a + b`) keeps the row path.
-            let sort_keys: Option<Vec<crate::columnar_order::SortKey>> = keys
-                .iter()
-                .map(|(key, _)| crate::columnar_order::sort_key(key, &batch, &column_of))
-                .collect();
-            match sort_keys {
-                Some(sort_keys) => {
-                    order.sort_by(|a, b| {
-                        for (k, (_, asc)) in keys.iter().enumerate() {
-                            // `compare` orders NULL before non-NULL, so the
-                            // direction's `reverse` below makes DESC NULLS
-                            // LAST — the row path's rule.
-                            let ord = sort_keys[k].compare(*a, *b);
-                            if ord != std::cmp::Ordering::Equal {
-                                return if *asc { ord } else { ord.reverse() };
-                            }
-                        }
-                        a.cmp(b)
-                    });
-                }
-                None => {
-                    if bounded {
-                        let keys_bytes = batch
-                            .allocated_bytes()
-                            .saturating_add(batch.row_count.saturating_mul(size_of::<Value>()));
-                        reserve(keys_bytes.saturating_mul(keys.len()))?;
-                    }
-                    let mut values: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
-                    for (key, _) in &keys {
-                        let mut column = Vec::with_capacity(batch.row_count);
-                        for r in 0..batch.row_count {
-                            fill_row(&mut scratch, &batch, r);
-                            column.push(key.eval(&scratch));
-                        }
-                        values.push(column);
-                    }
-                    order.sort_by(|a, b| {
-                        for (k, (_, asc)) in keys.iter().enumerate() {
-                            let x = &values[k][*a];
-                            let y = &values[k][*b];
-                            // Row-path rule: NULL before non-NULL; incomparable
-                            // pairs compare as text.
-                            let ord = match (x, y) {
-                                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-                                (Value::Null, _) => std::cmp::Ordering::Less,
-                                (_, Value::Null) => std::cmp::Ordering::Greater,
-                                _ => x
-                                    .partial_cmp_value(y)
-                                    .unwrap_or_else(|| x.to_slt_string().cmp(&y.to_slt_string())),
-                            };
-                            if ord != std::cmp::Ordering::Equal {
-                                return if *asc { ord } else { ord.reverse() };
-                            }
-                        }
-                        a.cmp(b)
-                    });
-                }
-            }
-            if bounded {
-                reserve(batch.allocated_bytes())?;
-            }
-            batch.permute(&order);
+        if bounded {
+            reserve(batch.allocated_bytes())?;
         }
+        batch.permute(&order);
+        Ok(())
+    }
 
-        // For unbounded runs (`materialization` is `None`), `page` above was
-        // `None`, so `batch` holds every matching row before OFFSET/LIMIT.
-        let total_hits_count = batch.row_count;
+    fn compare_columnar_order(
+        a: usize,
+        b: usize,
+        keys: &[(Expr, bool)],
+        sort_keys: &[crate::columnar_order::SortKey],
+    ) -> std::cmp::Ordering {
+        for (k, (_, asc)) in keys.iter().enumerate() {
+            // `compare` orders NULL before non-NULL, so the direction's
+            // `reverse` below makes DESC NULLS LAST - the row path's rule.
+            let ord = sort_keys[k].compare(a, b);
+            if ord != std::cmp::Ordering::Equal {
+                return if *asc { ord } else { ord.reverse() };
+            }
+        }
+        a.cmp(&b)
+    }
+
+    fn select_order_values(
+        keys: &[(Expr, bool)],
+        batch: &Batch,
+        needed: &[usize],
+        scratch: &mut [Value],
+        width: usize,
+    ) -> Vec<Vec<Value>> {
+        let mut values: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
+        for (key, _) in keys {
+            let mut column = Vec::with_capacity(batch.row_count);
+            for r in 0..batch.row_count {
+                Self::fill_select_row(scratch, batch, needed, r, width);
+                column.push(key.eval(scratch));
+            }
+            values.push(column);
+        }
+        values
+    }
+
+    fn compare_value_order(
+        a: usize,
+        b: usize,
+        keys: &[(Expr, bool)],
+        values: &[Vec<Value>],
+    ) -> std::cmp::Ordering {
+        for (k, (_, asc)) in keys.iter().enumerate() {
+            let x = &values[k][a];
+            let y = &values[k][b];
+            // Row-path rule: NULL before non-NULL; incomparable pairs compare
+            // as text.
+            let ord = crate::engine::state::compare_values(x, y);
+            if ord != std::cmp::Ordering::Equal {
+                return if *asc { ord } else { ord.reverse() };
+            }
+        }
+        a.cmp(&b)
+    }
+
+    fn apply_select_offset_limit<R: FnMut(usize) -> Result<()>>(
+        batch: &mut Batch,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        bounded: bool,
+        reserve: &mut R,
+    ) -> Result<()> {
         let skip = offset.unwrap_or(0) as usize;
         let skip = skip.min(batch.row_count);
         let take = match limit {
-            Some(n) => (*n as usize).min(batch.row_count - skip),
+            Some(n) => (n as usize).min(batch.row_count - skip),
             None => batch.row_count - skip,
         };
-        if skip > 0 || take < batch.row_count {
-            if bounded {
-                reserve(batch.allocated_bytes().saturating_add(batch.row_count))?;
-            }
-            let keep: Vec<bool> = (0..batch.row_count)
-                .map(|r| r >= skip && r < skip + take)
-                .collect();
-            batch.retain(&keep);
+        if skip == 0 && take == batch.row_count {
+            return Ok(());
         }
+        if bounded {
+            reserve(batch.allocated_bytes().saturating_add(batch.row_count))?;
+        }
+        let keep: Vec<bool> = (0..batch.row_count)
+            .map(|r| r >= skip && r < skip + take)
+            .collect();
+        batch.retain(&keep);
+        Ok(())
+    }
 
-        // Projection: hand over the decoded column, or evaluate the expression
-        // per row into a new buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn project_select_batch<R: FnMut(usize) -> Result<()>>(
+        projection: &[SelectColumnOut],
+        needed: &[usize],
+        mut batch: Batch,
+        scratch: &mut [Value],
+        width: usize,
+        row_workspace: usize,
+        bounded: bool,
+        reserve: &mut R,
+    ) -> Result<Option<Batch>> {
         let mut data = Vec::with_capacity(projection.len());
         let mut labels = Vec::with_capacity(projection.len());
         let pure_projection = projection
             .iter()
-            .all(|out| matches!(out, Out::Column { .. }));
+            .all(|out| matches!(out, SelectColumnOut::Column { .. }));
         let mut uses = vec![0usize; batch.width()];
         if pure_projection {
-            for out in &projection {
-                let Out::Column { pos, .. } = out else {
+            for out in projection {
+                let SelectColumnOut::Column { pos, .. } = out else {
                     unreachable!()
                 };
                 let Some(index) = needed.iter().position(|p| p == pos) else {
@@ -1161,9 +1864,9 @@ impl Engine {
                 uses[index] += 1;
             }
         }
-        for out in &projection {
+        for out in projection {
             match out {
-                Out::Column { pos, label } => {
+                SelectColumnOut::Column { pos, label } => {
                     let Some(c) = needed.iter().position(|p| p == pos) else {
                         return Ok(None);
                     };
@@ -1180,42 +1883,60 @@ impl Engine {
                     }
                     labels.push(label.clone());
                 }
-                Out::Expr { expr, label } => {
-                    // The column's type is decided from **all** the values: a
-                    // JSON number can be an integer in one row and a float in
-                    // the next, and picking the first one would truncate.
-                    reserve(batch.row_count.saturating_mul(size_of::<Value>()))?;
-                    let mut values: Vec<Value> = Vec::with_capacity(batch.row_count);
-                    for r in 0..batch.row_count {
-                        fill_row(&mut scratch, &batch, r);
-                        reserve(match expr {
-                            Expr::Literal(Value::Str(value)) => value.len(),
-                            _ => row_workspace,
-                        })?;
-                        values.push(expr.eval(&scratch));
-                    }
-                    if bounded {
-                        let bytes = values
-                            .iter()
-                            .map(|value| match value {
-                                Value::Str(value) => {
-                                    value.len().saturating_mul(2).saturating_add(16)
-                                }
-                                _ => 16,
-                            })
-                            .fold(0usize, usize::saturating_add);
-                        reserve(bytes)?;
-                    }
-                    data.push(ColumnData::from_values(&values));
+                SelectColumnOut::Expr { expr, label } => {
+                    let column = Self::eval_select_expr_column(
+                        expr,
+                        &batch,
+                        needed,
+                        scratch,
+                        width,
+                        row_workspace,
+                        bounded,
+                        reserve,
+                    )?;
+                    data.push(column);
                     labels.push(label.clone());
                 }
             }
         }
         let row_count = batch.row_count;
-        Ok(Some((
-            Batch::new(labels, data, row_count),
-            total_hits_count,
-        )))
+        Ok(Some(Batch::new(labels, data, row_count)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_select_expr_column<R: FnMut(usize) -> Result<()>>(
+        expr: &Expr,
+        batch: &Batch,
+        needed: &[usize],
+        scratch: &mut [Value],
+        width: usize,
+        row_workspace: usize,
+        bounded: bool,
+        reserve: &mut R,
+    ) -> Result<ColumnData> {
+        // The column's type is decided from **all** the values: a JSON number
+        // can be an integer in one row and a float in the next.
+        reserve(batch.row_count.saturating_mul(size_of::<Value>()))?;
+        let mut values: Vec<Value> = Vec::with_capacity(batch.row_count);
+        for r in 0..batch.row_count {
+            Self::fill_select_row(scratch, batch, needed, r, width);
+            reserve(match expr {
+                Expr::Literal(Value::Str(value)) => value.len(),
+                _ => row_workspace,
+            })?;
+            values.push(expr.eval(scratch));
+        }
+        if bounded {
+            let bytes = values
+                .iter()
+                .map(|value| match value {
+                    Value::Str(value) => value.len().saturating_mul(2).saturating_add(16),
+                    _ => 16,
+                })
+                .fold(0usize, usize::saturating_add);
+            reserve(bytes)?;
+        }
+        Ok(ColumnData::from_values(&values))
     }
 
     /// Resolves unqualified table names to `<current_db>.<name>`; a name that
@@ -1229,29 +1950,19 @@ impl Engine {
     /// catalog table, so it must never be qualified (or view-expanded).
     pub(crate) fn qualify_tables_in(&self, stmt: &Statement, outer_ctes: &[String]) -> Statement {
         let db = self.db();
-        // Identifiers are case-insensitive: the catalog keeps lower-case names,
-        // so every table reference is normalised before it reaches it.
-        let q = |t: &str| -> String {
-            let t = t.to_ascii_lowercase();
-            if t.is_empty() || t.contains('.') {
-                t
-            } else {
-                format!("{db}.{t}")
-            }
-        };
         let mut s = stmt.clone();
         match &mut s {
             Statement::CreateTable { name, .. }
             | Statement::DropTable { name, .. }
             | Statement::DropView { name, .. }
             | Statement::CreateCollection { name, .. }
-            | Statement::DropCollection { name, .. } => *name = q(name),
+            | Statement::DropCollection { name, .. } => *name = qualified_table_name(&db, name),
             Statement::CreateTableAs { name, query, .. } => {
-                *name = q(name);
+                *name = qualified_table_name(&db, name);
                 **query = self.qualify_tables_in(query, outer_ctes);
             }
             Statement::CreateView { name, query, .. } => {
-                *name = q(name);
+                *name = qualified_table_name(&db, name);
                 **query = self.qualify_tables_in(query, outer_ctes);
             }
             Statement::Insert { table, .. }
@@ -1268,14 +1979,14 @@ impl Engine {
             | Statement::DropIndex {
                 table: Some(table), ..
             }
-            | Statement::CreateSnapshot { table, .. } => *table = q(table),
+            | Statement::CreateSnapshot { table, .. } => *table = qualified_table_name(&db, table),
             Statement::InsertSelect { table, query, .. } => {
-                *table = q(table);
+                *table = qualified_table_name(&db, table);
                 **query = self.qualify_tables_in(query, outer_ctes);
             }
             Statement::RenameTable { table, new_name } => {
-                *table = q(table);
-                *new_name = q(new_name);
+                *table = qualified_table_name(&db, table);
+                *new_name = qualified_table_name(&db, new_name);
             }
             Statement::Select {
                 from,
@@ -1284,41 +1995,7 @@ impl Engine {
                 cross_tables,
                 ..
             } => {
-                let cte_names: Vec<String> =
-                    ctes.iter().map(|c| c.alias.to_ascii_lowercase()).collect();
-                let is_cte = |name: &str| {
-                    let name = name.to_ascii_lowercase();
-                    outer_ctes.contains(&name) || cte_names.contains(&name)
-                };
-                // A CTE query sees only the bindings that precede it.
-                for i in 0..ctes.len() {
-                    let mut visible = outer_ctes.to_vec();
-                    visible.extend(cte_names[..i].iter().cloned());
-                    *ctes[i].query = self.qualify_tables_in(ctes[i].query.as_ref(), &visible);
-                }
-                if let Some(t) = from.as_mut() {
-                    // A derived table holds the subquery's SQL, not a table name.
-                    // (A table may legitimately be called `select3`, so require the
-                    // keyword and its trailing space.)
-                    if !t.trim_start().to_ascii_uppercase().starts_with("SELECT ") && !is_cte(t) {
-                        *t = q(t);
-                    }
-                }
-                for table in cross_tables {
-                    if !is_cte(table)
-                        && !table
-                            .trim_start()
-                            .to_ascii_uppercase()
-                            .starts_with("SELECT ")
-                    {
-                        *table = q(table);
-                    }
-                }
-                if let Some(j) = join.as_mut() {
-                    if !is_cte(&j.table) {
-                        j.table = q(&j.table);
-                    }
-                }
+                self.qualify_select_targets(from, join, ctes, cross_tables, outer_ctes, &db);
             }
             Statement::Explain { inner, .. } => {
                 let inner_q = self.qualify_tables_in(inner.as_ref(), outer_ctes);
@@ -1327,6 +2004,51 @@ impl Engine {
             _ => {}
         }
         s
+    }
+
+    fn qualify_select_targets(
+        &self,
+        from: &mut Option<String>,
+        join: &mut Option<JoinClause>,
+        ctes: &mut [parser::Cte],
+        cross_tables: &mut [String],
+        outer_ctes: &[String],
+        db: &str,
+    ) {
+        let cte_names: Vec<String> = ctes.iter().map(|c| c.alias.to_ascii_lowercase()).collect();
+        let is_cte = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            outer_ctes.contains(&name) || cte_names.contains(&name)
+        };
+        // A CTE query sees only the bindings that precede it.
+        for i in 0..ctes.len() {
+            let mut visible = outer_ctes.to_vec();
+            visible.extend(cte_names[..i].iter().cloned());
+            *ctes[i].query = self.qualify_tables_in(ctes[i].query.as_ref(), &visible);
+        }
+        if let Some(t) = from.as_mut() {
+            // A derived table holds the subquery's SQL, not a table name.
+            // (A table may legitimately be called `select3`, so require the
+            // keyword and its trailing space.)
+            if !t.trim_start().to_ascii_uppercase().starts_with("SELECT ") && !is_cte(t) {
+                *t = qualified_table_name(db, t);
+            }
+        }
+        for table in cross_tables {
+            if !is_cte(table)
+                && !table
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("SELECT ")
+            {
+                *table = qualified_table_name(db, table);
+            }
+        }
+        if let Some(j) = join.as_mut() {
+            if !is_cte(&j.table) {
+                j.table = qualified_table_name(db, &j.table);
+            }
+        }
     }
 
     /// `QueryContext::QueryStatement`: a **retryable** conflict re-runs the
@@ -1360,9 +2082,7 @@ impl Engine {
                     self.txn.wait_bottom_progress(before).await;
                     continue;
                 }
-                Err(Error::TxnConflictNoRetry(reason)) => {
-                    return Err(Error::TxnConflictNoRetry(reason))
-                }
+                Err(error @ Error::TxnConflictNoRetry(_)) => return Err(error),
                 other => return other,
             }
         }
@@ -1433,28 +2153,32 @@ impl Engine {
     }
 
     pub(crate) async fn execute_stmt_inner(&self, stmt: &Statement) -> Result<QueryResult> {
-        match stmt {
+        if let Some(result) = self.execute_stmt_schema_ddl(stmt).await {
+            return result;
+        }
+        if let Some(result) = self.execute_stmt_snapshot(stmt).await {
+            return result;
+        }
+        if let Some(result) = self.execute_stmt_data(stmt).await {
+            return result;
+        }
+        if let Some(result) = self.execute_stmt_meta(stmt).await {
+            return result;
+        }
+        Err(Error::Unrecoverable("Unknown statement type".to_string()))
+    }
+
+    async fn execute_stmt_schema_ddl(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        Some(match stmt {
             Statement::CreateTable { .. } => self.stmt_create_table(stmt).await,
             Statement::RenameTable { .. } => self.stmt_rename_table(stmt).await,
             Statement::AlterTableDropColumn { .. } => self.stmt_alter_table_drop_column(stmt).await,
             Statement::AlterTableAdd { .. } => self.stmt_alter_table_add(stmt).await,
-            // `USE` is handled by `execute`; reaching here is a no-op.
-            Statement::Use { .. } => Ok(QueryResult::values(vec![], Vec::new())),
             Statement::CreateDatabase {
                 name,
                 if_not_exists,
-            } => {
-                let db_name = name.clone();
-                self.ddl_commit_typed(
-                    TxnOp::CreateDatabase { db: name.clone() },
-                    || self.storage.catalog.create_database(name, *if_not_exists),
-                    move |batch| {
-                        crate::wal_bridge::create_database_command_from_batch(batch, &db_name)
-                    },
-                )
-                .await?;
-                Ok(QueryResult::CreatedDatabase { name: name.clone() })
-            }
+            } => self.stmt_create_database(name, *if_not_exists).await,
+            Statement::DropDatabase { .. } => self.stmt_drop_database(stmt).await,
             // A collection is the legacy alias of a table: the reference's
             // `PhysicalCreateCollection`/`PhysicalDropCollection` only check
             // that the node is writable and acknowledge with `OK`.
@@ -1464,144 +2188,21 @@ impl Engine {
             Statement::DropCollection { .. } => {
                 Ok(QueryResult::values(vec!["OK".to_string()], Vec::new()))
             }
-            Statement::DropDatabase { .. } => self.stmt_drop_database(stmt).await,
-            Statement::Show { .. } => self.stmt_show(stmt).await,
-            Statement::ShowTableIndex { table, index } => {
-                if self.storage.catalog.index_by_name(table, index)?.is_none() {
-                    return Err(Error::Invalid(format!(
-                        "index '{index}' does not exist on '{table}'"
-                    )));
-                }
-                Ok(QueryResult::values(vec![], Vec::new()))
-            }
-            // EXPLAIN only describes a plan; it must not execute the statement,
-            // but binding the plan surfaces a missing relation.
-            Statement::Explain { .. } => self.stmt_explain(stmt).await,
-            Statement::Copy { .. } => self.stmt_copy(stmt).await,
-            Statement::CreateIndex { .. } => self.stmt_create_index(stmt).await,
             Statement::DropTable { name, if_exists } => {
                 self.drop_table_direct(name, *if_exists).await
             }
+            Statement::CreateIndex { .. } => self.stmt_create_index(stmt).await,
             Statement::DropIndex {
                 name,
                 table,
                 if_exists,
             } => {
-                // `ON <table>` names the one index to drop. Without it (the
-                // reference does not accept that spelling) the name must be
-                // unique: two tables may each have an index of this name.
-                let table = if let Some(target) = table.as_ref() {
-                    // `ON <table>`: the target must be a live table, whether or
-                    // not the index exists. This matches the reference, which
-                    // reports TABLE_NOT_EXIST before it honours `IF EXISTS`.
-                    if self.storage.catalog.get_table_by_name(target)?.is_none() {
-                        return Err(Error::Invalid(format!("table '{target}' does not exist")));
-                    }
-                    // Cached per-table lookup: no need to scan every index.
-                    let exists = self
-                        .storage
-                        .catalog
-                        .indexes_of_table(target)?
-                        .iter()
-                        .any(|im| im.name == *name);
-                    if !exists {
-                        if *if_exists {
-                            return Ok(QueryResult::DroppedIndex {
-                                name: name.clone(),
-                                existed: false,
-                            });
-                        }
-                        return Err(Error::Invalid(format!("index '{name}' does not exist")));
-                    }
-                    target.clone()
-                } else {
-                    // No `ON <table>`: the name may be used by several tables,
-                    // so look it up once and prefer the session's active
-                    // database before reporting a cross-database ambiguity.
-                    let all_owners: Vec<String> = self
-                        .storage
-                        .catalog
-                        .list_indexes()?
-                        .into_iter()
-                        .filter(|im| im.name == *name)
-                        .map(|im| im.table)
-                        .collect();
-                    let session_db = self.db().to_ascii_lowercase();
-                    let in_session_db: Vec<String> = all_owners
-                        .iter()
-                        .filter(|t| {
-                            t.split_once('.')
-                                .is_some_and(|(db, _)| db.eq_ignore_ascii_case(&session_db))
-                        })
-                        .cloned()
-                        .collect();
-                    let owners = if in_session_db.is_empty() {
-                        all_owners
-                    } else {
-                        in_session_db
-                    };
-                    let Some(first) = owners.first().cloned() else {
-                        if *if_exists {
-                            return Ok(QueryResult::DroppedIndex {
-                                name: name.clone(),
-                                existed: false,
-                            });
-                        }
-                        return Err(Error::Invalid(format!("index '{name}' does not exist")));
-                    };
-                    if owners.iter().any(|t| *t != first) {
-                        let tables: Vec<&str> = owners.iter().map(String::as_str).collect();
-                        return Err(Error::Invalid(format!(
-                            "index '{name}' exists on more than one table ({}); \
-                             use DROP INDEX {name} ON <table>",
-                            tables.join(", ")
-                        )));
-                    }
-                    first
-                };
-                let dropped = {
-                    let cmd_table = table.clone();
-                    let cmd_name = name.clone();
-                    let drop_table = table.clone();
-                    self.ddl_commit_typed_then(
-                        TxnOp::DropIndex {
-                            table: table.clone(),
-                            index: name.clone(),
-                        },
-                        || self.storage.catalog.drop_index(&table, name),
-                        move |batch| Self::drop_index_command(&cmd_table, &cmd_name, batch),
-                        move |engine: &Engine, dropped| {
-                            if let Some(id) = dropped.and_then(|d| d.index_id) {
-                                // Clear only the record actually marked under
-                                // the table DDL lock: an index id is unique
-                                // within the table, and taking it from the
-                                // commit rather than the pre-lock lookup avoids
-                                // clearing a superseded id after a concurrent
-                                // DROP + CREATE of the same name.
-                                engine.drop_index_storage(&drop_table, DropScope::Record(id));
-                            }
-                        },
-                    )
-                    .await?
-                };
-                Ok(QueryResult::DroppedIndex {
-                    name: name.clone(),
-                    existed: dropped.is_some(),
-                })
-            }
-            Statement::InsertSelect {
-                table,
-                columns,
-                query,
-            } => {
-                self.insert_from_select(table, columns.as_deref(), query)
+                self.stmt_drop_index(name, table.as_deref(), *if_exists)
                     .await
             }
             // The reference has no `CREATE TABLE … AS SELECT`: the statement
             // reaches its binder as a table definition without columns and
-            // fails there (`Status::NoColumnDefined`,
-            // `query_context_impl.cpp:238`). Rejecting it with the same message
-            // keeps the two engines indistinguishable to a client.
+            // fails there (`Status::NoColumnDefined`).
             Statement::CreateTableAs { name, .. } => {
                 // `CreateTableInfo::table_name_`, not the qualified name.
                 let table = name.rsplit('.').next().unwrap_or(name.as_str());
@@ -1612,149 +2213,52 @@ impl Engine {
             // The reference has no view implementation: `PhysicalCreateView` is
             // an empty stub and the DDL dispatch does not know the statement,
             // so both statements die in
-            // `UnrecoverableException("Unknown DDL type")`
-            // (`query_context_impl.cpp:467` for CREATE, `:489` for DROP). Just
-            // as with CTAS, the port reports the same failure instead of
-            // keeping a mechanism the reference does not have.
+            // `UnrecoverableException("Unknown DDL type")`.
             Statement::CreateView { .. } | Statement::DropView { .. } => {
                 Err(Error::Unrecoverable("Unknown DDL type".to_string()))
             }
-            Statement::Describe { table } => self.describe_table(table).await,
-            // C++ `PhysicalFlush`: `DATA` runs a checkpoint, `CATALOG` the
-            // catalog-store flush, and the other two are "not supported" (the
-            // reference answers `Status::NotSupport("Flush log"/"Flush buffer")`).
-            Statement::Flush { kind } => {
-                match kind {
-                    parser::ast::FlushKind::Data => self.flush().await?,
-                    parser::ast::FlushKind::Catalog => {
-                        self.ensure_writable()?;
-                        self.txn.flush().await?;
-                    }
-                    parser::ast::FlushKind::Log => {
-                        return Err(Error::NotSupport("Flush log".into()))
-                    }
-                    parser::ast::FlushKind::Buffer => {
-                        return Err(Error::NotSupport("Flush buffer".into()))
-                    }
-                }
-                Ok(QueryResult::values(vec![], Vec::new()))
-            }
-            Statement::Utility { .. } => Ok(QueryResult::values(vec![], Vec::new())),
-            Statement::SetConfig { key, value } => {
-                // a known key with an out-of-range/malformed value is rejected
-                if let Some(msg) = invalid_config_value(key, value) {
-                    return Err(Error::Invalid(msg));
-                }
-                // cache knobs cannot be changed while the cache is off
-                if key.to_ascii_lowercase().starts_with("cache_result")
-                    && value != "off"
-                    && !self.result_cache_enabled()
-                {
-                    return Err(Error::Invalid(format!(
-                        "config '{key}' is unavailable while result_cache is off"
-                    )));
-                }
-                let key = key.to_ascii_lowercase();
-                let bias = match key.as_str() {
-                    "time_zone_bias" => Some(value.trim().parse::<i32>().ok()),
-                    "time_zone" => Some(common::datetime::time_zone_bias_from_str(value)),
-                    _ => None,
-                };
-                let bias = bias
-                    .map(|hours| {
-                        hours.filter(|h| (-12..=12).contains(h)).ok_or_else(|| {
-                            Error::Invalid(format!(
-                                "invalid value '{value}' for {key} (expected a time zone bias from -12 to 12 hours)"
-                            ))
-                        })
-                    })
-                    .transpose()?;
-                let clear_cache = key == "result_cache" && value.eq_ignore_ascii_case("clear");
-                {
-                    let mut config = self.context.config.lock().unwrap();
-                    config.insert(key, value.clone());
-                    if let Some(hours) = bias {
-                        // Apply the same validated value while the settings lock serializes writes.
-                        common::datetime::set_time_zone_bias_hours(hours);
-                    }
-                }
-                // `SET CONFIG result_cache "clear"` empties the cache.
-                if clear_cache {
-                    self.result_cache.lock().unwrap().clear();
-                    self.plan_cache.clear();
-                }
-                Ok(QueryResult::values(vec![], Vec::new()))
-            }
-            Statement::ShowVariable { key } => {
-                let cache_var = key.to_ascii_lowercase();
-                if cache_var.starts_with("cache_result") && !self.result_cache_enabled() {
-                    return Err(Error::Invalid(format!(
-                        "variable '{key}' is unavailable while result_cache is off"
-                    )));
-                }
-                let v = if cache_var == "cache_result_num" {
-                    self.result_cache.lock().unwrap().len().to_string()
-                } else {
-                    self.context
-                        .config
-                        .lock()
-                        .unwrap()
-                        .get(&key.to_ascii_lowercase())
-                        .cloned()
-                        .unwrap_or_else(|| "0".to_string())
-                };
-                Ok(QueryResult::values(vec![], vec![vec![Value::Str(v)]]))
-            }
-            Statement::ShowTableColumns { table } => Ok(QueryResult::values(
-                vec![],
-                self.table_column_display_rows(table).await?,
-            )),
-            // `SHOW TABLE <t>`: two columns (`name`, `value`) with the six
-            // label/value rows from `physical_show_table_impl.cpp`.
-            Statement::ShowTable { table } => {
-                let meta = self.display_table_meta(table).await?;
-                let (db, name) = table
-                    .split_once('.')
-                    .unwrap_or(("default_db", table.as_str()));
-                Ok(QueryResult::values(
-                    vec!["name".to_string(), "value".to_string()],
-                    text_rows(vec![
-                        vec!["database_name".to_string(), db.to_string()],
-                        vec!["table_name".to_string(), name.to_string()],
-                        vec!["table_comment".to_string(), String::new()],
-                        vec!["storage_directory".to_string(), String::new()],
-                        vec!["column_count".to_string(), meta.columns.len().to_string()],
-                        vec!["segment_count".to_string(), "0".to_string()],
-                    ]),
-                ))
-            }
+            _ => return None,
+        })
+    }
+
+    async fn execute_stmt_snapshot(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        Some(match stmt {
             Statement::CreateSnapshot { name, table } => {
-                self.create_table_snapshot(&self.db(), table, name).await?;
-                Ok(QueryResult::values(vec![], Vec::new()))
+                Self::snapshot_result(self.create_table_snapshot(&self.db(), table, name).await)
             }
             Statement::CreateDatabaseSnapshot { name, database } => {
-                self.create_database_snapshot(name, database).await?;
-                Ok(QueryResult::values(vec![], Vec::new()))
+                Self::snapshot_result(self.create_database_snapshot(name, database).await)
             }
             Statement::CreateSystemSnapshot { name } => {
-                self.create_system_snapshot(name).await?;
-                Ok(QueryResult::values(vec![], Vec::new()))
+                Self::snapshot_result(self.create_system_snapshot(name).await)
             }
-            Statement::DropSnapshot { name } => {
-                self.drop_snapshot(name)?;
-                Ok(QueryResult::values(vec![], Vec::new()))
-            }
+            Statement::DropSnapshot { name } => Self::snapshot_result(self.drop_snapshot(name)),
             Statement::RestoreSnapshot { name } => {
-                self.restore_table_snapshot(name).await?;
-                Ok(QueryResult::values(vec![], Vec::new()))
+                Self::snapshot_result(self.restore_table_snapshot(name).await)
             }
             Statement::RestoreDatabaseSnapshot { name } => {
-                self.restore_database_snapshot(name).await?;
-                Ok(QueryResult::values(vec![], Vec::new()))
+                Self::snapshot_result(self.restore_database_snapshot(name).await)
             }
             Statement::RestoreSystemSnapshot { name } => {
-                self.restore_system_snapshot(name).await?;
-                Ok(QueryResult::values(vec![], Vec::new()))
+                Self::snapshot_result(self.restore_system_snapshot(name).await)
+            }
+            _ => return None,
+        })
+    }
+
+    fn snapshot_result(result: Result<()>) -> Result<QueryResult> {
+        result.map(|()| QueryResult::values(vec![], Vec::new()))
+    }
+
+    async fn execute_stmt_data(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        Some(match stmt {
+            Statement::InsertSelect {
+                table,
+                columns,
+                query,
+            } => {
+                self.insert_from_select(table, columns.as_deref(), query)
+                    .await
             }
             Statement::Insert {
                 table,
@@ -1767,7 +2271,277 @@ impl Engine {
             Statement::Delete { .. } => self.stmt_delete(stmt).await,
             Statement::Update { .. } => self.stmt_update(stmt).await,
             Statement::Select { .. } => self.stmt_select(stmt).await,
+            // EXPLAIN only describes a plan; it must not execute the statement,
+            // but binding the plan surfaces a missing relation.
+            Statement::Explain { .. } => self.stmt_explain(stmt).await,
+            Statement::Copy { .. } => self.stmt_copy(stmt).await,
+            Statement::Describe { table } => self.describe_table(table).await,
+            _ => return None,
+        })
+    }
+
+    async fn execute_stmt_meta(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+        Some(match stmt {
+            // `USE` is handled by `execute`; reaching here is a no-op.
+            Statement::Use { .. } => Ok(QueryResult::values(vec![], Vec::new())),
+            Statement::Utility { .. } => Ok(QueryResult::values(vec![], Vec::new())),
+            Statement::Show { .. } => self.stmt_show(stmt).await,
+            Statement::ShowTableIndex { table, index } => self.stmt_show_table_index(table, index),
+            Statement::ShowTableColumns { table } => self
+                .table_column_display_rows(table)
+                .await
+                .map(|rows| QueryResult::values(vec![], rows)),
+            // `SHOW TABLE <t>`: two columns (`name`, `value`) with the six
+            // label/value rows from `physical_show_table_impl.cpp`.
+            Statement::ShowTable { table } => self.stmt_show_table(table).await,
+            Statement::ShowVariable { key } => self.stmt_show_variable(key),
+            Statement::SetConfig { key, value } => self.stmt_set_config(key, value),
+            // C++ `PhysicalFlush`: `DATA` runs a checkpoint, `CATALOG` the
+            // catalog-store flush, and the other two are "not supported".
+            Statement::Flush { kind } => self.stmt_flush(*kind).await,
+            _ => return None,
+        })
+    }
+
+    async fn stmt_create_database(&self, name: &str, if_not_exists: bool) -> Result<QueryResult> {
+        let db_name = name.to_string();
+        self.ddl_commit_typed(
+            TxnOp::CreateDatabase {
+                db: name.to_string(),
+            },
+            || self.storage.catalog.create_database(name, if_not_exists),
+            move |batch| crate::wal_bridge::create_database_command_from_batch(batch, &db_name),
+        )
+        .await?;
+        Ok(QueryResult::CreatedDatabase {
+            name: name.to_string(),
+        })
+    }
+
+    async fn stmt_drop_index(
+        &self,
+        name: &str,
+        table: Option<&str>,
+        if_exists: bool,
+    ) -> Result<QueryResult> {
+        let DropIndexTarget::Table(table) =
+            self.drop_index_resolve_table(name, table, if_exists)?
+        else {
+            return Ok(QueryResult::DroppedIndex {
+                name: name.to_string(),
+                existed: false,
+            });
+        };
+        let dropped = {
+            let cmd_table = table.clone();
+            let cmd_name = name.to_string();
+            let drop_table = table.clone();
+            self.ddl_commit_typed_then(
+                TxnOp::DropIndex {
+                    table: table.clone(),
+                    index: name.to_string(),
+                },
+                || self.storage.catalog.drop_index(&table, name),
+                move |batch| Self::drop_index_command(&cmd_table, &cmd_name, batch),
+                move |engine: &Engine, dropped| {
+                    if let Some(id) = dropped.and_then(|d| d.index_id) {
+                        // Clear only the record actually marked under the table
+                        // DDL lock: an index id is unique within the table.
+                        engine.drop_index_storage(&drop_table, DropScope::Record(id));
+                    }
+                },
+            )
+            .await?
+        };
+        Ok(QueryResult::DroppedIndex {
+            name: name.to_string(),
+            existed: dropped.is_some(),
+        })
+    }
+
+    fn drop_index_resolve_table(
+        &self,
+        name: &str,
+        table: Option<&str>,
+        if_exists: bool,
+    ) -> Result<DropIndexTarget> {
+        // `ON <table>` names the one index to drop. Without it (the reference
+        // does not accept that spelling) the name must be unique: two tables
+        // may each have an index of this name.
+        let Some(target) = table else {
+            return self.drop_index_owner_by_name(name, if_exists);
+        };
+        // `ON <table>`: the target must be a live table, whether or not the
+        // index exists. This matches the reference, which reports
+        // TABLE_NOT_EXIST before it honours `IF EXISTS`.
+        if self.table_meta_lookup(target)?.is_none() {
+            return Err(Error::Invalid(format!("table '{target}' does not exist")));
         }
+        let exists = self
+            .storage
+            .catalog
+            .indexes_of_table(target)?
+            .iter()
+            .any(|im| im.name == name);
+        if !exists {
+            return Self::drop_index_missing(name, if_exists);
+        }
+        Ok(DropIndexTarget::Table(target.to_string()))
+    }
+
+    fn drop_index_missing(name: &str, if_exists: bool) -> Result<DropIndexTarget> {
+        if if_exists {
+            return Ok(DropIndexTarget::NotExisted);
+        }
+        Err(Error::Invalid(format!("index '{name}' does not exist")))
+    }
+
+    fn drop_index_owner_by_name(&self, name: &str, if_exists: bool) -> Result<DropIndexTarget> {
+        // No `ON <table>`: the name may be used by several tables, so look it
+        // up once and prefer the session's active database before reporting a
+        // cross-database ambiguity.
+        let all_owners: Vec<String> = self
+            .storage
+            .catalog
+            .list_indexes()?
+            .into_iter()
+            .filter(|im| im.name == name)
+            .map(|im| im.table)
+            .collect();
+        let session_db = self.db().to_ascii_lowercase();
+        let in_session_db: Vec<String> = all_owners
+            .iter()
+            .filter(|t| {
+                t.split_once('.')
+                    .is_some_and(|(db, _)| db.eq_ignore_ascii_case(&session_db))
+            })
+            .cloned()
+            .collect();
+        let owners = if in_session_db.is_empty() {
+            all_owners
+        } else {
+            in_session_db
+        };
+        let Some(first) = owners.first().cloned() else {
+            return Self::drop_index_missing(name, if_exists);
+        };
+        if owners.iter().any(|t| *t != first) {
+            let tables: Vec<&str> = owners.iter().map(String::as_str).collect();
+            return Err(Error::Invalid(format!(
+                "index '{name}' exists on more than one table ({}); \
+                 use DROP INDEX {name} ON <table>",
+                tables.join(", ")
+            )));
+        }
+        Ok(DropIndexTarget::Table(first))
+    }
+
+    fn stmt_show_table_index(&self, table: &str, index: &str) -> Result<QueryResult> {
+        if self.storage.catalog.index_by_name(table, index)?.is_none() {
+            return Err(Error::Invalid(format!(
+                "index '{index}' does not exist on '{table}'"
+            )));
+        }
+        Ok(QueryResult::values(vec![], Vec::new()))
+    }
+
+    async fn stmt_show_table(&self, table: &str) -> Result<QueryResult> {
+        let meta = self.display_table_meta(table).await?;
+        let (db, name) = table.split_once('.').unwrap_or(("default_db", table));
+        Ok(QueryResult::values(
+            vec!["name".to_string(), "value".to_string()],
+            text_rows(vec![
+                vec!["database_name".to_string(), db.to_string()],
+                vec!["table_name".to_string(), name.to_string()],
+                vec!["table_comment".to_string(), String::new()],
+                vec!["storage_directory".to_string(), String::new()],
+                vec!["column_count".to_string(), meta.columns.len().to_string()],
+                vec!["segment_count".to_string(), "0".to_string()],
+            ]),
+        ))
+    }
+
+    fn stmt_show_variable(&self, key: &str) -> Result<QueryResult> {
+        let cache_var = key.to_ascii_lowercase();
+        if cache_var.starts_with("cache_result") && !self.result_cache_enabled() {
+            return Err(Error::Invalid(format!(
+                "variable '{key}' is unavailable while result_cache is off"
+            )));
+        }
+        let v = if cache_var == "cache_result_num" {
+            self.result_cache.lock().unwrap().len().to_string()
+        } else {
+            self.context
+                .config
+                .lock()
+                .unwrap()
+                .get(&key.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| "0".to_string())
+        };
+        Ok(QueryResult::values(vec![], vec![vec![Value::Str(v)]]))
+    }
+
+    fn stmt_set_config(&self, key: &str, value: &str) -> Result<QueryResult> {
+        // a known key with an out-of-range/malformed value is rejected
+        if let Some(msg) = invalid_config_value(key, value) {
+            return Err(Error::Invalid(msg));
+        }
+        // cache knobs cannot be changed while the cache is off
+        if key.to_ascii_lowercase().starts_with("cache_result")
+            && value != "off"
+            && !self.result_cache_enabled()
+        {
+            return Err(Error::Invalid(format!(
+                "config '{key}' is unavailable while result_cache is off"
+            )));
+        }
+        let key = key.to_ascii_lowercase();
+        let bias = match key.as_str() {
+            "time_zone_bias" => Some(value.trim().parse::<i32>().ok()),
+            "time_zone" => Some(common::datetime::time_zone_bias_from_str(value)),
+            _ => None,
+        };
+        let bias = bias
+            .map(|hours| {
+                hours
+                    .filter(|h| (-12..=12).contains(h))
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "invalid value '{value}' for {key} (expected a time zone bias from -12 to 12 hours)"
+                        ))
+                    })
+            })
+            .transpose()?;
+        let clear_cache = key == "result_cache" && value.eq_ignore_ascii_case("clear");
+        {
+            let mut config = self.context.config.lock().unwrap();
+            config.insert(key, value.to_string());
+            if let Some(hours) = bias {
+                // Apply the same validated value while the settings lock
+                // serializes writes.
+                common::datetime::set_time_zone_bias_hours(hours);
+            }
+        }
+        // `SET CONFIG result_cache "clear"` empties the cache.
+        if clear_cache {
+            self.result_cache.lock().unwrap().clear();
+            self.plan_cache.clear();
+        }
+        Ok(QueryResult::values(vec![], Vec::new()))
+    }
+
+    async fn stmt_flush(&self, kind: parser::ast::FlushKind) -> Result<QueryResult> {
+        match kind {
+            parser::ast::FlushKind::Data => self.flush().await?,
+            parser::ast::FlushKind::Catalog => {
+                self.ensure_writable()?;
+                self.txn.flush().await?;
+            }
+            parser::ast::FlushKind::Log => return Err(Error::NotSupport("Flush log".into())),
+            parser::ast::FlushKind::Buffer => return Err(Error::NotSupport("Flush buffer".into())),
+        }
+        Ok(QueryResult::values(vec![], Vec::new()))
     }
 
     /// Rejects a declared vector-like dimension the engine cannot store: a zero
@@ -1807,75 +2581,16 @@ impl Engine {
         // `MULTIVECTOR(… ) WITH (STORAGE=…)` options are validated at DDL
         // time: a bad codec or an element type it cannot store is rejected
         // here, not at the first block write.
-        for c in columns {
-            let _ = multivector_storage_codec(&c.type_text)?;
-        }
-        // A sparse column written as `SPARSE(elem, dim)` may declare 0
-        // (an unknown bound); a negative one is invalid.
-        for c in columns {
-            let up = c.type_text.to_ascii_uppercase();
-            if up.starts_with("SPARSE(") {
-                let inner = c.type_text[c.type_text.find('(').unwrap() + 1..].trim_end_matches(')');
-                let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-                // Two spellings reach us: `SPARSE(elem, dim)` (the
-                // reference DDL) and `Sparse(elem, index_type, dim)` (the
-                // REST physical type). The three-part form's index type
-                // must be an integer width.
-                let (idx_ty, dim_part) = if parts.len() >= 3 {
-                    (Some(parts[1]), parts[2])
-                } else {
-                    (None, parts[1])
-                };
-                if let Some(idx_ty) = idx_ty {
-                    let t = idx_ty.to_ascii_lowercase();
-                    let int_like = [
-                        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
-                        "tinyint", "smallint", "int", "bigint",
-                    ]
-                    .contains(&t.as_str());
-                    if !int_like {
-                        return Err(Error::Invalid(format!(
-                            "invalid sparse index type '{idx_ty}' for column '{}'",
-                            c.name
-                        )));
-                    }
-                }
-                if parts.len() >= 2 {
-                    let dim: i64 = dim_part.parse().unwrap_or(0);
-                    // The reference rejects a zero bound at DDL time, but
-                    // the SDK's `sparse,0,…` column type (physical type
-                    // dimension 0) is accepted.
-                    let allow_zero = ALLOW_ZERO_SPARSE
-                        .try_with(|allowed| *allowed)
-                        .unwrap_or(false)
-                        // the REST physical-type spelling declares an
-                        // unknown bound as 0
-                        || parts.len() >= 3;
-                    if dim < 0 || (dim == 0 && !allow_zero) {
-                        return Err(Error::Invalid(format!(
-                            "invalid sparse dimension {dim} for column '{}'",
-                            c.name
-                        )));
-                    }
-                }
-            }
-        }
-        // A vector-like column's declared dimension must be positive.
-        for c in columns {
-            Self::validate_declared_dimension(&c.name, &c.type_text)?;
-        }
-        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        let defaults: Vec<Option<String>> = columns
-            .iter()
-            .map(|c| {
-                c.default
-                    .as_ref()
-                    .map(|l| normalize_default(&c.type_text, &l.to_slt_string()))
-            })
-            .collect();
-        let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
-        let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
-        let comments: Vec<Option<String>> = columns.iter().map(|c| c.comment.clone()).collect();
+        validate_create_table_columns(columns)?;
+        let ColumnSpecArrays {
+            names,
+            defaults,
+            not_nulls,
+            types,
+            comments,
+        } = column_spec_arrays(columns, |c, l| {
+            normalize_default(&c.type_text, &l.to_slt_string())
+        });
         let sparse_stores = sparse_store_hints(columns);
         // `WITH (bloom_filter_columns = '…')`: which columns ask for a
         // binary-fuse prefilter (`logical_planner_impl.cpp:690`).
@@ -1908,30 +2623,7 @@ impl Engine {
                 // The reference puts the flag into the WAL command itself
                 // (`TableDef::WriteAdv` -> `ColumnDef::WriteAdv`), not into
                 // the catalog, whose `ColumnDef::ToJson` omits it.
-                move |batch| {
-                    let (db, bare) = split_table_name(&cmd_name);
-                    let cmd =
-                        crate::wal_bridge::create_table_command_from_batch(batch, &db, &bare)?;
-                    match cmd {
-                        storage::WalCmd::CreateTable {
-                            db_name,
-                            db_id,
-                            table_id,
-                            mut table_def,
-                        } => {
-                            for (i, column) in table_def.columns.iter_mut().enumerate() {
-                                column.build_bloom_filter = bloom.get(i).copied().unwrap_or(false);
-                            }
-                            Some(storage::WalCmd::CreateTable {
-                                db_name,
-                                db_id,
-                                table_id,
-                                table_def,
-                            })
-                        }
-                        other => Some(other),
-                    }
-                },
+                move |batch| create_table_bloom_cmd(batch, &cmd_name, &bloom),
                 false,
             )
             .await;
@@ -1965,7 +2657,7 @@ impl Engine {
             .catalog
             .get_table_by_name(table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
+        if self.table_meta_lookup(new_name)?.is_some() {
             return Err(Error::Invalid(format!("table '{new_name}' already exists")));
         }
         let _ = meta;
@@ -2020,7 +2712,7 @@ impl Engine {
             move |_| rename_cmd,
         )
         .await?;
-        if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
+        if let Some(meta) = self.table_meta_lookup(new_name)? {
             self.register_table_ids(&meta);
         }
         Ok(QueryResult::values(vec![], Vec::new()))
@@ -2096,39 +2788,7 @@ impl Engine {
             move |engine: &Engine, id, commit_ts| {
                 let table = effect_table;
                 let column = effect_column;
-                Box::pin(async move {
-                    // A buffered row has no block file to leave alone. The
-                    // column is **retired by id**, not removed: its cells
-                    // stay until a checkpoint bounded at or after this
-                    // commit has written them, because a bound before the
-                    // DROP still has to write that column and the buffer is
-                    // the only copy of its unreached rows.
-                    //
-                    // The retirement is stamped with the DROP's own commit
-                    // ts, which is finite: `u64::MAX` was a value no
-                    // checkpoint bound ever reaches, so the cells stayed for
-                    // the life of the process and every later insert kept
-                    // writing a default for them.
-                    if let Some(id) = id {
-                        engine.patch_buffered_drop_column(&table, id, commit_ts);
-                    }
-                    // Registry cleanup and index rebuilds are part of the
-                    // DROP's bottom work and stay inside the owned task until
-                    // publication.
-                    engine.drop_index_storage(&table, DropScope::Column(&column));
-                    let remaining: Vec<(String, u64)> = engine
-                        .storage
-                        .catalog
-                        .indexes_of_table(&table)?
-                        .into_iter()
-                        .filter(|i| is_secondary_kind(&i.index_type))
-                        .map(|i| (i.column, i.id))
-                        .collect();
-                    for (col, id) in remaining {
-                        engine.build_secondary_index(table.clone(), col, id).await?;
-                    }
-                    Ok(())
-                })
+                Box::pin(engine.finish_drop_column_effects(table, column, id, commit_ts))
             },
             move |_engine: &Engine, _batch| dc_cmd,
         )
@@ -2137,6 +2797,46 @@ impl Engine {
             id: 0,
             name: table.clone(),
         })
+    }
+
+    async fn finish_drop_column_effects(
+        &self,
+        table: String,
+        column: String,
+        id: Option<u64>,
+        commit_ts: u64,
+    ) -> Result<()> {
+        // A buffered row has no block file to leave alone. The
+        // column is **retired by id**, not removed: its cells
+        // stay until a checkpoint bounded at or after this
+        // commit has written them, because a bound before the
+        // DROP still has to write that column and the buffer is
+        // the only copy of its unreached rows.
+        //
+        // The retirement is stamped with the DROP's own commit
+        // ts, which is finite: `u64::MAX` was a value no
+        // checkpoint bound ever reaches, so the cells stayed for
+        // the life of the process and every later insert kept
+        // writing a default for them.
+        if let Some(id) = id {
+            self.patch_buffered_drop_column(&table, id, commit_ts);
+        }
+        // Registry cleanup and index rebuilds are part of the
+        // DROP's bottom work and stay inside the owned task until
+        // publication.
+        self.drop_index_storage(&table, DropScope::Column(&column));
+        let remaining: Vec<(String, u64)> = self
+            .storage
+            .catalog
+            .indexes_of_table(&table)?
+            .into_iter()
+            .filter(|i| is_secondary_kind(&i.index_type))
+            .map(|i| (i.column, i.id))
+            .collect();
+        for (col, id) in remaining {
+            self.build_secondary_index(table.clone(), col, id).await?;
+        }
+        Ok(())
     }
 
     /// `Statement::AlterTableAdd`; split out of `execute_stmt_inner`.
@@ -2148,31 +2848,14 @@ impl Engine {
         self.invalidate_block_mirror(table);
         // A column may not be added twice (`DUPLICATE_COLUMN_NAME`).
         let existing = self.table_schema(table)?;
-        let mut seen: Vec<String> = existing.clone();
-        for c in columns {
-            if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
-                return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
-            }
-            Self::validate_declared_dimension(&c.name, &c.type_text)?;
-            let _ = multivector_storage_codec(&c.type_text)?;
-            seen.push(c.name.clone());
-        }
-        // `ADD COLUMN … NOT NULL` requires a default for existing rows.
-        for c in columns {
-            if c.not_null && c.default.is_none() {
-                return Err(Error::Invalid(format!(
-                    "column '{}' is NOT NULL but has no default",
-                    c.name
-                )));
-            }
-        }
-        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        let defaults: Vec<Option<String>> = columns
-            .iter()
-            .map(|c| c.default.as_ref().map(|l| l.to_slt_string()))
-            .collect();
-        let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
-        let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
+        validate_added_columns(&existing, columns)?;
+        let ColumnSpecArrays {
+            names,
+            defaults,
+            not_nulls,
+            types,
+            ..
+        } = column_spec_arrays(columns, |_, l| l.to_slt_string());
         let sparse_stores = sparse_store_hints(columns);
         let bare = table.rsplit('.').next().unwrap_or(table).to_string();
         let base_index = self.table_schema(table)?.len() as u32;
@@ -2186,12 +2869,7 @@ impl Engine {
         // The cells the new columns take in the rows that are still
         // buffered, and the block files they need: computed here,
         // applied only once the transaction has won its conflicts.
-        let added: Vec<Value> = (0..names.len())
-            .map(|k| match defaults.get(k) {
-                Some(Some(d)) => Value::from_literal(&default_literal(d)),
-                _ => Value::Null,
-            })
-            .collect();
+        let added = added_column_cells(&defaults);
         let effect_table = table.to_string();
         let typed_table = table.to_string();
         self.ddl_commit_with_effects(
@@ -2330,60 +3008,66 @@ impl Engine {
             // `SHOW SNAPSHOTS` lists every snapshot directory
             // (`physical_show_list_snapshots_impl.cpp`): name, scope,
             // creation time, commit ts and size.
-            Some("snapshots") => {
-                let briefs = self.show_snapshot_briefs(None).await?;
-                materialization::reserve_elements::<Vec<Value>>(briefs.len())?;
-                let mut rows = Vec::with_capacity(briefs.len());
-                for brief in briefs {
-                    materialization::reserve_elements::<Value>(5)?;
-                    materialization::reserve_elements::<u8>(brief.name.len().saturating_add(64))?;
-                    rows.push(vec![
-                        Value::Str(brief.name),
-                        Value::Str(brief.scope),
-                        Value::Str(brief.create_time),
-                        Value::Str(brief.commit_ts.to_string()),
-                        Value::Str(crate::snapshot::SnapshotBrief::format_size(brief.size)),
-                    ]);
-                }
-                Ok(QueryResult::values(
-                    vec![
-                        "name".into(),
-                        "scope".into(),
-                        "time".into(),
-                        "commit".into(),
-                        "size".into(),
-                    ],
-                    rows,
-                ))
-            }
+            Some("snapshots") => self.show_snapshots_result().await,
             // `SHOW SNAPSHOT <name>` describes one
             // (`physical_show_snapshot_impl.cpp`).
             Some("snapshot") => {
-                let name = words.next().unwrap_or_default();
-                let brief = self
-                    .show_snapshot_briefs(Some(name))
-                    .await?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| Error::Unknown(format!("can't find snapshot: {name}")))?;
-                materialization::reserve_elements::<(Vec<Value>, [Value; 2])>(5)?;
-                materialization::reserve_elements::<u8>(brief.name.len().saturating_add(160))?;
-                Ok(QueryResult::values(
-                    vec!["name".to_string(), "value".to_string()],
-                    text_rows(vec![
-                        vec!["snapshot_name".to_string(), brief.name],
-                        vec!["snapshot_scope".to_string(), brief.scope],
-                        vec!["create_time".to_string(), brief.create_time],
-                        vec!["commit_timestamp".to_string(), brief.commit_ts.to_string()],
-                        vec![
-                            "snapshot_size".to_string(),
-                            crate::snapshot::SnapshotBrief::format_size(brief.size),
-                        ],
-                    ]),
-                ))
+                self.show_snapshot_result(words.next().unwrap_or_default())
+                    .await
             }
             _ => Ok(QueryResult::values(vec![], Vec::new())),
         }
+    }
+
+    async fn show_snapshots_result(&self) -> Result<QueryResult> {
+        let briefs = self.show_snapshot_briefs(None).await?;
+        materialization::reserve_elements::<Vec<Value>>(briefs.len())?;
+        let mut rows = Vec::with_capacity(briefs.len());
+        for brief in briefs {
+            materialization::reserve_elements::<Value>(5)?;
+            materialization::reserve_elements::<u8>(brief.name.len().saturating_add(64))?;
+            rows.push(vec![
+                Value::Str(brief.name),
+                Value::Str(brief.scope),
+                Value::Str(brief.create_time),
+                Value::Str(brief.commit_ts.to_string()),
+                Value::Str(crate::snapshot::SnapshotBrief::format_size(brief.size)),
+            ]);
+        }
+        Ok(QueryResult::values(
+            vec![
+                "name".into(),
+                "scope".into(),
+                "time".into(),
+                "commit".into(),
+                "size".into(),
+            ],
+            rows,
+        ))
+    }
+
+    async fn show_snapshot_result(&self, name: &str) -> Result<QueryResult> {
+        let brief = self
+            .show_snapshot_briefs(Some(name))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Unknown(format!("can't find snapshot: {name}")))?;
+        materialization::reserve_elements::<(Vec<Value>, [Value; 2])>(5)?;
+        materialization::reserve_elements::<u8>(brief.name.len().saturating_add(160))?;
+        Ok(QueryResult::values(
+            vec!["name".to_string(), "value".to_string()],
+            text_rows(vec![
+                vec!["snapshot_name".to_string(), brief.name],
+                vec!["snapshot_scope".to_string(), brief.scope],
+                vec!["create_time".to_string(), brief.create_time],
+                vec!["commit_timestamp".to_string(), brief.commit_ts.to_string()],
+                vec![
+                    "snapshot_size".to_string(),
+                    crate::snapshot::SnapshotBrief::format_size(brief.size),
+                ],
+            ]),
+        ))
     }
 
     /// `Statement::Explain`; split out of `execute_stmt_inner`.
@@ -2391,6 +3075,7 @@ impl Engine {
         let Statement::Explain { kind, inner } = stmt else {
             unreachable!("stmt_explain is only called for Explain");
         };
+        let kind = *kind;
         let logical = matches!(
             kind,
             parser::ExplainKind::Logical | parser::ExplainKind::UnOpt | parser::ExplainKind::Opt
@@ -2402,346 +3087,10 @@ impl Engine {
                 "{inner:?}"
             ))?])
         } else {
-            match inner.as_ref() {
-                Statement::Select {
-                    from: Some(first),
-                    cross_tables,
-                    items,
-                    join,
-                    where_pred,
-                    group_by,
-                    having,
-                    order_by,
-                    limit,
-                    offset,
-                    distinct,
-                    ..
-                } if !cross_tables.is_empty() => {
-                    let tables = std::iter::once(first)
-                        .chain(cross_tables)
-                        .map(|name| Ok((name.clone(), self.table_schema(name)?)))
-                        .collect::<Result<Vec<_>>>()?;
-                    let plan = planner::plan_select(
-                        items,
-                        &tables,
-                        join.as_ref(),
-                        where_pred.as_ref(),
-                        group_by,
-                        having.as_deref(),
-                        order_by,
-                        *limit,
-                        *offset,
-                        *distinct,
-                    )?;
-                    let plan =
-                        if matches!(kind, parser::ExplainKind::UnOpt | parser::ExplainKind::Raw) {
-                            plan
-                        } else {
-                            planner::optimize::Optimizer::with_default_rules().optimize(plan)?
-                        };
-                    let text = materialization::format_output(format_args!("{plan:#?}"))?;
-                    materialization::reserve_elements::<u8>(text.len())?;
-                    materialization::reserve_elements::<String>(text.lines().count())?;
-                    Some(text.lines().map(str::to_owned).collect())
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join: Some(j),
-                    where_pred,
-                    search,
-                    ..
-                } if logical && search.is_none() => Some(crate::explain::explain_logical_join(
-                    items,
-                    t,
-                    &j.table,
-                    j,
-                    where_pred.as_ref(),
-                )),
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    group_by,
-                    search,
-                    ..
-                } if logical
-                    && join.is_none()
-                    && search.is_none()
-                    && crate::explain::has_aggregate(items) =>
-                {
-                    crate::explain::explain_logical_agg(items, t, group_by)
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    group_by,
-                    where_pred,
-                    search,
-                    ..
-                } if !logical
-                    && join.is_none()
-                    && search.is_none()
-                    && group_by.is_empty()
-                    && crate::explain::is_count_star_only(items) =>
-                {
-                    Some(crate::explain::explain_count_star(
-                        t,
-                        where_pred.as_ref(),
-                        self.multi_segment(t),
-                    ))
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    group_by,
-                    order_by,
-                    search,
-                    ..
-                } if join.is_none()
-                    && search.is_none()
-                    && crate::explain::is_distinct_agg_plan(items, group_by) =>
-                {
-                    Some(crate::explain::explain_distinct_agg(
-                        &crate::explain::DistinctAggPlan {
-                            items,
-                            table: t,
-                            group_by,
-                            order_by,
-                        },
-                    ))
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    group_by,
-                    having,
-                    order_by,
-                    search,
-                    ..
-                } if join.is_none()
-                    && search.is_none()
-                    && crate::explain::has_aggregate(items)
-                    && !group_by.is_empty()
-                    // A `DISTINCT` aggregate keeps the two stacked
-                    // aggregates (`MERGE HASH AGGREGATE` over `HASH
-                    // AGGREGATE`), which `explain_distinct_agg` prints.
-                    && !crate::explain::has_distinct_aggregate(items) =>
-                {
-                    Some(crate::explain::explain_group_agg(
-                        &crate::explain::HashAggPlan {
-                            items,
-                            table: t,
-                            group_by,
-                            having: having.as_deref(),
-                            order_by,
-                        },
-                    ))
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    group_by,
-                    having,
-                    order_by,
-                    search,
-                    ..
-                } if join.is_none()
-                    && search.is_none()
-                    && crate::explain::has_aggregate(items)
-                    && crate::explain::aggregates_renderable(items) =>
-                {
-                    Some(crate::explain::explain_hash_agg(
-                        &crate::explain::HashAggPlan {
-                            items,
-                            table: t,
-                            group_by,
-                            having: having.as_deref(),
-                            order_by,
-                        },
-                    ))
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    search: Some(s),
-                    where_pred,
-                    limit,
-                    offset,
-                    ..
-                } if join.is_none() => {
-                    let meta = self.table_meta(t)?;
-                    let indexed = self.indexed_columns(t)?;
-                    let plan = crate::explain_search::SearchPlan {
-                        items,
-                        table: t,
-                        search: s,
-                        limit: *limit,
-                        offset: *offset,
-                        where_pred: where_pred.as_ref(),
-                        schema: &meta.columns,
-                        types: &meta.types,
-                        indexed: &indexed,
-                        multi: self.multi_segment(t),
-                    };
-                    if matches!(kind, parser::ExplainKind::Fragment) {
-                        crate::explain_search::fragment_lines(&plan)
-                    } else {
-                        crate::explain_search::explain_search(&plan)
-                    }
-                }
-                Statement::Select {
-                    items,
-                    from: Some(t),
-                    join,
-                    where_pred,
-                    group_by,
-                    order_by,
-                    distinct,
-                    search,
-                    limit,
-                    ..
-                } if join.is_none()
-                    && group_by.is_empty()
-                    && !crate::explain::has_aggregate(items)
-                    && search.is_none() =>
-                {
-                    let meta = self.table_meta(t)?;
-                    let schema = &meta.columns;
-                    // Try to push the filter into an index scan first.
-                    let index_plan = match where_pred.as_ref() {
-                        Some(w) if !logical && !*distinct => {
-                            let indexed = self.indexed_columns(t)?;
-                            let index_names = self.index_name_pairs(t)?;
-                            let sparsegram = self.sparsegram_index_params(t)?;
-                            crate::explain::explain_index_scan(&crate::explain::IndexScanPlan {
-                                items,
-                                table: t,
-                                where_pred: w,
-                                order_by,
-                                limit: *limit,
-                                schema,
-                                types: &meta.types,
-                                indexed: &indexed,
-                                index_names: &index_names,
-                                sparsegram: &sparsegram,
-                            })
-                        }
-                        _ => None,
-                    };
-                    Some(index_plan.unwrap_or_else(|| {
-                        crate::explain::explain_select(&crate::explain::SelectPlan {
-                            items,
-                            table: t,
-                            where_pred: where_pred.as_ref(),
-                            order_by,
-                            distinct: *distinct,
-                            schema,
-                            logical,
-                            limit: *limit,
-                        })
-                    }))
-                }
-                Statement::Delete { table, where_pred } if logical => Some(
-                    crate::explain::explain_logical_delete(table, where_pred.as_ref()),
-                ),
-                Statement::Update {
-                    table,
-                    assignments,
-                    where_pred,
-                } => {
-                    let meta = self.table_meta(table)?;
-                    let mut changed: Vec<usize> = assignments
-                        .iter()
-                        .filter_map(|(c, _)| meta.columns.iter().position(|col| col == c))
-                        .collect();
-                    changed.sort_unstable();
-                    changed.dedup();
-                    // The decision also depends on the target rows: a row still
-                    // in the append buffer cannot be patched. Evaluate the same
-                    // static gate first (so an ineligible UPDATE explains
-                    // without touching rows), then narrow to the rows this
-                    // statement would target.
-                    let patched = if !self.patch_update_enabled()
-                        || self
-                            .patchable_columns_static(table, &meta.columns, &meta.types, &changed)
-                            .is_none()
-                    {
-                        Vec::new()
-                    } else if let Some(raw_pred) = where_pred {
-                        let resolved = self
-                            .resolve_subquery_pred(raw_pred, &HashMap::new(), &[])
-                            .await?;
-                        let compiled = planner::predicate_expr(&resolved, &meta.columns)?;
-                        let matched: Vec<usize> = self
-                            .rows_for_predicate(table, Some(&resolved))
-                            .await?
-                            .into_iter()
-                            .filter(|(_, row)| compiled.eval_predicate(row))
-                            .map(|(seq, _)| seq)
-                            .collect();
-                        self.patch_update_columns(
-                            table,
-                            &meta.columns,
-                            &meta.types,
-                            &changed,
-                            &matched,
-                        )
-                        .map(|plan| {
-                            plan.into_iter()
-                                .filter_map(|(pos, _)| meta.columns.get(pos).cloned())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    Some(crate::explain::explain_update(
-                        table,
-                        assignments,
-                        where_pred.as_ref(),
-                        &patched,
-                    ))
-                }
-                Statement::CreateTable { name, columns, .. } => {
-                    let (db, tbl) = match name.split_once('.') {
-                        Some((d, t)) => (d.to_string(), t.to_string()),
-                        None => ("default_db".to_string(), name.clone()),
-                    };
-                    let cols: Vec<(String, String, Option<String>)> = columns
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.name.clone(),
-                                describe_type(&c.type_text),
-                                c.default.as_ref().map(|l| l.to_slt_string()),
-                            )
-                        })
-                        .collect();
-                    Some(crate::explain::explain_create_table(&db, &tbl, &cols))
-                }
-                _ => None,
-            }
+            self.explain_inner_text(kind, logical, inner).await?
         };
         materialization::check_active()?;
-        // The reference names the single output column after the
-        // plan kind (PhysicalExplain::Init,
-        // physical_explain_impl.cpp:57-90); a client reads it from the
-        // RowDescription, and PG rejects a DataRow whose field count
-        // does not match it.
-        let column = match kind {
-            parser::ExplainKind::Ast => "Abstract Syntax Tree",
-            parser::ExplainKind::UnOpt | parser::ExplainKind::Raw => "Unoptimized Logical Plan",
-            parser::ExplainKind::Opt | parser::ExplainKind::Logical => "Optimized Logical Plan",
-            parser::ExplainKind::Fragment => "Fragment",
-            parser::ExplainKind::Pipeline | parser::ExplainKind::Analyze => "Pipeline",
-            parser::ExplainKind::Physical => "Physical Plan",
-        };
+        let column = Self::explain_column(kind);
         match text {
             Some(mut lines) => {
                 if matches!(kind, parser::ExplainKind::Fragment) {
@@ -2773,6 +3122,388 @@ impl Engine {
                 Ok(QueryResult::values(vec![column.to_string()], Vec::new()))
             }
         }
+    }
+
+    fn explain_column(kind: parser::ExplainKind) -> &'static str {
+        // The reference names the single output column after the plan kind
+        // (`PhysicalExplain::Init`, `physical_explain_impl.cpp:57-90`).
+        match kind {
+            parser::ExplainKind::Ast => "Abstract Syntax Tree",
+            parser::ExplainKind::UnOpt | parser::ExplainKind::Raw => "Unoptimized Logical Plan",
+            parser::ExplainKind::Opt | parser::ExplainKind::Logical => "Optimized Logical Plan",
+            parser::ExplainKind::Fragment => "Fragment",
+            parser::ExplainKind::Pipeline | parser::ExplainKind::Analyze => "Pipeline",
+            parser::ExplainKind::Physical => "Physical Plan",
+        }
+    }
+
+    async fn explain_inner_text(
+        &self,
+        kind: parser::ExplainKind,
+        logical: bool,
+        inner: &Statement,
+    ) -> Result<Option<Vec<String>>> {
+        match inner {
+            Statement::Select { .. } => self.explain_select_text(kind, logical, inner),
+            Statement::Delete { table, where_pred } => {
+                Ok(logical
+                    .then(|| crate::explain::explain_logical_delete(table, where_pred.as_ref())))
+            }
+            Statement::Update { .. } => Ok(Some(self.explain_update_text(inner).await?)),
+            Statement::CreateTable { name, columns, .. } => {
+                Ok(Some(Self::explain_create_table_text(name, columns)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn explain_select_text(
+        &self,
+        kind: parser::ExplainKind,
+        logical: bool,
+        stmt: &Statement,
+    ) -> Result<Option<Vec<String>>> {
+        let Statement::Select {
+            from: Some(t),
+            cross_tables,
+            items,
+            join,
+            search,
+            ..
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        if !cross_tables.is_empty() {
+            return Ok(Some(self.explain_cross_tables(kind, stmt)?));
+        }
+        if join.is_some() {
+            if logical && search.is_none() {
+                let Statement::Select {
+                    items,
+                    from: Some(t),
+                    join: Some(j),
+                    where_pred,
+                    ..
+                } = stmt
+                else {
+                    unreachable!()
+                };
+                return Ok(Some(crate::explain::explain_logical_join(
+                    items,
+                    t,
+                    &j.table,
+                    j,
+                    where_pred.as_ref(),
+                )));
+            }
+            return Ok(None);
+        }
+        if search.is_some() {
+            return self.explain_search_statement(kind, stmt);
+        }
+        if let Some(lines) = self.explain_select_aggregate(logical, stmt) {
+            return Ok(Some(lines));
+        }
+        let _ = (t, items);
+        self.explain_select_generic(logical, stmt)
+    }
+
+    fn explain_cross_tables(
+        &self,
+        kind: parser::ExplainKind,
+        stmt: &Statement,
+    ) -> Result<Vec<String>> {
+        let Statement::Select {
+            from: Some(first),
+            cross_tables,
+            items,
+            join,
+            where_pred,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+            distinct,
+            ..
+        } = stmt
+        else {
+            unreachable!()
+        };
+        let tables = std::iter::once(first)
+            .chain(cross_tables)
+            .map(|name| Ok((name.clone(), self.table_schema(name)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let plan = planner::plan_select(
+            items,
+            &tables,
+            join.as_ref(),
+            where_pred.as_ref(),
+            group_by,
+            having.as_deref(),
+            order_by,
+            *limit,
+            *offset,
+            *distinct,
+        )?;
+        let plan = if matches!(kind, parser::ExplainKind::UnOpt | parser::ExplainKind::Raw) {
+            plan
+        } else {
+            planner::optimize::Optimizer::with_default_rules().optimize(plan)?
+        };
+        let text = materialization::format_output(format_args!("{plan:#?}"))?;
+        materialization::reserve_elements::<u8>(text.len())?;
+        materialization::reserve_elements::<String>(text.lines().count())?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+
+    fn explain_search_statement(
+        &self,
+        kind: parser::ExplainKind,
+        stmt: &Statement,
+    ) -> Result<Option<Vec<String>>> {
+        let Statement::Select {
+            items,
+            from: Some(t),
+            search: Some(s),
+            where_pred,
+            limit,
+            offset,
+            ..
+        } = stmt
+        else {
+            unreachable!()
+        };
+        let meta = self.table_meta(t)?;
+        let indexed = self.indexed_columns(t)?;
+        let plan = crate::explain_search::SearchPlan {
+            items,
+            table: t,
+            search: s,
+            limit: *limit,
+            offset: *offset,
+            where_pred: where_pred.as_ref(),
+            schema: &meta.columns,
+            types: &meta.types,
+            indexed: &indexed,
+            multi: self.multi_segment(t),
+        };
+        if matches!(kind, parser::ExplainKind::Fragment) {
+            Ok(crate::explain_search::fragment_lines(&plan))
+        } else {
+            Ok(crate::explain_search::explain_search(&plan))
+        }
+    }
+
+    fn explain_select_aggregate(&self, logical: bool, stmt: &Statement) -> Option<Vec<String>> {
+        let Statement::Select {
+            items,
+            from: Some(t),
+            group_by,
+            having,
+            order_by,
+            ..
+        } = stmt
+        else {
+            return None;
+        };
+        if logical && crate::explain::has_aggregate(items) {
+            return crate::explain::explain_logical_agg(items, t, group_by);
+        }
+        if !logical && group_by.is_empty() && crate::explain::is_count_star_only(items) {
+            let Statement::Select { where_pred, .. } = stmt else {
+                unreachable!()
+            };
+            return Some(crate::explain::explain_count_star(
+                t,
+                where_pred.as_ref(),
+                self.multi_segment(t),
+            ));
+        }
+        if crate::explain::is_distinct_agg_plan(items, group_by) {
+            return Some(crate::explain::explain_distinct_agg(
+                &crate::explain::DistinctAggPlan {
+                    items,
+                    table: t,
+                    group_by,
+                    order_by,
+                },
+            ));
+        }
+        if !crate::explain::has_aggregate(items) {
+            return None;
+        }
+        if !group_by.is_empty() && !crate::explain::has_distinct_aggregate(items) {
+            return Some(crate::explain::explain_group_agg(
+                &crate::explain::HashAggPlan {
+                    items,
+                    table: t,
+                    group_by,
+                    having: having.as_deref(),
+                    order_by,
+                },
+            ));
+        }
+        if crate::explain::aggregates_renderable(items) {
+            return Some(crate::explain::explain_hash_agg(
+                &crate::explain::HashAggPlan {
+                    items,
+                    table: t,
+                    group_by,
+                    having: having.as_deref(),
+                    order_by,
+                },
+            ));
+        }
+        None
+    }
+
+    fn explain_select_generic(
+        &self,
+        logical: bool,
+        stmt: &Statement,
+    ) -> Result<Option<Vec<String>>> {
+        let Statement::Select {
+            items,
+            from: Some(t),
+            where_pred,
+            group_by,
+            order_by,
+            distinct,
+            limit,
+            ..
+        } = stmt
+        else {
+            return Ok(None);
+        };
+        if !group_by.is_empty() || crate::explain::has_aggregate(items) {
+            return Ok(None);
+        }
+        let meta = self.table_meta(t)?;
+        let schema = &meta.columns;
+        // Try to push the filter into an index scan first.
+        if let Some(w) = where_pred {
+            if !logical && !*distinct {
+                let indexed = self.indexed_columns(t)?;
+                let index_names = self.index_name_pairs(t)?;
+                let sparsegram = self.sparsegram_index_params(t)?;
+                if let Some(lines) =
+                    crate::explain::explain_index_scan(&crate::explain::IndexScanPlan {
+                        items,
+                        table: t,
+                        where_pred: w,
+                        order_by,
+                        limit: *limit,
+                        schema,
+                        types: &meta.types,
+                        indexed: &indexed,
+                        index_names: &index_names,
+                        sparsegram: &sparsegram,
+                    })
+                {
+                    return Ok(Some(lines));
+                }
+            }
+        }
+        Ok(Some(crate::explain::explain_select(
+            &crate::explain::SelectPlan {
+                items,
+                table: t,
+                where_pred: where_pred.as_ref(),
+                order_by,
+                distinct: *distinct,
+                schema,
+                logical,
+                limit: *limit,
+            },
+        )))
+    }
+
+    async fn explain_update_text(&self, stmt: &Statement) -> Result<Vec<String>> {
+        let Statement::Update {
+            table,
+            assignments,
+            where_pred,
+        } = stmt
+        else {
+            unreachable!()
+        };
+        let meta = self.table_meta(table)?;
+        let mut changed: Vec<usize> = assignments
+            .iter()
+            .filter_map(|(c, _)| meta.columns.iter().position(|col| col == c))
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        let patched = self
+            .explain_update_patched_columns(table, &meta, &changed, where_pred.as_ref())
+            .await?;
+        Ok(crate::explain::explain_update(
+            table,
+            assignments,
+            where_pred.as_ref(),
+            &patched,
+        ))
+    }
+
+    async fn explain_update_patched_columns(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        changed: &[usize],
+        where_pred: Option<&parser::Predicate>,
+    ) -> Result<Vec<String>> {
+        // The decision also depends on the target rows: a row still in the
+        // append buffer cannot be patched. Evaluate the same static gate first,
+        // then narrow to the rows this statement would target.
+        if !self.patch_update_enabled()
+            || self
+                .patchable_columns_static(table, &meta.columns, &meta.types, changed)
+                .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let Some(raw_pred) = where_pred else {
+            return Ok(Vec::new());
+        };
+        let resolved = self
+            .resolve_subquery_pred(raw_pred, &HashMap::new(), &[])
+            .await?;
+        let compiled = planner::predicate_expr(&resolved, &meta.columns)?;
+        let matched: Vec<usize> = self
+            .rows_for_predicate(table, Some(&resolved))
+            .await?
+            .into_iter()
+            .filter(|(_, row)| compiled.eval_predicate(row))
+            .map(|(seq, _)| seq)
+            .collect();
+        Ok(self
+            .patch_update_columns(table, &meta.columns, &meta.types, changed, &matched)
+            .map(|plan| {
+                plan.into_iter()
+                    .filter_map(|(pos, _)| meta.columns.get(pos).cloned())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn explain_create_table_text(name: &str, columns: &[parser::ColumnDef]) -> Vec<String> {
+        let (db, tbl) = match name.split_once('.') {
+            Some((d, t)) => (d.to_string(), t.to_string()),
+            None => ("default_db".to_string(), name.to_string()),
+        };
+        let cols: Vec<(String, String, Option<String>)> = columns
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    describe_type(&c.type_text),
+                    c.default.as_ref().map(|l| l.to_slt_string()),
+                )
+            })
+            .collect();
+        crate::explain::explain_create_table(&db, &tbl, &cols)
     }
 
     /// `Statement::Copy`; split out of `execute_stmt_inner`.
@@ -2808,96 +3539,43 @@ impl Engine {
         };
         // A functional target (`lower(name)`) is the reference's
         // `kSecondaryFunctional` (`parser.y:586`): the expression is the
-        // index's column in the catalog and its argument is the column
-        // the rows come from (`logical_planner_impl.cpp:939-985`). The
-        // key domain is the function's return type.
+        // index's column in the catalog and its argument is the column the rows
+        // come from.
         let functional = functional_parts(column);
-        let (validate_column, effective_type, returns) = match &functional {
-            Some((func, base)) => {
-                let base_type = self
-                    .table_schema(table)?
-                    .iter()
-                    .position(|c| c == base)
-                    .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
-                    .ok_or_else(|| Error::Invalid(format!("unknown column '{base}'")))?;
-                let returns = functional_return_type(func, &base_type).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "unsupported function '{func}' for a secondary functional index"
-                    ))
-                })?;
-                (
-                    base.clone(),
-                    "SECONDARYFUNCTIONAL",
-                    Some(returns.to_string()),
-                )
-            }
-            None => (column.clone(), index_type.as_str(), None),
-        };
-        self.validate_index(table, &validate_column, effective_type, opts)?;
+        let (validate_column, effective_type, returns) =
+            self.create_index_target(table, column, index_type, &functional)?;
+        self.validate_index(table, &validate_column, &effective_type, opts)?;
         let existing = self.storage.catalog.find_index_for_table(table, name)?;
         if let Some(existing_column) = existing {
             if !*if_not_exists {
                 return Err(Error::Invalid(format!("index '{name}' already exists")));
             }
-            // `IF NOT EXISTS` on an index that is already there is a
-            // no-op: the record stands and nothing is materialised again.
-            // Falling through re-created the record (a second
-            // `idx_vec` under the same name answered every later
-            // `SHOW INDEX` with an arbitrary one of them) and rebuilt
-            // the index over every row, so a client that sets its
-            // schema up on each connection - rgrep's `ensureSchema` -
-            // paid a full build per open, and the duplicate records
-            // multiplied it on the next one.
+            // `IF NOT EXISTS` on an index that is already there is a no-op: the
+            // record stands and nothing is materialised again.
             return Ok(QueryResult::CreatedIndex {
                 name: name.clone(),
                 table: table.clone(),
                 column: existing_column,
             });
         }
-        // The command carries the bare table name; `table` is
-        // qualified (`default_db.wdldl`).
+        // The command carries the bare table name; `table` is qualified.
         let table_name = table.rsplit('.').next().unwrap_or(table).to_string();
         let table_key = self.table_catalog_key(table)?;
-        let mut index_opts = opts.clone();
-        if let Some((func, base)) = &functional {
-            // `IndexSecondaryFunctional`'s record carries the function
-            // info and the return type next to the cardinality
-            // (`index_secondary_functional_impl.cpp:67-77`).
-            index_opts.push(("FUNC".to_string(), func.clone()));
-            index_opts.push(("FUNC_COLUMN".to_string(), base.clone()));
-            index_opts.push((
-                "FUNC_RETURN".to_string(),
-                returns.clone().unwrap_or_default(),
-            ));
-        }
-        // The catalog record stores the `WITH (...)` text as written,
-        // and the C++ engine reads `lsg_config` back with
-        // `LSGConfig::FromString`, which only knows the spelling it
-        // writes itself (`sample_raito`). Accepting `sample_ratio` in SQL
-        // but persisting it verbatim made such a directory abort the C++
-        // engine (`Invalid index parameter type: sample_ratio`), so the
-        // value is normalised to `LSGConfig::ToString` before it is
-        // stored. `LsgConfig::parse` takes both spellings.
-        if let Some(pos) = index_opts
-            .iter()
-            .position(|(k, _)| k.eq_ignore_ascii_case("lsg_config"))
-        {
-            if let Some(config) = index::lsg::LsgConfig::parse(&index_opts[pos].1) {
-                index_opts[pos].1 = config.to_string();
-            }
-        }
+        let index_opts = Self::create_index_options(opts, &functional, &returns);
         let cmd_table = table.to_string();
         let cmd_table_name = table_name.clone();
         let cmd_table_key = table_key.clone();
         let cmd_name = name.clone();
-        let effect_table = table.clone();
-        let effect_column = column.clone();
-        let effect_name = name.clone();
-        let effect_index_type = index_type.clone();
-        let effect_effective_type = effective_type.to_string();
-        let effect_opts = opts.clone();
-        let effect_functional = functional.clone();
-        let effect_returns = returns.clone();
+        let effect = CreateIndexEffect {
+            table: table.clone(),
+            column: column.clone(),
+            name: name.clone(),
+            index_type: index_type.clone(),
+            effective_type: effective_type.clone(),
+            opts: opts.clone(),
+            functional: functional.clone(),
+            returns: returns.clone(),
+        };
         self.ddl_commit_with_effects(
             Some(table.as_str()),
             TxnOp::CreateIndex {
@@ -2910,275 +3588,17 @@ impl Engine {
                     name,
                     table,
                     column,
-                    effective_type,
+                    &effective_type,
                     &index_opts,
                 )?;
                 Ok((meta.clone(), meta))
             },
             move |engine: &Engine, created_meta, _commit_ts| {
-                let table = effect_table;
-                let column = effect_column;
-                let name = effect_name;
-                let index_type = effect_index_type;
-                let effective_type = effect_effective_type;
-                let opts = effect_opts;
-                let functional = effect_functional;
-                let returns = effect_returns;
-                Box::pin(async move {
-                    // The index's catalog id, which is its identity in every
-                    // in-memory registry (the reference keys `MemIndex` by
-                    // `(index_id, segment)`); a column may carry several
-                    // indexes.
-                    let created_index_id = Some(created_meta.id);
-                    // The next query reads the new record's analyzer back from
-                    // the catalog, as a restart reads it: a record declared
-                    // without one names `standard` there.
-                    engine.reload_analyzers(&table);
-                    // A functional index is materialised from its base column;
-                    // the expression itself is not a column of the table.
-                    let has_rows = engine
-                        .storage
-                        .catalog
-                        .with_cached_table(&table, |meta| {
-                            let target = match &functional {
-                                Some((_, base)) => base.as_str(),
-                                None => column.as_str(),
-                            };
-                            meta.columns.iter().any(|c| c == target)
-                        })?
-                        .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-                    if let (Some((func, base)), true) = (&functional, has_rows) {
-                        engine.register_functional_index(
-                            &table,
-                            &column,
-                            base,
-                            func,
-                            returns.as_deref().unwrap_or_default(),
-                        );
-                    }
-                    if is_secondary_kind(&effective_type) && has_rows {
-                        // The build measures the row id its scan stops at and
-                        // registers the tail the write hook feeds. A writer's
-                        // commit runs its hook and its block append inside this
-                        // gate, so a row that reached neither the scan nor the
-                        // hook exists only if it was allocated before the
-                        // measurement, appended after the scan and hooked while
-                        // no index was registered yet - the gate excludes exactly
-                        // that window (`create_index_covers_rows_committed_while
-                        // _it_builds`). The compaction path already builds under
-                        // the gate it holds (`populate_secondary_indexes`).
-                        let gate = engine.batch_gate(&table);
-                        let _held = gate.lock().await;
-                        // Only the record this statement created: a column may
-                        // already carry another secondary index, and rebuilding that
-                        // one would scan the rows again, append a second chunk set
-                        // and leave its rows covered twice.
-                        engine
-                            .build_secondary_index(table.clone(), column.clone(), created_meta.id)
-                            .await?;
-                    }
-                    // C++ `IndexBuilder`: a full-text or HNSW index is materialised
-                    // by `CREATE INDEX`, not by the first query. Building lazily
-                    // moved the cost into the first query and produced an index that
-                    // did not exist on disk until somebody searched.
-                    if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
-                        // Built with the analyzer of the record just created, taken
-                        // from the record rather than from the table's analyzer
-                        // maps: a fill of those can fail or overlap another DDL,
-                        // and the index would then hold another analyzer's
-                        // postings. The name as the catalog stores it, so a
-                        // restart builds the index the same way: trimmed of spaces
-                        // and quotes, and `standard` for a record declared without.
-                        let analyzer = created_meta
-                            .options
-                            .iter()
-                            .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
-                            .map_or("standard", |(_, value)| {
-                                value.trim().trim_matches(|c| c == '\'' || c == '"')
-                            });
-                        if let Some(index_id) = created_index_id {
-                            engine
-                                .text_index_for_id(
-                                    &table,
-                                    index_id,
-                                    &column,
-                                    TextTokenizer::from_analyzer_name(analyzer),
-                                )
-                                .await?;
-                        }
-                    }
-                    if index_type.eq_ignore_ascii_case("HNSW") {
-                        // Clear the "already looked for an HNSW index" probe
-                        // before building. It is a one-shot flag (`hnsw_probed`):
-                        // a table that saw an insert before it had any HNSW index
-                        // kept it set with an empty `hnsw_mem`, and every later
-                        // insert then took the `!hnsw_mem.is_empty()` branch and
-                        // skipped the tail - the new index silently missed every
-                        // row written after it was created. Resetting it also
-                        // makes `hnsw_mem_segments` materialise the segment here.
-                        {
-                            let key = engine.table_key(&table);
-                            let mut tables = engine.tables.lock().unwrap();
-                            let entry = tables.entry(key).or_default();
-                            entry.hnsw_topup = true;
-                            if let Some(index_id) = created_index_id {
-                                entry.hnsw_mem.retain(|(id, _), _| *id != index_id);
-                            }
-                        }
-                        if has_rows {
-                            // Build **this** record's graph, not every HNSW
-                            // graph on the column (the reference keeps one
-                            // `MemIndex` per index id).
-                            match created_index_id {
-                                Some(id) => {
-                                    engine
-                                        .build_hnsw_index_of(&table, &column, Some(id))
-                                        .await?
-                                }
-                                None => engine.build_hnsw_index(&table, &column).await?,
-                            }
-                        }
-                    }
-                    // spann is materialised by `CREATE INDEX`
-                    // (`docs/SPANN_DESIGN.md` D3/D4), but **not** by building a
-                    // tree here: a chunk holds one segment's tree, so the publish
-                    // below is the only build (§6.4). The rows are already in the
-                    // column's blocks; publishing walks each segment's blocks
-                    // once, quantizes as it goes and streams `chunk_{n}.idx` out.
-                    // Building the whole table's tree first cost O(table) heap and
-                    // O(table) work for a tree the publish replaced before any
-                    // query could use it (2M x 1536d: 16 min and 496 MB thrown
-                    // away, plus a 12.3 GB scratch of the whole column). Rows
-                    // written afterwards go to the mem index and are candidates
-                    // for every query (§9.2); rows the chunks do not cover yet
-                    // are answered by the exact scan (§9.7).
-                    if effective_type.eq_ignore_ascii_case("SPANN")
-                        && has_rows
-                        && created_index_id.is_some()
-                    {
-                        // §18's open question resolved as *degrade*: below
-                        // `min_rows` (1024 by default) no tree is built. A
-                        // k-means over a few hundred rows costs more than the
-                        // one-pass exact scan it would accelerate, and the
-                        // catalog entry still makes the column's intent explicit
-                        // (`SHOW INDEX` reports `spann_degraded = flat`). A later
-                        // dump over a table that has grown builds it.
-                        let options = crate::spann_mem::options_from(&opts)?;
-                        let rows = engine.row_count(&table)? + engine.buffered_row_count(&table);
-                        if rows >= options.min_rows {
-                            // A failed publish leaves the rows uncovered: queries
-                            // fall back to the exact scan, so the statement that
-                            // created the index has nothing to undo.
-                            let _ = engine.dump_index_transaction(&table, &name).await;
-                        }
-                    }
-                    // A multi-vector index is materialised when it is created, so
-                    // queries only read segment files; later inserts go to the
-                    // memory tail and `flush()` dumps it.
-                    if index_type.eq_ignore_ascii_case("EMVB")
-                        || index_type.eq_ignore_ascii_case("PLAID")
-                        || index_type.eq_ignore_ascii_case("SMVE")
-                    {
-                        let dims = engine
-                            .storage
-                            .catalog
-                            .with_cached_table(&table, |meta| {
-                                meta.columns
-                                    .iter()
-                                    .position(|c| c == &column)
-                                    .and_then(|i| meta.types.get(i))
-                                    .and_then(|ty| type_dim(ty))
-                            })
-                            .ok()
-                            .flatten()
-                            .flatten();
-                        if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
-                            // The memory index belongs to **this** catalog record:
-                            // a second index on the same column (`USING SMVE`
-                            // after `USING PLAID`) is a second `MemIndex` in the
-                            // reference, so it is built under its own id and the
-                            // first one keeps its tail and chunks.
-                            let _ = engine
-                                .multivector_index_by_id(&table, &column, index_id, dims)
-                                .await;
-                        }
-                    }
-                    // The sparse BMP index is materialised the same way.
-                    if index_type.eq_ignore_ascii_case("BMP") {
-                        let width = engine
-                            .storage
-                            .catalog
-                            .with_cached_table(&table, |meta| {
-                                meta.columns
-                                    .iter()
-                                    .position(|c| c == &column)
-                                    .and_then(|i| meta.types.get(i))
-                                    .map(|ty| sparse_idx_width(ty))
-                            })
-                            .ok()
-                            .flatten()
-                            .flatten();
-                        if let (Some(width), Some(index_id)) = (width, created_index_id) {
-                            let _ = engine.sparse_index_by_id(&table, &column, index_id, width);
-                        }
-                    }
-                    // An IVF index materialises its **first** chunk here,
-                    // exactly as HNSW and full-text fill their memory index
-                    // here: the rows the table already holds become one
-                    // whole-segment chunk, and every later dump only serialises
-                    // the rows written since (`write_ivf_tail`). Without this a
-                    // dump had to re-read the whole segment to find its rows,
-                    // because nothing else had written the first chunk.
-                    if index_type.eq_ignore_ascii_case("IVF") {
-                        if let Some(index_id) = created_index_id {
-                            let tkey = engine.table_key(&table);
-                            engine
-                                .tables
-                                .lock()
-                                .unwrap()
-                                .entry(tkey)
-                                .or_default()
-                                .ivf_mem
-                                .entry(index_id)
-                                .or_default();
-                        }
-                        if has_rows {
-                            let _ = engine.write_ivf_index(&table, &name).await;
-                        }
-                    }
-                    // `PrepareCommitCreateIndex` -> `PopulateIndex` over every
-                    // segment the table already has: the first chunk of a
-                    // `CREATE INDEX` on a populated table is built and published
-                    // **inside the create-index transaction**, so its record
-                    // carries that transaction's ts and the later explicit
-                    // `DumpMemIndex` has nothing left to seal. The index is built
-                    // above; this publishes what it produced, stamped with the
-                    // DDL's ts (read back from the index's own record, whose key
-                    // names it).
-                    if !engine
-                        .block_segment_row_counts(&engine.table_key(&table))
-                        .is_empty()
-                    {
-                        if let Ok(Some(meta)) = engine.storage.catalog.get_table_by_name(&table) {
-                            let record = catalog::layout::index_record(
-                                engine.storage.catalog.store().as_ref(),
-                                &engine.database_id_of(&table).to_string(),
-                                &meta.id.to_string(),
-                                &name,
-                            );
-                            if let Ok(Some((_, create_ts))) = record {
-                                engine
-                                    .publish_index_chunks(
-                                        &table,
-                                        meta.id,
-                                        (name.as_str(), create_ts),
-                                    )
-                                    .await?;
-                            }
-                        }
-                    }
-                    Ok(())
-                })
+                Box::pin(Self::apply_create_index_effect(
+                    engine,
+                    created_meta,
+                    effect,
+                ))
             },
             move |_engine, batch| {
                 let (db, _) = split_table_name(&cmd_table);
@@ -3197,6 +3617,346 @@ impl Engine {
             table: table.clone(),
             column: column.clone(),
         })
+    }
+
+    fn create_index_target(
+        &self,
+        table: &str,
+        column: &str,
+        index_type: &str,
+        functional: &Option<(String, String)>,
+    ) -> Result<(String, String, Option<String>)> {
+        let Some((func, base)) = functional else {
+            return Ok((column.to_string(), index_type.to_string(), None));
+        };
+        let base_type = self
+            .table_schema(table)?
+            .iter()
+            .position(|c| c == base)
+            .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
+            .ok_or_else(|| Error::Invalid(format!("unknown column '{base}'")))?;
+        let returns = functional_return_type(func, &base_type).ok_or_else(|| {
+            Error::Invalid(format!(
+                "unsupported function '{func}' for a secondary functional index"
+            ))
+        })?;
+        Ok((
+            base.clone(),
+            "SECONDARYFUNCTIONAL".to_string(),
+            Some(returns.to_string()),
+        ))
+    }
+
+    fn create_index_options(
+        opts: &[(String, String)],
+        functional: &Option<(String, String)>,
+        returns: &Option<String>,
+    ) -> Vec<(String, String)> {
+        let mut out = opts.to_vec();
+        if let Some((func, base)) = functional {
+            // `IndexSecondaryFunctional`'s record carries the function info and
+            // the return type next to the cardinality.
+            out.push(("FUNC".to_string(), func.clone()));
+            out.push(("FUNC_COLUMN".to_string(), base.clone()));
+            out.push((
+                "FUNC_RETURN".to_string(),
+                returns.clone().unwrap_or_default(),
+            ));
+        }
+        // The catalog record stores the `WITH (...)` text as written, and the
+        // C++ engine reads `lsg_config` back with `LSGConfig::FromString`, which
+        // only knows the spelling it writes itself (`sample_raito`).
+        if let Some(pos) = out
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case("lsg_config"))
+        {
+            if let Some(config) = index::lsg::LsgConfig::parse(&out[pos].1) {
+                out[pos].1 = config.to_string();
+            }
+        }
+        out
+    }
+
+    async fn apply_create_index_effect(
+        engine: &Engine,
+        created_meta: catalog::IndexMeta,
+        effect: CreateIndexEffect,
+    ) -> Result<()> {
+        // The next query reads the new record's analyzer back from the catalog,
+        // as a restart reads it.
+        engine.reload_analyzers(&effect.table);
+        // A functional index is materialised from its base column; the
+        // expression itself is not a column of the table.
+        let has_rows = engine.catalog_table_has_column(
+            &effect.table,
+            &effect.column,
+            effect.functional.as_ref(),
+        )?;
+        if let (Some((func, base)), true) = (&effect.functional, has_rows) {
+            engine.register_functional_index(
+                &effect.table,
+                &effect.column,
+                base,
+                func,
+                effect.returns.as_deref().unwrap_or_default(),
+            );
+        }
+        if is_secondary_kind(&effect.effective_type) && has_rows {
+            engine
+                .build_secondary_index_under_gate(&effect.table, &effect.column, created_meta.id)
+                .await?;
+        }
+        // C++ `IndexBuilder`: a full-text or HNSW index is materialised by
+        // `CREATE INDEX`, not by the first query.
+        if has_rows && effect.index_type.eq_ignore_ascii_case("FULLTEXT") {
+            engine
+                .build_fulltext_index_for_create(&effect.table, &effect.column, &created_meta)
+                .await?;
+        }
+        engine
+            .build_created_index_by_type(&created_meta, &effect, has_rows)
+            .await?;
+        engine
+            .publish_chunks_after_create(&effect.table, &effect.name)
+            .await?;
+        Ok(())
+    }
+
+    async fn build_created_index_by_type(
+        &self,
+        created_meta: &catalog::IndexMeta,
+        effect: &CreateIndexEffect,
+        has_rows: bool,
+    ) -> Result<()> {
+        let created_index_id = Some(created_meta.id);
+        if effect.index_type.eq_ignore_ascii_case("HNSW") {
+            self.reset_hnsw_for_create(&effect.table, created_index_id);
+            if has_rows {
+                if let Some(id) = created_index_id {
+                    self.build_hnsw_index_of(&effect.table, &effect.column, Some(id))
+                        .await?;
+                } else {
+                    self.build_hnsw_index(&effect.table, &effect.column).await?;
+                }
+            }
+        }
+        // spann is materialised by `CREATE INDEX`, but **not** by building a
+        // tree here: a chunk holds one segment's tree, so the publish below is
+        // the only build.
+        if effect.effective_type.eq_ignore_ascii_case("SPANN")
+            && has_rows
+            && created_index_id.is_some()
+        {
+            self.build_spann_for_create(&effect.table, &effect.name, effect.opts.as_slice())
+                .await?;
+        }
+        // A multi-vector index is materialised when it is created, so queries
+        // only read segment files.
+        if effect.index_type.eq_ignore_ascii_case("EMVB")
+            || effect.index_type.eq_ignore_ascii_case("PLAID")
+            || effect.index_type.eq_ignore_ascii_case("SMVE")
+        {
+            self.build_multivector_for_create(&effect.table, &effect.column, created_index_id)
+                .await;
+        }
+        // The sparse BMP index is materialised the same way.
+        if effect.index_type.eq_ignore_ascii_case("BMP") {
+            self.build_bmp_for_create(&effect.table, &effect.column, created_index_id);
+        }
+        if effect.index_type.eq_ignore_ascii_case("IVF") {
+            self.build_ivf_for_create(&effect.table, &effect.name, created_index_id, has_rows)
+                .await;
+        }
+        Ok(())
+    }
+
+    fn catalog_table_has_column(
+        &self,
+        table: &str,
+        column: &str,
+        functional: Option<&(String, String)>,
+    ) -> Result<bool> {
+        let target = match functional {
+            Some((_, base)) => base.as_str(),
+            None => column,
+        };
+        self.storage
+            .catalog
+            .with_cached_table(table, |meta| meta.columns.iter().any(|c| c == target))?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))
+    }
+
+    async fn build_secondary_index_under_gate(
+        &self,
+        table: &str,
+        column: &str,
+        index_id: u64,
+    ) -> Result<()> {
+        // The build measures the row id its scan stops at and registers the tail
+        // the write hook feeds. A writer's commit runs its hook and its block
+        // append inside this gate.
+        let gate = self.batch_gate(table);
+        let _held = gate.lock().await;
+        // Only the record this statement created: a column may already carry
+        // another secondary index, and rebuilding that one would scan the rows
+        // again.
+        self.build_secondary_index(table.to_string(), column.to_string(), index_id)
+            .await
+    }
+
+    async fn build_fulltext_index_for_create(
+        &self,
+        table: &str,
+        column: &str,
+        created_meta: &catalog::IndexMeta,
+    ) -> Result<()> {
+        // Built with the analyzer of the record just created, taken from the
+        // record rather than from the table's analyzer maps.
+        let analyzer = created_meta
+            .options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
+            .map_or("standard", |(_, value)| {
+                value.trim().trim_matches(|c| c == '\'' || c == '"')
+            });
+        self.text_index_for_id(
+            table,
+            created_meta.id,
+            column,
+            TextTokenizer::from_analyzer_name(analyzer),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    fn reset_hnsw_for_create(&self, table: &str, index_id: Option<u64>) {
+        // Clear the "already looked for an HNSW index" probe before building.
+        // It is a one-shot flag (`hnsw_probed`): a table that saw an insert
+        // before it had any HNSW index kept it set with an empty `hnsw_mem`,
+        // and every later insert then skipped the tail.
+        let key = self.table_key(table);
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(key).or_default();
+        entry.hnsw_topup = true;
+        if let Some(index_id) = index_id {
+            entry.hnsw_mem.retain(|(id, _), _| *id != index_id);
+        }
+    }
+
+    async fn build_spann_for_create(
+        &self,
+        table: &str,
+        name: &str,
+        opts: &[(String, String)],
+    ) -> Result<()> {
+        // §18's open question resolved as *degrade*: below `min_rows` (1024 by
+        // default) no tree is built.
+        let options = crate::spann_mem::options_from(opts)?;
+        let rows = self.row_count(table)? + self.buffered_row_count(table);
+        if rows >= options.min_rows {
+            // A failed publish leaves the rows uncovered: queries fall back to
+            // the exact scan, so the statement that created the index has
+            // nothing to undo.
+            let _ = self.dump_index_transaction(table, name).await;
+        }
+        Ok(())
+    }
+
+    async fn build_multivector_for_create(
+        &self,
+        table: &str,
+        column: &str,
+        created_index_id: Option<u64>,
+    ) {
+        let dims = self
+            .storage
+            .catalog
+            .with_cached_table(table, |meta| {
+                meta.columns
+                    .iter()
+                    .position(|c| c == column)
+                    .and_then(|i| meta.types.get(i))
+                    .and_then(|ty| type_dim(ty))
+            })
+            .ok()
+            .flatten()
+            .flatten();
+        if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
+            // The memory index belongs to **this** catalog record.
+            let _ = self
+                .multivector_index_by_id(table, column, index_id, dims)
+                .await;
+        }
+    }
+
+    fn build_bmp_for_create(&self, table: &str, column: &str, created_index_id: Option<u64>) {
+        let width = self
+            .storage
+            .catalog
+            .with_cached_table(table, |meta| {
+                meta.columns
+                    .iter()
+                    .position(|c| c == column)
+                    .and_then(|i| meta.types.get(i))
+                    .map(|ty| sparse_idx_width(ty))
+            })
+            .ok()
+            .flatten()
+            .flatten();
+        if let (Some(width), Some(index_id)) = (width, created_index_id) {
+            let _ = self.sparse_index_by_id(table, column, index_id, width);
+        }
+    }
+
+    async fn build_ivf_for_create(
+        &self,
+        table: &str,
+        name: &str,
+        created_index_id: Option<u64>,
+        has_rows: bool,
+    ) {
+        // An IVF index materialises its **first** chunk here, exactly as HNSW
+        // and full-text fill their memory index here.
+        if let Some(index_id) = created_index_id {
+            let tkey = self.table_key(table);
+            self.tables
+                .lock()
+                .unwrap()
+                .entry(tkey)
+                .or_default()
+                .ivf_mem
+                .entry(index_id)
+                .or_default();
+        }
+        if has_rows {
+            let _ = self.write_ivf_index(table, name).await;
+        }
+    }
+
+    async fn publish_chunks_after_create(&self, table: &str, name: &str) -> Result<()> {
+        // `PrepareCommitCreateIndex` -> `PopulateIndex` over every segment the
+        // table already has: the first chunk of a `CREATE INDEX` on a populated
+        // table is built and published **inside the create-index transaction**.
+        if self
+            .block_segment_row_counts(&self.table_key(table))
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let Ok(Some(meta)) = self.table_meta_lookup(table) else {
+            return Ok(());
+        };
+        let record = catalog::layout::index_record(
+            self.storage.catalog.store().as_ref(),
+            &self.database_id_of(table).to_string(),
+            &meta.id.to_string(),
+            name,
+        );
+        if let Ok(Some((_, create_ts))) = record {
+            self.publish_index_chunks(table, meta.id, (name, create_ts))
+                .await?;
+        }
+        Ok(())
     }
 
     /// `Statement::Delete`; split out of `execute_stmt_inner`.
@@ -3221,7 +3981,6 @@ impl Engine {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
-        let mut to_del = Vec::new();
         let rows = match &located {
             Some((locator, txn)) => {
                 self.rows_for_pg_locator(table, *locator, txn.begin_ts)
@@ -3229,15 +3988,7 @@ impl Engine {
             }
             None => self.rows_for_predicate(table, where_pred.as_ref()).await?,
         };
-        for (seq, row) in rows {
-            let matches = match &pred {
-                Some(e) => e.eval_predicate(&row),
-                None => true,
-            };
-            if matches {
-                to_del.push(seq);
-            }
-        }
+        let to_del = matching_delete_seqs(rows, &pred);
         if !to_del.is_empty() {
             let t = located.map_or_else(|| self.txn.begin(), |(_, txn)| txn);
             let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
@@ -3253,7 +4004,44 @@ impl Engine {
 
     /// `Statement::Update`; split out of `execute_stmt_inner`.
     async fn stmt_update(&self, stmt: &Statement) -> Result<QueryResult> {
-        use crate::engine::pg_compat::{has_update_binding, validate_update_layout};
+        let update = self.prepare_update(stmt).await?;
+        if update.to_del.is_empty() {
+            return Ok(QueryResult::Updated { count: 0 });
+        }
+        // In-place update: when every changed column is patchable and every row
+        // is already mirrored, rewrite only those cells in the patch journal.
+        // A located UPDATE keeps delete+append semantics: the new sequence/xmin
+        // is what makes an old PostgreSQL locator stale.
+        if let Some(patch) = self.build_in_place_update(
+            &update.table,
+            &update.schema,
+            &update.types,
+            &update.asg,
+            &update.matched,
+            &update.to_del,
+            update.located,
+        )? {
+            self.commit_patched_rows(
+                &update.table,
+                &update.to_del,
+                patch.cells,
+                &patch.column_ids,
+                &patch.changed_names,
+                patch.patch_block,
+                update.txn,
+            )
+            .await?;
+            return Ok(QueryResult::Updated {
+                count: update.to_del.len(),
+            });
+        }
+        let count = update.to_del.len();
+        self.commit_update_rewrite(update).await?;
+        Ok(QueryResult::Updated { count })
+    }
+
+    async fn prepare_update(&self, stmt: &Statement) -> Result<PreparedUpdate> {
+        use crate::engine::pg_compat::validate_update_layout;
         let Statement::Update {
             table,
             assignments,
@@ -3262,6 +4050,44 @@ impl Engine {
         else {
             unreachable!("stmt_update is only called for Update");
         };
+        let (locator, t) = self.update_snapshot(table, where_pred).await?;
+        let where_pred = self
+            .resolve_update_where(where_pred.as_ref(), t.begin_ts)
+            .await?;
+        let schema = self.table_schema(table)?;
+        let types = self.column_types(table)?;
+        let canonical_wal = crate::engine::state::typed_wal_canonical_types(&types);
+        validate_update_layout(&schema, &types)?;
+        let not_nulls = self
+            .storage
+            .catalog
+            .get_table_by_name(table)?
+            .map(|m| m.not_nulls)
+            .unwrap_or_default();
+        let asg = Self::build_update_assignments(assignments, &schema, &types, &not_nulls)?;
+        let pred = Self::build_update_predicate(&where_pred, &schema)?;
+        let (to_del, matched) = self
+            .collect_update_rows(table, &locator, t.begin_ts, &where_pred, &pred)
+            .await?;
+        Ok(PreparedUpdate {
+            table: table.to_string(),
+            schema,
+            types,
+            canonical_wal,
+            asg,
+            to_del,
+            matched,
+            located: locator.is_some(),
+            txn: t,
+        })
+    }
+
+    async fn update_snapshot(
+        &self,
+        table: &str,
+        where_pred: &Option<parser::Predicate>,
+    ) -> Result<(Option<crate::engine::pg_compat::locator::RowLocator>, Txn)> {
+        use crate::engine::pg_compat::has_update_binding;
         let located = crate::engine::pg_compat::locator::write_locator()
             .map(|locator| (locator, self.txn.begin_visible_snapshot()));
         // PG assignment positions were bound before native execution. Check
@@ -3281,359 +4107,436 @@ impl Engine {
         // Open the transaction before resolving subqueries or reading the
         // target rows: its `begin_ts` is what the commit's conflict matrix
         // compares against every commit that lands while this statement runs.
-        // Opening it after the read missed a concurrent UPDATE/DELETE that
-        // committed in between and let both writers commit from the same
-        // pre-update row (lost update).
-        let (locator, t) = match located {
-            Some((locator, txn)) => (Some(locator), txn),
-            None => (
+        match located {
+            Some((locator, txn)) => Ok((Some(locator), txn)),
+            None => Ok((
                 None,
                 pg_reader.unwrap_or_else(|| self.txn.begin_visible_snapshot()),
-            ),
-        };
-        let where_pred = match where_pred {
-            Some(p) => Some(
+            )),
+        }
+    }
+
+    async fn resolve_update_where(
+        &self,
+        where_pred: Option<&parser::Predicate>,
+        begin_ts: u64,
+    ) -> Result<Option<parser::Predicate>> {
+        match where_pred {
+            Some(p) => Ok(Some(
                 crate::engine::state::with_read_ts(
-                    t.begin_ts,
+                    begin_ts,
                     self.resolve_subquery_pred(p, &HashMap::new(), &[]),
                 )
                 .await?,
-            ),
-            None => None,
-        };
-        let schema = self.table_schema(table)?;
-        let types = self.column_types(table)?;
-        let canonical_wal = crate::engine::state::typed_wal_canonical_types(&types);
-        validate_update_layout(&schema, &types)?;
-        let not_nulls = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .map(|m| m.not_nulls)
-            .unwrap_or_default();
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn commit_update_rewrite(&self, update: PreparedUpdate) -> Result<()> {
+        let PreparedUpdate {
+            table,
+            schema: _,
+            types,
+            canonical_wal,
+            asg,
+            to_del,
+            matched,
+            located: _,
+            txn,
+        } = update;
+        let new_rows = Self::build_rewritten_rows(matched, &asg, &types, canonical_wal)?;
+        let delete_ids = to_del.clone();
+        // Older builds decode typed embedding columns through `f32` on replay;
+        // per-column text keeps the exact values and NULL bitmap.
+        let uses_text_wal = types
+            .iter()
+            .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
+        let block = self.update_wal_block(&new_rows, &types, uses_text_wal);
+        if (canonical_wal || uses_text_wal) && block.is_none() {
+            return Err(Error::Invalid(format!(
+                "typed WAL encoder cannot encode rewritten row(s) for table '{table}'"
+            )));
+        }
+        let table_name = table.to_string();
+        let table_ident = self.table_ident(&table)?;
+        let index_table = table.to_string();
+        let index_rows = new_rows.clone();
+        self.commit_rewritten_rows(
+            &table,
+            &to_del,
+            &new_rows,
+            txn,
+            move |engine, txn, range| {
+                Self::update_prepare_commands(
+                    engine,
+                    txn,
+                    range,
+                    table_name,
+                    table_ident,
+                    delete_ids,
+                    block,
+                )
+            },
+            move |engine, allocation| {
+                Box::pin(Self::update_indexes_after_rewrite(
+                    engine,
+                    index_table,
+                    index_rows,
+                    allocation,
+                ))
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn build_update_assignments(
+        assignments: &[(String, parser::ExprAst)],
+        schema: &[String],
+        types: &[String],
+        not_nulls: &[bool],
+    ) -> Result<Vec<(usize, Expr)>> {
         let mut asg = Vec::new();
         for (c, e) in assignments {
-            let idx = planner::resolve_column(&schema, c)?;
-            // A boolean column only takes true/false, not 1/0.
+            let idx = planner::resolve_column(schema, c)?;
             let ty = types
                 .get(idx)
                 .map(|t| t.to_ascii_uppercase())
                 .unwrap_or_default();
-            if ty.starts_with("BOOLEAN") || ty.starts_with("BOOL") {
-                if let parser::ExprAst::Literal(l) = e {
-                    use parser::Literal as L;
-                    if matches!(l, L::Int(_) | L::Float(_)) {
-                        return Err(Error::Invalid(
-                            "parser: Boolean type should be true or false".into(),
-                        ));
-                    }
-                }
-            }
-            // An array value cannot be stored in a scalar column. A
-            // numeric vector literal is an array the same way a textual
-            // one is: both only fit a structured column.
-            if matches!(
+            Self::validate_update_assignment(
+                c,
                 e,
-                parser::ExprAst::Literal(parser::Literal::Array(_) | parser::Literal::Vector(_))
-            ) {
-                let structured = ty.starts_with("ARRAY")
-                    || ty.starts_with("VECTOR")
-                    || ty.starts_with("EMBEDDING")
-                    || ty.starts_with("TENSOR")
-                    || ty.starts_with("MULTIVECTOR")
-                    || ty.starts_with("SPARSE")
-                    || ty.starts_with("JSON")
-                    || ty.starts_with("VARCHAR")
-                    || ty.starts_with("TEXT");
-                if !structured {
-                    return Err(Error::Invalid(format!(
-                        "not supported type conversion: an array value cannot be stored in column '{c}'"
-                    )));
+                &ty,
+                not_nulls.get(idx).copied().unwrap_or(false),
+            )?;
+            asg.push((idx, planner::compile_expr(e, schema)?));
+        }
+        Ok(asg)
+    }
+
+    fn validate_update_assignment(
+        column: &str,
+        expr: &parser::ExprAst,
+        ty: &str,
+        not_null: bool,
+    ) -> Result<()> {
+        // A boolean column only takes true/false, not 1/0.
+        if ty.starts_with("BOOLEAN") || ty.starts_with("BOOL") {
+            if let parser::ExprAst::Literal(l) = expr {
+                use parser::Literal as L;
+                if matches!(l, L::Int(_) | L::Float(_)) {
+                    return Err(Error::Invalid(
+                        "parser: Boolean type should be true or false".into(),
+                    ));
                 }
             }
-            if not_nulls.get(idx).copied().unwrap_or(false)
-                && matches!(e, parser::ExprAst::Literal(parser::Literal::Null))
-            {
-                return Err(Error::Invalid(format!(
-                    "null value in NOT NULL column '{c}'"
-                )));
-            }
-            asg.push((idx, planner::compile_expr(e, &schema)?));
         }
-        let pred = match &where_pred {
-            Some(p) => Some(planner::predicate_expr(p, &schema)?),
-            None => None,
-        };
-        let mut to_del = Vec::new();
-        let rows = crate::engine::state::with_read_ts(t.begin_ts, async {
-            match &locator {
-                Some(locator) => self.rows_for_pg_locator(table, *locator, t.begin_ts).await,
+        // An array value cannot be stored in a scalar column. A numeric vector
+        // literal is an array the same way a textual one is.
+        if matches!(
+            expr,
+            parser::ExprAst::Literal(parser::Literal::Array(_) | parser::Literal::Vector(_))
+        ) && !Self::update_type_structured(ty)
+        {
+            return Err(Error::Invalid(format!(
+                "not supported type conversion: an array value cannot be stored in column '{column}'"
+            )));
+        }
+        if not_null && matches!(expr, parser::ExprAst::Literal(parser::Literal::Null)) {
+            return Err(Error::Invalid(format!(
+                "null value in NOT NULL column '{column}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn update_type_structured(ty: &str) -> bool {
+        [
+            "ARRAY",
+            "VECTOR",
+            "EMBEDDING",
+            "TENSOR",
+            "MULTIVECTOR",
+            "SPARSE",
+            "JSON",
+            "VARCHAR",
+            "TEXT",
+        ]
+        .iter()
+        .any(|prefix| ty.starts_with(prefix))
+    }
+
+    fn build_update_predicate(
+        where_pred: &Option<parser::Predicate>,
+        schema: &[String],
+    ) -> Result<Option<Expr>> {
+        match where_pred {
+            Some(p) => Ok(Some(planner::predicate_expr(p, schema)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn collect_update_rows(
+        &self,
+        table: &str,
+        locator: &Option<crate::engine::pg_compat::locator::RowLocator>,
+        begin_ts: u64,
+        where_pred: &Option<parser::Predicate>,
+        pred: &Option<Expr>,
+    ) -> Result<(Vec<usize>, Vec<(usize, Vec<Value>)>)> {
+        let rows = crate::engine::state::with_read_ts(begin_ts, async {
+            match locator {
+                Some(locator) => self.rows_for_pg_locator(table, *locator, begin_ts).await,
                 None => self.rows_for_predicate(table, where_pred.as_ref()).await,
             }
         })
         .await?;
-        if has_update_binding() {
-            validate_update_layout(&self.table_schema(table)?, &self.column_types(table)?)?;
+        if crate::engine::pg_compat::has_update_binding() {
+            crate::engine::pg_compat::validate_update_layout(
+                &self.table_schema(table)?,
+                &self.column_types(table)?,
+            )?;
         }
+        let mut to_del = Vec::new();
         let mut matched: Vec<(usize, Vec<Value>)> = Vec::new();
         for (seq, row) in rows {
-            let matches = match &pred {
-                Some(e) => e.eval_predicate(&row),
-                None => true,
-            };
-            if matches {
+            if row_matches(&row, pred) {
                 to_del.push(seq);
                 matched.push((seq, row));
             }
         }
-        if !to_del.is_empty() {
-            // The reference deletes the old row and appends the
-            // rewritten one, so an updated row moves to the end and
-            // gets a fresh ROW_ID (`test_update` asserts that order).
-            // The id itself is allocated inside the commit
-            // (`SubmitForAllocation` runs between the conflict check and
-            // the WAL entry), so `base` only exists in `prepare`.
-            let mut changed_columns: Vec<usize> = asg.iter().map(|(idx, _)| *idx).collect();
-            changed_columns.sort_unstable();
-            changed_columns.dedup();
-            // In-place update: when every changed column is patchable (no
-            // index reads it, or only a low-cardinality secondary index does)
-            // and every row is already mirrored, rewrite only those cells in
-            // the patch journal. The row id does not change, no row is
-            // appended or deleted and the other indexes are not touched. The
-            // WAL block and typed encode also carry only the changed columns,
-            // so the cost does not grow with the table's width.
-            // A located UPDATE must keep delete+append semantics: the new
-            // sequence/xmin is what makes an old PostgreSQL locator stale
-            // (match zero rows). In-place patching preserves the sequence and
-            // the block's xmin, so bypass it for located writes.
-            let patch_plan = if locator.is_none() {
-                self.patch_update_columns(table, &schema, &types, &changed_columns, &to_del)
-            } else {
-                None
+        Ok((to_del, matched))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_in_place_update(
+        &self,
+        table: &str,
+        schema: &[String],
+        types: &[String],
+        asg: &[(usize, Expr)],
+        matched: &[(usize, Vec<Value>)],
+        to_del: &[usize],
+        located: bool,
+    ) -> Result<Option<InPlaceUpdate>> {
+        if located {
+            return Ok(None);
+        }
+        let mut changed_columns: Vec<usize> = asg.iter().map(|(idx, _)| *idx).collect();
+        changed_columns.sort_unstable();
+        changed_columns.dedup();
+        let Some(plan) = self.patch_update_columns(table, schema, types, &changed_columns, to_del)
+        else {
+            return Ok(None);
+        };
+        // The append buffer coerces each cell to its column type when a row
+        // enters it (`refresh_block_mirror_rows`); the in-place path skips that
+        // buffer, so it coerces here.
+        let plan_types: Vec<String> = plan
+            .iter()
+            .map(|(pos, _)| types.get(*pos).cloned().unwrap_or_default())
+            .collect();
+        let coercions: Vec<crate::blocks::engine::Coercion> = plan
+            .iter()
+            .map(|(pos, _)| {
+                crate::blocks::engine::patch_coercion_of(
+                    types.get(*pos).map(String::as_str).unwrap_or(""),
+                )
+            })
+            .collect();
+        let column_ids: Vec<u64> = plan.iter().map(|(_, id)| *id).collect();
+        let changed_names: Vec<String> = plan
+            .iter()
+            .map(|(pos, _)| schema.get(*pos).cloned().unwrap_or_default())
+            .collect();
+        let plan_index: std::collections::HashMap<usize, usize> = plan
+            .iter()
+            .enumerate()
+            .map(|(pi, (pos, _))| (*pos, pi))
+            .collect();
+        let mut literals: Vec<Vec<Literal>> = Vec::with_capacity(matched.len());
+        let mut cells: Vec<(u64, u64, Value)> =
+            Vec::with_capacity(matched.len().saturating_mul(plan.len()));
+        for (seq, row) in matched {
+            let row_literals = Self::build_patch_row_cells(
+                *seq,
+                row,
+                &plan,
+                &plan_index,
+                asg,
+                types,
+                &coercions,
+                &mut cells,
+            )?;
+            literals.push(row_literals);
+        }
+        let Some(patch_block) = typed_append_block(&literals, &plan_types) else {
+            return Ok(None);
+        };
+        Ok(Some(InPlaceUpdate {
+            cells,
+            column_ids,
+            changed_names,
+            patch_block,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_patch_row_cells(
+        seq: usize,
+        row: &[Value],
+        plan: &[(usize, u64)],
+        plan_index: &std::collections::HashMap<usize, usize>,
+        asg: &[(usize, Expr)],
+        types: &[String],
+        coercions: &[crate::blocks::engine::Coercion],
+        cells: &mut Vec<(u64, u64, Value)>,
+    ) -> Result<Vec<Literal>> {
+        let mut values: Vec<Option<Value>> = vec![None; plan.len()];
+        for (position, (idx, expr)) in asg.iter().enumerate() {
+            let Some(pi) = plan_index.get(idx) else {
+                continue;
             };
-            if let Some(plan) = patch_plan {
-                // The append buffer coerces each cell to its column type
-                // when a row enters it (`refresh_block_mirror_rows`); the
-                // in-place path skips that buffer, so it coerces here.
-                let plan_types: Vec<String> = plan
-                    .iter()
-                    .map(|(pos, _)| types.get(*pos).cloned().unwrap_or_default())
-                    .collect();
-                let coercions: Vec<crate::blocks::engine::Coercion> = plan
-                    .iter()
-                    .map(|(pos, _)| {
-                        crate::blocks::engine::patch_coercion_of(
-                            types.get(*pos).map(String::as_str).unwrap_or(""),
-                        )
-                    })
-                    .collect();
-                let column_ids: Vec<u64> = plan.iter().map(|(_, id)| *id).collect();
-                let changed_names: Vec<String> = plan
-                    .iter()
-                    .map(|(pos, _)| schema.get(*pos).cloned().unwrap_or_default())
-                    .collect();
-                let plan_index: std::collections::HashMap<usize, usize> = plan
-                    .iter()
-                    .enumerate()
-                    .map(|(pi, (pos, _))| (*pos, pi))
-                    .collect();
-                let mut literals: Vec<Vec<Literal>> = Vec::with_capacity(matched.len());
-                let mut cells: Vec<(u64, u64, Value)> =
-                    Vec::with_capacity(matched.len().saturating_mul(plan.len()));
-                for (seq, row) in &matched {
-                    let mut values: Vec<Option<Value>> = vec![None; plan.len()];
-                    for (position, (idx, expr)) in asg.iter().enumerate() {
-                        let Some(pi) = plan_index.get(idx) else {
-                            continue;
-                        };
-                        if *idx >= row.len() {
-                            continue;
-                        }
-                        values[*pi] = Some(
-                            match crate::engine::pg_compat::update_assignment_value(
-                                position,
-                                row.as_slice(),
-                            ) {
-                                Some(value) => value?,
-                                None => expr.eval(row.as_slice()),
-                            },
-                        );
-                    }
-                    let mut row_literals = Vec::with_capacity(plan.len());
-                    for (pi, value) in values.into_iter().enumerate() {
-                        let (pos, column_id) = plan[pi];
-                        let value =
-                            value.unwrap_or_else(|| row.get(pos).cloned().unwrap_or(Value::Null));
-                        // Apply the same declaration conversion the append
-                        // path uses for rewritten rows (bool text -> Bool,
-                        // JSON stays text, integer widths narrow), then the
-                        // patch-only binary32 FLOAT rounding.
-                        let normalized = crate::engine::state::normalize_value_for_column(
-                            &value,
-                            types.get(pos),
-                        )?;
-                        let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
-                        cells.push((*seq as u64, column_id, coerced.clone()));
-                        row_literals.push(value_to_literal(coerced));
-                    }
-                    literals.push(row_literals);
-                }
-                if let Some(patch_block) = typed_append_block(&literals, &plan_types) {
-                    self.commit_patched_rows(
-                        table,
-                        &to_del,
-                        cells,
-                        &column_ids,
-                        &changed_names,
-                        patch_block,
-                        t,
-                    )
-                    .await?;
-                    return Ok(QueryResult::Updated {
-                        count: to_del.len(),
-                    });
-                }
+            if *idx >= row.len() {
+                continue;
             }
-            let mut new_rows = Vec::with_capacity(matched.len());
-            for (_, row) in matched {
-                let mut nr = row.clone();
-                for (position, (idx, expr)) in asg.iter().enumerate() {
-                    if *idx < nr.len() {
-                        let raw =
-                            match crate::engine::pg_compat::update_assignment_value(position, &row)
-                            {
-                                Some(value) => value?,
-                                None => expr.eval(&row),
-                            };
-                        let ty = types.get(*idx);
-                        nr[*idx] = if canonical_wal || ty.is_some_and(|t| is_embedding_type(t)) {
-                            crate::engine::state::normalize_value_for_column(&raw, ty)?
-                        } else {
-                            raw
-                        };
-                    }
+            values[*pi] = Some(
+                match crate::engine::pg_compat::update_assignment_value(position, row) {
+                    Some(value) => value?,
+                    None => expr.eval(row),
+                },
+            );
+        }
+        let mut row_literals = Vec::with_capacity(plan.len());
+        for (pi, value) in values.into_iter().enumerate() {
+            let (pos, column_id) = plan[pi];
+            let value = value.unwrap_or_else(|| row.get(pos).cloned().unwrap_or(Value::Null));
+            // Apply the same declaration conversion the append path uses for
+            // rewritten rows, then the patch-only binary32 FLOAT rounding.
+            let normalized =
+                crate::engine::state::normalize_value_for_column(&value, types.get(pos))?;
+            let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
+            cells.push((seq as u64, column_id, coerced.clone()));
+            row_literals.push(value_to_literal(coerced));
+        }
+        Ok(row_literals)
+    }
+
+    fn build_rewritten_rows(
+        matched: Vec<(usize, Vec<Value>)>,
+        asg: &[(usize, Expr)],
+        types: &[String],
+        canonical_wal: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let mut new_rows = Vec::with_capacity(matched.len());
+        for (_, row) in matched {
+            let mut nr = row.clone();
+            for (position, (idx, expr)) in asg.iter().enumerate() {
+                if *idx >= nr.len() {
+                    continue;
                 }
-                new_rows.push(nr);
+                let raw = match crate::engine::pg_compat::update_assignment_value(position, &row) {
+                    Some(value) => value?,
+                    None => expr.eval(&row),
+                };
+                let ty = types.get(*idx);
+                nr[*idx] = if canonical_wal || ty.is_some_and(|t| is_embedding_type(t)) {
+                    crate::engine::state::normalize_value_for_column(&raw, ty)?
+                } else {
+                    raw
+                };
             }
-            // The rewritten rows are handed to the block writer
-            // (`AppendInBlock`), not staged as `row:` keys: an UPDATE is
-            // the reference's delete-plus-append, and the appended rows
-            // live in the block like any other.
-            // The reference emits one frame holding the delete and then
-            // the append, both typed (`NewTxn::Update` -> `DeleteRows`
-            // then `Append`). The port's `build_commands` would order
-            // them the other way round and encode the rewritten rows as
-            // text, so both commands are supplied here.
-            let delete_ids = to_del.clone();
-            // Older builds decode typed embedding columns through `f32` on
-            // replay; per-column text keeps the exact values and NULL bitmap.
-            let uses_text_wal = types
-                .iter()
-                .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
-            let block = if uses_text_wal {
-                crate::engine::state::text_columns_wal_block(&new_rows, &types)
-            } else {
-                typed_append_block_values(&new_rows, &types)
-            };
-            #[cfg(test)]
-            let block = if self
+            new_rows.push(nr);
+        }
+        Ok(new_rows)
+    }
+
+    fn update_wal_block(
+        &self,
+        new_rows: &[Vec<Value>],
+        types: &[String],
+        uses_text_wal: bool,
+    ) -> Option<Vec<storage::wal::block::BlockColumn>> {
+        let block = if uses_text_wal {
+            crate::engine::state::text_columns_wal_block(new_rows, types)
+        } else {
+            typed_append_block_values(new_rows, types)
+        };
+        #[cfg(test)]
+        {
+            if self
                 .force_typed_wal_failure
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                None
-            } else {
-                block
-            };
-            if (canonical_wal || uses_text_wal) && block.is_none() {
-                return Err(Error::Invalid(format!(
-                    "typed WAL encoder cannot encode rewritten row(s) for table '{table}'"
-                )));
+                return None;
             }
-            let table_name = table.to_string();
-            let table_ident = self.table_ident(table)?;
-            let updated_count = to_del.len();
-            let index_table = table.to_string();
-            let index_rows = new_rows.clone();
-            self.commit_rewritten_rows(
-                table,
-                &to_del,
-                &new_rows,
-                t,
-                move |engine, txn, range| {
-                    if let Some((_, table_id, _)) = table_ident {
-                        // A row the WAL encoder cannot express keeps
-                        // its `DeleteV2` only: the new cells reach the
-                        // block buffer, and no row record is kept.
-                        if let Some(block) = block {
-                            // Both ranges: a rewrite that crosses a
-                            // segment seam gets the next segment's ids
-                            // for its tail, and the frame says so
-                            // (`WalCmdAppendV2::row_ranges_`).
-                            txn.set_typed_commands(vec![
-                                engine.delete_command(&table_name, &table_id, &delete_ids),
-                                engine.append_command(
-                                    &table_name,
-                                    &table_id,
-                                    range.ranges(),
-                                    block,
-                                ),
-                            ]);
-                        }
-                    }
-                    Ok(())
-                },
-                move |engine, allocation| {
-                    let table = index_table;
-                    Box::pin(async move {
-                        // A table with no index has nothing to feed.
-                        if engine.has_index_declaration(&table) || engine.any_in_memory_index() {
-                            let schema = engine.table_schema(&table).unwrap_or_default();
-                            if engine.table_has_memory_index(&table)
-                                || engine.has_index_declaration(&table)
-                            {
-                                let gate = {
-                                    let mut gates =
-                                        engine.context.index_builder_gates.lock().unwrap();
-                                    std::sync::Arc::clone(
-                                        gates.entry(engine.table_key(&table)).or_default(),
-                                    )
-                                };
-                                let _turn = gate.lock().await;
-                                let mut row_texts: Vec<(usize, Vec<String>)> =
-                                    Vec::with_capacity(index_rows.len());
-                                for (k, nr) in index_rows.iter().enumerate() {
-                                    let seq = allocation.seq_at(k);
-                                    engine
-                                        .update_indexes_on_insert_text(&table, seq, nr, &schema)?;
-                                    let texts: Vec<String> =
-                                        nr.iter().map(|v| v.to_slt_string()).collect();
-                                    row_texts.push((seq, texts));
-                                }
-                                let batch: Vec<(usize, &[String])> = row_texts
-                                    .iter()
-                                    .map(|(seq, cells)| (*seq, cells.as_slice()))
-                                    .collect();
-                                engine
-                                    .update_text_indexes_batch_async(&table, &batch, &schema, None)
-                                    .await;
-                                for (seq, texts) in &row_texts {
-                                    engine.update_vector_caches(&table, *seq, texts).await;
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                },
-            )
-            .await?;
-            return Ok(QueryResult::Updated {
-                count: updated_count,
-            });
         }
-        Ok(QueryResult::Updated {
-            count: to_del.len(),
-        })
+        block
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_prepare_commands(
+        engine: &Engine,
+        txn: &mut Txn,
+        range: RowRange,
+        table_name: String,
+        table_ident: Option<(String, String, String)>,
+        delete_ids: Vec<usize>,
+        block: Option<Vec<storage::wal::block::BlockColumn>>,
+    ) -> Result<()> {
+        let Some((_, table_id, _)) = table_ident else {
+            return Ok(());
+        };
+        let Some(block) = block else {
+            return Ok(());
+        };
+        // The reference emits one frame holding the delete and then the append,
+        // both typed (`NewTxn::Update` -> `DeleteRows` then `Append`).
+        txn.set_typed_commands(vec![
+            engine.delete_command(&table_name, &table_id, &delete_ids),
+            engine.append_command(&table_name, &table_id, range.ranges(), block),
+        ]);
+        Ok(())
+    }
+
+    async fn update_indexes_after_rewrite(
+        engine: &Engine,
+        table: String,
+        index_rows: Vec<Vec<Value>>,
+        allocation: RowRange,
+    ) -> Result<()> {
+        // A table with no index has nothing to feed.
+        if !(engine.has_index_declaration(&table) || engine.any_in_memory_index()) {
+            return Ok(());
+        }
+        let schema = engine.table_schema(&table).unwrap_or_default();
+        if !(engine.table_has_memory_index(&table) || engine.has_index_declaration(&table)) {
+            return Ok(());
+        }
+        let gate = {
+            let mut gates = engine.context.index_builder_gates.lock().unwrap();
+            std::sync::Arc::clone(gates.entry(engine.table_key(&table)).or_default())
+        };
+        let _turn = gate.lock().await;
+        let mut row_texts: Vec<(usize, Vec<String>)> = Vec::with_capacity(index_rows.len());
+        for (k, nr) in index_rows.iter().enumerate() {
+            let seq = allocation.seq_at(k);
+            engine.update_indexes_on_insert_text(&table, seq, nr, &schema)?;
+            let texts: Vec<String> = nr.iter().map(|v| v.to_slt_string()).collect();
+            row_texts.push((seq, texts));
+        }
+        let batch: Vec<(usize, &[String])> = row_texts
+            .iter()
+            .map(|(seq, cells)| (*seq, cells.as_slice()))
+            .collect();
+        engine
+            .update_text_indexes_batch_async(&table, &batch, &schema, None)
+            .await;
+        for (seq, texts) in &row_texts {
+            engine.update_vector_caches(&table, *seq, texts).await;
+        }
+        Ok(())
     }
 
     /// `Statement::Select`; split out of `execute_stmt_inner`.
@@ -3674,6 +4577,96 @@ impl Engine {
     /// pruned list); `candidate` is the index scan the planner selected for this
     /// scan, which the scan operator applies before handing rows to the chain.
     #[allow(clippy::too_many_arguments)] // one argument per planner hint the plan carries
+    fn rewrite_result_cache_plan(
+        &self,
+        plan: LogicalPlan,
+        cacheable: bool,
+        begin_ts: u64,
+    ) -> LogicalPlan {
+        if cacheable {
+            planner::result_cache::ResultCacheGetter::rewrite(
+                plan,
+                self.plan_cache.as_ref(),
+                begin_ts,
+            )
+        } else {
+            plan
+        }
+    }
+
+    async fn run_plan_search(
+        &self,
+        plan: &LogicalPlan,
+        clause: SearchClause,
+        pred: Option<Expr>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let (table, columns) = plan_scan_of(plan)
+            .ok_or_else(|| common::Error::Invalid("SEARCH without a scan".into()))?;
+        // The scan's list is the row's layout: the table columns the
+        // projection kept, then the hidden columns it reads.
+        let (rows, _hidden) = self
+            .run_search(&table, &clause, pred.as_ref(), &columns)
+            .await?;
+        Ok(rows)
+    }
+
+    async fn direct_projection_result(
+        &self,
+        plan: &LogicalPlan,
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+        override_block: Option<Batch>,
+        source_columns: Option<&Vec<String>>,
+    ) -> Result<Option<(Vec<String>, Batch, Option<usize>)>> {
+        let mut rows = override_rows.take();
+        let mut block = override_block;
+        if let Some((columns, batch)) = self
+            .direct_projection(plan, &mut rows, &mut block, source_columns)
+            .await?
+        {
+            let total_hits_count =
+                crate::engine::state::total_hits_enabled().then_some(batch.row_count);
+            return Ok(Some((columns, batch, total_hits_count)));
+        }
+        *override_rows = rows;
+        Ok(None)
+    }
+
+    async fn cross_product_spec(
+        &self,
+        columns: Vec<String>,
+        tables: Vec<(String, Vec<String>)>,
+        ctes: &std::collections::HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
+        override_rows: &mut Option<Vec<Vec<Value>>>,
+        source_columns: &Option<Vec<String>>,
+    ) -> Result<crate::operator::scan::SourceSpec> {
+        let mut factors = Vec::with_capacity(tables.len());
+        for (at, (table, kept)) in tables.into_iter().enumerate() {
+            let factor = if at == 0 && override_rows.is_some() {
+                crate::align_rows(
+                    override_rows.take().unwrap_or_default(),
+                    &kept,
+                    source_columns.as_deref().unwrap_or(&kept),
+                )
+            } else if let Some((schema, rows)) = ctes.get(&table) {
+                crate::align_rows(rows.clone(), &kept, schema)
+            } else {
+                let schema = self.table_schema(&table)?;
+                let wanted = crate::operator::scan::schema_subset(&schema, &kept);
+                let rows = self
+                    .fetch_rows_pruned_wanted(&table, &[], wanted.as_deref())
+                    .await?;
+                crate::align_rows(rows, &kept, &schema)
+            };
+            let empty = factor.is_empty();
+            factors.push(factor);
+            if empty {
+                break;
+            }
+        }
+        Ok(crate::operator::scan::SourceSpec::CrossProduct { columns, factors })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_plan(
         &self,
         plan: LogicalPlan,
@@ -3691,39 +4684,10 @@ impl Engine {
         // The index filter was built over the scan layout that still contains
         // the pushed-down columns; remember how those map onto the row before
         // `LazyLoad` drops them (C++ keeps the column bound in the index scan).
-        let index_positions: Option<Vec<usize>> =
-            candidate
-                .as_ref()
-                .and_then(|_| match source_columns.as_ref() {
-                    Some(full) => plan_scan_of(&plan).map(|(_, columns)| {
-                        columns
-                            .iter()
-                            .map(|column| {
-                                full.iter()
-                                    .position(|name| name == column)
-                                    .unwrap_or(usize::MAX)
-                            })
-                            .collect()
-                    }),
-                    None => None,
-                });
+        let index_positions =
+            indexed_scan_positions(&plan, source_columns.as_deref(), candidate.is_some());
         // Every full-text column and effective index the index filter reads.
-        let fulltext_index_columns: Vec<(usize, String, Option<String>)> = candidate
-            .as_ref()
-            .map(|candidate| {
-                let scan_columns = plan_scan_of(&plan)
-                    .map(|(_, columns)| columns)
-                    .unwrap_or_default();
-                candidate
-                    .evaluator
-                    .fulltext_selections()
-                    .into_iter()
-                    .filter_map(|(i, index)| {
-                        scan_columns.get(i).cloned().map(|name| (i, name, index))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let fulltext_index_columns = plan_fulltext_index_columns(&plan, candidate.as_ref());
         // The production optimizer: the C++ rule order (`optimizer_impl.cpp`).
         // The first two rules ran before the range lookup; the bound plan was
         // already re-stacked by the binder (`optimize::normalize`).
@@ -3733,36 +4697,13 @@ impl Engine {
         // is `Vec<Box<dyn OptimizerRule>>`, and that trait is not `Send`, so
         // keeping it alive across a suspension point would make this whole
         // future non-`Send` (and a SELECT no longer runnable on a worker).
-        let plan = {
-            let optimizer = match (catalog, rough_filter_done) {
-                (_, true) => planner::optimize::Optimizer::after_rough_filter(),
-                (Some(catalog), false) => planner::optimize::Optimizer::with_catalog(catalog, None),
-                (None, false) => planner::optimize::Optimizer::with_default_rules(),
-            };
-            let plan = optimizer.optimize(plan)?;
-            // SEARCH already applied its WHERE predicate through the exact
-            // index-aware row mask. Leaving the planner's Filter in place
-            // re-evaluates full-text leaves with the raw tokenizer fallback.
-            if search.is_some() {
-                strip_search_where_filter(plan)
-            } else {
-                plan
-            }
-        };
+        let plan = optimize_search_plan(plan, catalog, rough_filter_done, search.is_some())?;
         // `ResultCacheGetter` is registered last in the reference's optimizer
         // list, so it keys the *rewritten* nodes the scan actually produces.
         let begin_ts = self.current_ts();
         let bounded = crate::engine::pg_compat::materialization::active();
         let cacheable = !bounded && self.result_cache_active();
-        let plan = if cacheable {
-            planner::result_cache::ResultCacheGetter::rewrite(
-                plan,
-                self.plan_cache.as_ref(),
-                begin_ts,
-            )
-        } else {
-            plan
-        };
+        let plan = self.rewrite_result_cache_plan(plan, cacheable, begin_ts);
         #[cfg(test)]
         LAST_PLAN_DEBUG.with(|slot| *slot.borrow_mut() = Some(format!("{plan:?}")));
         // The optimizer has pruned the scan's column list. For a `SEARCH`, that
@@ -3772,14 +4713,7 @@ impl Engine {
         // rows the plan will use, and `SELECT ROW_ID()` keeps no table column
         // and never touches the blocks that hold them.
         if let Some((clause, pred)) = search {
-            let (table, columns) = plan_scan_of(&plan)
-                .ok_or_else(|| common::Error::Invalid("SEARCH without a scan".into()))?;
-            // The scan's list is the row's layout: the table columns the
-            // projection kept, then the hidden columns it reads.
-            let (rows, _hidden) = self
-                .run_search(&table, &clause, pred.as_ref(), &columns)
-                .await?;
-            override_rows = Some(rows);
+            override_rows = Some(self.run_plan_search(&plan, clause, pred).await?);
         }
         // A projection over a plain scan is a column selection (plus, at most, a
         // row predicate): answer it here, where every row costs one `Value`
@@ -3787,18 +4721,24 @@ impl Engine {
         // A cached plan goes through the operators: the cache node the
         // optimizer inserted is what answers the repeat, and it only runs in
         // the operator chain.
-        if !bounded && !cacheable && candidate.is_none() && !unmatchable && !fulltext_substring {
-            let mut rows = override_rows.take();
-            let mut block = override_block;
-            if let Some((columns, batch)) = self
-                .direct_projection(&plan, &mut rows, &mut block, source_columns.as_ref())
+        if direct_projection_allowed(
+            bounded,
+            cacheable,
+            candidate.is_some(),
+            unmatchable,
+            fulltext_substring,
+        ) {
+            if let Some(result) = self
+                .direct_projection_result(
+                    &plan,
+                    &mut override_rows,
+                    override_block,
+                    source_columns.as_ref(),
+                )
                 .await?
             {
-                let total_hits_count =
-                    crate::engine::state::total_hits_enabled().then_some(batch.row_count);
-                return Ok((columns, batch, total_hits_count));
+                return Ok(result);
             }
-            override_rows = rows;
         }
         // Lower the plan to the operator chain and build the fragment's source.
         // `lower` is total: every `LogicalPlan` node has an operator.
@@ -3811,56 +4751,20 @@ impl Engine {
             crate::operator::lower::SourceKind::Values { columns, rows } => {
                 crate::operator::scan::SourceSpec::Values { columns, rows }
             }
-            crate::operator::lower::SourceKind::Table { table, columns } => {
-                // The block prefilter answers the predicate's range/equality
-                // comparisons: they are what a min/max record can refute.
-                let prune = scan_predicate_of(&plan)
-                    .map(|pred| prune_conditions(&pred, &columns))
-                    .unwrap_or_default();
-                // The index filter names `columns[i]` for the evaluator's
-                // `column_id`, exactly the layout `index_positions` maps.
-                let index_columns = Some(columns.clone());
-                crate::operator::scan::SourceSpec::Table(Box::new(
-                    crate::operator::scan::TableScan {
-                        table,
-                        columns,
-                        source_columns,
-                        override_rows,
-                        candidate,
-                        index_positions,
-                        index_columns,
-                        fulltext_index_columns,
-                        fulltext_substring,
-                        prune,
-                    },
-                ))
-            }
+            crate::operator::lower::SourceKind::Table { table, columns } => table_scan_spec(
+                &plan,
+                table,
+                columns,
+                source_columns,
+                override_rows,
+                candidate,
+                index_positions,
+                fulltext_index_columns,
+                fulltext_substring,
+            ),
             crate::operator::lower::SourceKind::CrossProduct { columns, tables } => {
-                let mut factors = Vec::with_capacity(tables.len());
-                for (at, (table, kept)) in tables.into_iter().enumerate() {
-                    let factor = if at == 0 && override_rows.is_some() {
-                        crate::align_rows(
-                            override_rows.take().unwrap_or_default(),
-                            &kept,
-                            source_columns.as_deref().unwrap_or(&kept),
-                        )
-                    } else if let Some((schema, rows)) = ctes.get(&table) {
-                        crate::align_rows(rows.clone(), &kept, schema)
-                    } else {
-                        let schema = self.table_schema(&table)?;
-                        let wanted = crate::operator::scan::schema_subset(&schema, &kept);
-                        let rows = self
-                            .fetch_rows_pruned_wanted(&table, &[], wanted.as_deref())
-                            .await?;
-                        crate::align_rows(rows, &kept, &schema)
-                    };
-                    let empty = factor.is_empty();
-                    factors.push(factor);
-                    if empty {
-                        break;
-                    }
-                }
-                crate::operator::scan::SourceSpec::CrossProduct { columns, factors }
+                self.cross_product_spec(columns, tables, ctes, &mut override_rows, &source_columns)
+                    .await?
             }
             crate::operator::lower::SourceKind::Join {
                 columns,
@@ -3902,11 +4806,7 @@ impl Engine {
         // its limit.
         let total_hits_count =
             total_hits_count.or(crate::engine::state::total_hits_enabled().then_some(rows.len()));
-        if bounded {
-            for row in &rows {
-                crate::engine::pg_compat::materialization::reserve_row(row)?;
-            }
-        }
+        reserve_bounded_rows(&rows, bounded)?;
         let mut block = Batch::from_rows(rows);
         block.columns = names.clone();
         Ok((names, block, total_hits_count))

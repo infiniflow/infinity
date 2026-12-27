@@ -18,7 +18,7 @@
 //!   cargo run -q -p infinity-server --bin handle-select < call.bin > reply.bin
 use std::io::Write;
 
-use executor::{Engine, QueryResult};
+use executor::QueryResult;
 use server::{read_select_call, select_response_from, write_select_response, SelectResponseWire};
 
 fn main() {
@@ -26,11 +26,7 @@ fn main() {
 }
 
 async fn run() {
-    let dir = std::env::temp_dir().join(format!("infinity-select-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let engine = Engine::open_async(&dir, Default::default())
-        .await
-        .expect("open engine");
+    let engine = server::open_temp_engine("select").await;
 
     let mut stdin = std::io::stdin();
     let (seq, req) = read_select_call(&mut stdin).expect("decode Select call");

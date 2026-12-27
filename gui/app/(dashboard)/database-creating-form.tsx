@@ -5,23 +5,9 @@ import { useRouter } from 'next/navigation';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 
+import { CreateOptionField, TextFormField } from '@/components/form-fields';
 import { toast } from '@/components/hooks/use-toast';
-import {
-  Form,
-  FormControl,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage
-} from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue
-} from '@/components/ui/select';
+import { Form } from '@/components/ui/form';
 import { CreateOption } from '@/lib/constant/common';
 import { createDatabase } from './actions';
 
@@ -67,42 +53,13 @@ export function DatabaseCreatingForm({ hide }: IProps) {
         className="w-2/3 space-y-6"
         id="database-creating"
       >
-        <FormField
+        <TextFormField
           control={form.control}
           name="database_name"
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>Database name</FormLabel>
-              <FormControl>
-                <Input placeholder="name" {...field} />
-              </FormControl>
-              <FormMessage />
-            </FormItem>
-          )}
+          label="Database name"
+          placeholder="name"
         />
-        <FormField
-          control={form.control}
-          name="create_option"
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>Create option</FormLabel>
-              <Select onValueChange={field.onChange} defaultValue={field.value}>
-                <FormControl>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select a verified email to display" />
-                  </SelectTrigger>
-                </FormControl>
-                <SelectContent>
-                  <SelectItem value="error">error</SelectItem>
-                  <SelectItem value="ignore_if_exists">
-                    ignore_if_exists
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
+        <CreateOptionField control={form.control} />
       </form>
     </Form>
   );

@@ -13,51 +13,70 @@ pub enum SessionCommand {
 }
 
 pub fn session_command(statement: &ast::Statement) -> Result<Option<SessionCommand>, QueryError> {
-    use ast::{ContextModifier, Expr, Reset, Set, Statement, Value};
-
+    use ast::{Reset, Set, Statement};
     let command = match statement {
         Statement::Set(Set::SingleAssignment {
             scope,
             hivevar: false,
             variable,
             values,
-        }) if relation_name(variable)?.as_slice() == ["search_path"] => {
-            if !matches!(scope, None | Some(ContextModifier::Session)) {
-                return Err(QueryError::new(
-                    "0A000",
-                    "search_path must use session scope",
-                ));
-            }
-            if matches!(values.as_slice(), [Expr::Identifier(ident)] if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default"))
-            {
-                SessionCommand::SetSearchPath(default_path())
-            } else {
-                let names = values
-                    .iter()
-                    .map(|value| match value {
-                        Expr::Identifier(ident) => Ok(identifier(ident)),
-                        Expr::Value(value) => match &value.value {
-                            Value::SingleQuotedString(name) => Ok(name.clone()),
-                            _ => Err(invalid_path()),
-                        },
-                        _ => Err(invalid_path()),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                SessionCommand::SetSearchPath(names)
-            }
-        }
+        }) if is_search_path_name(variable)? => set_search_path(*scope, values)?,
         Statement::Reset(ast::ResetStatement { reset: Reset::ALL }) => {
             SessionCommand::ResetSearchPath
         }
         Statement::Reset(ast::ResetStatement {
             reset: Reset::ConfigurationParameter(name),
-        }) if relation_name(name)?.as_slice() == ["search_path"] => SessionCommand::ResetSearchPath,
-        Statement::ShowVariable { variable } if matches!(variable.as_slice(), [name] if identifier(name) == "search_path") => {
+        }) if is_search_path_name(name)? => SessionCommand::ResetSearchPath,
+        Statement::ShowVariable { variable } if shows_search_path(variable) => {
             SessionCommand::ShowSearchPath
         }
         _ => return Ok(None),
     };
     Ok(Some(command))
+}
+
+fn is_search_path_name(name: &ast::ObjectName) -> Result<bool, QueryError> {
+    Ok(relation_name(name)?.as_slice() == ["search_path"])
+}
+
+fn shows_search_path(variable: &[ast::Ident]) -> bool {
+    matches!(variable, [name] if identifier(name) == "search_path")
+}
+
+fn set_search_path(
+    scope: Option<ast::ContextModifier>,
+    values: &[ast::Expr],
+) -> Result<SessionCommand, QueryError> {
+    if !matches!(scope, None | Some(ast::ContextModifier::Session)) {
+        return Err(QueryError::new(
+            "0A000",
+            "search_path must use session scope",
+        ));
+    }
+    let default = matches!(
+        values,
+        [ast::Expr::Identifier(ident)]
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default")
+    );
+    if default {
+        return Ok(SessionCommand::SetSearchPath(default_path()));
+    }
+    let names = values
+        .iter()
+        .map(search_path_name)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SessionCommand::SetSearchPath(names))
+}
+
+fn search_path_name(value: &ast::Expr) -> Result<String, QueryError> {
+    match value {
+        ast::Expr::Identifier(ident) => Ok(identifier(ident)),
+        ast::Expr::Value(value) => match &value.value {
+            ast::Value::SingleQuotedString(name) => Ok(name.clone()),
+            _ => Err(invalid_path()),
+        },
+        _ => Err(invalid_path()),
+    }
 }
 
 fn invalid_path() -> QueryError {
@@ -88,12 +107,5 @@ pub(super) fn display_path(path: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_path_preserves_the_default_command_and_public_schema() {
-        assert_eq!(display_path(&default_path()), r#""$user", public"#);
-        assert_eq!(display_path(&["default".into()]), r#""default""#);
-    }
-}
+#[path = "settings_tests_ut.rs"]
+mod tests;

@@ -1,65 +1,22 @@
 #! /usr/bin/env python3
-import argparse
 import os
-import subprocess
-import sys
-import time
 
-python_executable = sys.executable
+from run_util import parse_pytest_args, run_cli, run_pytest_case
 
 
 def python_sdk_test(python_test_dir: str, pytest_mark: str):
-    print(f"python test path is {python_test_dir}")
-    # run test
-    print(f"start pysdk test with {pytest_mark}")
-    args = [
-        python_executable,
-        "-m",
-        "pytest",
-        "--tb=short",
-        "-x",
-        "-m",
-        pytest_mark,
-        f"{python_test_dir}",
-    ]
-    quoted_args = ['"' + arg + '"' if " " in arg else arg for arg in args]
-    print(" ".join(quoted_args))
-
-    process = subprocess.Popen(
-        args,
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-        universal_newlines=True,
-    )
-    process.wait()
-    if process.returncode != 0:
-        raise Exception(f"An error occurred: {process.stderr}")
-
-    print("pysdk test finished.")
+    run_pytest_case(python_test_dir, pytest_mark)
 
 
 if __name__ == "__main__":
     print("Note: this script must be run under root directory of the project.")
     current_path = os.getcwd()
-    python_test_dir = current_path + "/python/"
-    parser = argparse.ArgumentParser(description="Python SDK Test For Infinity")
-    parser.add_argument(
-        "-m",
-        "--pytest_mark",
-        type=str,
-        default="skipif",
-        dest="pytest_mark",
+    args = parse_pytest_args(
+        "Python SDK Test For Infinity", "skipif", with_test_case=False
     )
-    args = parser.parse_args()
 
-    print("Start Python SDK testing...")
-    start = time.time()
-    try:
+    def run():
         python_sdk_test(current_path + "/python/test", args.pytest_mark)
         python_sdk_test(current_path + "/python/test_http_api", args.pytest_mark)
-    except Exception as e:
-        print(e)
-        sys.exit(-1)
-    end = time.time()
-    print("Test finished.")
-    print(f"Time cost: {end - start}s")
+
+    run_cli("Start Python SDK testing...", run)

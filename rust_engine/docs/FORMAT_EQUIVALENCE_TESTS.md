@@ -33,7 +33,7 @@
 
 内存索引的**行容量触发**保留（`[storage] mem_index_capacity`，参考默认 65536 = 8 个块）：它按行数触发（`new_txn_index_impl.cpp:1381`），是脚本的性质而不是时钟的性质，因此可复现。于是对齐用例里只剩两类 dump：脚本显式的 `DumpIndex`，以及行数越过 `mem_index_capacity` 的那次。排期固定之后，两边的 `idx_chunk|…|{chunk_id}` 也落在同一批事务上，该值与其他记录一样逐字节比（§6.1）。
 
-浮点键 PGM 的截距依赖参考的**编译选项**，且只有一处真的被收缩。clang 默认 `-ffp-contract=on`；实测参考只把 `get_floating_point_segment` 的 `i_y - (i_x - origin) * slope` 编成 FMA，`get_intersection` 里 `a`、`b` 的两个叉积与 `i_x`/`i_y` 的 `p0.x + b * slope1.dx` 都按原式求值。判据是两组线性输入：都收缩时第一个截距是 31（65 行，步长 10）与 **32**（100 行，步长 0.5，与参考差 1 字节）；只收缩截距时是 31 与 31；都不收缩时是 32 与 31。重写版因此只对截距用 `f64::mul_add`，由 `float_intercept_matches_contracted_reference_fit` 与 `float_intercept_is_not_contracted_in_the_cross_products` 两条钉住。
+浮点键 PGM 的截距依赖参考的**编译选项**。clang 默认 `-ffp-contract=on`；实测本仓库 CMake 构建的参考（Debug 与 RelWithDebInfo 一致）把 `get_intersection` 里 `a`、`b` 的两个叉积、`i_x`/`i_y` 的 `p0.x + b * slope1.dx` 以及 `get_floating_point_segment` 的 `i_y - (i_x - origin) * slope` 都合成了 FMA：65 行步长 10 的第一个截距是 31，100 行步长 0.5 的是 **32**。重写版在同样的五处用 `f64::mul_add` 复刻，由 `float_intercept_matches_contracted_reference_fit` 与 `float_intercept_contracts_the_cross_products` 两条钉住。
 
 重写版的 **HNSW 图与 IVF 质心都确定**（插入顺序即行序，无随机源），所以重写版的自复现测量里**所有**文件都必须相同——包括参考自己都复现不了的那一块。
 

@@ -28,7 +28,8 @@ use parser::{ExprAst, Literal, MatchClause, Predicate, SearchClause, SelectItem}
 
 use crate::engine::pg_compat::materialization;
 use crate::explain::{
-    add_col, attr, explain_format, expr_cols, header, render_expr, JoinPlanParts,
+    add_col, annotate_column, attr, explain_format, header, index_scan_annotate, pred_cols,
+    render_expr, JoinPlanParts,
 };
 
 /// A `SELECT … SEARCH MATCH …` reduced to what the printer needs.
@@ -204,23 +205,13 @@ fn render_pred_ids(p: &Predicate, annotate: &dyn Fn(&str) -> String) -> String {
             render_pred_ids(b, annotate)
         ),
         Predicate::Not(a) => explain_format!("NOT ({})", render_pred_ids(a, annotate)),
-        Predicate::IsNull(e, neg) => explain_format!(
-            "{} IS {}NULL",
-            render_expr(e, &HashMap::new()),
-            if *neg { "NOT " } else { "" }
-        ),
+        Predicate::IsNull(e, neg) => {
+            crate::explain::render_is_null(e, *neg, &|e| render_expr(e, &HashMap::new()))
+        }
         Predicate::IsTrue(ExprAst::Func { name, args })
             if name.eq_ignore_ascii_case("regex") && args.len() == 2 =>
         {
-            let col = match &args[0] {
-                ExprAst::Column(c) => annotate(c),
-                other => render_expr(other, &HashMap::new()),
-            };
-            let pat = match &args[1] {
-                ExprAst::Literal(Literal::Str(s)) => explain_format!("{s}"),
-                other => render_expr(other, &HashMap::new()),
-            };
-            explain_format!("{col} regex {pat}")
+            crate::explain::render_regex_call(args, annotate, &|e| render_expr(e, &HashMap::new()))
         }
         Predicate::IsTrue(e) => render_expr(e, &HashMap::new()),
         Predicate::Like(a, b, _, neg) => explain_format!(
@@ -358,12 +349,83 @@ fn render_item_expr(e: &ExprAst, score_id: usize, rowid_id: usize) -> String {
     }
 }
 
-/// Produces the physical `EXPLAIN` text for a `SEARCH MATCH` plan. Returns
-/// `None` for shapes this printer does not yet model (fusion, merges, …).
-pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
-    if p.search.fusion.is_some() {
-        return explain_fusion(p);
+struct SearchProjection {
+    ids: HashMap<String, usize>,
+    proj: Vec<String>,
+}
+
+fn search_projection(p: &SearchPlan, regular: &[String]) -> SearchProjection {
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    for (i, c) in regular.iter().enumerate() {
+        ids.insert(c.clone(), i);
     }
+    let score_id = regular.len();
+    let rowid_id = regular.len() + 1;
+    let proj: Vec<String> = p
+        .items
+        .iter()
+        .filter_map(|it| render_item(it, &ids, score_id, rowid_id))
+        .collect();
+    SearchProjection { ids, proj }
+}
+
+fn search_regular_columns(
+    p: &SearchPlan,
+    filter_cols: &[String],
+    skip_indexed: bool,
+) -> Vec<String> {
+    let mut regular: Vec<String> = Vec::new();
+    for c in filter_cols {
+        if skip_indexed && p.indexed.iter().any(|x| x == c) {
+            continue;
+        }
+        add_col(&mut regular, c);
+    }
+    for it in p.items {
+        if let SelectItem::Column(c) = it {
+            add_col(&mut regular, c);
+        }
+    }
+    regular
+}
+
+fn search_filter_strings(
+    filter_src: Option<&Predicate>,
+    indexed_any: bool,
+    schema: &[String],
+    ids: &HashMap<String, usize>,
+) -> (String, String) {
+    let idx_annotation = |c: &str| index_scan_annotate(schema, c);
+    let leaf_annotation = |c: &str| annotate_column(c, ids);
+    let index_filter = match filter_src {
+        Some(w) if indexed_any => render_pred_ids(w, &idx_annotation),
+        _ => "None".to_string(),
+    };
+    let leftover_filter = match filter_src {
+        Some(w) if !indexed_any => render_pred_ids(w, &leaf_annotation),
+        _ => "None".to_string(),
+    };
+    (index_filter, leftover_filter)
+}
+
+fn search_knn_filter(
+    filter_src: Option<&Predicate>,
+    indexed_any: bool,
+    schema: &[String],
+    ids: &HashMap<String, usize>,
+) -> Option<String> {
+    let idx_annotation = |c: &str| index_scan_annotate(schema, c);
+    let leaf_annotation = |c: &str| annotate_column(c, ids);
+    filter_src.map(|w| {
+        if indexed_any {
+            render_pred_ids(w, &idx_annotation)
+        } else {
+            render_pred_ids(w, &leaf_annotation)
+        }
+    })
+}
+
+fn single_search_match<'a>(p: &'a SearchPlan<'_>) -> Option<(&'a MatchClause, String)> {
     if p.search.matches.len() != 1 {
         return None;
     }
@@ -375,13 +437,46 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     if p.offset.is_some() {
         return None;
     }
+    Some((m, kind))
+}
 
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
+fn fragment_plan_info(p: &SearchPlan) -> Option<(Vec<(String, String)>, bool)> {
+    let matches = &p.search.matches;
+    if matches.is_empty() {
+        return None;
+    }
+    let fusion_list: Vec<(String, String)> = if !p.search.fusions.is_empty() {
+        p.search.fusions.clone()
+    } else if let Some(f) = &p.search.fusion {
+        vec![(
+            f.clone(),
+            p.search.fusion_params.clone().unwrap_or_default(),
+        )]
+    } else {
+        Vec::new()
+    };
+    let fused = !fusion_list.is_empty();
+    if !fused && matches.len() != 1 {
+        return None;
+    }
+    for m in matches {
+        let kind = m.kind.to_ascii_uppercase();
+        if !matches!(kind.as_str(), "TEXT" | "VECTOR" | "TENSOR" | "SPARSE") {
+            return None;
+        }
+    }
+    Some((fusion_list, fused))
+}
+
+/// Produces the physical `EXPLAIN` text for a `SEARCH MATCH` plan. Returns
+/// `None` for shapes this printer does not yet model (fusion, merges, …).
+pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
+    if p.search.fusion.is_some() {
+        return explain_fusion(p);
+    }
+    let (m, kind) = single_search_match(p)?;
+
+    let (alias, db) = crate::explain::explain_table_alias_db(p.table);
 
     // A node-level `WHERE` (inside the match parens) takes precedence over the
     // statement's outer WHERE for the index/leftover filter split.
@@ -398,33 +493,11 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
 
     // Leaf output: non-indexed filter columns, then the selected columns, then
     // the synthetic `__score` / `__rowid`.
-    let mut regular: Vec<String> = Vec::new();
-    for c in &filter_cols {
-        if !is_regex && p.indexed.iter().any(|x| x == c) {
-            continue;
-        }
-        add_col(&mut regular, c);
-    }
-    for it in p.items {
-        if let SelectItem::Column(c) = it {
-            add_col(&mut regular, c);
-        }
-    }
+    let regular = search_regular_columns(p, &filter_cols, !is_regex);
     let mut leaf_out = regular.clone();
     leaf_out.push("__score".to_string());
     leaf_out.push("__rowid".to_string());
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    for (i, c) in regular.iter().enumerate() {
-        ids.insert(c.clone(), i);
-    }
-    let score_id = regular.len();
-    let rowid_id = regular.len() + 1;
-
-    let proj: Vec<String> = p
-        .items
-        .iter()
-        .filter_map(|it| render_item(it, &ids, score_id, rowid_id))
-        .collect();
+    let SearchProjection { ids, proj } = search_projection(p, &regular);
 
     let has_limit = p.limit.is_some();
     let mut lines: Vec<String> = Vec::new();
@@ -448,27 +521,9 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     };
 
     // index/leftover filter lines (shared by MATCH and MatchTensorScan).
-    let idx_annotation = |c: &str| -> String {
-        match p.schema.iter().position(|x| x == c) {
-            Some(i) => explain_format!("{c} (#1.{i})"),
-            None => c.to_string(),
-        }
-    };
-    let leaf_annotation = |c: &str| -> String {
-        match ids.get(c) {
-            Some(i) => explain_format!("{c} (#{i})"),
-            None => c.to_string(),
-        }
-    };
     let indexed_any = !is_regex && filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
-    let index_filter: String = match filter_src {
-        Some(w) if indexed_any => render_pred_ids(w, &idx_annotation),
-        _ => "None".to_string(),
-    };
-    let leftover_filter: String = match filter_src {
-        Some(w) if !indexed_any => render_pred_ids(w, &leaf_annotation),
-        _ => "None".to_string(),
-    };
+    let (index_filter, leftover_filter) =
+        search_filter_strings(filter_src, indexed_any, p.schema, &ids);
 
     // A multi-segment table wraps the MatchTensorScan in a `MERGE MatchTensor`.
     if p.multi && kind == "TENSOR" {
@@ -551,13 +606,7 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
         &leaf_out,
         &index_filter,
         &leftover_filter,
-        filter_src.map(|w| {
-            if indexed_any {
-                render_pred_ids(w, &idx_annotation)
-            } else {
-                render_pred_ids(w, &leaf_annotation)
-            }
-        }),
+        search_knn_filter(filter_src, indexed_any, p.schema, &ids),
         p.schema,
         p.types,
         2,
@@ -566,6 +615,24 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     }
 
     Some(lines)
+}
+
+fn push_leaf_filter_lines(
+    lines: &mut Vec<String>,
+    d: usize,
+    leaf_out: &[String],
+    index_filter: &str,
+    leftover_filter: &str,
+) {
+    lines.push(attr(d, &explain_format!("index filter: {index_filter}")));
+    lines.push(attr(
+        d,
+        &explain_format!("leftover filter: {leftover_filter}"),
+    ));
+    lines.push(attr(
+        d,
+        &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
+    ));
 }
 
 /// Appends the lines of one search-scan node (`MATCH`/`KNN SCAN`/
@@ -636,15 +703,7 @@ fn render_leaf(
             lines.push(attr(d, "table index: #1"));
             lines.push(attr(d, &explain_format!("MatchTensor expression: {expr}")));
             lines.push(attr(d, &explain_format!("Top N: {}", top_n_of(opts))));
-            lines.push(attr(d, &explain_format!("index filter: {index_filter}")));
-            lines.push(attr(
-                d,
-                &explain_format!("leftover filter: {leftover_filter}"),
-            ));
-            lines.push(attr(
-                d,
-                &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
-            ));
+            push_leaf_filter_lines(lines, d, leaf_out, index_filter, leftover_filter);
         }
         "SPARSE" => {
             lines.push(header(d, "MatchSparseScan", id));
@@ -668,15 +727,7 @@ fn render_leaf(
                 d,
                 &explain_format!("match expression: MATCH TEXT ('{field}', '{query}', '{opts}')"),
             ));
-            lines.push(attr(d, &explain_format!("index filter: {index_filter}")));
-            lines.push(attr(
-                d,
-                &explain_format!("leftover filter: {leftover_filter}"),
-            ));
-            lines.push(attr(
-                d,
-                &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
-            ));
+            push_leaf_filter_lines(lines, d, leaf_out, index_filter, leftover_filter);
         }
         _ => return false,
     }
@@ -687,6 +738,40 @@ fn render_leaf(
 /// `PROJECT -> FUSION -> <child>, …`. The children output only the non-indexed
 /// filter columns plus `__score`/`__rowid`; the projection re-derives the
 /// selected columns.
+struct SearchPlanLayout<'a> {
+    alias: &'a str,
+    db: &'a str,
+    filter_cols: Vec<String>,
+    regular: Vec<String>,
+}
+
+fn search_plan_layout<'a>(p: &'a SearchPlan) -> SearchPlanLayout<'a> {
+    let (alias, db) = crate::explain::explain_table_alias_db(p.table);
+    let mut filter_cols: Vec<String> = Vec::new();
+    if let Some(w) = p.where_pred {
+        pred_cols(w, &mut filter_cols);
+    }
+    let regular = search_regular_columns(p, &filter_cols, true);
+    SearchPlanLayout {
+        alias,
+        db,
+        filter_cols,
+        regular,
+    }
+}
+
+fn search_filter_parts(
+    p: &SearchPlan,
+    filter_cols: &[String],
+    ids: &std::collections::HashMap<String, usize>,
+) -> (String, String, Option<String>) {
+    let indexed_any = filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
+    let (index_filter, leftover_filter) =
+        search_filter_strings(p.where_pred, indexed_any, p.schema, ids);
+    let knn_filter = search_knn_filter(p.where_pred, indexed_any, p.schema, ids);
+    (index_filter, leftover_filter, knn_filter)
+}
+
 fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
     if p.offset.is_some() || p.limit.is_some() {
         return None;
@@ -695,29 +780,12 @@ fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
     if matches.is_empty() {
         return None;
     }
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
-
-    let mut filter_cols: Vec<String> = Vec::new();
-    if let Some(w) = p.where_pred {
-        pred_cols(w, &mut filter_cols);
-    }
-    let mut regular: Vec<String> = Vec::new();
-    for c in &filter_cols {
-        if p.indexed.iter().any(|x| x == c) {
-            continue;
-        }
-        add_col(&mut regular, c);
-    }
-    for it in p.items {
-        if let SelectItem::Column(c) = it {
-            add_col(&mut regular, c);
-        }
-    }
+    let SearchPlanLayout {
+        alias,
+        db,
+        filter_cols,
+        regular,
+    } = search_plan_layout(p);
     let mut child_out: Vec<String> = filter_cols
         .iter()
         .filter(|c| !p.indexed.iter().any(|x| x.as_str() == c.as_str()))
@@ -726,46 +794,9 @@ fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
     add_col(&mut child_out, "__score");
     add_col(&mut child_out, "__rowid");
 
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    for (i, c) in regular.iter().enumerate() {
-        ids.insert(c.clone(), i);
-    }
-    let score_id = regular.len();
-    let rowid_id = regular.len() + 1;
-    let proj: Vec<String> = p
-        .items
-        .iter()
-        .filter_map(|it| render_item(it, &ids, score_id, rowid_id))
-        .collect();
+    let SearchProjection { ids, proj } = search_projection(p, &regular);
 
-    let idx_annotation = |c: &str| -> String {
-        match p.schema.iter().position(|x| x == c) {
-            Some(i) => explain_format!("{c} (#1.{i})"),
-            None => c.to_string(),
-        }
-    };
-    let leaf_annotation = |c: &str| -> String {
-        match ids.get(c) {
-            Some(i) => explain_format!("{c} (#{i})"),
-            None => c.to_string(),
-        }
-    };
-    let indexed_any = filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
-    let index_filter = match p.where_pred {
-        Some(w) if indexed_any => render_pred_ids(w, &idx_annotation),
-        _ => "None".to_string(),
-    };
-    let leftover_filter = match p.where_pred {
-        Some(w) if !indexed_any => render_pred_ids(w, &leaf_annotation),
-        _ => "None".to_string(),
-    };
-    let knn_filter = p.where_pred.map(|w| {
-        if indexed_any {
-            render_pred_ids(w, &idx_annotation)
-        } else {
-            render_pred_ids(w, &leaf_annotation)
-        }
-    });
+    let (index_filter, leftover_filter, knn_filter) = search_filter_parts(p, &filter_cols, &ids);
 
     let fusion_name = p.search.fusion.as_deref().unwrap_or_default();
     let fusion_params = canonical_fusion_params(p.search.fusion_params.as_deref().unwrap_or(""));
@@ -838,32 +869,6 @@ fn canonical_fusion_params(params: &str) -> String {
     }
 }
 
-/// Collects the column names referenced by a predicate (first-appearance order).
-fn pred_cols(p: &Predicate, out: &mut Vec<String>) {
-    match p {
-        Predicate::Cmp(a, _, b) => {
-            expr_cols(a, out);
-            expr_cols(b, out);
-        }
-        Predicate::Bool(a, _, b) => {
-            pred_cols(a, out);
-            pred_cols(b, out);
-        }
-        Predicate::Not(a) => pred_cols(a, out),
-        Predicate::IsNull(e, _) | Predicate::IsTrue(e) => expr_cols(e, out),
-        Predicate::Like(a, b, ..) => {
-            expr_cols(a, out);
-            expr_cols(b, out);
-        }
-        Predicate::In(a, list, _) => {
-            expr_cols(a, out);
-            for e in list {
-                expr_cols(e, out);
-            }
-        }
-    }
-}
-
 /// `EXPLAIN FRAGMENT` for a `SEARCH MATCH …` plan, reproducing
 /// `ExplainFragment::Explain` + `FragmentBuilder`: the main fragment is a linear
 /// chain (`SINK -> PROJECT -> [FUSION …] -> MATCH/MatchTensorScan -> SOURCE`),
@@ -876,64 +881,15 @@ fn pred_cols(p: &Predicate, out: &mut Vec<String>) {
 /// two ids each.
 pub fn fragment_lines(p: &SearchPlan) -> Option<Vec<String>> {
     let matches = &p.search.matches;
-    if matches.is_empty() {
-        return None;
-    }
-    let fusion_list: Vec<(String, String)> = if !p.search.fusions.is_empty() {
-        p.search.fusions.clone()
-    } else if let Some(f) = &p.search.fusion {
-        vec![(
-            f.clone(),
-            p.search.fusion_params.clone().unwrap_or_default(),
-        )]
-    } else {
-        Vec::new()
-    };
-    let fused = !fusion_list.is_empty();
-    if !fused && matches.len() != 1 {
-        return None;
-    }
-    for m in matches {
-        let kind = m.kind.to_ascii_uppercase();
-        if !matches!(kind.as_str(), "TEXT" | "VECTOR" | "TENSOR" | "SPARSE") {
-            return None;
-        }
-    }
+    let (fusion_list, fused) = fragment_plan_info(p)?;
 
-    let alias = p.table.split('.').next_back().unwrap_or(p.table);
-    let db = p
-        .table
-        .split_once('.')
-        .map(|(d, _)| d)
-        .unwrap_or("default_db");
-
-    let mut filter_cols: Vec<String> = Vec::new();
-    if let Some(w) = p.where_pred {
-        pred_cols(w, &mut filter_cols);
-    }
-    let mut regular: Vec<String> = Vec::new();
-    for c in &filter_cols {
-        if p.indexed.iter().any(|x| x == c) {
-            continue;
-        }
-        add_col(&mut regular, c);
-    }
-    for it in p.items {
-        if let SelectItem::Column(c) = it {
-            add_col(&mut regular, c);
-        }
-    }
-    let mut ids: HashMap<String, usize> = HashMap::new();
-    for (i, c) in regular.iter().enumerate() {
-        ids.insert(c.clone(), i);
-    }
-    let score_id = regular.len();
-    let rowid_id = regular.len() + 1;
-    let proj: Vec<String> = p
-        .items
-        .iter()
-        .filter_map(|it| render_item(it, &ids, score_id, rowid_id))
-        .collect();
+    let SearchPlanLayout {
+        alias,
+        db,
+        filter_cols,
+        regular,
+    } = search_plan_layout(p);
+    let SearchProjection { ids, proj } = search_projection(p, &regular);
 
     // Children of a fusion only expose the filter columns plus the score/rowid.
     let mut child_out: Vec<String> = if fused {
@@ -948,34 +904,7 @@ pub fn fragment_lines(p: &SearchPlan) -> Option<Vec<String>> {
     add_col(&mut child_out, "__score");
     add_col(&mut child_out, "__rowid");
 
-    let idx_annotation = |c: &str| -> String {
-        match p.schema.iter().position(|x| x == c) {
-            Some(i) => explain_format!("{c} (#1.{i})"),
-            None => c.to_string(),
-        }
-    };
-    let leaf_annotation = |c: &str| -> String {
-        match ids.get(c) {
-            Some(i) => explain_format!("{c} (#{i})"),
-            None => c.to_string(),
-        }
-    };
-    let indexed_any = filter_cols.iter().any(|c| p.indexed.iter().any(|x| x == c));
-    let index_filter = match p.where_pred {
-        Some(w) if indexed_any => render_pred_ids(w, &idx_annotation),
-        _ => "None".to_string(),
-    };
-    let leftover_filter = match p.where_pred {
-        Some(w) if !indexed_any => render_pred_ids(w, &leaf_annotation),
-        _ => "None".to_string(),
-    };
-    let knn_filter = p.where_pred.map(|w| {
-        if indexed_any {
-            render_pred_ids(w, &idx_annotation)
-        } else {
-            render_pred_ids(w, &leaf_annotation)
-        }
-    });
+    let (index_filter, leftover_filter, knn_filter) = search_filter_parts(p, &filter_cols, &ids);
 
     let has_limit = p.limit.is_some();
     let leaf_base = 2u64;

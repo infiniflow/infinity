@@ -11056,7 +11056,13 @@ mod tests {
         let t0 = Instant::now();
         for _ in 0..rounds {
             let guard = index.read().unwrap();
-            let mask = guard.plaid_filter_mask(n_docs, &nothing, None);
+            let mask = guard.plaid_filter_mask(
+                n_docs,
+                crate::engine::state::SearchFilter {
+                    dead: &nothing,
+                    allowed: None,
+                },
+            );
             std::hint::black_box(&mask);
         }
         let mask_new_unfiltered = t0.elapsed() / rounds;
@@ -11064,7 +11070,13 @@ mod tests {
         let t0 = Instant::now();
         for _ in 0..rounds {
             let guard = index.read().unwrap();
-            let mask = guard.plaid_filter_mask(n_docs, &nothing, Some(&allowed));
+            let mask = guard.plaid_filter_mask(
+                n_docs,
+                crate::engine::state::SearchFilter {
+                    dead: &nothing,
+                    allowed: Some(&allowed),
+                },
+            );
             std::hint::black_box(&mask);
         }
         let mask_new_selective = t0.elapsed() / rounds;
@@ -11074,10 +11086,13 @@ mod tests {
             ("all", index::plaid::Bitmask::new_all_true(n_docs)),
             (
                 "1pct",
-                index
-                    .read()
-                    .unwrap()
-                    .plaid_filter_mask(n_docs, &nothing, Some(&allowed)),
+                index.read().unwrap().plaid_filter_mask(
+                    n_docs,
+                    crate::engine::state::SearchFilter {
+                        dead: &nothing,
+                        allowed: Some(&allowed),
+                    },
+                ),
             ),
         ] {
             let t0 = Instant::now();

@@ -257,16 +257,7 @@ pub fn statement(s: &Statement) -> Option<String> {
                         .join(", ")
                 ));
             }
-            if let Some(n) = limit {
-                out.push_str(&format!(" LIMIT {n}"));
-            } else if offset.is_some() {
-                // `OFFSET` without a limit means "every row after n"; the
-                // grammar wants a LIMIT first.
-                out.push_str(" LIMIT 9223372036854775807");
-            }
-            if let Some(n) = offset {
-                out.push_str(&format!(" OFFSET {n}"));
-            }
+            out.push_str(&limit_offset_suffix(*limit, *offset));
             out
         }
         Statement::Delete {
@@ -295,6 +286,21 @@ pub fn statement(s: &Statement) -> Option<String> {
         _ => return None,
     };
     Some(format!("{text};"))
+}
+
+fn limit_offset_suffix(limit: Option<u64>, offset: Option<u64>) -> String {
+    let mut out = String::new();
+    if let Some(n) = limit {
+        out.push_str(&format!(" LIMIT {n}"));
+    } else if offset.is_some() {
+        // `OFFSET` without a limit means "every row after n"; the
+        // grammar wants a LIMIT first.
+        out.push_str(" LIMIT 9223372036854775807");
+    }
+    if let Some(n) = offset {
+        out.push_str(&format!(" OFFSET {n}"));
+    }
+    out
 }
 
 fn bin_op(op: crate::ast::BinOp) -> &'static str {

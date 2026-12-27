@@ -108,12 +108,7 @@ pub fn write_bmp_segment(
     out[doc_offset_at..doc_offset_at + 8].copy_from_slice(&doc_region_offset.to_le_bytes());
     out[index_offset_at..index_offset_at + 8].copy_from_slice(&term_index_offset.to_le_bytes());
 
-    if let Some(parent) = path.parent() {
-        crate::format::create_dir_all_synced(parent)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    crate::format::write_synced(path, &out)
-        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_format_file(path, &out, false)
 }
 
 /// A segment file mapped read-only.
@@ -130,9 +125,7 @@ impl BmpSegmentReader {
     pub fn open(path: &Path) -> Result<Self, FormatError> {
         // The chunk store owns the bytes: a persistence profile may hold this
         // file only as an object part.
-        let map = crate::chunk_store::chunk_store()
-            .open(path)
-            .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
+        let map = crate::format::open_mapped_file(path)?;
         if map.len() < HEADER_LEN || &map[..8] != MAGIC {
             return Err(FormatError::BadMagic(0));
         }
@@ -246,7 +239,7 @@ impl BmpSegmentReader {
             let start = block as usize * self.block_size;
             for doc in start..(start + self.block_size).min(self.doc_count) {
                 let d = self.doc(doc);
-                let score = dot(query, &d);
+                let score = common::utility::sparse_ip(query, &d);
                 best.push((doc, score));
             }
             best.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -258,54 +251,11 @@ impl BmpSegmentReader {
                 }
             }
         }
-        best.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        common::utility::sort_desc_then_id(&mut best);
         best
     }
 }
 
-fn dot(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
-    let (mut i, mut j, mut s) = (0, 0, 0.0f32);
-    while i < a.len() && j < b.len() {
-        match a[i].0.cmp(&b[j].0) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                s += a[i].1 * b[j].1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    s
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrips_and_searches() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("seg_0.bmp");
-        let docs: Vec<Vec<(u32, f32)>> = vec![
-            vec![(1, 0.5), (4, 0.2)],
-            vec![(2, 0.9)],
-            vec![(1, 0.1), (2, 0.3)],
-            vec![(4, 0.8)],
-        ];
-        write_bmp_segment(&path, 16, &docs).unwrap();
-        let reader = BmpSegmentReader::open(&path).unwrap();
-        assert_eq!(reader.doc_count(), 4);
-        let hits = reader.search(&[(1, 1.0)], 2);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].0, 0); // 0.5 > 0.1
-        assert!((hits[0].1 - 0.5).abs() < 1e-6);
-        let hits = reader.search(&[(4, 1.0)], 2);
-        assert_eq!(hits[0].0, 3);
-        assert!((hits[0].1 - 0.8).abs() < 1e-6);
-    }
-}
+#[path = "bmp_segment_tests_ut.rs"]
+mod tests;

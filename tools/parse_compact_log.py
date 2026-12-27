@@ -41,16 +41,7 @@ def parse_log1(log_file: str) -> tuple[list[int], list[int]]:
     return remove_segs, add_segs
 
 
-def parse_log2(log_file) -> tuple[list[int], list[int]]:
-    # line example: [11:08:19.727] [55245] [info] Read delta op: AddSegmentEntryOp begin_ts: 8142, txn_id: 4281, commit_ts: 8143, merge_flag: 2, encode: #default_db#test_compact2#3978 min_row_ts: 8143 max_row_ts: 8143 first_delete_ts: 18446744073709551615 row_capacity: 8388608 row_count: 3 actual_row_count: 3 column_count: 2
-    # line2 example:
-    #     [COMPACT]
-    # Compact:
-    # db name: default_db
-    # table name: test_compact2
-    # deprecated segment: 49328 | 49329 | 49330 | 49331 |
-    # new segment: segment_id: 49333, column_count: 2, row_count: 12, actual_row_count: 12, row_capacity: 8388608, block_info count: 1
-
+def _read_compact_log_lines(log_file):
     lines = []
     lines2 = []
     with open(log_file, "r") as f:
@@ -66,7 +57,10 @@ def parse_log2(log_file) -> tuple[list[int], list[int]]:
                         break
                 concat_line = concat_line.replace("\n", " ")
                 lines2.append(concat_line)
-    remove_segs2 = set()
+    return lines, lines2
+
+
+def _merge_add_segments(lines):
     add_segs2 = set()
     re_pattern = re.compile(r".*AddSegmentEntryOp.*merge_flag: (\d+), encode: (\S+)")
     for line in lines:
@@ -84,8 +78,12 @@ def parse_log2(log_file) -> tuple[list[int], list[int]]:
         elif merge_flag == 1:
             if segment_id in add_segs2:
                 add_segs2.remove(segment_id)
-            remove_segs2.add(segment_id)
+    return add_segs2
 
+
+def _merge_compact_segments(lines2, add_segs2):
+    remove_segs2 = set()
+    add_segs2 = set(add_segs2)
     re_pattern2 = re.compile(r".*deprecated segment: ([\d\| ]*).*segment_id: (\d+)")
     for line2 in lines2:
         # print(line2)
@@ -103,11 +101,25 @@ def parse_log2(log_file) -> tuple[list[int], list[int]]:
                 raise ValueError(
                     f"Old segment {old_segment} has already been compacted"
                 )
-            else:
-                if old_segment in add_segs2:
-                    add_segs2.remove(old_segment)
-                remove_segs2.add(old_segment)
+            if old_segment in add_segs2:
+                add_segs2.remove(old_segment)
+            remove_segs2.add(old_segment)
+    return remove_segs2, add_segs2
 
+
+def parse_log2(log_file) -> tuple[list[int], list[int]]:
+    # line example: [11:08:19.727] [55245] [info] Read delta op: AddSegmentEntryOp begin_ts: 8142, txn_id: 4281, commit_ts: 8143, merge_flag: 2, encode: #default_db#test_compact2#3978 min_row_ts: 8143 max_row_ts: 8143 first_delete_ts: 18446744073709551615 row_capacity: 8388608 row_count: 3 actual_row_count: 3 column_count: 2
+    # line2 example:
+    #     [COMPACT]
+    # Compact:
+    # db name: default_db
+    # table name: test_compact2
+    # deprecated segment: 49328 | 49329 | 49330 | 49331 |
+    # new segment: segment_id: 49333, column_count: 2, row_count: 12, actual_row_count: 12, row_capacity: 8388608, block_info count: 1
+    lines, lines2 = _read_compact_log_lines(log_file)
+    remove_segs2, add_segs2 = _merge_compact_segments(
+        lines2, _merge_add_segments(lines)
+    )
     remove_segs2 = list(remove_segs2)
     add_segs2 = list(add_segs2)
     remove_segs2.sort()

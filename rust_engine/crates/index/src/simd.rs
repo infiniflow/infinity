@@ -45,35 +45,71 @@ fn lane8(chunk: &[f32; LANES]) -> f32x8 {
     f32x8::from_array(*chunk)
 }
 
+type LaneHalves<'a> = (&'a [[f32; 16]], &'a [[f32; 16]], &'a [f32], &'a [f32]);
+
+/// Splits two equal-prefix slices into 16-lane blocks and their tails.
+#[inline(always)]
+fn lane_halves<'a>(a: &'a [f32], b: &'a [f32]) -> LaneHalves<'a> {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (av16, at16) = a.as_chunks::<16>();
+    let (bv16, bt16) = b.as_chunks::<16>();
+    (av16, bv16, at16, bt16)
+}
+
+/// Calls `op16` for each 16-lane block, then `op8` for the next 8 lanes,
+/// then `op` for the tail, reducing each stage into one scalar in order.
+#[inline(always)]
+fn fold_lanes(
+    a: &[f32],
+    b: &[f32],
+    identity: f32x16,
+    mut op16: impl FnMut(f32x16, f32x16, f32x16) -> f32x16,
+    mut op8: impl FnMut(f32x8, f32x8) -> f32x8,
+    mut op: impl FnMut(f32, f32) -> f32,
+) -> f32 {
+    let (av16, bv16, at16, bt16) = lane_halves(a, b);
+    let mut acc16 = identity;
+    for (x, y) in av16.iter().zip(bv16) {
+        acc16 = op16(acc16, f32x16::from_array(*x), f32x16::from_array(*y));
+    }
+    let mut sum = acc16.reduce_sum();
+    let (av8, at) = at16.as_chunks::<8>();
+    let (bv8, bt) = bt16.as_chunks::<8>();
+    if let (Some(x), Some(y)) = (av8.first(), bv8.first()) {
+        sum += op8(lane8(x), lane8(y)).reduce_sum();
+    }
+    for (x, y) in at.iter().zip(bt) {
+        sum += op(*x, *y);
+    }
+    sum
+}
+
 /// Squared L2 distance, the reference's `F32L2` family.
 ///
 /// Uses `f32x16` (16 floats/iter: one AVX-512 `zmm` on Zen 4+, or two AVX2
 /// `ymm` accumulators on `x86-64-v3`) with an `f32x8` + scalar tail.
 #[inline]
 pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
-    let mut acc16 = f32x16::splat(0.0);
-    for (x, y) in av16.iter().zip(bv16) {
-        let diff = f32x16::from_array(*x) - f32x16::from_array(*y);
-        // `sum + diff * diff`, not `mul_add`: the reference commented the FMA
-        // out in `F32L2AVX512` and this keeps the same rounding.
-        acc16 += diff * diff;
-    }
-    let mut sum = acc16.reduce_sum();
-    let (av8, at) = at16.as_chunks::<8>();
-    let (bv8, bt) = bt16.as_chunks::<8>();
-    if let (Some(x), Some(y)) = (av8.first(), bv8.first()) {
-        let diff = lane8(x) - lane8(y);
-        sum += (diff * diff).reduce_sum();
-    }
-    for (x, y) in at.iter().zip(bt) {
-        let diff = x - y;
-        sum += diff * diff;
-    }
-    sum
+    fold_lanes(
+        a,
+        b,
+        f32x16::splat(0.0),
+        |acc, x, y| {
+            let diff = x - y;
+            // `sum + diff * diff`, not `mul_add`: the reference commented the FMA
+            // out in `F32L2AVX512` and this keeps the same rounding.
+            acc + diff * diff
+        },
+        |x, y| {
+            let diff = x - y;
+            diff * diff
+        },
+        |x, y| {
+            let diff = x - y;
+            diff * diff
+        },
+    )
 }
 
 /// [`l2_sq`] over a row that is still its little-endian `f32` bytes.
@@ -111,24 +147,14 @@ pub fn l2_sq_bytes(a: &[f32], b: &[u8]) -> f32 {
 /// Inner product, the reference's `F32IP` family.
 #[inline]
 pub fn ip(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
-    let mut acc16 = f32x16::splat(0.0);
-    for (x, y) in av16.iter().zip(bv16) {
-        acc16 += f32x16::from_array(*x) * f32x16::from_array(*y);
-    }
-    let mut sum = acc16.reduce_sum();
-    let (av8, at) = at16.as_chunks::<8>();
-    let (bv8, bt) = bt16.as_chunks::<8>();
-    if let (Some(x), Some(y)) = (av8.first(), bv8.first()) {
-        sum += (lane8(x) * lane8(y)).reduce_sum();
-    }
-    for (x, y) in at.iter().zip(bt) {
-        sum += x * y;
-    }
-    sum
+    fold_lanes(
+        a,
+        b,
+        f32x16::splat(0.0),
+        |acc, x, y| acc + x * y,
+        |x, y| x * y,
+        |x, y| x * y,
+    )
 }
 
 /// One centroid against four rows in a single pass.
@@ -172,11 +198,8 @@ pub fn ip_x4(rows: [&[f32]; 4], b: &[f32]) -> [f32; 4] {
 /// `(dot, |a|, |b|)` in one pass, the reference's `F32Cos*` (`F32CosAVX512`
 /// carries three accumulators through the same loop).
 #[inline]
-pub fn cos_parts(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let (av16, at16) = a.as_chunks::<16>();
-    let (bv16, bt16) = b.as_chunks::<16>();
+fn triple_dot(a: &[f32], b: &[f32]) -> [(f32, f32, f32); 2] {
+    let (av16, bv16, at16, bt16) = lane_halves(a, b);
     let (mut dot16, mut na16, mut nb16) =
         (f32x16::splat(0.0), f32x16::splat(0.0), f32x16::splat(0.0));
     for (xc, yc) in av16.iter().zip(bv16) {
@@ -186,22 +209,31 @@ pub fn cos_parts(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
         na16 += x * x;
         nb16 += y * y;
     }
-    let (mut dot, mut na, mut nb) = (dot16.reduce_sum(), na16.reduce_sum(), nb16.reduce_sum());
+    let mut scalars = (dot16.reduce_sum(), na16.reduce_sum(), nb16.reduce_sum());
     let (av8, at) = at16.as_chunks::<8>();
     let (bv8, bt) = bt16.as_chunks::<8>();
     if let (Some(xc), Some(yc)) = (av8.first(), bv8.first()) {
         let x = lane8(xc);
         let y = lane8(yc);
-        dot += (x * y).reduce_sum();
-        na += (x * x).reduce_sum();
-        nb += (y * y).reduce_sum();
+        scalars.0 += (x * y).reduce_sum();
+        scalars.1 += (x * x).reduce_sum();
+        scalars.2 += (y * y).reduce_sum();
     }
+    let mut tail = (0.0f32, 0.0f32, 0.0f32);
     for (x, y) in at.iter().zip(bt) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+        tail.0 += x * y;
+        tail.1 += x * x;
+        tail.2 += y * y;
     }
-    (dot, na, nb)
+    [scalars, tail]
+}
+
+/// `(dot, |a|, |b|)` in one pass, the reference's `F32Cos*` (`F32CosAVX512`
+/// carries three accumulators through the same loop).
+#[inline]
+pub fn cos_parts(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
+    let [s, t] = triple_dot(a, b);
+    (s.0 + t.0, s.1 + t.1, s.2 + t.2)
 }
 
 /// Cosine **similarity** (larger is closer), 0 when either vector is zero.
@@ -225,75 +257,5 @@ pub fn cos_dist(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The scalar loops these replaced.
-    fn l2_scalar(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-    }
-    fn ip_scalar(a: &[f32], b: &[f32]) -> f32 {
-        a.iter().zip(b).map(|(x, y)| x * y).sum()
-    }
-
-    fn data(len: usize, seed: u64) -> Vec<f32> {
-        let mut state = seed;
-        (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % 2000) as f32 / 100.0 - 10.0
-            })
-            .collect()
-    }
-
-    fn close(got: f32, want: f32, what: &str) {
-        let tolerance = 1e-5 * want.abs().max(1.0);
-        assert!(
-            (got - want).abs() <= tolerance,
-            "{what}: got {got}, want {want}"
-        );
-    }
-
-    /// Every tail length, and both accumulator paths, agree with the scalar
-    /// formula the reference's `*BF` fallbacks use.
-    #[test]
-    fn kernels_match_the_scalar_formulas() {
-        for len in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 127, 128, 129, 300] {
-            let a = data(len, 0x9e37_79b9_7f4a_7c15);
-            let b = data(len, 0x1234_5678_9abc_def1);
-            close(l2_sq(&a, &b), l2_scalar(&a, &b), "l2");
-            close(ip(&a, &b), ip_scalar(&a, &b), "ip");
-            let (dot, na, nb) = cos_parts(&a, &b);
-            close(dot, ip_scalar(&a, &b), "cos dot");
-            close(na, ip_scalar(&a, &a), "cos |a|");
-            close(nb, ip_scalar(&b, &b), "cos |b|");
-            let want = if na == 0.0 || nb == 0.0 {
-                0.0
-            } else {
-                ip_scalar(&a, &b) / (na.sqrt() * nb.sqrt())
-            };
-            close(cosine(&a, &b), want, "cosine");
-            close(cos_dist(&a, &b), -want, "cos distance");
-        }
-    }
-
-    /// A zero vector scores 0 for cosine, not NaN.
-    #[test]
-    fn cosine_of_a_zero_vector_is_zero() {
-        let zero = vec![0.0f32; 16];
-        let other = data(16, 7);
-        assert_eq!(cosine(&zero, &other), 0.0);
-        assert_eq!(cos_dist(&other, &zero), 0.0);
-    }
-
-    /// Mismatched lengths compare the common prefix, as the `zip` loops did.
-    #[test]
-    fn mismatched_lengths_use_the_common_prefix() {
-        let a = data(13, 3);
-        let b = data(9, 5);
-        close(l2_sq(&a, &b), l2_scalar(&a, &b), "l2 prefix");
-        close(ip(&a, &b), ip_scalar(&a, &b), "ip prefix");
-    }
-}
+#[path = "simd_tests_ut.rs"]
+mod tests;

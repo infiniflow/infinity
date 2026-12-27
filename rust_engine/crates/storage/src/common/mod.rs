@@ -15,3 +15,13 @@
 pub mod block_index;
 pub mod crc;
 pub mod rcu_map;
+
+/// Little-endian concatenation of `u32` values, as used by column-length and
+/// label arrays.
+pub(crate) fn encode_u32_le(values: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}

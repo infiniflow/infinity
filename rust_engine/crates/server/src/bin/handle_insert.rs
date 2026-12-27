@@ -17,7 +17,6 @@
 //!   cargo run -q -p infinity-server --bin handle-insert < call.bin > reply.bin
 use std::io::Write;
 
-use executor::Engine;
 use server::{read_insert_call, write_reply_common, CommonResponse};
 
 fn main() {
@@ -25,11 +24,7 @@ fn main() {
 }
 
 async fn run() {
-    let dir = std::env::temp_dir().join(format!("infinity-insert-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let engine = Engine::open_async(&dir, Default::default())
-        .await
-        .expect("open engine");
+    let engine = server::open_temp_engine("insert").await;
 
     let mut stdin = std::io::stdin();
     let (seq, req) = read_insert_call(&mut stdin).expect("decode Insert call");

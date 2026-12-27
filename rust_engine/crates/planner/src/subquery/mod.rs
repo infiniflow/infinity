@@ -275,54 +275,62 @@ where
     F: FnMut(&SubqueryExpr) -> Result<()>,
 {
     match plan {
-        SubqueryPlan::Scan { .. } => {}
+        SubqueryPlan::Scan { .. } => Ok(()),
         SubqueryPlan::Filter { input, predicate } => {
-            f(predicate)?;
-            visit_plan_exprs(input, f)?;
+            visit_expr(predicate, f).and_then(|()| visit_plan_exprs(input, f))
         }
         SubqueryPlan::Projection { input, exprs, .. } => {
-            for e in exprs {
-                f(e)?;
-            }
-            visit_plan_exprs(input, f)?;
+            visit_exprs(exprs, f).and_then(|()| visit_plan_exprs(input, f))
         }
         SubqueryPlan::Aggregate {
             input,
             group_keys,
             aggs,
             ..
-        } => {
-            for e in group_keys {
-                f(e)?;
-            }
-            for e in aggs {
-                f(e)?;
-            }
-            visit_plan_exprs(input, f)?;
-        }
+        } => visit_exprs(group_keys, f)
+            .and_then(|()| visit_exprs(aggs, f))
+            .and_then(|()| visit_plan_exprs(input, f)),
         SubqueryPlan::Join {
             left,
             right,
             conditions,
             ..
-        } => {
-            for e in conditions {
-                f(e)?;
-            }
-            visit_plan_exprs(left, f)?;
-            visit_plan_exprs(right, f)?;
-        }
+        } => visit_exprs(conditions, f)
+            .and_then(|()| visit_plan_exprs(left, f))
+            .and_then(|()| visit_plan_exprs(right, f)),
         SubqueryPlan::CrossProduct { left, right, .. } => {
-            visit_plan_exprs(left, f)?;
-            visit_plan_exprs(right, f)?;
+            visit_plan_exprs(left, f).and_then(|()| visit_plan_exprs(right, f))
         }
-        SubqueryPlan::Limit { input, .. } => visit_plan_exprs(input, f)?,
+        SubqueryPlan::Limit { input, .. } => visit_plan_exprs(input, f),
         SubqueryPlan::Sort { input, keys } => {
-            for (e, _) in keys {
-                f(e)?;
-            }
-            visit_plan_exprs(input, f)?;
+            visit_keyed_exprs(keys, f).and_then(|()| visit_plan_exprs(input, f))
         }
+    }
+}
+
+fn visit_expr<F>(expr: &SubqueryExpr, f: &mut F) -> Result<()>
+where
+    F: FnMut(&SubqueryExpr) -> Result<()>,
+{
+    f(expr)
+}
+
+fn visit_exprs<F>(exprs: &[SubqueryExpr], f: &mut F) -> Result<()>
+where
+    F: FnMut(&SubqueryExpr) -> Result<()>,
+{
+    for expr in exprs {
+        f(expr)?;
+    }
+    Ok(())
+}
+
+fn visit_keyed_exprs<F>(keys: &[(SubqueryExpr, bool)], f: &mut F) -> Result<()>
+where
+    F: FnMut(&SubqueryExpr) -> Result<()>,
+{
+    for (expr, _) in keys {
+        f(expr)?;
     }
     Ok(())
 }
@@ -332,54 +340,55 @@ where
     F: FnMut(&mut SubqueryExpr) -> Result<()>,
 {
     match plan {
-        SubqueryPlan::Scan { .. } => {}
+        SubqueryPlan::Scan { .. } => Ok(()),
         SubqueryPlan::Filter { input, predicate } => {
-            f(predicate)?;
-            map_plan_exprs(input, f)?;
+            f(predicate).and_then(|()| map_plan_exprs(input, f))
         }
         SubqueryPlan::Projection { input, exprs, .. } => {
-            for e in exprs {
-                f(e)?;
-            }
-            map_plan_exprs(input, f)?;
+            map_exprs(exprs, f).and_then(|()| map_plan_exprs(input, f))
         }
         SubqueryPlan::Aggregate {
             input,
             group_keys,
             aggs,
             ..
-        } => {
-            for e in group_keys {
-                f(e)?;
-            }
-            for e in aggs {
-                f(e)?;
-            }
-            map_plan_exprs(input, f)?;
-        }
+        } => map_exprs(group_keys, f)
+            .and_then(|()| map_exprs(aggs, f))
+            .and_then(|()| map_plan_exprs(input, f)),
         SubqueryPlan::Join {
             left,
             right,
             conditions,
             ..
-        } => {
-            for e in conditions {
-                f(e)?;
-            }
-            map_plan_exprs(left, f)?;
-            map_plan_exprs(right, f)?;
-        }
+        } => map_exprs(conditions, f)
+            .and_then(|()| map_plan_exprs(left, f))
+            .and_then(|()| map_plan_exprs(right, f)),
         SubqueryPlan::CrossProduct { left, right, .. } => {
-            map_plan_exprs(left, f)?;
-            map_plan_exprs(right, f)?;
+            map_plan_exprs(left, f).and_then(|()| map_plan_exprs(right, f))
         }
-        SubqueryPlan::Limit { input, .. } => map_plan_exprs(input, f)?,
+        SubqueryPlan::Limit { input, .. } => map_plan_exprs(input, f),
         SubqueryPlan::Sort { input, keys } => {
-            for (e, _) in keys {
-                f(e)?;
-            }
-            map_plan_exprs(input, f)?;
+            map_keyed_exprs(keys, f).and_then(|()| map_plan_exprs(input, f))
         }
+    }
+}
+
+fn map_exprs<F>(exprs: &mut [SubqueryExpr], f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut SubqueryExpr) -> Result<()>,
+{
+    for expr in exprs {
+        f(expr)?;
+    }
+    Ok(())
+}
+
+fn map_keyed_exprs<F>(keys: &mut [(SubqueryExpr, bool)], f: &mut F) -> Result<()>
+where
+    F: FnMut(&mut SubqueryExpr) -> Result<()>,
+{
+    for (expr, _) in keys {
+        f(expr)?;
     }
     Ok(())
 }
@@ -388,10 +397,61 @@ where
 // CorrelatedExpressionsDetector
 // ---------------------------------------------------------------------------
 
+macro_rules! walk_subquery_children {
+    ($this:ident, $expr:expr, $call:ident) => {
+        match $expr {
+            SubqueryExpr::Literal(_) => Ok(()),
+            SubqueryExpr::Cmp(a, _, b)
+            | SubqueryExpr::And(a, b)
+            | SubqueryExpr::Or(a, b)
+            | SubqueryExpr::Binary(a, _, b) => {
+                $this.$call(a)?;
+                $this.$call(b)
+            }
+            SubqueryExpr::Not(a) => $this.$call(a),
+            SubqueryExpr::In(a, values, _) => {
+                $this.$call(a)?;
+                for value in values {
+                    $this.$call(value)?;
+                }
+                Ok(())
+            }
+            SubqueryExpr::Func { args, .. } => {
+                for a in args {
+                    $this.$call(a)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    };
+}
+
+fn take_root_plan(root: &mut SubqueryPlan) -> SubqueryPlan {
+    std::mem::replace(
+        root,
+        SubqueryPlan::Scan {
+            table: String::new(),
+            columns: Vec::new(),
+            table_idx: 0,
+        },
+    )
+}
+
 /// C++ `CorrelatedExpressionsDetector`.
 pub struct CorrelatedExpressionsDetector {
     pub correlated_column_exprs: Vec<ColumnBinding>,
     is_correlated: bool,
+}
+
+fn correlated_depth(depth: u32, message: &str) -> Result<bool> {
+    if depth == 0 {
+        return Ok(false);
+    }
+    if depth > 1 {
+        return Err(Error::Invalid(message.into()));
+    }
+    Ok(true)
 }
 
 impl CorrelatedExpressionsDetector {
@@ -411,13 +471,9 @@ impl CorrelatedExpressionsDetector {
     pub fn visit_expr(&mut self, expr: &SubqueryExpr) -> Result<()> {
         match expr {
             SubqueryExpr::Column(column) => {
-                if column.depth == 0 {
+                if !correlated_depth(column.depth, "Column expression with depth > 1 is detected")?
+                {
                     return Ok(());
-                }
-                if column.depth > 1 {
-                    return Err(Error::Invalid(
-                        "Column expression with depth > 1 is detected".into(),
-                    ));
                 }
                 self.is_correlated = true;
                 Ok(())
@@ -430,28 +486,7 @@ impl CorrelatedExpressionsDetector {
                 }
                 Ok(())
             }
-            SubqueryExpr::Literal(_) => Ok(()),
-            SubqueryExpr::Cmp(a, _, b)
-            | SubqueryExpr::And(a, b)
-            | SubqueryExpr::Or(a, b)
-            | SubqueryExpr::Binary(a, _, b) => {
-                self.visit_expr(a)?;
-                self.visit_expr(b)
-            }
-            SubqueryExpr::Not(a) => self.visit_expr(a),
-            SubqueryExpr::In(a, values, _) => {
-                self.visit_expr(a)?;
-                for value in values {
-                    self.visit_expr(value)?;
-                }
-                Ok(())
-            }
-            SubqueryExpr::Func { args, .. } => {
-                for a in args {
-                    self.visit_expr(a)?;
-                }
-                Ok(())
-            }
+            other => walk_subquery_children!(self, other, visit_expr),
         }
     }
 
@@ -490,13 +525,8 @@ impl RewriteCorrelatedExpressions {
     pub fn rewrite_expr(&self, expr: &mut SubqueryExpr) -> Result<()> {
         match expr {
             SubqueryExpr::Column(column) => {
-                if column.depth == 0 {
+                if !correlated_depth(column.depth, "Correlated depth > 1 is not supported now.")? {
                     return Ok(());
-                }
-                if column.depth > 1 {
-                    return Err(Error::Invalid(
-                        "Correlated depth > 1 is not supported now.".into(),
-                    ));
                 }
                 let offset = self
                     .correlated_column_map
@@ -520,28 +550,7 @@ impl RewriteCorrelatedExpressions {
                 }
                 Ok(())
             }
-            SubqueryExpr::Literal(_) => Ok(()),
-            SubqueryExpr::Cmp(a, _, b)
-            | SubqueryExpr::And(a, b)
-            | SubqueryExpr::Or(a, b)
-            | SubqueryExpr::Binary(a, _, b) => {
-                self.rewrite_expr(a)?;
-                self.rewrite_expr(b)
-            }
-            SubqueryExpr::Not(a) => self.rewrite_expr(a),
-            SubqueryExpr::In(a, values, _) => {
-                self.rewrite_expr(a)?;
-                for value in values {
-                    self.rewrite_expr(value)?;
-                }
-                Ok(())
-            }
-            SubqueryExpr::Func { args, .. } => {
-                for a in args {
-                    self.rewrite_expr(a)?;
-                }
-                Ok(())
-            }
+            other => walk_subquery_children!(self, other, rewrite_expr),
         }
     }
 }
@@ -606,144 +615,22 @@ impl DependentJoinFlattener {
         match plan {
             SubqueryPlan::Aggregate {
                 input,
-                mut group_keys,
+                group_keys,
                 aggs,
                 table_idx,
-            } => {
-                let pushed = self.push_internal(*input)?;
-                let mut node = SubqueryPlan::Aggregate {
-                    input: Box::new(pushed),
-                    group_keys: std::mem::take(&mut group_keys),
-                    aggs,
-                    table_idx,
-                };
-                RewriteCorrelatedExpressions::new(
-                    self.correlated_column_map.clone(),
-                    self.base_binding,
-                )
-                .rewrite_plan(&mut node)?;
-                let SubqueryPlan::Aggregate {
-                    group_keys: ref mut groups,
-                    ..
-                } = node
-                else {
-                    unreachable!()
-                };
-                let mut appended = Vec::new();
-                for (idx, correlated) in self.correlated_column_exprs.iter().enumerate() {
-                    appended.push(SubqueryExpr::Column(DepthColumn {
-                        binding: ColumnBinding::new(
-                            self.base_binding.table_idx,
-                            self.base_binding.column_idx + idx,
-                        ),
-                        depth: 0,
-                    }));
-                    let _ = correlated;
-                }
-                groups.extend(appended);
-                self.base_binding = ColumnBinding::new(
-                    table_idx,
-                    groups.len() - self.correlated_column_exprs.len(),
-                );
-                self.correlated_expression_offset = self.base_binding.column_idx;
-                Ok(node)
-            }
-            SubqueryPlan::Filter { input, predicate } => {
-                let pushed = self.push_internal(*input)?;
-                let mut node = SubqueryPlan::Filter {
-                    input: Box::new(pushed),
-                    predicate,
-                };
-                RewriteCorrelatedExpressions::new(
-                    self.correlated_column_map.clone(),
-                    self.base_binding,
-                )
-                .rewrite_plan(&mut node)?;
-                Ok(node)
-            }
+            } => self.push_aggregate(*input, group_keys, aggs, table_idx),
+            SubqueryPlan::Filter { input, predicate } => self.push_filter(*input, predicate),
             SubqueryPlan::Projection {
                 input,
                 exprs,
                 names,
                 table_idx,
-            } => {
-                let pushed = self.push_internal(*input)?;
-                let original_len = exprs.len();
-                let mut node = SubqueryPlan::Projection {
-                    input: Box::new(pushed),
-                    exprs,
-                    names,
-                    table_idx,
-                };
-                RewriteCorrelatedExpressions::new(
-                    self.correlated_column_map.clone(),
-                    self.base_binding,
-                )
-                .rewrite_plan(&mut node)?;
-                let SubqueryPlan::Projection { exprs, .. } = &mut node else {
-                    unreachable!()
-                };
-                for idx in 0..self.correlated_column_exprs.len() {
-                    exprs.push(SubqueryExpr::Column(DepthColumn {
-                        binding: ColumnBinding::new(
-                            self.base_binding.table_idx,
-                            self.base_binding.column_idx + idx,
-                        ),
-                        depth: 0,
-                    }));
-                }
-                self.base_binding = ColumnBinding::new(table_idx, original_len);
-                self.correlated_expression_offset = original_len;
-                Ok(node)
-            }
+            } => self.push_projection(*input, exprs, names, table_idx),
             SubqueryPlan::CrossProduct {
                 left,
                 right,
                 table_idx,
-            } => {
-                let left_correlated = plan_is_correlated(&left)?;
-                let right_correlated = plan_is_correlated(&right)?;
-                if !right_correlated {
-                    let pushed = self.push_internal(*left)?;
-                    return Ok(SubqueryPlan::CrossProduct {
-                        left: Box::new(pushed),
-                        right,
-                        table_idx,
-                    });
-                }
-                if !left_correlated {
-                    let pushed = self.push_internal(*right)?;
-                    return Ok(SubqueryPlan::CrossProduct {
-                        left,
-                        right: Box::new(pushed),
-                        table_idx,
-                    });
-                }
-                let left_pushed = self.push_internal(*left)?;
-                let left_binding = self.base_binding;
-                let right_pushed = self.push_internal(*right)?;
-                let right_binding = self.base_binding;
-                let mut conditions = Vec::new();
-                for idx in 0..self.correlated_column_exprs.len() {
-                    conditions.push(SubqueryExpr::eq(
-                        SubqueryExpr::Column(DepthColumn::local(ColumnBinding::new(
-                            left_binding.table_idx,
-                            left_binding.column_idx + idx,
-                        ))),
-                        SubqueryExpr::Column(DepthColumn::local(ColumnBinding::new(
-                            right_binding.table_idx,
-                            right_binding.column_idx + idx,
-                        ))),
-                    ));
-                }
-                Ok(SubqueryPlan::Join {
-                    left: Box::new(left_pushed),
-                    right: Box::new(right_pushed),
-                    conditions,
-                    mark: false,
-                    table_idx,
-                })
-            }
+            } => self.push_cross_product(*left, *right, table_idx),
             SubqueryPlan::Join { .. } => {
                 Err(Error::Invalid("Can't push down through join node".into()))
             }
@@ -759,8 +646,161 @@ impl DependentJoinFlattener {
         }
     }
 
-    /// C++ `BuildNoCorrelatedInternal`: cross product the (now uncorrelated)
-    /// subplan with a scan of the correlated columns.
+    fn push_aggregate(
+        &mut self,
+        input: SubqueryPlan,
+        mut group_keys: Vec<SubqueryExpr>,
+        aggs: Vec<SubqueryExpr>,
+        table_idx: usize,
+    ) -> Result<SubqueryPlan> {
+        let pushed = self.push_internal(input)?;
+        let mut node = SubqueryPlan::Aggregate {
+            input: Box::new(pushed),
+            group_keys: std::mem::take(&mut group_keys),
+            aggs,
+            table_idx,
+        };
+        self.rewrite_node_plan(&mut node)?;
+        let SubqueryPlan::Aggregate {
+            group_keys: ref mut groups,
+            ..
+        } = node
+        else {
+            unreachable!()
+        };
+        let appended = self.correlated_column_refs();
+        groups.extend(appended);
+        self.base_binding =
+            ColumnBinding::new(table_idx, groups.len() - self.correlated_column_exprs.len());
+        self.correlated_expression_offset = self.base_binding.column_idx;
+        Ok(node)
+    }
+
+    fn push_filter(
+        &mut self,
+        input: SubqueryPlan,
+        predicate: SubqueryExpr,
+    ) -> Result<SubqueryPlan> {
+        let pushed = self.push_internal(input)?;
+        let mut node = SubqueryPlan::Filter {
+            input: Box::new(pushed),
+            predicate,
+        };
+        self.rewrite_node_plan(&mut node)?;
+        Ok(node)
+    }
+
+    fn push_projection(
+        &mut self,
+        input: SubqueryPlan,
+        exprs: Vec<SubqueryExpr>,
+        names: Vec<String>,
+        table_idx: usize,
+    ) -> Result<SubqueryPlan> {
+        let pushed = self.push_internal(input)?;
+        let original_len = exprs.len();
+        let mut node = SubqueryPlan::Projection {
+            input: Box::new(pushed),
+            exprs,
+            names,
+            table_idx,
+        };
+        self.rewrite_node_plan(&mut node)?;
+        let SubqueryPlan::Projection { exprs, .. } = &mut node else {
+            unreachable!()
+        };
+        exprs.extend(self.correlated_column_refs());
+        self.base_binding = ColumnBinding::new(table_idx, original_len);
+        self.correlated_expression_offset = original_len;
+        Ok(node)
+    }
+
+    fn correlated_column_refs(&self) -> Vec<SubqueryExpr> {
+        (0..self.correlated_column_exprs.len())
+            .map(|idx| {
+                SubqueryExpr::Column(DepthColumn {
+                    binding: ColumnBinding::new(
+                        self.base_binding.table_idx,
+                        self.base_binding.column_idx + idx,
+                    ),
+                    depth: 0,
+                })
+            })
+            .collect()
+    }
+
+    fn rewrite_node_plan(&self, node: &mut SubqueryPlan) -> Result<()> {
+        RewriteCorrelatedExpressions::new(self.correlated_column_map.clone(), self.base_binding)
+            .rewrite_plan(node)
+    }
+
+    fn push_cross_product(
+        &mut self,
+        left: SubqueryPlan,
+        right: SubqueryPlan,
+        table_idx: usize,
+    ) -> Result<SubqueryPlan> {
+        let left_correlated = plan_is_correlated(&left)?;
+        let right_correlated = plan_is_correlated(&right)?;
+        match (left_correlated, right_correlated) {
+            (_, false) => self.push_cross_side(left, right, table_idx, true),
+            (false, _) => self.push_cross_side(left, right, table_idx, false),
+            (true, true) => self.push_cross_join(left, right, table_idx),
+        }
+    }
+
+    fn push_cross_side(
+        &mut self,
+        left: SubqueryPlan,
+        right: SubqueryPlan,
+        table_idx: usize,
+        push_left: bool,
+    ) -> Result<SubqueryPlan> {
+        let (left, right) = if push_left {
+            (Box::new(self.push_internal(left)?), Box::new(right))
+        } else {
+            (Box::new(left), Box::new(self.push_internal(right)?))
+        };
+        Ok(SubqueryPlan::CrossProduct {
+            left,
+            right,
+            table_idx,
+        })
+    }
+
+    fn push_cross_join(
+        &mut self,
+        left: SubqueryPlan,
+        right: SubqueryPlan,
+        table_idx: usize,
+    ) -> Result<SubqueryPlan> {
+        let left_pushed = self.push_internal(left)?;
+        let left_binding = self.base_binding;
+        let right_pushed = self.push_internal(right)?;
+        let right_binding = self.base_binding;
+        let conditions = (0..self.correlated_column_exprs.len())
+            .map(|idx| {
+                SubqueryExpr::eq(
+                    SubqueryExpr::Column(DepthColumn::local(ColumnBinding::new(
+                        left_binding.table_idx,
+                        left_binding.column_idx + idx,
+                    ))),
+                    SubqueryExpr::Column(DepthColumn::local(ColumnBinding::new(
+                        right_binding.table_idx,
+                        right_binding.column_idx + idx,
+                    ))),
+                )
+            })
+            .collect();
+        Ok(SubqueryPlan::Join {
+            left: Box::new(left_pushed),
+            right: Box::new(right_pushed),
+            conditions,
+            mark: false,
+            table_idx,
+        })
+    }
+
     fn build_no_correlated(&mut self, plan: SubqueryPlan) -> Result<SubqueryPlan> {
         let first = self
             .correlated_column_exprs
@@ -887,14 +927,7 @@ impl SubqueryUnnest {
                     SubqueryExpr::eq(left, right)
                 };
                 let mark_index = context.generate_table_index();
-                let root_plan = std::mem::replace(
-                    root,
-                    SubqueryPlan::Scan {
-                        table: String::new(),
-                        columns: Vec::new(),
-                        table_idx: 0,
-                    },
-                );
+                let root_plan = take_root_plan(root);
                 *root = SubqueryPlan::join(
                     root_plan,
                     subquery.plan.clone(),
@@ -977,14 +1010,7 @@ impl SubqueryUnnest {
             ));
         }
         let mark_index = context.generate_table_index();
-        let root_plan = std::mem::replace(
-            root,
-            SubqueryPlan::Scan {
-                table: String::new(),
-                columns: Vec::new(),
-                table_idx: 0,
-            },
-        );
+        let root_plan = take_root_plan(root);
         match subquery.kind {
             SubqueryType::Exists
             | SubqueryType::NotExists
@@ -1029,237 +1055,5 @@ impl SubqueryUnnest {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn outer_col() -> DepthColumn {
-        DepthColumn::outer(ColumnBinding::new(0, 1))
-    }
-
-    fn subquery_plan() -> SubqueryPlan {
-        SubqueryPlan::scan("s", vec!["s0"], 1)
-    }
-
-    /// C++ `CorrelatedExpressionsDetector`: depth-1 columns mark the plan
-    /// correlated; depth > 1 and nested correlated subqueries are errors.
-    #[test]
-    fn correlation_detector_reports_depth() {
-        let mut detector = CorrelatedExpressionsDetector::new(vec![ColumnBinding::new(0, 1)]);
-        detector
-            .visit_plan(&SubqueryPlan::filter(
-                subquery_plan(),
-                SubqueryExpr::Cmp(
-                    Box::new(SubqueryExpr::col(ColumnBinding::new(1, 0), 0)),
-                    CmpOp::Gt,
-                    Box::new(SubqueryExpr::Literal(Value::Int(1))),
-                ),
-            ))
-            .unwrap();
-        assert!(!detector.is_correlated());
-
-        let mut detector = CorrelatedExpressionsDetector::new(vec![ColumnBinding::new(0, 1)]);
-        detector
-            .visit_plan(&SubqueryPlan::filter(
-                subquery_plan(),
-                SubqueryExpr::eq(
-                    SubqueryExpr::Column(outer_col()),
-                    SubqueryExpr::Literal(Value::Int(1)),
-                ),
-            ))
-            .unwrap();
-        assert!(detector.is_correlated());
-
-        let mut detector = CorrelatedExpressionsDetector::new(Vec::new());
-        assert!(detector
-            .visit_plan(&SubqueryPlan::filter(
-                subquery_plan(),
-                SubqueryExpr::eq(
-                    SubqueryExpr::col(ColumnBinding::new(0, 1), 2),
-                    SubqueryExpr::Literal(Value::Int(1)),
-                ),
-            ))
-            .is_err());
-    }
-
-    /// C++ `RewriteCorrelatedExpressions`: depth 1 becomes a local column at
-    /// `base_binding + offset`; a missing binding is an error.
-    #[test]
-    fn rewrite_maps_correlated_columns_to_the_base_binding() {
-        let mut map = HashMap::new();
-        map.insert(ColumnBinding::new(0, 1), 0);
-        let rewriter = RewriteCorrelatedExpressions::new(map, ColumnBinding::new(9, 4));
-        let mut plan = SubqueryPlan::filter(
-            subquery_plan(),
-            SubqueryExpr::eq(
-                SubqueryExpr::Column(outer_col()),
-                SubqueryExpr::Literal(Value::Int(1)),
-            ),
-        );
-        rewriter.rewrite_plan(&mut plan).unwrap();
-        match plan {
-            SubqueryPlan::Filter { predicate, .. } => match predicate {
-                SubqueryExpr::Cmp(a, _, _) => assert_eq!(
-                    *a,
-                    SubqueryExpr::Column(DepthColumn::local(ColumnBinding::new(9, 4)))
-                ),
-                other => panic!("expected cmp, got {other:?}"),
-            },
-            other => panic!("expected filter, got {other:?}"),
-        }
-
-        let rewriter = RewriteCorrelatedExpressions::new(HashMap::new(), ColumnBinding::new(9, 4));
-        let mut plan = SubqueryPlan::filter(
-            subquery_plan(),
-            SubqueryExpr::Column(DepthColumn::outer(ColumnBinding::new(0, 2))),
-        );
-        assert!(rewriter.rewrite_plan(&mut plan).is_err());
-    }
-
-    /// C++ `DependentJoinFlattener`: an uncorrelated subplan becomes a cross
-    /// product with the correlated-column scan, and the offset points past the
-    /// subplan's output.
-    #[test]
-    fn flattener_cross_products_an_uncorrelated_subplan() {
-        let mut flattener = DependentJoinFlattener::new(vec![outer_col()], HashMap::new());
-        flattener
-            .detect_correlated_expressions(&subquery_plan())
-            .unwrap();
-        let plan = flattener.push_dependent_join(subquery_plan()).unwrap();
-        match plan {
-            SubqueryPlan::CrossProduct { left, right, .. } => {
-                assert_eq!(left.width(), 1);
-                match *right {
-                    SubqueryPlan::Scan { columns, .. } => assert_eq!(columns, vec!["c1"]),
-                    other => panic!("expected correlated scan, got {other:?}"),
-                }
-            }
-            other => panic!("expected cross product, got {other:?}"),
-        }
-        assert_eq!(flattener.correlated_column_base_index(), 1);
-        assert_eq!(flattener.base_binding, ColumnBinding::new(0, 0));
-    }
-
-    /// C++ `DependentJoinFlattener`: a correlated projection is pushed and the
-    /// correlated columns are appended to the projection list.
-    #[test]
-    fn flattener_appends_correlated_columns_to_a_projection() {
-        let map: HashMap<ColumnBinding, usize> =
-            [(ColumnBinding::new(0, 1), 0)].into_iter().collect();
-        let mut flattener = DependentJoinFlattener::new(vec![outer_col()], map);
-        let plan = SubqueryPlan::projection(
-            SubqueryPlan::filter(
-                subquery_plan(),
-                SubqueryExpr::eq(
-                    SubqueryExpr::Column(outer_col()),
-                    SubqueryExpr::Literal(Value::Int(1)),
-                ),
-            ),
-            vec![SubqueryExpr::col(ColumnBinding::new(1, 0), 0)],
-            vec!["x"],
-            2,
-        );
-        flattener.detect_correlated_expressions(&plan).unwrap();
-        let pushed = flattener.push_dependent_join(plan).unwrap();
-        match pushed {
-            SubqueryPlan::Projection { exprs, .. } => {
-                assert_eq!(exprs.len(), 2);
-                assert_eq!(
-                    exprs[1],
-                    SubqueryExpr::Column(DepthColumn::local(ColumnBinding::new(0, 0)))
-                );
-            }
-            other => panic!("expected projection, got {other:?}"),
-        }
-        assert_eq!(flattener.correlated_expression_offset, 1);
-    }
-
-    /// C++ `SubqueryUnnest::UnnestUncorrelated`: a scalar subquery becomes a
-    /// cross product over `Limit(1)` + `first()`, and the returned expression
-    /// refers to the aggregate output.
-    #[test]
-    fn unnest_uncorrelated_scalar_builds_limit_aggregate_cross() {
-        let mut root = SubqueryPlan::scan("t", vec!["a"], 0);
-        let mut context = BindContext::new();
-        let mut expr = SubqueryExpr::Subquery(Box::new(BoundSubquery::new(
-            SubqueryType::Scalar,
-            subquery_plan(),
-        )));
-        SubqueryUnnest::unnest_subqueries(&mut expr, &mut root, &mut context).unwrap();
-        assert!(matches!(root, SubqueryPlan::CrossProduct { .. }));
-        match root {
-            SubqueryPlan::CrossProduct { right, .. } => match *right {
-                SubqueryPlan::Aggregate { input, aggs, .. } => {
-                    assert!(matches!(*input, SubqueryPlan::Limit { n: 1, .. }));
-                    assert_eq!(aggs.len(), 1);
-                }
-                other => panic!("expected aggregate, got {other:?}"),
-            },
-            _ => unreachable!(),
-        }
-        assert!(matches!(expr, SubqueryExpr::Column(_)));
-    }
-
-    /// C++ `UnnestUncorrelated`: an `IN` subquery becomes a mark join and the
-    /// result is the mark column.
-    #[test]
-    fn unnest_uncorrelated_in_builds_a_mark_join() {
-        let mut root = SubqueryPlan::scan("t", vec!["a"], 0);
-        let mut context = BindContext::new();
-        let mut sub = BoundSubquery::new(SubqueryType::In, subquery_plan());
-        sub.left = Some(SubqueryExpr::col(ColumnBinding::new(0, 0), 0));
-        let mut expr = SubqueryExpr::Subquery(Box::new(sub));
-        SubqueryUnnest::unnest_subqueries(&mut expr, &mut root, &mut context).unwrap();
-        match root {
-            SubqueryPlan::Join {
-                conditions, mark, ..
-            } => {
-                assert!(mark);
-                assert_eq!(conditions.len(), 1);
-            }
-            other => panic!("expected mark join, got {other:?}"),
-        }
-        assert!(matches!(expr, SubqueryExpr::Column(_)));
-    }
-
-    /// C++ `UnnestUncorrelated`: EXISTS is rejected, matching the reference.
-    #[test]
-    fn unnest_uncorrelated_exists_is_rejected() {
-        let mut root = SubqueryPlan::scan("t", vec!["a"], 0);
-        let mut context = BindContext::new();
-        let mut expr = SubqueryExpr::Subquery(Box::new(BoundSubquery::new(
-            SubqueryType::Exists,
-            subquery_plan(),
-        )));
-        assert!(SubqueryUnnest::unnest_subqueries(&mut expr, &mut root, &mut context).is_err());
-    }
-
-    /// C++ `UnnestCorrelated`: a correlated EXISTS becomes a mark join with an
-    /// equality condition on the correlated column.
-    #[test]
-    fn unnest_correlated_exists_builds_mark_join_conditions() {
-        let mut root = SubqueryPlan::scan("t", vec!["a"], 0);
-        let mut context = BindContext::new();
-        let sub = BoundSubquery::new(
-            SubqueryType::Exists,
-            SubqueryPlan::filter(
-                subquery_plan(),
-                SubqueryExpr::eq(
-                    SubqueryExpr::Column(outer_col()),
-                    SubqueryExpr::Literal(Value::Int(1)),
-                ),
-            ),
-        )
-        .with_correlated(vec![outer_col()]);
-        let mut expr = SubqueryExpr::Subquery(Box::new(sub));
-        SubqueryUnnest::unnest_subqueries(&mut expr, &mut root, &mut context).unwrap();
-        match root {
-            SubqueryPlan::Join {
-                conditions, mark, ..
-            } => {
-                assert!(mark);
-                assert_eq!(conditions.len(), 1);
-            }
-            other => panic!("expected mark join, got {other:?}"),
-        }
-    }
-}
+#[path = "mod_tests_ut.rs"]
+mod tests;

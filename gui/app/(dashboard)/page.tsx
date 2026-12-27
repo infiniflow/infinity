@@ -1,14 +1,39 @@
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle
-} from '@/components/ui/card';
+import { InfoCard } from '@/components/info-card';
 import { showConfigs, showVariables } from './actions';
 
 export const dynamic = 'force-dynamic';
 // import { getProducts } from '@/lib/db';
+
+function KeyValue({ name, value }: { name: string; value: unknown }) {
+  return (
+    <p>
+      {name}: {String(value)}
+    </p>
+  );
+}
+
+function EntriesCard({
+  title,
+  description,
+  entries,
+  omitErrorCode = false,
+}: {
+  title: string;
+  description: string;
+  entries: Record<string, unknown> | null | undefined;
+  omitErrorCode?: boolean;
+}) {
+  return (
+    <InfoCard title={title} description={description}>
+      {Object.entries(entries ?? {})
+        .filter(([key]) => !omitErrorCode || key !== 'error_code')
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, value]) => (
+          <KeyValue key={key} name={key} value={value} />
+        ))}
+    </InfoCard>
+  );
+}
 
 export default async function ProductsPage() {
   const configs = await showConfigs();
@@ -16,46 +41,18 @@ export default async function ProductsPage() {
 
   return (
     <div className="flex flex-col space-y-4">
-      <Card>
-        <CardHeader>
-          <CardTitle>Briefs</CardTitle>
-          <CardDescription>Node briefs.</CardDescription>
-        </CardHeader>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Configures</CardTitle>
-          <CardDescription>System configures.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {/* Render whatever the server actually returns: the previous list
-              was hard-coded for the C++ build and the Rust server answers six
-              of those keys, so most rows showed `undefined`. */}
-          {Object.entries(configs ?? {})
-            .filter(([key]) => key !== 'error_code')
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([key, value]) => (
-              <p key={key}>
-                {key}: {String(value)}
-              </p>
-            ))}
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Variables</CardTitle>
-          <CardDescription>System global variables.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {Object.entries(variables ?? {})
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([key, value]) => (
-              <p key={key}>
-                {key}: {String(value)}
-              </p>
-            ))}
-        </CardContent>
-      </Card>
+      <InfoCard title="Briefs" description="Node briefs." />
+      <EntriesCard
+        title="Configures"
+        description="System configures."
+        entries={configs as Record<string, unknown> | null}
+        omitErrorCode
+      />
+      <EntriesCard
+        title="Variables"
+        description="System global variables."
+        entries={variables as Record<string, unknown> | null}
+      />
     </div>
   );
 }

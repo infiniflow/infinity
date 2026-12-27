@@ -41,6 +41,36 @@
 use ::common::{Error, Result};
 pub use expression::regex_literal;
 
+macro_rules! table_gate_accessor {
+    ($name:ident, $locks:ident, $lock:ty) => {
+        pub(crate) fn $name(&self, table: &str) -> Arc<$lock> {
+            let key = self.table_key(table);
+            let mut gates = self.$locks.lock().unwrap();
+            Arc::clone(gates.entry(key).or_default())
+        }
+    };
+}
+
+macro_rules! context_load_scalar {
+    ($name:ident, $field:ident, $ty:ty) => {
+        pub(crate) fn $name(&self) -> $ty {
+            self.context
+                .$field
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    };
+}
+
+macro_rules! context_store_scalar {
+    ($name:ident, $field:ident, $ty:ty) => {
+        pub fn $name(&self, value: $ty) {
+            self.context
+                .$field
+                .store(value, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+}
+
 #[cfg(test)]
 mod accessors_ut;
 #[cfg(test)]
@@ -51,6 +81,12 @@ pub mod bg_task;
 #[cfg(test)]
 mod bg_task_ut;
 pub mod blocks;
+pub use blocks::column::{column_type_of, element_code, scalar_column_type};
+
+/// Rows that are already display text, as `Value::Str` cells.
+pub fn text_rows(rows: Vec<Vec<String>>) -> Vec<Vec<Value>> {
+    engine::state::text_rows(rows)
+}
 #[cfg(test)]
 mod bmw_long_query_ut;
 #[cfg(test)]

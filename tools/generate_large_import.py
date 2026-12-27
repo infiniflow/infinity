@@ -1,8 +1,10 @@
 # generate 'test/sql/dml/import/test_slt_import_more_than_one_segment.slt'
 # generate 'test/data/csv/test_slt_import_more_than_one_segment.csv'
 
-import argparse
 import os
+
+from generate_util.cli import prepare_dirs_and_skip, run_generate
+from generate_util.slt import write_ok
 
 
 def generate1(generate_if_exists: bool, copy_dir: str):
@@ -17,25 +19,16 @@ def generate1(generate_if_exists: bool, copy_dir: str):
     csv_path = csv_dir + csv_name
     slt_path = slt_dir + slt_name
 
-    os.makedirs(csv_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if os.path.exists(csv_path) and os.path.exists(slt_path) and not generate_if_exists:
-        print(
-            f"File {slt_path} and {csv_path} already existed exists. Skip Generating."
-        )
+    if prepare_dirs_and_skip(csv_dir, slt_dir, csv_path, slt_path, generate_if_exists):
         return
 
     with open(csv_path, "w") as csv_file:
         csv_file.writelines(f"{row}\n" for row in range(row_n))
 
     with open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} (c1 INTEGER);\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"CREATE TABLE {table_name} (c1 INTEGER);\n")
 
         slt_file.write("query I\n")
         slt_file.write(
@@ -50,17 +43,11 @@ def generate1(generate_if_exists: bool, copy_dir: str):
         slt_file.write(f"{row_n}\n")
         slt_file.write("\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"SHOW TABLE {table_name} SEGMENT 0;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"SHOW TABLE {table_name} SEGMENT 0;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"SHOW TABLE {table_name} SEGMENT 1;\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"SHOW TABLE {table_name} SEGMENT 1;\n")
 
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE {table_name};\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE {table_name};\n")
 
 
 def generate_big_columns_csv(num, filename):
@@ -94,23 +81,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Generate more than 8192 * 1024 rows for testing import"
-    )
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

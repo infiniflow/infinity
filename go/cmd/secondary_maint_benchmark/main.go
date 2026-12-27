@@ -4,11 +4,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"os"
-	"strconv"
-	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
+	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
 )
 
 const (
@@ -16,93 +14,31 @@ const (
 	rowsPerStep = 5000
 )
 
-func envInt(key string, def int) int {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		log.Fatalf("invalid %s=%q: %v", key, v, err)
-	}
-	return n
-}
-
-func connectDeadline(host string, port int, timeout time.Duration) (*infinity.InfinityConnection, *infinity.Database, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := infinity.Connect(infinity.NetworkAddress{IP: host, Port: port})
-		if err == nil {
-			db, err := conn.GetDatabase("default_db")
-			if err == nil {
-				if _, err := db.ListTables(); err == nil {
-					return conn, db, nil
-				}
-			}
-			_, _ = conn.Disconnect()
-		}
-		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("connect %s:%d failed: %w", host, port, err)
-		}
-		time.Sleep(1 * time.Second)
-	}
-}
-
 func timed(label string, fn func() error) {
-	start := time.Now()
-	if err := fn(); err != nil {
-		log.Fatalf("%s: %v", label, err)
-	}
-	elapsed := time.Since(start).Seconds()
+	elapsed := benchutil.Timed(label, fn)
 	fmt.Printf("MAINT %s %.6f  # %.1f us/row\n", label, elapsed, elapsed/float64(rowsPerStep)*1e6)
 }
 
 func main() {
-	hostFlag := flag.String("host", "127.0.0.1", "server host")
-	portFlag := flag.Int("port", 23817, "server port")
-	rowsFlag := flag.Int("rows", envInt("SEC_ROWS", 100000), "number of rows")
+	flags := benchutil.DefineSecondaryFlags("SEC_ROWS", 100000)
 	flag.Parse()
 
-	rows := *rowsFlag
-	conn, db, err := connectDeadline(*hostFlag, *portFlag, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	rows := *flags.Rows
+	conn, db := benchutil.ConnectOrFatal(*flags.Host, *flags.Port, true)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	if _, err := db.DropTable("sec_maint", infinity.ConflictTypeIgnore); err != nil {
 		log.Fatalf("drop table: %v", err)
 	}
-	tbl, err := db.CreateTable("sec_maint", infinity.TableSchema{
-		{Name: "id", DataType: "int"},
-		{Name: "name", DataType: "varchar"},
-		{Name: "score", DataType: "double"},
-	}, infinity.ConflictTypeError)
+	tbl, err := db.CreateTable("sec_maint", benchutil.BenchRowSchema(), infinity.ConflictTypeError)
 	if err != nil {
 		log.Fatalf("create table: %v", err)
 	}
 
-	for base := 0; base < rows; base += batchSize {
-		end := base + batchSize
-		if end > rows {
-			end = rows
-		}
-		chunk := make([]map[string]interface{}, 0, end-base)
-		for i := base; i < end; i++ {
-			chunk = append(chunk, map[string]interface{}{
-				"id":    i,
-				"name":  fmt.Sprintf("n-%d", i),
-				"score": float64(i % 1000),
-			})
-		}
-		if _, err := tbl.Insert(chunk); err != nil {
-			log.Fatalf("insert: %v", err)
-		}
+	if err := benchutil.InsertBenchRows(tbl, 0, rows); err != nil {
+		log.Fatalf("insert: %v", err)
 	}
-	if err := conn.FlushData(); err != nil {
-		log.Fatalf("flush: %v", err)
-	}
-	time.Sleep(1 * time.Second)
+	benchutil.FlushAndWait(conn)
 
 	steps := []struct {
 		label  string

@@ -69,6 +69,56 @@ fn number(args: &[String], name: &str, default: u64) -> u64 {
 
 /// The reference's LoadVocabulary tokenizer: alphanumeric runs of at least
 /// three characters. The caller lower-cases.
+#[allow(clippy::too_many_arguments)]
+fn write_documents(
+    out_path: &str,
+    words: &[String],
+    cumulative: &[u64],
+    total: u64,
+    docs: usize,
+    words_per_doc: usize,
+    batch: usize,
+    seed: u64,
+) {
+    let mut out = BufWriter::with_capacity(
+        1 << 22,
+        File::create(out_path).unwrap_or_else(|e| panic!("{out_path}: {e}")),
+    );
+    let mut part: Option<BufWriter<File>> = None;
+    let mut part_index = 0usize;
+    let mut in_part = 0usize;
+    let mut rng = Rng(seed | 1);
+    for doc in 0..docs {
+        let mut text = String::with_capacity(words_per_doc * 8);
+        for w in 0..words_per_doc {
+            let draw = rng.next() % total;
+            let idx = cumulative.partition_point(|&c| c <= draw);
+            if w > 0 {
+                text.push(' ');
+            }
+            text.push_str(&words[idx.min(words.len() - 1)]);
+        }
+        let line =
+            format!("{{\"id\": \"d{doc}\", \"title\": \"doc {doc}\", \"text\": \"{text}\"}}");
+        writeln!(out, "{line}").unwrap();
+        if batch > 0 {
+            if part.is_none() || in_part == batch {
+                part = Some(BufWriter::new(
+                    File::create(format!("{out_path}.part{part_index}")).unwrap(),
+                ));
+                part_index += 1;
+                in_part = 0;
+            }
+            let p = part.as_mut().unwrap();
+            writeln!(p, "{line}").unwrap();
+            in_part += 1;
+        }
+        if (doc + 1) % 100_000 == 0 {
+            eprintln!("  {} docs", doc + 1);
+        }
+    }
+}
+
 fn tokens(text: &str) -> impl Iterator<Item = &str> + '_ {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -157,41 +207,14 @@ fn main() {
     }
 
     // 2. Documents: one draw per word, weighted by frequency.
-    let mut out = BufWriter::with_capacity(
-        1 << 22,
-        File::create(&out_path).unwrap_or_else(|e| panic!("{out_path}: {e}")),
+    write_documents(
+        &out_path,
+        &words,
+        &cumulative,
+        total,
+        docs,
+        words_per_doc,
+        batch,
+        seed,
     );
-    let mut part: Option<BufWriter<File>> = None;
-    let mut part_index = 0usize;
-    let mut in_part = 0usize;
-    let mut rng = Rng(seed | 1);
-    for doc in 0..docs {
-        let mut text = String::with_capacity(words_per_doc * 8);
-        for w in 0..words_per_doc {
-            let draw = rng.next() % total;
-            let idx = cumulative.partition_point(|&c| c <= draw);
-            if w > 0 {
-                text.push(' ');
-            }
-            text.push_str(&words[idx.min(words.len() - 1)]);
-        }
-        let line =
-            format!("{{\"id\": \"d{doc}\", \"title\": \"doc {doc}\", \"text\": \"{text}\"}}");
-        writeln!(out, "{line}").unwrap();
-        if batch > 0 {
-            if part.is_none() || in_part == batch {
-                part = Some(BufWriter::new(
-                    File::create(format!("{out_path}.part{part_index}")).unwrap(),
-                ));
-                part_index += 1;
-                in_part = 0;
-            }
-            let p = part.as_mut().unwrap();
-            writeln!(p, "{line}").unwrap();
-            in_part += 1;
-        }
-        if (doc + 1) % 100_000 == 0 {
-            eprintln!("  {} docs", doc + 1);
-        }
-    }
 }

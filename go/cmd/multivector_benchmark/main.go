@@ -1,38 +1,19 @@
 package main
 
 import (
-	"flag"
 	"fmt"
 	"log"
 	"math/rand"
-	"strconv"
 	"time"
 
 	infinity "github.com/infiniflow/infinity-go-sdk"
+	"github.com/infiniflow/infinity-go-sdk/internal/benchutil"
 )
 
 const (
 	dims          = 8
 	vectorsPerRow = 4
 )
-
-func connectDeadline(host string, port int, timeout time.Duration) (*infinity.InfinityConnection, *infinity.Database, error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := infinity.Connect(infinity.NetworkAddress{IP: host, Port: port})
-		if err == nil {
-			db, err := conn.GetDatabase("default_db")
-			if err == nil {
-				return conn, db, nil
-			}
-			_, _ = conn.Disconnect()
-		}
-		if time.Now().After(deadline) {
-			return nil, nil, fmt.Errorf("connect %s:%d failed: %w", host, port, err)
-		}
-		time.Sleep(1 * time.Second)
-	}
-}
 
 func makeRow(i int, rng *rand.Rand) map[string]interface{} {
 	cx := float64(i%97) / 97.0
@@ -73,41 +54,7 @@ func makeQuery() [][]float64 {
 }
 
 func main() {
-	hostFlag := flag.String("host", "127.0.0.1", "server host")
-	portFlag := flag.Int("port", 23917, "server port")
-	rowsFlag := flag.Int("rows", 20000, "number of rows")
-	queriesFlag := flag.Int("queries", 50, "number of queries")
-	flag.Parse()
-
-	host := *hostFlag
-	port := *portFlag
-	rows := *rowsFlag
-	queries := *queriesFlag
-	args := flag.Args()
-	if len(args) > 0 {
-		host = args[0]
-	}
-	if len(args) > 1 {
-		v, err := strconv.Atoi(args[1])
-		if err != nil {
-			log.Fatalf("invalid port %q: %v", args[1], err)
-		}
-		port = v
-	}
-	if len(args) > 2 {
-		v, err := strconv.Atoi(args[2])
-		if err != nil {
-			log.Fatalf("invalid rows %q: %v", args[2], err)
-		}
-		rows = v
-	}
-	if len(args) > 3 {
-		v, err := strconv.Atoi(args[3])
-		if err != nil {
-			log.Fatalf("invalid queries %q: %v", args[3], err)
-		}
-		queries = v
-	}
+	host, port, rows, queries := benchutil.ParseArgs(20000, 50)
 
 	rng := rand.New(rand.NewSource(7))
 	batch := make([]map[string]interface{}, rows)
@@ -116,10 +63,7 @@ func main() {
 	}
 	query := makeQuery()
 
-	conn, db, err := connectDeadline(host, port, 180*time.Second)
-	if err != nil {
-		log.Fatal(err)
-	}
+	conn, db := benchutil.ConnectOrFatal(host, port, false)
 	defer func() { _, _ = conn.Disconnect() }()
 
 	indexes := []struct {
@@ -179,15 +123,10 @@ func main() {
 		if _, err := tbl.Output([]string{"id"}).MatchTensor("mv", query, "float", 10, nil).ToResult(); err != nil {
 			log.Fatalf("warmup query %s: %v", idx.kind, err)
 		}
-		start = time.Now()
-		for i := 0; i < queries; i++ {
-			if _, err := tbl.Output([]string{"id"}).MatchTensor("mv", query, "float", 10, nil).ToResult(); err != nil {
-				log.Fatalf("query %s: %v", idx.kind, err)
-			}
-		}
-		elapsed := time.Since(start).Seconds()
-		fmt.Printf("INDEX %s query %.6f\n", idx.kind, elapsed/float64(queries))
-		fmt.Printf("INDEX %s query_total %.4f\n", idx.kind, elapsed)
+		benchutil.ReportQueries(idx.kind, queries, func(i int) error {
+			_, err := tbl.Output([]string{"id"}).MatchTensor("mv", query, "float", 10, nil).ToResult()
+			return err
+		})
 
 		_, _ = db.DropTable(table, infinity.ConflictTypeIgnore)
 	}

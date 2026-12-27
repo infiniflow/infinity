@@ -25,10 +25,18 @@
 use std::path::{Path, PathBuf};
 
 use crate::format::{
-    block_dir, column_file, column_outline_file, data_file_body, BlockColumns, BlockId,
-    BlockVersionFile, VERSION_FILE,
+    column_file, column_outline_file, data_file_body, BlockColumns, BlockId, BlockVersionFile,
+    VERSION_FILE,
 };
 use crate::mapped::MappedFile;
+
+macro_rules! enum_as_str {
+    ($value:expr, $($variant:ident => $text:literal),+ $(,)?) => {
+        match $value {
+            $(Self::$variant => $text),+
+        }
+    };
+}
 
 /// A sealed block: its `version` file and the mapping of every column file.
 #[derive(Debug)]
@@ -52,13 +60,12 @@ impl MappedBlock {
     /// block - and copying that per block read was the largest single heap
     /// charge a cached block had.
     pub fn open(root: &Path, id: BlockId) -> std::io::Result<Self> {
-        let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
+        let dir = id.dir(root);
         // The `version` file is a data file like any other: a persistence
         // profile may hold it only as an object part. `MappedFile::open` is the
         // store-aware facade, so both backends work.
         let version_map = MappedFile::open(dir.join(VERSION_FILE))?;
-        let version_backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
-            std::sync::Arc::new(version_map);
+        let version_backing: common::ByteBacking = std::sync::Arc::new(version_map);
         let version = BlockVersionFile::decode_mapped(
             version_backing.as_ref().as_ref(),
             std::sync::Arc::clone(&version_backing),
@@ -69,16 +76,7 @@ impl MappedBlock {
         // page cache exactly like a column's, and leaving them out would make a
         // block look smaller than the mapping it holds.
         let mut bytes = version_backing.as_ref().as_ref().len();
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(stem) = name.strip_suffix(".col") else {
-                continue;
-            };
-            let Ok(column_id) = stem.parse::<u64>() else {
-                continue;
-            };
+        for (column_id, _) in crate::definition::format::column_files_in(&dir)? {
             let data = MappedFile::open(dir.join(column_file(column_id)))?;
             bytes += data.len();
             let outline_path = dir.join(column_outline_file(column_id));
@@ -128,12 +126,7 @@ impl MappedBlock {
 
     /// The directory the block was mapped from.
     pub fn dir(&self, root: &Path) -> PathBuf {
-        root.join(block_dir(
-            self.id.db_id,
-            self.id.table_id,
-            self.id.segment_id,
-            self.id.block_id,
-        ))
+        self.id.dir(root)
     }
 }
 /// A mapped block answers column lookups directly, so a decoder can take it
@@ -192,13 +185,14 @@ pub enum BufferStatus {
 impl BufferStatus {
     /// C++ `BufferStatusToString` (`buffer_obj.cppm:52`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            BufferStatus::Loaded => "Loaded",
-            BufferStatus::Unloaded => "Unloaded",
-            BufferStatus::Freed => "Freed",
-            BufferStatus::New => "New",
-            BufferStatus::Clean => "Clean",
-        }
+        enum_as_str!(
+            self,
+            Loaded => "Loaded",
+            Unloaded => "Unloaded",
+            Freed => "Freed",
+            New => "New",
+            Clean => "Clean",
+        )
     }
 }
 
@@ -216,13 +210,8 @@ pub enum BufferType {
 impl BufferType {
     /// C++ `BufferTypeToString` (`buffer_obj.cppm:67`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            BufferType::Persistent => "Persistent",
-            BufferType::Ephemeral => "Ephemeral",
-            BufferType::Temp => "Temporary",
-            BufferType::ToMmap => "ToMmap",
-            BufferType::Mmap => "Mmap",
-        }
+        const NAMES: [&str; 5] = ["Ephemeral", "Persistent", "Temporary", "ToMmap", "Mmap"];
+        NAMES[self as usize]
     }
 }
 
@@ -239,10 +228,11 @@ pub enum FileWorkerType {
 impl FileWorkerType {
     /// C++ `FileWorkerTypeToString` (`buffer_obj.cppm`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            FileWorkerType::Invalid => "Invalid",
-            FileWorkerType::DataFile => "data",
-            FileWorkerType::VarFile => "var",
-        }
+        enum_as_str!(
+            self,
+            Invalid => "Invalid",
+            DataFile => "data",
+            VarFile => "var",
+        )
     }
 }

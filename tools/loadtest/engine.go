@@ -113,7 +113,7 @@ func (e *Engine) CreateIndexes(table *infinity.Table, sparsegram bool) error {
 	vecCol := VectorColumn(e.Dim)
 	if _, err := table.CreateIndex("vec_idx",
 		infinity.NewIndexInfo(vecCol, infinity.IndexTypeHnsw, map[string]string{
-			"M":               "16",
+			"M": "16",
 			// 100 is Elasticsearch's default `ef_construction`, and RAGFlow's ES
 			// mappings set no `index_options` at all - so 100 is the value the
 			// production path actually runs with. The earlier 50 made every
@@ -210,10 +210,50 @@ func (e *Engine) runQuerySync(spec QuerySpec) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("get table %s: %w", spec.Table, err)
 	}
-	vecCol := VectorColumn(e.Dim)
-	topN := 100
+	df, err := queryDataFrame(table, VectorColumn(e.Dim), spec)
+	if err != nil {
+		return 0, err
+	}
+	return df.RowCount, nil
+}
 
-	var df *infinity.DataFrame
+func filteredQueryFilter(spec QuerySpec) (string, error) {
+	filter := "available_int = 1"
+	if term := sanitizeTerm(spec.Text); term != "" {
+		filter = fmt.Sprintf("(available_int = 1) AND filter_fulltext('content', '%s')",
+			escapeSQL(term))
+	}
+	if err := validateFilter(filter); err != nil {
+		return "", err
+	}
+	return filter, nil
+}
+
+func pointQueryFilter(spec QuerySpec) (string, error) {
+	filter := fmt.Sprintf("doc_id = '%s'", escapeSQL(spec.DocID))
+	if spec.DocID == "" {
+		filter = fmt.Sprintf("kb_id = '%s'", escapeSQL(spec.KBID))
+	}
+	if err := validateFilter(filter); err != nil {
+		return "", err
+	}
+	return filter, nil
+}
+
+func likeQueryFilter(spec QuerySpec) (string, error) {
+	term := sanitizeTerm(spec.Text)
+	if term == "" {
+		return "", fmt.Errorf("like: no usable term in %q", spec.Text)
+	}
+	filter := fmt.Sprintf("content LIKE '%%%s%%'", escapeSQL(term))
+	if err := validateFilter(filter); err != nil {
+		return "", err
+	}
+	return filter, nil
+}
+
+func queryDataFrame(table *infinity.Table, vecCol string, spec QuerySpec) (*infinity.DataFrame, error) {
+	topN := 100
 	switch spec.Kind {
 	case "dense":
 		// ef is an index parameter, not a MATCH VECTOR argument; the SDK sends
@@ -222,7 +262,7 @@ func (e *Engine) runQuerySync(spec QuerySpec) (int, error) {
 			MatchDense(vecCol, spec.Vec, "float", "cosine", topN, map[string]string{"ef": "200"}).
 			Filter("available_int = 1").
 			Limit(10)
-		df, err = t.ToDataFrame()
+		return t.ToDataFrame()
 	case "denseidx":
 		// Q3 without the filter: the pure index path. Comparing it with "dense"
 		// separates the cost of the HNSW probe from the cost of the pre-filter,
@@ -230,14 +270,14 @@ func (e *Engine) runQuerySync(spec QuerySpec) (int, error) {
 		t := table.Output([]string{"id", "doc_id"}).
 			MatchDense(vecCol, spec.Vec, "float", "cosine", topN, map[string]string{"ef": "200"}).
 			Limit(10)
-		df, err = t.ToDataFrame()
+		return t.ToDataFrame()
 	case "scan":
 		// The control: the same rows, no index. A query that should be answered
 		// by the graph but costs this much is not using it.
 		t := table.Output([]string{"id", "doc_id"}).
 			Filter("available_int = 1").
 			Limit(10)
-		df, err = t.ToDataFrame()
+		return t.ToDataFrame()
 	case "text":
 		// Field names are the converted ones production uses: docnm,
 		// important_keywords and content, weighted.
@@ -245,7 +285,7 @@ func (e *Engine) runQuerySync(spec QuerySpec) (int, error) {
 			MatchText("content^1,docnm^10,important_keywords^30", spec.Text, topN,
 				map[string]string{"minimum_should_match": "30%"}).
 			Limit(10)
-		df, err = t.ToDataFrame()
+		return t.ToDataFrame()
 	case "hybrid":
 		// weighted_sum with production's weights. match_both does not exist and
 		// would silently degrade to RRF.
@@ -258,48 +298,33 @@ func (e *Engine) runQuerySync(spec QuerySpec) (int, error) {
 			}).
 			Fusion("weighted_sum", topN, map[string]interface{}{"weights": "0.7,0.3"}).
 			Limit(10)
-		df, err = t.ToDataFrame()
+		return t.ToDataFrame()
 	case "filtered":
-		filter := "available_int = 1"
-		if term := sanitizeTerm(spec.Text); term != "" {
-			filter = fmt.Sprintf("(available_int = 1) AND filter_fulltext('content', '%s')",
-				escapeSQL(term))
-		}
-		if err := validateFilter(filter); err != nil {
-			return 0, err
+		filter, err := filteredQueryFilter(spec)
+		if err != nil {
+			return nil, err
 		}
 		t := table.Output([]string{"id", "doc_id"}).
 			MatchDense(vecCol, spec.Vec, "float", "cosine", topN, map[string]string{"ef": "200"}).
 			Filter(filter).
 			Limit(10)
-		df, err = t.ToDataFrame()
+		return t.ToDataFrame()
 	case "point":
 		// Q5/Q6: driven by a secondary index (kb_id) or a plain filter.
-		filter := fmt.Sprintf("doc_id = '%s'", escapeSQL(spec.DocID))
-		if spec.DocID == "" {
-			filter = fmt.Sprintf("kb_id = '%s'", escapeSQL(spec.KBID))
+		filter, err := pointQueryFilter(spec)
+		if err != nil {
+			return nil, err
 		}
-		if err := validateFilter(filter); err != nil {
-			return 0, err
-		}
-		df, err = table.Output([]string{"id"}).Filter(filter).Limit(10).ToDataFrame()
+		return table.Output([]string{"id"}).Filter(filter).Limit(10).ToDataFrame()
 	case "like":
-		term := sanitizeTerm(spec.Text)
-		if term == "" {
-			return 0, fmt.Errorf("like: no usable term in %q", spec.Text)
+		filter, err := likeQueryFilter(spec)
+		if err != nil {
+			return nil, err
 		}
-		filter := fmt.Sprintf("content LIKE '%%%s%%'", escapeSQL(term))
-		if err := validateFilter(filter); err != nil {
-			return 0, err
-		}
-		df, err = table.Output([]string{"id"}).Filter(filter).Limit(10).ToDataFrame()
+		return table.Output([]string{"id"}).Filter(filter).Limit(10).ToDataFrame()
 	default:
-		return 0, fmt.Errorf("unknown query kind %q", spec.Kind)
+		return nil, fmt.Errorf("unknown query kind %q", spec.Kind)
 	}
-	if err != nil {
-		return 0, err
-	}
-	return df.RowCount, nil
 }
 
 // escapeSQL makes a string safe to splice into a filter expression.
@@ -307,7 +332,7 @@ func (e *Engine) runQuerySync(spec QuerySpec) (int, error) {
 // Three hazards, all found the hard way:
 //
 //   - The Go SDK's expression parser is what builds the filter, and it does not
-//     understand `''` the way SQL does. It also panics — not errors — on a
+//     understand `”` the way SQL does. It also panics — not errors — on a
 //     string literal with an unbalanced quote (`parseConstant` does
 //     `expr[1:len(expr)-1]` on a lone `'`, a slice-bounds panic; see
 //     go/expression_parser.go:824). A real corpus contains apostrophes ("it's",

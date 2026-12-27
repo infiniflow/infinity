@@ -44,7 +44,7 @@ impl Engine {
         // and whether the name is already taken. Inside a capture each
         // `get_table_by_name` re-reads the store (the cache is bypassed by
         // design there), so the second one was a repeated catalog read.
-        let existing = self.storage.catalog.get_table_by_name(name)?;
+        let existing = self.table_meta_lookup(name)?;
         if existing.is_none() {
             self.clear_orphan_rows(name)?;
         }
@@ -146,21 +146,20 @@ impl Engine {
     ) -> Result<Option<storage::WalCmd>> {
         let bare_old = old.rsplit('.').next().unwrap_or(old);
         let bare_new = new.rsplit('.').next().unwrap_or(new);
-        for (k, v) in self.storage.catalog.store().scan_prefix(b"catalog|tbl|")? {
-            let key = String::from_utf8_lossy(&k).into_owned();
-            let parts: Vec<&str> = key.split('|').collect();
-            if parts.len() >= 5 && parts[3] == bare_old {
-                return Ok(Some(storage::WalCmd::RenameTable {
-                    db_name: "default_db".to_string(),
-                    db_id: parts[2].to_string(),
-                    table_name: bare_old.to_string(),
-                    table_id: String::from_utf8_lossy(&v).into_owned(),
-                    new_table_name: bare_new.to_string(),
-                    old_table_key: key,
-                }));
-            }
+        let Some((key, parts, value)) = self.catalog_table_record(old)? else {
+            return Ok(None);
+        };
+        if parts.len() < 5 || parts[3] != bare_old {
+            return Ok(None);
         }
-        Ok(None)
+        Ok(Some(storage::WalCmd::RenameTable {
+            db_name: "default_db".to_string(),
+            db_id: parts[2].clone(),
+            table_name: bare_old.to_string(),
+            table_id: String::from_utf8_lossy(&value).into_owned(),
+            new_table_name: bare_new.to_string(),
+            old_table_key: key,
+        }))
     }
 
     /// Builds the reference's `WalCmdDropIndexV2` for `table`'s index from the
@@ -411,9 +410,7 @@ impl Engine {
     /// ids here. A caller that owns one kind's registry must use
     /// [`Self::index_ids_on_column_of_kind`] instead.
     pub(crate) fn index_ids_on_column(&self, table: &str, column: &str) -> Vec<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .filter(|im| im.column == column)
@@ -434,9 +431,7 @@ impl Engine {
         column: &str,
         kinds: &[&str],
     ) -> Vec<u64> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
+        self.table_indexes(table)
             .unwrap_or_default()
             .into_iter()
             .filter(|im| {

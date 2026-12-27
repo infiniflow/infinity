@@ -581,4 +581,4 @@ pub use wal_entry::{
 };
 
 #[cfg(test)]
-mod mixed_column;
+mod mixed_column_ut;

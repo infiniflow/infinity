@@ -336,8 +336,16 @@ impl BlockColumn {
         put_u8(out, self.vector_type);
         let rows = self.rows();
         put_i32(out, rows as i32);
+        if !self.write_small_adv(out) && !self.write_int_adv(out) && !self.write_float_adv(out) {
+            self.write_heap_adv(out);
+        }
+        write_nulls(out, &self.nulls);
+    }
+
+    fn write_small_adv(&self, out: &mut Vec<u8>) -> bool {
         match &self.values {
             ColumnValues::Bools(v) => {
+                let rows = v.len();
                 let mut bytes = vec![0u8; rows.div_ceil(8)];
                 for (row, value) in v.iter().enumerate() {
                     if *value {
@@ -345,66 +353,83 @@ impl BlockColumn {
                     }
                 }
                 out.extend_from_slice(&bytes);
+                true
             }
             ColumnValues::TinyInts(v) => {
                 for value in v {
                     put_u8(out, *value as u8);
                 }
+                true
             }
+            _ => false,
+        }
+    }
+
+    fn write_int_adv(&self, out: &mut Vec<u8>) -> bool {
+        match &self.values {
             ColumnValues::SmallInts(v) => {
                 for value in v {
                     out.extend_from_slice(&value.to_le_bytes());
                 }
+                true
             }
             ColumnValues::Ints(v) => {
                 for value in v {
                     put_i32(out, *value);
                 }
+                true
             }
             ColumnValues::I64(v) => {
                 for value in v {
                     put_i64(out, *value);
                 }
-            }
-            ColumnValues::Decimals(v) => {
-                for slot in v {
-                    out.extend_from_slice(slot);
-                }
-            }
-            ColumnValues::F32(v) => {
-                for value in v {
-                    out.extend_from_slice(&value.to_le_bytes());
-                }
-            }
-            ColumnValues::F64(v) => {
-                for value in v {
-                    out.extend_from_slice(&value.to_le_bytes());
-                }
-            }
-            ColumnValues::Half(v) => {
-                for value in v {
-                    out.extend_from_slice(&value.to_le_bytes());
-                }
+                true
             }
             ColumnValues::DateTimes(v) => {
                 for (date, time) in v {
                     put_i32(out, *date);
                     put_i32(out, *time);
                 }
+                true
             }
-            ColumnValues::Varchar { slots, heap } => {
-                for slot in slots {
+            _ => false,
+        }
+    }
+
+    fn write_float_adv(&self, out: &mut Vec<u8>) -> bool {
+        match &self.values {
+            ColumnValues::Decimals(v) => {
+                for slot in v {
                     out.extend_from_slice(slot);
                 }
-                put_i32(out, heap.len() as i32);
-                out.extend_from_slice(heap);
+                true
             }
-            ColumnValues::Json { slots, heap } => {
-                for slot in slots {
-                    out.extend_from_slice(slot);
+            ColumnValues::F32(v) => {
+                for value in v {
+                    out.extend_from_slice(&value.to_le_bytes());
                 }
-                put_i32(out, heap.len() as i32);
-                out.extend_from_slice(heap);
+                true
+            }
+            ColumnValues::F64(v) => {
+                for value in v {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                true
+            }
+            ColumnValues::Half(v) => {
+                for value in v {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn write_heap_adv(&self, out: &mut Vec<u8>) {
+        match &self.values {
+            ColumnValues::Varchar { slots, heap } | ColumnValues::Json { slots, heap } => {
+                write_slot16_heap(out, slots, heap);
             }
             ColumnValues::Tensor { slots, heap } => {
                 for slot in slots {
@@ -414,16 +439,20 @@ impl BlockColumn {
                 out.extend_from_slice(heap);
             }
             ColumnValues::Sparse { slots, heap } => {
-                for slot in slots {
-                    out.extend_from_slice(slot);
-                }
-                put_i32(out, heap.len() as i32);
-                out.extend_from_slice(heap);
+                write_slot16_heap(out, slots, heap);
             }
             ColumnValues::Embedding { data } => out.extend_from_slice(data),
+            _ => {}
         }
-        write_nulls(out, &self.nulls);
     }
+}
+
+fn write_slot16_heap(out: &mut Vec<u8>, slots: &[[u8; 16]], heap: &[u8]) {
+    for slot in slots {
+        out.extend_from_slice(slot);
+    }
+    put_i32(out, heap.len() as i32);
+    out.extend_from_slice(heap);
 }
 
 /// `NullBitmap::WriteAdv` for a column of `rows` values.
@@ -464,34 +493,53 @@ pub fn decode_block(buf: &[u8]) -> Option<(Vec<BlockColumn>, usize)> {
     let ncols = r.i32().ok()?;
     let mut cols = Vec::new();
     for _ in 0..ncols {
-        let data_type = DataType::read_adv(&mut r).ok()?;
-        let vector_type = r.u8().ok()?;
-        let tail = r.i32().ok()? as usize;
-        let values = read_values(&mut r, &data_type, vector_type, tail)?;
-        // NullBitmap::ReadAdv
-        let count = r.i32().ok()? as u32;
-        let all_true = r.u8().ok()?;
-        let mut nulls = Vec::new();
-        if all_true == 0 {
-            let size = r.i32().ok()? as usize;
-            let bytes = r.take(size).ok()?;
-            let bitmap = RoaringBitmap::deserialize_from(bytes).ok()?;
-            for row in 0..count {
-                if !bitmap.contains(row) {
-                    nulls.push(row);
-                }
-            }
-        }
-        let is_embedding = matches!(values, ColumnValues::Embedding { .. });
-        cols.push(BlockColumn {
-            data_type,
-            vector_type,
-            values,
-            nulls,
-            embedding_rows: if is_embedding { tail } else { 0 },
-        });
+        cols.push(read_block_column(&mut r)?);
     }
     Some((cols, r.pos()))
+}
+
+fn read_block_column(r: &mut Reader<'_>) -> Option<BlockColumn> {
+    let data_type = DataType::read_adv(r).ok()?;
+    let vector_type = r.u8().ok()?;
+    let tail = r.i32().ok()? as usize;
+    let values = read_values(r, &data_type, vector_type, tail)?;
+    let nulls = read_null_bitmap(r)?;
+    let is_embedding = matches!(values, ColumnValues::Embedding { .. });
+    Some(BlockColumn {
+        data_type,
+        vector_type,
+        values,
+        nulls,
+        embedding_rows: if is_embedding { tail } else { 0 },
+    })
+}
+
+fn read_null_bitmap(r: &mut Reader<'_>) -> Option<Vec<u32>> {
+    // NullBitmap::ReadAdv
+    let count = r.i32().ok()? as u32;
+    let all_true = r.u8().ok()?;
+    let mut nulls = Vec::new();
+    if all_true == 0 {
+        let size = r.i32().ok()? as usize;
+        let bytes = r.take(size).ok()?;
+        let bitmap = RoaringBitmap::deserialize_from(bytes).ok()?;
+        for row in 0..count {
+            if !bitmap.contains(row) {
+                nulls.push(row);
+            }
+        }
+    }
+    Some(nulls)
+}
+
+fn read_slot16_heap(r: &mut Reader<'_>, tail: usize) -> Option<(Vec<[u8; 16]>, Vec<u8>)> {
+    let mut slots = Vec::with_capacity(tail);
+    for _ in 0..tail {
+        slots.push(r.take(16).ok()?.try_into().ok()?);
+    }
+    let heap_len = r.i32().ok()? as usize;
+    let heap = r.take(heap_len).ok()?.to_vec();
+    Some((slots, heap))
 }
 
 fn read_values(
@@ -501,96 +549,152 @@ fn read_values(
     tail: usize,
 ) -> Option<ColumnValues> {
     let bits = vector_type == VECTOR_COMPACT_BIT;
-    Some(match data_type.logical_type {
-        LogicalType::Boolean => {
-            if bits {
-                let bytes = r.take(tail.div_ceil(8)).ok()?;
-                ColumnValues::Bools(
-                    (0..tail)
-                        .map(|row| bytes[row / 8] >> (row % 8) & 1 == 1)
-                        .collect(),
-                )
-            } else {
-                let bytes = r.take(tail).ok()?;
-                ColumnValues::Bools(bytes.iter().map(|b| *b != 0).collect())
-            }
-        }
-        LogicalType::TinyInt => {
-            ColumnValues::TinyInts(r.take(tail).ok()?.iter().map(|b| *b as i8).collect())
-        }
+    match data_type.logical_type {
+        LogicalType::Boolean => read_bool_values(r, bits, tail),
+        LogicalType::TinyInt
+        | LogicalType::SmallInt
+        | LogicalType::Integer
+        | LogicalType::Date
+        | LogicalType::Time
+        | LogicalType::BigInt => read_int_values(r, data_type.logical_type, tail),
+        LogicalType::Decimal
+        | LogicalType::Float
+        | LogicalType::Double
+        | LogicalType::Float16
+        | LogicalType::BFloat16
+        | LogicalType::DateTime
+        | LogicalType::Timestamp => read_float_values(r, data_type.logical_type, tail),
+        LogicalType::Varchar
+        | LogicalType::Json
+        | LogicalType::Tensor
+        | LogicalType::TensorArray
+        | LogicalType::MultiVector
+        | LogicalType::Sparse
+        | LogicalType::Embedding => read_heap_values(r, data_type, tail),
+        _ => None,
+    }
+}
+
+fn read_bool_values(r: &mut Reader<'_>, bits: bool, tail: usize) -> Option<ColumnValues> {
+    if bits {
+        let bytes = r.take(tail.div_ceil(8)).ok()?;
+        return Some(ColumnValues::Bools(
+            (0..tail)
+                .map(|row| bytes[row / 8] >> (row % 8) & 1 == 1)
+                .collect(),
+        ));
+    }
+    let bytes = r.take(tail).ok()?;
+    Some(ColumnValues::Bools(bytes.iter().map(|b| *b != 0).collect()))
+}
+
+fn read_int_values(
+    r: &mut Reader<'_>,
+    logical_type: LogicalType,
+    tail: usize,
+) -> Option<ColumnValues> {
+    match logical_type {
+        LogicalType::TinyInt => Some(ColumnValues::TinyInts(
+            r.take(tail).ok()?.iter().map(|b| *b as i8).collect(),
+        )),
         LogicalType::SmallInt => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(i16::from_le_bytes(r.take(2).ok()?.try_into().ok()?));
             }
-            ColumnValues::SmallInts(v)
+            Some(ColumnValues::SmallInts(v))
         }
         LogicalType::Integer | LogicalType::Date | LogicalType::Time => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(r.i32().ok()?);
             }
-            ColumnValues::Ints(v)
+            Some(ColumnValues::Ints(v))
         }
         LogicalType::BigInt => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(r.i64().ok()?);
             }
-            ColumnValues::I64(v)
+            Some(ColumnValues::I64(v))
         }
+        _ => None,
+    }
+}
+
+fn read_float_values(
+    r: &mut Reader<'_>,
+    logical_type: LogicalType,
+    tail: usize,
+) -> Option<ColumnValues> {
+    if let Some(values) = read_fixed_float_values(r, logical_type, tail) {
+        return Some(values);
+    }
+    read_datetime_values(r, logical_type, tail)
+}
+
+fn read_fixed_float_values(
+    r: &mut Reader<'_>,
+    logical_type: LogicalType,
+    tail: usize,
+) -> Option<ColumnValues> {
+    match logical_type {
         LogicalType::Decimal => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(r.take(16).ok()?.try_into().ok()?);
             }
-            ColumnValues::Decimals(v)
+            Some(ColumnValues::Decimals(v))
         }
         LogicalType::Float => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(f32::from_le_bytes(r.take(4).ok()?.try_into().ok()?));
             }
-            ColumnValues::F32(v)
+            Some(ColumnValues::F32(v))
         }
         LogicalType::Double => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(f64::from_le_bytes(r.take(8).ok()?.try_into().ok()?));
             }
-            ColumnValues::F64(v)
+            Some(ColumnValues::F64(v))
         }
         LogicalType::Float16 | LogicalType::BFloat16 => {
             let mut v = Vec::with_capacity(tail);
             for _ in 0..tail {
                 v.push(u16::from_le_bytes(r.take(2).ok()?.try_into().ok()?));
             }
-            ColumnValues::Half(v)
+            Some(ColumnValues::Half(v))
         }
-        LogicalType::DateTime | LogicalType::Timestamp => {
-            let mut v = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                v.push((r.i32().ok()?, r.i32().ok()?));
+        _ => None,
+    }
+}
+
+fn read_datetime_values(
+    r: &mut Reader<'_>,
+    logical_type: LogicalType,
+    tail: usize,
+) -> Option<ColumnValues> {
+    if !matches!(logical_type, LogicalType::DateTime | LogicalType::Timestamp) {
+        return None;
+    }
+    let mut v = Vec::with_capacity(tail);
+    for _ in 0..tail {
+        v.push((r.i32().ok()?, r.i32().ok()?));
+    }
+    Some(ColumnValues::DateTimes(v))
+}
+
+fn read_heap_values(r: &mut Reader<'_>, data_type: &DataType, tail: usize) -> Option<ColumnValues> {
+    match data_type.logical_type {
+        LogicalType::Varchar | LogicalType::Json => {
+            let (slots, heap) = read_slot16_heap(r, tail)?;
+            if data_type.logical_type == LogicalType::Varchar {
+                Some(ColumnValues::Varchar { slots, heap })
+            } else {
+                Some(ColumnValues::Json { slots, heap })
             }
-            ColumnValues::DateTimes(v)
-        }
-        LogicalType::Varchar => {
-            let mut slots = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                slots.push(r.take(16).ok()?.try_into().ok()?);
-            }
-            let heap_len = r.i32().ok()? as usize;
-            let heap = r.take(heap_len).ok()?.to_vec();
-            ColumnValues::Varchar { slots, heap }
-        }
-        LogicalType::Json => {
-            let mut slots = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                slots.push(r.take(16).ok()?.try_into().ok()?);
-            }
-            let heap_len = r.i32().ok()? as usize;
-            let heap = r.take(heap_len).ok()?.to_vec();
-            ColumnValues::Json { slots, heap }
         }
         LogicalType::Tensor | LogicalType::TensorArray | LogicalType::MultiVector => {
             let mut slots = Vec::with_capacity(tail);
@@ -599,16 +703,11 @@ fn read_values(
             }
             let heap_len = r.i32().ok()? as usize;
             let heap = r.take(heap_len).ok()?.to_vec();
-            ColumnValues::Tensor { slots, heap }
+            Some(ColumnValues::Tensor { slots, heap })
         }
         LogicalType::Sparse => {
-            let mut slots = Vec::with_capacity(tail);
-            for _ in 0..tail {
-                slots.push(r.take(16).ok()?.try_into().ok()?);
-            }
-            let heap_len = r.i32().ok()? as usize;
-            let heap = r.take(heap_len).ok()?.to_vec();
-            ColumnValues::Sparse { slots, heap }
+            let (slots, heap) = read_slot16_heap(r, tail)?;
+            Some(ColumnValues::Sparse { slots, heap })
         }
         LogicalType::Embedding => {
             let width = match &data_type.type_info {
@@ -618,12 +717,12 @@ fn read_values(
                 } => embedding_width(*element_type, *dimension)?,
                 _ => return None,
             };
-            ColumnValues::Embedding {
+            Some(ColumnValues::Embedding {
                 data: r.take(tail * width).ok()?.to_vec(),
-            }
+            })
         }
-        _ => return None,
-    })
+        _ => None,
+    }
 }
 
 /// Maps a port `LogicalType` to the reference's `ddl_def::LogicalType`.
@@ -663,6 +762,16 @@ pub fn from_data_block(block: &DataBlock) -> Option<Vec<BlockColumn>> {
 
 /// [`from_data_block`] with the declared column types supplied, which is what
 /// `Decimal` and `Embedding` columns need.
+macro_rules! scalar_values {
+    ($cells:expr, $variant:ident, $pat:pat => $value:expr) => {
+        collect_scalar($cells, |v| match v {
+            $pat => Some($value),
+            _ => None,
+        })
+        .map(ColumnValues::$variant)
+    };
+}
+
 pub fn from_data_block_with(
     block: &DataBlock,
     declared: Option<&[DataType]>,
@@ -698,123 +807,11 @@ pub fn from_data_block_with(
                 Some(value) => cells.push(Some(value)),
             }
         }
-        let mut embedding_rows = 0;
-        let coverage = match data_type.logical_type {
-            LogicalType::Boolean => ColumnValues::Bools(collect_scalar(&cells, |v| match v {
-                BlockValue::Bool(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::TinyInt => ColumnValues::TinyInts(collect_scalar(&cells, |v| match v {
-                BlockValue::TinyInt(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::SmallInt => {
-                ColumnValues::SmallInts(collect_scalar(&cells, |v| match v {
-                    BlockValue::SmallInt(x) => Some(*x),
-                    _ => None,
-                })?)
-            }
-            LogicalType::Integer => ColumnValues::Ints(collect_scalar(&cells, |v| match v {
-                BlockValue::Int32(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::BigInt => ColumnValues::I64(collect_scalar(&cells, |v| match v {
-                BlockValue::Int(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::Float => ColumnValues::F32(collect_scalar(&cells, |v| match v {
-                BlockValue::Float(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::Double => ColumnValues::F64(collect_scalar(&cells, |v| match v {
-                BlockValue::Double(x) => Some(*x),
-                _ => None,
-            })?),
-            LogicalType::Float16 => ColumnValues::Half(collect_scalar(&cells, |v| match v {
-                BlockValue::Float(x) => Some(crate::format::f32_to_f16_bits(*x)),
-                _ => None,
-            })?),
-            LogicalType::BFloat16 => ColumnValues::Half(collect_scalar(&cells, |v| match v {
-                BlockValue::Float(x) => Some((x.to_bits() >> 16) as u16),
-                _ => None,
-            })?),
-            LogicalType::Decimal => ColumnValues::Decimals(
-                cells
-                    .iter()
-                    .map(|cell| match cell {
-                        None => Some([0u8; 16]),
-                        Some(BlockValue::Decimal(x)) => Some(decimal_slot(x.value)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-            ),
-            LogicalType::Varchar => {
-                let texts: Vec<Option<&str>> = cells
-                    .iter()
-                    .map(|cell| match cell {
-                        None => Some(None),
-                        Some(BlockValue::Str(x)) => Some(Some(x.as_str())),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                ColumnValues::varchars(&texts)
-            }
-            LogicalType::Date => ColumnValues::Ints(collect_scalar(&cells, |v| match v {
-                BlockValue::Date(x) => Some(x.value),
-                _ => None,
-            })?),
-            LogicalType::Time => ColumnValues::Ints(collect_scalar(&cells, |v| match v {
-                BlockValue::Time(x) => Some(x.value),
-                _ => None,
-            })?),
-            LogicalType::DateTime => {
-                ColumnValues::DateTimes(collect_scalar(&cells, |v| match v {
-                    BlockValue::DateTime(x) => Some((x.date, x.time)),
-                    _ => None,
-                })?)
-            }
-            LogicalType::Timestamp => {
-                ColumnValues::DateTimes(collect_scalar(&cells, |v| match v {
-                    BlockValue::Timestamp(x) => Some((x.date, x.time)),
-                    _ => None,
-                })?)
-            }
-            LogicalType::Json => {
-                let docs: Vec<Option<Vec<u8>>> = cells
-                    .iter()
-                    .map(|cell| match cell {
-                        None => Some(None),
-                        Some(BlockValue::Json(x)) => Some(Some(x.to_bson()?)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                ColumnValues::jsons(
-                    &docs
-                        .iter()
-                        .map(|d| d.as_deref())
-                        .collect::<Vec<Option<&[u8]>>>(),
-                )
-            }
-            LogicalType::Embedding => {
-                embedding_rows = rows;
-                let width = match &data_type.type_info {
-                    TypeInfo::Embedding {
-                        element_type,
-                        dimension,
-                    } => embedding_width(*element_type, *dimension)?,
-                    _ => return None,
-                };
-                let mut data = Vec::with_capacity(rows * width);
-                for cell in &cells {
-                    match cell {
-                        None => data.extend(std::iter::repeat_n(0u8, width)),
-                        Some(value) => data
-                            .extend_from_slice(&encode_embedding_row(value, &data_type.type_info)?),
-                    }
-                }
-                ColumnValues::Embedding { data }
-            }
-            _ => return None,
+        let (coverage, embedding_rows) = match simple_column_values(data_type.logical_type, &cells)
+        {
+            Some(Some(values)) => (values, 0),
+            Some(None) => return None,
+            None => complex_column_values(&data_type, &cells, rows)?,
         };
         cols.push(BlockColumn {
             data_type,
@@ -828,6 +825,175 @@ pub fn from_data_block_with(
         });
     }
     Some(cols)
+}
+
+fn simple_column_values(
+    logical_type: LogicalType,
+    cells: &[Option<BlockValue>],
+) -> Option<Option<ColumnValues>> {
+    let extractor = scalar_extractor(logical_type)?;
+    let values = extractor(cells)?;
+    Some(Some(values))
+}
+
+type ScalarExtractor = fn(&[Option<BlockValue>]) -> Option<ColumnValues>;
+
+fn scalar_extractor(logical_type: LogicalType) -> Option<ScalarExtractor> {
+    const TABLE: &[(LogicalType, ScalarExtractor)] = &[
+        (LogicalType::Boolean, bool_column),
+        (LogicalType::TinyInt, tiny_int_column),
+        (LogicalType::SmallInt, small_int_column),
+        (LogicalType::Integer, integer_column),
+        (LogicalType::BigInt, big_int_column),
+        (LogicalType::Float, float_column),
+        (LogicalType::Double, double_column),
+        (LogicalType::Float16, float16_column),
+        (LogicalType::BFloat16, bfloat16_column),
+        (LogicalType::Date, date_column),
+        (LogicalType::Time, time_column),
+        (LogicalType::DateTime, datetime_column),
+        (LogicalType::Timestamp, timestamp_column),
+    ];
+    TABLE
+        .iter()
+        .find_map(|(candidate, extractor)| (*candidate == logical_type).then_some(*extractor))
+}
+
+fn bool_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, Bools, BlockValue::Bool(x) => *x)
+}
+
+fn tiny_int_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, TinyInts, BlockValue::TinyInt(x) => *x)
+}
+
+fn small_int_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, SmallInts, BlockValue::SmallInt(x) => *x)
+}
+
+fn integer_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, Ints, BlockValue::Int32(x) => *x)
+}
+
+fn big_int_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, I64, BlockValue::Int(x) => *x)
+}
+
+fn float_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, F32, BlockValue::Float(x) => *x)
+}
+
+fn double_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, F64, BlockValue::Double(x) => *x)
+}
+
+fn float16_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(
+        cells,
+        Half,
+        BlockValue::Float(x) => crate::format::f32_to_f16_bits(*x)
+    )
+}
+
+fn bfloat16_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(
+        cells,
+        Half,
+        BlockValue::Float(x) => (x.to_bits() >> 16) as u16
+    )
+}
+
+fn date_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, Ints, BlockValue::Date(x) => x.value)
+}
+
+fn time_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, Ints, BlockValue::Time(x) => x.value)
+}
+
+fn datetime_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(cells, DateTimes, BlockValue::DateTime(x) => (x.date, x.time))
+}
+
+fn timestamp_column(cells: &[Option<BlockValue>]) -> Option<ColumnValues> {
+    scalar_values!(
+        cells,
+        DateTimes,
+        BlockValue::Timestamp(x) => (x.date, x.time)
+    )
+}
+
+fn complex_column_values(
+    data_type: &DataType,
+    cells: &[Option<BlockValue>],
+    rows: usize,
+) -> Option<(ColumnValues, usize)> {
+    let value = match data_type.logical_type {
+        LogicalType::Decimal => {
+            let decimals = cells
+                .iter()
+                .map(|cell| match cell {
+                    None => Some([0u8; 16]),
+                    Some(BlockValue::Decimal(x)) => Some(decimal_slot(x.value)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            ColumnValues::Decimals(decimals)
+        }
+        LogicalType::Varchar => {
+            let texts: Vec<Option<&str>> = cells
+                .iter()
+                .map(|cell| match cell {
+                    None => Some(None),
+                    Some(BlockValue::Str(x)) => Some(Some(x.as_str())),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            ColumnValues::varchars(&texts)
+        }
+        LogicalType::Json => {
+            let docs: Vec<Option<Vec<u8>>> = cells
+                .iter()
+                .map(|cell| match cell {
+                    None => Some(None),
+                    Some(BlockValue::Json(x)) => Some(Some(x.to_bson()?)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let docs: Vec<Option<&[u8]>> = docs.iter().map(|d| d.as_deref()).collect();
+            ColumnValues::jsons(&docs)
+        }
+        LogicalType::Embedding => {
+            return embedding_column_values(data_type, cells, rows).map(|v| (v, rows));
+        }
+        _ => return None,
+    };
+    Some((value, 0))
+}
+
+fn embedding_column_values(
+    data_type: &DataType,
+    cells: &[Option<BlockValue>],
+    rows: usize,
+) -> Option<ColumnValues> {
+    let TypeInfo::Embedding {
+        element_type,
+        dimension,
+    } = &data_type.type_info
+    else {
+        return None;
+    };
+    let width = embedding_width(*element_type, *dimension)?;
+    let mut data = Vec::with_capacity(rows * width);
+    for cell in cells {
+        match cell {
+            None => data.extend(std::iter::repeat_n(0u8, width)),
+            Some(value) => {
+                data.extend_from_slice(&encode_embedding_row(value, &data_type.type_info)?)
+            }
+        }
+    }
+    Some(ColumnValues::Embedding { data })
 }
 
 /// One column's values with NULL rows filled by the type's zero value.
@@ -862,73 +1028,100 @@ fn encode_embedding_row(value: &BlockValue, type_info: &TypeInfo) -> Option<Vec<
         return None;
     };
     let dim = *dimension as usize;
-    let mut out = Vec::new();
-    {
-        let BlockValue::Embedding(vector) = value else {
-            return None;
-        };
-        if vector.len() != dim {
-            return None;
-        }
-        match element_type {
-            EmbeddingDataType::Bit => {
-                let mut bytes = vec![0u8; dim.div_ceil(8)];
-                for (i, x) in vector.iter().enumerate() {
-                    if *x != 0.0 {
-                        bytes[i / 8] |= 1 << (i % 8);
-                    }
-                }
-                out.extend_from_slice(&bytes);
-            }
-            EmbeddingDataType::Float => {
-                for x in vector {
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
-            }
-            EmbeddingDataType::Double => {
-                for x in vector {
-                    out.extend_from_slice(&(*x as f64).to_le_bytes());
-                }
-            }
-            EmbeddingDataType::Float16 => {
-                for x in vector {
-                    out.extend_from_slice(&crate::format::f32_to_f16_bits(*x).to_le_bytes());
-                }
-            }
-            EmbeddingDataType::BFloat16 => {
-                for x in vector {
-                    out.extend_from_slice(&((x.to_bits() >> 16) as u16).to_le_bytes());
-                }
-            }
-            EmbeddingDataType::Int8 => {
-                for x in vector {
-                    out.push(*x as i8 as u8);
-                }
-            }
-            EmbeddingDataType::UInt8 => {
-                for x in vector {
-                    out.push(*x as u8);
-                }
-            }
-            EmbeddingDataType::Int16 => {
-                for x in vector {
-                    out.extend_from_slice(&(*x as i16).to_le_bytes());
-                }
-            }
-            EmbeddingDataType::Int32 => {
-                for x in vector {
-                    out.extend_from_slice(&(*x as i32).to_le_bytes());
-                }
-            }
-            EmbeddingDataType::Int64 => {
-                for x in vector {
-                    out.extend_from_slice(&(*x as i64).to_le_bytes());
-                }
-            }
-            EmbeddingDataType::Invalid => return None,
+    let BlockValue::Embedding(vector) = value else {
+        return None;
+    };
+    if vector.len() != dim {
+        return None;
+    }
+    encode_embedding_elements(vector, *element_type)
+}
+
+fn encode_embedding_elements(vector: &[f32], element_type: EmbeddingDataType) -> Option<Vec<u8>> {
+    match element_type {
+        EmbeddingDataType::Bit => Some(encode_bit_vector(vector)),
+        EmbeddingDataType::Float
+        | EmbeddingDataType::Double
+        | EmbeddingDataType::Float16
+        | EmbeddingDataType::BFloat16 => Some(encode_float_embedding(vector, element_type)),
+        EmbeddingDataType::Int8
+        | EmbeddingDataType::UInt8
+        | EmbeddingDataType::Int16
+        | EmbeddingDataType::Int32
+        | EmbeddingDataType::Int64 => Some(encode_int_embedding(vector, element_type)),
+        EmbeddingDataType::Invalid => None,
+    }
+}
+
+fn encode_bit_vector(vector: &[f32]) -> Vec<u8> {
+    let dim = vector.len();
+    let mut bytes = vec![0u8; dim.div_ceil(8)];
+    for (i, x) in vector.iter().enumerate() {
+        if *x != 0.0 {
+            bytes[i / 8] |= 1 << (i % 8);
         }
     }
-    Some(out)
+    bytes
+}
+
+fn encode_float_embedding(vector: &[f32], element_type: EmbeddingDataType) -> Vec<u8> {
+    let mut out = Vec::new();
+    for x in vector {
+        let bytes = match element_type {
+            EmbeddingDataType::Float => x.to_le_bytes().to_vec(),
+            EmbeddingDataType::Double => (*x as f64).to_le_bytes().to_vec(),
+            EmbeddingDataType::Float16 => crate::format::f32_to_f16_bits(*x).to_le_bytes().to_vec(),
+            _ => ((x.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
+        };
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn encode_int_embedding(vector: &[f32], element_type: EmbeddingDataType) -> Vec<u8> {
+    let mut out = Vec::new();
+    for x in vector {
+        let bytes = match element_type {
+            EmbeddingDataType::Int8 => vec![*x as i8 as u8],
+            EmbeddingDataType::UInt8 => vec![*x as u8],
+            EmbeddingDataType::Int16 => (*x as i16).to_le_bytes().to_vec(),
+            EmbeddingDataType::Int32 => (*x as i32).to_le_bytes().to_vec(),
+            _ => (*x as i64).to_le_bytes().to_vec(),
+        };
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn port_type_of(logical_type: LogicalType) -> Option<PortLogicalType> {
+    const TABLE: &[(LogicalType, PortLogicalType)] = &[
+        (LogicalType::Boolean, PortLogicalType::Boolean),
+        (LogicalType::TinyInt, PortLogicalType::TinyInt),
+        (LogicalType::SmallInt, PortLogicalType::SmallInt),
+        (LogicalType::Integer, PortLogicalType::Integer),
+        (LogicalType::BigInt, PortLogicalType::BigInt),
+        (LogicalType::Float, PortLogicalType::Float),
+        (LogicalType::Double, PortLogicalType::Double),
+        // The port has no half-precision column; replay renders the value
+        // as text, so a float column carries it.
+        (LogicalType::Float16, PortLogicalType::Float),
+        (LogicalType::BFloat16, PortLogicalType::Float),
+        (LogicalType::Varchar, PortLogicalType::Varchar),
+        (LogicalType::Date, PortLogicalType::Date),
+        (LogicalType::Time, PortLogicalType::Time),
+        (LogicalType::DateTime, PortLogicalType::DateTime),
+        (LogicalType::Timestamp, PortLogicalType::Timestamp),
+        (LogicalType::Json, PortLogicalType::Json),
+        (LogicalType::Embedding, PortLogicalType::Embedding(0)),
+        (LogicalType::Decimal, PortLogicalType::Varchar),
+        (LogicalType::Tensor, PortLogicalType::Varchar),
+        (LogicalType::TensorArray, PortLogicalType::Varchar),
+        (LogicalType::MultiVector, PortLogicalType::Varchar),
+        (LogicalType::Sparse, PortLogicalType::Varchar),
+    ];
+    TABLE
+        .iter()
+        .find_map(|(candidate, ty)| (*candidate == logical_type).then_some(*ty))
 }
 
 /// The inverse of [`from_data_block`]: rebuild a port `DataBlock`.
@@ -942,31 +1135,7 @@ pub fn to_data_block(columns: &[BlockColumn]) -> Option<DataBlock> {
     let rows = columns.first().map(|c| c.rows()).unwrap_or(0);
     let mut port_columns = Vec::with_capacity(columns.len());
     for c in columns {
-        let port_type = match c.data_type.logical_type {
-            LogicalType::Boolean => PortLogicalType::Boolean,
-            LogicalType::TinyInt => PortLogicalType::TinyInt,
-            LogicalType::SmallInt => PortLogicalType::SmallInt,
-            LogicalType::Integer => PortLogicalType::Integer,
-            LogicalType::BigInt => PortLogicalType::BigInt,
-            LogicalType::Float => PortLogicalType::Float,
-            LogicalType::Double => PortLogicalType::Double,
-            // The port has no half-precision column; replay renders the value
-            // as text, so a float column carries it.
-            LogicalType::Float16 | LogicalType::BFloat16 => PortLogicalType::Float,
-            LogicalType::Varchar => PortLogicalType::Varchar,
-            LogicalType::Date => PortLogicalType::Date,
-            LogicalType::Time => PortLogicalType::Time,
-            LogicalType::DateTime => PortLogicalType::DateTime,
-            LogicalType::Timestamp => PortLogicalType::Timestamp,
-            LogicalType::Json => PortLogicalType::Json,
-            LogicalType::Embedding => PortLogicalType::Embedding(0),
-            LogicalType::Decimal
-            | LogicalType::Tensor
-            | LogicalType::TensorArray
-            | LogicalType::MultiVector
-            | LogicalType::Sparse => PortLogicalType::Varchar,
-            _ => return None,
-        };
+        let port_type = port_type_of(c.data_type.logical_type)?;
         port_columns.push(Column::new(port_type)?);
     }
     let mut block = DataBlock::new(port_columns, rows);
@@ -985,64 +1154,109 @@ pub fn to_data_block(columns: &[BlockColumn]) -> Option<DataBlock> {
 }
 
 fn value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
+    packed_numeric_value_at(column, row)
+        .or_else(|| packed_float_value_at(column, row))
+        .or_else(|| heap_value_at(column, row))
+}
+
+fn packed_numeric_value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
     Some(match &column.values {
         ColumnValues::Bools(v) => BlockValue::Bool(*v.get(row)?),
         ColumnValues::TinyInts(v) => BlockValue::TinyInt(*v.get(row)?),
         ColumnValues::SmallInts(v) => BlockValue::SmallInt(*v.get(row)?),
-        ColumnValues::Ints(v) => match column.data_type.logical_type {
-            LogicalType::Date => BlockValue::Date(::common::DateT::new(*v.get(row)?)),
-            LogicalType::Time => BlockValue::Time(::common::TimeT::new(*v.get(row)?)),
-            _ => BlockValue::Int32(*v.get(row)?),
-        },
+        ColumnValues::Ints(v) => int_value(column.data_type.logical_type, *v.get(row)?),
         ColumnValues::I64(v) => BlockValue::Int(*v.get(row)?),
+        _ => return None,
+    })
+}
+
+fn packed_float_value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
+    Some(match &column.values {
         ColumnValues::F32(v) => BlockValue::Float(*v.get(row)?),
         ColumnValues::F64(v) => BlockValue::Double(*v.get(row)?),
-        ColumnValues::Half(v) => match column.data_type.logical_type {
-            LogicalType::Float16 => BlockValue::Float(f16_to_f32(*v.get(row)?)),
-            LogicalType::BFloat16 => BlockValue::Float(bf16_to_f32(*v.get(row)?)),
-            _ => return None,
-        },
+        ColumnValues::Half(v) => half_value(column.data_type.logical_type, *v.get(row)?)?,
         ColumnValues::DateTimes(v) => {
             let (date, time) = *v.get(row)?;
-            match column.data_type.logical_type {
-                LogicalType::Timestamp => {
-                    BlockValue::Timestamp(::common::TimestampT::new(date, time))
-                }
-                _ => BlockValue::DateTime(::common::DateTimeT::new(date, time)),
-            }
+            datetime_value(column.data_type.logical_type, date, time)
         }
+        _ => return None,
+    })
+}
+
+fn int_value(logical_type: LogicalType, value: i32) -> BlockValue {
+    match logical_type {
+        LogicalType::Date => BlockValue::Date(::common::DateT::new(value)),
+        LogicalType::Time => BlockValue::Time(::common::TimeT::new(value)),
+        _ => BlockValue::Int32(value),
+    }
+}
+
+fn half_value(logical_type: LogicalType, bits: u16) -> Option<BlockValue> {
+    match logical_type {
+        LogicalType::Float16 => Some(BlockValue::Float(common::fp16::f16_bits_to_f32(bits))),
+        LogicalType::BFloat16 => Some(BlockValue::Float(common::fp16::bf16_bits_to_f32(bits))),
+        _ => None,
+    }
+}
+
+fn datetime_value(logical_type: LogicalType, date: i32, time: i32) -> BlockValue {
+    match logical_type {
+        LogicalType::Timestamp => BlockValue::Timestamp(::common::TimestampT::new(date, time)),
+        _ => BlockValue::DateTime(::common::DateTimeT::new(date, time)),
+    }
+}
+
+fn heap_value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
+    heap_bytes_value_at(column, row).or_else(|| heap_text_value_at(column, row))
+}
+
+fn heap_bytes_value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
+    Some(match &column.values {
         ColumnValues::Varchar { .. } => BlockValue::Str(column.values.varchar(row)?),
         ColumnValues::Json { .. } => {
             BlockValue::Json(::common::json::Json::from_bson(column.values.json(row)?)?)
         }
         ColumnValues::Embedding { data } => {
-            let width = match &column.data_type.type_info {
-                TypeInfo::Embedding {
-                    element_type,
-                    dimension,
-                } => embedding_width(*element_type, *dimension)?,
-                _ => return None,
-            };
-            let start = row * width;
-            let raw = data.get(start..start + width)?;
-            BlockValue::Embedding(decode_embedding(raw, &column.data_type.type_info)?)
+            BlockValue::Embedding(embedding_value(column, data, row)?)
         }
-        ColumnValues::Decimals(v) => {
-            let slot = v.get(row)?;
-            let value = i128::from_le_bytes(*slot);
-            let scale = match &column.data_type.type_info {
-                TypeInfo::Decimal { scale, .. } => *scale,
-                _ => 0,
-            };
-            BlockValue::Str(decimal_text(value, scale))
-        }
+        _ => return None,
+    })
+}
+
+fn heap_text_value_at(column: &BlockColumn, row: usize) -> Option<BlockValue> {
+    Some(match &column.values {
+        ColumnValues::Decimals(v) => decimal_value(column, v.get(row)?),
         ColumnValues::Tensor { slots, heap } => {
             BlockValue::Str(tensor_text(column, *slots.get(row)?, heap)?)
         }
         ColumnValues::Sparse { slots, heap } => {
             BlockValue::Str(sparse_text(column, *slots.get(row)?, heap)?)
         }
+        _ => return None,
     })
+}
+
+fn embedding_value(column: &BlockColumn, data: &[u8], row: usize) -> Option<Vec<f32>> {
+    let TypeInfo::Embedding {
+        element_type,
+        dimension,
+    } = &column.data_type.type_info
+    else {
+        return None;
+    };
+    let width = embedding_width(*element_type, *dimension)?;
+    let start = row * width;
+    let raw = data.get(start..start + width)?;
+    decode_embedding(raw, &column.data_type.type_info)
+}
+
+fn decimal_value(column: &BlockColumn, slot: &[u8; 16]) -> BlockValue {
+    let value = i128::from_le_bytes(*slot);
+    let scale = match &column.data_type.type_info {
+        TypeInfo::Decimal { scale, .. } => *scale,
+        _ => 0,
+    };
+    BlockValue::Str(decimal_text(value, scale))
 }
 
 /// A scaled 128-bit decimal as the insert path stores it (`3.25`).
@@ -1062,14 +1276,7 @@ fn decimal_text(value: i128, scale: i64) -> String {
     )
 }
 
-/// `fmt_num` of the insert path: whole numbers lose their `.0`.
-fn num_text(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value}")
-    }
-}
+// `fmt_num` of the insert path: whole numbers lose their `.0`.
 
 /// `TensorType` / `MultiVectorType` rows as `[[..],[..]]`
 /// (`TensorType::Tensor2String`), which is what the insert path stores.
@@ -1093,7 +1300,10 @@ fn tensor_text(column: &BlockColumn, slot: u64, heap: &[u8]) -> Option<String> {
     let groups: Vec<String> = values
         .chunks(dim.max(1))
         .map(|chunk| {
-            let cells: Vec<String> = chunk.iter().map(|v| num_text(*v as f64)).collect();
+            let cells: Vec<String> = chunk
+                .iter()
+                .map(|v| common::float_fmt::fmt_num(*v as f64))
+                .collect();
             format!("[{}]", cells.join(","))
         })
         .collect();
@@ -1135,7 +1345,7 @@ fn sparse_text(column: &BlockColumn, slot: [u8; 16], heap: &[u8]) -> Option<Stri
             ) {
                 cells.push(format!("{index}:{value:.6}"));
             } else {
-                cells.push(format!("{index}:{}", num_text(value)));
+                cells.push(format!("{index}:{}", common::float_fmt::fmt_num(value)));
             }
         }
     }
@@ -1158,10 +1368,11 @@ fn read_float(raw: &[u8], kind: EmbeddingDataType) -> Option<f64> {
         EmbeddingDataType::Float => f32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as f64,
         EmbeddingDataType::Double => f64::from_le_bytes(raw.get(..8)?.try_into().ok()?),
         EmbeddingDataType::Float16 => {
-            f16_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)) as f64
+            common::fp16::f16_bits_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)) as f64
         }
         EmbeddingDataType::BFloat16 => {
-            bf16_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?)) as f64
+            common::fp16::bf16_bits_to_f32(u16::from_le_bytes(raw.get(..2)?.try_into().ok()?))
+                as f64
         }
         other => read_integer(raw, other)? as f64,
     })
@@ -1177,432 +1388,71 @@ fn decode_embedding(raw: &[u8], type_info: &TypeInfo) -> Option<Vec<f32>> {
         return None;
     };
     let dim = *dimension as usize;
-    let mut out = Vec::with_capacity(dim);
     match element_type {
-        EmbeddingDataType::Bit => {
-            for i in 0..dim {
-                out.push((raw[i / 8] >> (i % 8) & 1) as f32);
-            }
-        }
-        EmbeddingDataType::Float => {
-            for chunk in raw.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(*chunk));
-            }
-        }
-        EmbeddingDataType::Double => {
-            for chunk in raw.as_chunks::<8>().0 {
-                out.push(f64::from_le_bytes(*chunk) as f32);
-            }
-        }
+        EmbeddingDataType::Bit => Some(decode_bit_embedding(raw, dim)),
+        EmbeddingDataType::Float => Some(decode_float32_embedding(raw, dim)),
+        EmbeddingDataType::Double => Some(decode_float64_embedding(raw, dim)),
         EmbeddingDataType::Float16 | EmbeddingDataType::BFloat16 => {
-            for chunk in raw.as_chunks::<2>().0 {
-                let bits = u16::from_le_bytes(*chunk);
-                out.push(if *element_type == EmbeddingDataType::Float16 {
-                    f16_to_f32(bits)
-                } else {
-                    bf16_to_f32(bits)
-                });
-            }
+            Some(decode_half_embedding(raw, *element_type))
         }
-        _ => {
-            let width = element_width(*element_type)?;
-            for chunk in raw.chunks_exact(width) {
-                out.push(match (*element_type, width) {
-                    (EmbeddingDataType::Int8, 1) => chunk[0] as i8 as f32,
-                    (EmbeddingDataType::UInt8, 1) => chunk[0] as f32,
-                    (EmbeddingDataType::Int16, 2) => {
-                        i16::from_le_bytes(chunk.try_into().ok()?) as f32
-                    }
-                    (EmbeddingDataType::Int32, 4) => {
-                        i32::from_le_bytes(chunk.try_into().ok()?) as f32
-                    }
-                    (EmbeddingDataType::Int64, 8) => {
-                        i64::from_le_bytes(chunk.try_into().ok()?) as f32
-                    }
-                    _ => return None,
-                });
-            }
-        }
+        EmbeddingDataType::Int8
+        | EmbeddingDataType::UInt8
+        | EmbeddingDataType::Int16
+        | EmbeddingDataType::Int32
+        | EmbeddingDataType::Int64 => decode_int_embedding(raw, *element_type),
+        EmbeddingDataType::Invalid => None,
+    }
+}
+
+fn decode_bit_embedding(raw: &[u8], dim: usize) -> Vec<f32> {
+    (0..dim)
+        .map(|i| (raw[i / 8] >> (i % 8) & 1) as f32)
+        .collect()
+}
+
+fn decode_float32_embedding(raw: &[u8], dim: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(dim);
+    for chunk in raw.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
+    }
+    out
+}
+
+fn decode_float64_embedding(raw: &[u8], dim: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(dim);
+    for chunk in raw.as_chunks::<8>().0 {
+        out.push(f64::from_le_bytes(*chunk) as f32);
+    }
+    out
+}
+
+fn decode_half_embedding(raw: &[u8], element_type: EmbeddingDataType) -> Vec<f32> {
+    let mut out = Vec::new();
+    for chunk in raw.as_chunks::<2>().0 {
+        let bits = u16::from_le_bytes(*chunk);
+        out.push(if element_type == EmbeddingDataType::Float16 {
+            common::fp16::f16_bits_to_f32(bits)
+        } else {
+            common::fp16::bf16_bits_to_f32(bits)
+        });
+    }
+    out
+}
+
+fn decode_int_embedding(raw: &[u8], element_type: EmbeddingDataType) -> Option<Vec<f32>> {
+    let width = element_width(element_type)?;
+    let mut out = Vec::new();
+    for chunk in raw.chunks_exact(width) {
+        let value = decode_int_element(chunk, element_type)?;
+        out.push(value);
     }
     Some(out)
 }
 
-fn f16_to_f32(half: u16) -> f32 {
-    // Standard binary16 -> binary32 widening. Subnormals are renormalised by
-    // shifting the implicit one into bit 10, which lowers the target exponent
-    // by one per shift; treating them as `mant << 13` (the old form) left the
-    // value off by a factor of two.
-    let sign = u32::from(half & 0x8000) << 16;
-    let exp = u32::from((half >> 10) & 0x1f);
-    let mant = u32::from(half & 0x03ff);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut e = 127 - 15 + 1;
-            let mut m = mant;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
+fn decode_int_element(chunk: &[u8], element_type: EmbeddingDataType) -> Option<f32> {
+    read_integer(chunk, element_type).map(|value| value as f32)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::wal::ddl_def::SparseStoreType;
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    fn flat(logical_type: LogicalType, values: ColumnValues) -> BlockColumn {
-        BlockColumn::new(
-            DataType {
-                logical_type,
-                type_info: TypeInfo::None,
-            },
-            values,
-        )
-    }
-
-    fn embedding_type(logical_type: LogicalType, elem: EmbeddingDataType, dim: i32) -> DataType {
-        DataType {
-            logical_type,
-            type_info: TypeInfo::Embedding {
-                element_type: elem,
-                dimension: dim,
-            },
-        }
-    }
-
-    #[test]
-    fn one_int_column_matches_the_reference_block() {
-        // The block portion of the captured `Append` for `ix(id int)` with one
-        // row `7` (payload offset 51..70).
-        let expected = hex("01000000030101000000070000000020000001");
-        let block = encode_block(&[flat(LogicalType::Integer, ColumnValues::Ints(vec![7]))]);
-        assert_eq!(block, expected);
-    }
-
-    #[test]
-    fn int_and_varchar_matches_the_reference_block() {
-        // `ix(id int, name varchar)` with one row `(7, "aa")`: the block
-        // portion of the captured payload (offset 51..101).
-        let expected = hex("02000000030101000000070000000020000001\
-             09010100000002000061610000000000000000000000\
-             000000000020000001");
-        let block = encode_block(&[
-            flat(LogicalType::Integer, ColumnValues::Ints(vec![7])),
-            flat(LogicalType::Varchar, ColumnValues::varchars(&[Some("aa")])),
-        ]);
-        assert_eq!(block, expected);
-    }
-
-    /// Each fixture is the reference's block for one row of one column, as
-    /// captured from the reference `wal.log` with a one-column table per type.
-    #[test]
-    fn every_type_matches_the_reference_block() {
-        let cases: Vec<(&str, BlockColumn)> = vec![
-            (
-                "01000000000301000000010020000001",
-                flat(LogicalType::Boolean, ColumnValues::Bools(vec![true])),
-            ),
-            (
-                "01000000010101000000010020000001",
-                flat(LogicalType::TinyInt, ColumnValues::TinyInts(vec![1])),
-            ),
-            (
-                "0100000002010100000002000020000001",
-                flat(LogicalType::SmallInt, ColumnValues::SmallInts(vec![2])),
-            ),
-            (
-                "0100000004010100000004000000000000000020000001",
-                flat(LogicalType::BigInt, ColumnValues::I64(vec![4])),
-            ),
-            (
-                "010000000701010000000000c03f0020000001",
-                flat(LogicalType::Float, ColumnValues::F32(vec![1.5])),
-            ),
-            (
-                "0100000008010100000000000000000004400020000001",
-                flat(LogicalType::Double, ColumnValues::F64(vec![2.5])),
-            ),
-            (
-                "01000000200101000000003e0020000001",
-                flat(LogicalType::Float16, ColumnValues::Half(vec![0x3e00])),
-            ),
-            (
-                "0100000021010100000020400020000001",
-                flat(LogicalType::BFloat16, ColumnValues::Half(vec![0x4020])),
-            ),
-            (
-                "0100000009010100000003000061626300000000000000000000000000000020000001",
-                flat(
-                    LogicalType::Varchar,
-                    ColumnValues::varchars(&[Some("abc")]),
-                ),
-            ),
-            (
-                "010000000a01010000000c4d00000020000001",
-                flat(LogicalType::Date, ColumnValues::Ints(vec![19724])),
-            ),
-            (
-                "010000000b0101000000252b00000020000001",
-                flat(LogicalType::Time, ColumnValues::Ints(vec![11045])),
-            ),
-            (
-                "010000000c01010000000c4d0000252b00000020000001",
-                flat(
-                    LogicalType::DateTime,
-                    ColumnValues::DateTimes(vec![(19724, 11045)]),
-                ),
-            ),
-            (
-                "010000000d01010000000c4d0000252b00000020000001",
-                flat(
-                    LogicalType::Timestamp,
-                    ColumnValues::DateTimes(vec![(19724, 11045)]),
-                ),
-            ),
-            (
-                "010000002301010000001700000000000000000000000000000017000000170000000364617461000c0000001061000100000000000020000001",
-                flat(
-                    LogicalType::Json,
-                    ColumnValues::jsons(&[Some(&hex(
-                        "170000000364617461000c000000106100010000000000",
-                    )[..])]),
-                ),
-            ),
-            (
-                "0100000017050400000001010000000000803f0000004000004040000080400020000001",
-                BlockColumn::embedding(
-                    embedding_type(LogicalType::Embedding, EmbeddingDataType::Float, 4),
-                    1,
-                    hex("0000803f000000400000404000008040"),
-                ),
-            ),
-            (
-                "010000001c050400000001010000000100000000000000100000000000803f0000004000004040000080400020000001",
-                BlockColumn::new(
-                    embedding_type(LogicalType::Tensor, EmbeddingDataType::Float, 4),
-                    ColumnValues::tensors(&[Some((
-                        1,
-                        hex("0000803f000000400000404000008040"),
-                    ))]),
-                ),
-            ),
-            (
-                "0100000022050200000001010000000200000000000000100000000000803f0000004000004040000080400020000001",
-                BlockColumn::new(
-                    embedding_type(LogicalType::MultiVector, EmbeddingDataType::Float, 2),
-                    ColumnValues::tensors(&[Some((
-                        2,
-                        hex("0000803f000000400000404000008040"),
-                    ))]),
-                ),
-            ),
-            (
-                "010000001e05030800000000000000000101000000020000000000000000000000000000001000000001000000030000000000003f0000803e0020000001",
-                BlockColumn::new(
-                    DataType {
-                        logical_type: LogicalType::Sparse,
-                        type_info: TypeInfo::Sparse {
-                            data_type: EmbeddingDataType::Float,
-                            index_type: EmbeddingDataType::Int32,
-                            dimension: 8,
-                            store_type: SparseStoreType::Sort,
-                        },
-                    },
-                    ColumnValues::sparses(&[Some((
-                        2,
-                        hex("0100000003000000"),
-                        hex("0000003f0000803e"),
-                    ))]),
-                ),
-            ),
-        ];
-        for (expected, column) in cases {
-            assert_eq!(
-                encode_block(std::slice::from_ref(&column)),
-                hex(expected),
-                "{} column",
-                column.data_type.logical_type as i8
-            );
-        }
-    }
-
-    #[test]
-    fn the_null_bitmap_matches_the_reference_block() {
-        // `c_null(int32)` with one NULL row: on a fresh process the reference
-        // leaves the fixed slot zero and writes the bitmap of rows 1..=8191.
-        let expected =
-            hex("010000000301010000000000000000200000000f0000003b300000010000fe1f01000100fe1f");
-        let mut column = flat(LogicalType::Integer, ColumnValues::Ints(vec![0]));
-        column.nulls = vec![0];
-        assert_eq!(encode_block(&[column]), expected);
-    }
-
-    #[test]
-    fn decodes_the_reference_block_bytes() {
-        // The block portion (offset 51..101) of the captured reference
-        // `Append` for `ix(id int, name varchar)` with one row `(7, "aa")`.
-        let bytes = hex("02000000030101000000070000000020000001\
-             09010100000002000061610000000000000000000000\
-             000000000020000001");
-        let (cols, used) = decode_block(&bytes).unwrap();
-        assert_eq!(used, bytes.len());
-        assert_eq!(cols.len(), 2);
-        assert_eq!(cols[0].values, ColumnValues::Ints(vec![7]));
-        assert_eq!(cols[1].values.varchar(0).as_deref(), Some("aa"));
-    }
-
-    #[test]
-    fn blocks_roundtrip_through_read_adv() {
-        let cols = vec![
-            flat(LogicalType::Integer, ColumnValues::Ints(vec![7])),
-            flat(
-                LogicalType::Varchar,
-                ColumnValues::varchars(&[
-                    Some("aa"),
-                    Some("this string is definitely longer than thirteen bytes"),
-                ]),
-            ),
-        ];
-        let bytes = encode_block(&cols);
-        let (decoded, used) = decode_block(&bytes).unwrap();
-        assert_eq!(used, bytes.len());
-        assert_eq!(decoded, cols);
-    }
-
-    #[test]
-    fn every_type_roundtrips_through_the_codec() {
-        let cols = vec![
-            flat(
-                LogicalType::Boolean,
-                ColumnValues::Bools(vec![true, false, true]),
-            ),
-            flat(LogicalType::TinyInt, ColumnValues::TinyInts(vec![-1, 2])),
-            flat(LogicalType::SmallInt, ColumnValues::SmallInts(vec![-3, 4])),
-            flat(LogicalType::Integer, ColumnValues::Ints(vec![-5, 6])),
-            flat(LogicalType::BigInt, ColumnValues::I64(vec![-7, 8])),
-            flat(LogicalType::Float, ColumnValues::F32(vec![-1.5, 2.25])),
-            flat(LogicalType::Double, ColumnValues::F64(vec![-2.5, 3.125])),
-            flat(
-                LogicalType::Float16,
-                ColumnValues::Half(vec![0x3e00, 0x4000]),
-            ),
-            flat(
-                LogicalType::BFloat16,
-                ColumnValues::Half(vec![0x4020, 0x4040]),
-            ),
-            flat(LogicalType::Date, ColumnValues::Ints(vec![1, 2])),
-            flat(LogicalType::Time, ColumnValues::Ints(vec![3, 4])),
-            flat(
-                LogicalType::DateTime,
-                ColumnValues::DateTimes(vec![(1, 2), (3, 4)]),
-            ),
-            flat(
-                LogicalType::Timestamp,
-                ColumnValues::DateTimes(vec![(5, 6), (7, 8)]),
-            ),
-            flat(
-                LogicalType::Varchar,
-                ColumnValues::varchars(&[Some("aa"), Some("a string longer than thirteen")]),
-            ),
-            flat(
-                LogicalType::Json,
-                ColumnValues::jsons(&[Some(&hex("0500000000")[..]), None]),
-            ),
-            BlockColumn::embedding(
-                embedding_type(LogicalType::Embedding, EmbeddingDataType::Float, 2),
-                1,
-                hex("0000803f00000040"),
-            ),
-            BlockColumn::new(
-                embedding_type(LogicalType::Tensor, EmbeddingDataType::Float, 2),
-                ColumnValues::tensors(&[Some((1, hex("0000803f00000040")))]),
-            ),
-            BlockColumn::new(
-                DataType {
-                    logical_type: LogicalType::Sparse,
-                    type_info: TypeInfo::Sparse {
-                        data_type: EmbeddingDataType::Float,
-                        index_type: EmbeddingDataType::Int32,
-                        dimension: 8,
-                        store_type: SparseStoreType::Sort,
-                    },
-                },
-                ColumnValues::sparses(&[Some((1, hex("01000000"), hex("0000003f")))]),
-            ),
-        ];
-        let bytes = encode_block(&cols);
-        let (decoded, used) = decode_block(&bytes).unwrap();
-        assert_eq!(used, bytes.len());
-        assert_eq!(decoded, cols);
-    }
-
-    #[test]
-    fn the_null_bitmap_roundtrips() {
-        let mut column = flat(LogicalType::Integer, ColumnValues::Ints(vec![7, 8, 9]));
-        column.nulls = vec![1];
-        let bytes = encode_block(&[column.clone()]);
-        let (decoded, _) = decode_block(&bytes).unwrap();
-        assert_eq!(decoded[0].nulls, vec![1]);
-        assert_eq!(decoded[0].values, column.values);
-    }
-
-    #[test]
-    fn port_block_roundtrips_through_the_reference_codec() {
-        let mut block = DataBlock::new(
-            vec![
-                Column::new(PortLogicalType::Integer).unwrap(),
-                Column::new(PortLogicalType::Varchar).unwrap(),
-            ],
-            2,
-        );
-        block.append_value(0, BlockValue::Int32(7)).unwrap();
-        block.append_value(1, BlockValue::Str("aa".into())).unwrap();
-        block.append_value(0, BlockValue::Int32(8)).unwrap();
-        block.append_value(1, BlockValue::Str("bb".into())).unwrap();
-        block.finalize();
-        let cols = from_data_block(&block).unwrap();
-        let bytes = encode_block(&cols);
-        let (decoded, _) = decode_block(&bytes).unwrap();
-        let back = to_data_block(&decoded).unwrap();
-        assert_eq!(back.row_count(), 2);
-        assert_eq!(back.get_value(0, 0), Some(BlockValue::Int32(7)));
-        assert_eq!(back.get_value(1, 1), Some(BlockValue::Str("bb".into())));
-    }
-
-    #[cfg(test)]
-    mod f16_decode_tests {
-        use super::f16_to_f32;
-
-        /// The WAL decoder must agree with the column decoder on subnormals.
-        ///
-        /// `0x0001` is 2^-24; the old form shifted the mantissa into the f32
-        /// exponent field and returned 0.
-        #[test]
-        fn wal_f16_subnormals_widen_correctly() {
-            assert_eq!(f16_to_f32(0x0000), 0.0);
-            assert!((f16_to_f32(0x0001) - 5.9604645e-8).abs() < 1e-15);
-            assert_eq!(f16_to_f32(0x3c00), 1.0);
-        }
-    }
-}
+#[path = "block_tests_ut.rs"]
+mod tests;

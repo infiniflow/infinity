@@ -22,11 +22,7 @@ use server::{
 };
 
 fn main() {
-    let columns = vec!["id".to_string(), "name".to_string()];
-    let rows = vec![
-        vec!["1".to_string(), "a".to_string()],
-        vec!["2".to_string(), "NULL".to_string()],
-    ];
+    let (columns, rows) = server::select_wire_fixture();
     let resp = SelectResponseWire {
         error_code: 0,
         error_msg: "OK".into(),

@@ -1,9 +1,10 @@
-import argparse
 import os
 import random
 
 import numpy as np
+from generate_util.cli import prepare_dirs_and_skip, run_generate
 from generate_util.format_data import format_float1
+from generate_util.slt import write_ok
 
 
 def generate1(generate_if_exists: bool, copy_dir: str):
@@ -17,24 +18,15 @@ def generate1(generate_if_exists: bool, copy_dir: str):
     slt_path = slt_dir + "/test_fvecs.slt"
     copy_path = copy_dir + "/test.fvecs"
 
-    os.makedirs(fvecs_dir, exist_ok=True)
-    os.makedirs(slt_dir, exist_ok=True)
-    if (
-        os.path.exists(fvecs_path)
-        and os.path.exists(slt_path)
-        and not generate_if_exists
+    if prepare_dirs_and_skip(
+        fvecs_dir, slt_dir, fvecs_path, slt_path, generate_if_exists
     ):
-        print(
-            f"File {slt_path} and {fvecs_path} already existed exists. Skip Generating."
-        )
         return
     with open(fvecs_path, "wb") as fvecs_file, open(slt_path, "w") as slt_file:
-        slt_file.write("statement ok\n")
-        slt_file.write(f"DROP TABLE IF EXISTS {table_name};\n")
-        slt_file.write("\n")
-        slt_file.write("statement ok\n")
-        slt_file.write(f"CREATE TABLE {table_name} ( c1 embedding(float, {dim}));\n")
-        slt_file.write("\n")
+        write_ok(slt_file, f"DROP TABLE IF EXISTS {table_name};\n")
+        write_ok(
+            slt_file, f"CREATE TABLE {table_name} ( c1 embedding(float, {dim}));\n"
+        )
         slt_file.write("query I\n")
         slt_file.write(
             f"COPY {table_name} FROM '{copy_path}' WITH ( DELIMITER ',', FORMAT fvecs);\n"
@@ -74,21 +66,4 @@ def generate(generate_if_exists: bool, copy_dir: str):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate fvecs data for test")
-
-    parser.add_argument(
-        "-g",
-        "--generate",
-        type=bool,
-        default=False,
-        dest="generate_if_exists",
-    )
-    parser.add_argument(
-        "-c",
-        "--copy",
-        type=str,
-        default="/var/infinity/test_data",
-        dest="copy_dir",
-    )
-    args = parser.parse_args()
-    generate(args.generate_if_exists, args.copy_dir)
+    run_generate(generate)

@@ -20,11 +20,7 @@ use std::io::Write;
 use server::{rows_to_column_fields, write_column_fields};
 
 fn main() {
-    let cols = vec!["id".to_string(), "name".to_string()];
-    let rows = vec![
-        vec!["1".to_string(), "a".to_string()],
-        vec!["2".to_string(), "NULL".to_string()],
-    ];
+    let (cols, rows) = server::select_wire_fixture();
     let fields = rows_to_column_fields(&cols, &rows);
     let mut w = std::io::stdout().lock();
     write_column_fields(&mut w, &fields).expect("write");

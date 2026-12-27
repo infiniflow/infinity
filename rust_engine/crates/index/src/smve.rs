@@ -50,7 +50,7 @@ pub fn generate_projection_matrix(dim: usize, width: usize) -> Vec<f32> {
         for i in 0..dim {
             let val = normal.gaussian();
             mat[j * dim + i] = val;
-            sum_sq += val * val;
+            sum_sq = val.mul_add(val, sum_sq);
         }
         let norm = sum_sq.sqrt();
         if norm > 1e-12 {
@@ -75,16 +75,39 @@ pub fn smve_transform(
     topk: usize,
     is_query: bool,
 ) -> Result<SmveResult> {
-    if dim == 0 || width == 0 {
-        return Err(Error::Invalid("SMVETransform: empty dimension".into()));
-    }
-    if tensor.len() < n_tokens * dim || projection_matrix.len() < width * dim {
-        return Err(Error::Invalid("SMVETransform: buffer too short".into()));
-    }
+    validate_smve_inputs(dim, width, tensor.len(), n_tokens, projection_matrix.len())?;
     let keep = topk.min(width);
     if keep == 0 || n_tokens == 0 {
         return Ok(SmveResult::default());
     }
+    let bests = smve_token_topk(tensor, n_tokens, dim, projection_matrix, width, keep);
+    Ok(pool_smve_topk(&bests, width, is_query))
+}
+
+fn validate_smve_inputs(
+    dim: usize,
+    width: usize,
+    tensor_len: usize,
+    n_tokens: usize,
+    projection_len: usize,
+) -> Result<()> {
+    if dim == 0 || width == 0 {
+        return Err(Error::Invalid("SMVETransform: empty dimension".into()));
+    }
+    if tensor_len < n_tokens * dim || projection_len < width * dim {
+        return Err(Error::Invalid("SMVETransform: buffer too short".into()));
+    }
+    Ok(())
+}
+
+fn smve_token_topk(
+    tensor: &[f32],
+    n_tokens: usize,
+    dim: usize,
+    projection_matrix: &[f32],
+    width: usize,
+    keep: usize,
+) -> Vec<Vec<(f32, u32)>> {
     // Column-major projection with an online per-token top-k: each column is
     // read from memory once and dotted with every token, and only the `keep`
     // winners per token are retained. This avoids materializing the whole
@@ -117,9 +140,13 @@ pub fn smve_transform(
             }
         }
     }
+    bests
+}
+
+fn pool_smve_topk(bests: &[Vec<(f32, u32)>], width: usize, is_query: bool) -> SmveResult {
     let mut sums = vec![0f32; width];
     let mut counts = vec![0usize; width];
-    for best in &bests {
+    for best in bests {
         for &(score, idx) in best {
             let idx = idx as usize;
             if is_query {
@@ -147,7 +174,7 @@ pub fn smve_transform(
             }
         }
     }
-    Ok(SmveResult { indices, values })
+    SmveResult { indices, values }
 }
 
 /// C++: `SMVEIndexInMem` (the in-memory build and search path).
@@ -238,10 +265,7 @@ impl SmveIndex {
     /// C++: `SMVEIndexInMem::BuildFromColumn` — the sparse code of each
     /// document is its average-pooled SMVE transform.
     pub fn build_from_column(&mut self, docs: &[(u32, Vec<Vec<f32>>)]) -> Result<usize> {
-        let refs: Vec<(u32, &[Vec<f32>])> = docs
-            .iter()
-            .map(|(row, tokens)| (*row, tokens.as_slice()))
-            .collect();
+        let refs = crate::emvb::borrowed_docs(docs);
         self.build_from_column_refs(&refs)
     }
 
@@ -319,22 +343,7 @@ impl SmveIndex {
 
     /// One row of `BuildFromColumn` (also the incremental insert path).
     pub fn add_document(&mut self, row_id: u32, tokens: &[Vec<f32>]) -> Result<()> {
-        let flat: Vec<f32> = tokens.iter().flatten().copied().collect();
-        let smve = smve_transform(
-            &flat,
-            tokens.len(),
-            self.embedding_dim as usize,
-            &self.projection_matrix,
-            self.width as usize,
-            self.topk as usize,
-            false,
-        )?;
-        let entries: Vec<(u32, f32)> = smve
-            .indices
-            .into_iter()
-            .zip(smve.values)
-            .filter(|(_, v)| *v != 0.0)
-            .collect();
+        let entries = self.encode_tokens(tokens)?;
         self.bmp.add_doc(&entries);
         self.docs.push((row_id, entries));
         self.labels.push(row_id);
@@ -526,122 +535,5 @@ impl SmveIndex {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn docs(n: usize) -> Vec<(u32, Vec<Vec<f32>>)> {
-        let mut state = 7u64;
-        (0..n)
-            .map(|i| {
-                let tokens = (0..4)
-                    .map(|_| {
-                        (0..8)
-                            .map(|_| {
-                                state ^= state << 13;
-                                state ^= state >> 7;
-                                state ^= state << 17;
-                                ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (i as u32, tokens)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn projection_columns_are_unit_vectors() {
-        let mat = generate_projection_matrix(8, 4);
-        assert_eq!(mat.len(), 32);
-        for j in 0..4 {
-            let norm: f32 = mat[j * 8..(j + 1) * 8].iter().map(|v| v * v).sum();
-            assert!((norm - 1.0).abs() < 1e-5, "{norm}");
-        }
-        // Deterministic: the same matrix is regenerated for queries.
-        assert_eq!(mat, generate_projection_matrix(8, 4));
-    }
-
-    #[test]
-    fn query_codes_are_sum_pooled_and_docs_averaged() {
-        let projection = generate_projection_matrix(4, 8);
-        let tokens = [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]];
-        let flat: Vec<f32> = tokens.iter().flatten().copied().collect();
-        let q = smve_transform(&flat, 2, 4, &projection, 8, 4, true).unwrap();
-        let d = smve_transform(&flat, 2, 4, &projection, 8, 4, false).unwrap();
-        assert!(q.indices.len() <= 8 && !q.indices.is_empty());
-        // Averaging divides each per-token non-zero by its count.
-        for (idx, value) in d.indices.iter().zip(&d.values) {
-            if let Some(pos) = q.indices.iter().position(|x| x == idx) {
-                assert!(value.abs() <= q.values[pos].abs() + 1e-5);
-            }
-        }
-    }
-
-    #[test]
-    fn search_returns_the_closest_document_and_honours_the_filter() {
-        let data = docs(40);
-        let mut index = SmveIndex::new(64, 8, 8);
-        index.build_from_column(&data).unwrap();
-        assert_eq!(index.row_count(), 40);
-        let query = data[7].1.clone();
-        let (scores, ids) = index.search(&query, 3, 4, None);
-        assert_eq!(ids.len(), 3);
-        assert_eq!(ids[0], 7);
-        assert!(scores[0] >= scores[1]);
-        let mut allowed = vec![false; 40];
-        allowed[5] = true;
-        let (_, ids) = index.search(&query, 3, 4, Some(&allowed));
-        assert_eq!(ids, vec![5]);
-        assert!(index.size_in_bytes() > 0);
-        assert!(index.heap_bytes() > 0);
-    }
-
-    #[test]
-    fn incremental_adds_after_build_are_searchable_and_keep_candidates() {
-        let mut data = docs(40);
-        let mut index = SmveIndex::new(64, 8, 8);
-        index.build_from_column(&data).unwrap();
-        let query = data[7].1.clone();
-        let (_, ids) = index.search(&query, 2, 5, None);
-        assert_eq!(ids.len(), 2);
-        // Candidate retrieval returns the over-fetched set, sorted.
-        let (cand_scores, cand_ids) = index.search_candidates(&query, 10, None);
-        assert!(cand_ids.len() >= 2 && cand_ids.len() <= 10);
-        assert!(cand_scores.windows(2).all(|w| w[0] >= w[1]));
-        assert!(cand_ids.contains(&7));
-
-        // Append a document after the build (the incremental insert path):
-        // no per-row rebuild, and the new row must be visible immediately.
-        let mut new_doc = data[7].1.clone();
-        new_doc[0][0] = 5.0;
-        data.push((40, new_doc.clone()));
-        index.add_document(40, &new_doc).unwrap();
-        assert_eq!(index.row_count(), 41);
-        let (_, ids) = index.search(&data[40].1, 1, 5, None);
-        assert_eq!(ids.first().copied(), Some(40));
-    }
-
-    /// The projection matrix is written into the chunk, so it has to be the
-    /// reference's sequence: `std::mt19937(42)` through
-    /// `std::normal_distribution<float>` (polar method, second value cached),
-    /// with the same `float` arithmetic. Expected values taken from the
-    /// reference's own `chunk_0.idx` for a `TENSOR(FLOAT,4)` column.
-    #[test]
-    fn the_projection_matrix_matches_the_reference_sequence() {
-        let matrix = generate_projection_matrix(4, 2048);
-        let expected = [
-            0.701_173_96_f32,
-            -0.296_649_04,
-            0.499_022_36,
-            0.413_921_65,
-            0.618_849_8,
-            0.630_404_7,
-            -0.072_897_69,
-            -0.462_926_4,
-        ];
-        for (i, want) in expected.iter().enumerate() {
-            assert_eq!(matrix[i], *want, "element {i}");
-        }
-    }
-}
+#[path = "smve_tests_ut.rs"]
+mod tests;
