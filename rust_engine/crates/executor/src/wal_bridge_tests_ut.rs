@@ -200,13 +200,19 @@ fn round_trips_the_hnsw_options_through_a_wal_replay() {
         }
         other => panic!("expected Hnsw, got {other:?}"),
     }
-    let opts: std::collections::HashMap<String, String> = index_options(&def).into_iter().collect();
-    assert_eq!(opts.get("ENCODE").map(String::as_str), Some("lvq"));
-    assert_eq!(opts.get("BUILD_TYPE").map(String::as_str), Some("lsg"));
-    assert_eq!(opts.get("METRIC").map(String::as_str), Some("l2"));
+    let value = wal_index_def_value(&def);
+    let text = |key: &str| {
+        value.extra.iter().find_map(|(k, v)| match (k.as_str(), v) {
+            (k, Json::Str(s)) if k == key => Some(s.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(text("encode_type").as_deref(), Some("lvq"));
+    assert_eq!(text("build_type").as_deref(), Some("lsg"));
+    assert_eq!(text("metric_type").as_deref(), Some("l2"));
     // The spelling the reference re-reads is `sample_raito`.
     assert_eq!(
-        opts.get("LSG_CONFIG").map(String::as_str),
+        text("lsg_config").as_deref(),
         Some("sample_raito = 0.25, ls_k = 7, alpha = 0.5")
     );
 
@@ -222,9 +228,52 @@ fn round_trips_the_hnsw_options_through_a_wal_replay() {
             ..
         }
     ));
-    let opts: std::collections::HashMap<String, String> = index_options(&def).into_iter().collect();
-    assert_eq!(opts.get("ENCODE").map(String::as_str), Some("plain"));
-    assert!(!opts.contains_key("LSG_CONFIG"));
+    let value = wal_index_def_value(&def);
+    let text = |key: &str| {
+        value.extra.iter().find_map(|(k, v)| match (k.as_str(), v) {
+            (k, Json::Str(s)) if k == key => Some(s.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(text("encode_type").as_deref(), Some("plain"));
+    assert!(value.extra.iter().all(|(k, _)| k != "lsg_config"));
+}
+
+/// Replaying `a -> b`, `DROP b`, `CREATE a` must use each frame's recorded ids
+/// and create ts: an old rename marker must not hide the recreated table and an
+/// old `CREATE INDEX` must not attach its index to it.
+#[tokio::test]
+async fn replay_rename_and_drop_do_not_hide_a_recreated_table() {
+    use crate::engine::{Engine, EngineOptions};
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = Engine::open_async(dir.path(), EngineOptions::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE a (id INT, name VARCHAR);",
+            "CREATE INDEX idx_a ON a (id) USING SECONDARY;",
+            "ALTER TABLE a RENAME TO b;",
+            "DROP TABLE b;",
+            "CREATE TABLE a (id INT);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+    }
+    let engine = Engine::open_async(dir.path(), EngineOptions::default())
+        .await
+        .unwrap();
+    let meta = engine
+        .catalog()
+        .get_table_by_name("default_db.a")
+        .unwrap()
+        .expect("recreated table survives replay");
+    assert_eq!(meta.columns, vec!["id"]);
+    assert!(engine
+        .catalog()
+        .index_by_name("default_db.a", "idx_a")
+        .unwrap()
+        .is_none());
 }
 
 /// A drop replayed again (a crash after the replay, before the checkpoint

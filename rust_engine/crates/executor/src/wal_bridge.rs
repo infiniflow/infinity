@@ -328,9 +328,12 @@ fn parse_wal_secondary_def(
 ) -> Option<storage::wal::index_def::IndexDef> {
     Some(storage::wal::index_def::IndexDef::Secondary {
         base,
-        cardinality: as_i64(extract(doc, ".cardinality").or(None))
-            .map(|v| v as u8)
-            .unwrap_or(0),
+        cardinality: match extract(doc, ".cardinality") {
+            Some(Json::Str(s)) if s.eq_ignore_ascii_case("low") => 1,
+            _ => as_i64(extract(doc, ".cardinality").or(None))
+                .map(|v| v as u8)
+                .unwrap_or(0),
+        },
         is_json: matches!(extract(doc, ".is_json_index"), Some(Json::Bool(true))),
     })
 }
@@ -920,8 +923,96 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
     };
     Catalog::restamp(&mut batch, commit_ts);
     catalog.store().atomic_batch(&batch)?;
+    catalog.invalidate_tables();
     replay_publish_create_index(engine, catalog, cmd, commit_ts).await?;
     Ok(())
+}
+
+/// The value under `key`, trimmed, for replay's idempotency checks.
+fn replay_existing(catalog: &Catalog, key: &str) -> CommonResult<Option<String>> {
+    Ok(catalog
+        .store()
+        .get(key.as_bytes())?
+        .map(|v| String::from_utf8_lossy(&v).trim().to_string()))
+}
+
+/// Stages a `drop|…` marker unless the same one is already written.
+///
+/// The reference's `ReplayDrop*` arms look up the marker by its exact key
+/// (built from the recorded ids, never from the current name - a name may have
+/// been reused by a later table) and skip when it carries the same commit ts.
+fn replay_drop_marker(
+    catalog: &Catalog,
+    key: &str,
+    commit_ts: u64,
+    what: &str,
+    name: &str,
+) -> CommonResult<ReplayBatch> {
+    if let Some(existing) = replay_existing(catalog, key)? {
+        let seen: u64 = existing.parse().unwrap_or(0);
+        if seen == commit_ts {
+            return Ok(Vec::new());
+        }
+        return Err(common::Error::Catalog(format!(
+            "replay: {what} '{name}' already dropped at commit ts {seen}, expected {commit_ts}"
+        )));
+    }
+    Ok(vec![(
+        key.as_bytes().to_vec(),
+        Some(catalog::DDL_TS_SENTINEL.to_string().into_bytes()),
+    )])
+}
+
+fn replay_create_database(
+    catalog: &Catalog,
+    db_name: &str,
+    db_id: &str,
+    commit_ts: u64,
+) -> CommonResult<ReplayBatch> {
+    let record = storage::catalog_format::catalog_db_key(db_name, commit_ts);
+    if let Some(existing) = replay_existing(catalog, &record)? {
+        if existing == db_id {
+            return Ok(Vec::new());
+        }
+        return Err(common::Error::Catalog(format!(
+            "replay: database '{db_name}' exists with id {existing}, expected {db_id}"
+        )));
+    }
+    let id: u64 = db_id
+        .parse()
+        .map_err(|_| common::Error::Invalid(format!("replay: bad database id '{db_id}'")))?;
+    let counter = storage::catalog_format::NEXT_DATABASE_ID;
+    let current = replay_existing(catalog, counter)?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut batch = vec![
+        (
+            storage::catalog_format::catalog_db_key(db_name, catalog::DDL_TS_SENTINEL).into_bytes(),
+            Some(db_id.as_bytes().to_vec()),
+        ),
+        (
+            storage::catalog_format::catalog_db_tag_key(db_id, "next_table_id").into_bytes(),
+            Some(b"0".to_vec()),
+        ),
+    ];
+    if id > current {
+        batch.push((
+            counter.as_bytes().to_vec(),
+            Some(id.to_string().into_bytes()),
+        ));
+    }
+    Ok(batch)
+}
+
+fn replay_drop_database(
+    catalog: &Catalog,
+    db_name: &str,
+    db_id: &str,
+    create_ts: u64,
+    commit_ts: u64,
+) -> CommonResult<ReplayBatch> {
+    let key = catalog::layout::dropped_db_key(db_name, create_ts, db_id);
+    replay_drop_marker(catalog, &key, commit_ts, "database", db_name)
 }
 
 type ReplayBatch = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -933,12 +1024,50 @@ async fn replay_command_batch(
     commit_ts: u64,
 ) -> CommonResult<Option<ReplayBatch>> {
     let batch = match cmd {
+        WalCmd::CreateDatabase { db_name, db_id, .. } => {
+            replay_create_database(catalog, db_name, db_id, commit_ts)?
+        }
+        WalCmd::DropDatabase {
+            db_name,
+            db_id,
+            create_ts,
+        } => replay_drop_database(catalog, db_name, db_id, *create_ts, commit_ts)?,
         WalCmd::CreateTable {
             db_name,
             db_id,
             table_id,
             table_def,
-        } => replay_create_table(catalog, db_name, db_id, table_id, table_def)?,
+        } => replay_create_table(catalog, db_name, db_id, table_id, table_def, commit_ts)?,
+        WalCmd::DropTable {
+            db_id,
+            table_name,
+            table_id,
+            create_ts,
+            ..
+        } => replay_drop_table(catalog, db_id, table_name, table_id, *create_ts, commit_ts)?,
+        WalCmd::RenameTable {
+            db_id,
+            table_name,
+            table_id,
+            new_table_name,
+            old_table_key,
+            ..
+        } => replay_rename_table(
+            catalog,
+            db_id,
+            table_name,
+            table_id,
+            new_table_name,
+            old_table_key,
+            commit_ts,
+        )?,
+        WalCmd::CreateIndex {
+            db_id,
+            table_id,
+            index_id,
+            index_base,
+            ..
+        } => replay_create_index(catalog, db_id, table_id, index_id, index_base, commit_ts)?,
         WalCmd::DumpIndex {
             db_name,
             db_id,
@@ -1012,6 +1141,7 @@ fn replay_create_table(
     db_id: &str,
     table_id: &str,
     table_def: &storage::wal::ddl_def::TableDef,
+    commit_ts: u64,
 ) -> CommonResult<ReplayBatch> {
     let Ok(id) = table_id.parse::<u64>() else {
         return Ok(Vec::new());
@@ -1019,13 +1149,27 @@ fn replay_create_table(
     let Some(meta) = table_meta(db_name, id, table_def) else {
         return Ok(Vec::new());
     };
-    if catalog.get_table_by_name(&meta.name)?.is_some() {
-        return Ok(Vec::new());
+    // Check the record at this commit ts, as `NewTxn::ReplayCreateTable` does:
+    // a table of the same name created later must not hide the record this
+    // frame creates.
+    let key = storage::catalog_format::catalog_table_key(db_id, &table_def.table_name, commit_ts);
+    if let Some(existing) = replay_existing(catalog, &key)? {
+        if existing == table_id {
+            return Ok(Vec::new());
+        }
+        return Err(common::Error::Catalog(format!(
+            "replay: table '{}' exists with id {existing}, expected {table_id}",
+            table_def.table_name
+        )));
     }
     let db = db_id
         .parse::<u64>()
         .map_err(|_| common::Error::Invalid(format!("replay: bad database id '{db_id}'")))?;
-    catalog::layout::stage_new_table(db, &meta, id + 1)
+    let tag_key = storage::catalog_format::catalog_db_tag_key(db_id, "next_table_id");
+    let current = replay_existing(catalog, &tag_key)?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    catalog::layout::stage_new_table(db, &meta, current.max(id + 1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1270,8 +1414,6 @@ fn index_def_base(def: &storage::wal::index_def::IndexDef) -> &storage::wal::ind
 
 fn replay_catalog_cmd(engine: &Engine, catalog: &Catalog, cmd: &WalCmd) -> CommonResult<()> {
     match cmd {
-        WalCmd::CreateDatabase { db_name, .. } => catalog.create_database(db_name, true),
-        WalCmd::DropDatabase { db_name, .. } => replay_drop_database(catalog, db_name),
         // A DDL that is already in the store must not fail the open.
         // The frame's floor is the *completed-commit* clock, while the
         // checkpoint flushes the store at the end, so a commit that
@@ -1280,17 +1422,13 @@ fn replay_catalog_cmd(engine: &Engine, catalog: &Catalog, cmd: &WalCmd) -> Commo
         // the recorded KV batch and is idempotent for that reason;
         // these arms recompute the layout, so they have to tolerate
         // the change they are about to make already being there.
-        WalCmd::DropTable {
+        WalCmd::DropIndex {
             db_name,
+            db_id,
             table_name,
+            index_name,
             ..
-        } => replay_drop_table(catalog, db_name, table_name),
-        WalCmd::RenameTable {
-            db_name,
-            table_name,
-            new_table_name,
-            ..
-        } => replay_rename_table(catalog, db_name, table_name, new_table_name),
+        } => replay_drop_index(catalog, db_name, db_id, table_name, index_name),
         WalCmd::DropColumns {
             db_name,
             table_name,
@@ -1305,19 +1443,6 @@ fn replay_catalog_cmd(engine: &Engine, catalog: &Catalog, cmd: &WalCmd) -> Commo
             column_names,
             column_ids,
         ),
-        WalCmd::DropIndex {
-            db_name,
-            db_id,
-            table_name,
-            index_name,
-            ..
-        } => replay_drop_index(catalog, db_name, db_id, table_name, index_name),
-        WalCmd::CreateIndex {
-            db_name,
-            table_name,
-            index_base,
-            ..
-        } => replay_create_index(catalog, db_name, table_name, index_base),
         WalCmd::Append { .. } | WalCmd::Delete { .. } => Ok(()),
         // `ALTER INDEX … WITH (…)` rewrites the index record's own
         // options. The reference applies the parameters to the
@@ -1339,34 +1464,51 @@ fn replay_catalog_cmd(engine: &Engine, catalog: &Catalog, cmd: &WalCmd) -> Commo
     }
 }
 
-fn replay_drop_database(catalog: &Catalog, db_name: &str) -> CommonResult<()> {
-    catalog.drop_database(db_name, true).map(|_| ())
-}
-
-fn replay_drop_table(catalog: &Catalog, db_name: &str, table_name: &str) -> CommonResult<()> {
-    let full = qualified(db_name, table_name);
-    if catalog.get_table_by_name(&full)?.is_some() {
-        let _ = catalog.drop_table(&full)?;
-    }
-    Ok(())
+fn replay_drop_table(
+    catalog: &Catalog,
+    db_id: &str,
+    table_name: &str,
+    table_id: &str,
+    create_ts: u64,
+    commit_ts: u64,
+) -> CommonResult<ReplayBatch> {
+    let key = catalog::layout::dropped_table_key(db_id, table_name, create_ts, table_id);
+    replay_drop_marker(catalog, &key, commit_ts, "table", table_name)
 }
 
 fn replay_rename_table(
     catalog: &Catalog,
-    db_name: &str,
+    db_id: &str,
     table_name: &str,
+    table_id: &str,
     new_table_name: &str,
-) -> CommonResult<()> {
-    let (from, to) = (
-        qualified(db_name, table_name),
-        qualified(db_name, new_table_name),
-    );
-    // Renamed already: the source is gone and the target
-    // holds the table.
-    if catalog.get_table_by_name(&from)?.is_some() && catalog.get_table_by_name(&to)?.is_none() {
-        catalog.rename_table(&from, &to)?;
+    old_table_key: &str,
+    commit_ts: u64,
+) -> CommonResult<ReplayBatch> {
+    // `NewTxn::ReplayRenameTable`: the marker is keyed by the old record's
+    // create ts (read from its key) and id; the new name's record is stamped
+    // with this frame's commit ts. Neither step resolves the old name, which a
+    // later table may have taken again.
+    let create_ts = storage::catalog_format::get_timestamp_from_key(old_table_key);
+    let marker = catalog::layout::renamed_table_key(db_id, table_name, create_ts, table_id);
+    if let Some(existing) = replay_existing(catalog, &marker)? {
+        let seen: u64 = existing.parse().unwrap_or(0);
+        if seen == commit_ts {
+            return Ok(Vec::new());
+        }
+        return Err(common::Error::Catalog(format!(
+            "replay: table '{table_name}' already renamed at commit ts {seen}, expected {commit_ts}"
+        )));
     }
-    Ok(())
+    let new_key =
+        storage::catalog_format::catalog_table_key(db_id, new_table_name, catalog::DDL_TS_SENTINEL);
+    Ok(vec![
+        (
+            marker.into_bytes(),
+            Some(catalog::DDL_TS_SENTINEL.to_string().into_bytes()),
+        ),
+        (new_key.into_bytes(), Some(table_id.as_bytes().to_vec())),
+    ])
 }
 
 fn replay_drop_columns(
@@ -1410,28 +1552,11 @@ fn replay_drop_index(
     table_name: &str,
     index_name: &str,
 ) -> CommonResult<()> {
-    // The same call the statement makes: a marker, not a
-    // delete. Dropping the record outright left the
-    // index directory with nothing for Cleanup to find it
-    // by after a crash (the marker had not reached an
-    // SST), so the files stayed for ever. Only the
-    // entry's table: another table's index of the same
-    // name was not part of the statement.
-    //
-    // The database comes from the entry's id, as in
-    // `NewTxn::ReplayDropIndex`: older builds wrote
-    // `default_db` as every table's database name. The
-    // table comes from its name, as the other arms do: a
-    // replayed restore re-creates a table under a new id.
-    //
-    // Upgrade caveat: earlier builds dropped by name across
-    // every table but logged only one record of that name
-    // (sometimes a stale one), while this replay drops only
-    // on the table the entry names. An unreplayed
-    // `DROP INDEX` WAL entry written by an earlier build can
-    // therefore bring back an index that build had dropped;
-    // open the directory once (replay and checkpoint) with
-    // the earlier build before upgrading to avoid it.
+    // The same call the statement makes: a marker, not a delete. The database
+    // comes from the entry's id, as in `NewTxn::ReplayDropIndex`: older builds
+    // wrote `default_db` as every table's database name. The table is resolved
+    // by name: a replayed restore re-creates a table under a new id, and a
+    // replayed drop has to reach that restored index.
     let db = match db_id.parse::<u64>() {
         Ok(id) => catalog.database_name_of_id(id)?,
         Err(_) => None,
@@ -1443,23 +1568,237 @@ fn replay_drop_index(
 
 fn replay_create_index(
     catalog: &Catalog,
-    db_name: &str,
-    table_name: &str,
+    db_id: &str,
+    table_id: &str,
+    index_id: &str,
     index_base: &storage::wal::index_def::IndexDef,
-) -> CommonResult<()> {
-    let full = qualified(db_name, table_name);
+    commit_ts: u64,
+) -> CommonResult<ReplayBatch> {
     let base = index_def_base(index_base);
-    if catalog.index_by_name(&full, &base.index_name)?.is_none() {
-        let column = base.column_names.first().cloned().unwrap_or_default();
-        catalog.create_index_typed(
-            &base.index_name,
-            &full,
-            &column,
-            index_type_text(base.index_type),
-            &index_options(index_base),
-        )?;
+    let name = &base.index_name;
+    let record = storage::catalog_format::catalog_index_key(db_id, table_id, name, commit_ts);
+    if let Some(existing) = replay_existing(catalog, &record)? {
+        if existing == index_id {
+            return Ok(Vec::new());
+        }
+        return Err(common::Error::Catalog(format!(
+            "replay: index '{name}' exists with id {existing}, expected {index_id}"
+        )));
     }
-    Ok(())
+    let id: u64 = index_id
+        .parse()
+        .map_err(|_| common::Error::Invalid(format!("replay: bad index id '{index_id}'")))?;
+    let def = wal_index_def_value(index_base);
+    let tag =
+        storage::catalog_format::catalog_index_tag_key(db_id, table_id, index_id, "index_base");
+    let mut batch = vec![
+        (
+            storage::catalog_format::catalog_index_key(
+                db_id,
+                table_id,
+                name,
+                catalog::DDL_TS_SENTINEL,
+            )
+            .into_bytes(),
+            Some(index_id.as_bytes().to_vec()),
+        ),
+        (
+            tag.into_bytes(),
+            Some(catalog::value_format::index_def_bytes(&def)),
+        ),
+    ];
+    let next_tag = storage::catalog_format::catalog_table_tag_key(db_id, table_id, "next_index_id");
+    let current = replay_existing(catalog, &next_tag)?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if id > current {
+        batch.push((next_tag.into_bytes(), Some(id.to_string().into_bytes())));
+    }
+    Ok(batch)
+}
+
+/// Rebuilds the catalog's `IndexBase`-family JSON value from a WAL `IndexDef`.
+///
+/// The reference stores the same record the WAL command describes; replay
+/// writes it back without resolving a table by name, so a reused name cannot
+/// attach the old index to the new table.
+fn wal_index_def_value(
+    def: &storage::wal::index_def::IndexDef,
+) -> catalog::value_format::IndexDefValue {
+    use catalog::value_format::index_type as vtype;
+    use catalog::value_format::{IndexBaseValue, IndexDefValue};
+    use storage::wal::index_def::{HnswBuildType, HnswEncodeType, IndexDef, IndexType, MetricType};
+    let base = index_def_base(def);
+    let kind = match base.index_type {
+        IndexType::Ivf => vtype::IVF,
+        IndexType::Hnsw => vtype::HNSW,
+        IndexType::Bmp => vtype::BMP,
+        IndexType::FullText => vtype::FULLTEXT,
+        IndexType::Secondary => vtype::SECONDARY,
+        IndexType::SecondaryFunctional => vtype::SECONDARY_FUNCTIONAL,
+        IndexType::Emvb => vtype::EMVB,
+        IndexType::Plaid => vtype::PLAID,
+        IndexType::Smve => vtype::SMVE,
+        IndexType::DiskAnn => vtype::DISKANN,
+        IndexType::Invalid => vtype::SECONDARY,
+    };
+    let mut out = IndexDefValue::new(IndexBaseValue {
+        index_type: kind.to_string(),
+        index_name: base.index_name.clone(),
+        index_comment: base.index_comment.clone(),
+        file_name: base.file_name.clone(),
+        column_names: base.column_names.clone(),
+    });
+    let mut extra = |key: &str, value: Json| out.extra.push((key.to_string(), value));
+    match def {
+        IndexDef::Secondary {
+            cardinality,
+            is_json,
+            ..
+        } => {
+            extra(
+                "cardinality",
+                Json::Str(if *cardinality == 1 { "low" } else { "high" }.to_string()),
+            );
+            extra("is_json_index", Json::Bool(*is_json));
+        }
+        IndexDef::FullText { analyzer, flag, .. } => {
+            extra("analyzer", Json::Str(analyzer.clone()));
+            extra("flag", Json::Int(i64::from(*flag)));
+        }
+        IndexDef::Bmp {
+            block_size,
+            compress_type,
+            ..
+        } => {
+            extra("block_size", Json::Int(*block_size as i64));
+            extra("compress_type", Json::Int(i64::from(*compress_type)));
+        }
+        IndexDef::Smve { width, topk, .. } => {
+            extra("width", Json::Int(i64::from(*width)));
+            extra("topk", Json::Int(i64::from(*topk)));
+        }
+        IndexDef::Plaid {
+            nbits,
+            n_centroids,
+            colbertsar_mode,
+            ..
+        } => {
+            extra("nbits", Json::Int(i64::from(*nbits)));
+            extra("n_centroids", Json::Int(i64::from(*n_centroids)));
+            extra("colbertsar_mode", Json::Bool(*colbertsar_mode));
+        }
+        IndexDef::Emvb {
+            residual_pq_subspace_num,
+            residual_pq_subspace_bits,
+            ..
+        } => {
+            extra(
+                "pq_subspace_num",
+                Json::Int(i64::from(*residual_pq_subspace_num)),
+            );
+            extra(
+                "pq_subspace_bits",
+                Json::Int(i64::from(*residual_pq_subspace_bits)),
+            );
+        }
+        IndexDef::Hnsw {
+            metric_type,
+            encode_type,
+            build_type,
+            m,
+            ef_construction,
+            block_size,
+            lsg,
+            ..
+        } => {
+            let metric = match metric_type {
+                MetricType::Cosine => "cosine",
+                MetricType::InnerProduct => "ip",
+                MetricType::L2 => "l2",
+                MetricType::Invalid => "Invalid",
+            };
+            let encode = match encode_type {
+                HnswEncodeType::Plain => "plain",
+                HnswEncodeType::Lvq => "lvq",
+                HnswEncodeType::Rabitq => "rabitq",
+                HnswEncodeType::Invalid => "invalid",
+            };
+            let build = match build_type {
+                HnswBuildType::Plain => "plain",
+                HnswBuildType::Lsg => "lsg",
+                HnswBuildType::Invalid => "invalid",
+            };
+            extra("build_type", Json::Str(build.to_string()));
+            extra("ef_construction", Json::Int(*ef_construction as i64));
+            extra("encode_type", Json::Str(encode.to_string()));
+            extra("M", Json::Int(*m as i64));
+            extra("block_size", Json::Int(*block_size as i64));
+            extra("metric_type", Json::Str(metric.to_string()));
+            if let Some(config) = lsg {
+                extra("lsg_config", Json::Str(config.to_string()));
+            }
+        }
+        IndexDef::Ivf {
+            metric_type,
+            centroids_num_ratio,
+            min_points_per_centroid,
+            max_points_per_centroid,
+            storage_type,
+            plain_storage_data_type,
+            scalar_quantization_bits,
+            product_quantization_subspace_num,
+            product_quantization_subspace_bits,
+            ..
+        } => {
+            let centroid = Json::Obj(vec![
+                (
+                    "centroids_num_ratio_".to_string(),
+                    Json::Float(f64::from(*centroids_num_ratio)),
+                ),
+                (
+                    "min_points_per_centroid_".to_string(),
+                    Json::Int(i64::from(*min_points_per_centroid)),
+                ),
+                (
+                    "max_points_per_centroid_".to_string(),
+                    Json::Int(i64::from(*max_points_per_centroid)),
+                ),
+            ]);
+            let storage = Json::Obj(vec![
+                (
+                    "plain_storage_data_type_".to_string(),
+                    Json::Int(i64::from(*plain_storage_data_type as i8)),
+                ),
+                (
+                    "product_quantization_subspace_bits_".to_string(),
+                    Json::Int(i64::from(*product_quantization_subspace_bits)),
+                ),
+                (
+                    "product_quantization_subspace_num_".to_string(),
+                    Json::Int(i64::from(*product_quantization_subspace_num)),
+                ),
+                (
+                    "scalar_quantization_bits_".to_string(),
+                    Json::Int(i64::from(*scalar_quantization_bits)),
+                ),
+                (
+                    "type_".to_string(),
+                    Json::Int(i64::from(*storage_type as i8)),
+                ),
+            ]);
+            let option = Json::Obj(vec![
+                (
+                    "metric_".to_string(),
+                    Json::Int(i64::from(*metric_type as i8)),
+                ),
+                ("centroid_option_".to_string(), centroid),
+                ("storage_option_".to_string(), storage),
+            ]);
+            extra("ivf_option", option);
+        }
+    }
+    out
 }
 
 async fn replay_publish_create_index(
@@ -1470,6 +1809,7 @@ async fn replay_publish_create_index(
 ) -> CommonResult<()> {
     let WalCmd::CreateIndex {
         db_name,
+        table_id,
         table_name,
         index_base,
         ..
@@ -1479,11 +1819,17 @@ async fn replay_publish_create_index(
     };
     let full = qualified(db_name, table_name);
     let name = index_def_base(index_base).index_name.clone();
-    if !engine
-        .block_segment_row_counts(&engine.table_key(&full))
-        .is_empty()
-    {
-        if let Ok(Some(meta)) = catalog.get_table_by_name(&full) {
+    let Ok(table_id) = table_id.parse::<u64>() else {
+        return Ok(());
+    };
+    // The name may since have been reused by another table; only publish on
+    // the table this frame's index actually belongs to.
+    if let Ok(Some(meta)) = catalog.get_table_by_name(&full) {
+        if meta.id == table_id
+            && !engine
+                .block_segment_row_counts(&engine.table_key(&full))
+                .is_empty()
+        {
             // Awaited like every other step of the replay: the publish's
             // suspension point is the PLAID chunk write, and the replay is
             // a future of its own now (`replay_commands`), so there is
@@ -1508,77 +1854,6 @@ pub(crate) fn index_type_text(t: storage::wal::index_def::IndexType) -> &'static
         IndexType::Smve => "SMVE",
         IndexType::DiskAnn => "DISKANN",
         IndexType::Secondary | IndexType::SecondaryFunctional | IndexType::Invalid => "SECONDARY",
-    }
-}
-
-/// The WITH options the create path passed, rebuilt from the typed definition.
-///
-/// The catalog record is derived from these (`layout::index_def_for`), so they
-/// only have to name the same values: the option lookup is case-insensitive and
-/// trims quotes.
-fn index_options(def: &storage::wal::index_def::IndexDef) -> Vec<(String, String)> {
-    use storage::wal::index_def::{HnswBuildType, HnswEncodeType, IndexDef, MetricType};
-    let pair = |k: &str, v: String| (k.to_string(), v);
-    match def {
-        IndexDef::Hnsw {
-            m,
-            ef_construction,
-            block_size,
-            metric_type,
-            encode_type,
-            build_type,
-            lsg,
-            ..
-        } => {
-            let mut options = vec![
-                pair("M", m.to_string()),
-                pair("EF_CONSTRUCTION", ef_construction.to_string()),
-                pair("BLOCK_SIZE", block_size.to_string()),
-                pair(
-                    "METRIC",
-                    match metric_type {
-                        MetricType::Cosine => "cosine",
-                        MetricType::InnerProduct => "ip",
-                        _ => "l2",
-                    }
-                    .to_string(),
-                ),
-                pair(
-                    "ENCODE",
-                    match encode_type {
-                        HnswEncodeType::Lvq => "lvq",
-                        HnswEncodeType::Rabitq => "rabitq",
-                        _ => "plain",
-                    }
-                    .to_string(),
-                ),
-                pair(
-                    "BUILD_TYPE",
-                    match build_type {
-                        HnswBuildType::Lsg => "lsg",
-                        _ => "plain",
-                    }
-                    .to_string(),
-                ),
-            ];
-            // The record's `lsg_config` text is what the catalogue keeps too, so
-            // replay stores the same spelling the statement would have.
-            if let Some(config) = lsg {
-                options.push(pair("LSG_CONFIG", config.to_string()));
-            }
-            options
-        }
-        IndexDef::FullText { analyzer, .. } => vec![pair("ANALYZER", analyzer.clone())],
-        IndexDef::Bmp { block_size, .. } => vec![pair("BLOCK_SIZE", block_size.to_string())],
-        IndexDef::Emvb {
-            residual_pq_subspace_num,
-            residual_pq_subspace_bits,
-            ..
-        } => vec![
-            pair("PQ_SUBSPACE_NUM", residual_pq_subspace_num.to_string()),
-            pair("PQ_SUBSPACE_BITS", residual_pq_subspace_bits.to_string()),
-        ],
-        _ => Vec::new(),
     }
 }
 
