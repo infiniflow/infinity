@@ -92,6 +92,7 @@ fn compiled_simd_feature(name: &'static str) -> bool {
     feature_enabled(name, features)
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn feature_enabled(name: &str, features: &[(&str, bool)]) -> bool {
     features
         .iter()
