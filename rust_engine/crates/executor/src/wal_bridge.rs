@@ -1068,6 +1068,19 @@ async fn replay_command_batch(
             index_base,
             ..
         } => replay_create_index(catalog, db_id, table_id, index_id, index_base, commit_ts)?,
+        WalCmd::DropIndex {
+            db_name,
+            db_id,
+            table_id,
+            table_name,
+            index_name,
+            index_id,
+            create_ts,
+            ..
+        } => replay_drop_index(
+            catalog, db_name, db_id, table_id, table_name, index_name, index_id, *create_ts,
+            commit_ts,
+        )?,
         WalCmd::DumpIndex {
             db_name,
             db_id,
@@ -1422,13 +1435,6 @@ fn replay_catalog_cmd(engine: &Engine, catalog: &Catalog, cmd: &WalCmd) -> Commo
         // the recorded KV batch and is idempotent for that reason;
         // these arms recompute the layout, so they have to tolerate
         // the change they are about to make already being there.
-        WalCmd::DropIndex {
-            db_name,
-            db_id,
-            table_name,
-            index_name,
-            ..
-        } => replay_drop_index(catalog, db_name, db_id, table_name, index_name),
         WalCmd::DropColumns {
             db_name,
             table_name,
@@ -1545,25 +1551,55 @@ fn replay_drop_columns(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_drop_index(
     catalog: &Catalog,
     db_name: &str,
     db_id: &str,
+    table_id: &str,
     table_name: &str,
     index_name: &str,
-) -> CommonResult<()> {
-    // The same call the statement makes: a marker, not a delete. The database
-    // comes from the entry's id, as in `NewTxn::ReplayDropIndex`: older builds
-    // wrote `default_db` as every table's database name. The table is resolved
-    // by name: a replayed restore re-creates a table under a new id, and a
-    // replayed drop has to reach that restored index.
+    index_id: &str,
+    create_ts: u64,
+    commit_ts: u64,
+) -> CommonResult<ReplayBatch> {
+    // `NewTxn::ReplayDropIndex`: the marker names the index record this frame
+    // deprecated (by its recorded ids and create ts), so it cannot hide an
+    // index created again later under the same name on the same table.
+    let key = catalog::layout::dropped_index_key(db_id, table_id, index_name, create_ts, index_id);
+    let mut batch = match replay_existing(catalog, &key)? {
+        Some(existing) => {
+            let seen: u64 = existing.parse().unwrap_or(0);
+            if seen != commit_ts {
+                return Err(common::Error::Catalog(format!(
+                    "replay: index '{index_name}' already dropped at commit ts {seen}, expected {commit_ts}"
+                )));
+            }
+            Vec::new()
+        }
+        None => vec![(
+            key.into_bytes(),
+            Some(catalog::DDL_TS_SENTINEL.to_string().into_bytes()),
+        )],
+    };
+    // A replayed restore re-creates a table under a new id: the Rust port's
+    // drop replay still reaches the index that restored table carries now.
     let db = match db_id.parse::<u64>() {
         Ok(id) => catalog.database_name_of_id(id)?,
         Err(_) => None,
     }
     .unwrap_or_else(|| db_name.to_owned());
-    let _ = catalog.drop_index(&qualified(&db, table_name), index_name)?;
-    Ok(())
+    let full = qualified(&db, table_name);
+    if let Some(meta) = catalog.get_table_by_name(&full)? {
+        if meta.id.to_string() != table_id {
+            let (_, mut dropped) = catalog.capture(|| {
+                catalog.drop_index(&full, index_name)?;
+                Ok(())
+            })?;
+            batch.append(&mut dropped);
+        }
+    }
+    Ok(batch)
 }
 
 fn replay_create_index(
