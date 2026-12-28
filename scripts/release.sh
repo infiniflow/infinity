@@ -358,13 +358,15 @@ function build_rust() {
     # not fail the build; the release job installs the pinned toolchain itself.
     # `.cargo/config.toml` wraps the C/C++ compilers with sccache too, so when
     # the wrapper is cleared point the build scripts at the plain compilers.
+    # Appended to `build_env` rather than kept in a separate array: macOS runs
+    # this under bash 3.2, where expanding an empty array under `set -u` is an
+    # unbound-variable error.
     local rustc_wrapper="${RUSTC_WRAPPER:-}"
-    local -a cc_env=()
     if [[ -z "$rustc_wrapper" ]]; then
-        cc_env+=("CC=${CC:-clang}" "CXX=${CXX:-clang++}")
+        build_env+=("CC=${CC:-clang}" "CXX=${CXX:-clang++}")
     fi
     ( cd "$RUST_DIR" \
-        && "${build_env[@]}" "${cc_env[@]}" RUSTC_WRAPPER="$rustc_wrapper" \
+        && "${build_env[@]}" RUSTC_WRAPPER="$rustc_wrapper" \
              cargo build --release -p cli -p embedded-ffi -p analyzer-ffi )
     local exe="$RUST_DIR/target/release/infinity"
     [[ -x "$exe" ]] || die "cargo produced no binary at $exe"
