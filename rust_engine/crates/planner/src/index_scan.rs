@@ -1130,6 +1130,10 @@ fn json_index_function_info(args: &[Expr], catalog: &IndexCatalog) -> Option<Ind
     let Expr::Column(i) = args.first()? else {
         return None;
     };
+    // Path/token arguments must be constants to build an index term.
+    if args.iter().skip(1).any(expr_has_column) {
+        return None;
+    }
     let col = catalog.column_names.get(*i)?;
     let info = catalog.secondary.get(col)?;
     info.json

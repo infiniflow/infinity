@@ -645,6 +645,8 @@ fn json_catalog() -> IndexCatalog {
         ("id", ColumnKind::BigInt),
         ("doc", ColumnKind::Json),
         ("meta", ColumnKind::Json),
+        ("path", ColumnKind::Varchar),
+        ("token", ColumnKind::Varchar),
     ])
     .with_secondary("doc", true)
     .with_secondary("meta", true)
@@ -824,5 +826,44 @@ fn json_contains_negated_comparisons_do_not_push_the_positive_term() {
         assert_eq!(pushed.index_filter, None);
         assert_eq!(pushed.index_filter_evaluator.kind(), EvaluatorType::AllTrue);
         assert_eq!(pushed.leftover_filter, Some(negative));
+    }
+}
+
+#[test]
+fn json_dynamic_path_or_token_stays_on_the_row_filter() {
+    let catalog = json_catalog();
+    let contains = |args: Vec<Expr>| Expr::Func {
+        name: "json_contains".into(),
+        args,
+    };
+    let exists = |args: Vec<Expr>| Expr::Func {
+        name: "json_exists_path".into(),
+        args,
+    };
+    let eq_true = |e: Expr| cmp(e, CmpOp::Eq, Expr::Literal(Value::Str("true".into())));
+    let exprs = [
+        exists(vec![col(2), col(3)]),
+        eq_true(exists(vec![col(2), col(3)])),
+        contains(vec![col(1), col(4)]),
+        eq_true(contains(vec![col(1), col(4)])),
+        contains(vec![
+            col(2),
+            col(3),
+            Expr::Literal(Value::Str("\"a\"".into())),
+        ]),
+        eq_true(contains(vec![
+            col(2),
+            Expr::Literal(Value::Str("$.tags".into())),
+            col(4),
+        ])),
+        eq_true(contains(vec![col(2), col(3), col(4)])),
+    ];
+    for expr in exprs {
+        let tree = ExpressionInfoTree::build(&expr, &catalog);
+        assert_eq!(tree.info, IndexScanInfo::UnknownExpr, "{expr:?}");
+        let pushed = FilterExpressionPushDown::push_down_to_index_scan(&expr, &catalog).unwrap();
+        assert_eq!(pushed.index_filter, None, "{expr:?}");
+        assert_eq!(pushed.index_filter_evaluator.kind(), EvaluatorType::AllTrue);
+        assert_eq!(pushed.leftover_filter, Some(expr));
     }
 }
