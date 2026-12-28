@@ -639,3 +639,190 @@ fn apply_fast_rough_filter_builds_minmax_evaluators() {
         FastRoughFilterTag::MinMaxFilter
     );
 }
+
+fn json_catalog() -> IndexCatalog {
+    IndexCatalog::new(&[
+        ("id", ColumnKind::BigInt),
+        ("doc", ColumnKind::Json),
+        ("meta", ColumnKind::Json),
+    ])
+    .with_secondary("doc", true)
+    .with_secondary("meta", true)
+}
+
+fn json_contains_call(column: usize, token: &str) -> Expr {
+    Expr::Func {
+        name: "json_contains".into(),
+        args: vec![col(column), Expr::Literal(Value::Str(token.to_string()))],
+    }
+}
+
+/// `json_contains(...) = true` pushes the membership term, not a path-extract comparison.
+#[test]
+fn json_boolean_function_eq_true_pushes_the_membership_term() {
+    let catalog = json_catalog();
+    let contains = json_contains_call(1, "\"a\"");
+    let bare = FilterExpressionPushDown::push_down_to_index_scan(&contains, &catalog).unwrap();
+    assert_eq!(bare.index_filter, Some(contains.clone()));
+    match &bare.index_filter_evaluator {
+        IndexFilterEvaluator::Secondary(sec) => assert_eq!(
+            sec.ranges,
+            vec![(Value::Str("$:s:a".into()), Value::Str("$:s:a".into()))]
+        ),
+        other => panic!("expected a secondary evaluator, got {other:?}"),
+    }
+
+    for rhs in [Value::Str("true".into()), Value::Bool(true)] {
+        let eq_true = cmp(contains.clone(), CmpOp::Eq, Expr::Literal(rhs));
+        let tree = ExpressionInfoTree::build(&eq_true, &catalog);
+        assert_eq!(tree.info, IndexScanInfo::JsonSecondaryIndexFunctionExpr);
+        let pushed = FilterExpressionPushDown::push_down_to_index_scan(&eq_true, &catalog).unwrap();
+        assert_eq!(pushed.index_filter, Some(eq_true));
+        match &pushed.index_filter_evaluator {
+            IndexFilterEvaluator::Secondary(sec) => assert_eq!(
+                sec.ranges,
+                vec![(Value::Str("$:s:a".into()), Value::Str("$:s:a".into()))]
+            ),
+            other => panic!("expected a secondary evaluator, got {other:?}"),
+        }
+    }
+
+    let reversed = cmp(
+        Expr::Literal(Value::Str("true".into())),
+        CmpOp::Eq,
+        contains.clone(),
+    );
+    let pushed = FilterExpressionPushDown::push_down_to_index_scan(&reversed, &catalog).unwrap();
+    assert_eq!(pushed.index_filter, Some(reversed));
+    assert_eq!(
+        pushed.index_filter_evaluator.kind(),
+        EvaluatorType::SecondaryIndex
+    );
+
+    let func_eq = Expr::Func {
+        name: "=".into(),
+        args: vec![contains, Expr::Literal(Value::Str("true".into()))],
+    };
+    let pushed = FilterExpressionPushDown::push_down_to_index_scan(&func_eq, &catalog).unwrap();
+    assert_eq!(pushed.index_filter, Some(func_eq));
+    match &pushed.index_filter_evaluator {
+        IndexFilterEvaluator::Secondary(sec) => assert_eq!(
+            sec.ranges,
+            vec![(Value::Str("$:s:a".into()), Value::Str("$:s:a".into()))]
+        ),
+        other => panic!("expected a secondary evaluator, got {other:?}"),
+    }
+}
+
+/// 3-arg `json_contains` takes its token from `args[2]`, not from the boolean literal.
+#[test]
+fn json_contains_three_args_eq_true_uses_the_token_argument() {
+    let catalog = json_catalog();
+    let call = Expr::Func {
+        name: "json_contains".into(),
+        args: vec![
+            col(1),
+            Expr::Literal(Value::Str("$.tags".into())),
+            Expr::Literal(Value::Str("\"a\"".into())),
+        ],
+    };
+    let eq_true = cmp(call, CmpOp::Eq, Expr::Literal(Value::Str("true".into())));
+    let pushed = FilterExpressionPushDown::push_down_to_index_scan(&eq_true, &catalog).unwrap();
+    match &pushed.index_filter_evaluator {
+        IndexFilterEvaluator::Secondary(sec) => assert_eq!(
+            sec.ranges,
+            vec![(
+                Value::Str("$.tags:s:a".into()),
+                Value::Str("$.tags:s:a".into())
+            )]
+        ),
+        other => panic!("expected a secondary evaluator, got {other:?}"),
+    }
+}
+
+/// `json_exists_path = true` pushes the path term; `= false` stays residual.
+#[test]
+fn json_exists_path_false_stays_on_the_row_filter() {
+    let catalog = json_catalog();
+    let exists = Expr::Func {
+        name: "json_exists_path".into(),
+        args: vec![col(2), Expr::Literal(Value::Str("$.tags".into()))],
+    };
+    let eq_true = cmp(
+        exists.clone(),
+        CmpOp::Eq,
+        Expr::Literal(Value::Str("true".into())),
+    );
+    let pushed = FilterExpressionPushDown::push_down_to_index_scan(&eq_true, &catalog).unwrap();
+    assert_eq!(pushed.index_filter, Some(eq_true));
+    match &pushed.index_filter_evaluator {
+        IndexFilterEvaluator::Secondary(sec) => assert_eq!(
+            sec.ranges,
+            vec![(
+                Value::Str("$.tags:p:".into()),
+                Value::Str("$.tags:p:".into())
+            )]
+        ),
+        other => panic!("expected a secondary evaluator, got {other:?}"),
+    }
+
+    for negative in [
+        cmp(
+            exists.clone(),
+            CmpOp::Eq,
+            Expr::Literal(Value::Str("false".into())),
+        ),
+        cmp(exists.clone(), CmpOp::Eq, Expr::Literal(Value::Bool(false))),
+        cmp(
+            exists.clone(),
+            CmpOp::Ne,
+            Expr::Literal(Value::Str("true".into())),
+        ),
+        cmp(exists, CmpOp::Gt, Expr::Literal(Value::Str("false".into()))),
+    ] {
+        let tree = ExpressionInfoTree::build(&negative, &catalog);
+        assert_eq!(tree.info, IndexScanInfo::UnknownExpr);
+        let pushed =
+            FilterExpressionPushDown::push_down_to_index_scan(&negative, &catalog).unwrap();
+        assert_eq!(pushed.index_filter, None);
+        assert_eq!(pushed.index_filter_evaluator.kind(), EvaluatorType::AllTrue);
+        assert_eq!(pushed.leftover_filter, Some(negative));
+    }
+}
+
+#[test]
+fn json_contains_negated_comparisons_do_not_push_the_positive_term() {
+    let catalog = json_catalog();
+    let contains = json_contains_call(1, "\"a\"");
+    for negative in [
+        cmp(
+            contains.clone(),
+            CmpOp::Eq,
+            Expr::Literal(Value::Str("false".into())),
+        ),
+        cmp(
+            contains.clone(),
+            CmpOp::Eq,
+            Expr::Literal(Value::Bool(false)),
+        ),
+        cmp(
+            contains.clone(),
+            CmpOp::Ne,
+            Expr::Literal(Value::Str("true".into())),
+        ),
+        cmp(contains.clone(), CmpOp::Eq, Expr::Literal(Value::Int(1))),
+        cmp(
+            contains,
+            CmpOp::Lt,
+            Expr::Literal(Value::Str("true".into())),
+        ),
+    ] {
+        let tree = ExpressionInfoTree::build(&negative, &catalog);
+        assert_eq!(tree.info, IndexScanInfo::UnknownExpr);
+        let pushed =
+            FilterExpressionPushDown::push_down_to_index_scan(&negative, &catalog).unwrap();
+        assert_eq!(pushed.index_filter, None);
+        assert_eq!(pushed.index_filter_evaluator.kind(), EvaluatorType::AllTrue);
+        assert_eq!(pushed.leftover_filter, Some(negative));
+    }
+}
