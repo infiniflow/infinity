@@ -37,11 +37,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::mapped::MappedFile;
-use rayon::prelude::*;
 
 use index::sparse::{
-    decode_quant, encode_quant, order_blocks_by_bound, plan_quant, BmpSearchOptions,
-    ThresholdBuilder, THRESHOLD_HEAP_BUDGET_SLOTS,
+    decode_quant, encode_quant, order_blocks_by_bound, plan_quant, select_query_cut,
+    BmpSearchOptions, ThresholdBuilder, THRESHOLD_HEAP_BUDGET_SLOTS,
 };
 
 use crate::format::FormatError;
@@ -251,7 +250,9 @@ fn finalize_bmp_image(fields: &BmpHeaderFields, sections: &[Vec<u8>]) -> Vec<u8>
     out[28] = fields.score_bits;
     out[29] = fields.term_bits;
     out[30] = fields.block_bits;
-    out[31] = u8::from(fields.has_negative) | (u8::from(fields.post_bits == 32) << 1);
+    out[31] = u8::from(fields.has_negative)
+        | (u8::from(fields.post_bits == 32) << 1)
+        | (u8::from(fields.per_block_scores) << 2);
     for (i, off) in section_offsets.iter().enumerate() {
         out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
     }
@@ -269,19 +270,20 @@ fn build_bmp_image(
     block_bits: u8,
     post_bits: u8,
     has_negative: bool,
+    per_block_scores: bool,
     block_term_starts: &[u32],
     term_ids: &[u32],
     term_post_starts: &[u32],
-    block_quants: &[[f32; 4]],
+    quant_section: Vec<u8>,
     offsets: Vec<u8>,
-    scores: &[u16],
+    values_section: Vec<u8>,
+    post_count: usize,
     ivt_term_starts: &[u32],
     ivt_block_ids: &[u32],
     ivt_max_q: &[u16],
     threshold_entries: &[(u32, [f32; 4])],
     block_post_starts: &[u32],
 ) -> Vec<u8> {
-    let post_count = scores.len();
     let mut ivt_max_section = Vec::with_capacity(ivt_max_q.len());
     for &q in ivt_max_q {
         ivt_max_section.push(pack_ivt_max_q(q));
@@ -290,9 +292,9 @@ fn build_bmp_image(
         bmp_u32_section(block_term_starts),
         bmp_wide_id_section(term_ids, term_bits),
         bmp_post_start_section(term_post_starts, post_bits),
-        bmp_quant_section(block_quants),
+        quant_section,
         offsets,
-        bmp_score_section(scores, score_bits, post_count),
+        values_section,
         bmp_u32_section(ivt_term_starts),
         bmp_wide_id_section(ivt_block_ids, block_bits),
         ivt_max_section,
@@ -312,6 +314,7 @@ fn build_bmp_image(
         block_bits,
         post_bits,
         has_negative,
+        per_block_scores,
     };
     finalize_bmp_image(&fields, &sections)
 }
@@ -344,6 +347,21 @@ pub fn encode_bmp_reference(
     term_num: usize,
 ) -> Vec<u8> {
     bmp_reference::encode_reference(block_size, width, docs, term_num)
+}
+
+/// Reference-layout image with documents fed in `order` (a permutation of
+/// `0..docs.len()`). Used for opt-in `bp_reorder` index builds so similar
+/// documents land in the same 16-doc block while their `row_id`s travel with
+/// their vectors in `doc_ids`. Not byte-identical to the reference's default
+/// row-order image and must only be used when `bp_reorder` is enabled.
+pub fn encode_bmp_reference_order(
+    block_size: usize,
+    width: IdxWidth,
+    docs: &[SparseDoc],
+    order: &[usize],
+    term_num: usize,
+) -> Vec<u8> {
+    bmp_reference::encode_reference_order(block_size, width, docs, order, term_num)
 }
 
 pub fn encode_bmp(
@@ -433,17 +451,66 @@ fn encode_bmp_block<T: SparseDocAccess>(
     out
 }
 
-fn encode_bmp_bit_widths(
-    any_u16: bool,
-    any_post_u32: bool,
-    term_num: usize,
-    block_num: usize,
-) -> (u8, u8, u8, u8) {
-    let score_bits: u8 = if any_u16 { 16 } else { 8 };
-    let post_bits: u8 = if any_post_u32 { 32 } else { 16 };
-    let term_bits = bmp_id_bits(term_num);
-    let block_bits = bmp_id_bits(block_num);
-    (score_bits, term_bits, block_bits, post_bits)
+/// Encodes each block's quantized codes into the `values` section. Uniform
+/// blocks keep the single-width layout; mixed u8/u16 block sets pack each
+/// block with its own width and append per-block byte starts and score widths
+/// to section 3 (flag bit 2 in byte 31).
+struct RbmpValuesSection {
+    quant_section: Vec<u8>,
+    values_section: Vec<u8>,
+    score_bits: u8,
+    per_block_scores: bool,
+}
+
+fn build_rbmp_value_sections(
+    block_quants: &[[f32; 4]],
+    block_q_values: &[Vec<u16>],
+    block_is_u16: &[bool],
+) -> RbmpValuesSection {
+    let has_u16 = block_is_u16.iter().any(|&x| x);
+    let has_u8 = block_is_u16.iter().any(|&x| !x);
+    if !has_u16 || !has_u8 {
+        let score_bits = if has_u16 { 16 } else { 8 };
+        let mut scores: Vec<u16> = Vec::new();
+        for qs in block_q_values {
+            scores.extend_from_slice(qs);
+        }
+        let values_section = bmp_score_section(&scores, score_bits, scores.len());
+        return RbmpValuesSection {
+            quant_section: bmp_quant_section(block_quants),
+            values_section,
+            score_bits,
+            per_block_scores: false,
+        };
+    }
+    let block_num = block_quants.len();
+    let mut values_section = Vec::new();
+    let mut value_starts: Vec<u32> = Vec::with_capacity(block_num + 1);
+    let mut block_bits: Vec<u8> = Vec::with_capacity(block_num);
+    value_starts.push(0);
+    for (qs, &is_u16) in block_q_values.iter().zip(block_is_u16) {
+        if is_u16 {
+            for &q in qs {
+                values_section.extend_from_slice(&q.to_le_bytes());
+            }
+            block_bits.push(16);
+        } else {
+            values_section.extend(qs.iter().map(|&q| q.min(255) as u8));
+            block_bits.push(8);
+        }
+        value_starts.push(values_section.len() as u32);
+    }
+    let mut quant_section = bmp_quant_section(block_quants);
+    for start in &value_starts {
+        quant_section.extend_from_slice(&start.to_le_bytes());
+    }
+    quant_section.extend_from_slice(&block_bits);
+    RbmpValuesSection {
+        quant_section,
+        values_section,
+        score_bits: 8,
+        per_block_scores: true,
+    }
 }
 
 fn build_bmp_ivt_tables(
@@ -478,27 +545,25 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
     let mut block_post_starts: Vec<u32> = vec![0];
     let mut any_post_u32 = false;
     let mut offsets: Vec<u8> = Vec::new();
-    let mut q_values: Vec<u16> = Vec::new();
+    let mut block_q_values: Vec<Vec<u16>> = Vec::with_capacity(block_num);
+    let mut block_is_u16: Vec<bool> = Vec::with_capacity(block_num);
     let mut block_quants: Vec<[f32; 4]> = Vec::with_capacity(block_num);
     let mut term_blocks: Vec<Vec<(u32, u16)>> = vec![Vec::new(); term_num];
     let mut threshold_builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
-    let mut any_u16 = false;
     let mut has_negative = false;
 
-    // Encode blocks in bounded parallel batches. Keeping the batch small
-    // bounds the transient per-block triples/values while using all cores for
-    // the CPU-heavy sort + quantization work.
+    // Encode blocks in bounded batches on the calling thread (callers that
+    // encode in the background already run on a blocking job). Per-block
+    // score widths mean one u16 block no longer widens u8 blocks.
     const ENCODE_BATCH_BLOCKS: usize = 64;
     let mut batch_start = 0usize;
     while batch_start < block_num {
         let batch_end = (batch_start + ENCODE_BATCH_BLOCKS).min(block_num);
         let encoded: Vec<EncodedBlock> = (batch_start..batch_end)
-            .into_par_iter()
             .map(|block| encode_bmp_block(docs, block_size, block, term_num))
             .collect();
         for (rel, block_out) in encoded.into_iter().enumerate() {
             let block = batch_start + rel;
-            any_u16 |= block_out.any_u16;
             has_negative |= block_out.has_negative;
             for &local in &block_out.term_post_starts {
                 any_post_u32 |= local > u32::from(u16::MAX);
@@ -509,7 +574,11 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
             }
             term_ids.extend(block_out.term_ids);
             offsets.extend(block_out.offsets);
-            q_values.extend(block_out.q_values);
+            block_post_starts.push(
+                block_post_starts.last().copied().unwrap_or(0) + block_out.q_values.len() as u32,
+            );
+            block_is_u16.push(block_out.any_u16);
+            block_q_values.push(block_out.q_values);
             let abs_max = block_out.quant[3];
             block_quants.push([
                 block_out.quant[0],
@@ -521,13 +590,16 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
                 term_blocks[term as usize].push((block as u32, qmax));
             }
             block_term_starts.push(term_ids.len() as u32);
-            block_post_starts.push(q_values.len() as u32);
         }
         batch_start = batch_end;
     }
 
-    let (score_bits, term_bits, block_bits, post_bits) =
-        encode_bmp_bit_widths(any_u16, any_post_u32, term_num, block_num);
+    let term_bits = bmp_id_bits(term_num);
+    let block_bits = bmp_id_bits(block_num);
+    let post_bits: u8 = if any_post_u32 { 32 } else { 16 };
+    let sections = build_rbmp_value_sections(&block_quants, &block_q_values, &block_is_u16);
+    let score_bits = sections.score_bits;
+    let per_block_scores = sections.per_block_scores;
     let (ivt_term_starts, ivt_block_ids, ivt_max_q) = build_bmp_ivt_tables(&term_blocks, term_num);
 
     let mut threshold_entries: Vec<(u32, [f32; 4])> =
@@ -545,12 +617,14 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
         block_bits,
         post_bits,
         has_negative,
+        per_block_scores,
         &block_term_starts,
         &term_ids,
         &term_post_starts,
-        &block_quants,
+        sections.quant_section,
         offsets,
-        &q_values,
+        sections.values_section,
+        block_post_starts.last().copied().unwrap_or(0) as usize,
         &ivt_term_starts,
         &ivt_block_ids,
         &ivt_max_q,
@@ -676,11 +750,140 @@ pub struct BmpReader {
     /// Optional fst::Map term dictionary copied for flat readers; mapped
     /// readers keep an offset into the map instead.
     term_dictionary: Vec<u8>,
-    /// Mapped backing; when set, the flat tables above are empty.
+    /// Mapped backing (quantized RBMPQ or reference layout); when set, the
+    /// flat tables above are empty and postings stay in the OS page cache.
     mapped: Option<MappedReader>,
-    /// Opened from a chunk file (possibly decoded flat for the reference
-    /// layout), as opposed to an in-memory pending image.
-    file_backed: bool,
+    ref_mapped: Option<ReferenceMappedReader>,
+    is_reference: bool,
+    /// File-level `kth` / `kth_score` arrays from a reference image (empty for
+    /// RBMPQ and when the reference image was never `Optimize(topk)`-ed).
+    ref_kths: Vec<i32>,
+    ref_kth_scores: Vec<f32>,
+}
+
+/// Zero-copy reader state for a reference-layout BMP image in a `MappedFile`.
+/// Only the `OnceLock` metadata (per-block absolute maxima for the signed
+/// fallback, ~4 bytes per block) lives on the heap once materialized.
+pub struct ReferenceMappedReader {
+    map: MappedFile,
+    offset: usize,
+    header: bmp_reference::RefMappedHeader,
+    meta: OnceLock<RefMappedMeta>,
+}
+
+pub struct RefMappedMeta {
+    has_negative: bool,
+    block_abs_max: Vec<f32>,
+}
+
+impl ReferenceMappedReader {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        &self.map[self.offset..]
+    }
+
+    fn doc_id(&self, index: usize) -> Option<u32> {
+        if index >= self.header.doc_num {
+            return None;
+        }
+        read_u32_le(self.bytes(), self.header.doc_ids_at + index * 4)
+    }
+
+    fn doc_ids_bytes(&self) -> &[u8] {
+        let b = self.bytes();
+        let start = self.header.doc_ids_at;
+        &b[start..start + self.header.doc_num * 4]
+    }
+
+    fn metadata(&self) -> &RefMappedMeta {
+        self.meta.get_or_init(|| {
+            let bytes = self.bytes();
+            let mut has_negative = false;
+            let mut block_abs_max = Vec::with_capacity(self.header.block_num);
+            for block in 0..self.header.block_num {
+                let mut abs_max = 0.0f32;
+                if let Some(sl) = bmp_reference::ref_block_slices(bytes, &self.header, block) {
+                    for chunk in sl.values.as_chunks::<4>().0 {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if v < 0.0 {
+                            has_negative = true;
+                        }
+                        abs_max = abs_max.max(v.abs());
+                    }
+                }
+                block_abs_max.push(abs_max);
+            }
+            RefMappedMeta {
+                has_negative,
+                block_abs_max,
+            }
+        })
+    }
+
+    fn ivt_range(&self, term: usize) -> (usize, usize) {
+        let bytes = self.bytes();
+        let at = self.header.ivt_prefix_at + term * 8;
+        let lo = read_u64_le(bytes, at).unwrap_or(0) as usize;
+        let hi = read_u64_le(bytes, at + 8).unwrap_or(lo as u64) as usize;
+        (lo.min(self.header.ivt_len), hi.min(self.header.ivt_len))
+    }
+
+    /// File-stored k-th posting lower bound (`Optimize(topk)`): valid for any
+    /// query `topk <= k` because `k` distinct documents have term score at
+    /// least `kth_score` and all contributions are non-negative.
+    fn file_kth(&self, term: usize, topk: usize) -> f32 {
+        if term >= self.header.term_num || topk == 0 {
+            return 0.0;
+        }
+        let bytes = self.bytes();
+        let k = read_i32_le(bytes, self.header.kth_at + term * 4).unwrap_or(-1);
+        if k < 0 || (k as usize) < topk {
+            return 0.0;
+        }
+        let s = read_f32_le(bytes, self.header.kth_score_at + term * 4).unwrap_or(0.0);
+        if s.is_finite() && s > 0.0 {
+            s
+        } else {
+            0.0
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let meta = self
+            .meta
+            .get()
+            .map(|m| m.block_abs_max.capacity() * 4)
+            .unwrap_or(0);
+        std::mem::size_of::<Self>() + meta
+    }
+
+    fn term_id_at(sl: &bmp_reference::RefBlockSlices<'_>, tw: usize, ti: usize) -> i32 {
+        let at = ti * tw;
+        match tw {
+            1 => sl.term_ids[at] as i8 as i32,
+            2 => i16::from_le_bytes([sl.term_ids[at], sl.term_ids[at + 1]]) as i32,
+            _ => i32::from_le_bytes([
+                sl.term_ids[at],
+                sl.term_ids[at + 1],
+                sl.term_ids[at + 2],
+                sl.term_ids[at + 3],
+            ]),
+        }
+    }
+
+    fn prefix_at(sl: &bmp_reference::RefBlockSlices<'_>, ti: usize) -> usize {
+        let at = ti * 8;
+        u64::from_le_bytes([
+            sl.prefix[at],
+            sl.prefix[at + 1],
+            sl.prefix[at + 2],
+            sl.prefix[at + 3],
+            sl.prefix[at + 4],
+            sl.prefix[at + 5],
+            sl.prefix[at + 6],
+            sl.prefix[at + 7],
+        ]) as usize
+    }
 }
 
 /// Term threshold table. A chunk's `term_num` is the column's declared sparse
@@ -756,6 +959,9 @@ pub struct MappedReader {
     ivt_len: usize,
     post_count: usize,
     score_bits: u8,
+    per_block_scores: bool,
+    block_value_starts_at: usize,
+    block_score_bits_at: usize,
     term_bits: u8,
     block_bits: u8,
     has_negative: bool,
@@ -830,10 +1036,19 @@ fn prefetch_mapped_block(mapped: &MappedReader, block: usize) {
     }
     let bytes = mapped.bytes();
     prefetch_bytes(bytes, mapped.quant_at + block * 16);
-    if let Some((lo, _)) = mapped.term_range(block) {
+    if let Some((lo, hi)) = mapped.term_range(block) {
         let width = usize::from(mapped.term_bits / 8);
         if let Some(at) = mapped.term_ids_at.checked_add(lo.saturating_mul(width)) {
             prefetch_bytes(bytes, at);
+        }
+        if let Some((ps, _)) = mapped.post_range(block, lo, hi) {
+            prefetch_bytes(bytes, mapped.offsets_at.saturating_add(ps));
+            prefetch_bytes(
+                bytes,
+                mapped
+                    .values_at
+                    .saturating_add(mapped.block_value_byte_base(block)),
+            );
         }
     }
 }
@@ -960,21 +1175,57 @@ impl MappedReader {
         }
     }
 
-    fn raw_q_at(&self, p: usize) -> Option<u16> {
-        if self.score_bits == 8 {
-            Some(u16::from(
-                *self.bytes().get(self.values_at.checked_add(p)?)?,
-            ))
+    /// Score width (`8`, `16` or `32`) for `block`.
+    #[inline]
+    fn block_score_bits(&self, block: usize) -> u8 {
+        if self.per_block_scores {
+            self.bytes()
+                .get(self.block_score_bits_at + block)
+                .copied()
+                .unwrap_or(self.score_bits)
         } else {
-            read_u16_le(self.bytes(), self.values_at.checked_add(p.checked_mul(2)?)?)
+            self.score_bits
         }
     }
 
-    fn value_with(&self, p: usize, quant: BlockQuantView) -> Option<f32> {
-        if self.score_bits == 32 {
-            read_f32_le(self.bytes(), self.values_at.checked_add(p.checked_mul(4)?)?)
+    /// Byte offset in `values` where `block`'s quantized codes begin.
+    fn block_value_byte_base(&self, block: usize) -> usize {
+        if self.per_block_scores {
+            read_u32_le(
+                self.bytes(),
+                self.block_value_starts_at + block.saturating_mul(4),
+            )
+            .unwrap_or(0) as usize
         } else {
-            let raw = self.raw_q_at(p)?;
+            let base_post = read_u32_le(
+                self.bytes(),
+                self.block_post_starts_at + block.saturating_mul(4),
+            )
+            .unwrap_or(0) as usize;
+            base_post * usize::from(self.score_bits / 8)
+        }
+    }
+
+    fn value_with(&self, block: usize, p: usize, quant: BlockQuantView) -> Option<f32> {
+        let bits = self.block_score_bits(block);
+        let byte_base = self.block_value_byte_base(block);
+        let block_post_base = read_u32_le(
+            self.bytes(),
+            self.block_post_starts_at + block.saturating_mul(4),
+        )? as usize;
+        let local = p.checked_sub(block_post_base)?;
+        let at = self
+            .values_at
+            .checked_add(byte_base)?
+            .checked_add(local.checked_mul(usize::from(bits / 8))?)?;
+        if bits == 32 {
+            read_f32_le(self.bytes(), at)
+        } else {
+            let raw = if bits == 8 {
+                u16::from(*self.bytes().get(at)?)
+            } else {
+                read_u16_le(self.bytes(), at)?
+            };
             Some(decode_quant(raw, quant.base, quant.step, quant.scale))
         }
     }
@@ -1032,6 +1283,7 @@ struct BmpHeader {
     block_bits: u8,
     post_bits: u8,
     has_negative: bool,
+    per_block_scores: bool,
     sections: [usize; 13],
 }
 
@@ -1136,6 +1388,7 @@ struct BmpHeaderFields {
     block_bits: u8,
     post_bits: u8,
     has_negative: bool,
+    per_block_scores: bool,
 }
 
 fn parse_bmp_header_fields(bytes: &[u8], base: usize) -> Result<BmpHeaderFields, FormatError> {
@@ -1153,6 +1406,7 @@ fn parse_bmp_header_fields(bytes: &[u8], base: usize) -> Result<BmpHeaderFields,
     let block_bits = bytes[base + 30];
     let has_negative = bytes[base + 31] & 1 != 0;
     let post_bits = if bytes[base + 31] & 2 != 0 { 32 } else { 16 };
+    let per_block_scores = bytes[base + 31] & 4 != 0;
     if !matches!(score_bits, 8 | 16 | 32)
         || !matches!(term_bits, 16 | 32)
         || !matches!(block_bits, 16 | 32)
@@ -1170,6 +1424,7 @@ fn parse_bmp_header_fields(bytes: &[u8], base: usize) -> Result<BmpHeaderFields,
         block_bits,
         post_bits,
         has_negative,
+        per_block_scores,
     })
 }
 
@@ -1268,14 +1523,79 @@ fn validate_bmp_posting_sections(
             .ok_or_else(|| FormatError::Invalid("BMP quant table overflow".into()))?,
     )?;
     check_section(len, sections[4], fields.post_count)?;
-    check_section(
-        len,
-        sections[5],
-        fields
-            .post_count
-            .checked_mul(usize::from(fields.score_bits / 8))
-            .ok_or_else(|| FormatError::Invalid("BMP values overflow".into()))?,
-    )?;
+    if fields.per_block_scores {
+        // Section 3 carries the quant headers plus a per-block byte-start
+        // table (`block_num + 1` u32) and `block_num` width bytes.
+        let extra = fields
+            .block_num
+            .checked_mul(5)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| FormatError::Invalid("BMP per-block widths overflow".into()))?;
+        let base_need = fields
+            .block_num
+            .checked_mul(16)
+            .and_then(|v| v.checked_add(extra))
+            .ok_or_else(|| FormatError::Invalid("BMP per-block widths overflow".into()))?;
+        check_section(len, sections[3], base_need)?;
+        if sections[4] < sections[3] || sections[4] - sections[3] < base_need {
+            return Err(FormatError::Invalid(
+                "BMP per-block widths exceed section 3".into(),
+            ));
+        }
+    } else {
+        check_section(
+            len,
+            sections[5],
+            fields
+                .post_count
+                .checked_mul(usize::from(fields.score_bits / 8))
+                .ok_or_else(|| FormatError::Invalid("BMP values overflow".into()))?,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_per_block_scores(
+    bytes: &[u8],
+    sections: &[usize; 13],
+    fields: &BmpHeaderFields,
+    block_post_starts: &[u32],
+) -> Result<(), FormatError> {
+    let starts_at = sections[3] + fields.block_num * 16;
+    let bits_at = starts_at + (fields.block_num + 1) * 4;
+    let mut prev_bytes = 0u32;
+    for b in 0..fields.block_num {
+        let start = read_u32_le(bytes, starts_at + b * 4)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP value byte starts".into()))?;
+        let next = read_u32_le(bytes, starts_at + (b + 1) * 4)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP value byte starts".into()))?;
+        let bits = *bytes
+            .get(bits_at + b)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP block score widths".into()))?;
+        if start < prev_bytes || !matches!(bits, 8 | 16) {
+            return Err(FormatError::Invalid(
+                "invalid BMP block score widths".into(),
+            ));
+        }
+        let posts = block_post_starts[b + 1]
+            .checked_sub(block_post_starts[b])
+            .ok_or_else(|| FormatError::Invalid("BMP block post order".into()))?;
+        let expect_bytes = u64::from(posts) * u64::from(bits / 8);
+        if u64::from(next - start) != expect_bytes {
+            return Err(FormatError::Invalid(
+                "BMP block value byte span mismatch".into(),
+            ));
+        }
+        prev_bytes = next;
+    }
+    let total_bytes = usize::try_from(prev_bytes)
+        .map_err(|_| FormatError::Invalid("BMP values byte total overflow".into()))?;
+    check_section(bytes.len(), sections[5], total_bytes)?;
+    if sections[6].saturating_sub(sections[5]) < total_bytes {
+        return Err(FormatError::Invalid(
+            "BMP values bytes overlap next section".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1453,6 +1773,15 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     validate_bmp_thresholds(bytes, &sections, len, fields.term_num, base)?;
     validate_bmp_dictionary(bytes, &sections, len)?;
     validate_bmp_prefixes(bytes, &sections, &fields, term_count, ivt_len)?;
+    if fields.per_block_scores {
+        let block_posts = read_u32_sequence(
+            bytes,
+            sections[11],
+            fields.block_num + 1,
+            "truncated BMP block post starts",
+        )?;
+        validate_per_block_scores(bytes, &sections, &fields, &block_posts)?;
+    }
     Ok(BmpHeader {
         block_size: fields.block_size,
         term_num: fields.term_num,
@@ -1466,6 +1795,7 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
         block_bits: fields.block_bits,
         post_bits: fields.post_bits,
         has_negative: fields.has_negative,
+        per_block_scores: fields.per_block_scores,
         sections,
     })
 }
@@ -1571,28 +1901,6 @@ fn read_block_quants(
     Ok((quants, block_abs_max))
 }
 
-fn read_raw_post_values(
-    map: &[u8],
-    at: usize,
-    header: &BmpHeader,
-) -> Result<Vec<u16>, FormatError> {
-    let score_bytes = usize::from(header.score_bits / 8);
-    let mut raw = Vec::with_capacity(header.post_count);
-    for p in 0..header.post_count {
-        let pos = at + p * score_bytes;
-        let q = if header.score_bits == 8 {
-            u16::from(
-                *map.get(pos)
-                    .ok_or_else(|| FormatError::Invalid("truncated values".into()))?,
-            )
-        } else {
-            read_u16_le(map, pos).ok_or_else(|| FormatError::Invalid("truncated values".into()))?
-        };
-        raw.push(q);
-    }
-    Ok(raw)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn decode_post_values(
     map: &[u8],
@@ -1602,9 +1910,9 @@ fn decode_post_values(
     term_post_starts: &[u32],
     block_post_starts: &[u32],
     quants: &[BlockQuantView],
-    raw_values: &[u16],
 ) -> Result<Vec<f32>, FormatError> {
     let mut post_values = vec![0.0f32; header.post_count];
+    let bad = || FormatError::Invalid("truncated values".into());
     for b in 0..header.block_num {
         let (lo, hi) = (
             block_term_starts[b] as usize,
@@ -1613,6 +1921,21 @@ fn decode_post_values(
         let q = quants[b];
         let base = block_post_starts[b] as usize;
         let block_end = block_post_starts[b + 1] as usize;
+        let bits = if header.per_block_scores {
+            let bits_at = header.sections[3] + header.block_num * 16 + (header.block_num + 1) * 4;
+            *map.get(bits_at + b).ok_or_else(bad)?
+        } else {
+            header.score_bits
+        };
+        let byte_base = if header.per_block_scores {
+            let starts_at = header.sections[3] + header.block_num * 16;
+            read_u32_le(map, starts_at + b * 4)
+                .map(|v| v as usize)
+                .ok_or_else(bad)?
+        } else {
+            base * usize::from(bits / 8)
+        };
+        let bpp = usize::from(bits / 8);
         for ti in lo..hi {
             let ps = base + term_post_starts[ti] as usize;
             let pe = if ti + 1 < hi {
@@ -1620,12 +1943,17 @@ fn decode_post_values(
             } else {
                 block_end
             };
-            for p in ps..pe {
-                post_values[p] = if header.score_bits == 32 {
-                    read_f32_le(map, values_at + p * 4)
-                        .ok_or_else(|| FormatError::Invalid("truncated lossless values".into()))?
+            for (p, out_slot) in (ps..pe).zip(post_values[ps..pe].iter_mut()) {
+                let pos = values_at + byte_base + (p - base) * bpp;
+                *out_slot = if bits == 32 {
+                    read_f32_le(map, pos).ok_or_else(bad)?
                 } else {
-                    decode_quant(raw_values[p], q.base, q.step, q.scale)
+                    let qv = if bits == 8 {
+                        u16::from(*map.get(pos).ok_or_else(bad)?)
+                    } else {
+                        read_u16_le(map, pos).ok_or_else(bad)?
+                    };
+                    decode_quant(qv, q.base, q.step, q.scale)
                 };
             }
         }
@@ -1862,7 +2190,6 @@ fn read_bmp_flat_tables(
     )?;
     let post_offsets = map[sec[4]..sec[4] + header.post_count].to_vec();
     let (quants, block_abs_max) = read_block_quants(map, sec[3], header.block_num)?;
-    let raw_values = read_raw_post_values(map, sec[5], header)?;
     let post_values = decode_post_values(
         map,
         sec[5],
@@ -1871,7 +2198,6 @@ fn read_bmp_flat_tables(
         &term_post_starts,
         &block_post_starts,
         &quants,
-        &raw_values,
     )?;
     Ok(BmpFlatTables {
         term_dictionary,
@@ -1949,8 +2275,39 @@ impl BmpReader {
                     need: offset,
                     got: bytes.len(),
                 })?;
-                let tables = bmp_reference::parse_reference(tail, width)?;
-                return Ok(Self::from_reference(tables, true));
+                // Reference layout is fixed-width (u64 prefixes, I term ids,
+                // u8 offsets, f32 values): validate header extents once and
+                // read directly from the mapping instead of copying every
+                // posting into heap `Vec`s.
+                let header = bmp_reference::map_reference(tail, width)?;
+                return Ok(Self {
+                    block_size: header.block_size,
+                    term_block_starts: Vec::new(),
+                    ivt_block_ids: Vec::new(),
+                    ivt_max_scores: Vec::new(),
+                    term_num: header.term_num,
+                    term_thresholds: TermThresholds::Dense(Vec::new()),
+                    block_term_starts: Vec::new(),
+                    term_ids: Vec::new(),
+                    term_post_starts: Vec::new(),
+                    block_post_starts: Vec::new(),
+                    post_offsets: Vec::new(),
+                    post_values: Vec::new(),
+                    block_abs_max: Vec::new(),
+                    doc_ids: Vec::new(),
+                    term_dictionary: Vec::new(),
+                    has_negative: false,
+                    mapped: None,
+                    ref_mapped: Some(ReferenceMappedReader {
+                        map,
+                        offset,
+                        header,
+                        meta: OnceLock::new(),
+                    }),
+                    is_reference: true,
+                    ref_kths: Vec::new(),
+                    ref_kth_scores: Vec::new(),
+                });
             }
         }
         let header = parse_bmp_header(&map, offset)?;
@@ -1983,6 +2340,9 @@ impl BmpReader {
                 ivt_len: header.ivt_len,
                 post_count: header.post_count,
                 score_bits: header.score_bits,
+                per_block_scores: header.per_block_scores,
+                block_value_starts_at: sec[3] + header.block_num * 16,
+                block_score_bits_at: sec[3] + header.block_num * 16 + (header.block_num + 1) * 4,
                 term_bits: header.term_bits,
                 block_bits: header.block_bits,
                 has_negative: header.has_negative,
@@ -2003,7 +2363,10 @@ impl BmpReader {
                 term_dict_len: dict_len,
                 meta: OnceLock::new(),
             }),
-            file_backed: true,
+            ref_mapped: None,
+            is_reference: false,
+            ref_kths: Vec::new(),
+            ref_kth_scores: Vec::new(),
         })
     }
 
@@ -2016,7 +2379,7 @@ impl BmpReader {
     pub fn from_bytes(bytes: &[u8], width: IdxWidth) -> Result<Self, FormatError> {
         if !bytes.starts_with(BMP_MAGIC) {
             let tables = bmp_reference::parse_reference(bytes, width)?;
-            return Ok(Self::from_reference(tables, false));
+            return Ok(Self::from_reference(tables));
         }
         let header = parse_bmp_header(bytes, 0)?;
         let sec = header.sections;
@@ -2040,11 +2403,15 @@ impl BmpReader {
             term_dictionary: tables.term_dictionary,
             has_negative: header.has_negative,
             mapped: None,
-            file_backed: false,
+            ref_mapped: None,
+            is_reference: false,
+            ref_kths: Vec::new(),
+            ref_kth_scores: Vec::new(),
         })
     }
 
-    fn from_reference(tables: bmp_reference::ReferenceTables, file_backed: bool) -> Self {
+    fn from_reference(tables: bmp_reference::ReferenceTables) -> Self {
+        let has_kth = tables.kths.iter().any(|&k| k >= 1);
         Self {
             block_size: tables.block_size,
             term_block_starts: tables.term_block_starts,
@@ -2063,7 +2430,14 @@ impl BmpReader {
             term_dictionary: Vec::new(),
             has_negative: tables.has_negative,
             mapped: None,
-            file_backed,
+            ref_mapped: None,
+            is_reference: true,
+            ref_kths: if has_kth { tables.kths } else { Vec::new() },
+            ref_kth_scores: if has_kth {
+                tables.kth_scores
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -2086,6 +2460,12 @@ impl BmpReader {
             + self.doc_ids.capacity() * 4
             + self.term_dictionary.capacity()
             + self.mapped.as_ref().map_or(0, MappedReader::heap_bytes)
+            + self
+                .ref_mapped
+                .as_ref()
+                .map_or(0, ReferenceMappedReader::heap_bytes)
+            + self.ref_kths.capacity() * 4
+            + self.ref_kth_scores.capacity() * 4
     }
 
     /// Safe k-th lower bound for a term at this `topk`. Zero when no bound is
@@ -2139,9 +2519,12 @@ impl BmpReader {
     }
 
     pub fn doc_count(&self) -> usize {
-        match &self.mapped {
-            Some(mapped) => mapped.doc_num,
-            None => self.doc_ids.len(),
+        if let Some(mapped) = &self.mapped {
+            mapped.doc_num
+        } else if let Some(mapped) = &self.ref_mapped {
+            mapped.header.doc_num
+        } else {
+            self.doc_ids.len()
         }
     }
 
@@ -2185,7 +2568,7 @@ impl BmpReader {
                 else {
                     break;
                 };
-                let Some(value) = mapped.value_with(p, quant) else {
+                let Some(value) = mapped.value_with(block, p, quant) else {
                     break;
                 };
                 if let Some(slot) = entries.get_mut(base + offset) {
@@ -2209,6 +2592,31 @@ impl BmpReader {
         }
     }
 
+    fn accumulate_ref_mapped_block(
+        mapped: &ReferenceMappedReader,
+        block: usize,
+        entries: &mut [Vec<(i32, f32)>],
+    ) {
+        let bytes = mapped.bytes();
+        let Some(sl) = bmp_reference::ref_block_slices(bytes, &mapped.header, block) else {
+            return;
+        };
+        let tw = mapped.header.term_width;
+        for ti in 0..sl.term_count {
+            let term = ReferenceMappedReader::term_id_at(&sl, tw, ti);
+            let ps = ReferenceMappedReader::prefix_at(&sl, ti);
+            let pe = ReferenceMappedReader::prefix_at(&sl, ti + 1);
+            for p in ps..pe {
+                let offset = usize::from(sl.offsets[p]);
+                let vb = &sl.values[p * 4..p * 4 + 4];
+                let value = f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
+                if let Some(slot) = entries.get_mut(offset) {
+                    slot.push((term, value));
+                }
+            }
+        }
+    }
+
     pub fn decode_sparse_docs(&self) -> Vec<SparseDoc> {
         let count = self.doc_count();
         let mut entries: Vec<Vec<(i32, f32)>> = vec![Vec::new(); count];
@@ -2216,6 +2624,21 @@ impl BmpReader {
             for block in 0..mapped.block_num {
                 let base = block * self.block_size;
                 Self::accumulate_mapped_block(mapped, block, base, &mut entries);
+            }
+        } else if let Some(mapped) = &self.ref_mapped {
+            let mut local: Vec<Vec<(i32, f32)>> = vec![Vec::new(); self.block_size];
+            for block in 0..mapped.header.block_num {
+                for row in &mut local {
+                    row.clear();
+                }
+                Self::accumulate_ref_mapped_block(mapped, block, &mut local);
+                let base = block * self.block_size;
+                for (off, row) in local.iter().enumerate() {
+                    let index = base + off;
+                    if index < count {
+                        entries[index] = row.clone();
+                    }
+                }
             }
         } else {
             let block_num = self.block_term_starts.len().saturating_sub(1);
@@ -2253,6 +2676,25 @@ impl BmpReader {
                     visit(u64::from(mapped.doc_id(index).unwrap_or(index as u32)), row);
                 }
             }
+        } else if let Some(mapped) = &self.ref_mapped {
+            let mut entries: Vec<Vec<(i32, f32)>> = vec![Vec::new(); self.block_size];
+            for block in 0..mapped.header.block_num {
+                let base = block * self.block_size;
+                for row in &mut entries {
+                    row.clear();
+                }
+                Self::accumulate_ref_mapped_block(mapped, block, &mut entries);
+                for (offset, row) in entries.iter().enumerate() {
+                    let index = base + offset;
+                    if index >= count {
+                        break;
+                    }
+                    visit(
+                        u64::from(mapped.doc_id(index).unwrap_or(index as u32)),
+                        row.clone(),
+                    );
+                }
+            }
         } else {
             let block_num = self.block_term_starts.len().saturating_sub(1);
             for block in 0..block_num {
@@ -2273,10 +2715,10 @@ impl BmpReader {
         }
     }
 
-    /// True when this reader is backed by the mapped file rather than the
-    /// transient flat tables built from an in-memory image.
+    /// True when this reader's posting tables stay in a memory-mapped file
+    /// (page cache) rather than owned heap `Vec`s built from an image.
     pub fn is_mapped(&self) -> bool {
-        self.mapped.is_some() || self.file_backed
+        self.mapped.is_some() || self.ref_mapped.is_some()
     }
 
     pub fn search_workspace_bytes(&self, query_terms: usize, topk: usize) -> usize {
@@ -2289,41 +2731,42 @@ impl BmpReader {
     /// a segment dumped twice has two chunks and the second starts where the
     /// first ended (`BMPIndexInMem::GetChunkIndexMetaInfo`).
     pub fn first_doc(&self) -> u32 {
-        match &self.mapped {
-            Some(mapped) => mapped.doc_id(0).unwrap_or(0),
-            None => self.doc_ids.first().copied().unwrap_or(0),
+        match (&self.mapped, &self.ref_mapped) {
+            (Some(mapped), _) => mapped.doc_id(0).unwrap_or(0),
+            (_, Some(mapped)) => mapped.doc_id(0).unwrap_or(0),
+            (None, None) => self.doc_ids.first().copied().unwrap_or(0),
         }
     }
 
-    /// Document id at plain index `index` within the chunk.
-    /// Actual first/last document ids when the chunk's id list is non-empty
-    /// and sorted ascending. Merge uses these, not `row_count`, to prove
-    /// source chunks do not overlap.
+    /// Bounding `(min, max)` document ids of the chunk, or `None` when empty.
+    /// Equal to `(first, last)` for the default ascending `doc_ids`; when
+    /// `bp_reorder` permutes internal document positions it still bounds every
+    /// row id the chunk covers.
     pub fn doc_id_bounds(&self) -> Option<(u32, u32)> {
-        let count = self.doc_count();
-        if count == 0 {
+        if self.doc_count() == 0 {
             return None;
         }
-        let first = self.doc_id_at(0)?;
-        let mut prev = first;
-        for index in 1..count {
-            let id = self.doc_id_at(index)?;
-            if id < prev {
-                return None;
-            }
-            prev = id;
-        }
-        Some((first, prev))
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        self.for_each_doc_id(|id| {
+            lo = lo.min(id);
+            hi = hi.max(id);
+        });
+        Some((lo, hi))
     }
 
     pub fn doc_id_at(&self, index: usize) -> Option<u32> {
-        match &self.mapped {
-            Some(mapped) => mapped.doc_id(index),
-            None => self.doc_ids.get(index).copied(),
+        if let Some(mapped) = &self.mapped {
+            mapped.doc_id(index)
+        } else if let Some(mapped) = &self.ref_mapped {
+            mapped.doc_id(index)
+        } else {
+            self.doc_ids.get(index).copied()
         }
     }
 
-    /// Visits every document id the chunk holds, ascending.
+    /// Visits every document id the chunk holds (ascending unless the chunk
+    /// was built with document reordering).
     ///
     /// A BMP image stores one entry per row that **has postings**, so its
     /// document ids are not a contiguous span: a `NULL` sparse cell between two
@@ -2332,18 +2775,19 @@ impl BmpReader {
     /// `[first_doc, first_doc + doc_count)`. On a mapped reader the ids stay in
     /// the page cache instead of a heap `Vec`.
     pub fn for_each_doc_id(&self, mut visit: impl FnMut(u32)) {
-        match &self.mapped {
-            Some(mapped) => {
-                for i in 0..mapped.doc_num {
-                    if let Some(id) = mapped.doc_id(i) {
-                        visit(id);
-                    }
-                }
-            }
-            None => {
-                for &id in &self.doc_ids {
+        if let Some(mapped) = &self.mapped {
+            for i in 0..mapped.doc_num {
+                if let Some(id) = mapped.doc_id(i) {
                     visit(id);
                 }
+            }
+        } else if let Some(mapped) = &self.ref_mapped {
+            for chunk in mapped.doc_ids_bytes().as_chunks::<4>().0 {
+                visit(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        } else {
+            for &id in &self.doc_ids {
+                visit(id);
             }
         }
     }
@@ -2393,6 +2837,9 @@ impl BmpReader {
         if let Some(mapped) = &self.mapped {
             return search_mapped(mapped, query, topk, options, &mut allow, filtered);
         }
+        if let Some(mapped) = &self.ref_mapped {
+            return search_ref_mapped(mapped, query, topk, options, &mut allow, filtered);
+        }
         if topk == 0 || self.doc_ids.is_empty() {
             return Vec::new();
         }
@@ -2405,9 +2852,10 @@ impl BmpReader {
         // `beta < 1` keeps only the strongest `ceil(nnz * beta)` query terms,
         // then restores index order (`bmp_alg.cppm:67-80`).
         let q = normalize_flat_query(query, options.beta);
+        let q_bounds = select_query_cut(&q, options.query_cut, |e| e.1.abs(), |e| i64::from(e.0));
         let threshold_allowed =
-            !self.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
-        let (bounds, threshold) = self.flat_query_bounds(&q, threshold_allowed, topk);
+            !self.has_negative && !filtered && q_bounds.iter().all(|(_, q_score)| *q_score >= 0.0);
+        let (bounds, threshold) = self.flat_query_bounds(&q_bounds, threshold_allowed, topk);
 
         let (order, mut best, mut scores) =
             ordered_search_plan(&bounds, threshold, self.block_size);
@@ -2467,6 +2915,17 @@ impl BmpReader {
     ) -> f32 {
         let mut threshold = 0.0f32;
         let term_num = self.term_num;
+        // Reference images that never ran `Optimize` store `kth = -1`; derive
+        // the k-th largest block maximum of the term in the same pass as the
+        // bound accumulation instead (still a safe lower bound on the topk-th
+        // document score for non-negative data and query weights).
+        let derive_kth =
+            threshold_allowed && (self.is_reference || self.term_thresholds.heap_bytes() == 0);
+        let mut kth_tracker = if derive_kth {
+            BlockMaxKth::new(topk)
+        } else {
+            BlockMaxKth::new(0)
+        };
         for &(term, q_score) in q {
             if term < 0 {
                 continue;
@@ -2477,18 +2936,55 @@ impl BmpReader {
             }
             let start = self.term_block_starts[term] as usize;
             let end = self.term_block_starts[term + 1] as usize;
-            if threshold_allowed {
-                threshold = threshold.max(q_score * self.kth(topk, term));
-            }
             let abs_q = q_score.abs();
-            for i in start..end {
-                let block = self.ivt_block_ids[i];
-                if block >= 0 && (block as usize) < bounds.len() {
-                    bounds[block as usize] += abs_q * self.ivt_max_scores[i];
+            if derive_kth {
+                kth_tracker.reset();
+            }
+            if derive_kth {
+                for i in start..end {
+                    let block = self.ivt_block_ids[i];
+                    if block >= 0 && (block as usize) < bounds.len() {
+                        let m = self.ivt_max_scores[i];
+                        bounds[block as usize] += abs_q * m;
+                        kth_tracker.observe(m);
+                    }
+                }
+                let file_kth = self.flat_file_kth(term, topk);
+                let kth_val = if file_kth > 0.0 {
+                    file_kth
+                } else {
+                    kth_tracker.kth()
+                };
+                threshold = threshold.max(q_score * kth_val);
+            } else {
+                if threshold_allowed {
+                    threshold = threshold.max(q_score * self.kth(topk, term));
+                }
+                for i in start..end {
+                    let block = self.ivt_block_ids[i];
+                    if block >= 0 && (block as usize) < bounds.len() {
+                        bounds[block as usize] += abs_q * self.ivt_max_scores[i];
+                    }
                 }
             }
         }
         threshold
+    }
+
+    fn flat_file_kth(&self, term: usize, topk: usize) -> f32 {
+        if self.ref_kths.is_empty() || topk == 0 {
+            return 0.0;
+        }
+        let k = self.ref_kths.get(term).copied().unwrap_or(-1);
+        if k < 0 || (k as usize) < topk {
+            return 0.0;
+        }
+        let s = self.ref_kth_scores.get(term).copied().unwrap_or(0.0);
+        if s.is_finite() && s > 0.0 {
+            s
+        } else {
+            0.0
+        }
     }
 
     fn score_flat_block(&self, block: usize, q: &[(i32, f32)], scores: &mut [f32]) {
@@ -2672,6 +3168,56 @@ fn bmp_should_prune(
     ub * alpha < min * (1.0 - 1e-6)
 }
 
+/// Tracks the k-th largest non-negative value seen so far (`k <= 1024`) with
+/// a single small reusable buffer in L1. Used to derive a per-term k-th
+/// threshold from IVT block maxima when the file stores no `Optimize` kth.
+struct BlockMaxKth {
+    cap: usize,
+    vals: Vec<f32>,
+    min: f32,
+}
+
+impl BlockMaxKth {
+    fn new(k: usize) -> Self {
+        Self {
+            cap: k.min(1024),
+            vals: Vec::new(),
+            min: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.vals.clear();
+        self.min = 0.0;
+    }
+
+    #[inline]
+    fn observe(&mut self, v: f32) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.vals.len() < self.cap {
+            self.vals.push(v);
+            if self.vals.len() == self.cap {
+                self.min = self.vals.iter().copied().fold(f32::INFINITY, f32::min);
+            }
+        } else if v > self.min {
+            if let Some(pos) = self.vals.iter().position(|&x| x == self.min) {
+                self.vals[pos] = v;
+                self.min = self.vals.iter().copied().fold(f32::INFINITY, f32::min);
+            }
+        }
+    }
+
+    fn kth(&self) -> f32 {
+        if self.cap > 0 && self.vals.len() == self.cap {
+            self.min
+        } else {
+            0.0
+        }
+    }
+}
+
 fn search_mapped<F>(
     mapped: &MappedReader,
     query: &[(i32, f32)],
@@ -2691,17 +3237,31 @@ where
     let meta = mapped.metadata();
 
     let q = normalize_mapped_query(query, options.beta);
+    let q_bounds = select_query_cut(&q, options.query_cut, |e| e.1.abs(), |e| i64::from(e.0));
     let threshold_allowed =
-        !meta.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
-    let (bounds, threshold) = mapped_query_bounds(mapped, &q, threshold_allowed, topk);
+        !meta.has_negative && !filtered && q_bounds.iter().all(|(_, q_score)| *q_score >= 0.0);
+    let (bounds, threshold) = mapped_query_bounds(mapped, &q_bounds, threshold_allowed, topk);
 
     let (order, mut best, mut scores) = ordered_search_plan(&bounds, threshold, block_size);
     // The open path validated these sections; slicing once per query turns
-    // the per-posting hot path into unchecked contiguous reads.
+    // the per-posting hot path into contiguous reads.
     let bytes = mapped.bytes();
     let offsets = &bytes[mapped.offsets_at..mapped.offsets_at + mapped.post_count];
-    let values = &bytes[mapped.values_at
-        ..mapped.values_at + mapped.post_count * usize::from(mapped.score_bits / 8)];
+    let values_end = if mapped.per_block_scores {
+        mapped.values_at
+            + read_u32_le(bytes, mapped.block_value_starts_at + mapped.block_num * 4).unwrap_or(0)
+                as usize
+    } else {
+        mapped.values_at + mapped.post_count * usize::from(mapped.score_bits / 8)
+    };
+    let values = &bytes[mapped.values_at..values_end.min(bytes.len())];
+    let term_width = usize::from(mapped.term_bits / 8);
+    let term_count = mapped
+        .term_range(mapped.block_num - 1)
+        .map(|(_, hi)| hi)
+        .unwrap_or(0);
+    let tids_end = (mapped.term_ids_at + term_count * term_width).min(bytes.len());
+    let tids = &bytes[mapped.term_ids_at..tids_end];
     let doc_ids = &bytes[mapped.doc_ids_at..mapped.doc_ids_at + mapped.doc_num * 4];
 
     for (order_index, &(ub, block)) in order.iter().enumerate() {
@@ -2709,7 +3269,7 @@ where
             prefetch_mapped_block(mapped, next_block);
         }
         scores.fill(0.0);
-        score_mapped_block(mapped, &q, block, offsets, values, &mut scores);
+        score_mapped_block(mapped, &q, block, tids, offsets, values, &mut scores);
         push_mapped_block_scores(&scores, doc_ids, block * block_size, &mut best, topk, allow);
         if bmp_should_prune(ub, &best, topk, options.alpha) {
             break;
@@ -2738,6 +3298,7 @@ fn score_mapped_block(
     mapped: &MappedReader,
     q: &[(i32, f32)],
     block: usize,
+    tids: &[u8],
     offsets: &[u8],
     values: &[u8],
     scores: &mut [f32],
@@ -2745,13 +3306,61 @@ fn score_mapped_block(
     let Some((term_lo, term_hi)) = mapped.term_range(block) else {
         return;
     };
-    let quant = mapped.quant_at(block);
     if term_hi <= term_lo {
         return;
     }
-    mapped_score_block(
-        mapped, q, block, offsets, values, term_lo, term_hi, quant, scores,
-    );
+    let quant = mapped.quant_at(block);
+    let bits = mapped.block_score_bits(block);
+    let v_base = mapped.block_value_byte_base(block);
+    let Some(block_vals) = values.get(v_base..) else {
+        return;
+    };
+    let base_post =
+        read_u32_le(mapped.bytes(), mapped.block_post_starts_at + block * 4).unwrap_or(0) as usize;
+    let tw = usize::from(mapped.term_bits / 8);
+    let u = term_hi - term_lo;
+    if q.len().saturating_mul(8) < u {
+        for &(term, q_score) in q {
+            if term < 0 {
+                continue;
+            }
+            let found = match tw {
+                2 => mapped_find_term_index_const::<2>(tids, term as u32, term_lo, term_hi),
+                _ => mapped_find_term_index_const::<4>(tids, term as u32, term_lo, term_hi),
+            };
+            if let Some(ti) = found {
+                mapped_accumulate_postings(
+                    mapped, q_score, bits, block, base_post, ti, term_hi, &quant, offsets,
+                    block_vals, scores,
+                );
+            }
+        }
+    } else {
+        walk_sorted_terms(
+            q,
+            term_lo,
+            term_hi,
+            |ti| mapped_block_term_at(tids, tw, ti),
+            |ti, q_score| {
+                mapped_accumulate_postings(
+                    mapped, q_score, bits, block, base_post, ti, term_hi, &quant, offsets,
+                    block_vals, scores,
+                );
+            },
+        );
+    }
+}
+
+#[inline]
+fn mapped_block_term_at(tids: &[u8], tw: usize, ti: usize) -> Option<i32> {
+    if tw == 2 {
+        let at = ti * 2;
+        Some(u16::from_le_bytes([*tids.get(at)?, *tids.get(at + 1)?]) as i32)
+    } else {
+        let at = ti * 4;
+        let b = tids.get(at..at + 4)?;
+        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
 }
 
 fn push_mapped_block_scores<F>(
@@ -2774,27 +3383,9 @@ fn push_mapped_block_scores<F>(
     }
 }
 
-fn mapped_post_value(
-    mapped: &MappedReader,
-    values: &[u8],
-    quant: &BlockQuantView,
-    p: usize,
-) -> f32 {
-    if mapped.score_bits == 32 {
-        let at = p * 4;
-        f32::from_le_bytes([values[at], values[at + 1], values[at + 2], values[at + 3]])
-    } else {
-        let raw = if mapped.score_bits == 8 {
-            u16::from(values[p])
-        } else {
-            u16::from_le_bytes([values[p * 2], values[p * 2 + 1]])
-        };
-        quant.base + quant.step * f32::from(raw)
-    }
-}
-
-fn mapped_find_term_index(
-    mapped: &MappedReader,
+#[inline]
+fn mapped_find_term_index_const<const TW: usize>(
+    tids: &[u8],
     term: u32,
     term_lo: usize,
     term_hi: usize,
@@ -2802,8 +3393,12 @@ fn mapped_find_term_index(
     let (mut lo, mut hi) = (term_lo, term_hi);
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let Some(mid_term) = mapped.term_id_at(mid) else {
-            break;
+        let at = mid * TW;
+        let mid_term = if TW == 2 {
+            u32::from(u16::from_le_bytes([*tids.get(at)?, *tids.get(at + 1)?]))
+        } else {
+            let b = tids.get(at..at + 4)?;
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         };
         match mid_term.cmp(&term) {
             std::cmp::Ordering::Less => lo = mid + 1,
@@ -2814,66 +3409,64 @@ fn mapped_find_term_index(
     None
 }
 
+/// Accumulates one term's postings of a mapped block. `bits` and byte width
+/// are matched once per term (outside the posting loop), and `block_vals` is
+/// already positioned at this block's first code.
 #[allow(clippy::too_many_arguments)]
 fn mapped_accumulate_postings(
     mapped: &MappedReader,
     q_score: f32,
+    bits: u8,
     block: usize,
+    base_post: usize,
     ti: usize,
     term_hi: usize,
     quant: &BlockQuantView,
     offsets: &[u8],
-    values: &[u8],
+    block_vals: &[u8],
     scores: &mut [f32],
 ) {
     let Some((ps, pe)) = mapped.post_range(block, ti, term_hi) else {
         return;
     };
-    for (p, &off) in offsets.iter().enumerate().take(pe).skip(ps) {
-        let value = mapped_post_value(mapped, values, quant, p);
-        if let Some(slot) = scores.get_mut(usize::from(off)) {
-            *slot += q_score * value;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn mapped_score_block(
-    mapped: &MappedReader,
-    q: &[(i32, f32)],
-    block: usize,
-    offsets: &[u8],
-    values: &[u8],
-    term_lo: usize,
-    term_hi: usize,
-    quant: BlockQuantView,
-    scores: &mut [f32],
-) {
-    let u = term_hi.saturating_sub(term_lo);
-    if q.len().saturating_mul(8) < u {
-        for &(term, q_score) in q {
-            if term < 0 {
-                continue;
+    let Some(offs) = offsets.get(ps..pe) else {
+        return;
+    };
+    let ls = ps - base_post;
+    let le = pe - base_post;
+    let (base, step) = (quant.base, quant.step);
+    match bits {
+        8 => {
+            if let Some(vals) = block_vals.get(ls..le) {
+                for (&off, &raw) in offs.iter().zip(vals) {
+                    let value = base + step * f32::from(raw);
+                    if let Some(slot) = scores.get_mut(usize::from(off)) {
+                        *slot += q_score * value;
+                    }
+                }
             }
-            let Some(ti) = mapped_find_term_index(mapped, term as u32, term_lo, term_hi) else {
-                continue;
-            };
-            mapped_accumulate_postings(
-                mapped, q_score, block, ti, term_hi, &quant, offsets, values, scores,
-            );
         }
-    } else {
-        walk_sorted_terms(
-            q,
-            term_lo,
-            term_hi,
-            |ti| mapped.term_id_at(ti).map(|t| t as i32),
-            |ti, q_score| {
-                mapped_accumulate_postings(
-                    mapped, q_score, block, ti, term_hi, &quant, offsets, values, scores,
-                );
-            },
-        );
+        16 => {
+            if let Some(vals) = block_vals.get(ls * 2..le * 2) {
+                for (&off, vb) in offs.iter().zip(vals.as_chunks::<2>().0) {
+                    let raw = u16::from_le_bytes([vb[0], vb[1]]);
+                    let value = base + step * f32::from(raw);
+                    if let Some(slot) = scores.get_mut(usize::from(off)) {
+                        *slot += q_score * value;
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(vals) = block_vals.get(ls * 4..le * 4) {
+                for (&off, vb) in offs.iter().zip(vals.as_chunks::<4>().0) {
+                    let value = f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
+                    if let Some(slot) = scores.get_mut(usize::from(off)) {
+                        *slot += q_score * value;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2913,13 +3506,51 @@ fn mapped_query_bounds(
 ) -> (Vec<f32>, f32) {
     let block_num = mapped.block_num;
     let mut bounds = vec![0.0f32; block_num];
-    let mut threshold = 0.0f32;
     let meta = mapped.metadata();
     let ivt_bytes = mapped.bytes();
     let ivt_block_width = usize::from(mapped.block_bits / 8);
     let ivt_blocks = &ivt_bytes
         [mapped.ivt_block_ids_at..mapped.ivt_block_ids_at + mapped.ivt_len * ivt_block_width];
     let ivt_max_q = &ivt_bytes[mapped.ivt_max_q_at..mapped.ivt_max_q_at + mapped.ivt_len];
+    let threshold = if ivt_block_width == 2 {
+        accumulate_mapped_ivt_terms::<2>(
+            mapped,
+            q,
+            &mut bounds,
+            threshold_allowed,
+            topk,
+            meta,
+            ivt_blocks,
+            ivt_max_q,
+        )
+    } else {
+        accumulate_mapped_ivt_terms::<4>(
+            mapped,
+            q,
+            &mut bounds,
+            threshold_allowed,
+            topk,
+            meta,
+            ivt_blocks,
+            ivt_max_q,
+        )
+    };
+    (bounds, threshold)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_mapped_ivt_terms<const BW: usize>(
+    mapped: &MappedReader,
+    q: &[(i32, f32)],
+    bounds: &mut [f32],
+    threshold_allowed: bool,
+    topk: usize,
+    meta: &MappedMeta,
+    ivt_blocks: &[u8],
+    ivt_max_q: &[u8],
+) -> f32 {
+    let block_num = bounds.len();
+    let mut threshold = 0.0f32;
     for &(term, q_score) in q {
         if term < 0 {
             continue;
@@ -2938,28 +3569,266 @@ fn mapped_query_bounds(
             threshold = threshold.max(q_score * mapped.kth(topk, term));
         }
         let abs_q = q_score.abs();
-        for (offset, &max_q_byte) in ivt_max_q[start..end].iter().enumerate() {
-            let i = start + offset;
-            let off = i * ivt_block_width;
-            let block = if ivt_block_width == 2 {
-                u32::from(u16::from_le_bytes([ivt_blocks[off], ivt_blocks[off + 1]]))
+        let id_slice = &ivt_blocks[start * BW..end * BW];
+        for (&max_q_byte, idb) in ivt_max_q[start..end]
+            .iter()
+            .zip(id_slice.as_chunks::<BW>().0.iter())
+        {
+            let block = if BW == 2 {
+                u32::from(u16::from_le_bytes([idb[0], idb[1]])) as usize
             } else {
-                u32::from_le_bytes([
-                    ivt_blocks[off],
-                    ivt_blocks[off + 1],
-                    ivt_blocks[off + 2],
-                    ivt_blocks[off + 3],
-                ])
+                u32::from_le_bytes([idb[0], idb[1], idb[2], idb[3]]) as usize
             };
-            let block_id = block as usize;
-            if block_id < block_num {
-                let max_q = u16::from(max_q_byte);
-                let scale = meta.block_bound_scale.get(block_id).copied().unwrap_or(0.0);
-                bounds[block_id] += abs_q * scale * f32::from(max_q);
+            if block < block_num {
+                let scale = meta.block_bound_scale[block];
+                bounds[block] += abs_q * scale * f32::from(max_q_byte);
             }
         }
     }
-    (bounds, threshold)
+    threshold
+}
+
+fn prefetch_ref_mapped_block(mapped: &ReferenceMappedReader, block: usize) {
+    if block >= mapped.header.block_num {
+        return;
+    }
+    let bytes = mapped.bytes();
+    let rel = read_u64_le(bytes, mapped.header.block_offsets_at + block * 8).unwrap_or(0) as usize;
+    let blo = mapped.header.data_start + rel;
+    // Prefetch the block header/prefix and the first cache lines of its term
+    // ids and posting arrays (safe offset-based prefetch helper).
+    prefetch_bytes(bytes, blo);
+    prefetch_bytes(bytes, blo + 64);
+    prefetch_bytes(bytes, blo + 256);
+}
+
+fn search_ref_mapped<F>(
+    mapped: &ReferenceMappedReader,
+    query: &[(i32, f32)],
+    topk: usize,
+    options: BmpSearchOptions,
+    allow: &mut F,
+    filtered: bool,
+) -> Vec<(usize, f32)>
+where
+    F: FnMut(usize) -> bool,
+{
+    let header = &mapped.header;
+    if topk == 0 || header.doc_num == 0 || header.block_num == 0 || header.block_size == 0 {
+        return Vec::new();
+    }
+    let topk = topk.min(header.doc_num);
+    let block_size = header.block_size;
+    let block_num = header.block_num;
+    let meta = mapped.metadata();
+
+    let q = normalize_flat_query(query, options.beta);
+    let q_bounds = select_query_cut(&q, options.query_cut, |e| e.1.abs(), |e| i64::from(e.0));
+    let threshold_allowed =
+        !meta.has_negative && !filtered && q_bounds.iter().all(|(_, q_score)| *q_score >= 0.0);
+
+    let bytes = mapped.bytes();
+    let mut bounds = vec![0.0f32; block_num];
+    let mut threshold = 0.0f32;
+    if meta.has_negative {
+        let q_abs: f32 = q_bounds.iter().map(|(_, q_score)| q_score.abs()).sum();
+        if q_abs > 0.0 {
+            for (b, bound) in bounds.iter_mut().enumerate() {
+                *bound = q_abs * meta.block_abs_max.get(b).copied().unwrap_or(0.0);
+            }
+        }
+    } else {
+        let ivt_blocks =
+            &bytes[header.ivt_block_ids_at..header.ivt_block_ids_at + header.ivt_len * 4];
+        let ivt_scores =
+            &bytes[header.ivt_max_scores_at..header.ivt_max_scores_at + header.ivt_len * 4];
+        let mut kth_tracker = if threshold_allowed {
+            BlockMaxKth::new(topk)
+        } else {
+            BlockMaxKth::new(0)
+        };
+        for &(term, q_score) in q_bounds.iter() {
+            if term < 0 || term as usize >= header.term_num {
+                continue;
+            }
+            let term = term as usize;
+            let (start, end) = mapped.ivt_range(term);
+            if start >= end {
+                continue;
+            }
+            if threshold_allowed {
+                kth_tracker.reset();
+            }
+            let abs_q = q_score.abs();
+            let id_slice = &ivt_blocks[start * 4..end * 4];
+            let max_slice = &ivt_scores[start * 4..end * 4];
+            for (idb, msb) in id_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(max_slice.as_chunks::<4>().0)
+            {
+                let block = i32::from_le_bytes([idb[0], idb[1], idb[2], idb[3]]) as usize;
+                let m = f32::from_le_bytes([msb[0], msb[1], msb[2], msb[3]]);
+                if block < block_num {
+                    bounds[block] += abs_q * m;
+                    if threshold_allowed {
+                        kth_tracker.observe(m);
+                    }
+                }
+            }
+            if threshold_allowed {
+                let file_kth = mapped.file_kth(term, topk);
+                let kth_val = if file_kth > 0.0 {
+                    file_kth
+                } else {
+                    kth_tracker.kth()
+                };
+                threshold = threshold.max(q_score * kth_val);
+            }
+        }
+    }
+
+    let (order, mut best, mut scores) = ordered_search_plan(&bounds, threshold, block_size);
+    for (order_index, &(ub, block)) in order.iter().enumerate() {
+        if let Some(&(_, next_block)) = order.get(order_index + 1) {
+            prefetch_ref_mapped_block(mapped, next_block);
+        }
+        scores.fill(0.0);
+        score_ref_mapped_block(mapped, &q, block, &mut scores);
+        push_ref_mapped_block_scores(mapped, &scores, block * block_size, &mut best, topk, allow);
+        if bmp_should_prune(ub, &best, topk, options.alpha) {
+            break;
+        }
+    }
+
+    let doc_ids = mapped.doc_ids_bytes();
+    fill_zero_bound_blocks(
+        &bounds,
+        block_size,
+        |doc| mapped_doc_id_at(doc_ids, doc),
+        allow,
+        topk,
+        &mut best,
+    );
+
+    sorted_bmp_result(best)
+}
+
+fn score_ref_mapped_block(
+    mapped: &ReferenceMappedReader,
+    q: &[(i32, f32)],
+    block: usize,
+    scores: &mut [f32],
+) {
+    let Some(sl) = bmp_reference::ref_block_slices(mapped.bytes(), &mapped.header, block) else {
+        return;
+    };
+    let u = sl.term_count;
+    if u == 0 || q.is_empty() {
+        return;
+    }
+    let tw = mapped.header.term_width;
+    if q.len().saturating_mul(8) < u {
+        match tw {
+            1 => ref_accumulate_by_query::<1>(&sl, q, scores),
+            2 => ref_accumulate_by_query::<2>(&sl, q, scores),
+            _ => ref_accumulate_by_query::<4>(&sl, q, scores),
+        }
+    } else {
+        walk_sorted_terms(
+            q,
+            0,
+            u,
+            |ti| Some(ReferenceMappedReader::term_id_at(&sl, tw, ti)),
+            |ti, q_score| ref_accumulate_postings(&sl, ti, u, q_score, scores),
+        );
+    }
+}
+
+fn ref_accumulate_by_query<const TW: usize>(
+    sl: &bmp_reference::RefBlockSlices<'_>,
+    q: &[(i32, f32)],
+    scores: &mut [f32],
+) {
+    let u = sl.term_count;
+    let ids = &sl.term_ids[..u * TW];
+    for &(term, q_score) in q {
+        if let Ok(ti) = ref_binary_search::<TW>(ids, u, term) {
+            ref_accumulate_postings(sl, ti, u, q_score, scores);
+        }
+    }
+}
+
+fn ref_binary_search<const TW: usize>(ids: &[u8], u: usize, term: i32) -> Result<usize, usize> {
+    let (mut lo, mut hi) = (0usize, u);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let at = mid * TW;
+        let mid_term = if TW == 1 {
+            i32::from(ids[at] as i8)
+        } else if TW == 2 {
+            i32::from(i16::from_le_bytes([ids[at], ids[at + 1]]))
+        } else {
+            i32::from_le_bytes([ids[at], ids[at + 1], ids[at + 2], ids[at + 3]])
+        };
+        match mid_term.cmp(&term) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(mid),
+        }
+    }
+    Err(lo)
+}
+
+fn ref_accumulate_postings(
+    sl: &bmp_reference::RefBlockSlices<'_>,
+    ti: usize,
+    u: usize,
+    q_score: f32,
+    scores: &mut [f32],
+) {
+    let ps = ReferenceMappedReader::prefix_at(sl, ti);
+    let pe = if ti + 1 < u {
+        ReferenceMappedReader::prefix_at(sl, ti + 1)
+    } else {
+        ReferenceMappedReader::prefix_at(sl, u)
+    };
+    if ps > pe || pe > sl.offsets.len() {
+        return;
+    }
+    let offs = &sl.offsets[ps..pe];
+    let vals = &sl.values[ps * 4..pe * 4];
+    for (&off, vb) in offs.iter().zip(vals.as_chunks::<4>().0) {
+        let value = f32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
+        if let Some(slot) = scores.get_mut(usize::from(off)) {
+            *slot += q_score * value;
+        }
+    }
+}
+
+fn push_ref_mapped_block_scores<F>(
+    mapped: &ReferenceMappedReader,
+    scores: &[f32],
+    base: usize,
+    best: &mut BinaryHeap<std::cmp::Reverse<HeapOrd>>,
+    topk: usize,
+    allow: &mut F,
+) where
+    F: FnMut(usize) -> bool,
+{
+    let doc_ids = mapped.doc_ids_bytes();
+    let count = mapped.header.doc_num;
+    for (off, &score) in scores.iter().enumerate() {
+        let doc = base + off;
+        if doc >= count {
+            break;
+        }
+        let doc_id = mapped_doc_id_at(doc_ids, doc).unwrap_or(0);
+        if allow(doc_id) {
+            push_topk(best, score, doc_id, topk);
+        }
+    }
 }
 
 fn fill_zero_bound_blocks<F>(

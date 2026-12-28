@@ -14799,6 +14799,7 @@ impl Engine {
             .unwrap_or_default();
         let width = crate::sparse_idx_width(&declared);
         let block_size = crate::index_block_size(&index_meta);
+        let bp_reorder = crate::index_bp_reorder(&index_meta);
         let root = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id));
@@ -14816,6 +14817,7 @@ impl Engine {
                 &root,
                 width,
                 block_size,
+                bp_reorder,
                 segment,
                 &chunks,
             )?
@@ -14837,6 +14839,7 @@ impl Engine {
         root: &std::path::Path,
         width: storage::bmp::IdxWidth,
         block_size: usize,
+        bp_reorder: bool,
         segment: u32,
         chunks: &[(u64, catalog::layout::ChunkInfo)],
     ) -> Result<Option<ChunkRewrite>> {
@@ -14867,14 +14870,21 @@ impl Engine {
             seg_shift,
             dead: &dead,
         };
-        let merged = match Self::bmp_merge_try_fast(&input) {
-            BmpMergeAttempt::Retry => return Ok(None),
-            BmpMergeAttempt::Done(merged) => merged,
-            BmpMergeAttempt::Fallback => {
-                let Some(merged) = Self::bmp_merge_fallback(&input) else {
-                    return Ok(None);
-                };
-                merged
+        let merged = if bp_reorder {
+            match Self::bmp_merge_reordered(&input) {
+                Some(m) => m,
+                None => return Ok(None),
+            }
+        } else {
+            match Self::bmp_merge_try_fast(&input) {
+                BmpMergeAttempt::Retry => return Ok(None),
+                BmpMergeAttempt::Done(merged) => merged,
+                BmpMergeAttempt::Fallback => {
+                    let Some(merged) = Self::bmp_merge_fallback(&input) else {
+                        return Ok(None);
+                    };
+                    merged
+                }
             }
         };
         let next_id = self.storage.catalog.take_next_chunk_id(
@@ -15034,6 +15044,45 @@ impl Engine {
             bytes: encoder.finish(),
             base_row_id: seg_shift | (first_row.unwrap_or(0) & 0xffff_ffff),
             row_count: count,
+            verified_ids,
+        })
+    }
+
+    /// Merge with `bp_reorder` enabled: decode, deduplicate and drop tombstoned
+    /// rows, group similar documents into blocks with recursive graph
+    /// bisection, then encode reference layout in that order (`doc_ids`
+    /// permuted alongside their vectors).
+    fn bmp_merge_reordered(input: &BmpMergeInput<'_>) -> Option<BmpMerged> {
+        let BmpMergeInput {
+            seg_dir,
+            chunks,
+            width,
+            block_size,
+            seg_shift,
+            dead,
+        } = *input;
+        let (docs, verified_ids) = Self::bmp_decode_merge_docs(seg_dir, chunks, width)?;
+        let docs = Self::bmp_merge_sparse_docs(docs, seg_shift, dead)?;
+        if docs.is_empty() {
+            return None;
+        }
+        let max_term = docs
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().map(|(t, _)| *t + 1))
+            .max()
+            .unwrap_or(0)
+            .max(1) as usize;
+        let order = index::sparse::bp_reorder_permutation(
+            docs.len(),
+            32_usize.div_ceil(block_size.max(1)) * block_size.max(1),
+            |i| docs[i].1.iter().map(|(t, _)| *t).collect(),
+        );
+        let bytes =
+            storage::bmp::encode_bmp_reference_order(block_size, width, &docs, &order, max_term);
+        Some(BmpMerged {
+            bytes,
+            base_row_id: seg_shift | (docs[0].0 & 0xffff_ffff),
+            row_count: docs.len() as u32,
             verified_ids,
         })
     }

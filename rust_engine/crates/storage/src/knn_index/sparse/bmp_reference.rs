@@ -215,6 +215,25 @@ pub(super) fn encode_reference<T: SparseDocAccess>(
     encoder.finish(width)
 }
 
+/// Encodes `docs` into the reference layout in the document order given by
+/// `order` (a permutation of `0..docs.len()`). `doc_ids` is permuted together
+/// with the forward vectors, so every internal position still maps to its
+/// original row id. Used by opt-in document reordering (`bp_reorder`).
+pub(super) fn encode_reference_order<T: SparseDocAccess>(
+    block_size: usize,
+    width: IdxWidth,
+    docs: &[T],
+    order: &[usize],
+    term_num: usize,
+) -> Vec<u8> {
+    let mut encoder = ReferenceEncoder::new(block_size, term_num);
+    for &i in order {
+        let doc = &docs[i];
+        encoder.push_doc(doc.row_id(), (0..doc.entry_len()).map(|k| doc.entry_at(k)));
+    }
+    encoder.finish(width)
+}
+
 fn encode_blocks(
     block_size: usize,
     term_num: usize,
@@ -307,6 +326,8 @@ fn encode_blocks(
 pub(super) struct ReferenceTables {
     pub block_size: usize,
     pub term_num: usize,
+    pub kths: Vec<i32>,
+    pub kth_scores: Vec<f32>,
     pub term_block_starts: Vec<u32>,
     pub ivt_block_ids: Vec<i32>,
     pub ivt_max_scores: Vec<f32>,
@@ -427,8 +448,8 @@ pub(super) fn parse_reference(
 ) -> Result<ReferenceTables, FormatError> {
     let mut cur = Cursor { buf: bytes, at: 0 };
     let term_num = checked_len(cur.u64()?, bytes)?;
-    let _kths = cur.i32s(term_num)?;
-    let _kth_scores = cur.f32s(term_num)?;
+    let kths = cur.i32s(term_num)?;
+    let kth_scores = cur.f32s(term_num)?;
     let prefix = cur.u64s(term_num + 1)?;
     let sum = *prefix.last().unwrap_or(&0) as usize;
     if sum > bytes.len() {
@@ -517,6 +538,8 @@ pub(super) fn parse_reference(
     Ok(ReferenceTables {
         block_size,
         term_num,
+        kths,
+        kth_scores,
         term_block_starts,
         ivt_block_ids: block_ids,
         ivt_max_scores: max_scores,
@@ -530,4 +553,269 @@ pub(super) fn parse_reference(
         doc_ids,
         has_negative,
     })
+}
+
+/// Byte positions of a reference image's sections, all relative to the start
+/// of the BMP image. No posting table is decoded; slices stay in the mmap.
+pub(super) struct RefMappedHeader {
+    pub block_size: usize,
+    pub term_num: usize,
+    pub block_num: usize,
+    pub doc_num: usize,
+    pub term_width: usize,
+    pub kth_at: usize,
+    pub kth_score_at: usize,
+    pub ivt_prefix_at: usize,
+    pub ivt_block_ids_at: usize,
+    pub ivt_max_scores_at: usize,
+    pub ivt_len: usize,
+    pub block_offsets_at: usize,
+    pub data_start: usize,
+    pub doc_ids_at: usize,
+}
+
+/// Pre-sliced byte views of one reference block. Built in O(1) after
+/// [`map_reference`] validated every block's prefix and extents at open.
+pub(super) struct RefBlockSlices<'a> {
+    pub term_count: usize,
+    /// `u64` prefix entries (little-endian, `term_count + 1` entries).
+    pub prefix: &'a [u8],
+    pub term_ids: &'a [u8],
+    pub offsets: &'a [u8],
+    pub values: &'a [u8],
+}
+
+#[inline]
+fn align_up(mut at: usize, align: usize) -> usize {
+    while !at.is_multiple_of(align) {
+        at += 1;
+    }
+    at
+}
+
+fn trunc(len: usize, need: usize) -> FormatError {
+    FormatError::Truncated { need, got: len }
+}
+
+/// Validates a reference image in place and records its section offsets.
+/// Touches only headers and the IVT prefix/ids, not posting values, so pages
+/// holding forward payloads fault in lazily on query access.
+pub(super) fn map_reference(bytes: &[u8], width: IdxWidth) -> Result<RefMappedHeader, FormatError> {
+    let len = bytes.len();
+    let term_width = width_bytes(width);
+    let mut cur = Cursor { buf: bytes, at: 0 };
+
+    let term_num = checked_len(cur.u64()?, bytes)?;
+    cur.align(4);
+    let kth_at = cur.at;
+    cur.take(
+        term_num
+            .checked_mul(4)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+    let kth_score_at = cur.at;
+    cur.take(
+        term_num
+            .checked_mul(4)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+
+    cur.align(8);
+    let ivt_prefix_at = cur.at;
+    let prefix_bytes = cur.take(
+        (term_num + 1)
+            .checked_mul(8)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+    let mut prev_prefix = 0u64;
+    for (i, b) in prefix_bytes.as_chunks::<8>().0.iter().enumerate() {
+        let v = u64::from_le_bytes(*b);
+        if (i == 0 && v != 0) || (i > 0 && v < prev_prefix) {
+            return Err(FormatError::Invalid("BMP ivt prefix order".into()));
+        }
+        prev_prefix = v;
+    }
+    let ivt_len = usize::try_from(prev_prefix)
+        .map_err(|_| FormatError::Invalid("BMP ivt prefix overflow".into()))?;
+    if ivt_len > len {
+        return Err(FormatError::Truncated {
+            need: ivt_len,
+            got: len,
+        });
+    }
+    let ivt_block_ids_at = cur.at;
+    cur.take(
+        ivt_len
+            .checked_mul(4)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+    let ivt_max_scores_at = cur.at;
+    cur.take(
+        ivt_len
+            .checked_mul(4)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+
+    let block_size = checked_len(cur.u64()?, bytes)?;
+    if block_size == 0 {
+        return Err(FormatError::Invalid("BMP block_size is zero".into()));
+    }
+    let block_num = checked_len(cur.u64()?, bytes)?;
+    let block_offsets_at = cur.at;
+    let offsets_bytes = cur.take(
+        (block_num + 1)
+            .checked_mul(8)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+    let mut prev_off = 0u64;
+    for (i, b) in offsets_bytes.as_chunks::<8>().0.iter().enumerate() {
+        let v = u64::from_le_bytes(*b);
+        if (i == 0 && v != 0) || (i > 0 && v < prev_off) {
+            return Err(FormatError::Invalid("BMP block offset order".into()));
+        }
+        prev_off = v;
+    }
+    let data_start = cur.at;
+    let last_block_rel = usize::try_from(prev_off)
+        .map_err(|_| FormatError::Invalid("BMP block end overflow".into()))?;
+    let data_end = data_start
+        .checked_add(last_block_rel)
+        .ok_or_else(|| trunc(len, usize::MAX))?;
+    if data_end > len {
+        return Err(trunc(len, data_end));
+    }
+
+    for block in 0..block_num {
+        let rel_lo =
+            u64::from_le_bytes(offsets_bytes[block * 8..block * 8 + 8].try_into().unwrap());
+        let rel_hi = u64::from_le_bytes(
+            offsets_bytes[(block + 1) * 8..(block + 1) * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let blo = data_start + rel_lo as usize;
+        let bhi = data_start + rel_hi as usize;
+        // Validate within the full-image coordinates so alignment matches
+        // `ReferenceEncoder` / `parse_reference` (image-relative).
+        let mut bc = Cursor {
+            buf: bytes,
+            at: blo,
+        };
+        let terms_u64 = bc.u64()?;
+        if bc.at > bhi {
+            return Err(trunc(len, bc.at));
+        }
+        let terms = checked_len(terms_u64, bytes)?;
+        if terms > (bhi - blo) / 8 {
+            return Err(trunc(len, blo));
+        }
+        let tp = bc.u64s(terms + 1)?;
+        if bc.at > bhi {
+            return Err(trunc(len, bc.at));
+        }
+        let mut pprev = 0u64;
+        for &p in &tp {
+            if p < pprev {
+                return Err(FormatError::Invalid("BMP term prefix order".into()));
+            }
+            pprev = p;
+        }
+        let total = usize::try_from(*tp.last().unwrap_or(&0))
+            .map_err(|_| FormatError::Invalid("BMP block postings overflow".into()))?;
+        bc.align(term_width);
+        bc.take(
+            terms
+                .checked_mul(term_width)
+                .ok_or_else(|| trunc(len, usize::MAX))?,
+        )?;
+        if bc.at > bhi {
+            return Err(trunc(len, bc.at));
+        }
+        bc.bytes(total)?;
+        bc.f32s(total)?;
+        if bc.at > bhi {
+            return Err(trunc(len, bc.at));
+        }
+    }
+
+    let doc_cur_pos = data_end;
+    let mut dc = Cursor {
+        buf: bytes,
+        at: doc_cur_pos,
+    };
+    let doc_num = checked_len(dc.u64()?, bytes)?;
+    dc.align(4);
+    let doc_ids_at = dc.at;
+    dc.take(
+        doc_num
+            .checked_mul(4)
+            .ok_or_else(|| trunc(len, usize::MAX))?,
+    )?;
+
+    // Validate IVT block ids now so query bound loops index `bounds` safely.
+    let ivt_ids_bytes = &bytes[ivt_block_ids_at..ivt_block_ids_at + ivt_len * 4];
+    for b in ivt_ids_bytes.as_chunks::<4>().0 {
+        let id = i32::from_le_bytes(*b);
+        if id < 0 || id as usize >= block_num {
+            return Err(FormatError::Invalid("BMP ivt block id out of range".into()));
+        }
+    }
+
+    Ok(RefMappedHeader {
+        block_size,
+        term_num,
+        block_num,
+        doc_num,
+        term_width,
+        kth_at,
+        kth_score_at,
+        ivt_prefix_at,
+        ivt_block_ids_at,
+        ivt_max_scores_at,
+        ivt_len,
+        block_offsets_at,
+        data_start,
+        doc_ids_at,
+    })
+}
+
+/// Extracts the pre-sliced byte views of `block` (inbounds guaranteed by
+/// `map_reference`, with defensive slice checks returning None on corruption).
+pub(super) fn ref_block_slices<'a>(
+    bytes: &'a [u8],
+    header: &RefMappedHeader,
+    block: usize,
+) -> Option<RefBlockSlices<'a>> {
+    if block >= header.block_num {
+        return None;
+    }
+    let rel_lo = read_u64_le_ref(bytes, header.block_offsets_at + block * 8)? as usize;
+    let blo = header.data_start.checked_add(rel_lo)?;
+    let term_count_pos = align_up(blo, 8);
+    let terms = read_u64_le_ref(bytes, term_count_pos)? as usize;
+    let prefix_start = term_count_pos + 8;
+    let prefix_end = prefix_start.checked_add((terms + 1) * 8)?;
+    let prefix = bytes.get(prefix_start..prefix_end)?;
+    let total = read_u64_le_ref(bytes, prefix_end - 8)? as usize;
+    let terms_at = align_up(prefix_end, header.term_width);
+    let terms_end = terms_at.checked_add(terms.checked_mul(header.term_width)?)?;
+    let offs_end = terms_end.checked_add(total)?;
+    let vals_end = align_up(offs_end, 4).checked_add(total.checked_mul(4)?)?;
+    if vals_end > bytes.len() {
+        return None;
+    }
+    Some(RefBlockSlices {
+        term_count: terms,
+        prefix,
+        term_ids: bytes.get(terms_at..terms_end)?,
+        offsets: bytes.get(terms_end..offs_end)?,
+        values: bytes.get(align_up(offs_end, 4)..vals_end)?,
+    })
+}
+
+#[inline]
+fn read_u64_le_ref(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes
+        .get(at..at.checked_add(8)?)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }

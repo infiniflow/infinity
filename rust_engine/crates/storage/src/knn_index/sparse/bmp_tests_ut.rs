@@ -357,3 +357,326 @@ fn fst_term_dictionary_rejects_duplicates_and_corruption() {
     }
     assert!(BmpReader::from_bytes(&image, IdxWidth::I32).is_err());
 }
+
+fn brute_force_topk(
+    docs: &[SparseDoc],
+    query: &[(i32, f32)],
+    topk: usize,
+    allow: impl Fn(usize) -> bool,
+) -> Vec<(usize, f32)> {
+    let mut all: Vec<(usize, f32)> = docs
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| allow(*idx))
+        .map(|(idx, (_, entries))| {
+            let s: f32 = query
+                .iter()
+                .map(|&(t, qv)| {
+                    entries
+                        .iter()
+                        .find(|(dt, _)| *dt == t)
+                        .map(|(_, v)| qv * v)
+                        .unwrap_or(0.0)
+                })
+                .sum();
+            (idx, s)
+        })
+        .collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.truncate(topk.min(all.len()));
+    all
+}
+
+#[test]
+fn reference_mapped_is_zero_copy_and_matches_flat_and_brute_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ref_mapped.bmp");
+    let mut state = 12345u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 11
+    };
+    let docs: Vec<SparseDoc> = (0..517u64)
+        .map(|i| {
+            let mut entries: Vec<(i32, f32)> = Vec::new();
+            for _ in 0..(3 + (next_u64() % 30)) {
+                let t = (next_u64() % 300) as i32;
+                let v = ((next_u64() % 1000) as f32) / 32.0;
+                entries.push((t, v));
+            }
+            entries.sort_by_key(|e| e.0);
+            entries.dedup_by_key(|e| e.0);
+            (i, entries)
+        })
+        .collect();
+    let bytes = encode_bmp_reference(16, IdxWidth::I32, &docs, 300);
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+    assert!(mapped.is_mapped());
+    assert!(mapped.ref_mapped.is_some());
+    assert_eq!(mapped.doc_count(), docs.len());
+    assert_eq!(mapped.doc_id_bounds(), Some((0, docs.len() as u32 - 1)));
+    let flat = BmpReader::from_bytes(&bytes, IdxWidth::I32).unwrap();
+    assert!(!flat.is_mapped());
+    assert_eq!(
+        mapped.decode_sparse_docs(),
+        docs.iter()
+            .map(|(r, e)| (*r, e.clone()))
+            .collect::<Vec<_>>()
+    );
+    let mut streamed = Vec::new();
+    mapped.for_each_sparse_doc(|row, entries| streamed.push((row, entries)));
+    assert_eq!(streamed, mapped.decode_sparse_docs());
+
+    let queries = [
+        vec![(1i32, 1.0f32), (5, 0.5), (7, 2.0)],
+        vec![(2i32, 0.25), (100, 1.5), (199, 3.0)],
+        vec![(5i32, -1.0), (9, 2.0)],
+        vec![(-1i32, 1.0), (299, 0.5)],
+        vec![],
+    ];
+    for q in &queries {
+        for topk in [1usize, 5, 16, 64, 600] {
+            for opts in [
+                BmpSearchOptions::default(),
+                BmpSearchOptions {
+                    beta: 0.6,
+                    ..BmpSearchOptions::default()
+                },
+            ] {
+                let m = mapped.search(q, topk, opts);
+                let f = flat.search(q, topk, opts);
+                assert_eq!(m, f, "mapped vs flat query {q:?} topk {topk} opts {opts:?}");
+                if opts.beta == 1.0 && q.iter().all(|(_, v)| *v >= 0.0) {
+                    let exact = brute_force_topk(&docs, q, topk, |_| true);
+                    // BMP skips ub==0 blocks and back-fills zero-score rows
+                    // in block order, so ties at 0.0 can name different rows
+                    // than a global (score, id) sort; scores and per-row
+                    // exact scores must still agree.
+                    assert_eq!(m.len(), exact.len());
+                    for (i, &(row, score)) in m.iter().enumerate() {
+                        assert!(
+                            (score - exact[i].1).abs() < 1e-5,
+                            "query {q:?} topk {topk}: {m:?} vs {exact:?}"
+                        );
+                        let (_, entries) = &docs[row];
+                        let true_s: f32 = q
+                            .iter()
+                            .map(|&(t, qv)| {
+                                entries
+                                    .iter()
+                                    .find(|(dt, _)| *dt == t)
+                                    .map(|(_, v)| qv * v)
+                                    .unwrap_or(0.0)
+                            })
+                            .sum();
+                        assert!((true_s - score).abs() < 1e-5);
+                    }
+                }
+            }
+            let mf = mapped.search_filtered(q, topk, BmpSearchOptions::default(), |d| d % 3 == 0);
+            let ff = flat.search_filtered(q, topk, BmpSearchOptions::default(), |d| d % 3 == 0);
+            assert_eq!(mf, ff);
+            assert!(mf.iter().all(|&(r, _)| r % 3 == 0));
+        }
+    }
+    let _ = mapped.search(&queries[0], 10, BmpSearchOptions::default());
+    assert!(
+        mapped.heap_bytes() <= bytes.len() / 4 + 8192,
+        "reference mapped heap {} vs image {}",
+        mapped.heap_bytes(),
+        bytes.len()
+    );
+}
+
+#[test]
+fn reference_mapped_signed_values_match_brute_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ref_signed.bmp");
+    let docs: Vec<SparseDoc> = (0..200u64)
+        .map(|i| {
+            let mut e = vec![((i % 13) as i32, ((i % 7) as f32) - 3.0)];
+            if i % 5 == 0 {
+                e.push((20, -5.0));
+            }
+            (i, e)
+        })
+        .collect();
+    let bytes = encode_bmp_reference(8, IdxWidth::I16, &docs, 32);
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = BmpReader::open(&path, IdxWidth::I16).unwrap();
+    assert!(mapped.is_mapped());
+    for q in [
+        vec![(0i32, 1.0f32), (3, -2.0)],
+        vec![(2i32, -1.5), (20, 1.0)],
+        vec![(20i32, -3.0)],
+    ] {
+        for topk in [1usize, 10, 50] {
+            let got = mapped.search(&q, topk, BmpSearchOptions::default());
+            let exact = brute_force_topk(&docs, &q, topk, |_| true);
+            for (g, e) in got.iter().zip(&exact) {
+                assert!((g.1 - e.1).abs() < 1e-4, "{got:?} vs {exact:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reference_mapped_at_embedded_offset_works_like_cold_smve_loader() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<SparseDoc> = (0..70u64)
+        .map(|i| {
+            (
+                i * 3,
+                vec![((i % 9) as i32, 1.0 + (i % 4) as f32), (11, 0.5)],
+            )
+        })
+        .collect();
+    let bmp = encode_bmp_reference(16, IdxWidth::I32, &docs, 16);
+    for prefix_len in [16usize, 20, 37, 100] {
+        let mut image = vec![0u8; prefix_len];
+        image.extend_from_slice(&bmp);
+        let path = dir.path().join(format!("smve_like_{prefix_len}.bin"));
+        std::fs::write(&path, &image).unwrap();
+        let map = crate::format::open_mapped_file(&path).unwrap();
+        let r = BmpReader::open_mapped_at(map, prefix_len, IdxWidth::I32).unwrap();
+        assert!(r.is_mapped());
+        assert_eq!(r.doc_count(), docs.len());
+        assert_eq!(
+            r.decode_sparse_docs(),
+            docs.iter()
+                .map(|(id, e)| (*id, e.clone()))
+                .collect::<Vec<_>>()
+        );
+        let q = vec![(2i32, 1.0), (11, 1.0)];
+        assert_eq!(
+            r.search(&q, 5, BmpSearchOptions::default()),
+            BmpReader::from_bytes(&bmp, IdxWidth::I32).unwrap().search(
+                &q,
+                5,
+                BmpSearchOptions::default()
+            )
+        );
+    }
+}
+
+#[test]
+fn reference_threshold_from_block_maxima_and_file_kth_are_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ref_kth.bmp");
+    // 100 blocks: term 1 heavy in block 0, decaying elsewhere; plus random terms.
+    let mut docs: Vec<SparseDoc> = Vec::new();
+    for i in 0..1600u64 {
+        let b = i / 16;
+        let v = if b < 3 { 50.0 - (b as f32) } else { 0.1 };
+        let mut e = vec![(1i32, v)];
+        if i % 3 == 0 {
+            e.push((((i % 20) + 5) as i32, 0.5 + (i % 7) as f32));
+        }
+        docs.push((i, e));
+    }
+    let bytes = encode_bmp_reference(16, IdxWidth::I32, &docs, 32);
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+    assert!(mapped.is_mapped());
+
+    // Patch file-level kth (as C++ `Optimize(topk=10)` does) for term 1.
+    // kth_at = 8 (u64 term_num at 0), kth_score_at aligned 4 after kths.
+    let mut patched = bytes.clone();
+    let term_num = u64::from_le_bytes(patched[0..8].try_into().unwrap()) as usize;
+    let kth_score_at = (8 + term_num * 4 + 3) & !3;
+    // 10th largest value of term 1: blocks 0..3 contribute 16 docs of 50,49,48
+    // and block 3+ have 0.1. So 10th largest posting is 50.0.
+    patched[8..12].copy_from_slice(&10i32.to_le_bytes());
+    patched[kth_score_at..kth_score_at + 4].copy_from_slice(&50.0f32.to_le_bytes());
+    std::fs::write(&path, &patched).unwrap();
+    let mapped_k = BmpReader::open(&path, IdxWidth::I32).unwrap();
+
+    for r in [&mapped, &mapped_k] {
+        for topk in [1usize, 5, 10, 30, 120] {
+            for q in [vec![(1i32, 1.0f32)], vec![(1i32, 0.5), (7, 1.0)]] {
+                let got = r.search(&q, topk, BmpSearchOptions::default());
+                let exact = brute_force_topk(&docs, &q, topk, |_| true);
+                assert_eq!(
+                    got.iter().map(|&(row, _)| row).collect::<Vec<_>>(),
+                    exact.iter().map(|&(row, _)| row).collect::<Vec<_>>(),
+                    "topk {topk} q {q:?}: {got:?} vs {exact:?}"
+                );
+            }
+            // Filtered queries must NOT use the global threshold (doc 0..47
+            // dominate it) and still find the best allowed rows.
+            let gf = r.search_filtered(&[(1, 1.0)], topk, BmpSearchOptions::default(), |d| d >= 64);
+            let ef = brute_force_topk(&docs, &[(1, 1.0)], topk, |d| d >= 64);
+            assert_eq!(
+                gf.iter().map(|&(row, _)| row).collect::<Vec<_>>(),
+                ef.iter().map(|&(row, _)| row).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn rbmpq_mixed_block_widths_roundtrip_and_preserve_u8_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.bmp");
+    let mut docs: Vec<SparseDoc> = Vec::new();
+    for i in 0..256u64 {
+        let b = i / 16;
+        let v = if b % 3 == 1 {
+            // Non-decimal-grid float: fails exact u8 and u16 grids -> u16 lossy.
+            1.2345679 + (i % 5) as f32 * 0.12345679
+        } else {
+            // Exact u8 grid: multiples of 0.25.
+            1.0 + ((i % 4) as f32) * 0.25
+        };
+        docs.push((i, vec![(1, v), (2, 0.5)]));
+    }
+    let bytes = encode_bmp(16, IdxWidth::I32, &docs, 8);
+    assert_ne!(bytes[31] & 4, 0, "expected per-block score width flag");
+    let flat = BmpReader::from_bytes(&bytes, IdxWidth::I32).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+    assert!(mapped.is_mapped());
+    for topk in [1usize, 7, 50] {
+        assert_eq!(
+            mapped.search(&[(1, 1.0), (2, 0.5)], topk, BmpSearchOptions::default()),
+            flat.search(&[(1, 1.0), (2, 0.5)], topk, BmpSearchOptions::default()),
+            "mapped vs flat on mixed-width RBMPQ"
+        );
+    }
+    assert_eq!(mapped.doc_id_bounds(), Some((0, 255)));
+}
+
+#[test]
+fn query_cut_bounds_only_keep_subset_but_block_scoring_uses_full_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qcut.bmp");
+    let docs: Vec<SparseDoc> = vec![(0, vec![(1, 10.0), (2, 1.0)]), (1, vec![(1, 5.0)])];
+    let bytes = encode_bmp_reference(16, IdxWidth::I32, &docs, 8);
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+    let q = vec![(1i32, 10.0f32), (2, 1.0)];
+    // beta = 0.5 drops term 2 from scoring -> doc 0 scores 100.
+    let b_hits = mapped.search(
+        &q,
+        2,
+        BmpSearchOptions {
+            beta: 0.5,
+            ..BmpSearchOptions::default()
+        },
+    );
+    assert!((b_hits.iter().find(|(r, _)| *r == 0).unwrap().1 - 100.0).abs() < 1e-5);
+    // query_cut = 1 restricts IVT bounds to term 1, but doc 0's block is
+    // scored with the full query -> 10*10 + 1*1 = 101.
+    let qc_hits = mapped.search(
+        &q,
+        2,
+        BmpSearchOptions {
+            query_cut: 1,
+            ..BmpSearchOptions::default()
+        },
+    );
+    assert!((qc_hits.iter().find(|(r, _)| *r == 0).unwrap().1 - 101.0).abs() < 1e-5);
+}

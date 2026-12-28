@@ -3112,6 +3112,7 @@ const MATCH_SPARSE_KEYS: &[&str] = &[
     "ignore_index",
     "filter",
     "topn",
+    "query_cut",
 ];
 
 const MATCH_OPTION_KEYS: &[&str] = &[
@@ -11860,6 +11861,14 @@ impl Engine {
         }
         let block_size = self.sparse_block_size(table, index_id)?;
         let mut index = SparseIndex::new(width, store, block_size);
+        index.bp_reorder = self
+            .storage
+            .catalog
+            .indexes_of_table(table)?
+            .into_iter()
+            .find(|im| im.id == index_id)
+            .map(|im| crate::index_bp_reorder(&im))
+            .unwrap_or(false);
         self.attach_sparse_chunk_root(table, index_id, &mut index);
         // The column type carries the declared bound (`SPARSE(float,int8,8)`);
         // the reference uses it as the index's term space.
@@ -15399,16 +15408,29 @@ impl Engine {
             }
             .ok();
             if let Some(index) = index {
-                let empty_dead = common::RowBitmap::new();
-                let dead = tombstones.map(|t| t.as_ref()).unwrap_or(&empty_dead);
                 let bmp_options = parse_bmp_search_options(with_opts, params);
-                let hits = index.read().unwrap().search(
-                    &qv,
-                    topn.max(1),
-                    dead,
-                    bmp_options,
-                    allowed.map(|m| m.as_ref()),
-                )?;
+                // Pure-CPU BMP scoring holds a lock on the index: run it on the
+                // blocking pool so the async worker stays free (AGENTS.md §7.2).
+                let search_idx = index.clone();
+                let dead_owned = tombstones.cloned();
+                let allowed_owned = allowed.cloned();
+                let hits = crate::scheduler::scheduler()
+                    .spawn_blocking(move || {
+                        let guard = search_idx.read().unwrap_or_else(|p| p.into_inner());
+                        let empty_dead = common::RowBitmap::new();
+                        let dead_ref = dead_owned
+                            .as_ref()
+                            .map(|d| d.as_ref())
+                            .unwrap_or(&empty_dead);
+                        guard.search(
+                            &qv,
+                            topn.max(1),
+                            dead_ref,
+                            bmp_options,
+                            allowed_owned.as_ref().map(|m| m.as_ref()),
+                        )
+                    })
+                    .await?;
                 let out = self.materialize_index_hits(table, &hits, threshold, columns, schema)?;
                 return Ok(Some(out));
             }

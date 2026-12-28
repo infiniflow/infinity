@@ -1003,6 +1003,23 @@ pub(crate) fn index_block_size(im: &catalog::IndexMeta) -> usize {
         .unwrap_or(index::sparse::BMP_BLOCK_SIZE)
 }
 
+/// `WITH (bp_reorder = true)` on a BMP index: opt-in recursive graph bisection
+/// document grouping at seal/merge time. Off by default so default chunk bytes
+/// stay identical to the reference's row-order image; enabling it trades a
+/// one-time CPU cost at seal/merge for tighter block maxima and smaller chunks.
+pub(crate) fn index_bp_reorder(im: &catalog::IndexMeta) -> bool {
+    im.options
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("bp_reorder"))
+        .map(|(_, v)| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "t" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn sparse_idx_width(type_text: &str) -> storage::bmp::IdxWidth {
     use storage::bmp::IdxWidth;
     let t = type_text.to_ascii_uppercase();
