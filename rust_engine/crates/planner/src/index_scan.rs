@@ -935,7 +935,7 @@ impl ExpressionInfoTree<IndexScanInfo> {
             Expr::FullText(..) => tree.info = IndexScanInfo::FilterFulltextExpr,
             Expr::Cmp(a, op, b) => {
                 tree.children = vec![Self::build(a, catalog), Self::build(b, catalog)];
-                tree.info = compare_scan_info(&tree.children, *op);
+                tree.info = compare_scan_info(a, b, &tree.children, *op);
             }
             Expr::And(a, b) | Expr::Or(a, b) => {
                 tree.children = vec![Self::build(a, catalog), Self::build(b, catalog)];
@@ -965,11 +965,63 @@ fn column_scan_info(catalog: &IndexCatalog, index: usize) -> IndexScanInfo {
     }
 }
 
-fn compare_scan_info(children: &[ExpressionInfoTree<IndexScanInfo>], op: CmpOp) -> IndexScanInfo {
+fn compare_scan_info(
+    a: &Expr,
+    b: &Expr,
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+    op: CmpOp,
+) -> IndexScanInfo {
     if op == CmpOp::Ne {
         return IndexScanInfo::UnknownExpr;
     }
+    if let Some(info) = json_boolean_compare_info(a, b, children, op) {
+        return info;
+    }
     classify_compare(children[0].info, children[1].info, op == CmpOp::Eq)
+}
+
+fn is_json_boolean_function(expr: &Expr) -> bool {
+    matches!(expr, Expr::Func { name, .. } if is_json_boolean_function_name(name))
+}
+
+fn is_json_boolean_function_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("json_contains") || name.eq_ignore_ascii_case("json_exists_path")
+}
+
+// Parser and Thrift both encode TRUE/FALSE as string literals.
+fn boolean_literal_value(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Literal(Value::Bool(b)) => Some(*b),
+        Expr::Literal(Value::Str(s)) if s.eq_ignore_ascii_case("true") => Some(true),
+        Expr::Literal(Value::Str(s)) if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+fn json_boolean_compare_info(
+    a: &Expr,
+    b: &Expr,
+    children: &[ExpressionInfoTree<IndexScanInfo>],
+    op: CmpOp,
+) -> Option<IndexScanInfo> {
+    let (func_info, other) = if is_json_boolean_function(a) {
+        (children.first()?.info, b)
+    } else if is_json_boolean_function(b) {
+        (children.get(1)?.info, a)
+    } else {
+        return None;
+    };
+    // Only `func = true` narrows to positive terms; negated forms stay on the row filter.
+    Some(
+        if func_info == IndexScanInfo::JsonSecondaryIndexFunctionExpr
+            && op == CmpOp::Eq
+            && boolean_literal_value(other) == Some(true)
+        {
+            IndexScanInfo::JsonSecondaryIndexFunctionExpr
+        } else {
+            IndexScanInfo::UnknownExpr
+        },
+    )
 }
 
 fn logical_scan_info(
@@ -1006,7 +1058,7 @@ fn function_scan_info(
     if let Some(info) = logical_function_info(&upper, children) {
         return info;
     }
-    if let Some(info) = compare_function_info(name, children) {
+    if let Some(info) = compare_function_info(name, args, children) {
         return info;
     }
     if is_json_index_function(name) {
@@ -1039,11 +1091,16 @@ fn logical_function_info(
 
 fn compare_function_info(
     name: &str,
+    args: &[Expr],
     children: &[ExpressionInfoTree<IndexScanInfo>],
 ) -> Option<IndexScanInfo> {
     let op = compare_op(name)?;
-    Some(if children.len() == 2 {
-        classify_compare(children[0].info, children[1].info, op == CmpOp::Eq)
+    Some(if children.len() == 2 && args.len() == 2 {
+        if let Some(info) = json_boolean_compare_info(&args[0], &args[1], children, op) {
+            info
+        } else {
+            classify_compare(children[0].info, children[1].info, op == CmpOp::Eq)
+        }
     } else {
         IndexScanInfo::UnknownExpr
     })
@@ -1073,6 +1130,10 @@ fn json_index_function_info(args: &[Expr], catalog: &IndexCatalog) -> Option<Ind
     let Expr::Column(i) = args.first()? else {
         return None;
     };
+    // Path/token arguments must be constants to build an index term.
+    if args.iter().skip(1).any(expr_has_column) {
+        return None;
+    }
     let col = catalog.column_names.get(*i)?;
     let info = catalog.secondary.get(col)?;
     info.json
@@ -2666,6 +2727,10 @@ fn json_compare_evaluator(
         return Ok(IndexFilterEvaluator::AllTrue);
     };
     let func_name = name.to_ascii_lowercase();
+    // Boolean JSON predicates are not extract-style value comparisons.
+    if is_json_boolean_function_name(&func_name) {
+        return Ok(IndexFilterEvaluator::AllTrue);
+    }
     let path = json_path_value(args, "$");
     let raw = FilterExpressionPushDownHelper::calc_value_result(value_expr)?;
     let mut compare = filter_compare_of(op)
@@ -2784,11 +2849,14 @@ fn json_int_term_range(
 }
 
 fn json_function_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Result<IndexFilterEvaluator> {
-    let Expr::Func { name, args } = expr else {
+    let Some(func_expr) = json_function_source(expr) else {
+        return Ok(IndexFilterEvaluator::AllTrue);
+    };
+    let Expr::Func { name, args } = func_expr else {
         return Ok(IndexFilterEvaluator::AllTrue);
     };
     let func_name = name.to_ascii_lowercase();
-    let (column, kind) = json_column_kind(expr, catalog)?;
+    let (column, kind) = json_column_kind(func_expr, catalog)?;
     let mut compare = FilterCompareType::Equal;
     let (path, value) = json_function_args(&func_name, args)?;
     let term =
@@ -2810,6 +2878,39 @@ fn json_function_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Result<IndexF
         }
     }
     Ok(IndexFilterEvaluator::Secondary(evaluator))
+}
+
+/// The JSON function call an evaluator answers (bare or compared with `true`).
+fn json_function_source(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        // Also unwrap a comparison encoded as a call.
+        Expr::Func { name, args } => {
+            if let Some(op) = compare_op(name) {
+                if args.len() == 2 {
+                    json_boolean_compare_source(&args[0], &args[1], op)
+                } else {
+                    None
+                }
+            } else {
+                Some(expr)
+            }
+        }
+        Expr::Cmp(a, op, b) => json_boolean_compare_source(a, b, *op),
+        _ => None,
+    }
+}
+
+fn json_boolean_compare_source<'a>(a: &'a Expr, b: &'a Expr, op: CmpOp) -> Option<&'a Expr> {
+    if op != CmpOp::Eq {
+        return None;
+    }
+    if is_json_boolean_function(a) && boolean_literal_value(b) == Some(true) {
+        Some(a)
+    } else if is_json_boolean_function(b) && boolean_literal_value(a) == Some(true) {
+        Some(b)
+    } else {
+        None
+    }
 }
 
 fn json_column_kind(expr: &Expr, catalog: &IndexCatalog) -> Result<(usize, ColumnKind)> {

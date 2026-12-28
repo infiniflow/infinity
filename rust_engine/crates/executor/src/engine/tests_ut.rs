@@ -13514,6 +13514,173 @@ mod tests {
         assert_eq!(rows(&e, q).await, both);
     }
 
+    /// Regression: `json_contains` / `json_exists_path` compared with `true` still push
+    /// the membership/path term on a JSON index; `= false` stays residual.
+    #[tokio::test]
+    async fn json_boolean_function_comparisons_push_down_correctly() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE jc (id INT, doc JSON, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            r#"INSERT INTO jc VALUES (1, '["a","b"]', 'hello world'), (2, '["b"]', 'hello there'), (3, '["a"]', 'other text');"#,
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX idx_jc_doc ON jc (doc);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX idx_jc_body ON jc (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let ids = |values: &[&str]| -> Vec<Vec<String>> {
+            values.iter().map(|v| vec![v.to_string()]).collect()
+        };
+        assert_eq!(
+            rows(&e, r#"SELECT id FROM jc WHERE json_contains(doc, '"a"');"#).await,
+            ids(&["1", "3"])
+        );
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jc WHERE json_contains(doc, '"a"') = true;"#
+            )
+            .await,
+            ids(&["1", "3"])
+        );
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jc WHERE json_contains(doc, '"a"') = false;"#
+            )
+            .await,
+            ids(&["2"])
+        );
+        // With filter_fulltext this leaves the columnar fast path.
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jc WHERE (json_contains(doc, '"a"') = true) AND filter_fulltext('body', 'hello');"#
+            )
+            .await,
+            ids(&["1"])
+        );
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jc WHERE (json_contains(doc, '"a"') = true) AND filter_fulltext('body', 'hello') AND id > 0;"#
+            )
+            .await,
+            ids(&["1"])
+        );
+
+        e.execute("CREATE TABLE jm (id INT, meta JSON);")
+            .await
+            .unwrap();
+        e.execute(
+            r#"INSERT INTO jm VALUES (1, '{"tags":["a"]}'), (2, '{"tags":["b"]}'), (3, '{}');"#,
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX idx_jm_meta ON jm (meta);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jm WHERE json_contains(meta, '$.tags', '"a"') = true;"#
+            )
+            .await,
+            ids(&["1"])
+        );
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jm WHERE json_exists_path(meta, '$.tags') = true;"#
+            )
+            .await,
+            ids(&["1", "2"])
+        );
+        assert_eq!(
+            rows(
+                &e,
+                r#"SELECT id FROM jm WHERE json_exists_path(meta, '$.tags') = false;"#
+            )
+            .await,
+            ids(&["3"])
+        );
+    }
+
+    /// Dynamic path/token arguments must stay on the residual filter: they need
+    /// per-row values, so the JSON index must neither build a bogus empty-path
+    /// term nor fail planning.
+    #[tokio::test]
+    async fn json_dynamic_path_and_token_filters_match_with_and_without_index() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for (table, indexed) in [("jdc", true), ("jdn", false)] {
+            e.execute(&format!(
+                "CREATE TABLE {table} (id INT, doc JSON, meta JSON, jpath VARCHAR, jtoken VARCHAR);"
+            ))
+            .await
+            .unwrap();
+            e.execute(&format!(
+                r#"INSERT INTO {table} VALUES
+                   (1, '["a"]', '{{"tags":["a"]}}', '$.tags', '"a"'),
+                   (2, '["b"]', '{{"tags":["b"]}}', '$.tags', '"a"'),
+                   (3, '["a"]', '{{"other":["a"]}}', '$.tags', '"b"'),
+                   (4, '["b"]', '{{"tags":["a"]}}', '$.missing', '"b"'),
+                   (5, '["a"]', '{{"tags":["a"]}}', '$.tags', '"z"');"#
+            ))
+            .await
+            .unwrap();
+            if indexed {
+                e.execute(&format!("CREATE INDEX idx_{table}_doc ON {table} (doc);"))
+                    .await
+                    .unwrap();
+                e.execute(&format!("CREATE INDEX idx_{table}_meta ON {table} (meta);"))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let ids = |values: &[&str]| -> Vec<Vec<String>> {
+            values.iter().map(|v| vec![v.to_string()]).collect()
+        };
+        let cases: [(&str, &[&str]); 12] = [
+            ("json_exists_path(meta, jpath)", &["1", "2", "5"]),
+            ("json_exists_path(meta, jpath) = true", &["1", "2", "5"]),
+            ("json_exists_path(meta, jpath) = false", &["3", "4"]),
+            ("json_contains(doc, jtoken)", &["1", "4"]),
+            ("json_contains(doc, jtoken) = true", &["1", "4"]),
+            ("json_contains(doc, jtoken) = false", &["2", "3", "5"]),
+            ("json_contains(meta, '$.tags', jtoken)", &["1"]),
+            ("json_contains(meta, '$.tags', jtoken) = true", &["1"]),
+            (
+                "json_contains(meta, '$.tags', jtoken) = false",
+                &["2", "3", "4", "5"],
+            ),
+            ("json_contains(meta, jpath, jtoken)", &["1"]),
+            ("json_contains(meta, jpath, jtoken) = true", &["1"]),
+            (
+                "json_contains(meta, jpath, jtoken) = false",
+                &["2", "3", "4", "5"],
+            ),
+        ];
+        for table in ["jdc", "jdn"] {
+            for (pred, want) in cases {
+                let sql = format!("SELECT id FROM {table} WHERE {pred};");
+                assert_eq!(rows(&e, &sql).await, ids(want), "{table}: {pred}");
+            }
+        }
+    }
+
     /// `WITH (cardinality = low)` moves any column onto the bitmap layout, not
     /// just BOOL and JSON (`NewSecondaryIndexInMem` honours the option for every
     /// type).
