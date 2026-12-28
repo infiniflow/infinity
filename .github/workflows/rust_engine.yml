@@ -507,9 +507,15 @@ jobs:
         # flake reports the value it compared but not which path produced it,
         # and the stack is what separates "the code is wrong" from "the test
         # raced another one".
+        #
+        # `--exclude alloc-jemalloc`: it only backs the cli's optional
+        # `jemalloc-prof` feature and otherwise makes every workspace-wide build
+        # compile jemalloc from source (127 s). `--lib --bins --tests` skips the
+        # examples, which the macos `--all-targets` build and the clippy
+        # `--all-targets` hook already compile-check; there are no doc-tests.
         env:
           RUST_BACKTRACE: "1"
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests
       - name: smoke
         run: cargo run -q -p cli -- smoke /tmp/infinity-smoke
 
@@ -587,12 +593,12 @@ jobs:
       - name: Build the workspace (all targets)
         # The compile gate for the excluded crates' tests as well: every target
         # of every crate has to build on macOS.
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --exclude alloc-jemalloc
       - name: test
         env:
           RUST_BACKTRACE: "1"
           INFINITY_RESOURCE_PATH: ${{ github.workspace }}/resource
-        run: cargo test --workspace --exclude analyzer --exclude executor
+        run: cargo test --workspace --exclude analyzer --exclude executor --exclude alloc-jemalloc
       - name: smoke
         run: cargo run -q -p cli -- smoke "${RUNNER_TEMP}/infinity-smoke"
 
@@ -1304,7 +1310,7 @@ jobs:
         working-directory: rust_engine
         env:
           UV_PYTHON: "3.13"
-        run: cargo test --workspace --no-fail-fast -- --ignored
+        run: cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests --no-fail-fast -- --ignored
       - name: Slow reference cases (the gated half of --ignored)
         # The `slow:` set alone, and this one gates. Everything else is skipped
         # by name - `--skip` matches the test name, not the `#[ignore]` reason,
@@ -1345,7 +1351,7 @@ jobs:
           )
           args=()
           for name in "${skip[@]}"; do args+=("--skip" "$name"); done
-          cargo test --workspace --no-fail-fast -- --ignored "${args[@]}"
+          cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests --no-fail-fast -- --ignored "${args[@]}"
       - name: Build the server
         run: (cd rust_engine && cargo build --release -p cli)
       - uses: actions/setup-go@v5
