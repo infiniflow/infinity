@@ -1,24 +1,29 @@
-# `sccache` wraps rustc and keys each compilation on the compiler version, the
-# crate source, its features and the target triple, so a crate built after a
-# `cargo clean`, or by another checkout of this repo, is a cache hit instead of
-# a recompile. `rust_engine/target` reaches ~143 GB of build output, and a full
-# rebuild of the workspace and its dependencies takes ~5 minutes.
+# `sccache` wraps rustc and the C/C++ compilers and keys each compilation on
+# the compiler version, the source, its features and the target triple, so a
+# crate built after a `cargo clean`, or by another checkout of this repo, is a
+# cache hit instead of a recompile. `rust_engine/target` reaches ~143 GB of
+# build output, and a full rebuild of the workspace and its dependencies takes
+# ~5 minutes.
 #
 # This requires `sccache` on PATH (`cargo install sccache`, or the CI's
 # `mozilla-actions/sccache-action`). Cargo has no fallback: with the binary
 # missing, every build fails with "could not execute process `sccache`". To
-# build without it, override the setting for one command - `RUSTC_WRAPPER=`
-# (empty) cancels the wrapper.
+# build without it, override the settings for one command - `RUSTC_WRAPPER=
+# CC=clang CXX=clang++` (empty wrapper, plain compilers) cancels all three.
 [build]
 rustc-wrapper = "sccache"
 
 # The bundled RocksDB in `librocksdb-sys` is old enough that the local GCC 16
-# cannot compile it, so build it with clang (23), which can.
+# cannot compile it, so build it with clang (23), which can. Both compilers go
+# through sccache: the build scripts' C/C++ work (RocksDB, jemalloc, libgit2,
+# zstd, ring) is the largest single part of a cold build and is only cached
+# when the compiler itself is wrapped. With a warm cache the RocksDB build
+# script drops from 170 s (cold) to ~15 s.
 # (`ROCKSDB_LIB_DIR`/`ROCKSDB_INCLUDE_DIR` would link the system RocksDB 10.2
 # instead, but its headers no longer match the crate's FFI - see the plan.)
 [env]
-CC = "clang"
-CXX = "clang++"
+CC = "sccache clang"
+CXX = "sccache clang++"
 
 # One section per target triple, so each architecture gets its own baseline and
 # neither can affect the other. `cargo` only reads the section whose triple it
@@ -40,10 +45,17 @@ CXX = "clang++"
 # this workspace is dominated by the ~40 MB binary plus the static RocksDB, and
 # mold does that several times faster than the system `ld` without changing the
 # output.
+#
+# The parallel frontend (`--jobs-frontend`, renamed from `-Z threads`; it also
+# needs `-Z unstable-options`) speeds up the front end of the large crates: the
+# `executor` lib unit-test build dropped from 33.3 s to 24.2 s. Both are from
+# the pinned nightly toolchain; re-check them when the toolchain moves.
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
     "-C", "link-arg=-fuse-ld=mold",
     "-C", "target-cpu=native",
+    "-Z", "unstable-options",
+    "--jobs-frontend=8",
 ]
 
 # The CI override for this triple is
@@ -97,4 +109,6 @@ rustflags = [
 rustflags = [
     "-C", "link-arg=-fuse-ld=mold",
     "-C", "target-cpu=native",
+    "-Z", "unstable-options",
+    "--jobs-frontend=8",
 ]

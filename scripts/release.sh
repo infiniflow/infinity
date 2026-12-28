@@ -356,8 +356,15 @@ function build_rust() {
     fi
     # `RUSTC_WRAPPER` is cleared so a sccache binary that is not installed does
     # not fail the build; the release job installs the pinned toolchain itself.
+    # `.cargo/config.toml` wraps the C/C++ compilers with sccache too, so when
+    # the wrapper is cleared point the build scripts at the plain compilers.
+    local rustc_wrapper="${RUSTC_WRAPPER:-}"
+    local -a cc_env=()
+    if [[ -z "$rustc_wrapper" ]]; then
+        cc_env+=("CC=${CC:-clang}" "CXX=${CXX:-clang++}")
+    fi
     ( cd "$RUST_DIR" \
-        && "${build_env[@]}" RUSTC_WRAPPER="${RUSTC_WRAPPER:-}" \
+        && "${build_env[@]}" "${cc_env[@]}" RUSTC_WRAPPER="$rustc_wrapper" \
              cargo build --release -p cli -p embedded-ffi -p analyzer-ffi )
     local exe="$RUST_DIR/target/release/infinity"
     [[ -x "$exe" ]] || die "cargo produced no binary at $exe"

@@ -156,6 +156,8 @@ rust-checks:
       # clippy takes no file list, so this is whole-workspace; the workflow
       # only invokes the hook when the change touched Rust. `root` puts cargo
       # where rust_engine/rust-toolchain.toml (nightly, the index crate uses a
-      # feature) applies.
+      # feature) applies. `alloc-jemalloc` is excluded: it only backs the cli's
+      # optional `jemalloc-prof` feature and otherwise makes clippy run the
+      # jemalloc C build (127 s) on every run.
       root: "rust_engine/"
-      run: cargo clippy --workspace --all-targets -- -D warnings
+      run: cargo clippy --workspace --all-targets --exclude alloc-jemalloc -- -D warnings

@@ -145,11 +145,15 @@ sccache --start-server       # or run it as a service (see below)
 
 The cache is keyed by compiler version, crate source, features and target
 triple, so a rebuild after `cargo clean`, or a second checkout of this repo,
-reuses the results instead of recompiling. To build without it for one command,
-cancel the wrapper with an empty variable:
+reuses the results instead of recompiling. `rust_engine/` also wraps the C/C++
+compilers with sccache (`.cargo/config.toml` `[env]`), so RocksDB and the other
+native build scripts are cached too. To build without it for one command, cancel
+the wrapper with an empty variable:
 
 ```bash
 RUSTC_WRAPPER= cargo build
+# rust_engine/ also clears the C/C++ wrappers:
+RUSTC_WRAPPER= CC=clang CXX=clang++ cargo build
 ```
 
 A systemd user unit keeps the daemon running without a manual start:
