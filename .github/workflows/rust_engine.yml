@@ -249,6 +249,14 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: lefthook run rust-checks --no-auto-install
 
+      - name: clippy (alloc-jemalloc)
+        # `alloc-jemalloc` is excluded from the workspace-wide clippy hook and
+        # the workspace test commands: it only backs the cli's optional
+        # `jemalloc-prof` feature and otherwise costs a 127 s jemalloc C build.
+        # Lint it on its own so the profiling allocator still compiles and
+        # keeps passing the workspace lint policy.
+        run: cargo clippy -p alloc-jemalloc --all-targets -- -D warnings
+
       - name: deny
         # Informational: the action runs in its own container, where the pinned
         # nightly in rust_engine/rust-toolchain.toml is not installed (it is a
@@ -512,10 +520,14 @@ jobs:
         # `jemalloc-prof` feature and otherwise makes every workspace-wide build
         # compile jemalloc from source (127 s). `--lib --bins --tests` skips the
         # examples, which the macos `--all-targets` build and the clippy
-        # `--all-targets` hook already compile-check; there are no doc-tests.
+        # `--all-targets` hook already compile-check. Those flags also drop the
+        # doc-tests (`common::log`'s example), and cargo refuses to mix `--doc`
+        # with them, so the next step runs them separately.
         env:
           RUST_BACKTRACE: "1"
         run: cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests
+      - name: doctest
+        run: cargo test --workspace --exclude alloc-jemalloc --doc
       - name: smoke
         run: cargo run -q -p cli -- smoke /tmp/infinity-smoke
 

@@ -54,7 +54,7 @@ cd rust_engine
 | job | 矩阵 | 内容 |
 |---|---|---|
 | `quality` | — | `cargo fmt --all -- --check`（门禁）、`cargo clippy`（仅报告，工作区尚有存量 warning）、`cargo deny check` |
-| `unit` | arch | `cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests`（含 `analyzer`/`analyzer-ffi`），amd64 另跑 `cli smoke` 与 Gate A 基线（报告） |
+| `unit` | arch | `cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests` 与 `--doc`（含 `analyzer`/`analyzer-ffi`），amd64 另跑 `cli smoke` 与 Gate A 基线（报告） |
 | `build` | engine × arch | 参考版在仓库的 builder 镜像里编（arm64 交叉编译），重写版在对应架构的 runner 上原生编；各上传一个 `bin-<engine>-<arch>` |
 | `restart` | engine × arch | Gate C 的重启用例，二进制由矩阵决定；rust 格子经 `infinity_rust_shim.sh` 启动 |
 | `sdk` | engine × arch | Gate B：未改动的 Python SDK（`python/test_pysdk`）打两个引擎；PR 只跑 `not complex and not slow`，nightly / 手动另跑 `-m "slow and not complex"` 与 `python/parallel_test`（对应参考的 `reldeb_parallel_test`） |
