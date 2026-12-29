@@ -34,7 +34,6 @@
 //!      `upper_bound * alpha` is below the current k-th score,
 //!   5. optionally scores the tail rows that do not fill a whole block.
 
-use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::OnceLock;
 
@@ -81,12 +80,23 @@ pub fn search_workspace_bytes(
 pub type SparseVec = Vec<(u32, f32)>;
 
 /// `BMPAlgBase::SearchKnn` options.
-/// C++: `BmpSearchOptions` (`bmp_util.cppm:104`).
+/// C++: `BmpSearchOptions` (`bmp_util.cppm:104`), plus the opt-in
+/// `query_cut` IVT term limit (0 = off, the default).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BmpSearchOptions {
     pub alpha: f32,
     pub beta: f32,
     pub use_tail: bool,
+    /// When > 0 and smaller than the query's term count, only the `query_cut`
+    /// strongest query terms (by `|q_score|`) are used for IVT lookup and
+    /// block upper-bound accumulation. Candidate blocks are still scored
+    /// with the full `beta`-filtered query.
+    ///
+    /// Unlike `beta` (which drops weak terms from scoring too), scoring stays
+    /// exact over the kept candidate blocks. The upper bound and `alpha`
+    /// early stop only account for the kept subset, so this is an approximate
+    /// latency knob and is disabled by default (`query_cut = 0`).
+    pub query_cut: usize,
 }
 
 impl Default for BmpSearchOptions {
@@ -95,8 +105,32 @@ impl Default for BmpSearchOptions {
             alpha: 1.0,
             beta: 1.0,
             use_tail: true,
+            query_cut: 0,
         }
     }
+}
+
+/// Picks the query term subset used for IVT upper-bound accumulation when
+/// `query_cut` is enabled. Borrows `q` without allocating in the default case.
+pub fn select_query_cut<'a, T: Copy>(
+    q: &'a [T],
+    query_cut: usize,
+    weight: impl Fn(&T) -> f32,
+    term: impl Fn(&T) -> i64,
+) -> std::borrow::Cow<'a, [T]> {
+    if query_cut == 0 || q.len() <= query_cut {
+        return std::borrow::Cow::Borrowed(q);
+    }
+    let mut subset: Vec<T> = q.to_vec();
+    subset.select_nth_unstable_by(query_cut, |a, b| {
+        weight(b)
+            .abs()
+            .total_cmp(&weight(a).abs())
+            .then_with(|| term(a).cmp(&term(b)))
+    });
+    subset.truncate(query_cut);
+    subset.sort_by_key(|item| term(item));
+    std::borrow::Cow::Owned(subset)
 }
 
 /// One term's postings inside a block.
@@ -282,6 +316,12 @@ struct BlockQuant {
     scale: f32,
     /// max(|decoded value|) in the block; scales the per-term block maxima.
     abs_max: f32,
+    /// Start of this block's quantized codes in its own typed array
+    /// (`values_u8` when `bits == 8`, `values_u16` when `bits == 16`).
+    q_start: u32,
+    /// Score width for this block only (8 or 16): one block needing u16 no
+    /// longer widens all blocks of the index.
+    bits: u8,
 }
 
 pub fn plan_quant(values: &[(u32, u16, f32)]) -> (f32, f32, u8, f32) {
@@ -375,7 +415,6 @@ pub struct BlockFwd {
     offsets: Vec<u8>,
     values_u8: Vec<u8>,
     values_u16: Vec<u16>,
-    use16: bool,
     block_quant: Vec<BlockQuant>,
     tail: TailFwd,
 }
@@ -394,7 +433,6 @@ impl BlockFwd {
             offsets: Vec::new(),
             values_u8: Vec::new(),
             values_u16: Vec::new(),
-            use16: false,
             block_quant: Vec::new(),
             tail: TailFwd::new(),
         }
@@ -411,36 +449,24 @@ impl BlockFwd {
         Some(done)
     }
 
-    fn promote_to_u16(&mut self) {
-        if self.use16 {
-            return;
-        }
-        self.values_u16.reserve(self.values_u8.len());
-        self.values_u16
-            .extend(self.values_u8.iter().map(|&q| u16::from(q)));
-        self.values_u8 = Vec::new();
-        self.use16 = true;
-    }
-
-    fn postings_len(&self) -> usize {
-        if self.use16 {
-            self.values_u16.len()
+    fn q_at_local(&self, quant: BlockQuant, local_post: usize) -> u16 {
+        let index = quant.q_start as usize + local_post;
+        if quant.bits == 16 {
+            self.values_u16[index]
         } else {
-            self.values_u8.len()
-        }
-    }
-
-    fn q_at(&self, p: usize) -> u16 {
-        if self.use16 {
-            self.values_u16[p]
-        } else {
-            u16::from(self.values_u8[p])
+            u16::from(self.values_u8[index])
         }
     }
 
     fn value_at(&self, block_id: usize, p: usize) -> f32 {
         let quant = self.block_quant[block_id];
-        decode_quant(self.q_at(p), quant.base, quant.step, quant.scale)
+        let local = p - self.block_post_starts[block_id] as usize;
+        decode_quant(
+            self.q_at_local(quant, local),
+            quant.base,
+            quant.step,
+            quant.scale,
+        )
     }
 
     fn block_abs_max(&self, block_id: usize) -> f32 {
@@ -470,21 +496,24 @@ impl BlockFwd {
         // in document order, matching `TailFwd::ToBlockFwd`.
         triples.sort_unstable_by_key(|(term, offset, _)| (*term, *offset));
         let (base, step, bits, scale) = plan_quant(&triples);
-        if bits > 8 {
-            self.promote_to_u16();
-        }
+        let is_u16 = bits > 8;
+        let q_start = if is_u16 {
+            self.values_u16.len() as u32
+        } else {
+            self.values_u8.len() as u32
+        };
         let mut abs_max = 0.0f32;
         let mut i = 0usize;
-        let block_post_base = *self.block_post_starts.last().unwrap_or(&0) as usize;
+        let block_post_base = self.offsets.len();
         while i < triples.len() {
             let term = triples[i].0;
             self.term_ids.push(term);
             self.term_post_starts
-                .push((self.postings_len() - block_post_base) as u32);
+                .push((self.offsets.len() - block_post_base) as u32);
             while i < triples.len() && triples[i].0 == term {
                 let q = encode_quant(triples[i].2, base, step, scale);
                 self.offsets.push(triples[i].1 as u8);
-                if self.use16 {
+                if is_u16 {
                     self.values_u16.push(q);
                 } else {
                     self.values_u8.push(q.min(255) as u8);
@@ -494,13 +523,15 @@ impl BlockFwd {
                 i += 1;
             }
         }
-        self.block_post_starts.push(self.postings_len() as u32);
+        self.block_post_starts.push(self.offsets.len() as u32);
         self.block_term_starts.push(self.term_ids.len() as u32);
         self.block_quant.push(BlockQuant {
             base,
             step,
             scale,
             abs_max,
+            q_start,
+            bits: if is_u16 { 16 } else { 8 },
         });
     }
 
@@ -584,11 +615,26 @@ impl BlockFwd {
         q_score: f32,
         scores: &mut [f32],
     ) {
-        for p in self.post_range(block_id, ti, term_end) {
-            let offset = usize::from(self.offsets[p]);
-            if let Some(slot) = scores.get_mut(offset) {
-                let value = quant.base + quant.step * f32::from(self.q_at(p));
-                *slot += q_score * value;
+        let range = self.post_range(block_id, ti, term_end);
+        let base = self.block_post_starts[block_id] as usize;
+        // Compute block-local code offsets once; score_bits branch is outside
+        // the posting loop.
+        let ls = (range.start - base) + quant.q_start as usize;
+        let le = (range.end - base) + quant.q_start as usize;
+        let offs = &self.offsets[range];
+        if quant.bits == 16 {
+            for (&off, &q) in offs.iter().zip(&self.values_u16[ls..le]) {
+                let value = quant.base + quant.step * f32::from(q);
+                if let Some(slot) = scores.get_mut(usize::from(off)) {
+                    *slot += q_score * value;
+                }
+            }
+        } else {
+            for (&off, &q) in offs.iter().zip(&self.values_u8[ls..le]) {
+                let value = quant.base + quant.step * f32::from(q);
+                if let Some(slot) = scores.get_mut(usize::from(off)) {
+                    *slot += q_score * value;
+                }
             }
         }
     }
@@ -733,11 +779,9 @@ impl ThresholdBuilder {
             let k1000 = vals.get(999).copied().unwrap_or(0.0);
             (term, [max, k10, k100, k1000])
         };
-        let finished: Vec<(u32, [f32; 4])> = if entries.len() >= 64 {
-            entries.into_par_iter().map(finish_one).collect()
-        } else {
-            entries.into_iter().map(finish_one).collect()
-        };
+        // Sequential finish: stays on the caller thread / blocking job rather
+        // than fanning out to a second scheduler pool (AGENTS.md §7.5).
+        let finished: Vec<(u32, [f32; 4])> = entries.into_iter().map(finish_one).collect();
         finished.into_iter().collect()
     }
 }
@@ -1050,9 +1094,13 @@ impl BmpAlg {
         // the total score fall below the per-term bound. Filtered searches
         // disable it too: the threshold is computed over all documents, and a
         // filter can exclude the documents that attain it.
+        // `query_cut` restricts only the IVT term set used for bounds; block
+        // scoring and tail scoring still use the full query `q`.
+        let q_bounds = select_query_cut(&q, options.query_cut, |e| e.1.abs(), |e| i64::from(e.0));
         let threshold_allowed =
-            self.optimized && !self.has_negative && !self.allow_threshold(&q) && !filtered;
-        let (upper_bounds, threshold) = self.compute_upper_bounds(&q, topk, threshold_allowed);
+            self.optimized && !self.has_negative && !self.allow_threshold(&q_bounds) && !filtered;
+        let (upper_bounds, threshold) =
+            self.compute_upper_bounds(&q_bounds, topk, threshold_allowed);
         let cutoff = if threshold > 0.0 {
             threshold * (1.0 - 1e-6)
         } else {
@@ -1086,7 +1134,14 @@ impl BmpAlg {
         // zero-score rows in document order, matching the reference's `ub >=
         // threshold` candidate set.
         if best.len() < topk {
-            self.fill_zero_bound_blocks(&upper_bounds, topk, &mut allow, &mut best);
+            self.fill_zero_bound_blocks(
+                &upper_bounds,
+                &q,
+                &mut scores,
+                topk,
+                &mut allow,
+                &mut best,
+            );
         }
         collect_search_results(best)
     }
@@ -1177,6 +1232,8 @@ impl BmpAlg {
     fn fill_zero_bound_blocks<F>(
         &self,
         upper_bounds: &[f32],
+        q: &[(u32, f32)],
+        scores: &mut [f32],
         topk: usize,
         allow: &mut F,
         best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
@@ -1188,14 +1245,18 @@ impl BmpAlg {
             if upper_bound > 0.0 {
                 continue;
             }
+            // Zero bound over a `query_cut` subset is not zero full-query
+            // score: score the fallback block with the full query.
+            scores.fill(0.0);
+            self.fwd.accumulate_block_scores(block_id, q, scores);
             let start = block_id * block_size;
-            for offset in 0..block_size {
+            for (offset, &score) in scores.iter().enumerate() {
                 let doc = start + offset;
                 if doc >= self.doc_count {
                     break;
                 }
                 if allow(doc) {
-                    push_topk(best, 0.0, doc, topk);
+                    push_topk(best, score, doc, topk);
                     if best.len() == topk {
                         break;
                     }
@@ -1227,27 +1288,43 @@ fn collect_search_results(best: BinaryHeap<std::cmp::Reverse<OrdF32>>) -> Vec<(u
 }
 
 /// Orders candidate blocks by descending upper bound (ties by ascending block
-/// id) using an 8-bit LSD radix sort over the IEEE-754 bits. Replaces the
+/// id) using an 8-bit LSD radix sort over packed `u64` keys. Replaces the
 /// per-query `BinaryHeap` pop loop with an O(blocks) linear pass; all bounds
 /// are non-negative finite floats after accumulation.
+///
+/// Keys pack `(ub_bits << 32) | (u32::MAX - block_id)` into a single `u64`
+/// (8 bytes moved per pass instead of a 24-byte tuple), and byte positions
+/// whose byte is identical across every key are skipped.
 pub fn order_blocks_by_bound(bounds: &[f32], cutoff: f32) -> Vec<(f32, usize)> {
-    let mut items: Vec<(u64, (f32, usize))> = bounds
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| **b > 0.0 && **b >= cutoff)
-        .map(|(id, b)| {
+    let mut keys: Vec<u64> = Vec::with_capacity(bounds.len());
+    let mut or_all = 0u64;
+    let mut and_all = u64::MAX;
+    for (id, b) in bounds.iter().enumerate() {
+        if *b > 0.0 && *b >= cutoff {
             let key = (u64::from(b.to_bits()) << 32) | u64::from(u32::MAX - id as u32);
-            (key, (*b, id))
-        })
-        .collect();
-    if items.len() <= 1 {
-        return items.into_iter().map(|(_, item)| item).collect();
+            keys.push(key);
+            or_all |= key;
+            and_all &= key;
+        }
     }
-    let mut tmp = vec![(0u64, (0.0f32, 0usize)); items.len()];
+    if keys.len() <= 1 {
+        return keys
+            .into_iter()
+            .map(|key| {
+                let ub = f32::from_bits((key >> 32) as u32);
+                let id = (u32::MAX - (key & 0xffff_ffff) as u32) as usize;
+                (ub, id)
+            })
+            .collect();
+    }
+    let mut tmp = vec![0u64; keys.len()];
     let mut counts = [0usize; 256];
     for shift in (0..64).step_by(8) {
+        if ((or_all ^ and_all) >> shift) & 0xff == 0 {
+            continue;
+        }
         counts.fill(0);
-        for &(key, _) in &items {
+        for &key in &keys {
             counts[((key >> shift) & 0xff) as usize] += 1;
         }
         let mut sum = 0usize;
@@ -1256,14 +1333,21 @@ pub fn order_blocks_by_bound(bounds: &[f32], cutoff: f32) -> Vec<(f32, usize)> {
             *c = sum;
             sum += n;
         }
-        for &(key, item) in &items {
+        for &key in &keys {
             let bucket = ((key >> shift) & 0xff) as usize;
-            tmp[counts[bucket]] = (key, item);
+            tmp[counts[bucket]] = key;
             counts[bucket] += 1;
         }
-        std::mem::swap(&mut items, &mut tmp);
+        std::mem::swap(&mut keys, &mut tmp);
     }
-    items.into_iter().rev().map(|(_, item)| item).collect()
+    keys.into_iter()
+        .rev()
+        .map(|key| {
+            let ub = f32::from_bits((key >> 32) as u32);
+            let id = (u32::MAX - (key & 0xffff_ffff) as u32) as usize;
+            (ub, id)
+        })
+        .collect()
 }
 
 /// `HeapResultHandler::AddResult`: keep the largest `topk` scores.
@@ -1300,6 +1384,274 @@ impl Ord for OrdF32 {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(other.1.cmp(&self.1))
     }
+}
+
+/// Recursive graph bisection document reordering (PISA / C++
+/// `BPReordering`, `src/storage/knn_index/sparse/bp_reordering.cppm`).
+///
+/// Returns a permutation `perm` of `0..doc_count`: document `perm[new_pos]`
+/// belongs at `new_pos`. Documents sharing many terms end up in the same
+/// bisection leaves, and therefore in the same BMP blocks once `block_size`
+/// documents are packed in order. Block maxima are recomputed after grouping,
+/// so they remain strict upper bounds over their (reordered) block.
+///
+/// `terminate_length` is the leaf size at which recursion stops (C++ default
+/// 32). The port runs sequentially (no helper threads) so results are
+/// deterministic across runs and platforms.
+pub fn bp_reorder_permutation(
+    doc_count: usize,
+    terminate_length: usize,
+    mut terms_of: impl FnMut(usize) -> Vec<i32>,
+) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..doc_count).collect();
+    if doc_count <= 1 {
+        return perm;
+    }
+    let mut raw_terms: Vec<Vec<i32>> = (0..doc_count)
+        .map(|i| {
+            let mut t = terms_of(i);
+            t.sort_unstable();
+            t.dedup();
+            t
+        })
+        .collect();
+    let max_term = raw_terms
+        .iter()
+        .flat_map(|t| t.iter().map(|&v| v as i64))
+        .max()
+        .unwrap_or(-1);
+    if max_term < 0 {
+        return perm;
+    }
+    // Map occurring term ids to dense 0..term_space slots with a direct table
+    // lookup (no HashMap probing per term in the inner loops).
+    let mut dense_of = vec![u32::MAX; max_term as usize + 1];
+    let mut term_space = 0u32;
+    for t in raw_terms.iter_mut() {
+        for v in t.iter_mut() {
+            let slot = &mut dense_of[*v as usize];
+            if *slot == u32::MAX {
+                *slot = term_space;
+                term_space += 1;
+            }
+            *v = *slot as i32;
+        }
+    }
+    drop(dense_of);
+    // Flatten doc term lists into CSR arrays: contiguous per-doc slices in the
+    // inner loops instead of pointer chasing through Vec<Vec<usize>>.
+    let mut term_flat: Vec<usize> = Vec::new();
+    let mut doc_offsets: Vec<usize> = Vec::with_capacity(doc_count + 1);
+    doc_offsets.push(0);
+    for t in &raw_terms {
+        term_flat.extend(t.iter().map(|&v| v as usize));
+        doc_offsets.push(term_flat.len());
+    }
+    drop(raw_terms);
+
+    let term_space = term_space as usize;
+    let mut state = BpState {
+        terminate_length: terminate_length.max(2),
+        iter_n: 4,
+        term_flat: &term_flat,
+        doc_offsets: &doc_offsets,
+        ldegs: vec![0; term_space],
+        rdegs: vec![0; term_space],
+        gains_toright: vec![0.0f32; term_space],
+        gains_toleft: vec![0.0f32; term_space],
+        gain_gen_right: vec![0u32; term_space],
+        gain_gen_left: vec![0u32; term_space],
+        gains: vec![0.0f32; doc_count],
+        gains_permu: vec![0usize; doc_count],
+        touched: Vec::with_capacity(term_space.min(8192)),
+        gen_counter: 0,
+        sort_buf: vec![(0u32, 0u32); doc_count],
+    };
+    state.work(0, doc_count, &mut perm);
+    perm
+}
+
+struct BpState<'a> {
+    terminate_length: usize,
+    iter_n: usize,
+    term_flat: &'a [usize],
+    doc_offsets: &'a [usize],
+    ldegs: Vec<i32>,
+    rdegs: Vec<i32>,
+    gains_toright: Vec<f32>,
+    gains_toleft: Vec<f32>,
+    gain_gen_right: Vec<u32>,
+    gain_gen_left: Vec<u32>,
+    gains: Vec<f32>,
+    gains_permu: Vec<usize>,
+    touched: Vec<usize>,
+    gen_counter: u32,
+    sort_buf: Vec<(u32, u32)>,
+}
+
+impl<'a> BpState<'a> {
+    #[inline]
+    fn doc_terms(&self, doc: usize) -> &'a [usize] {
+        &self.term_flat[self.doc_offsets[doc]..self.doc_offsets[doc + 1]]
+    }
+
+    fn work(&mut self, start: usize, end: usize, perm: &mut [usize]) {
+        if end - start <= self.terminate_length {
+            // Keep the BP-partitioned order inside the leaf; sorting a leaf
+            // back to original doc ids undoes the local grouping when the
+            // leaf is packed into BMP blocks.
+            return;
+        }
+        perm[start..end].sort_unstable();
+        let mid = (start + end) / 2;
+        self.bisection(start, mid, end, perm);
+        self.work(start, mid, perm);
+        self.work(mid, end, perm);
+    }
+
+    fn reset_degrees(&mut self) {
+        for &term in &self.touched {
+            self.ldegs[term] = 0;
+            self.rdegs[term] = 0;
+        }
+        self.touched.clear();
+    }
+
+    fn bisection(&mut self, start: usize, mid: usize, end: usize, perm: &mut [usize]) {
+        self.touched.clear();
+        for (i, &doc) in perm.iter().enumerate().take(end).skip(start) {
+            let side_left = i < mid;
+            for &term in self.doc_terms(doc) {
+                if self.ldegs[term] == 0 && self.rdegs[term] == 0 {
+                    self.touched.push(term);
+                }
+                if side_left {
+                    self.ldegs[term] += 1;
+                } else {
+                    self.rdegs[term] += 1;
+                }
+            }
+        }
+        let left_log_n = ((mid - start) as f32).log2();
+        let right_log_n = ((end - mid) as f32).log2();
+
+        for _iter in 0..self.iter_n {
+            self.gen_counter = self.gen_counter.wrapping_add(1);
+            let gen = self.gen_counter;
+            let mut swapped = false;
+            compute_half_gains(
+                self.term_flat,
+                self.doc_offsets,
+                &perm[start..mid],
+                left_log_n,
+                right_log_n,
+                &self.ldegs,
+                &self.rdegs,
+                &mut self.gains_toright,
+                &mut self.gain_gen_right,
+                gen,
+                &mut self.gains[start..mid],
+            );
+            compute_half_gains(
+                self.term_flat,
+                self.doc_offsets,
+                &perm[mid..end],
+                right_log_n,
+                left_log_n,
+                &self.rdegs,
+                &self.ldegs,
+                &mut self.gains_toleft,
+                &mut self.gain_gen_left,
+                gen,
+                &mut self.gains[mid..end],
+            );
+
+            // Sort contiguous (ordered-f32-bits, position) pairs instead of
+            // indirect positions: comparators stay inside one small slice.
+            let to_ord_u32 = |g: f32| -> u32 {
+                let b = g.to_bits();
+                if b & 0x8000_0000 != 0 {
+                    !b
+                } else {
+                    b ^ 0x8000_0000
+                }
+            };
+            for k in start..end {
+                self.sort_buf[k] = (to_ord_u32(self.gains[k]), k as u32);
+            }
+            self.sort_buf[start..mid]
+                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            self.sort_buf[mid..end]
+                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for i in start..end {
+                self.gains_permu[i] = self.sort_buf[i].1 as usize;
+            }
+            let left_len = mid - start;
+            for k in 0..left_len {
+                let li = self.gains_permu[start + k];
+                let ri = self.gains_permu[mid + k];
+                if self.gains[li] + self.gains[ri] <= 0.0 {
+                    break;
+                }
+                swapped = true;
+                for &term in
+                    &self.term_flat[self.doc_offsets[perm[li]]..self.doc_offsets[perm[li] + 1]]
+                {
+                    self.ldegs[term] -= 1;
+                    self.rdegs[term] += 1;
+                }
+                for &term in
+                    &self.term_flat[self.doc_offsets[perm[ri]]..self.doc_offsets[perm[ri] + 1]]
+                {
+                    self.rdegs[term] -= 1;
+                    self.ldegs[term] += 1;
+                }
+                perm.swap(li, ri);
+            }
+            if !swapped {
+                break;
+            }
+        }
+        self.reset_degrees();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_half_gains(
+    term_flat: &[usize],
+    doc_offsets: &[usize],
+    perm_slice: &[usize],
+    from_log_n: f32,
+    to_log_n: f32,
+    from_degs: &[i32],
+    to_degs: &[i32],
+    term_gains: &mut [f32],
+    cache_gen: &mut [u32],
+    gen: u32,
+    out: &mut [f32],
+) {
+    for (&doc, slot) in perm_slice.iter().zip(out.iter_mut()) {
+        let mut gain = 0.0f32;
+        for &term in &term_flat[doc_offsets[doc]..doc_offsets[doc + 1]] {
+            if cache_gen[term] != gen {
+                cache_gen[term] = gen;
+                term_gains[term] =
+                    compute_term_gain(from_degs[term], from_log_n, to_degs[term], to_log_n);
+            }
+            gain += term_gains[term];
+        }
+        *slot = gain;
+    }
+}
+
+fn compute_term_gain(deg1: i32, log_n1: f32, deg2: i32, log_n2: f32) -> f32 {
+    term_cost(deg1, log_n1, deg2, log_n2) - term_cost(deg1 - 1, log_n1, deg2 + 1, log_n2)
+}
+
+fn term_cost(deg1: i32, log_n1: f32, deg2: i32, log_n2: f32) -> f32 {
+    let d1 = deg1 as f32;
+    let d2 = deg2 as f32;
+    d1 * log_n1 - d1 * (d1 + 1.0).log2() + d2 * log_n2 - d2 * (d2 + 1.0).log2()
 }
 
 #[cfg(test)]

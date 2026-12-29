@@ -130,7 +130,9 @@ mod tests {
         let chunks = [(0, path, 2, 1)];
         let mut index = SparseIndex::new(width, CatalogSparseStore::Sort, 8);
 
-        let memory = Arc::new(std::sync::Mutex::new(Materialization::new(4096)));
+        // Mapped reopen keeps postings in page cache; its resident heap is
+        // reader metadata only, so the tiny budget must be below that metadata.
+        let memory = Arc::new(std::sync::Mutex::new(Materialization::new(256)));
         let rejected = materialization::scope(memory, async { index.load_sealed(&chunks) }).await;
         assert!(matches!(rejected, Err(Error::ResourceLimit(_))));
         assert_eq!(index.doc_count(), 0);
@@ -143,6 +145,7 @@ mod tests {
         assert!(all_loaded);
         assert!(loaded[&0].contains(&2));
         assert_eq!(index.doc_count(), 1);
+        assert!(index.sealed[0].1.is_mapped());
     }
 
     /// A `NULL` slot and a vector column both reach the WAL as typed columns:
@@ -30581,6 +30584,174 @@ mod tests {
             let got: Vec<String> = rows.iter().map(|row| row[0].to_slt_string()).collect();
             assert_eq!(got, want_ids, "{sql}");
             assert_eq!(*total_hits_count, Some(want_total), "{sql}");
+        }
+    }
+    #[tokio::test]
+    async fn match_sparse_query_cut_option_parses_and_runs() {
+        let opts = parse_bmp_search_options(Some("alpha=0.9;query_cut=4"), "query_cut=16");
+        assert_eq!(opts.query_cut, 4);
+        assert_eq!(opts.alpha, 0.9);
+        assert_eq!(parse_bmp_search_options(None, "query_cut=7").query_cut, 7);
+        assert_eq!(parse_bmp_search_options(None, "query_cut=0").query_cut, 0);
+
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE spqc (id INT, v SPARSE(FLOAT,64));")
+            .await
+            .unwrap();
+        let mut vals = String::new();
+        for i in 0..40u32 {
+            vals.push_str(&format!(
+                "({i}, [1:{}, 2:{}, {}:1.0]),",
+                100 - i,
+                50 - i,
+                10 + (i % 5)
+            ));
+        }
+        e.execute(&format!(
+            "INSERT INTO spqc VALUES {};",
+            vals.trim_end_matches(',')
+        ))
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX spqc_v ON spqc (v) USING BMP;")
+            .await
+            .unwrap();
+        let out = rows(
+            &e,
+            "SELECT id, SIMILARITY() FROM spqc SEARCH MATCH SPARSE (v, [1:1.0,2:1.0,12:1.0], 'ip', 'query_cut=2', 5);",
+        )
+        .await;
+        assert_eq!(
+            out.len(),
+            5,
+            "query_cut SQL option must be accepted: {out:?}"
+        );
+        // Full query scoring still includes term 2 for the selected candidates.
+        assert!(out.iter().all(|r| r[1].parse::<f64>().unwrap() > 0.0));
+    }
+
+    #[tokio::test]
+    async fn bp_reorder_bmp_index_seals_merges_and_searches_exactly() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE sp_plain (id INT, v SPARSE(FLOAT,4096));")
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE sp_bp (id INT, v SPARSE(FLOAT,4096));")
+            .await
+            .unwrap();
+        // Two batches with clustered but shuffled row order so BP bisection has
+        // real topic structure to group into blocks.
+        for batch in 0..2u32 {
+            let mut vals_plain = String::new();
+            let mut vals_bp = String::new();
+            for k in 0..200u32 {
+                let id = batch * 200 + k + 1;
+                // Shuffled cluster id in 0..16, terms within cluster + some common ones.
+                let c = id.wrapping_mul(73) % 16;
+                let base = c * 32 + 16;
+                let doc = format!(
+                    "[{}:1.5,{}:0.8,{}:{},2:0.2]",
+                    base,
+                    base + 1,
+                    base + 2 + (k % 3),
+                    0.5 + (k % 5) as f32 * 0.25
+                );
+                vals_plain.push_str(&format!("({id}, {doc}),"));
+                vals_bp.push_str(&format!("({id}, {doc}),"));
+            }
+            e.execute(&format!(
+                "INSERT INTO sp_plain VALUES {};",
+                vals_plain.trim_end_matches(',')
+            ))
+            .await
+            .unwrap();
+            e.execute(&format!(
+                "INSERT INTO sp_bp VALUES {};",
+                vals_bp.trim_end_matches(',')
+            ))
+            .await
+            .unwrap();
+        }
+        e.execute("CREATE INDEX bp_v ON sp_bp (v) USING BMP WITH (bp_reorder = true);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX pl_v ON sp_plain (v) USING BMP;")
+            .await
+            .unwrap();
+        e.dump_index_transaction("sp_bp", "bp_v").await.unwrap();
+        e.dump_index_transaction("sp_plain", "pl_v").await.unwrap();
+
+        let queries = [
+            "[16:1.5,17:0.8,18:1.0]",
+            "[80:1.5,81:0.8,16:0.5]",
+            "[200:1.2,201:0.7]",
+            "[2:0.2,50:0.5]",
+        ];
+        for qv in queries {
+            let q_plain = format!(
+                "SELECT id, SIMILARITY() FROM sp_plain SEARCH MATCH SPARSE (v, {qv}, 'ip', 'topn=10');"
+            );
+            let q_bp = format!(
+                "SELECT id, SIMILARITY() FROM sp_bp SEARCH MATCH SPARSE (v, {qv}, 'ip', 'topn=10');"
+            );
+            assert_eq!(
+                rows(&e, &q_plain).await,
+                rows(&e, &q_bp).await,
+                "before merge {qv}"
+            );
+        }
+
+        // Verify sealed readers on bp table are genuinely mmap-backed after publish.
+        let bp_idx = e
+            .sparse_index_for("sp_bp", "v", storage::bmp::IdxWidth::I32)
+            .unwrap();
+        {
+            let guard = bp_idx.read().unwrap();
+            assert!(!guard.sealed.is_empty());
+            assert!(
+                guard.sealed.iter().all(|(_, r)| r.is_mapped()),
+                "sealed BMP readers must be mmap-backed"
+            );
+        }
+
+        e.optimize_indexes().await.unwrap();
+        for qv in queries {
+            let q_plain = format!(
+                "SELECT id, SIMILARITY() FROM sp_plain SEARCH MATCH SPARSE (v, {qv}, 'ip', 'topn=10');"
+            );
+            let q_bp = format!(
+                "SELECT id, SIMILARITY() FROM sp_bp SEARCH MATCH SPARSE (v, {qv}, 'ip', 'topn=10');"
+            );
+            assert_eq!(
+                rows(&e, &q_plain).await,
+                rows(&e, &q_bp).await,
+                "after merge {qv}"
+            );
+        }
+
+        // Reopen engine: mapped reference chunks reload via open() and still match.
+        drop(e);
+        let e2 = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for qv in queries {
+            let q_plain = format!(
+                "SELECT id, SIMILARITY() FROM sp_plain SEARCH MATCH SPARSE (v, {qv}, 'ip', 'topn=10');"
+            );
+            let q_bp = format!(
+                "SELECT id, SIMILARITY() FROM sp_bp SEARCH MATCH SPARSE (v, {qv}, 'ip', 'topn=10');"
+            );
+            assert_eq!(
+                rows(&e2, &q_plain).await,
+                rows(&e2, &q_bp).await,
+                "after reopen {qv}"
+            );
         }
     }
 }

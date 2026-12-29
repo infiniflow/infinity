@@ -73,6 +73,7 @@ fn bmp_index_ranks_documents_across_blocks() {
         alpha: 1.0,
         beta: 1.0,
         use_tail: true,
+        query_cut: 0,
     };
     let mut index = BmpAlg::new(2);
     index.add_doc(&[(0, 3.0)]);
@@ -310,4 +311,144 @@ fn bmp_index_two_columns_topk() {
     );
     let scores: Vec<f32> = got.iter().map(|(_, score)| *score).collect();
     assert_eq!(scores, vec![3.0, 2.0, 2.0, 2.0, 2.0]);
+}
+
+#[test]
+fn block_fwd_keeps_u8_blocks_u8_when_other_blocks_need_u16() {
+    let mut fwd = BlockFwd::new(16);
+    // Blocks of multiples of 0.25 fit exact u8 grid; interleave one u16 block.
+    for block in 0..6u32 {
+        for off in 0..16u32 {
+            let value = if block == 2 {
+                0.333_333_34_f32 + off as f32 * 0.123_456_79_f32
+            } else {
+                1.0 + (off % 4) as f32 * 0.25
+            };
+            fwd.add_doc(&[(1, value), (2, 0.5)]);
+        }
+    }
+    assert_eq!(fwd.block_num(), 6);
+    assert!(
+        !fwd.values_u8.is_empty(),
+        "u8 blocks must stay in the u8 array"
+    );
+    assert!(
+        !fwd.values_u16.is_empty(),
+        "u16 block must use the u16 array"
+    );
+    // Only block 2's postings should be in values_u16 (2 terms x 16 docs = 32).
+    assert_eq!(
+        fwd.values_u16.len(),
+        32,
+        "u16 array must only hold block 2 codes"
+    );
+    // All other blocks' values decode to exact multiples of 0.25.
+    let t = fwd.get_block_terms(0);
+    for bt in &t {
+        for &v in &bt.values {
+            assert!(
+                (v * 4.0 - (v * 4.0).round()).abs() < 1e-4,
+                "block 0 value {v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn query_cut_selects_strongest_terms_by_weight() {
+    let q = vec![(10i32, 1.0f32), (20, 5.0), (30, -8.0), (40, 2.0)];
+    let sub = select_query_cut(&q, 2, |e| e.1, |e| i64::from(e.0));
+    assert_eq!(&*sub, &[(20, 5.0), (30, -8.0)]);
+    let same = select_query_cut(&q, 0, |e| e.1, |e| i64::from(e.0));
+    assert_eq!(&*same, &q[..]);
+    // query_cut >= q.len() borrows unchanged.
+    assert!(matches!(
+        select_query_cut(&q, 10, |e| e.1, |e| i64::from(e.0)),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn bp_reorder_groups_similar_docs_and_tightens_block_bounds() {
+    // 8 topic clusters of 16 docs each, interleaved round-robin in input
+    // order so naive row-order blocks mix 16 different topics.
+    let mut docs: Vec<Vec<i32>> = Vec::new();
+    for round in 0..16u32 {
+        for topic in 0..8u32 {
+            let base = topic * 20 + 100;
+            docs.push(vec![base as i32, (base + 1) as i32, (topic * 2) as i32]);
+            let _ = round;
+        }
+    }
+    let perm = bp_reorder_permutation(docs.len(), 16, |i| docs[i].clone());
+    // Permutation must be a bijection.
+    let mut seen = perm.clone();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..docs.len()).collect::<Vec<_>>());
+
+    // Shuffle input order deterministically so blocks are not artificially
+    // periodic (a perfectly alternating sequence is symmetric per half).
+    let mut seed = 987654321u64;
+    for i in (1..docs.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = (seed >> 32) as usize % (i + 1);
+        docs.swap(i, j);
+    }
+    let perm = bp_reorder_permutation(docs.len(), 16, |i| docs[i].clone());
+    // Pack permuted docs into 16-doc blocks and compare block term counts /
+    // average non-zero block maxima share with the unpermuted packing.
+    let count_block_terms = |order: &[usize]| -> usize {
+        order
+            .chunks(16)
+            .map(|chunk| {
+                let mut ts: Vec<i32> = chunk
+                    .iter()
+                    .flat_map(|&i| docs[i].iter().copied())
+                    .collect();
+                ts.sort_unstable();
+                ts.dedup();
+                ts.len()
+            })
+            .sum()
+    };
+    let identity: Vec<usize> = (0..docs.len()).collect();
+    let unclustered = count_block_terms(&identity);
+    let clustered = count_block_terms(&perm);
+    assert!(
+        clustered < unclustered / 2,
+        "reordered blocks should have far fewer distinct terms: {clustered} vs {unclustered}"
+    );
+
+    // Searching a BmpAlg fed in reordered order still ranks exact top-k.
+    let mut alg = BmpAlg::new(16);
+    for &idx in &perm {
+        let d: Vec<(u32, f32)> = docs[idx].iter().map(|&t| (t as u32, 1.0f32)).collect();
+        alg.add_doc(&d);
+    }
+    alg.build();
+    let query = vec![(120u32, 1.0f32), (121, 1.0)];
+    let hits = alg.search_knn(&query, 10, BmpSearchOptions::default());
+    assert_eq!(hits.len(), 10);
+    assert!(hits.iter().all(|(_, s)| (*s - 2.0).abs() < 1e-5));
+}
+
+#[test]
+fn bmp_alg_query_cut_zero_bound_fallback_uses_full_query() {
+    let mut alg = BmpAlg::new(1);
+    alg.add_doc(&[(1, 1.0)]);
+    alg.add_doc(&[(2, 10.0)]);
+    alg.build();
+    let hits = alg.search_knn(
+        &[(1, 2.0), (2, 1.0)],
+        2,
+        BmpSearchOptions {
+            query_cut: 1,
+            ..BmpSearchOptions::default()
+        },
+    );
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].0, 1);
+    assert!((hits[0].1 - 10.0).abs() < 1e-5, "hits = {hits:?}");
+    assert_eq!(hits[1].0, 0);
+    assert!((hits[1].1 - 2.0).abs() < 1e-5);
 }

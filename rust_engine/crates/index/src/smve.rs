@@ -418,6 +418,7 @@ impl SmveIndex {
             alpha: 1.0,
             beta: 1.0,
             use_tail: true,
+            query_cut: 0,
         };
         // Filter by callback over BMP doc id → label instead of materializing
         // an N-sized `Vec<bool>` per query. Unfiltered searches keep the BMP

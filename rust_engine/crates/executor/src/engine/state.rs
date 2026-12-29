@@ -6340,6 +6340,10 @@ pub(crate) struct SparseIndex {
     /// the cached `tail_index` can only be extended by appending new keys in
     /// order, so such a change requires a full rebuild on the next search.
     pub(crate) tail_rebuild_needed: std::sync::atomic::AtomicBool,
+    /// `WITH (bp_reorder = true)`: group similar documents into blocks at seal
+    /// time to tighten block maxima. Default false keeps chunk bytes identical
+    /// to the reference's row-order `SaveToPtr` image.
+    pub(crate) bp_reorder: bool,
 }
 
 /// The in-memory `BMPAlg` over the sparse tail, plus the `ROW_ID` of each
@@ -6392,6 +6396,10 @@ pub(crate) fn parse_bmp_search_options(
                 if let Some(beta) = unit(value) {
                     options.beta = beta;
                 }
+            } else if key.trim().eq_ignore_ascii_case("query_cut") {
+                if let Ok(n) = value.trim().parse::<usize>() {
+                    options.query_cut = n;
+                }
             }
         }
     }
@@ -6421,6 +6429,7 @@ impl SparseIndex {
             tail_index: std::sync::Mutex::new(None),
             scanned_rows: 0,
             tail_rebuild_needed: std::sync::atomic::AtomicBool::new(false),
+            bp_reorder: false,
         }
     }
 
@@ -6464,10 +6473,11 @@ impl SparseIndex {
         }
     }
 
-    /// Resident bytes of this sparse index that the engine can reclaim by
-    /// dumping: raw tail rows + the tail's `BmpAlg` + any unpublished chunk
-    /// images. Sealed readers are mapped (page cache, not heap); a reader
-    /// materialized under a bounded scope is covered by that scope's budget.
+    /// Reclaimable bytes of this sparse index: raw tail rows + the tail's
+    /// `BmpAlg` + any unpublished chunk images. Sealed readers are already
+    /// mmap-backed (their postings live in page cache), and their small
+    /// metadata cannot be released by sealing, so it is never charged to the
+    /// dumpable-tail budget (a drain must be able to reach 0).
     /// Returns `None` when the tail index is busy so a ledged probe does not
     /// mistake "locked" for "empty".
     pub(crate) fn memory_bytes_try(&self) -> Option<usize> {
@@ -6544,10 +6554,13 @@ impl SparseIndex {
                 let Ok(map) = storage::chunk_store::chunk_store().open(path) else {
                     continue;
                 };
-                // The reader builds flat owned tables from the mapped file
-                // (roughly the encoded size plus allocator slack).
-                materialization::reserve(map.len().saturating_mul(2))?;
-                storage::bmp::BmpReader::from_bytes(&map, self.width)
+                // Mapped readers read postings from page cache (heap is small
+                // metadata); budget the actual resident heap they own.
+                let opened = storage::bmp::BmpReader::open_mapped_at(map, 0, self.width);
+                if let Ok(r) = &opened {
+                    materialization::reserve(r.heap_bytes())?;
+                }
+                opened
             } else {
                 storage::bmp::BmpReader::open(path, self.width)
             };
@@ -6631,8 +6644,27 @@ impl SparseIndex {
             // left a file the reference never writes inside `idx_{id}/seg_{n}/`
             // next to the chunk it does, which a cross-engine directory
             // comparison counted as a second chunk.
-            let bytes =
-                storage::bmp::encode_bmp_reference(self.block_size, self.width, &docs, term_num);
+            let bytes = if self.bp_reorder {
+                materialization::reserve(
+                    docs.len()
+                        .saturating_mul(size_of::<usize>())
+                        .saturating_add(4096),
+                )?;
+                let order = index::sparse::bp_reorder_permutation(
+                    docs.len(),
+                    32_usize.div_ceil(self.block_size.max(1)) * self.block_size.max(1),
+                    |i| docs[i].1.iter().map(|(t, _)| *t).collect(),
+                );
+                storage::bmp::encode_bmp_reference_order(
+                    self.block_size,
+                    self.width,
+                    &docs,
+                    &order,
+                    term_num,
+                )
+            } else {
+                storage::bmp::encode_bmp_reference(self.block_size, self.width, &docs, term_num)
+            };
             self.next_chunk += 1;
             if let Ok(reader) = storage::bmp::BmpReader::from_bytes(&bytes, self.width) {
                 let first = reader.first_doc();

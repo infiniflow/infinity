@@ -99,6 +99,7 @@ fn bmp_index_accuracy_and_disk_roundtrip() {
             alpha: 1.0,
             beta: 1.0,
             use_tail: true,
+            query_cut: 0,
         };
         let mut index = BmpAlg::new(block_size);
         for doc in &corpus {
@@ -185,6 +186,7 @@ fn bmp_tail_documents_are_scored_after_a_full_heap() {
         alpha: 1.0,
         beta: 1.0,
         use_tail: true,
+        query_cut: 0,
     };
     let mut index = BmpAlg::new(16);
     // The first block fills top-1 at 10. The second block's upper bound
