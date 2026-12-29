@@ -35,6 +35,10 @@ type ColumnDefinition struct {
 	Constraints []ColumnConstraint
 	Default     interface{}
 	Comment     string
+	// TypeOptions carries the inner content of a column-level `WITH (...)`
+	// clause (for example "STORAGE=SCALAR_U8, MIN=-1, MAX=1" or "SORTED"),
+	// interpreted by the Infinity server.
+	TypeOptions string
 }
 
 // TableSchema defines the schema of a table

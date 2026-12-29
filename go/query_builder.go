@@ -16,6 +16,8 @@ package infinity
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 
 	thriftapi "github.com/infiniflow/infinity-go-sdk/internal/thrift"
@@ -483,20 +485,27 @@ func (qb *QueryBuilder) Fusion(
 			}
 		}
 	case "match_tensor":
-		if fusionParams != nil {
+		if fusionParams == nil {
+			return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "fusion_params is required for match_tensor fusion")
+		}
+		if queryTensor, ok := fusionParams["query_tensor"].(VEC); ok {
+			// Legacy VEC path: encoded in OptionalMatchTensorExpr.
 			field, _ := fusionParams["field"].(string)
-			queryTensor, ok := fusionParams["query_tensor"].(VEC)
-			if !ok {
-				// An ignored failed assertion sent an empty query tensor: the
-				// search then ran against nothing and answered a meaningless
-				// top-n.
-				return nil, NewInfinityException(
-					int(ErrorCodeInvalidExpression),
-					fmt.Sprintf("fusion_params.query_tensor must be a VEC, got %T", fusionParams["query_tensor"]),
-				)
-			}
 			elementType, _ := fusionParams["element_type"].(string)
 			fusionExpr.OptionalMatchTensorExpr = makeMatchTensorExpr(field, queryTensor, elementType, "maxsim", "", nil)
+		} else if qt, exists := fusionParams["query_tensor"]; exists && qt != nil {
+			optionsText, err := buildMatchTensorFusionOptions(topn, fusionParams)
+			if err != nil {
+				return nil, err
+			}
+			finalOptionText = optionsText
+		} else if extraOptions, ok := fusionParams["options_text"].(string); ok && extraOptions != "" {
+			if strings.Contains(extraOptions, "'") {
+				return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "fusion_params.options_text must not contain single quotes")
+			}
+			finalOptionText = fmt.Sprintf("%s;topn=%d", extraOptions, topn)
+		} else {
+			return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "match_tensor fusion requires query_tensor or options_text")
 		}
 	default:
 		return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "Invalid fusion method")
@@ -505,6 +514,120 @@ func (qb *QueryBuilder) Fusion(
 	fusionExpr.OptionsText = finalOptionText
 	qb.search.FusionExprs = append(qb.search.FusionExprs, fusionExpr)
 	return qb, nil
+}
+
+// buildMatchTensorFusionOptions renders the semicolon-separated fusion options
+// consumed by the server's match_tensor fusion parser when a 2-D query tensor
+// is passed as options text rather than OptionalMatchTensorExpr.
+func buildMatchTensorFusionOptions(topn int, fusionParams map[string]interface{}) (string, error) {
+	invalid := func(msg string) error {
+		return NewInfinityException(int(ErrorCodeInvalidExpression), msg)
+	}
+	hasBadChar := func(s string) bool {
+		return strings.Contains(s, "'") || strings.Contains(s, ";")
+	}
+
+	field, _ := fusionParams["field"].(string)
+	if field == "" {
+		field, _ = fusionParams["column_name"].(string)
+	}
+	if field == "" {
+		return "", invalid("match_tensor fusion requires field (or column_name)")
+	}
+	if hasBadChar(field) {
+		return "", invalid("match_tensor fusion field must not contain ' or ;")
+	}
+
+	var rows [][]float64
+	switch qt := fusionParams["query_tensor"].(type) {
+	case [][]float64:
+		rows = qt
+	case [][]float32:
+		rows = make([][]float64, len(qt))
+		for i, row := range qt {
+			rows[i] = make([]float64, len(row))
+			for j, v := range row {
+				rows[i][j] = float64(v)
+			}
+		}
+	default:
+		return "", invalid(fmt.Sprintf("fusion_params.query_tensor must be VEC, [][]float64 or [][]float32, got %T", fusionParams["query_tensor"]))
+	}
+	if len(rows) == 0 {
+		return "", invalid("fusion_params.query_tensor must not be empty")
+	}
+	var sb strings.Builder
+	sb.WriteString("[[")
+	for i, row := range rows {
+		if len(row) == 0 {
+			return "", invalid("fusion_params.query_tensor rows must not be empty")
+		}
+		if i > 0 {
+			sb.WriteString("],[")
+		}
+		for j, v := range row {
+			if j > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
+		}
+	}
+	sb.WriteString("]]")
+
+	elementType, _ := fusionParams["element_type"].(string)
+	if elementType == "" {
+		elementType = "float"
+	}
+	if hasBadChar(elementType) {
+		return "", invalid("match_tensor fusion element_type must not contain ' or ;")
+	}
+	matchMethod, _ := fusionParams["match_method"].(string)
+	if matchMethod == "" {
+		matchMethod = "MaxSim"
+	}
+	if hasBadChar(matchMethod) {
+		return "", invalid("match_tensor fusion match_method must not contain ' or ;")
+	}
+
+	parts := []string{
+		"column_name=" + field,
+		"search_tensor=" + sb.String(),
+		"tensor_data_type=" + elementType,
+		"match_method=" + matchMethod,
+	}
+
+	reserved := map[string]bool{
+		"query_tensor": true,
+		"field":        true,
+		"column_name":  true,
+		"element_type": true,
+		"match_method": true,
+		"options_text": true,
+	}
+	extraKeys := make([]string, 0, len(fusionParams))
+	for k := range fusionParams {
+		if strings.ToLower(k) == "topn" || reserved[k] {
+			continue
+		}
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		val := fmt.Sprint(fusionParams[k])
+		if k == "" || hasBadChar(k) || hasBadChar(val) {
+			return "", invalid(fmt.Sprintf("invalid match_tensor fusion param %q=%q: keys and values must not be empty or contain ' or ;", k, val))
+		}
+		parts = append(parts, k+"="+val)
+	}
+
+	if extraOptions, ok := fusionParams["options_text"].(string); ok && extraOptions != "" {
+		if strings.Contains(extraOptions, "'") {
+			return "", invalid("fusion_params.options_text must not contain single quotes")
+		}
+		parts = append(parts, extraOptions)
+	}
+	parts = append(parts, fmt.Sprintf("topn=%d", topn))
+	return strings.Join(parts, ";"), nil
 }
 
 func (qb *QueryBuilder) applyFilter(target **thriftapi.ParsedExpr, expr string) (*QueryBuilder, error) {
