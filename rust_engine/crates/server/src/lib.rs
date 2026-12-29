@@ -46,7 +46,7 @@ mod generated {
 pub use generated::volo_gen;
 
 use executor::blocks::value_shape::{parse_sparse_literal, sparse_shape_parts};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -1351,7 +1351,16 @@ dispatch_reader_arm!(dispatch_add_columns, reader, engine, {
 
     let (db, table, cols, sid) = read_bytes_with(&mut reader, read_alter_add_args)?;
     let full = full_table_name(&db, &table);
-    let defs: Vec<parser::ColumnDef> = cols.iter().map(column_def_of_wire).collect();
+    let defs: Vec<parser::ColumnDef> = match cols.iter().map(column_def_of_wire).collect() {
+        Ok(defs) => defs,
+        Err(e) => {
+            return Ok(ArmResponse::Common(CommonResponse {
+                error_code: e.status_code(),
+                error_msg: e.to_string(),
+                session_id: sid,
+            }))
+        }
+    };
     let resp = run_statement(
         engine.as_ref(),
         Statement::AlterTableAdd {
@@ -2661,7 +2670,7 @@ fn column_sql_type(c: &ColumnDefWire) -> String {
 /// A wire `ColumnDef` as the parser's [`parser::ColumnDef`], which is what the
 /// executor's DDL takes. The declared type keeps its real spelling (embedding
 /// and sparse included) instead of being flattened to `VARCHAR`.
-fn column_def_of_wire(c: &ColumnDefWire) -> parser::ColumnDef {
+fn column_def_of_wire(c: &ColumnDefWire) -> Result<parser::ColumnDef> {
     let mut type_text = column_sql_type(c).to_ascii_uppercase();
     let mut sparse_store: Option<parser::SparseStore> = None;
     let comment = if let Some(rest) = c.comment.strip_prefix("infinity:type_options=") {
@@ -2669,32 +2678,7 @@ fn column_def_of_wire(c: &ColumnDefWire) -> parser::ColumnDef {
         // the comment field: items `SORT`/`SORTED` map to `sparse_store`, the
         // remaining `KEY=VALUE` items become a `WITH (...)` suffix on the
         // declared type text, and the wire comment itself is not persisted.
-        let mut with_items: Vec<String> = Vec::new();
-        for item in rest.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if item.eq_ignore_ascii_case("sorted") {
-                sparse_store = Some(parser::SparseStore::Sorted);
-                continue;
-            }
-            if item.eq_ignore_ascii_case("sort") {
-                sparse_store = Some(parser::SparseStore::Sort);
-                continue;
-            }
-            // Whitelist characters only; drop anything that could break the
-            // declared type text or inject SQL tokens.
-            let safe = item.chars().all(|ch| {
-                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '=' | ',' | '-' | '.' | ' ')
-            });
-            if safe {
-                with_items.push(item.to_string());
-            }
-        }
-        if !with_items.is_empty() {
-            type_text = format!("{type_text} WITH ({})", with_items.join(", "));
-        }
+        sparse_store = apply_column_type_options(rest, &mut type_text)?;
         None
     } else if c.comment.is_empty() {
         None
@@ -2718,7 +2702,7 @@ fn column_def_of_wire(c: &ColumnDefWire) -> parser::ColumnDef {
         "VARCHAR" | "TEXT" => common::LogicalType::Varchar,
         _ => common::LogicalType::Invalid,
     };
-    parser::ColumnDef {
+    Ok(parser::ColumnDef {
         name: c.name.to_ascii_lowercase(),
         ty,
         type_text,
@@ -2726,6 +2710,159 @@ fn column_def_of_wire(c: &ColumnDefWire) -> parser::ColumnDef {
         not_null: c.not_null,
         comment,
         sparse_store,
+    })
+}
+
+/// Translates the `infinity:type_options=` transport comment used by the Go
+/// SDK into `sparse_store` hints and a canonical `WITH (...)` suffix on
+/// `type_text`.
+///
+/// Items are comma-separated outside quotes; quoted values
+/// (`STORAGE='SCALAR_U8'`) and signed numeric values (`MIN=-1`, `MAX=1.5`)
+/// are parsed and normalized instead of being silently dropped by a character
+/// whitelist. Malformed, duplicate, or SQL-breaking options return an error so
+/// the caller rejects the request rather than creating a column with different
+/// defaults.
+fn apply_column_type_options(
+    rest: &str,
+    type_text: &mut String,
+) -> Result<Option<parser::SparseStore>> {
+    let mut sparse_store = None;
+    let mut with_items: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for item in split_type_option_items(rest)? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = item.split_once('=') {
+            let key = key.trim().to_ascii_uppercase();
+            if !is_plain_ident(&key) {
+                return Err(Error::Invalid(format!(
+                    "invalid column type option key '{key}'"
+                )));
+            }
+            if !seen_keys.insert(key.clone()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate column type option '{key}'"
+                )));
+            }
+            let value = normalize_type_option_value(&key, value)?;
+            with_items.push(format!("{key}={value}"));
+        } else {
+            // Bare flags are only the two SPARSE storage hints.
+            match item.to_ascii_uppercase().as_str() {
+                "SORT" => sparse_store = Some(parser::SparseStore::Sort),
+                "SORTED" => sparse_store = Some(parser::SparseStore::Sorted),
+                _ => {
+                    return Err(Error::Invalid(format!(
+                        "invalid column type option '{item}' (expected KEY=VALUE, SORT or SORTED)"
+                    )))
+                }
+            }
+        }
+    }
+    if !with_items.is_empty() {
+        *type_text = format!("{type_text} WITH ({})", with_items.join(", "));
+    }
+    Ok(sparse_store)
+}
+
+/// Splits a comma-separated option list while respecting single/double quotes,
+/// and rejects unbalanced quotes or statement terminators.
+fn split_type_option_items(rest: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in rest.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => {
+                quote = None;
+                current.push(c);
+            }
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            (None, ',') => out.push(std::mem::take(&mut current)),
+            (None, ';') => {
+                return Err(Error::Invalid(
+                    "invalid column type options: ';' is not allowed".into(),
+                ))
+            }
+            (_, c) => current.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err(Error::Invalid(
+            "invalid column type options: unterminated quoted value".into(),
+        ));
+    }
+    out.push(current);
+    Ok(out)
+}
+
+/// Strips optional quotes and normalizes a `KEY=VALUE` option's value to the
+/// canonical uppercase spelling the executor's DDL parser validates.
+fn normalize_type_option_value(key: &str, raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let unquoted = if raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    // Reject anything that could terminate the generated `WITH (...)` clause,
+    // inject SQL tokens, or smuggle a second option.
+    if unquoted.is_empty()
+        || unquoted
+            .chars()
+            .any(|ch| matches!(ch, '\'' | '"' | ';' | '(' | ')' | ',' | '\\' | '*' | '/'))
+        || unquoted.contains("--")
+        || !unquoted
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.' | ' '))
+    {
+        return Err(Error::Invalid(format!(
+            "invalid column type option value '{raw}' for {key}"
+        )));
+    }
+    let value = unquoted.trim().to_ascii_uppercase();
+    match key {
+        "STORAGE" => {
+            let storage = storage::definition::multivector::MultiVectorStorage::parse(&value)
+                .ok_or_else(|| {
+                    Error::Invalid(format!("invalid column type STORAGE value '{value}'"))
+                })?;
+            Ok(storage.name().to_string())
+        }
+        "NORMS" => match value.as_str() {
+            "TRUE" | "1" | "YES" | "ON" => Ok("TRUE".into()),
+            "FALSE" | "0" | "NO" | "OFF" => Ok("FALSE".into()),
+            _ => Err(Error::Invalid(format!(
+                "invalid column type NORMS value '{value}' (expected TRUE or FALSE)"
+            ))),
+        },
+        "MIN" | "MAX" => {
+            let v = value.parse::<f32>().map_err(|_| {
+                Error::Invalid(format!("invalid column type {key} value '{value}'"))
+            })?;
+            if !v.is_finite() {
+                return Err(Error::Invalid(format!(
+                    "invalid column type {key} value '{value}'"
+                )));
+            }
+            Ok(value)
+        }
+        "SUBSPACES" | "BITS" | "COARSE_CENTROIDS" | "TRAIN_TOKENS" => {
+            value.parse::<u32>().map_err(|_| {
+                Error::Invalid(format!("invalid column type {key} value '{value}'"))
+            })?;
+            Ok(value)
+        }
+        _ => Ok(value),
     }
 }
 
@@ -2830,8 +2967,18 @@ pub async fn run_create_table(engine: Option<&Engine>, req: &CreateTableReq) -> 
         }
     }
     // The column definitions go to the executor as definitions, not as a
-    // rendered `CREATE TABLE` body.
-    let cols: Vec<parser::ColumnDef> = req.columns.iter().map(column_def_of_wire).collect();
+    // rendered `CREATE TABLE` body. Reject malformed `TypeOptions` here
+    // instead of silently creating the column with different defaults.
+    let cols: Vec<parser::ColumnDef> = match req.columns.iter().map(column_def_of_wire).collect() {
+        Ok(cols) => cols,
+        Err(e) => {
+            return CommonResponse {
+                error_code: e.status_code(),
+                error_msg: e.to_string(),
+                session_id: req.session_id,
+            }
+        }
+    };
     // `db_name` names the target database; an unqualified table would otherwise
     // land in `default_db`.
     let table = if req.db_name.is_empty() {
