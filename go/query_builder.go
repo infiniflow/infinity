@@ -16,6 +16,7 @@ package infinity
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -411,7 +412,15 @@ func (qb *QueryBuilder) MatchText(
 	return qb, nil
 }
 
-// MatchTensor performs tensor search
+// MatchTensor performs tensor / multi-vector search (MULTIVECTOR.md §6).
+// queryData accepts 1-D and 2-D float slices, VEC, or 3-D token tensors.
+// extraOption carries the semicolon-separated MATCH TENSOR options (topn,
+// threshold, filter, emvb_threshold_*, plaid_*); keys are rendered in sorted
+// order and a valid `topn` from extraOption is ignored in favour of the topn
+// argument (an invalid one is rejected).
+// The `filter` predicate is kept in the option string because the server's
+// Thrift tensor-match reader takes filters from `extra_options`, not from
+// `filter_expr`.
 func (qb *QueryBuilder) MatchTensor(
 	columnName string,
 	queryData interface{},
@@ -421,6 +430,9 @@ func (qb *QueryBuilder) MatchTensor(
 ) (*QueryBuilder, error) {
 	if qb.search == nil {
 		qb.search = thriftapi.NewSearchExpr()
+	}
+	if !isValidTopN(topn) {
+		return nil, NewInfinityException(int(ErrorCodeInvalidTopKType), fmt.Sprintf("Invalid topn: %d", topn))
 	}
 
 	validTypes := map[string]bool{
@@ -433,19 +445,58 @@ func (qb *QueryBuilder) MatchTensor(
 		return nil, NewInfinityException(int(ErrorCodeInvalidEmbeddingDataType),
 			fmt.Sprintf("Invalid embedding data type: %s", queryDataType))
 	}
+	tensorData := convertTensorData(queryData)
+	if len(tensorData) == 0 {
+		return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "MatchTensor queryData must not be empty")
+	}
+	for i, row := range tensorData {
+		if len(row) == 0 {
+			return nil, NewInfinityException(int(ErrorCodeInvalidExpression),
+				fmt.Sprintf("MatchTensor queryData row %d must not be empty", i))
+		}
+	}
 
 	optionStr := fmt.Sprintf("topn=%d", topn)
 	var optionalFilter *thriftapi.ParsedExpr
-	if extraOption != nil {
-		var err error
-		if optionalFilter, err = getSearchOptionalFilterFromOptParams(extraOption); err != nil {
-			return nil, err
+	if len(extraOption) > 0 {
+		keys := make([]string, 0, len(extraOption))
+		for k := range extraOption {
+			keys = append(keys, k)
 		}
-		for k, v := range extraOption {
-			if strings.ToLower(k) == "filter" {
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := extraOption[k]
+			if strings.EqualFold(k, "topn") {
+				// The positional topn wins, but an invalid extra option must
+				// still be rejected rather than silently ignored.
+				n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+				if err != nil || n <= 0 || n > int64(math.MaxUint32/100) {
+					return nil, NewInfinityException(int(ErrorCodeInvalidTopKType),
+						fmt.Sprintf("invalid MatchTensor option topn=%q", v))
+				}
 				continue
 			}
-			optionStr += fmt.Sprintf(";%s=%s", k, v)
+			if k == "" || strings.ContainsAny(k, ";='") {
+				return nil, NewInfinityException(int(ErrorCodeInvalidExpression),
+					fmt.Sprintf("invalid MatchTensor option key %q", k))
+			}
+			switch strings.ToLower(k) {
+			case "filter":
+				parsed, err := ParseFilter(v)
+				if err != nil {
+					return nil, err
+				}
+				optionalFilter = parsed
+				// The server reads filter from the option string; dropping it
+				// here would silently widen the query to all rows.
+				optionStr += ";filter=" + v
+			default:
+				if strings.ContainsAny(v, ";") {
+					return nil, NewInfinityException(int(ErrorCodeInvalidExpression),
+						fmt.Sprintf("invalid MatchTensor option value for %q", k))
+				}
+				optionStr += ";" + k + "=" + v
+			}
 		}
 	}
 
@@ -489,10 +540,19 @@ func (qb *QueryBuilder) Fusion(
 			return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "fusion_params is required for match_tensor fusion")
 		}
 		if queryTensor, ok := fusionParams["query_tensor"].(VEC); ok {
-			// Legacy VEC path: encoded in OptionalMatchTensorExpr.
+			// Legacy VEC path: encoded in OptionalMatchTensorExpr, while the
+			// budget rerank options still travel in OptionsText.
 			field, _ := fusionParams["field"].(string)
+			if field == "" {
+				field, _ = fusionParams["column_name"].(string)
+			}
 			elementType, _ := fusionParams["element_type"].(string)
+			optionsText, err := buildMatchTensorFusionExtras(topn, fusionParams)
+			if err != nil {
+				return nil, err
+			}
 			fusionExpr.OptionalMatchTensorExpr = makeMatchTensorExpr(field, queryTensor, elementType, "maxsim", "", nil)
+			finalOptionText = optionsText
 		} else if qt, exists := fusionParams["query_tensor"]; exists && qt != nil {
 			optionsText, err := buildMatchTensorFusionOptions(topn, fusionParams)
 			if err != nil {
@@ -596,6 +656,28 @@ func buildMatchTensorFusionOptions(topn int, fusionParams map[string]interface{}
 		"match_method=" + matchMethod,
 	}
 
+	extras, err := buildMatchTensorFusionExtras(topn, fusionParams)
+	if err != nil {
+		return "", err
+	}
+	parts = append(parts, extras)
+	return strings.Join(parts, ";"), nil
+}
+
+// buildMatchTensorFusionExtras renders the budget-rerank options and any extra
+// parameters for `FUSION('match_tensor', ...)`, shared by the 2-D query-tensor
+// path and the legacy VEC path.
+func buildMatchTensorFusionExtras(topn int, fusionParams map[string]interface{}) (string, error) {
+	invalid := func(msg string) error {
+		return NewInfinityException(int(ErrorCodeInvalidExpression), msg)
+	}
+	hasBadChar := func(s string) bool {
+		return strings.Contains(s, "'") || strings.Contains(s, ";")
+	}
+	if err := validateBudgetRerankParams(fusionParams); err != nil {
+		return "", err
+	}
+
 	reserved := map[string]bool{
 		"query_tensor": true,
 		"field":        true,
@@ -604,9 +686,10 @@ func buildMatchTensorFusionOptions(topn int, fusionParams map[string]interface{}
 		"match_method": true,
 		"options_text": true,
 	}
+	parts := make([]string, 0, len(fusionParams)+1)
 	extraKeys := make([]string, 0, len(fusionParams))
 	for k := range fusionParams {
-		if strings.ToLower(k) == "topn" || reserved[k] {
+		if strings.EqualFold(k, "topn") || reserved[k] {
 			continue
 		}
 		extraKeys = append(extraKeys, k)
@@ -628,6 +711,46 @@ func buildMatchTensorFusionOptions(topn int, fusionParams map[string]interface{}
 	}
 	parts = append(parts, fmt.Sprintf("topn=%d", topn))
 	return strings.Join(parts, ";"), nil
+}
+
+// validateBudgetRerankParams rejects malformed budget rerank parameters before
+// they reach the server, where non-numeric values silently fall back to engine
+// defaults (a different answer than the caller requested).
+func validateBudgetRerankParams(fusionParams map[string]interface{}) error {
+	invalid := func(key string, val interface{}) error {
+		return NewInfinityException(int(ErrorCodeInvalidExpression),
+			fmt.Sprintf("invalid match_tensor fusion %s: %v", key, val))
+	}
+	for k, v := range fusionParams {
+		switch strings.ToLower(k) {
+		case "budget_rerank":
+			switch val := v.(type) {
+			case bool:
+				// ok
+			case string:
+				switch strings.ToLower(strings.TrimSpace(val)) {
+				case "true", "false", "1", "0":
+				default:
+					return invalid(k, v)
+				}
+			default:
+				return invalid(k, v)
+			}
+		case "alpha":
+			s := strings.TrimSpace(fmt.Sprint(v))
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return invalid(k, v)
+			}
+		case "beta", "k_candidates":
+			s := strings.TrimSpace(fmt.Sprint(v))
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 0 {
+				return invalid(k, v)
+			}
+		}
+	}
+	return nil
 }
 
 func (qb *QueryBuilder) applyFilter(target **thriftapi.ParsedExpr, expr string) (*QueryBuilder, error) {

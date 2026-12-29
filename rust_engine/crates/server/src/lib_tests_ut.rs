@@ -2099,9 +2099,8 @@ fn json_contains_is_a_boolean_filter_predicate() {
     assert!(is_predicate_pexpr(&expr));
 }
 
-#[test]
-fn column_def_of_wire_type_options_multivector_with() {
-    let col = ColumnDefWire {
+fn multivector_wire(comment: &str) -> ColumnDefWire {
+    ColumnDefWire {
         id: 0,
         name: "MV".into(),
         default: None,
@@ -2111,9 +2110,14 @@ fn column_def_of_wire_type_options_multivector_with() {
             dimension: 64,
             element_type: 6, // ElementType::Float32 -> FLOAT
         },
-        comment: "infinity:type_options=STORAGE=SCALAR_U8, MIN=-1, MAX=1".into(),
-    };
-    let def = column_def_of_wire(&col);
+        comment: comment.into(),
+    }
+}
+
+#[test]
+fn column_def_of_wire_type_options_multivector_with() {
+    let col = multivector_wire("infinity:type_options=STORAGE=SCALAR_U8, MIN=-1, MAX=1");
+    let def = column_def_of_wire(&col).unwrap();
     assert!(
         def.type_text.contains("WITH (STORAGE=SCALAR_U8"),
         "type_text = {}",
@@ -2123,6 +2127,64 @@ fn column_def_of_wire_type_options_multivector_with() {
     assert!(def.type_text.starts_with("MULTIVECTOR("));
     assert_eq!(def.comment, None);
     assert_eq!(def.sparse_store, None);
+    let codec = storage::definition::multivector::codec_of_type_text(&def.type_text).unwrap();
+    assert_eq!(codec.storage.name(), "SCALAR_U8");
+    assert_eq!((codec.min, codec.max), (-1.0, 1.0));
+}
+
+#[test]
+fn column_def_of_wire_type_options_quoted_and_signed_values_normalized() {
+    let col = multivector_wire("infinity:type_options=STORAGE='SCALAR_U8', MIN = -2.5, MAX = +3.5");
+    let def = column_def_of_wire(&col).unwrap();
+    assert_eq!(
+        def.type_text,
+        "MULTIVECTOR(FLOAT, 64) WITH (STORAGE=SCALAR_U8, MIN=-2.5, MAX=+3.5)"
+    );
+    let codec = storage::definition::multivector::codec_of_type_text(&def.type_text).unwrap();
+    assert_eq!((codec.min, codec.max), (-2.5, 3.5));
+
+    // Aliases and quoted enum values resolve to the canonical codec names.
+    let pq = multivector_wire(
+        "infinity:type_options=STORAGE=\"IVF_PQ\", SUBSPACES=8, BITS=4, COARSE_CENTROIDS=16, NORMS='yes', TRAIN_TOKENS=1024",
+    );
+    let def = column_def_of_wire(&pq).unwrap();
+    assert!(def.type_text.contains("STORAGE=IVFPQ"), "{}", def.type_text);
+    assert!(def.type_text.contains("NORMS=TRUE"), "{}", def.type_text);
+    let codec = storage::definition::multivector::codec_of_type_text(&def.type_text).unwrap();
+    assert_eq!(codec.storage.name(), "IVFPQ");
+    assert!(codec.norms);
+    assert_eq!(codec.bits, 4);
+    assert_eq!(codec.coarse_centroids, 16);
+}
+
+#[test]
+fn column_def_of_wire_type_options_rejects_invalid_and_dangerous_items() {
+    for opts in [
+        // SQL injection / unterminated quote / statement separator
+        "STORAGE=SCALAR_U8'); DROP TABLE t;--",
+        "STORAGE='SCALAR_U8",
+        "STORAGE=F16; DROP TABLE t",
+        // Unknown option keys and values must error, not be dropped
+        "STORAGE='ZLIB'",
+        "NOT_AN_OPTION",
+        "UNKNOWN_KEY=1",
+        "MIN=abc",
+        "MIN=NaN",
+        // Duplicate options could silently override the requested range
+        "STORAGE=SCALAR_U8, MIN=-1, MIN=0, MAX=1",
+        // Range that violates codec rules
+        "STORAGE=SCALAR_U8, MIN=1, MAX=-1",
+    ] {
+        let col = multivector_wire(&format!("infinity:type_options={opts}"));
+        let res = column_def_of_wire(&col).and_then(|def| {
+            storage::definition::multivector::codec_of_type_text(&def.type_text)?;
+            Ok(def)
+        });
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {opts}"));
+        assert!(!err.to_string().is_empty(), "opts = {opts}");
+    }
 }
 
 #[test]
@@ -2140,7 +2202,7 @@ fn column_def_of_wire_type_options_sparse_store() {
         },
         comment: "infinity:type_options=SORTED".into(),
     };
-    let def = column_def_of_wire(&col);
+    let def = column_def_of_wire(&col).unwrap();
     assert_eq!(def.sparse_store, Some(parser::SparseStore::Sorted));
     assert!(!def.type_text.contains("WITH"));
     assert_eq!(def.comment, None);
@@ -2150,18 +2212,16 @@ fn column_def_of_wire_type_options_sparse_store() {
         ..col.clone()
     };
     assert_eq!(
-        column_def_of_wire(&sort_col).sparse_store,
+        column_def_of_wire(&sort_col).unwrap().sparse_store,
         Some(parser::SparseStore::Sort)
     );
 
-    // Dangerous characters are dropped from WITH (...) items.
+    // Malformed injection is rejected rather than silently dropped.
     let evil_col = ColumnDefWire {
         comment: "infinity:type_options=STORAGE=SCALAR_U8'); DROP TABLE t;--".into(),
         ..col.clone()
     };
-    let evil_def = column_def_of_wire(&evil_col);
-    assert!(!evil_def.type_text.contains("DROP"));
-    assert!(!evil_def.type_text.contains('\''));
+    assert!(column_def_of_wire(&evil_col).is_err());
 }
 
 #[test]
@@ -2175,7 +2235,7 @@ fn column_def_of_wire_plain_comment_unchanged() {
         physical: PhysicalWire::None,
         comment: "a normal comment".into(),
     };
-    let def = column_def_of_wire(&col);
+    let def = column_def_of_wire(&col).unwrap();
     assert_eq!(def.comment.as_deref(), Some("a normal comment"));
     assert_eq!(def.sparse_store, None);
     assert_eq!(def.type_text, "INTEGER");
