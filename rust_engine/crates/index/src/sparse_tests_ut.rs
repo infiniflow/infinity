@@ -431,3 +431,24 @@ fn bp_reorder_groups_similar_docs_and_tightens_block_bounds() {
     assert_eq!(hits.len(), 10);
     assert!(hits.iter().all(|(_, s)| (*s - 2.0).abs() < 1e-5));
 }
+
+#[test]
+fn bmp_alg_query_cut_zero_bound_fallback_uses_full_query() {
+    let mut alg = BmpAlg::new(1);
+    alg.add_doc(&[(1, 1.0)]);
+    alg.add_doc(&[(2, 10.0)]);
+    alg.build();
+    let hits = alg.search_knn(
+        &[(1, 2.0), (2, 1.0)],
+        2,
+        BmpSearchOptions {
+            query_cut: 1,
+            ..BmpSearchOptions::default()
+        },
+    );
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].0, 1);
+    assert!((hits[0].1 - 10.0).abs() < 1e-5, "hits = {hits:?}");
+    assert_eq!(hits[1].0, 0);
+    assert!((hits[1].1 - 2.0).abs() < 1e-5);
+}

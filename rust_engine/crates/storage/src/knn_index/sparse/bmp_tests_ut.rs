@@ -680,3 +680,90 @@ fn query_cut_bounds_only_keep_subset_but_block_scoring_uses_full_query() {
     );
     assert!((qc_hits.iter().find(|(r, _)| *r == 0).unwrap().1 - 101.0).abs() < 1e-5);
 }
+
+#[test]
+fn query_cut_zero_bound_fallback_uses_full_query_scores() {
+    let dir = tempfile::tempdir().unwrap();
+    // Reviewer case: block_size = 1, docs [(1,1.0)] and [(2,10.0)],
+    // query [(1,2.0), (2,1.0)], topk = 2, query_cut = 1.
+    let docs: Vec<SparseDoc> = vec![(0, vec![(1, 1.0)]), (1, vec![(2, 10.0)])];
+    let opts = BmpSearchOptions {
+        query_cut: 1,
+        ..BmpSearchOptions::default()
+    };
+    let q = vec![(1i32, 2.0f32), (2, 1.0)];
+
+    let ref_bytes = encode_bmp_reference(1, IdxWidth::I32, &docs, 8);
+    let ref_path = dir.path().join("qc_ref.idx");
+    std::fs::write(&ref_path, &ref_bytes).unwrap();
+    let ref_mapped = BmpReader::open(&ref_path, IdxWidth::I32).unwrap();
+    assert!(ref_mapped.is_mapped());
+    let ref_flat = BmpReader::from_bytes(&ref_bytes, IdxWidth::I32).unwrap();
+
+    let rbmp_bytes = encode_bmp(1, IdxWidth::I32, &docs, 8);
+    let rbmp_path = dir.path().join("qc_rbmp.idx");
+    std::fs::write(&rbmp_path, &rbmp_bytes).unwrap();
+    let rbmp_mapped = BmpReader::open(&rbmp_path, IdxWidth::I32).unwrap();
+    let rbmp_flat = BmpReader::from_bytes(&rbmp_bytes, IdxWidth::I32).unwrap();
+
+    for reader in [&ref_mapped, &ref_flat, &rbmp_mapped, &rbmp_flat] {
+        let hits = reader.search(&q, 2, opts);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 1);
+        assert!(
+            (hits[0].1 - 10.0).abs() < 1e-5,
+            "expected full-query score 10.0 for doc 1, got {hits:?}"
+        );
+        assert!((hits[1].1 - 2.0).abs() < 1e-5);
+
+        let f_hits = reader.search_filtered(&q, 2, opts, |_| true);
+        assert_eq!(
+            f_hits, hits,
+            "filtered fallback must also score with full query"
+        );
+    }
+}
+
+#[test]
+fn derived_kth_threshold_disabled_above_supported_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut docs: Vec<SparseDoc> = Vec::new();
+    for i in 0..2000u64 {
+        let v = if i < 1100 {
+            100.0
+        } else if i < 1300 {
+            1.0
+        } else {
+            0.01
+        };
+        docs.push((i, vec![(1, v)]));
+    }
+    // topk = 1200 (> 1024): the 1024-th block maximum is 100.0, which is NOT a
+    // valid cutoff for the 1200-th score (true top-1200 needs 100 docs of 1.0).
+    for (name, reader) in {
+        let bytes = encode_bmp_reference(1, IdxWidth::I32, &docs, 8);
+        let path = dir.path().join("topk1200.idx");
+        std::fs::write(&path, &bytes).unwrap();
+        let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+        assert!(mapped.is_mapped());
+        let flat = BmpReader::from_bytes(&bytes, IdxWidth::I32).unwrap();
+        [("mapped", mapped), ("flat", flat)]
+    } {
+        let hits = reader.search(&[(1, 1.0)], 1200, BmpSearchOptions::default());
+        assert_eq!(hits.len(), 1200, "{name}: expected 1200 results");
+        let n100 = hits
+            .iter()
+            .filter(|(_, s)| (*s - 100.0).abs() < 1e-4)
+            .count();
+        let n1 = hits.iter().filter(|(_, s)| (*s - 1.0).abs() < 1e-4).count();
+        assert_eq!(n100, 1100, "{name}: all 1100 high-score docs must survive");
+        assert_eq!(
+            n1, 100,
+            "{name}: 100 docs scoring 1.0 must complete top-1200"
+        );
+        assert!(
+            hits.iter().all(|(row, _)| *row < 1300),
+            "{name}: no low-score doc leaked into top-1200"
+        );
+    }
+}

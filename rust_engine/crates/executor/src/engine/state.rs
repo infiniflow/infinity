@@ -6473,21 +6473,16 @@ impl SparseIndex {
         }
     }
 
-    /// Resident bytes of this sparse index that the engine can reclaim by
-    /// dumping: raw tail rows + the tail's `BmpAlg` + any unpublished chunk
-    /// images. Sealed readers are mapped (page cache, not heap); a reader
-    /// materialized under a bounded scope is covered by that scope's budget.
+    /// Reclaimable bytes of this sparse index: raw tail rows + the tail's
+    /// `BmpAlg` + any unpublished chunk images. Sealed readers are already
+    /// mmap-backed (their postings live in page cache), and their small
+    /// metadata cannot be released by sealing, so it is never charged to the
+    /// dumpable-tail budget (a drain must be able to reach 0).
     /// Returns `None` when the tail index is busy so a ledged probe does not
     /// mistake "locked" for "empty".
     pub(crate) fn memory_bytes_try(&self) -> Option<usize> {
         let mut total = self.tail_bytes;
         total = total.saturating_add(self.pending.iter().map(|p| p.1.capacity()).sum::<usize>());
-        total = total.saturating_add(
-            self.sealed
-                .iter()
-                .map(|(_, r)| r.heap_bytes())
-                .sum::<usize>(),
-        );
         match self.tail_index.try_lock() {
             Ok(guard) => {
                 if let Some(tail) = guard.as_ref() {

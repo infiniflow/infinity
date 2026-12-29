@@ -1134,7 +1134,14 @@ impl BmpAlg {
         // zero-score rows in document order, matching the reference's `ub >=
         // threshold` candidate set.
         if best.len() < topk {
-            self.fill_zero_bound_blocks(&upper_bounds, topk, &mut allow, &mut best);
+            self.fill_zero_bound_blocks(
+                &upper_bounds,
+                &q,
+                &mut scores,
+                topk,
+                &mut allow,
+                &mut best,
+            );
         }
         collect_search_results(best)
     }
@@ -1225,6 +1232,8 @@ impl BmpAlg {
     fn fill_zero_bound_blocks<F>(
         &self,
         upper_bounds: &[f32],
+        q: &[(u32, f32)],
+        scores: &mut [f32],
         topk: usize,
         allow: &mut F,
         best: &mut BinaryHeap<std::cmp::Reverse<OrdF32>>,
@@ -1236,14 +1245,18 @@ impl BmpAlg {
             if upper_bound > 0.0 {
                 continue;
             }
+            // Zero bound over a `query_cut` subset is not zero full-query
+            // score: score the fallback block with the full query.
+            scores.fill(0.0);
+            self.fwd.accumulate_block_scores(block_id, q, scores);
             let start = block_id * block_size;
-            for offset in 0..block_size {
+            for (offset, &score) in scores.iter().enumerate() {
                 let doc = start + offset;
                 if doc >= self.doc_count {
                     break;
                 }
                 if allow(doc) {
-                    push_topk(best, 0.0, doc, topk);
+                    push_topk(best, score, doc, topk);
                     if best.len() == topk {
                         break;
                     }

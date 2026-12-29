@@ -2870,7 +2870,7 @@ impl BmpReader {
         // Zero-bound blocks were skipped above; if the heap is still short,
         // fill with their zero-score rows in document order.
         if best.len() < topk {
-            self.fill_flat_zero_bound_blocks(&bounds, &mut best, topk, &mut allow);
+            self.fill_flat_zero_bound_blocks(&bounds, &q, &mut scores, &mut best, topk, &mut allow);
         }
 
         // `use_tail` scores the not-yet-finalized tail (`GetScoresTail`). A
@@ -3075,6 +3075,8 @@ impl BmpReader {
     fn fill_flat_zero_bound_blocks<F>(
         &self,
         bounds: &[f32],
+        q: &[(i32, f32)],
+        scores: &mut [f32],
         best: &mut BinaryHeap<std::cmp::Reverse<HeapOrd>>,
         topk: usize,
         allow: &mut F,
@@ -3086,15 +3088,20 @@ impl BmpReader {
             if bound > 0.0 {
                 continue;
             }
+            // A zero bound only proves zero contribution from the terms that
+            // entered `bounds` (all terms unless `query_cut` cut some). Score
+            // the block with the full query so returned rows keep their real
+            // full-query scores rather than a literal 0.0.
+            self.score_flat_block(block, q, scores);
             let base = block * self.block_size;
-            for off in 0..self.block_size {
+            for (off, &score) in scores.iter().enumerate() {
                 let doc = base + off;
                 if doc >= self.doc_ids.len() {
                     break;
                 }
                 let doc_id = self.doc_ids[doc] as usize;
                 if allow(doc_id) {
-                    push_topk(best, 0.0, doc_id, topk);
+                    push_topk(best, score, doc_id, topk);
                     if best.len() == topk {
                         full = true;
                         break;
@@ -3171,6 +3178,8 @@ fn bmp_should_prune(
 /// Tracks the k-th largest non-negative value seen so far (`k <= 1024`) with
 /// a single small reusable buffer in L1. Used to derive a per-term k-th
 /// threshold from IVT block maxima when the file stores no `Optimize` kth.
+const MAX_DERIVED_KTH: usize = 1024;
+
 struct BlockMaxKth {
     cap: usize,
     vals: Vec<f32>,
@@ -3178,9 +3187,14 @@ struct BlockMaxKth {
 }
 
 impl BlockMaxKth {
+    /// For requests above the supported rank (`> 1024`) derived threshold
+    /// tracking is disabled (`cap == 0`, so `kth()` returns 0): the 1024-th
+    /// block maximum is NOT a lower bound on the `topk`-th score when `topk`
+    /// exceeds 1024. File-stored `kth` values (checked against `topk` by the
+    /// callers) are unaffected.
     fn new(k: usize) -> Self {
         Self {
-            cap: k.min(1024),
+            cap: if k <= MAX_DERIVED_KTH { k } else { 0 },
             vals: Vec::new(),
             min: 0.0,
         }
@@ -3279,6 +3293,7 @@ where
     fill_zero_bound_blocks(
         &bounds,
         block_size,
+        |b, s| score_mapped_block(mapped, &q, b, tids, offsets, values, s),
         |doc| mapped_doc_id_at(doc_ids, doc),
         allow,
         topk,
@@ -3706,6 +3721,7 @@ where
     fill_zero_bound_blocks(
         &bounds,
         block_size,
+        |b, s| score_ref_mapped_block(mapped, &q, b, s),
         |doc| mapped_doc_id_at(doc_ids, doc),
         allow,
         topk,
@@ -3831,31 +3847,39 @@ fn push_ref_mapped_block_scores<F>(
     }
 }
 
-fn fill_zero_bound_blocks<F>(
+fn fill_zero_bound_blocks<F, S>(
     bounds: &[f32],
     block_size: usize,
+    mut score_block: S,
     doc_id_at: impl Fn(usize) -> Option<usize>,
     allow: &mut F,
     topk: usize,
     best: &mut BinaryHeap<std::cmp::Reverse<HeapOrd>>,
 ) where
     F: FnMut(usize) -> bool,
+    S: FnMut(usize, &mut [f32]),
 {
     if best.len() >= topk {
         return;
     }
+    // Score fallback blocks with the full query rather than pushing 0.0: when
+    // `query_cut` bounded the IVT subset, a zero upper bound only means zero
+    // contribution from that subset, not from the full query.
+    let mut scores = vec![0.0f32; block_size];
     let mut full = false;
     for (block, &bound) in bounds.iter().enumerate() {
         if bound > 0.0 {
             continue;
         }
+        scores.fill(0.0);
+        score_block(block, &mut scores);
         let base = block * block_size;
-        for off in 0..block_size {
+        for (off, &score) in scores.iter().enumerate() {
             let Some(doc_id) = doc_id_at(base + off) else {
                 break;
             };
             if allow(doc_id) {
-                push_topk(best, 0.0, doc_id, topk);
+                push_topk(best, score, doc_id, topk);
                 if best.len() == topk {
                     full = true;
                     break;
