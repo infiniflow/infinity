@@ -182,11 +182,13 @@ fn encode_column_slots<S: CellSource>(
     rows: &S,
     spec: &EncodeSlotSpec<'_>,
     row_count: usize,
+    outline_prefix: &[u8],
 ) -> Result<EncodedColumnSlots> {
     let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(row_count);
     // Self-outlining columns build their own outline; the generic packer
-    // produces one for varchar/json.
-    let mut self_outline = Vec::new();
+    // produces one for varchar/json. A rewritten block starts from the old
+    // outline so the raw slots carried over from it still point at their bytes.
+    let mut self_outline = outline_prefix.to_vec();
     for row in 0..row_count {
         slots.push(encode_cell_slot(rows, row, spec, &mut self_outline)?);
     }
@@ -834,6 +836,18 @@ pub(crate) enum RowCells<'a> {
     /// back. On a 960-dimension column that round trip is 19 KB of text per
     /// row, twice (the render and the parse), for a 3.8 KB slot.
     Slots(Vec<Option<Vec<u8>>>),
+    /// A row carried over from the block being rewritten.
+    ///
+    /// `values` holds the decoded cells for every non-outline column (text,
+    /// scalars, JSON - what the encoder and the fast rough filter need), while
+    /// `slots` carries `(column, raw slot bytes)` for the outline-backed
+    /// columns (tensor / sparse / array). Those slots point into the old
+    /// outline, which the encoder receives as its outline prefix, so a rewrite
+    /// never renders a tensor to text just to parse it back.
+    Stored {
+        values: Vec<Value>,
+        slots: Vec<(usize, Vec<u8>)>,
+    },
     /// A buffered row whose embedding columns are still **typed**: the
     /// `Value`s plus `(column position, f32s)` for the cells the append
     /// buffer's side map holds.
@@ -851,6 +865,10 @@ pub(crate) enum RowCells<'a> {
         typed: &'a [(usize, Vec<f32>)],
     },
 }
+
+/// Rows of one block, plus the old per-column outline prefixes that a
+/// rewritten block's carried-over outline slots refer to.
+type MirroredBlockRows<'a> = (Vec<(usize, RowCells<'a>)>, Vec<Option<Vec<u8>>>);
 
 pub(crate) enum BufferedVectorCell {
     Typed(Vec<f32>),
@@ -889,6 +907,7 @@ impl RowCells<'_> {
         match self {
             RowCells::Borrowed(values) => value_cell_text(values, col),
             RowCells::Owned(cells) => value_cell_text(cells, col),
+            RowCells::Stored { values, .. } => value_cell_text(values, col),
             // A slot has no text form to hand back: the encoder asks for
             // `slot()` first and only falls back here for a column the row
             // does not carry.
@@ -901,6 +920,10 @@ impl RowCells<'_> {
     fn cell_slot(&self, col: usize) -> Option<&[u8]> {
         match self {
             RowCells::Slots(slots) => slots.get(col).and_then(|s| s.as_deref()),
+            RowCells::Stored { slots, .. } => slots
+                .iter()
+                .find(|(at, _)| *at == col)
+                .map(|(_, bytes)| bytes.as_slice()),
             RowCells::Borrowed(values) => match values.get(col) {
                 Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
                 _ => None,
@@ -1033,6 +1056,7 @@ impl CellSource for &[(usize, RowCells<'_>)] {
             RowCells::Borrowed(cells) => *cells,
             RowCells::BorrowedTyped { values, .. } => values,
             RowCells::Owned(cells) => cells,
+            RowCells::Stored { values, .. } => values,
             RowCells::Slots(_) => return None,
         };
         match cells.get(col) {
@@ -1782,7 +1806,7 @@ impl Engine {
         extra_ordered: bool,
         typed: &'a std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
         fold_ts: u64,
-    ) -> Result<Vec<(usize, RowCells<'a>)>> {
+    ) -> Result<MirroredBlockRows<'a>> {
         let first = ((segment_id as usize) << 32) | start as usize;
         let last = ((segment_id as usize) << 32) | end as usize;
         // The write's row set already carries the append buffer: `extra` is
@@ -1823,6 +1847,7 @@ impl Engine {
                 id.block_id,
             ))
             .join(storage::definition::format::VERSION_FILE);
+        let mut base_outlines: Vec<Option<Vec<u8>>> = vec![None; meta.types.len()];
         let held = {
             // Take the patch read lock before opening the block: folding takes
             // the write lock around both the mapping invalidation and removing
@@ -1844,13 +1869,33 @@ impl Engine {
                         &meta.ids,
                         &meta.types,
                     )?;
-                    let decoded = match Self::decode_block_rows(
-                        &meta.ids,
-                        &meta.types,
-                        types,
-                        &codebooks,
-                        id,
-                        block.as_ref(),
+                    // Outline columns (tensor/sparse/array) are carried over as
+                    // their raw slots plus the old outline bytes, not decoded to
+                    // text and parsed back. Only the remaining columns decode.
+                    let outline_cols: Vec<usize> = meta
+                        .types
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ty)| outline_kind(ty) != OutlineKind::None)
+                        .map(|(col, _)| col)
+                        .collect();
+                    let wanted: Vec<usize> = (0..meta.types.len())
+                        .filter(|col| !outline_cols.contains(col))
+                        .collect();
+                    let wanted_arg = (!outline_cols.is_empty()).then_some(wanted.as_slice());
+                    let mut decoded = match Self::decode_rows_of_values(
+                        &RowDecodeSpec::new(
+                            &meta.ids,
+                            &meta.types,
+                            types,
+                            &codebooks,
+                            id,
+                            block.version(),
+                            block.as_ref(),
+                            wanted_arg,
+                        ),
+                        None,
+                        None,
                         fold_patch,
                     ) {
                         Ok(rows) => rows,
@@ -1861,7 +1906,54 @@ impl Engine {
                             )))
                         }
                     };
-                    decoded
+                    if outline_cols.is_empty() {
+                        decoded
+                            .into_iter()
+                            .map(|(seq, values)| (seq, RowCells::Owned(values)))
+                            .collect()
+                    } else {
+                        let mut row_slots: Vec<Vec<(usize, Vec<u8>)>> =
+                            vec![Vec::new(); decoded.len()];
+                        let columns = block.as_ref();
+                        for &col in &outline_cols {
+                            let column_id = meta.ids.get(col).copied().unwrap_or(col as u64);
+                            let Some(layout) = types
+                                .get(col)
+                                .and_then(|ty| layout_of(&meta.types[col], *ty))
+                            else {
+                                continue;
+                            };
+                            let width = match layout {
+                                ColumnLayout::Fixed(width) | ColumnLayout::VarLen(width) => width,
+                                ColumnLayout::CompactBit => continue,
+                            };
+                            let Some((body, outline)) = columns.column(column_id) else {
+                                continue;
+                            };
+                            let (data, bitmap) = storage::definition::format::split_body_refs(
+                                body,
+                                DEFAULT_BLOCK_CAPACITY,
+                                layout,
+                            );
+                            for (row, slots) in row_slots.iter_mut().enumerate() {
+                                if bitmap.len() > row / 8 && bitmap[row / 8] & (1 << (row % 8)) == 0
+                                {
+                                    continue;
+                                }
+                                let at = row * width;
+                                let Some(bytes) = data.get(at..at + width) else {
+                                    continue;
+                                };
+                                slots.push((col, bytes.to_vec()));
+                            }
+                            base_outlines[col] = Some(outline.to_vec());
+                        }
+                        decoded
+                            .drain(..)
+                            .zip(row_slots)
+                            .map(|((seq, values), slots)| (seq, RowCells::Stored { values, slots }))
+                            .collect()
+                    }
                 }
                 Err(error) if version_file.exists() => {
                     return Err(Error::Storage(format!(
@@ -1877,11 +1969,7 @@ impl Engine {
         // the window skips them.
         let from_block: std::collections::HashSet<usize> =
             held.iter().map(|(seq, _)| *seq).collect();
-        for (seq, cells) in held {
-            // Retain the block's SQL NULL and VARCHAR values as separate
-            // variants until the column encoder writes the validity bitmap.
-            out.push((seq, RowCells::Owned(cells)));
-        }
+        out.extend(held);
         // Everything else in the window: the rows this write is publishing.
         out.extend(
             journal
@@ -1899,7 +1987,7 @@ impl Engine {
                 }),
         );
         out.sort_unstable_by_key(|(seq, _)| *seq);
-        Ok(out)
+        Ok((out, base_outlines))
     }
 
     /// Writes `table`'s rows into `{data_dir}/data/db_{db}/tbl_{id}/seg_0/…`
@@ -2276,6 +2364,7 @@ impl Engine {
             &layouts,
             rows,
             Some(rows.len()),
+            &[],
         )?;
         let id = BlockId {
             db_id,
@@ -3181,7 +3270,7 @@ impl Engine {
         // mapped view of an older (shorter) file would make the merge miss the
         // rows the file holds, and the rewrite would drop them.
         self.drop_block_map(id);
-        let chunk = self.mirror_block_rows(
+        let (chunk, base_outlines) = self.mirror_block_rows(
             ctx.table,
             ctx.encode_meta,
             ctx.types,
@@ -3228,6 +3317,7 @@ impl Engine {
             ctx.layouts,
             &chunk,
             bitmap_bits,
+            &base_outlines,
         )?;
         let batches = self.block_version_batches(
             ctx.totals,
@@ -3432,6 +3522,9 @@ impl Engine {
             match cells {
                 RowCells::Borrowed(values) => block_filters.add_row(values.as_slice()),
                 RowCells::Owned(values) => block_filters.add_row(values),
+                // Outline columns carry NULL in `values` (the filter ignores
+                // those types); every tracked cell is decoded as usual.
+                RowCells::Stored { values, .. } => block_filters.add_row(values),
                 // The typed cells are `Value::Null` here, and a filter skips a
                 // NULL cell - an embedding column is not one it bounds either
                 // way.
@@ -3637,6 +3730,7 @@ impl Engine {
             chunk.len(),
             bitmap_bits,
             chunk,
+            &[],
         )
     }
 
@@ -3656,6 +3750,7 @@ impl Engine {
         layouts: &[ColumnLayout],
         chunk: &[(usize, RowCells<'_>)],
         bitmap_bits: Option<usize>,
+        base_outlines: &[Option<Vec<u8>>],
     ) -> Result<Vec<BlockColumn>> {
         self.encode_block_columns_with(
             db_id,
@@ -3667,6 +3762,7 @@ impl Engine {
             chunk.len(),
             bitmap_bits,
             chunk,
+            base_outlines,
         )
     }
 
@@ -3683,6 +3779,7 @@ impl Engine {
         row_count: usize,
         bitmap_bits: Option<usize>,
         rows: S,
+        base_outlines: &[Option<Vec<u8>>],
     ) -> Result<Vec<BlockColumn>> {
         let mut block_columns = Vec::with_capacity(types.len());
         for (col, column_type) in types.iter().enumerate() {
@@ -3716,7 +3813,12 @@ impl Engine {
                 codec,
                 codebook: codebook.as_deref(),
             };
-            let (slots, self_outline) = encode_column_slots(&rows, &spec, row_count)?;
+            let outline_prefix = base_outlines
+                .get(col)
+                .and_then(|o| o.as_deref())
+                .unwrap_or(&[]);
+            let (slots, self_outline) =
+                encode_column_slots(&rows, &spec, row_count, outline_prefix)?;
             let bytes: Vec<Option<&[u8]>> = slots.iter().map(|s| s.as_deref()).collect();
             let (body, packed_outline) = pack_column_with_coverage(
                 *column_type,
