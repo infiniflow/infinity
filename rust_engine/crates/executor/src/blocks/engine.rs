@@ -2955,29 +2955,26 @@ impl Engine {
             // The last ts this process wrote the block up to wins; a block
             // never rewritten since the process opened falls back to the
             // catalog's open ts, which only rewrites it once.
-            let record = written
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| {
-                    self.storage
-                        .catalog
-                        .store()
-                        .get(
-                            storage::catalog_format::catalog_block_key(
-                                &args.db_id.to_string(),
-                                &args.table_id.to_string(),
-                                key.0,
-                                key.1,
-                            )
-                            .as_bytes(),
+            let record = written.get(&key).copied().unwrap_or_else(|| {
+                self.storage
+                    .catalog
+                    .store()
+                    .get(
+                        storage::catalog_format::catalog_block_key(
+                            &args.db_id.to_string(),
+                            &args.table_id.to_string(),
+                            key.0,
+                            key.1,
                         )
-                        .ok()
-                        .flatten()
-                        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                        // No record means the block was never written: it has
-                        // to be.
-                        .unwrap_or(0)
-                });
+                        .as_bytes(),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+                    // No record means the block was never written: it has
+                    // to be.
+                    .unwrap_or(0)
+            });
             if record < args.bound_ts.min(ts) {
                 set.insert(key);
             }

@@ -8360,10 +8360,10 @@ mod tests {
         }
         for round in 0..2 {
             let mut row_ids: std::collections::HashMap<i64, String> = Default::default();
-            if let QueryResult::Rows { rows, .. } =
-                &e.execute("SELECT id, ROW_ID() FROM t ORDER BY id;")
-                    .await
-                    .unwrap()[0]
+            if let QueryResult::Rows { rows, .. } = &e
+                .execute("SELECT id, ROW_ID() FROM t ORDER BY id;")
+                .await
+                .unwrap()[0]
             {
                 for row in rows.iter() {
                     row_ids.insert(
