@@ -7180,6 +7180,7 @@ impl Default for TableEntry {
             mirror_dirty: false,
             mirror_epoch: 0,
             mirror_rows: None,
+            block_written_ts: Default::default(),
             patches: Default::default(),
         }
     }
@@ -7799,6 +7800,16 @@ pub(crate) struct TableEntry {
     /// count is what tells "everything else is already on disk" apart from
     /// "another transaction reserved ids that are not".
     pub(crate) mirror_rows: Option<u64>,
+    /// Commit timestamp up to which each block's files were last written by
+    /// this process.
+    ///
+    /// A checkpoint rewrites a block while its last written ts is below the
+    /// newest change touching it. The catalog's `catalog|blk|` record carries
+    /// the ts of the append that *opened* the block (the C++ visibility
+    /// contract), so it cannot double as that watermark: a block that ever
+    /// received a delete would stay "touched" forever and be re-encoded on
+    /// every checkpoint even when nothing moved.
+    pub(crate) block_written_ts: HashMap<(u32, u16), u64>,
     /// In-place `UPDATE` cells committed since the blocks were written, shared
     /// behind an `Arc` so a decode fan-out can read the overlay without the
     /// table registry lock. See `blocks/patch.rs`.

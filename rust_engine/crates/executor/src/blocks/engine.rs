@@ -1245,7 +1245,13 @@ struct SegmentWriteOutcome {
     written: usize,
 }
 
+type TouchedBlockSet = (
+    std::collections::HashSet<(u32, u16)>,
+    std::collections::HashMap<(u32, u16), u64>,
+);
+
 struct TouchedBlocksArgs<'a> {
+    tkey: &'a str,
     partial: bool,
     merged: &'a [(usize, Vec<Value>)],
     deleted_at: &'a std::collections::HashMap<usize, u64>,
@@ -1268,6 +1274,8 @@ struct FinishMirrorEntry<'a> {
     bound_ts: u64,
     patches_left: bool,
     partial: bool,
+    written_blocks: &'a [(u32, u16)],
+    block_touch_ts: &'a std::collections::HashMap<(u32, u16), u64>,
 }
 
 impl FinishMirrorEntry<'_> {
@@ -1275,6 +1283,17 @@ impl FinishMirrorEntry<'_> {
         let mut tables = engine.tables.lock().unwrap();
         let entry = tables.entry(self.tkey.to_string()).or_default();
         entry.block_index = None;
+        // Every block rewritten here is now current up to the write's bound;
+        // a later checkpoint only touches it again for a change after that.
+        let max_touch = self.block_touch_ts.values().copied().max().unwrap_or(0);
+        for &key in self.written_blocks {
+            let last = if self.bound_ts != u64::MAX {
+                self.bound_ts
+            } else {
+                self.block_touch_ts.get(&key).copied().unwrap_or(max_touch)
+            };
+            entry.block_written_ts.insert(key, last);
+        }
         let written_ids: std::collections::HashSet<usize> =
             self.block_rows.iter().copied().collect();
         // A whole-table write replaces the row set; a commit adds the rows it
@@ -2582,7 +2601,8 @@ impl Engine {
         // A `create` in a block's `version` may only name a ts whose append the
         // block **holds in full**; that extent is per block, from the rows it
         // actually encodes (see [`Self::block_version_batches`]).
-        let touched = self.touched_mirror_blocks(TouchedBlocksArgs {
+        let (touched, block_touch_ts) = self.touched_mirror_blocks(TouchedBlocksArgs {
+            tkey: tkey.as_str(),
             partial,
             merged: &merged,
             deleted_at: &deleted_at,
@@ -2629,11 +2649,13 @@ impl Engine {
             bound_ts,
         };
         let mut block_rows: Vec<usize> = Vec::new();
+        let mut written_blocks: Vec<(u32, u16)> = Vec::new();
         self.write_all_segments(
             &ctx,
             counts,
             &mut segments,
             &mut block_rows,
+            &mut written_blocks,
             &mut global_pos,
             &mut written,
         )?;
@@ -2689,6 +2711,8 @@ impl Engine {
             bound_ts,
             patches_left,
             partial,
+            written_blocks: &written_blocks,
+            block_touch_ts: &block_touch_ts,
         }
         .apply(self);
         Ok(written)
@@ -2730,12 +2754,18 @@ impl Engine {
         counts: Vec<(u32, u64)>,
         segments: &mut Vec<SegmentRecord>,
         block_rows: &mut Vec<usize>,
+        written_blocks: &mut Vec<(u32, u16)>,
         global_pos: &mut usize,
         written: &mut usize,
     ) -> Result<()> {
         for (segment_id, seg_rows_total) in counts {
-            let outcome =
-                self.write_segment_blocks(ctx, segment_id, seg_rows_total, *global_pos)?;
+            let outcome = self.write_segment_blocks(
+                ctx,
+                segment_id,
+                seg_rows_total,
+                *global_pos,
+                written_blocks,
+            )?;
             *global_pos += seg_rows_total as usize;
             block_rows.extend(outcome.rows);
             *written += outcome.written;
@@ -2884,12 +2914,9 @@ impl Engine {
         merged
     }
 
-    fn touched_mirror_blocks(
-        &self,
-        args: TouchedBlocksArgs<'_>,
-    ) -> Result<std::collections::HashSet<(u32, u16)>> {
+    fn touched_mirror_blocks(&self, args: TouchedBlocksArgs<'_>) -> Result<TouchedBlockSet> {
         if !args.partial {
-            return Ok(std::collections::HashSet::new());
+            return Ok((std::collections::HashSet::new(), Default::default()));
         }
         let mut newest: std::collections::HashMap<(u32, u16), u64> = Default::default();
         for (seq, _) in args.merged {
@@ -2917,28 +2944,45 @@ impl Engine {
             *slot = (*slot).max(ts);
         }
         let mut set = std::collections::HashSet::new();
-        for (key, ts) in newest {
-            let record = self
-                .storage
-                .catalog
-                .store()
-                .get(
-                    storage::catalog_format::catalog_block_key(
-                        &args.db_id.to_string(),
-                        &args.table_id.to_string(),
-                        key.0,
-                        key.1,
-                    )
-                    .as_bytes(),
-                )?
-                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
-                // No record means the block was never written: it has to be.
-                .unwrap_or(0);
+        let written = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(args.tkey)
+                .map(|e| e.block_written_ts.clone())
+                .unwrap_or_default()
+        };
+        for (&key, &ts) in &newest {
+            // The last ts this process wrote the block up to wins; a block
+            // never rewritten since the process opened falls back to the
+            // catalog's open ts, which only rewrites it once.
+            let record = written
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| {
+                    self.storage
+                        .catalog
+                        .store()
+                        .get(
+                            storage::catalog_format::catalog_block_key(
+                                &args.db_id.to_string(),
+                                &args.table_id.to_string(),
+                                key.0,
+                                key.1,
+                            )
+                            .as_bytes(),
+                        )
+                        .ok()
+                        .flatten()
+                        .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
+                        // No record means the block was never written: it has
+                        // to be.
+                        .unwrap_or(0)
+                });
             if record < args.bound_ts.min(ts) {
                 set.insert(key);
             }
         }
-        Ok(set)
+        Ok((set, newest))
     }
 
     fn ensure_segment_counts(counts: &mut Vec<(u32, u64)>, merged: &[(usize, Vec<Value>)]) {
@@ -2992,6 +3036,7 @@ impl Engine {
         segment_id: u32,
         seg_rows_total: u64,
         seg_start: usize,
+        written_blocks: &mut Vec<(u32, u16)>,
     ) -> Result<SegmentWriteOutcome> {
         let mut blocks: Vec<BlockRecord> = Vec::new();
         // The ts the segment was created with: the commit ts of the append
@@ -3045,6 +3090,7 @@ impl Engine {
                 sealed,
                 &mut seg_filters,
             )?;
+            written_blocks.push((segment_id, block_index as u16));
             if block_index == 0 {
                 seg_create_ts = outcome.record.commit_ts;
             }
