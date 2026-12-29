@@ -2098,3 +2098,85 @@ fn json_contains_is_a_boolean_filter_predicate() {
     );
     assert!(is_predicate_pexpr(&expr));
 }
+
+#[test]
+fn column_def_of_wire_type_options_multivector_with() {
+    let col = ColumnDefWire {
+        id: 0,
+        name: "MV".into(),
+        default: None,
+        not_null: false,
+        logic_type: 16, // LogicType::MultiVector
+        physical: PhysicalWire::Embedding {
+            dimension: 64,
+            element_type: 6, // ElementType::Float32 -> FLOAT
+        },
+        comment: "infinity:type_options=STORAGE=SCALAR_U8, MIN=-1, MAX=1".into(),
+    };
+    let def = column_def_of_wire(&col);
+    assert!(
+        def.type_text.contains("WITH (STORAGE=SCALAR_U8"),
+        "type_text = {}",
+        def.type_text
+    );
+    assert!(def.type_text.contains("MIN=-1") && def.type_text.contains("MAX=1"));
+    assert!(def.type_text.starts_with("MULTIVECTOR("));
+    assert_eq!(def.comment, None);
+    assert_eq!(def.sparse_store, None);
+}
+
+#[test]
+fn column_def_of_wire_type_options_sparse_store() {
+    let col = ColumnDefWire {
+        id: 0,
+        name: "SP".into(),
+        default: None,
+        not_null: false,
+        logic_type: 15, // LogicType::Sparse
+        physical: PhysicalWire::Sparse {
+            dimension: 50370,
+            element_type: 6, // FLOAT
+            index_type: 4,   // INT32
+        },
+        comment: "infinity:type_options=SORTED".into(),
+    };
+    let def = column_def_of_wire(&col);
+    assert_eq!(def.sparse_store, Some(parser::SparseStore::Sorted));
+    assert!(!def.type_text.contains("WITH"));
+    assert_eq!(def.comment, None);
+
+    let sort_col = ColumnDefWire {
+        comment: "infinity:type_options=sort".into(),
+        ..col.clone()
+    };
+    assert_eq!(
+        column_def_of_wire(&sort_col).sparse_store,
+        Some(parser::SparseStore::Sort)
+    );
+
+    // Dangerous characters are dropped from WITH (...) items.
+    let evil_col = ColumnDefWire {
+        comment: "infinity:type_options=STORAGE=SCALAR_U8'); DROP TABLE t;--".into(),
+        ..col.clone()
+    };
+    let evil_def = column_def_of_wire(&evil_col);
+    assert!(!evil_def.type_text.contains("DROP"));
+    assert!(!evil_def.type_text.contains('\''));
+}
+
+#[test]
+fn column_def_of_wire_plain_comment_unchanged() {
+    let col = ColumnDefWire {
+        id: 1,
+        name: "C".into(),
+        default: None,
+        not_null: true,
+        logic_type: 3,
+        physical: PhysicalWire::None,
+        comment: "a normal comment".into(),
+    };
+    let def = column_def_of_wire(&col);
+    assert_eq!(def.comment.as_deref(), Some("a normal comment"));
+    assert_eq!(def.sparse_store, None);
+    assert_eq!(def.type_text, "INTEGER");
+}

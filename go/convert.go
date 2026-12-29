@@ -53,6 +53,9 @@ func buildColumnDefs(columnsDefinition TableSchema) ([]*thriftapi.ColumnDef, err
 		colDef.ID = int32(index)
 		colDef.Name = columnInfo.Name
 		colDef.Comment = columnInfo.Comment
+		if columnInfo.TypeOptions != "" {
+			colDef.Comment = "infinity:type_options=" + columnInfo.TypeOptions
+		}
 
 		dataType, err := parseDataType(columnInfo.DataType)
 		if err != nil {
