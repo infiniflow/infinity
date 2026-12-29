@@ -290,17 +290,46 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .scratch/tlaplus/tla2tools.jar
-          key: ${{ runner.os }}-tla2tools-v1.8.0-b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+          # Key suffix bumped from the poisoned cache entry; the install step
+          # below also self-heals if a cached jar ever fails its SHA-256.
+          key: ${{ runner.os }}-tla2tools-v1.8.0-r2-b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
       - name: Install tla2tools.jar
-        timeout-minutes: 3
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           jar=.scratch/tlaplus/tla2tools.jar
-          if [ ! -f "$jar" ]; then
-            curl -fsSL --retry 3 -o "$jar" \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          expected=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+          verify() {
+            [ -f "$jar" ] && echo "$expected  $jar" | sha256sum -c - >/dev/null 2>&1
+          }
+          # Only a jar that passed sha256sum is ever moved to "$jar". Partial
+          # downloads land in "$tmp" (never cached) and are removed on error,
+          # so an interrupted run cannot poison the Actions cache.
+          if ! verify; then
+            rm -f "$jar"
+            tmp="$jar.download"
+            rm -f "$tmp"
+            ok=0
+            for attempt in 1 2 3; do
+              echo "Downloading tla2tools.jar (attempt $attempt/3)"
+              if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 90 \
+                -o "$tmp" \
+                https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar; then
+                if echo "$expected  $tmp" | sha256sum -c -; then
+                  mv -f "$tmp" "$jar"
+                  ok=1
+                  break
+                fi
+                echo "Checksum mismatch on attempt $attempt, retrying"
+              fi
+              rm -f "$tmp"
+            done
+            rm -f "$tmp"
+            if [ "$ok" -ne 1 ] || ! verify; then
+              echo "Failed to obtain a verified tla2tools.jar" >&2
+              exit 1
+            fi
           fi
-          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | sha256sum -c -
           sudo mkdir -p /opt/tlaplus
           sudo cp "$jar" /opt/tlaplus/tla2tools.jar
           sudo chmod 644 /opt/tlaplus/tla2tools.jar
