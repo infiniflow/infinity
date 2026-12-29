@@ -343,6 +343,68 @@ fn timestamp_row(
     row
 }
 
+/// Every input column index referenced by a bound logical plan.
+///
+/// Walks every expression a plan node evaluates; positions at or beyond the
+/// base table's schema are hidden columns (`#_row_id`, `#_*_timestamp`, search
+/// pseudo-columns) and are ignored by the caller.
+fn collect_plan_column_refs(
+    plan: &planner::LogicalPlan,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    match plan {
+        planner::LogicalPlan::Scan { .. }
+        | planner::LogicalPlan::IndexScan { .. }
+        | planner::LogicalPlan::Values { .. }
+        | planner::LogicalPlan::CrossProduct { .. } => {}
+        planner::LogicalPlan::Join {
+            left,
+            right,
+            left_key,
+            right_key,
+            ..
+        } => {
+            out.insert(*left_key);
+            out.insert(*right_key);
+            collect_plan_column_refs(left, out);
+            collect_plan_column_refs(right, out);
+        }
+        planner::LogicalPlan::Filter { input, predicate } => {
+            planner::column::collect_expr_columns(predicate, out);
+            collect_plan_column_refs(input, out);
+        }
+        planner::LogicalPlan::Projection { input, exprs, .. } => {
+            for expr in exprs {
+                planner::column::collect_expr_columns(expr, out);
+            }
+            collect_plan_column_refs(input, out);
+        }
+        planner::LogicalPlan::Aggregate {
+            input,
+            group_keys,
+            aggs,
+            ..
+        } => {
+            for key in group_keys {
+                planner::column::collect_expr_columns(key, out);
+            }
+            for (_, args, _, _) in aggs {
+                out.extend(args.iter().copied());
+            }
+            collect_plan_column_refs(input, out);
+        }
+        planner::LogicalPlan::Sort { input, keys } => {
+            for (key, _) in keys {
+                planner::column::collect_expr_columns(key, out);
+            }
+            collect_plan_column_refs(input, out);
+        }
+        planner::LogicalPlan::Limit { input, .. } | planner::LogicalPlan::Offset { input, .. } => {
+            collect_plan_column_refs(input, out);
+        }
+    }
+}
+
 fn order_keys_with_aliases(
     order_by: &[parser::OrderKey],
     aliases: &[Option<String>],
@@ -7286,7 +7348,44 @@ impl Engine {
         let override_block =
             self.projection_override(from_effective.as_ref(), items, projection_eligible)?;
         let has_unnest = unnest_rows.is_some();
-        let rowid_col = {
+        // A plain single-table select resolves ROW_ID()/timestamps without
+        // reading every column of every row: the hidden columns are appended to
+        // the relation here so the binder can resolve them, and their values
+        // are materialised after binding using only the columns the bound plan
+        // references. Decoding the WHOLE table (every MULTIVECTOR tensor
+        // formatted to text) for a query that selects a few columns is what
+        // made a per-document `SELECT ... ROW_ID() WHERE doc_id = ...` cost
+        // seconds as the table grew.
+        let plain_hidden = override_rows.is_none()
+            && from_effective.is_some()
+            && cross_tables.is_empty()
+            && join.is_none()
+            && relations.dependent.is_none()
+            && unnest_rows.is_none()
+            && search.is_none()
+            && !is_search;
+        let mut rowid_col = false;
+        let mut want_create_ts = false;
+        let mut want_delete_ts = false;
+        if plain_hidden {
+            if uses_row_id(items) {
+                if let Some(entry) = tables.first_mut() {
+                    entry.1.push("#_row_id".into());
+                }
+                rowid_col = true;
+            }
+            let (want_create, want_delete) = uses_timestamps(items);
+            if let Some(entry) = tables.first_mut() {
+                if want_create {
+                    entry.1.push("#_create_timestamp".into());
+                }
+                if want_delete {
+                    entry.1.push("#_delete_timestamp".into());
+                }
+            }
+            want_create_ts = want_create;
+            want_delete_ts = want_delete;
+        } else {
             let mut scan = HiddenColumnArgs {
                 search: search.as_deref(),
                 from: from_effective.as_ref(),
@@ -7295,10 +7394,9 @@ impl Engine {
                 tables: &mut tables,
                 override_rows: &mut override_rows,
             };
-            let rowid_col = self.apply_rowid_column(&mut scan).await?;
+            rowid_col = self.apply_rowid_column(&mut scan).await?;
             self.apply_timestamp_columns(&mut scan).await?;
-            rowid_col
-        };
+        }
         // An ORDER BY key that names a select alias is rewritten to the
         // corresponding output label.
         let order_keys = order_keys_with_aliases(order_by, aliases, items);
@@ -7332,6 +7430,40 @@ impl Engine {
             .bind_select_with_search(&req, search_expr.as_ref())?
             .plan;
         apply_select_aliases(&mut plan, aliases);
+        if plain_hidden && (rowid_col || want_create_ts || want_delete_ts) {
+            if let Some(table) = from_effective.as_deref() {
+                let schema_len = self.table_schema(table).map(|s| s.len()).unwrap_or(0);
+                let mut referenced = std::collections::BTreeSet::new();
+                collect_plan_column_refs(&plan, &mut referenced);
+                let mut fetch_cols: Vec<usize> =
+                    referenced.into_iter().filter(|i| *i < schema_len).collect();
+                if fetch_cols.is_empty() && schema_len > 0 {
+                    // An empty wanted set means "every column" to the block
+                    // reader; decode one small column instead.
+                    fetch_cols.push(0);
+                }
+                let want_ts = want_create_ts || want_delete_ts;
+                let mut stamps = if want_ts {
+                    self.row_timestamps(table)
+                } else {
+                    Default::default()
+                };
+                let rows = self
+                    .fetch_rows_with_ids_wanted(table, &[], Some(&fetch_cols))
+                    .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (seq, mut row) in rows {
+                    if rowid_col {
+                        row.push(Value::Int(seq as i64));
+                    }
+                    if want_ts {
+                        row = timestamp_row(row, seq, &mut stamps, want_create_ts, want_delete_ts);
+                    }
+                    out.push(row);
+                }
+                override_rows = Some(out);
+            }
+        }
         let search_arg = search.as_deref().map(|s| (s.clone(), search_pred.clone()));
         Ok(PreparedPlan {
             plan,
@@ -12145,6 +12277,14 @@ impl Engine {
                 return self.fetch_some_rows_with_ids(table, &ids);
             }
         }
+        // A literal-list `IN` over one column (`DELETE ... WHERE id IN (...)`)
+        // names its rows as well. Decode only the compared column to find the
+        // matching row ids, then fetch just those rows; without this the
+        // fallback below decodes every column of every row, which on a table
+        // with a MULTIVECTOR column renders each stored float to text.
+        if let Some(rows) = self.rows_for_in_predicate(table, where_pred).await? {
+            return Ok(rows);
+        }
         // No index answered, but the predicate still names its rows: a
         // comparison on one column is checked against the block's bytes, so
         // only the matching rows are ever decoded (this is the scan half of an
@@ -12159,6 +12299,49 @@ impl Engine {
             }
         }
         self.fetch_rows_with_ids(table).await
+    }
+
+    /// Rows matching a literal-list `[NOT] IN` on one column while decoding
+    /// only that column to test membership. Returns `None` when the predicate
+    /// is not that shape or no projected scan is available, so the caller
+    /// falls back to the general scan.
+    async fn rows_for_in_predicate(
+        &self,
+        table: &str,
+        where_pred: Option<&Predicate>,
+    ) -> Result<Option<Vec<(usize, Vec<Value>)>>> {
+        let Some(pred @ Predicate::In(ExprAst::Column(col), values, _)) = where_pred else {
+            return Ok(None);
+        };
+        if !values.iter().all(|v| matches!(v, ExprAst::Literal(_))) {
+            return Ok(None);
+        }
+        let Ok(schema) = self.table_schema(table) else {
+            return Ok(None);
+        };
+        let Some(idx) = schema.iter().position(|c| c.eq_ignore_ascii_case(col)) else {
+            return Ok(None);
+        };
+        let Ok(compiled) = planner::predicate_expr(pred, &schema) else {
+            return Ok(None);
+        };
+        // Every other slot comes back as `Value::Null`; the compiled predicate
+        // reads only `col`, so wide columns are never decoded.
+        let Some(projected) = self
+            .try_rows_pruned_wanted(table, &[], Some(&[idx]))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let matched: Vec<u64> = projected
+            .into_iter()
+            .filter(|(_, row)| compiled.eval_predicate(row))
+            .map(|(seq, _)| seq as u64)
+            .collect();
+        if matched.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(Some(self.fetch_some_rows_with_ids(table, &matched)?))
     }
 
     /// Parses a stored row, padding trailing cells from the column defaults.
