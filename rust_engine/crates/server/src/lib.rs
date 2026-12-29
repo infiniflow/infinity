@@ -2662,7 +2662,45 @@ fn column_sql_type(c: &ColumnDefWire) -> String {
 /// executor's DDL takes. The declared type keeps its real spelling (embedding
 /// and sparse included) instead of being flattened to `VARCHAR`.
 fn column_def_of_wire(c: &ColumnDefWire) -> parser::ColumnDef {
-    let type_text = column_sql_type(c).to_ascii_uppercase();
+    let mut type_text = column_sql_type(c).to_ascii_uppercase();
+    let mut sparse_store: Option<parser::SparseStore> = None;
+    let comment = if let Some(rest) = c.comment.strip_prefix("infinity:type_options=") {
+        // Internal transport from Go SDK `ColumnDefinition.TypeOptions` over
+        // the comment field: items `SORT`/`SORTED` map to `sparse_store`, the
+        // remaining `KEY=VALUE` items become a `WITH (...)` suffix on the
+        // declared type text, and the wire comment itself is not persisted.
+        let mut with_items: Vec<String> = Vec::new();
+        for item in rest.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.eq_ignore_ascii_case("sorted") {
+                sparse_store = Some(parser::SparseStore::Sorted);
+                continue;
+            }
+            if item.eq_ignore_ascii_case("sort") {
+                sparse_store = Some(parser::SparseStore::Sort);
+                continue;
+            }
+            // Whitelist characters only; drop anything that could break the
+            // declared type text or inject SQL tokens.
+            let safe = item.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '=' | ',' | '-' | '.' | ' ')
+            });
+            if safe {
+                with_items.push(item.to_string());
+            }
+        }
+        if !with_items.is_empty() {
+            type_text = format!("{type_text} WITH ({})", with_items.join(", "));
+        }
+        None
+    } else if c.comment.is_empty() {
+        None
+    } else {
+        Some(c.comment.clone())
+    };
     let head = type_text
         .split(['(', ','])
         .next()
@@ -2686,12 +2724,8 @@ fn column_def_of_wire(c: &ColumnDefWire) -> parser::ColumnDef {
         type_text,
         default: c.default.as_ref().map(ValueLit::to_literal),
         not_null: c.not_null,
-        comment: if c.comment.is_empty() {
-            None
-        } else {
-            Some(c.comment.clone())
-        },
-        sparse_store: None,
+        comment,
+        sparse_store,
     }
 }
 
