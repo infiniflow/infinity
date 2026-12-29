@@ -343,68 +343,6 @@ fn timestamp_row(
     row
 }
 
-/// Every input column index referenced by a bound logical plan.
-///
-/// Walks every expression a plan node evaluates; positions at or beyond the
-/// base table's schema are hidden columns (`#_row_id`, `#_*_timestamp`, search
-/// pseudo-columns) and are ignored by the caller.
-fn collect_plan_column_refs(
-    plan: &planner::LogicalPlan,
-    out: &mut std::collections::BTreeSet<usize>,
-) {
-    match plan {
-        planner::LogicalPlan::Scan { .. }
-        | planner::LogicalPlan::IndexScan { .. }
-        | planner::LogicalPlan::Values { .. }
-        | planner::LogicalPlan::CrossProduct { .. } => {}
-        planner::LogicalPlan::Join {
-            left,
-            right,
-            left_key,
-            right_key,
-            ..
-        } => {
-            out.insert(*left_key);
-            out.insert(*right_key);
-            collect_plan_column_refs(left, out);
-            collect_plan_column_refs(right, out);
-        }
-        planner::LogicalPlan::Filter { input, predicate } => {
-            planner::column::collect_expr_columns(predicate, out);
-            collect_plan_column_refs(input, out);
-        }
-        planner::LogicalPlan::Projection { input, exprs, .. } => {
-            for expr in exprs {
-                planner::column::collect_expr_columns(expr, out);
-            }
-            collect_plan_column_refs(input, out);
-        }
-        planner::LogicalPlan::Aggregate {
-            input,
-            group_keys,
-            aggs,
-            ..
-        } => {
-            for key in group_keys {
-                planner::column::collect_expr_columns(key, out);
-            }
-            for (_, args, _, _) in aggs {
-                out.extend(args.iter().copied());
-            }
-            collect_plan_column_refs(input, out);
-        }
-        planner::LogicalPlan::Sort { input, keys } => {
-            for (key, _) in keys {
-                planner::column::collect_expr_columns(key, out);
-            }
-            collect_plan_column_refs(input, out);
-        }
-        planner::LogicalPlan::Limit { input, .. } | planner::LogicalPlan::Offset { input, .. } => {
-            collect_plan_column_refs(input, out);
-        }
-    }
-}
-
 fn order_keys_with_aliases(
     order_by: &[parser::OrderKey],
     aliases: &[Option<String>],
@@ -7432,16 +7370,19 @@ impl Engine {
         apply_select_aliases(&mut plan, aliases);
         if plain_hidden && (rowid_col || want_create_ts || want_delete_ts) {
             if let Some(table) = from_effective.as_deref() {
-                let schema_len = self.table_schema(table).map(|s| s.len()).unwrap_or(0);
-                let mut referenced = std::collections::BTreeSet::new();
-                collect_plan_column_refs(&plan, &mut referenced);
-                let mut fetch_cols: Vec<usize> =
-                    referenced.into_iter().filter(|i| *i < schema_len).collect();
-                if fetch_cols.is_empty() && schema_len > 0 {
-                    // An empty wanted set means "every column" to the block
-                    // reader; decode one small column instead.
-                    fetch_cols.push(0);
-                }
+                let schema = self.table_schema(table).unwrap_or_default();
+                // The bound plan has already been through the column pruner:
+                // its `Expr::Column(i)` indices are positions in the pruned
+                // scan layout, not the base table schema. Map the scan's
+                // column names back to schema indices; an empty wanted set
+                // means "every column" to the block reader, so decode one
+                // small column instead.
+                let wanted = plan_wanted_schema_cols(&schema, &plan, None).map(|mut cols| {
+                    if cols.is_empty() && !schema.is_empty() {
+                        cols.push(0);
+                    }
+                    cols
+                });
                 let want_ts = want_create_ts || want_delete_ts;
                 let mut stamps = if want_ts {
                     self.row_timestamps(table)
@@ -7449,7 +7390,7 @@ impl Engine {
                     Default::default()
                 };
                 let rows = self
-                    .fetch_rows_with_ids_wanted(table, &[], Some(&fetch_cols))
+                    .fetch_rows_with_ids_wanted(table, &[], wanted.as_deref())
                     .await?;
                 let mut out = Vec::with_capacity(rows.len());
                 for (seq, mut row) in rows {

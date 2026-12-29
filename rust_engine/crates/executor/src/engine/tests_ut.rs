@@ -8336,6 +8336,74 @@ mod tests {
         }
     }
 
+    /// The on-demand `ROW_ID()` projection decodes only the columns the bound
+    /// plan references. The bound plan is column-pruned before that step, so
+    /// its column indices are positions in the pruned scan layout - they must
+    /// be mapped back through the scan column names to schema positions, or
+    /// non-leading filter/projection columns decode to `NULL`.
+    #[tokio::test]
+    async fn row_id_projection_decodes_referenced_columns_after_pruning() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, tag VARCHAR, score INT, note VARCHAR);")
+            .await
+            .unwrap();
+        for i in 0..20 {
+            e.execute(&format!(
+                "INSERT INTO t VALUES ({i}, 'tag{i}', {}, 'n{i}');",
+                i % 3
+            ))
+            .await
+            .unwrap();
+        }
+        for round in 0..2 {
+            let mut row_ids: std::collections::HashMap<i64, String> = Default::default();
+            if let QueryResult::Rows { rows, .. } =
+                &e.execute("SELECT id, ROW_ID() FROM t ORDER BY id;")
+                    .await
+                    .unwrap()[0]
+            {
+                for row in rows.iter() {
+                    row_ids.insert(
+                        row[0].to_slt_string().parse().unwrap(),
+                        row[1].to_slt_string(),
+                    );
+                }
+            }
+            let QueryResult::Rows { rows, .. } = &e
+                .execute(
+                    "SELECT note, score, ROW_ID() FROM t \
+                     WHERE tag = 'tag5' AND score = 2 ORDER BY id;",
+                )
+                .await
+                .unwrap()[0]
+            else {
+                panic!("expected rows");
+            };
+            let mut it = rows.iter();
+            let row = it.next().expect("one row");
+            assert!(it.next().is_none(), "round {round}");
+            assert_eq!(row[0].to_slt_string(), "n5", "round {round}");
+            assert_eq!(row[1].to_slt_string(), "2", "round {round}");
+            assert_eq!(row[2].to_slt_string(), row_ids[&5], "round {round}");
+            // A hidden-column-only select still filters on the named column.
+            let QueryResult::Rows { rows, .. } = &e
+                .execute("SELECT ROW_ID() FROM t WHERE note = 'n7';")
+                .await
+                .unwrap()[0]
+            else {
+                panic!("expected rows");
+            };
+            let mut it = rows.iter();
+            let row = it.next().expect("one row");
+            assert!(it.next().is_none(), "round {round}");
+            assert_eq!(row[0].to_slt_string(), row_ids[&7], "round {round}");
+            e.flush().await.unwrap();
+        }
+    }
+
     /// A range predicate is answered from the secondary index instead of a
     /// full scan: every interval the planner merged must produce the same rows
     /// as the residual filter, both from the memory tail and from the sealed
