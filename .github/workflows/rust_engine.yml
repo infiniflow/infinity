@@ -290,15 +290,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .scratch/tlaplus/tla2tools.jar
-          # Key suffix bumped from the poisoned cache entry; the install step
-          # below also self-heals if a cached jar ever fails its SHA-256.
-          key: ${{ runner.os }}-tla2tools-v1.8.0-r2-b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+          # Cache key embeds the expected jar SHA-256. Upstream re-published
+          # release v1.8.0 ("The Clarke release", 2026-12-27); this is the new
+          # tla2tools.jar digest reported by GitHub's release asset API.
+          key: ${{ runner.os }}-tla2tools-v1.8.0-660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8
       - name: Install tla2tools.jar
         timeout-minutes: 6
         run: |
           set -euo pipefail
           jar=.scratch/tlaplus/tla2tools.jar
-          expected=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+          expected=660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8
           verify() {
             [ -f "$jar" ] && echo "$expected  $jar" | sha256sum -c - >/dev/null 2>&1
           }
