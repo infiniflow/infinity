@@ -3354,6 +3354,35 @@ async fn run_text_build_hook(build_dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs once when a `DELETE` on its table reaches the named point: `read` has
+/// the row ids, `logged` has committed but not marked the rows yet.
+#[cfg(test)]
+type DeleteHook = (&'static str, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static DELETE_HOOKS: std::sync::Mutex<std::collections::BTreeMap<String, DeleteHook>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn set_delete_hook(table: &str, at: &'static str, hook: Box<dyn FnOnce() + Send>) {
+    let mut hooks = DELETE_HOOKS.lock().unwrap();
+    hooks.insert(table.to_string(), (at, hook));
+}
+
+#[cfg(test)]
+pub(crate) fn run_delete_hook(table: &str, at: &str) {
+    let hook = {
+        let mut hooks = DELETE_HOOKS.lock().unwrap();
+        match hooks.get(table) {
+            Some((point, _)) if *point == at => hooks.remove(table),
+            _ => None,
+        }
+    };
+    if let Some((_, hook)) = hook {
+        hook();
+    }
+}
+
 /// A hook parked at one of the named points inside a compaction's commit: the
 /// arguments are the table and the point.
 #[cfg(test)]
@@ -4257,6 +4286,7 @@ impl Engine {
                 spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
                 batch_locks: Mutex::new(HashMap::new()),
                 import_gates: Mutex::new(HashMap::new()),
+                delete_gates: Mutex::new(HashMap::new()),
                 bottom_gates: Mutex::new(HashMap::new()),
                 bottom_queues: Mutex::new(BottomQueues::default()),
                 allocator: Mutex::new(None),

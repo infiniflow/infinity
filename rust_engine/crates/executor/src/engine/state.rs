@@ -9245,6 +9245,10 @@ pub struct EngineInner {
     /// COPY owns the table's append order from its first reservation through
     /// commit. Ordinary appends share the read side and can still batch WAL syncs.
     pub(crate) import_gates: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    /// Keeps a compaction out from the time a `DELETE` reads its row ids until
+    /// the rows are marked. Not the import gate: a `DELETE` appends no rows, so
+    /// it need not wait for a running COPY.
+    pub(crate) delete_gates: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     /// One gate per table: a transaction's bottom half (rows → index entries →
     /// block mirror) runs under its table's gate, so two transactions of the
     /// same table do their bottom work one after the other while transactions
