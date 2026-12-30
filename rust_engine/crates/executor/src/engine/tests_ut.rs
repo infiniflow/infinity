@@ -2809,6 +2809,50 @@ mod tests {
         assert_eq!((deleted, left), (vec![0], vec![vec!["2".to_string()]]));
     }
 
+    /// A rename at the same point takes the journal away. The statement keeps
+    /// the deletes it read, and no empty set stays behind under the old name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_while_the_deleted_set_is_built_loses_no_deletes() {
+        const TABLE: &str = "default_db.set_before";
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE set_before (id INT);",
+            "INSERT INTO set_before VALUES (1), (2);",
+            "DELETE FROM set_before WHERE id = 1;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let forget_set = |name: &str| {
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(name)
+                .unwrap()
+                .deleted_set = None;
+        };
+        forget_set(TABLE);
+        let (writer, runtime) = (engine.clone(), tokio::runtime::Handle::current());
+        crate::engine::statements::set_deleted_set_hook(Box::new(move || {
+            let rename = move || {
+                runtime
+                    .block_on(writer.execute("ALTER TABLE set_before RENAME TO set_after;"))
+                    .unwrap();
+            };
+            std::thread::spawn(rename).join().unwrap();
+        }));
+        let deleted: Vec<u64> = engine.deleted_set(TABLE).iter().collect();
+        assert_eq!(deleted, [0]);
+        assert!(!engine.tables.lock().unwrap().contains_key(TABLE));
+        let left = rows(&engine, "SELECT id FROM set_after;").await;
+        assert_eq!(left, [["2"]]);
+    }
+
     /// The reference has no `CREATE TABLE … AS SELECT`: without a column
     /// definition the statement reaches its binder and fails with
     /// `Status::NoColumnDefined` (3048), not with a table created from the

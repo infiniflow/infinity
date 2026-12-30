@@ -5874,18 +5874,22 @@ impl Engine {
         }
         // Loading the journal takes the table lock itself, so it runs outside
         // it (`ensure_journals` re-reads the block `version` files).
-        self.ensure_journals(table);
+        let loaded = self.ensure_journals(table);
         #[cfg(test)]
         run_deleted_set_hook();
         // The set is built under the lock: a delete that lands between reading
         // the journal and storing the set would be missing in it for good.
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(key).or_default();
-        let ids = entry.deleted_ids.as_deref().unwrap_or_default();
-        let set = entry
-            .deleted_set
-            .get_or_insert_with(|| Arc::new(common::RowBitmap::of(ids.iter().copied())));
-        Arc::clone(set)
+        if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+            if let Some(ids) = entry.deleted_ids.as_deref() {
+                let set = entry
+                    .deleted_set
+                    .get_or_insert_with(|| Arc::new(common::RowBitmap::of(ids.iter().copied())));
+                return Arc::clone(set);
+            }
+        }
+        // The table was renamed or dropped since. This statement goes on with
+        // the journal it read, and nothing is stored under the old name.
+        Arc::new(common::RowBitmap::of(loaded.deletes))
     }
 
     /// The deleted row ids and their delete timestamps, both loaded together.
