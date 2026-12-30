@@ -8254,7 +8254,7 @@ impl Engine {
         // `[data][bitmap]` once per cell, which made a block read
         // O(rows x block_bytes): 40,000 rows spent 68% of the time in memmove.
         let prepared = Self::prepare_decode_columns(
-            ids, type_text, types, columns, wanted, bounded, row_count,
+            ids, type_text, types, columns, wanted, null_probe, bounded, row_count,
         )?;
         // One row buffer for the whole block: a row the predicate rejects never
         // becomes its own `Vec`, which is what a selective scan spent most of
@@ -8381,12 +8381,14 @@ impl Engine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_decode_columns<'a>(
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
         columns: &'a dyn BlockColumns,
         wanted: Option<&[usize]>,
+        null_probe: &[usize],
         bounded: bool,
         row_count: usize,
     ) -> std::result::Result<Vec<Option<DecodeColumn<'a>>>, DecodeFailure> {
@@ -8407,7 +8409,7 @@ impl Engine {
             let (body_data, body_null) =
                 storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
             let kind = outline_kind(&type_text[col]);
-            if bounded && kind != OutlineKind::None && row_count > 0 {
+            if bounded && kind != OutlineKind::None && row_count > 0 && !null_probe.contains(&col) {
                 materialization::reserve(outline.len().saturating_mul(64))
                     .map_err(|_| DecodeFailure::Undecodable)?;
             }

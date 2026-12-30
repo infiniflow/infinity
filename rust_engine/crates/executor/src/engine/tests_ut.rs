@@ -8624,6 +8624,51 @@ mod tests {
         );
     }
 
+    /// When no Projection or Aggregate sits above the scan, the rows are the
+    /// result: a column tested only by `IS NOT NULL` must still return its
+    /// stored values rather than the null-probe's `true` placeholder, with or
+    /// without a `LIMIT`.
+    #[tokio::test]
+    async fn select_star_with_is_not_null_returns_stored_values() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mvnull_star (id INT, m MULTIVECTOR(FLOAT, 2));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mvnull_star VALUES \
+             (1, [[1.0, 0.0]]), \
+             (2, NULL), \
+             (3, [[0.0, 1.0]]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+
+        let all = rows(&e, "SELECT * FROM mvnull_star ORDER BY id;").await;
+        assert_eq!(all.len(), 3);
+        let expected = vec![all[0].clone(), all[2].clone()];
+
+        let before =
+            crate::engine::query::NULL_PROBE_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            rows(&e, "SELECT * FROM mvnull_star WHERE m IS NOT NULL;").await,
+            expected
+        );
+        assert_eq!(
+            rows(&e, "SELECT * FROM mvnull_star WHERE m IS NOT NULL LIMIT 2;").await,
+            expected
+        );
+        let after =
+            crate::engine::query::NULL_PROBE_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after, before,
+            "a scan whose rows reach the result must not use the null probe"
+        );
+    }
+
     /// A range predicate is answered from the secondary index instead of a
     /// full scan: every interval the planner merged must produce the same rows
     /// as the residual filter, both from the memory tail and from the sealed

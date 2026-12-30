@@ -141,8 +141,12 @@ impl TableScan {
             // id, so an index scan carries the ids as well; the full-text filter has
             // always needed them for the same reason.
             // Only a plain full scan of the node is cacheable: an override or an
-            // index filter answers a *predicate*, not the node's rows.
-            let cacheable = self.override_rows.is_none() && self.candidate.is_none();
+            // index filter answers a *predicate*, not the node's rows, and a
+            // null-probe scan materialises Bool(true) placeholders instead of the
+            // stored column values.
+            let cacheable = self.override_rows.is_none()
+                && self.candidate.is_none()
+                && self.null_probe.is_empty();
             let wanted = if self.override_rows.is_none() {
                 self.wanted_schema_columns(engine)
             } else {

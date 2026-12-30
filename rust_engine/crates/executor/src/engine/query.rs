@@ -456,10 +456,11 @@ fn plan_null_usage(
     plan: &LogicalPlan,
     isnull: &mut std::collections::BTreeSet<usize>,
     value: &mut std::collections::BTreeSet<usize>,
+    has_consumer: bool,
 ) -> Option<()> {
     match plan {
         LogicalPlan::Limit { input, .. } | LogicalPlan::Offset { input, .. } => {
-            plan_null_usage(input, isnull, value)
+            plan_null_usage(input, isnull, value, has_consumer)
         }
         LogicalPlan::Projection { input, exprs, .. } => {
             if !matches!(input.as_ref(), LogicalPlan::Aggregate { .. }) {
@@ -467,7 +468,7 @@ fn plan_null_usage(
                     collect_null_usage(e, isnull, value);
                 }
             }
-            plan_null_usage(input, isnull, value)
+            plan_null_usage(input, isnull, value, true)
         }
         LogicalPlan::Aggregate {
             input,
@@ -481,16 +482,26 @@ fn plan_null_usage(
             for (_, args, _, _) in aggs {
                 value.extend(args.iter().copied());
             }
-            plan_null_usage(input, isnull, value)
+            plan_null_usage(input, isnull, value, true)
         }
         LogicalPlan::Filter { input, predicate } => {
             if matches!(input.as_ref(), LogicalPlan::Aggregate { .. }) {
                 return None;
             }
             collect_null_usage(predicate, isnull, value);
-            plan_null_usage(input, isnull, value)
+            plan_null_usage(input, isnull, value, has_consumer)
         }
-        LogicalPlan::Scan { .. } => Some(()),
+        // Without a Projection or Aggregate above it the scan's rows are the
+        // result, so a column's value is observable even if the predicate only
+        // tests it for NULL; only `IS NULL` predicates below a Projection or
+        // Aggregate can be answered from the validity bitmap alone.
+        LogicalPlan::Scan { .. } => {
+            if has_consumer {
+                Some(())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -503,7 +514,7 @@ pub(crate) static NULL_PROBE_SCANS: std::sync::atomic::AtomicUsize =
 fn null_only_scan_positions(plan: &LogicalPlan) -> std::collections::BTreeSet<usize> {
     let mut isnull = std::collections::BTreeSet::new();
     let mut value = std::collections::BTreeSet::new();
-    if plan_null_usage(plan, &mut isnull, &mut value).is_none() {
+    if plan_null_usage(plan, &mut isnull, &mut value, false).is_none() {
         return Default::default();
     }
     isnull.difference(&value).copied().collect()
