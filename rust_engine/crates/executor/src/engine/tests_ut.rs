@@ -8404,6 +8404,179 @@ mod tests {
         }
     }
 
+    /// The IN fast path decodes the predicate column for a snapshot and then
+    /// point-fetches the matched rows. That point fetch must use the same
+    /// snapshot visibility as the projected scan: a row deleted after the
+    /// statement's `read_ts` is still a candidate for an older snapshot.
+    #[tokio::test]
+    async fn in_candidates_keep_a_row_deleted_after_the_statement_snapshot() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE snapin (id INT, tag VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO snapin VALUES (1, 'a'), (2, 'b'), (3, 'c');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        // A transaction that took its snapshot before the concurrent DELETE.
+        let stale = e.txn.begin_visible_snapshot();
+        let deleted = e.execute("DELETE FROM snapin WHERE id = 1;").await.unwrap();
+        assert!(matches!(deleted[0], QueryResult::Deleted { count: 1 }));
+        // Persist the delete timestamp into the block version so the point
+        // fetch sees a nonzero slot delete stamped after `stale.begin_ts`.
+        e.flush().await.unwrap();
+
+        let table = "default_db.snapin";
+        let parser::Statement::Delete {
+            where_pred: Some(where_pred),
+            ..
+        } = parser::parse_one("DELETE FROM snapin WHERE id IN (1)").unwrap()
+        else {
+            panic!("expected DELETE");
+        };
+        let schema = e.table_schema(table).unwrap();
+        let compiled = planner::predicate_expr(&where_pred, &schema).unwrap();
+
+        let (in_rows, full_matched) = crate::engine::state::with_read_ts(stale.begin_ts, async {
+            let in_rows = e
+                .rows_for_predicate(table, Some(&where_pred))
+                .await
+                .unwrap();
+            let full_rows: Vec<_> = e
+                .fetch_rows_with_ids(table)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(_, row)| compiled.eval_predicate(row))
+                .collect();
+            (in_rows, full_rows)
+        })
+        .await;
+
+        let in_seqs: Vec<usize> = in_rows.iter().map(|(seq, _)| *seq).collect();
+        let full_seqs: Vec<usize> = full_matched.iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(
+            in_seqs, full_seqs,
+            "IN point fetch and full scan must pick the same snapshot candidates"
+        );
+        assert_eq!(in_rows.len(), 1, "one row matches the IN predicate");
+        assert_eq!(in_rows[0].1[0], Value::Int(1));
+
+        // Committing the stale-snapshot delete after the concurrent delete
+        // must go through conflict handling instead of hanging or deleting a
+        // different row. Either outcome is accepted here; a conflict must be
+        // the retryable transaction conflict.
+        match e.commit_with_deletes(table, &in_seqs, &[], stale).await {
+            Ok(ts) => e.txn.wait_visible(ts).await,
+            Err(error) => assert!(
+                matches!(error, Error::TxnConflict(_)),
+                "unexpected commit error: {error:?}"
+            ),
+        }
+    }
+
+    /// A carried `RowCells::Stored` row keeps an EMBEDDING column's raw
+    /// bytes instead of rendering the cell to text and parsing it back: an
+    /// `INT64` element above 2^53 must not be rounded through `f64`.
+    #[tokio::test]
+    async fn stored_rewrite_keeps_raw_embedding_bytes() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let declared = vec![
+            "INT".to_string(),
+            "EMBEDDING(INT64,1)".to_string(),
+            "MULTIVECTOR(FLOAT,2)".to_string(),
+        ];
+        let types: Vec<i32> = declared
+            .iter()
+            .map(|ty| crate::column_type_of(ty).unwrap())
+            .collect();
+        let layouts: Vec<_> = declared
+            .iter()
+            .zip(&types)
+            .map(|(ty, code)| crate::blocks::layout_of(ty, *code).unwrap())
+            .collect();
+        let ids = vec![10u64, 11, 12];
+        let exact = 9_007_199_254_740_993i64.to_le_bytes().to_vec();
+        let row = crate::blocks::RowCells::Stored {
+            values: vec![
+                Value::Int(1),
+                Value::Embedding {
+                    dimension: 1,
+                    element_type: 5,
+                    bytes: exact.clone(),
+                },
+                Value::Null,
+            ],
+            slots: Vec::new(),
+        };
+        let columns = e
+            .encode_block_columns_rows(
+                1,
+                1,
+                &declared,
+                &ids,
+                &types,
+                &layouts,
+                &[(0, row)],
+                None,
+                &[],
+            )
+            .unwrap();
+        let column = columns
+            .iter()
+            .find(|column| column.column_id == 11)
+            .expect("embedding column is encoded");
+        assert_eq!(
+            &column.body.data[..8],
+            exact.as_slice(),
+            "the carried embedding bytes must be written unchanged"
+        );
+        assert_ne!(
+            column.body.data[..8],
+            9_007_199_254_740_992i64.to_le_bytes(),
+            "the cell must not be rounded through f64/text"
+        );
+    }
+
+    /// A carried PQ/IVFPQ slot with zero tokens (`[]`) needs no codebook when
+    /// the block is rewritten; only a non-empty tensor requires one.
+    #[tokio::test]
+    async fn stored_rewrite_allows_empty_pq_slots_without_a_codebook() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE pqz (id INT, v MULTIVECTOR(FLOAT, 8) \
+             WITH (STORAGE = 'PQ', SUBSPACES = 4, BITS = 8, TRAIN_TOKENS = 256));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO pqz VALUES (1, NULL), (2, []);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        // Rewriting the block carries rows 1 and 2 through their stored
+        // zero-count slots without ever training a codebook.
+        e.execute("INSERT INTO pqz VALUES (3, []);").await.unwrap();
+        e.flush().await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id, v FROM pqz ORDER BY id;").await,
+            vec![
+                vec!["1".to_string(), "null".to_string()],
+                vec!["2".to_string(), "[]".to_string()],
+                vec!["3".to_string(), "[]".to_string()],
+            ]
+        );
+    }
+
     /// A range predicate is answered from the secondary index instead of a
     /// full scan: every interval the planner merged must produce the same rows
     /// as the residual filter, both from the memory tail and from the sealed

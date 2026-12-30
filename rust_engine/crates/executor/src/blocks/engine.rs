@@ -211,13 +211,11 @@ fn encode_cell_slot<S: CellSource>(
         codebook,
     } = *spec;
     // A row that already carries this column's slot skips the text encoder
-    // entirely.
+    // entirely. A non-empty PQ/IVFPQ slot still needs the trained codebook;
+    // an empty tensor (`count == 0`) does not, matching the read paths'
+    // count-sensitive rule.
     if let Some(slot) = rows.slot(row, col) {
-        if codec.is_pq() && codebook.is_none() {
-            return Err(Error::Invalid(format!(
-                "multivector column '{declared}' has stored slots but no trained codebook"
-            )));
-        }
+        check_multivector_codebook(declared, Some(codec), tensor_slot_count(slot), codebook)?;
         return Ok(Some(slot.to_vec()));
     }
     if column_type == 9 {
@@ -920,10 +918,14 @@ impl RowCells<'_> {
     fn cell_slot(&self, col: usize) -> Option<&[u8]> {
         match self {
             RowCells::Slots(slots) => slots.get(col).and_then(|s| s.as_deref()),
-            RowCells::Stored { slots, .. } => slots
+            RowCells::Stored { values, slots } => slots
                 .iter()
                 .find(|(at, _)| *at == col)
-                .map(|(_, bytes)| bytes.as_slice()),
+                .map(|(_, bytes)| bytes.as_slice())
+                .or_else(|| match values.get(col) {
+                    Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                    _ => None,
+                }),
             RowCells::Borrowed(values) => match values.get(col) {
                 Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
                 _ => None,
@@ -1940,14 +1942,18 @@ impl Engine {
                                 .get(col)
                                 .and_then(|ty| layout_of(&meta.types[col], *ty))
                             else {
-                                continue;
+                                return Err(Error::Invalid(format!(
+                                    "table '{table}': block {segment_id}.{block_index} column {col} has no block layout"
+                                )));
                             };
                             let width = match layout {
                                 ColumnLayout::Fixed(width) | ColumnLayout::VarLen(width) => width,
                                 ColumnLayout::CompactBit => continue,
                             };
                             let Some((body, outline)) = columns.column(column_id) else {
-                                continue;
+                                return Err(Error::Invalid(format!(
+                                    "table '{table}': block {segment_id}.{block_index} has no data for column {column_id}"
+                                )));
                             };
                             let (data, bitmap) = storage::definition::format::split_body_refs(
                                 body,

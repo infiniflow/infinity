@@ -538,10 +538,14 @@ impl<'a> BlockCursor<'a> {
             return Ok(());
         };
         let version = block.version();
-        // A slot the version marks deleted has no row to return.
+        // The same snapshot visibility as the projected scan:
+        // `BlockVersion::Delete` hides a slot only when its delete committed
+        // at or before `read_ts`, and a slot created after `read_ts` does not
+        // exist yet for this reader.
+        let created_at = Engine::created_at(version, read_ts);
         wanted.retain(|seq| {
             let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-            version.deleted.stamp(slot) == 0
+            Engine::slot_visible(version, slot, created_at, read_ts)
         });
         if wanted.is_empty() {
             return Ok(());
