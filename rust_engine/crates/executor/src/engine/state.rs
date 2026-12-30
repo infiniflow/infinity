@@ -175,6 +175,17 @@ pub(crate) struct Journals {
     pub(crate) delete_ts: Vec<u64>,
 }
 
+/// [`Journals`] in field order, then the imports as `(segment, rows, first
+/// create ts)`.
+pub(crate) type LoadedJournals = (
+    Vec<u64>,
+    Vec<u64>,
+    Vec<u64>,
+    Vec<u64>,
+    Vec<u64>,
+    Vec<(u32, u64, u64)>,
+);
+
 /// `rank_features` contribution from a row's JSON cell - the pre-index path,
 /// kept only for the unit test that pins the JSON shape. The query path reads
 /// the same weight back from the index's doc-payload column instead
@@ -7188,6 +7199,29 @@ impl Default for TableEntry {
 }
 
 impl TableEntry {
+    /// The journals, once a statement has loaded them.
+    pub(crate) fn journals(&self) -> Option<Journals> {
+        Some(Journals {
+            appends: self.append_totals.clone()?,
+            append_ts: self.append_ts.clone()?,
+            append_copy: self.append_copy.clone()?,
+            deletes: self.deleted_ids.clone()?,
+            delete_ts: self.delete_ts.clone()?,
+        })
+    }
+
+    pub(crate) fn set_journals(&mut self, loaded: LoadedJournals) {
+        let (appends, append_ts, append_copy, deletes, delete_ts, imports) = loaded;
+        self.append_totals = Some(appends);
+        self.append_ts = Some(append_ts);
+        self.append_copy = Some(append_copy);
+        self.deleted_ids = Some(deletes);
+        // A set built from the old journal no longer describes this one.
+        self.deleted_set = None;
+        self.delete_ts = Some(delete_ts);
+        self.imports = Some(imports);
+    }
+
     pub(crate) fn hnsw_memories(
         &self,
         index_id: u64,
