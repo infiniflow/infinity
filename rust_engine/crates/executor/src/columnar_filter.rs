@@ -179,7 +179,11 @@ fn in_list_mask(
         .iter()
         .any(|v| matches!(v, Expr::Literal(Value::Null)));
     let mut matched = vec![false; batch.row_count];
-    if let (ColumnData::Utf8 { text, .. }, Some(set)) = (data, string_literal_set(values)) {
+    let members = match data {
+        ColumnData::Utf8 { text, .. } => string_literal_set(values).map(|set| (text, set)),
+        _ => None,
+    };
+    if let Some((text, set)) = members {
         // A document-ID scope carries thousands of members: one lookup per row,
         // not one column comparison per member.
         for (row, hit) in matched.iter_mut().enumerate() {
