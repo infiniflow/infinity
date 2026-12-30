@@ -1521,6 +1521,20 @@ pub(crate) fn embedding_value_from_text(declared: &str, text: &str) -> Option<Va
     }
 }
 
+/// The stored bytes of `[a,b,…]` with exactly `dimension` numbers.
+fn float_vector_bytes(text: &str, dimension: usize, element_type: i32) -> Option<Vec<u8>> {
+    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let width = storage::definition::format::embedding_size(element_type, dimension);
+    let mut bytes = Vec::with_capacity(width);
+    let mut count = 0;
+    for token in inner.split(',') {
+        let value = token.trim().parse::<f64>().ok()?;
+        storage::definition::format::push_embedding_element(&mut bytes, element_type, value);
+        count += 1;
+    }
+    (count == dimension).then_some(bytes)
+}
+
 /// One embedding literal as its typed raw bytes.
 ///
 /// `Literal::Vector` is the normal Thrift/REST form and is encoded straight
@@ -1564,6 +1578,19 @@ fn literal_embedding_value(declared: &str, lit: &Literal) -> Result<Value> {
             element_type,
             bytes,
         });
+    }
+    // A float vector is checked and encoded in one parse. Text this does not
+    // accept goes on to the checks below, which name the error.
+    if let Literal::Str(text) = lit {
+        if element_type != 0 && !declared_elem_is_int(declared) {
+            if let Some(bytes) = float_vector_bytes(text, dimension, element_type) {
+                return Ok(Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes,
+                });
+            }
+        }
     }
     let rendered = match lit {
         Literal::Str(s) => s.clone(),
