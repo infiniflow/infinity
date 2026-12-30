@@ -284,14 +284,24 @@ fn eval_in_expr(x: Value, vals: &[Expr], neg: bool, row: &[Value]) -> Value {
     if matches!(x, Value::Null) {
         return Value::Null;
     }
-    let evaluated: Vec<Value> = vals.iter().map(|v| v.eval(row)).collect();
-    let found = evaluated
-        .iter()
-        .any(|v| x.partial_cmp_value(v) == Some(Ordering::Equal));
-    if found {
-        return Value::Bool(!neg);
+    let mut has_null = false;
+    for member in vals {
+        // A literal is compared in place: cloning the list for every row was
+        // most of the cost of a long one.
+        let computed;
+        let member = match member {
+            Expr::Literal(value) => value,
+            other => {
+                computed = other.eval(row);
+                &computed
+            }
+        };
+        if x.partial_cmp_value(member) == Some(Ordering::Equal) {
+            return Value::Bool(!neg);
+        }
+        has_null |= matches!(member, Value::Null);
     }
-    if evaluated.iter().any(|v| matches!(v, Value::Null)) {
+    if has_null {
         return Value::Null;
     }
     Value::Bool(neg)
