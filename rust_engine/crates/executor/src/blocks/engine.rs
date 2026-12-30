@@ -1251,7 +1251,7 @@ type TouchedBlockSet = (
 );
 
 struct TouchedBlocksArgs<'a> {
-    tkey: &'a str,
+    block_written_ts: &'a std::collections::HashMap<(u32, u16), u64>,
     partial: bool,
     merged: &'a [(usize, Vec<Value>)],
     deleted_at: &'a std::collections::HashMap<usize, u64>,
@@ -2554,13 +2554,13 @@ impl Engine {
         // The write counter as it stands before any row is read: a commit that
         // lands while the mirror is being written bumps it, and the flag is only
         // cleared when nothing did (otherwise the new rows would look covered).
-        let (epoch, prev_rows) = {
+        let (epoch, prev_rows, block_written_ts) = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
             entry.block_index = None;
             let prev = entry.block_rows.clone();
             entry.block_rows = None;
-            (entry.mirror_epoch, prev)
+            (entry.mirror_epoch, prev, entry.block_written_ts.clone())
         };
         // A whole-table write (a checkpoint, a restore, a column rewrite) rebuilds
         // every block. A commit only rewrites the blocks its rows and deletes
@@ -2602,7 +2602,7 @@ impl Engine {
         // block **holds in full**; that extent is per block, from the rows it
         // actually encodes (see [`Self::block_version_batches`]).
         let (touched, block_touch_ts) = self.touched_mirror_blocks(TouchedBlocksArgs {
-            tkey: tkey.as_str(),
+            block_written_ts: &block_written_ts,
             partial,
             merged: &merged,
             deleted_at: &deleted_at,
@@ -2944,18 +2944,11 @@ impl Engine {
             *slot = (*slot).max(ts);
         }
         let mut set = std::collections::HashSet::new();
-        let written = {
-            let tables = self.tables.lock().unwrap();
-            tables
-                .get(args.tkey)
-                .map(|e| e.block_written_ts.clone())
-                .unwrap_or_default()
-        };
         for (&key, &ts) in &newest {
             // The last ts this process wrote the block up to wins; a block
             // never rewritten since the process opened falls back to the
             // catalog's open ts, which only rewrites it once.
-            let record = written.get(&key).copied().unwrap_or_else(|| {
+            let record = args.block_written_ts.get(&key).copied().unwrap_or_else(|| {
                 self.storage
                     .catalog
                     .store()
