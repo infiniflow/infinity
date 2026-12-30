@@ -1015,7 +1015,7 @@ pub(crate) fn neighbor_candidates(
     Some(cands)
 }
 
-pub(crate) fn candidate_within(d: f32, worst: f32, len: usize, ef: usize) -> bool {
+fn candidate_within(d: f32, worst: f32, len: usize, ef: usize) -> bool {
     len < ef || d <= worst
 }
 
@@ -1038,6 +1038,10 @@ pub struct HnswIndex {
     /// per call once a caller feeds the rows a block at a time (123 calls on
     /// SIFT 1M).
     links: Vec<Vec<std::sync::RwLock<Vec<u32>>>>,
+    /// The layer 0 tree of a building graph (`parallel_build::Builder::attach`).
+    /// Not part of the chunk: rows of a loaded graph have no parent, so rows
+    /// added to one are reachable only as far as the loaded links are kept.
+    parents: Vec<std::sync::atomic::AtomicU32>,
     /// Lock-free flat adjacency lists for loaded/sealed graphs (`from_store_parts`).
     /// When non-empty, `links` is empty and searches read without taking any lock.
     flat_links: GraphLinks,
@@ -1207,6 +1211,7 @@ impl HnswIndex {
             lsg: None,
             levels: Vec::new(),
             links: Vec::new(),
+            parents: Vec::new(),
             flat_links: GraphLinks::Owned(Vec::new()),
             entry: None,
             max_level: 0,
@@ -1608,6 +1613,7 @@ impl HnswIndex {
             lsg,
             levels,
             links: Vec::new(),
+            parents: Vec::new(),
             flat_links,
             entry,
             max_level,
@@ -1642,6 +1648,7 @@ impl HnswIndex {
             lsg: None,
             levels,
             links: Vec::new(),
+            parents: Vec::new(),
             flat_links: GraphLinks::Mapped(graph),
             entry,
             max_level,
@@ -1934,6 +1941,12 @@ impl HnswIndex {
         }
     }
 
+    fn grow_parents(&mut self, nodes: usize) {
+        self.parents.resize_with(nodes, || {
+            std::sync::atomic::AtomicU32::new(crate::parallel_build::NO_PARENT)
+        });
+    }
+
     /// `Build`: insert one vector into the graph.
     pub fn add(&mut self, v: &[f32]) -> usize {
         assert_eq!(v.len(), self.dims, "dimension mismatch");
@@ -2023,6 +2036,8 @@ impl HnswIndex {
             }
         }
 
+        self.grow_parents(n);
+
         // 3. The entry point is the vertex with the highest level, which is
         //    what `TryUpdateEnterPoint` maintains. It is built first, with the
         //    batch's first vertex (or the existing entry) as its starting point,
@@ -2056,6 +2071,7 @@ impl HnswIndex {
                 self.ef_construction,
                 &levels,
                 &links,
+                &self.parents,
                 previous,
                 self.max_level,
             );
@@ -2087,6 +2103,7 @@ impl HnswIndex {
             lsg,
             levels: std::sync::Arc::new(levels),
             links: std::sync::Arc::new(links),
+            parents: std::sync::Arc::new(std::mem::take(&mut self.parents)),
             m: self.m,
             ef_construction: self.ef_construction,
             entry,
@@ -2137,6 +2154,8 @@ impl HnswIndex {
         });
         self.links = std::sync::Arc::try_unwrap(shared.links)
             .unwrap_or_else(|_| panic!("the bucket tasks outlived the build"));
+        self.parents = std::sync::Arc::try_unwrap(shared.parents)
+            .unwrap_or_else(|_| panic!("the bucket tasks outlived the build"));
         self.levels = std::sync::Arc::try_unwrap(shared.levels)
             .unwrap_or_else(|_| panic!("the bucket tasks outlived the build"));
         self.max_level = max_level;
@@ -2166,6 +2185,7 @@ impl HnswIndex {
         for layer in 0..=level {
             self.ensure(layer, node);
         }
+        self.grow_parents(node + 1);
         if let Some(entry) = self.entry {
             let builder = crate::parallel_build::Builder::new(
                 &self.store,
@@ -2174,6 +2194,7 @@ impl HnswIndex {
                 self.ef_construction,
                 &self.levels,
                 &self.links,
+                &self.parents,
                 entry,
                 self.max_level,
             );
@@ -2402,6 +2423,7 @@ impl HnswIndex {
     pub fn mem_usage(&self) -> usize {
         let data = self.store.mem_bytes();
         let levels = self.levels.capacity() * std::mem::size_of::<usize>();
+        let parents = self.parents.capacity() * std::mem::size_of::<u32>();
         let links: usize = if !self.flat_links.is_empty() {
             // A mapped graph owns nothing but its few numbers; an owned one is
             // the builder's CSR.
@@ -2424,7 +2446,7 @@ impl HnswIndex {
                 })
                 .sum()
         };
-        data + levels + links
+        data + levels + parents + links
     }
 
     /// Returns `(node, distance)` for the `k` approximate nearest, ascending.

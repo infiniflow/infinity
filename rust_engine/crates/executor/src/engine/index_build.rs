@@ -1969,9 +1969,8 @@ impl Engine {
                     continue;
                 };
                 fit.retain(|(_, vector)| vector.len() == graph.dims);
-                // Parallel buckets can strand nodes after reciprocal
-                // links are pruned. Build each graph serially off the
-                // runtime worker while other tables recover.
+                // One blocking worker per graph, off the runtime worker, so
+                // that other tables recover at the same time.
                 crate::scheduler::scheduler()
                     .spawn_blocking(move || graph.insert_recovery_batch(fit))
                     .await;

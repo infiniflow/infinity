@@ -25,13 +25,21 @@
 //! outgoing lists before publishing reverse links, taking one lock at a time.
 
 use std::cmp::{Ordering, Reverse};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{RwLock, RwLockWriteGuard};
 
 use crate::lsg::LsgIndex;
 use crate::vector::{Cand, SearchScratch, Store};
 
 /// The graph with one lock per vertex, the shape a concurrent build needs.
 pub(crate) type LockedLinks = Vec<Vec<RwLock<Vec<u32>>>>;
+
+/// How many children a vertex may have in the layer 0 tree when another vertex
+/// that is not a copy of it is linked below.
+const MAX_CHILDREN: usize = 2;
+
+/// The parent of a vertex that is not linked below another one.
+pub(crate) const NO_PARENT: u32 = u32::MAX;
 
 /// The query a build searches with.
 ///
@@ -84,6 +92,8 @@ pub(crate) struct Builder<'a> {
     ef_construction: usize,
     levels: &'a [usize],
     links: &'a LockedLinks,
+    /// The tree that keeps layer 0 connected, see [`Builder::attach`].
+    parents: &'a [AtomicU32],
     entry: usize,
     max_level: usize,
 }
@@ -99,6 +109,7 @@ pub(crate) struct SharedBuild {
     pub(crate) lsg: Option<std::sync::Arc<LsgIndex>>,
     pub(crate) levels: std::sync::Arc<Vec<usize>>,
     pub(crate) links: std::sync::Arc<LockedLinks>,
+    pub(crate) parents: std::sync::Arc<Vec<AtomicU32>>,
     pub(crate) m: usize,
     pub(crate) ef_construction: usize,
     pub(crate) entry: usize,
@@ -114,6 +125,7 @@ impl SharedBuild {
             ef_construction: self.ef_construction,
             levels: &self.levels,
             links: &self.links,
+            parents: &self.parents,
             entry: self.entry,
             max_level: self.max_level,
         }
@@ -129,6 +141,7 @@ impl<'a> Builder<'a> {
         ef_construction: usize,
         levels: &'a [usize],
         links: &'a LockedLinks,
+        parents: &'a [AtomicU32],
         entry: usize,
         max_level: usize,
     ) -> Self {
@@ -139,6 +152,7 @@ impl<'a> Builder<'a> {
             ef_construction,
             levels,
             links,
+            parents,
             entry,
             max_level,
         }
@@ -165,13 +179,108 @@ impl<'a> Builder<'a> {
         select: &mut SelectScratch,
         reverse_links: &mut Vec<(usize, usize)>,
     ) {
-        self.build(node, scratch, select, reverse_links);
+        let (found, is_copy) = self.build(node, scratch, select, reverse_links);
+        // This runs before any other backlink: a vertex another bucket can find
+        // is in the tree.
+        self.attach(node, &found, is_copy, select);
         // An upper-layer backlink lets another bucket descend through this
         // node. Publishing it earlier could leave that bucket searching an
         // empty base layer and its only backlink overwritten by our build.
         for (layer, neighbor) in reverse_links.drain(..) {
             self.connect_neighbors(neighbor, node, layer, select);
         }
+    }
+
+    /// Links `node` below one of the vertices its build `found`, nearest first,
+    /// in the tree that keeps layer 0 connected.
+    ///
+    /// The neighbour heuristic alone does not: a full list of vertices at
+    /// distance zero has no room for the next copy of the same vector, which
+    /// then has no inbound link and is never found. Pruning therefore keeps the
+    /// links between a vertex and its parent, in both directions, so every
+    /// vertex can be reached from every other one.
+    ///
+    /// A kept link costs recall when it takes the slot of a link the heuristic
+    /// prefers, and the nearest vertices are often hubs with a full list. The
+    /// parent is therefore the nearest vertex with a free slot and less than
+    /// [`MAX_CHILDREN`]. If there is none, the walk goes from the nearest vertex
+    /// down to one with less children; the digits of `node` choose the way, which
+    /// keeps the tree flat.
+    ///
+    /// A copy of the nearest vertex always takes the walk, with up to `M` children
+    /// per vertex. That way copies stay next to each other, and a search that
+    /// finds one of them finds the others.
+    fn attach(
+        &self,
+        node: usize,
+        found: &[(f32, usize)],
+        is_copy: bool,
+        select: &mut SelectScratch,
+    ) {
+        let Some(&(_, nearest)) = found.first() else {
+            return;
+        };
+        let max_children = if is_copy {
+            self.m
+        } else {
+            MAX_CHILDREN.min(self.m)
+        };
+        let direct = if is_copy { &[] } else { found };
+        for &(_, parent) in direct {
+            let list = self.links[0][parent]
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if list.len() < self.m * 2 && self.children(parent, &list).count() < max_children {
+                self.adopt(node, parent, list, select);
+                return;
+            }
+        }
+        let mut parent = nearest;
+        let mut digits = node;
+        loop {
+            let list = self.links[0][parent]
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let count = self.children(parent, &list).count();
+            if count < max_children {
+                self.adopt(node, parent, list, select);
+                return;
+            }
+            let next = self
+                .children(parent, &list)
+                .nth(digits % count)
+                .expect("counted above");
+            digits /= count;
+            drop(list);
+            parent = next;
+        }
+    }
+
+    /// The children of `parent` in the layer 0 tree; `list` is its locked list.
+    fn children<'l>(&'l self, parent: usize, list: &'l [u32]) -> impl Iterator<Item = usize> + 'l {
+        list.iter()
+            .map(|&child| child as usize)
+            .filter(move |&child| self.parents[child].load(Relaxed) == parent as u32)
+    }
+
+    /// Makes `node` a child of `parent` and links both ways.
+    fn adopt(
+        &self,
+        node: usize,
+        parent: usize,
+        list: RwLockWriteGuard<'_, Vec<u32>>,
+        select: &mut SelectScratch,
+    ) {
+        // Stored under the lock of the list that gets the link, so a thread that
+        // sees the link there also sees that it is kept.
+        self.parents[node].store(parent as u32, Relaxed);
+        self.link(parent, node, 0, list, select);
+        self.connect_neighbors(node, parent, 0, select);
+    }
+
+    /// Whether `b` is the parent or a child of `a` in the layer 0 tree.
+    fn is_tree_link(&self, a: usize, b: usize) -> bool {
+        self.parents[a].load(Relaxed) == b as u32 || self.parents[b].load(Relaxed) == a as u32
     }
 
     /// Touches the rows that the distance loop is about to read, so their
@@ -253,14 +362,17 @@ impl<'a> Builder<'a> {
         crate::vector::with_locked_neighbors(self.links, layer, node, f)
     }
 
-    /// `Build(vertex_i)`: the vertex is already stored and levelled.
+    /// `Build(vertex_i)`: the vertex is already stored and levelled. Returns what
+    /// the search on layer 0 found, nearest first, and whether the vertex is a
+    /// copy of the first one.
     fn build(
         &self,
         node: usize,
         scratch: &mut SearchScratch,
         select: &mut SelectScratch,
         reverse_links: &mut Vec<(usize, usize)>,
-    ) {
+    ) -> (Vec<(f32, usize)>, bool) {
+        let mut found = Vec::new();
         let q_layer = self.levels[node];
         let query = QueryRef::for_node(self.store, node);
         let mut ep = self.entry;
@@ -273,7 +385,7 @@ impl<'a> Builder<'a> {
         while l >= 0 {
             let layer = l as usize;
             let cands = self.search_layer(&query, ep, self.ef_construction, layer, node, scratch);
-            let neighbors = self.select_neighbors(&cands, self.m, select);
+            let neighbors = self.select_neighbors(&cands, self.m, select, |_| false);
             if neighbors.is_empty() {
                 l -= 1;
                 continue;
@@ -287,8 +399,12 @@ impl<'a> Builder<'a> {
                 own.extend(neighbors.iter().map(|&n| n as u32));
             }
             reverse_links.extend(neighbors.iter().map(|&neighbor| (layer, neighbor)));
+            found = cands;
             l -= 1;
         }
+        let own = self.distance_to(&query, Some(node), node);
+        let is_copy = found.first().is_some_and(|nearest| nearest.0 == own);
+        (found, is_copy)
     }
 
     /// `ConnectNeighbors`: append, or prune the list when it is at `Mmax`.
@@ -299,13 +415,29 @@ impl<'a> Builder<'a> {
         layer: usize,
         select: &mut SelectScratch,
     ) {
-        let max_m = if layer == 0 { self.m * 2 } else { self.m };
-        let mut list = self.links[layer][target]
+        let list = self.links[layer][target]
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        self.link(target, node, layer, list, select);
+    }
+
+    /// [`Self::connect_neighbors`] with the `list` of `target` locked.
+    ///
+    /// When `node` takes the place of another vertex in a full list, it links to
+    /// that vertex if it has room. Copies of a vector would otherwise push the
+    /// links to all other vectors out of each other's lists.
+    fn link(
+        &self,
+        target: usize,
+        node: usize,
+        layer: usize,
+        mut list: RwLockWriteGuard<'_, Vec<u32>>,
+        select: &mut SelectScratch,
+    ) {
         if list.contains(&(node as u32)) {
             return;
         }
+        let max_m = if layer == 0 { self.m * 2 } else { self.m };
         let Some(cands) =
             crate::vector::neighbor_candidates(target, node, &mut list, max_m, |a, b| {
                 self.distance_nodes(a, b)
@@ -313,13 +445,31 @@ impl<'a> Builder<'a> {
         else {
             return;
         };
-        let kept = self.select_neighbors(&cands, max_m, select);
+        let kept = self.select_neighbors(&cands, max_m, select, |n| {
+            layer == 0 && self.is_tree_link(target, n)
+        });
         list.clear();
         list.extend(kept.iter().map(|&n| n as u32));
+        drop(list);
+        if kept.len() < max_m {
+            return;
+        }
+        // A list that is still full gave up exactly one candidate.
+        let replaced = cands.iter().map(|&(_, n)| n).find(|n| !kept.contains(n));
+        if let Some(replaced) = replaced.filter(|&n| n != node) {
+            let mut own = self.links[layer][node]
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if own.len() < max_m && !own.contains(&(replaced as u32)) {
+                own.push(replaced as u32);
+            }
+        }
     }
 
     /// `SelectNeighborsHeuristic`: closer-than-a-kept-neighbour candidates are
     /// dropped and the list comes back farthest first.
+    ///
+    /// Candidates that are `fixed` stay in the list whatever their distance.
     ///
     /// `scratch` carries the sort buffer and the kept list; a build runs this
     /// once per layer per vertex plus once per pruned reverse link, so two
@@ -329,6 +479,7 @@ impl<'a> Builder<'a> {
         cands: &[(f32, usize)],
         m: usize,
         scratch: &'s mut SelectScratch,
+        fixed: impl Fn(usize) -> bool,
     ) -> &'s [usize] {
         let SelectScratch { sorted, kept, out } = scratch;
         sorted.clear();
@@ -346,11 +497,18 @@ impl<'a> Builder<'a> {
         }
         sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         kept.clear();
+        // The slots the remaining fixed candidates need.
+        let mut reserved = sorted.iter().filter(|(_, n)| fixed(*n)).count();
         for &(d, node) in sorted.iter() {
             if kept.len() == m {
                 break;
             }
-            if !kept.iter().any(|(_, s)| self.distance_nodes(node, *s) < d) {
+            if fixed(node) {
+                reserved -= 1;
+                kept.push((d, node));
+            } else if kept.len() + reserved < m
+                && !kept.iter().any(|(_, s)| self.distance_nodes(node, *s) < d)
+            {
                 kept.push((d, node));
             }
         }
@@ -449,16 +607,15 @@ impl<'a> Builder<'a> {
                     }
                     let d = self.distance_to(q, Some(self_id), nb);
                     let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
-                    if crate::vector::candidate_within(d, worst, result.len(), ef) {
+                    // Strictly closer, where the reference also takes a tie: the
+                    // copies of one vector all tie, and walking every one of
+                    // them for each insert makes the build quadratic.
+                    if result.len() < ef || d < worst {
                         candidate.push(Reverse(Cand(d, nb)));
                         if result.len() == ef {
-                            if result.peek().is_some_and(|top| Cand(d, nb) < *top) {
-                                result.pop();
-                                result.push(Cand(d, nb));
-                            }
-                        } else {
-                            result.push(Cand(d, nb));
+                            result.pop();
                         }
+                        result.push(Cand(d, nb));
                     }
                 }
             });

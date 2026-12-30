@@ -207,3 +207,25 @@ fn hnsw_recall_vs_flat() {
     let recall = hits as f64 / total as f64;
     assert!(recall >= 0.8, "recall too low: {recall}");
 }
+
+/// Copies of a few vectors fill each other's neighbour lists at distance zero.
+/// Every row must still be found: a search as wide as the graph returns all of
+/// them, whichever vector it starts near.
+#[tokio::test]
+async fn copies_of_a_vector_stay_reachable() {
+    const ROWS: usize = 1200;
+    let distinct = dataset(4, 8);
+    let data: Vec<&[f32]> = (0..ROWS).map(|i| distinct[i % 4].as_slice()).collect();
+    for encoding in [HnswEncoding::Plain, HnswEncoding::Lvq] {
+        for threads in [1, 4] {
+            let mut index = HnswIndex::with_encoding(8, 16, 50, 64, Metric::L2, encoding);
+            index.train_store(&data, None);
+            index.add_batch(&data, threads).await;
+            index.check().expect("the graph is well formed");
+            for query in &distinct {
+                let found = index.search_candidates(query, ROWS).len();
+                assert_eq!(found, ROWS, "{encoding:?}, {threads} threads");
+            }
+        }
+    }
+}
