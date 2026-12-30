@@ -3345,3 +3345,53 @@ async fn a_create_never_names_an_append_the_write_did_not_cover() {
         "the disagreeing journal falls back to the covered ts"
     );
 }
+
+/// A checkpoint that runs after the cursor read its block set moves the rows out
+/// of the append buffer. One pass has to find them in their new block: a retry
+/// can lose the same race to the next checkpoint.
+#[tokio::test]
+async fn a_cursor_finds_rows_a_checkpoint_moved_under_it() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE moved (id INT, v EMBEDDING(FLOAT, 2));",
+        "INSERT INTO moved VALUES (7, [1.0, 2.0]);",
+    ] {
+        e.execute(sql).await.unwrap();
+    }
+    let table = e.qualified_table("moved");
+    let mut rows = e.block_cursor(&table).unwrap();
+    let mut vectors = e.block_cursor(&table).unwrap();
+    e.flush().await.unwrap();
+    let mut complete = true;
+    let read = rows.rows_of(&[0], Some(&[0]), &mut complete).unwrap();
+    assert_eq!(read.len(), 1);
+    let read = vectors.vectors_of(1, 2, 6, &[0], &mut complete).unwrap();
+    assert_eq!(read, [(0, vec![1.0, 2.0])]);
+    assert!(complete);
+}
+
+/// A block that failed to decode is read again if the blocks were listed since
+/// the pass started, also if the pass itself listed them for another row.
+#[tokio::test]
+async fn a_cursor_retries_after_its_own_pass_listed_the_blocks() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE relisted (id INT);",
+        "INSERT INTO relisted VALUES (7);",
+    ] {
+        e.execute(sql).await.unwrap();
+    }
+    let table = e.qualified_table("relisted");
+    let mut cursor = e.block_cursor(&table).unwrap();
+    let listed = cursor.index.clone();
+    assert!(!cursor.relisted_since(listed.as_ref()));
+    e.flush().await.unwrap();
+    assert!(cursor.names_block(0, 0));
+    assert!(cursor.relisted_since(listed.as_ref()));
+}

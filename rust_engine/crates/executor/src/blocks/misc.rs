@@ -253,6 +253,8 @@ fn reserve_tensor_scratch(
     Ok(())
 }
 
+type BlockMap = Arc<std::sync::Mutex<storage::block_index::BlockIndex>>;
+
 pub(crate) struct BlockCursor<'a> {
     pub(crate) engine: &'a Engine,
     /// Fully-qualified table name (`db.table`), the form the row keys use.
@@ -264,7 +266,7 @@ pub(crate) struct BlockCursor<'a> {
     /// The block map `visible` came from: a different `Arc` is a writer that
     /// rescanned (`BlockCursor::refresh_visible`), the same one cannot hold a
     /// block the snapshot is missing.
-    pub(crate) index: Option<Arc<std::sync::Mutex<storage::block_index::BlockIndex>>>,
+    pub(crate) index: Option<BlockMap>,
     pub(crate) root: PathBuf,
     /// The block last decoded, with the rewrite generation and the `version`
     /// that says which of its slots are live. A later generation means the
@@ -367,6 +369,24 @@ impl<'a> BlockCursor<'a> {
         true
     }
 
+    /// Whether the cursor may read this block, asked for a row that the append
+    /// buffer no longer holds. Only a block set read after the buffer is sure to
+    /// name the block a checkpoint moved the row to.
+    fn names_block(&mut self, segment: u32, block: u16) -> bool {
+        self.visible.contains(&(segment, block))
+            || (self.refresh_visible() && self.visible.contains(&(segment, block)))
+    }
+
+    /// Whether the blocks were listed again since `listed`, by the pass itself
+    /// ([`Self::names_block`]) or by this call.
+    fn relisted_since(&mut self, listed: Option<&BlockMap>) -> bool {
+        self.refresh_visible();
+        match (listed, &self.index) {
+            (Some(listed), Some(index)) => !Arc::ptr_eq(listed, index),
+            (listed, index) => listed.is_some() != index.is_some(),
+        }
+    }
+
     /// Many rows at once, in id order.
     ///
     /// The ids are grouped by block and each block is decoded once, instead of
@@ -374,9 +394,7 @@ impl<'a> BlockCursor<'a> {
     /// and decoding the block per id was most of its scan.
     ///
     /// A short answer is retried once against a fresh block set (see
-    /// [`Self::refresh_visible`]): a writer that mirrored the rows between this
-    /// cursor's snapshot and this call leaves them in a block the snapshot does
-    /// not name, and the buffered copy is already retired.
+    /// [`Self::refresh_visible`]), for a block that could not be decoded.
     /// Returns the cached block for `id`, re-resolving it when the block's
     /// rewrite generation moved (a patch fold or any other rewrite replaced
     /// the files under the cached mapping).
@@ -413,8 +431,9 @@ impl<'a> BlockCursor<'a> {
         wanted_cols: Option<&[usize]>,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
         let mut complete = true;
+        let listed = self.index.clone();
         let mut out = self.rows_of(ids, wanted_cols, &mut complete)?;
-        if !complete && self.refresh_visible() {
+        if !complete && self.relisted_since(listed.as_ref()) {
             out = self.rows_of(ids, wanted_cols, &mut complete)?;
         }
         Ok(out)
@@ -518,7 +537,7 @@ impl<'a> BlockCursor<'a> {
         complete: &mut bool,
         out: &mut Vec<(usize, Vec<Value>)>,
     ) -> Result<()> {
-        if !self.visible.contains(&(segment, block_no)) {
+        if !self.names_block(segment, block_no) {
             *complete = false;
             return Ok(());
         }
@@ -604,8 +623,9 @@ impl<'a> BlockCursor<'a> {
         ids: &[u64],
     ) -> Result<CheckedVectors> {
         let mut complete = true;
+        let listed = self.index.clone();
         let mut out = self.vectors_of(col, dim, element_type, ids, &mut complete)?;
-        if !complete && self.refresh_visible() {
+        if !complete && self.relisted_since(listed.as_ref()) {
             complete = true;
             out = self.vectors_of(col, dim, element_type, ids, &mut complete)?;
         }
@@ -1128,7 +1148,7 @@ impl<'a> BlockCursor<'a> {
             if wanted.is_empty() {
                 continue;
             }
-            if !self.visible.contains(&(segment, block_no)) {
+            if !self.names_block(segment, block_no) {
                 *complete = false;
                 continue;
             }
@@ -1208,12 +1228,8 @@ impl<'a> BlockCursor<'a> {
         let offset = (seq as u64 & 0xffff_ffff) as usize;
         let block = (offset / DEFAULT_BLOCK_CAPACITY) as u16;
         let slot = offset % DEFAULT_BLOCK_CAPACITY;
-        if !self.visible.contains(&(segment, block)) {
-            // Same race as `rows`: the row may have been mirrored into a block
-            // that the snapshot predates.
-            if !self.refresh_visible() || !self.visible.contains(&(segment, block)) {
-                return Ok(None);
-            }
+        if !self.names_block(segment, block) {
+            return Ok(None);
         }
         let id = BlockId {
             db_id: self.engine.database_id_of(&self.table),
