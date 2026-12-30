@@ -765,6 +765,8 @@ impl Engine {
         // `compact_all_segments`'s callers rely on it not doing.
         self.flush_compaction_pending_sources(table, &source_ids, &compact_turn)
             .await?;
+        #[cfg(test)]
+        crate::engine::statements::run_compaction_window_hook(table, "flushed");
         // The layout the row ids were allocated in, before anything moves:
         // `next_seg` counts from every segment, and the append log is rebased
         // against it.
@@ -1071,7 +1073,7 @@ impl Engine {
             // merged rows.
             entry.spann.clear();
             entry.spann_mem.clear();
-            entry.block_index = None;
+            entry.drop_block_index();
             entry.block_rows = None;
             entry.live_rows = Some(live_rows);
             // Every row moved to the merged segment: the files still describe

@@ -4284,7 +4284,7 @@ impl Engine {
                     entry.clear_unsealed(index_id);
                 }
                 entry.block_rows = None;
-                entry.block_index = None;
+                entry.drop_block_index();
                 entry.note_write();
             }
         }
