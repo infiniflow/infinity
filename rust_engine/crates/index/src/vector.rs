@@ -1664,6 +1664,13 @@ impl HnswIndex {
         // become writable before it can be appended to. This is a build-time
         // conversion, not a load - the loaded form stays mapped until something
         // actually writes.
+        // The levels of a mapped graph are read from its records, which go away
+        // here. `add` has stored its row already, so the graph gives the count.
+        if let (GraphLinks::Mapped(graph), true) = (&self.flat_links, self.levels.is_empty()) {
+            self.levels = (0..graph.vertex_count())
+                .map(|node| graph.layer_count(node))
+                .collect();
+        }
         self.links = self
             .flat_links
             .to_nested()
