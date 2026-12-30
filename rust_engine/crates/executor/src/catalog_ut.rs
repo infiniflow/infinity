@@ -487,6 +487,38 @@ async fn compaction_is_idempotent() {
         vec![vec!["v4999".to_string()]]
     );
 }
+/// A compaction moves cells as they are: the text `null` stays a string.
+#[tokio::test]
+async fn compaction_keeps_the_text_null_apart_from_sql_null() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE cn (id INT, name VARCHAR, doc JSON);",
+        "INSERT INTO cn VALUES (1, 'null', 'null'), (2, 'NULL', '{}'), (3, NULL, NULL);",
+    ] {
+        e.execute(sql).await.unwrap();
+    }
+    for compacted in [false, true] {
+        if compacted {
+            e.compact_all_segments("default_db.cn").await.unwrap();
+        }
+        for (filter, id) in [
+            ("name = 'null'", "1"),
+            ("name = 'NULL'", "2"),
+            ("name IS NULL", "3"),
+            ("doc IS NULL", "3"),
+        ] {
+            let sql = format!("SELECT id FROM cn WHERE {filter};");
+            assert_eq!(
+                rows(&e, &sql).await,
+                vec![vec![id]],
+                "{sql} compacted: {compacted}"
+            );
+        }
+    }
+}
 /// C++: `src/unit_test/storage/new_catalog/compact_ut.cpp:749`
 /// (`compact_and_add_columns`), `:602` (`compact_and_drop_table`): schema
 /// changes after compaction see the compacted rows, and dropping a compacted

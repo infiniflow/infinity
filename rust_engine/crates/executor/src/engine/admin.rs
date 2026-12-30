@@ -931,18 +931,19 @@ impl Engine {
         table: &str,
         layout: &[(u32, u64)],
         sources: &std::collections::HashSet<u32>,
-    ) -> Result<Vec<(usize, Vec<u8>)>> {
-        let mut rows: Vec<(usize, Vec<u8>)> = Vec::new();
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        let mut rows = Vec::new();
         let mut cursor = self.block_cursor(table)?;
         for (segment, count) in layout {
             if !sources.contains(segment) {
                 continue;
             }
-            for offset in 0..*count {
-                let seq = ((*segment as usize) << 32) | offset as usize;
-                if let Some(text) = cursor.row(seq)? {
-                    rows.push((seq, text));
-                }
+            let base = u64::from(*segment) << 32;
+            let block = storage::format::DEFAULT_BLOCK_CAPACITY;
+            for start in (0..*count).step_by(block) {
+                let end = (start + block as u64).min(*count);
+                let ids: Vec<u64> = (start..end).map(|offset| base | offset).collect();
+                rows.extend(cursor.rows_wanted_cols(&ids, None)?);
             }
         }
         Ok(rows)
@@ -951,7 +952,7 @@ impl Engine {
     fn record_compact_relocation(
         &self,
         table: &str,
-        rows: &[(usize, Vec<u8>)],
+        rows: &[(usize, Vec<Value>)],
         base: usize,
         layout_ts: u64,
     ) {
@@ -1176,22 +1177,17 @@ impl Engine {
     async fn publish_compacted_rows(
         &self,
         table: &str,
-        rows: &[(usize, Vec<u8>)],
+        rows: &[(usize, Vec<Value>)],
         base: usize,
         compact_ts: u64,
         compact_turn: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<()> {
-        let merged: Vec<(usize, Vec<u8>)> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, (_, text))| (base + i, text.clone()))
-            .collect();
         // Same rule as an import: the published rows and the block they
         // land in are one step, or a checkpoint between them writes a block
         // whose bitmap coverage came from a journal without these rows.
         let key = self.table_key(table);
         crate::engine::statements::HeldBottom::scope(&key, async {
-            self.publish_encoded_rows(table, &merged)?;
+            self.publish_moved_rows(table, rows, base)?;
             self.reindex_compacted_text(table, rows, base, compact_ts)
                 .await;
             // The Compact frame refers to the new blocks by location.
