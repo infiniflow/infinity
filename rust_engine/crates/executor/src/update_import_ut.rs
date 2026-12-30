@@ -1047,6 +1047,47 @@ async fn copy_keeps_the_text_null_apart_from_sql_null() {
     }
 }
 
+/// A cell the file leaves out takes the column default: `DEFAULT NULL` is SQL
+/// NULL, not the word.
+#[tokio::test]
+async fn copy_fills_a_missing_cell_with_the_default() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    for table in ["c", "j"] {
+        h::ok(
+            &e,
+            &format!(
+                "CREATE TABLE {table} (id INT, v VARCHAR DEFAULT NULL, doc JSON DEFAULT NULL, \
+                 s VARCHAR DEFAULT 'abc', n INT DEFAULT NULL);"
+            ),
+        )
+        .await;
+    }
+    // Empty cells in the middle, then missing trailing cells.
+    std::fs::write(file("c.csv"), "1,,,,7\n2\n").unwrap();
+    copy(&e, "c", &file("c.csv")).await;
+    std::fs::write(file("j.jsonl"), "{\"id\":1,\"n\":7}\n{\"id\":2}\n").unwrap();
+    h::ok(
+        &e,
+        &format!("COPY j FROM '{}' WITH (FORMAT JSONL);", file("j.jsonl")),
+    )
+    .await;
+    for table in ["c", "j"] {
+        for (filter, ids) in [
+            ("v IS NULL", vec![["1"], ["2"]]),
+            ("doc IS NULL", vec![["1"], ["2"]]),
+            ("s = 'abc'", vec![["1"], ["2"]]),
+            ("n IS NULL", vec![["2"]]),
+        ] {
+            let sql = format!("SELECT id FROM {table} WHERE {filter};");
+            assert_eq!(h::rows(&e, &sql).await, ids, "{sql}");
+        }
+    }
+}
+
 /// An unparsable vector element fails the statement, as it does for `INSERT`,
 /// instead of being stored as another vector.
 #[tokio::test]

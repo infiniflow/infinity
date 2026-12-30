@@ -317,13 +317,13 @@ fn prepare_csv_cells(
     fields: Vec<String>,
     types_for_scan: &[String],
     defaults: &[Option<String>],
-) -> Result<Vec<String>> {
+) -> Result<Vec<Literal>> {
     // A text cell keeps the file's bytes (the reference stores the
     // raw `string_view`), so only a parsed type is trimmed. One
     // allocation per cell, not two: `normalize_cell_cow` hands the
     // field back unchanged for the plain numeric/text cells that
     // make up most of a `COPY`.
-    let mut cells: Vec<String> = fields
+    let cells: Vec<String> = fields
         .into_iter()
         .enumerate()
         .map(|(i, f)| {
@@ -346,14 +346,19 @@ fn prepare_csv_cells(
             types_for_scan.len()
         )));
     }
-    for (i, c) in cells.iter_mut().enumerate() {
+    let mut literals = Vec::with_capacity(cells.len());
+    for (i, mut c) in cells.into_iter().enumerate() {
         if c.is_empty() {
-            if let Some(Some(d)) = defaults.get(i) {
-                *c = d.clone();
+            if let Some(d) = defaults.get(i).and_then(|d| d.as_deref()) {
+                // The catalog keeps `DEFAULT NULL` as text; as a string cell
+                // it would be stored as the word.
+                if matches!(default_literal(d), Literal::Null) {
+                    literals.push(Literal::Null);
+                    continue;
+                }
+                c = d.to_string();
             }
         }
-    }
-    for (i, c) in cells.iter_mut().enumerate() {
         if let Some(t) = types_for_scan.get(i) {
             validate_insert_value(t, c.trim()).map_err(|e| match e {
                 Error::Invalid(m) if m.starts_with("parser:") => Error::Invalid(m),
@@ -365,12 +370,13 @@ fn prepare_csv_cells(
             // reference's `ptr != end` check passes and the value
             // keeps its initial 0 - it is neither an error nor a
             // wrapped value.
-            if let Some(zeroed) = zero_out_of_range_int(t, c) {
-                *c = zeroed;
+            if let Some(zeroed) = zero_out_of_range_int(t, &c) {
+                c = zeroed;
             }
         }
+        literals.push(Literal::Str(c));
     }
-    Ok(cells)
+    Ok(literals)
 }
 
 fn parse_copy_evidence_records(
@@ -988,8 +994,7 @@ impl Engine {
                         check_csv_header(&fields, types_for_scan)?;
                         continue;
                     }
-                    let cells = prepare_csv_cells(fields, types_for_scan, defaults)?;
-                    batch.push(cells.into_iter().map(Literal::Str).collect());
+                    batch.push(prepare_csv_cells(fields, types_for_scan, defaults)?);
                 }
                 if !batch.is_empty() {
                     self.stage_import_batch(table, &batch, &[], types_for_scan, &mut staging)
