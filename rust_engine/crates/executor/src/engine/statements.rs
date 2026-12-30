@@ -4841,7 +4841,12 @@ impl Engine {
     /// pre-merge ids. A batch applies only while `layout_ts > read_ts`, and
     /// chains through older batches for a read that started before more than
     /// one merge.
-    fn resolve_compact_relocations(&self, table: &str, ids: &[u64], read_ts: u64) -> Vec<usize> {
+    pub(crate) fn resolve_compact_relocations(
+        &self,
+        table: &str,
+        ids: &[u64],
+        read_ts: u64,
+    ) -> Vec<usize> {
         let key = self.table_key(table);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {

@@ -10180,7 +10180,14 @@ impl Engine {
         rows: &[u64],
     ) -> Result<Option<Batch>> {
         let mut codebook_error = None;
-        let result = self.read_columns_batch_for_rows_opt(table, wanted, rows, &mut codebook_error);
+        // A compaction may have moved the rows since this statement's snapshot.
+        let rows: Vec<u64> = self
+            .resolve_compact_relocations(table, rows, crate::read_ts())
+            .into_iter()
+            .map(|row| row as u64)
+            .collect();
+        let result =
+            self.read_columns_batch_for_rows_opt(table, wanted, &rows, &mut codebook_error);
         match codebook_error {
             Some(error) => Err(error),
             None => Ok(result),
