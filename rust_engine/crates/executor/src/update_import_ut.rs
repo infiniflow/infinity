@@ -1009,12 +1009,12 @@ async fn copy_keeps_the_text_null_apart_from_sql_null() {
         )
         .await;
     }
-    std::fs::write(file("c.csv"), "1,null,null\n2,NULL,{}\n").unwrap();
+    std::fs::write(file("c.csv"), "1,null,null\n2,NULL,NULL\n").unwrap();
     copy(&e, "c", &file("c.csv")).await;
     std::fs::write(
         file("j.jsonl"),
         r#"{"id":1,"v":"null","doc":{}}
-{"id":2,"v":"NULL","doc":{}}
+{"id":2,"v":"NULL","doc":"NULL"}
 {"id":3,"v":null,"doc":null}
 "#,
     )
@@ -1085,6 +1085,28 @@ async fn copy_fills_a_missing_cell_with_the_default() {
             let sql = format!("SELECT id FROM {table} WHERE {filter};");
             assert_eq!(h::rows(&e, &sql).await, ids, "{sql}");
         }
+    }
+
+    // Without a default an empty cell of a parsed type is NULL, and an empty
+    // text cell is an empty string.
+    h::ok(
+        &e,
+        "CREATE TABLE d (id INT, v EMBEDDING(FLOAT, 2), n INT, b BOOLEAN, day DATE, doc JSON, \
+         s VARCHAR);",
+    )
+    .await;
+    std::fs::write(file("d.csv"), "1,,,,,,\n").unwrap();
+    copy(&e, "d", &file("d.csv")).await;
+    for filter in [
+        "v IS NULL",
+        "n IS NULL",
+        "b IS NULL",
+        "day IS NULL",
+        "doc IS NULL",
+        "s = ''",
+    ] {
+        let sql = format!("SELECT id FROM d WHERE {filter};");
+        assert_eq!(h::rows(&e, &sql).await, [["1"]], "{sql}");
     }
 }
 
