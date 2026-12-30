@@ -7,6 +7,10 @@ mod tests {
     use storage::wal::index_def::IndexType;
     use tempfile::tempdir;
 
+    /// The compaction window hook is process-global; tests that install one
+    /// take turns so one cannot replace or clear another's.
+    static COMPACTION_HOOK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn rejected_postgres_count_does_not_publish_a_partial_live_count() {
         use crate::engine::pg_compat::materialization::{self, Materialization};
@@ -1635,6 +1639,7 @@ mod tests {
     /// not the record set, so the build maps the live chunk only.
     #[tokio::test]
     async fn a_build_never_maps_the_chunk_of_a_retired_segment() {
+        let _hook_turn = COMPACTION_HOOK_TEST.lock().await;
         let q =
             "SELECT doctitle FROM retired_chunk SEARCH MATCH TEXT (body, 'harmful chemical', 3);";
         let dir = tempdir().unwrap();
@@ -1739,6 +1744,7 @@ mod tests {
     /// exercises under load.
     #[tokio::test]
     async fn a_statement_started_inside_a_merge_is_answered_by_a_consistent_index() {
+        let _hook_turn = COMPACTION_HOOK_TEST.lock().await;
         let q = "SELECT doctitle FROM oldts SEARCH MATCH TEXT (body, 'harmful chemical', 3);";
         let dir = tempdir().unwrap();
         let engine = std::sync::Arc::new(
@@ -1764,16 +1770,27 @@ mod tests {
         }
         engine.flush().await.unwrap();
         assert_eq!(rows(&engine, q).await.len(), 3, "before the compaction");
-        // Park the compaction right after the cached postings moved onto the new
-        // ids, i.e. while its commit is still unpublished.
-        let parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Park the compaction twice while its commit is still unpublished: right
+        // after the cached postings moved onto the new ids (`reindex`), and again
+        // after the merged blocks were written and their buffered copies retired
+        // (`records`). A statement at the older snapshot must resolve the moved
+        // ids to the layout it can still read in both windows.
+        let parked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let flag = std::sync::Arc::clone(&parked);
         crate::engine::statements::set_compaction_window_hook(Some(Box::new(
             move |table: &str, at: &str| {
-                if !table.contains("oldts") || at != "reindex" {
+                if !table.contains("oldts") {
                     return;
                 }
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                match at {
+                    "reindex" => {
+                        flag.store(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    "records" => {
+                        flag.store(2, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => return,
+                }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             },
         )));
@@ -1786,15 +1803,23 @@ mod tests {
                     .expect("the compaction");
             })
         };
-        while !parked.load(std::sync::atomic::Ordering::SeqCst) {
+        while parked.load(std::sync::atomic::Ordering::SeqCst) < 1 {
             tokio::task::yield_now().await;
         }
-        let inside = rows(&engine, q).await.len();
+        let inside_reindex = rows(&engine, q).await.len();
+        while parked.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let inside_records = rows(&engine, q).await.len();
         compactor.await.expect("the compactor panicked");
         crate::engine::statements::set_compaction_window_hook(None);
         assert_eq!(
-            inside, 3,
+            inside_reindex, 3,
             "a statement started inside the merge was answered by postings it cannot fetch"
+        );
+        assert_eq!(
+            inside_records, 3,
+            "a statement started after the merged blocks were written lost its snapshot rows"
         );
         assert_eq!(rows(&engine, q).await.len(), 3, "after the compaction");
     }

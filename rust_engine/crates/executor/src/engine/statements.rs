@@ -4835,6 +4835,36 @@ impl Engine {
         out
     }
 
+    /// Resolves row ids a compaction renumbered for a statement whose snapshot
+    /// predates that merge: the cached full-text postings name the merged
+    /// segment's ids, but the rows this read may see still live under their
+    /// pre-merge ids. A batch applies only while `layout_ts > read_ts`, and
+    /// chains through older batches for a read that started before more than
+    /// one merge.
+    fn resolve_compact_relocations(&self, table: &str, ids: &[u64], read_ts: u64) -> Vec<usize> {
+        let key = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return ids.iter().map(|id| *id as usize).collect();
+        };
+        if entry.compact_relocations.is_empty() {
+            return ids.iter().map(|id| *id as usize).collect();
+        }
+        ids.iter()
+            .map(|id| {
+                let mut row = *id as usize;
+                for batch in entry.compact_relocations.iter().rev() {
+                    if batch.layout_ts > read_ts {
+                        if let Some(old) = batch.map_row(row) {
+                            row = old;
+                        }
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
     /// Decodes `ids` from `table`, reading only the `wanted` schema column
     /// indices (leaving other slots as `Value::Null` so positions stay aligned
     /// with the table schema).
@@ -4847,10 +4877,17 @@ impl Engine {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let resolved = self.resolve_compact_relocations(table, ids, crate::read_ts());
+        let relocated = resolved
+            .iter()
+            .zip(ids.iter())
+            .any(|(resolved, id)| *resolved as u64 != *id);
+        let resolved_ids: Vec<u64> = resolved.iter().map(|row| *row as u64).collect();
         if let Some(cols) = wanted {
             if let Ok(mut cursor) = self.block_cursor(table) {
-                let pairs = cursor.rows_wanted_cols(ids, Some(cols))?;
-                if pairs.len() == ids.len()
+                let pairs = cursor.rows_wanted_cols(&resolved_ids, Some(cols))?;
+                if !relocated
+                    && pairs.len() == ids.len()
                     && pairs
                         .iter()
                         .zip(ids.iter())
@@ -4858,22 +4895,25 @@ impl Engine {
                 {
                     return Ok(pairs.into_iter().map(|(_, row)| row).collect());
                 }
-                let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
+                let by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
                 let mut out = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if let Some(row) = by_id.get(&(*id as usize)) {
+                for row_id in &resolved {
+                    if let Some(row) = by_id.get(row_id) {
                         out.push(row.clone());
                     }
                 }
-                let _ = &mut by_id;
                 return Ok(out);
             }
         }
         let defaults = self.table_defaults(table).unwrap_or_default();
         let types = self.column_types(table).unwrap_or_default();
+        let by_id: HashMap<usize, Vec<u8>> =
+            self.row_texts(table, &resolved_ids)?.into_iter().collect();
         let mut rows = Vec::new();
-        for (_, v) in self.row_texts(table, ids)? {
-            rows.push(self.parse_stored_row(table, &defaults, &types, &v)?);
+        for row_id in &resolved {
+            if let Some(text) = by_id.get(row_id) {
+                rows.push(self.parse_stored_row(table, &defaults, &types, text)?);
+            }
         }
         Ok(rows)
     }
@@ -8732,18 +8772,40 @@ impl Engine {
         wanted: Option<&[usize]>,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
         let defaults = self.table_defaults(table).unwrap_or_default();
-        let mut out = Vec::with_capacity(ids.len());
+        let resolved = self.resolve_compact_relocations(table, ids, crate::read_ts());
+        let relocated = resolved
+            .iter()
+            .zip(ids.iter())
+            .any(|(resolved, id)| *resolved as u64 != *id);
+        let resolved_ids: Vec<u64> = resolved.iter().map(|row| *row as u64).collect();
         // A point read: the id names its segment, block and slot, so the row
         // comes out of one block (or the append buffer, when it was written
         // after the last checkpoint). The cursor decodes each block the ids
         // touch once, so a bulk statement does not pay a block decode per row.
         if let Ok(mut cursor) = self.block_cursor(table) {
-            return cursor.rows_wanted_cols(ids, wanted);
+            let pairs = cursor.rows_wanted_cols(&resolved_ids, wanted)?;
+            if !relocated {
+                return Ok(pairs);
+            }
+            let mut originals: HashMap<usize, Vec<usize>> = HashMap::with_capacity(ids.len());
+            for (resolved, id) in resolved.iter().zip(ids.iter()) {
+                originals.entry(*resolved).or_default().push(*id as usize);
+            }
+            let mut out = Vec::with_capacity(pairs.len());
+            for (seq, row) in pairs {
+                if let Some(ids) = originals.remove(&seq) {
+                    for id in ids {
+                        out.push((id, row.clone()));
+                    }
+                }
+            }
+            return Ok(out);
         }
         // A table whose columns have no block layout lives in the buffer only.
         let types = self.column_types(table).unwrap_or_default();
-        for &id in ids {
-            let seq = id as usize;
+        let mut out = Vec::with_capacity(ids.len());
+        for (resolved, id) in resolved.iter().zip(ids.iter()) {
+            let seq = *resolved;
             if let Some(text) = self.pending_row_text(table, seq)? {
                 let mut row = self.parse_stored_row(table, &defaults, &types, &text)?;
                 if let Some(wanted) = wanted {
@@ -8753,7 +8815,7 @@ impl Engine {
                         }
                     }
                 }
-                out.push((seq, row));
+                out.push((*id as usize, row));
             }
         }
         Ok(out)

@@ -7169,6 +7169,7 @@ impl Default for TableEntry {
             text_built: Default::default(),
             built_up_to: 0,
             text_min_ts: 0,
+            compact_relocations: Vec::new(),
             secondary: Default::default(),
             vector: Default::default(),
             ivf: Default::default(),
@@ -7461,6 +7462,29 @@ impl TableEntry {
     }
 }
 
+/// One compaction's row-id renumbering: the merged segment's ids
+/// (`base..base + old_ids.len()`) mapped to the ids those rows had before the
+/// merge.
+///
+/// A compaction moves the cached full-text postings onto the new ids before its
+/// commit is visible to readers. A statement whose snapshot predates the merge
+/// still resolves its hit ids through this batch and reads the rows from the
+/// layout it can see; once its read timestamp reaches `layout_ts` the new
+/// segment's blocks are visible directly.
+#[derive(Clone, Debug)]
+pub(crate) struct CompactRelocation {
+    pub(crate) layout_ts: u64,
+    pub(crate) base: usize,
+    pub(crate) old_ids: Vec<usize>,
+}
+
+impl CompactRelocation {
+    pub(crate) fn map_row(&self, row: usize) -> Option<usize> {
+        row.checked_sub(self.base)
+            .and_then(|offset| self.old_ids.get(offset).copied())
+    }
+}
+
 /// Per-table write bookkeeping and row-id allocation.
 ///
 /// C++ counterpart: the runtime state behind `TableMeta` / `SegmentMeta`
@@ -7731,6 +7755,10 @@ pub(crate) struct TableEntry {
     /// that read at an older ts saw the source segments, so its postings name
     /// rows the merge retired; publishing it is refused.
     pub(crate) text_min_ts: u64,
+    /// Compaction row-id relocations, oldest first. A read whose snapshot is
+    /// older than a batch's `layout_ts` resolves a moved posting id to the id
+    /// that layout can still fetch.
+    pub(crate) compact_relocations: Vec<CompactRelocation>,
     /// Secondary indexes per **index** id with their sealed chunk readers.
     pub(crate) secondary: SecondaryIndexes,
     /// HNSW chunks loaded from the C++ block mirror, per index id (the
