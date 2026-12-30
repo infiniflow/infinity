@@ -179,18 +179,26 @@ fn in_list_mask(
         .iter()
         .any(|v| matches!(v, Expr::Literal(Value::Null)));
     let mut matched = vec![false; batch.row_count];
-    for value in values {
-        let Expr::Literal(value) = value else {
-            return None;
-        };
-        if matches!(value, Value::Null) {
-            continue;
+    if let (ColumnData::Utf8 { text, .. }, Some(set)) = (data, string_literal_set(values)) {
+        // A document-ID scope carries thousands of members: one lookup per row,
+        // not one column comparison per member.
+        for (row, hit) in matched.iter_mut().enumerate() {
+            *hit = !nulls[row] && set.contains(text.get(row));
         }
-        // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
-        // falls back to the row path, which applies the implicit coercion.
-        let equal = data.cmp_mask(CmpOp::Eq, value)?;
-        for (hit, bit) in matched.iter_mut().zip(equal) {
-            *hit |= bit == Some(true);
+    } else {
+        for value in values {
+            let Expr::Literal(value) = value else {
+                return None;
+            };
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
+            // falls back to the row path, which applies the implicit coercion.
+            let equal = data.cmp_mask(CmpOp::Eq, value)?;
+            for (hit, bit) in matched.iter_mut().zip(equal) {
+                *hit |= bit == Some(true);
+            }
         }
     }
     // Same three-valued rules as `Expr::eval`: a NULL cell is unknown, a
@@ -211,6 +219,30 @@ fn in_list_mask(
             })
             .collect(),
     )
+}
+
+/// Up to this many members, comparing the column with each one costs no more
+/// than hashing every row.
+const MAX_COMPARED_MEMBERS: usize = 3;
+
+/// The members of an `IN` list made only of string literals and `NULL`s.
+/// `None` for a short list or any other shape, which keeps the per-member
+/// comparison.
+fn string_literal_set(values: &[Expr]) -> Option<std::collections::HashSet<&str>> {
+    if values.len() <= MAX_COMPARED_MEMBERS {
+        return None;
+    }
+    let mut set = std::collections::HashSet::with_capacity(values.len());
+    for value in values {
+        match value {
+            Expr::Literal(Value::Str(text)) => {
+                set.insert(text.as_str());
+            }
+            Expr::Literal(Value::Null) => {}
+            _ => return None,
+        }
+    }
+    Some(set)
 }
 
 /// The rows kept by a three-valued mask: `Some(true)` only.

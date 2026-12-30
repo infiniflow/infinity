@@ -199,6 +199,42 @@ fn every_mask_agrees_with_the_row_path() {
     }
 }
 
+/// The set lookup for string members answers like the row path: NULL cells stay
+/// unknown, and a NULL member turns every miss into unknown.
+#[test]
+fn string_in_list_agrees_with_the_row_path() {
+    let rows = vec![
+        vec![Value::Str("a".into())],
+        vec![Value::Str("b".into())],
+        vec![Value::Null],
+        vec![Value::Str(String::new())],
+    ];
+    let text = |s: &str| Expr::Literal(Value::Str(s.into()));
+    let null = || Expr::Literal(Value::Null);
+    let lists = [
+        vec![text("a"), text("z"), text("a"), text("y")],
+        vec![text("b"), null(), text("y"), text("z")],
+        vec![null(), null(), null(), null()],
+        vec![text(""), text("x"), text("y"), text("z")],
+        vec![text("a"), null()],
+    ];
+    let batch = Batch::from_rows(rows.clone());
+    for list in lists {
+        for negated in [false, true] {
+            let expr = Expr::In(col(Expr::Column(0)), list.clone(), negated);
+            let mask = predicate_mask(&expr, &batch, &Some).expect("columnar");
+            let expected: Vec<Option<bool>> = rows
+                .iter()
+                .map(|row| match expr.eval(row) {
+                    Value::Bool(keep) => Some(keep),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(mask, expected, "{expr:?}");
+        }
+    }
+}
+
 /// The trap a `Vec<bool>` mask cannot express: `NOT (c > 4)` on a NULL `c`
 /// is unknown, so the row stays out - `!false` would let it in.
 #[test]
