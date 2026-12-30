@@ -994,6 +994,78 @@ async fn a_varchar_with_a_tab_keeps_its_columns() {
     assert_eq!(got[0][2], "7");
 }
 
+/// The text `null` in a file is a string, as the reference imports it; only a
+/// JSON `null` or a Parquet null is SQL NULL.
+#[tokio::test]
+async fn copy_keeps_the_text_null_apart_from_sql_null() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut e = Engine::open_async(&data, Default::default()).await.unwrap();
+    for table in ["c", "j", "p"] {
+        h::ok(
+            &e,
+            &format!("CREATE TABLE {table} (id INT, v VARCHAR, doc JSON);"),
+        )
+        .await;
+    }
+    std::fs::write(file("c.csv"), "1,null,null\n2,NULL,{}\n").unwrap();
+    copy(&e, "c", &file("c.csv")).await;
+    std::fs::write(
+        file("j.jsonl"),
+        r#"{"id":1,"v":"null","doc":{}}
+{"id":2,"v":"NULL","doc":{}}
+{"id":3,"v":null,"doc":null}
+"#,
+    )
+    .unwrap();
+    for sql in [
+        format!("COPY j FROM '{}' WITH (FORMAT JSONL);", file("j.jsonl")),
+        format!("COPY j TO '{}' WITH (FORMAT PARQUET);", file("p.parquet")),
+        format!("COPY p FROM '{}' WITH (FORMAT PARQUET);", file("p.parquet")),
+    ] {
+        h::ok(&e, &sql).await;
+    }
+
+    for reopened in [false, true] {
+        if reopened {
+            e.flush().await.unwrap();
+            drop(e);
+            e = Engine::open_async(&data, Default::default()).await.unwrap();
+        }
+        for (table, nulls) in [("c", vec![]), ("j", vec![["3"]]), ("p", vec![["3"]])] {
+            for (filter, ids) in [
+                ("v = 'null'", vec![["1"]]),
+                ("v = 'NULL'", vec![["2"]]),
+                ("v IS NULL", nulls.clone()),
+                ("doc IS NULL", nulls),
+            ] {
+                let sql = format!("SELECT id FROM {table} WHERE {filter};");
+                assert_eq!(h::rows(&e, &sql).await, ids, "{sql} reopened: {reopened}");
+            }
+        }
+    }
+}
+
+/// An unparsable vector element fails the statement, as it does for `INSERT`,
+/// instead of being stored as another vector.
+#[tokio::test]
+async fn copy_rejects_an_unparsable_vector_element() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "CREATE TABLE t (id INT, v EMBEDDING(FLOAT, 2));").await;
+    let path = dir.path().join("bad.csv");
+    std::fs::write(&path, "1,\"[1,nope]\"\n").unwrap();
+    let sql = format!(
+        "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+        path.display()
+    );
+    assert!(e.execute(&sql).await.is_err());
+    assert_eq!(h::count(&e, "t").await, 0);
+}
+
 /// A successful COPY must not drop the secondary entries of rows an earlier
 /// INSERT left in a different segment's memory tail. The regression query is
 /// checked through the physical plan so a full scan cannot hide the miss.

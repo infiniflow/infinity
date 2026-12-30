@@ -1140,7 +1140,7 @@ impl Engine {
             // The blocks this run fills completely are written from their
             // slots first: no text, no `Value`, and their rows never enter the
             // append buffer. Only what is left (a block still filling, the
-            // statement's tail) is published through text.
+            // statement's tail) is published as values.
             let slot_staged = self
                 .stage_complete_slot_blocks(table, done, take, base, slots, &staging.root)
                 .await?;
@@ -1218,13 +1218,18 @@ impl Engine {
             if slot_staged.contains(&(base + k)) {
                 continue;
             }
-            let encoded = if row.is_empty() {
-                match slots.get(done + k).and_then(|s| s.as_ref()) {
-                    Some(slot_bytes) => slot_to_cell_text(types_for_scan, slot_bytes),
-                    None => String::new(),
-                }
-            } else {
-                self.encode_row_stored(table, row, types_for_scan)?
+            if !row.is_empty() {
+                // Straight to values, as `INSERT` does: the stored text form
+                // spells SQL NULL and the string `null` alike.
+                let rendered: Vec<String> = row.iter().map(Literal::to_slt_string).collect();
+                let values =
+                    super::state::literal_row_values(row, &rendered, types_for_scan, defaults)?;
+                published.push((base + k, values));
+                continue;
+            }
+            let encoded = match slots.get(done + k).and_then(|s| s.as_ref()) {
+                Some(slot_bytes) => slot_to_cell_text(types_for_scan, slot_bytes),
+                None => String::new(),
             };
             let values =
                 match self.parse_stored_row(table, defaults, types_for_scan, encoded.as_bytes()) {
