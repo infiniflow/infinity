@@ -1391,6 +1391,81 @@ async fn http_over_socket() {
     assert!(resp.contains("[\"42\"]"), "{resp}");
 }
 
+/// A client that sent `Expect: 100-continue` holds its body until the server
+/// answers, so the interim response must come before the body is read.
+#[tokio::test]
+async fn http_expect_continue_is_answered_before_the_body() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const INTERIM: &str = "HTTP/1.1 100 Continue\r\n\r\n";
+    let scratch =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/http-expect");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let engine = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    engine.execute("CREATE TABLE t (id INT);").await.unwrap();
+    engine.execute("INSERT INTO t VALUES (42);").await.unwrap();
+    let server = HttpServer::bind("127.0.0.1:0", engine).unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(server.serve());
+
+    let body = r#"{"sql":"SELECT * FROM t;"}"#;
+    let len = body.len();
+    let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST /query HTTP/1.1\r\nHost: x\r\nexpect: 100-Continue\r\nContent-Length: {len}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut interim = vec![0; INTERIM.len()];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut interim))
+        .await
+        .expect("the server waits for the body without a 100 Continue")
+        .unwrap();
+    assert_eq!(interim, INTERIM.as_bytes());
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains("[\"42\"]"), "{resp}");
+
+    // No interim response: an HTTP/1.0 client, a body that already arrived,
+    // no body, and a length refused from the header alone.
+    let too_long = MAX_BODY_BYTES + 1;
+    for (version, length, sent, status) in [
+        ("1.0", len, body, 200),
+        ("1.1", len, body, 200),
+        ("1.1", 0, "", 400),
+        ("1.1", too_long, "", 413),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let head = format!(
+            "POST /query HTTP/{version}\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
+        );
+        if version == "1.0" {
+            // The body follows on its own, so the server does have to wait.
+            stream.write_all(head.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream.write_all(sent.as_bytes()).await.unwrap();
+        } else {
+            stream
+                .write_all(format!("{head}{sent}").as_bytes())
+                .await
+                .unwrap();
+        }
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with(&format!("HTTP/1.1 {status}")),
+            "HTTP/{version} length {length}: {resp}"
+        );
+    }
+}
+
 /// `/databases*` and `/databases/:db/tables*`
 /// (`CreateDatabaseHandler`, `ListDatabaseHandler`, `DropDatabaseHandler`,
 /// `CreateTableHandler`, `ListTableHandler`, `ShowTableHandler`,

@@ -4097,6 +4097,13 @@ async fn handle_async(
     let Some(content_length) = read_content_length(&mut stream, &head).await? else {
         return Ok(());
     };
+    if buf.len() < header_end + content_length && expects_continue(&head) {
+        use tokio::io::AsyncWriteExt;
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .map_err(|e| Error::io("<http>", e))?;
+    }
     read_http_body(&mut stream, &mut buf, &mut tmp, header_end, content_length).await?;
     let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
     let (status, resp_body) = route_with_panic(&engine, &peer, &method, &path, &body).await;
@@ -4166,6 +4173,22 @@ async fn read_content_length(
             Ok(None)
         }
     }
+}
+
+/// Whether the client may be holding its body back for a `100 Continue`
+/// (RFC 9110 section 10.1.1). An HTTP/1.0 request's expectation is ignored.
+fn expects_continue(head: &str) -> bool {
+    let mut lines = head.lines();
+    let http10 = lines.next().is_some_and(|l| l.ends_with("HTTP/1.0"));
+    !http10
+        && lines
+            .filter_map(|l| l.split_once(':'))
+            .any(|(name, value)| {
+                name.eq_ignore_ascii_case("expect")
+                    && value
+                        .split(',')
+                        .any(|v| v.trim().eq_ignore_ascii_case("100-continue"))
+            })
 }
 
 async fn read_http_body(
