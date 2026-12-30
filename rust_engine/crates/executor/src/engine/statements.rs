@@ -324,6 +324,21 @@ fn projection_only_eligible(
         && not_distinct
 }
 
+fn mask_null_probe_rows(rows: &mut [(usize, Vec<Value>)], null_probe: &[usize]) {
+    if null_probe.is_empty() {
+        return;
+    }
+    for (_, row) in rows {
+        for &col in null_probe {
+            if let Some(cell) = row.get_mut(col) {
+                if !matches!(cell, Value::Null) {
+                    *cell = Value::Bool(true);
+                }
+            }
+        }
+    }
+}
+
 fn timestamp_row(
     mut row: Vec<Value>,
     seq: usize,
@@ -4820,6 +4835,36 @@ impl Engine {
         out
     }
 
+    /// Resolves row ids a compaction renumbered for a statement whose snapshot
+    /// predates that merge: the cached full-text postings name the merged
+    /// segment's ids, but the rows this read may see still live under their
+    /// pre-merge ids. A batch applies only while `layout_ts > read_ts`, and
+    /// chains through older batches for a read that started before more than
+    /// one merge.
+    fn resolve_compact_relocations(&self, table: &str, ids: &[u64], read_ts: u64) -> Vec<usize> {
+        let key = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return ids.iter().map(|id| *id as usize).collect();
+        };
+        if entry.compact_relocations.is_empty() {
+            return ids.iter().map(|id| *id as usize).collect();
+        }
+        ids.iter()
+            .map(|id| {
+                let mut row = *id as usize;
+                for batch in entry.compact_relocations.iter().rev() {
+                    if batch.layout_ts > read_ts {
+                        if let Some(old) = batch.map_row(row) {
+                            row = old;
+                        }
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
     /// Decodes `ids` from `table`, reading only the `wanted` schema column
     /// indices (leaving other slots as `Value::Null` so positions stay aligned
     /// with the table schema).
@@ -4832,10 +4877,17 @@ impl Engine {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let resolved = self.resolve_compact_relocations(table, ids, crate::read_ts());
+        let relocated = resolved
+            .iter()
+            .zip(ids.iter())
+            .any(|(resolved, id)| *resolved as u64 != *id);
+        let resolved_ids: Vec<u64> = resolved.iter().map(|row| *row as u64).collect();
         if let Some(cols) = wanted {
             if let Ok(mut cursor) = self.block_cursor(table) {
-                let pairs = cursor.rows_wanted_cols(ids, Some(cols))?;
-                if pairs.len() == ids.len()
+                let pairs = cursor.rows_wanted_cols(&resolved_ids, Some(cols))?;
+                if !relocated
+                    && pairs.len() == ids.len()
                     && pairs
                         .iter()
                         .zip(ids.iter())
@@ -4843,22 +4895,25 @@ impl Engine {
                 {
                     return Ok(pairs.into_iter().map(|(_, row)| row).collect());
                 }
-                let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
+                let by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
                 let mut out = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if let Some(row) = by_id.get(&(*id as usize)) {
+                for row_id in &resolved {
+                    if let Some(row) = by_id.get(row_id) {
                         out.push(row.clone());
                     }
                 }
-                let _ = &mut by_id;
                 return Ok(out);
             }
         }
         let defaults = self.table_defaults(table).unwrap_or_default();
         let types = self.column_types(table).unwrap_or_default();
+        let by_id: HashMap<usize, Vec<u8>> =
+            self.row_texts(table, &resolved_ids)?.into_iter().collect();
         let mut rows = Vec::new();
-        for (_, v) in self.row_texts(table, ids)? {
-            rows.push(self.parse_stored_row(table, &defaults, &types, &v)?);
+        for row_id in &resolved {
+            if let Some(text) = by_id.get(row_id) {
+                rows.push(self.parse_stored_row(table, &defaults, &types, text)?);
+            }
         }
         Ok(rows)
     }
@@ -8060,10 +8115,26 @@ impl Engine {
         prune: &[crate::fast_rough_filter::PruneCond],
         wanted: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>> {
-        if prune.is_empty() && wanted.is_none() {
+        self.fetch_rows_pruned_wanted_null_probe(table, prune, wanted, &[])
+            .await
+    }
+
+    /// [`Self::fetch_rows_pruned_wanted`] with null-probe columns: those
+    /// columns decode only to their SQL NULL/non-NULL state.
+    pub(crate) async fn fetch_rows_pruned_wanted_null_probe(
+        &self,
+        table: &str,
+        prune: &[crate::fast_rough_filter::PruneCond],
+        wanted: Option<&[usize]>,
+        null_probe: &[usize],
+    ) -> Result<Vec<Vec<Value>>> {
+        if prune.is_empty() && wanted.is_none() && null_probe.is_empty() {
             return self.fetch_rows(table).await;
         }
-        if let Some(rows) = self.try_rows_pruned_wanted(table, prune, wanted).await? {
+        if let Some(rows) = self
+            .try_rows_pruned_wanted(table, prune, wanted, null_probe)
+            .await?
+        {
             return Ok(rows.into_iter().map(|(_, r)| r).collect());
         }
         self.fetch_rows(table).await
@@ -8081,7 +8152,10 @@ impl Engine {
         if prune.is_empty() && wanted.is_none() {
             return self.fetch_rows_with_ids(table).await;
         }
-        if let Some(rows) = self.try_rows_pruned_wanted(table, prune, wanted).await? {
+        if let Some(rows) = self
+            .try_rows_pruned_wanted(table, prune, wanted, &[])
+            .await?
+        {
             return Ok(rows);
         }
         self.row_set_from(table).await
@@ -8379,7 +8453,7 @@ impl Engine {
     /// Returns `None` when the table has no block mirror or the mirror does not
     /// match its recorded row ids, so the caller falls back to the KV row store.
     pub(crate) async fn try_rows(&self, table: &str) -> Result<Option<TableRows>> {
-        self.try_rows_pruned_wanted(table, &[], None).await
+        self.try_rows_pruned_wanted(table, &[], None, &[]).await
     }
 
     /// [`Self::try_rows`] with block pruning: a block whose prefilter rules
@@ -8389,6 +8463,7 @@ impl Engine {
         table: &str,
         prune: &[crate::fast_rough_filter::PruneCond],
         wanted_cols: Option<&[usize]>,
+        null_probe: &[usize],
     ) -> Result<Option<TableRows>> {
         let table_name = self.scan_table_name(table);
         let table = table_name.as_str();
@@ -8408,11 +8483,12 @@ impl Engine {
         let wanted_owned = pruned_wanted_columns(wanted_cols, schema.len());
         let wanted = wanted_owned.as_slice();
         // All rows still buffered: read them as the `Value`s they already are.
-        if let Some(rows) = self.try_buffered_pruned_rows(table, wanted_cols)? {
+        if let Some(mut rows) = self.try_buffered_pruned_rows(table, wanted_cols)? {
+            mask_null_probe_rows(&mut rows, null_probe);
             return Ok(Some(rows));
         }
         let Some(rows) = self
-            .read_pruned_block_rows(table, wanted, prune, snapshot.as_deref())
+            .read_pruned_block_rows(table, wanted, prune, snapshot.as_deref(), null_probe)
             .await?
         else {
             return Ok(None);
@@ -8426,6 +8502,7 @@ impl Engine {
             .collect();
         // A mirror that is untouched since it was written is the whole table.
         if prune.is_empty() && !self.mirror_dirty(table) {
+            mask_null_probe_rows(&mut out, null_probe);
             return Ok(Some(out));
         }
         // The tail above the last checkpoint is the append buffer's: rows it
@@ -8437,6 +8514,7 @@ impl Engine {
                 .filter(|(seq, _)| !hidden.contains(*seq as u64) && !have.contains(seq)),
         );
         out.sort_by_key(|(seq, _)| *seq);
+        mask_null_probe_rows(&mut out, null_probe);
         Ok(Some(out))
     }
 
@@ -8465,8 +8543,12 @@ impl Engine {
         wanted: &[usize],
         prune: &[crate::fast_rough_filter::PruneCond],
         snapshot: Option<&Vec<usize>>,
+        null_probe: &[usize],
     ) -> Result<Option<Vec<(usize, Vec<Value>)>>> {
-        let rows = match self.read_blocks_pruned_values(table, wanted, prune).await {
+        let rows = match self
+            .read_blocks_pruned_values_null_probe(table, wanted, prune, null_probe)
+            .await
+        {
             Ok((_, rows)) => rows,
             Err(error @ Error::ResourceLimit(_)) => return Err(error),
             Err(_) => return Ok(None),
@@ -8690,18 +8772,40 @@ impl Engine {
         wanted: Option<&[usize]>,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
         let defaults = self.table_defaults(table).unwrap_or_default();
-        let mut out = Vec::with_capacity(ids.len());
+        let resolved = self.resolve_compact_relocations(table, ids, crate::read_ts());
+        let relocated = resolved
+            .iter()
+            .zip(ids.iter())
+            .any(|(resolved, id)| *resolved as u64 != *id);
+        let resolved_ids: Vec<u64> = resolved.iter().map(|row| *row as u64).collect();
         // A point read: the id names its segment, block and slot, so the row
         // comes out of one block (or the append buffer, when it was written
         // after the last checkpoint). The cursor decodes each block the ids
         // touch once, so a bulk statement does not pay a block decode per row.
         if let Ok(mut cursor) = self.block_cursor(table) {
-            return cursor.rows_wanted_cols(ids, wanted);
+            let pairs = cursor.rows_wanted_cols(&resolved_ids, wanted)?;
+            if !relocated {
+                return Ok(pairs);
+            }
+            let mut originals: HashMap<usize, Vec<usize>> = HashMap::with_capacity(ids.len());
+            for (resolved, id) in resolved.iter().zip(ids.iter()) {
+                originals.entry(*resolved).or_default().push(*id as usize);
+            }
+            let mut out = Vec::with_capacity(pairs.len());
+            for (seq, row) in pairs {
+                if let Some(ids) = originals.remove(&seq) {
+                    for id in ids {
+                        out.push((id, row.clone()));
+                    }
+                }
+            }
+            return Ok(out);
         }
         // A table whose columns have no block layout lives in the buffer only.
         let types = self.column_types(table).unwrap_or_default();
-        for &id in ids {
-            let seq = id as usize;
+        let mut out = Vec::with_capacity(ids.len());
+        for (resolved, id) in resolved.iter().zip(ids.iter()) {
+            let seq = *resolved;
             if let Some(text) = self.pending_row_text(table, seq)? {
                 let mut row = self.parse_stored_row(table, &defaults, &types, &text)?;
                 if let Some(wanted) = wanted {
@@ -8711,7 +8815,7 @@ impl Engine {
                         }
                     }
                 }
-                out.push((seq, row));
+                out.push((*id as usize, row));
             }
         }
         Ok(out)
@@ -12269,7 +12373,7 @@ impl Engine {
         // Every other slot comes back as `Value::Null`; the compiled predicate
         // reads only `col`, so wide columns are never decoded.
         let Some(projected) = self
-            .try_rows_pruned_wanted(table, &[], Some(&[idx]))
+            .try_rows_pruned_wanted(table, &[], Some(&[idx]), &[])
             .await?
         else {
             return Ok(None);

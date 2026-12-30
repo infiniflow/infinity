@@ -816,6 +816,7 @@ impl Engine {
         let (_, durability) = self
             .txn
             .commit_at_deferred_with(t, compact_ts, async |_txn| {
+                self.record_compact_relocation(table, &rows, base, compact_ts);
                 self.reset_compacted_table_state(table, &sources, next_seg, rows.len(), live_rows);
                 if !rows.is_empty() {
                     self.rebase_compaction_appends(
@@ -852,6 +853,7 @@ impl Engine {
                 compact_ts,
             )
             .await?;
+        self.prune_compact_relocations(table);
         if !completed {
             durability?;
             return Ok(());
@@ -944,6 +946,47 @@ impl Engine {
             }
         }
         Ok(rows)
+    }
+
+    fn record_compact_relocation(
+        &self,
+        table: &str,
+        rows: &[(usize, Vec<u8>)],
+        base: usize,
+        layout_ts: u64,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let old_ids: Vec<usize> = rows.iter().map(|(seq, _)| *seq).collect();
+        let key = self.table_key(table);
+        let mut tables = self.tables.lock().unwrap();
+        tables.entry(key).or_default().compact_relocations.push(
+            crate::engine::state::CompactRelocation {
+                layout_ts,
+                base,
+                old_ids,
+            },
+        );
+    }
+
+    /// Drops relocation batches no live statement can need any more: a read
+    /// whose snapshot is at or after a batch's `layout_ts` sees the merged
+    /// segment's blocks directly.
+    fn prune_compact_relocations(&self, table: &str) {
+        let mut oldest = self.oldest_active_read_ts();
+        let alive = self.txn.oldest_alive_ts();
+        if alive != 0 {
+            oldest = Some(oldest.map_or(alive, |ts| ts.min(alive)));
+        }
+        let key = self.table_key(table);
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(&key) else {
+            return;
+        };
+        entry
+            .compact_relocations
+            .retain(|batch| oldest.is_some_and(|ts| batch.layout_ts > ts));
     }
 
     fn reset_compacted_table_state(

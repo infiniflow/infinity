@@ -46,6 +46,10 @@ pub(crate) struct RowDecodeSpec<'a> {
     pub(crate) version: &'a storage::definition::format::BlockVersionFile,
     pub(crate) columns: &'a dyn BlockColumns,
     pub(crate) wanted: Option<&'a [usize]>,
+    /// Columns whose callers only ask whether the cell is SQL NULL: decode
+    /// them to `Value::Bool(true)` / `Value::Null` from the validity bitmap
+    /// without rendering an outline (tensor / sparse / array) to text.
+    pub(crate) null_probe: &'a [usize],
 }
 
 impl<'a> RowDecodeSpec<'a> {
@@ -69,6 +73,7 @@ impl<'a> RowDecodeSpec<'a> {
             version,
             columns,
             wanted,
+            null_probe: &[],
         }
     }
 }
@@ -717,6 +722,7 @@ struct BlockReadCtx<'a> {
     meta: &'a catalog::TableMeta,
     types: &'a [i32],
     wanted: Option<&'a [usize]>,
+    null_probe: &'a [usize],
     rows_wanted: Option<&'a std::collections::HashSet<usize>>,
     read_ts: u64,
 }
@@ -6204,11 +6210,12 @@ impl Engine {
         cache: &'a mut std::collections::HashMap<String, std::collections::HashSet<usize>>,
     ) -> Result<&'a std::collections::HashSet<usize>> {
         if !cache.contains_key(table) {
-            let rows = self.read_blocks_including_deleted(table)?;
-            cache.insert(
-                table.to_string(),
-                rows.into_iter().map(|(seq, _)| seq).collect(),
-            );
+            // Only the id set is needed. `read_blocks_including_deleted` decoded
+            // every column of every row (rendering MULTIVECTOR / SPARSE outlines
+            // to text) just to discard the cells: on a 48k-row RAGFlow table one
+            // WAL replay command spent ~7 minutes and ~11 GiB doing that.
+            let rows = self.row_ids_including_deleted(table)?;
+            cache.insert(table.to_string(), rows.into_iter().collect());
         }
         Ok(cache.get(table).unwrap())
     }
@@ -7805,7 +7812,21 @@ impl Engine {
         prune: &[crate::fast_rough_filter::PruneCond],
     ) -> Result<BlockValueRows> {
         let wanted = (!wanted.is_empty()).then_some(wanted);
-        self.read_blocks_values(table, wanted, prune, None, None)
+        self.read_blocks_values(table, wanted, &[], prune, None, None)
+            .await
+    }
+
+    /// [`Self::read_blocks_pruned_values`] with null-probe columns: those
+    /// columns are decoded only to their SQL NULL/non-NULL state.
+    pub async fn read_blocks_pruned_values_null_probe(
+        &self,
+        table: &str,
+        wanted: &[usize],
+        prune: &[crate::fast_rough_filter::PruneCond],
+        null_probe: &[usize],
+    ) -> Result<BlockValueRows> {
+        let wanted = (!wanted.is_empty()).then_some(wanted);
+        self.read_blocks_values(table, wanted, null_probe, prune, None, None)
             .await
     }
 
@@ -7818,7 +7839,7 @@ impl Engine {
         prune: &[crate::fast_rough_filter::PruneCond],
         keep: &(dyn Fn(&[Value]) -> bool + Sync),
     ) -> Result<BlockValueRows> {
-        self.read_blocks_values(table, Some(wanted), prune, Some(keep), None)
+        self.read_blocks_values(table, Some(wanted), &[], prune, Some(keep), None)
             .await
     }
 
@@ -7834,7 +7855,7 @@ impl Engine {
         // `None` = every column: a result row carries all of them, and asking for
         // a column subset here would pad the rest with NULL.
         let wanted = (!wanted.is_empty()).then_some(wanted);
-        self.read_blocks_values(table, wanted, &[], None, Some(rows))
+        self.read_blocks_values(table, wanted, &[], &[], None, Some(rows))
             .await
     }
 
@@ -7843,6 +7864,7 @@ impl Engine {
     /// The index mirrors are built from a column and keep deleted rows (the
     /// reference's chunks count every document a segment ever held), so this is
     /// the block counterpart of [`Engine::fetch_rows_including_deleted`].
+    #[allow(dead_code)]
     pub(crate) fn read_blocks_including_deleted(
         &self,
         table: &str,
@@ -7855,6 +7877,7 @@ impl Engine {
     /// Blocks below `first` are never decoded, so a reopened engine can index
     /// only the rows its sealed chunks do not cover - the reference's
     /// `MemoryIndexer` does the same when it starts past a dumped segment.
+    #[allow(dead_code)]
     pub(crate) fn read_blocks_including_deleted_from(
         &self,
         table: &str,
@@ -8028,6 +8051,7 @@ impl Engine {
         types: &[i32],
         id: BlockId,
         wanted: Option<&[usize]>,
+        null_probe: &[usize],
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         read_ts: u64,
@@ -8050,6 +8074,7 @@ impl Engine {
             id,
             &block,
             wanted,
+            null_probe,
             keep,
             rows_wanted,
             read_ts,
@@ -8100,6 +8125,7 @@ impl Engine {
         id: BlockId,
         block: &storage::buffer::mapped_block::MappedBlock,
         wanted: Option<&[usize]>,
+        null_probe: &[usize],
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         read_ts: u64,
@@ -8116,6 +8142,7 @@ impl Engine {
                 version,
                 columns: block,
                 wanted,
+                null_probe,
             },
             keep,
             rows_wanted,
@@ -8174,6 +8201,7 @@ impl Engine {
             version,
             columns,
             wanted,
+            null_probe: &[],
         };
         let rows = Self::decode_rows_of_values(&spec, None, None, patch)?;
         Ok(rows
@@ -8205,6 +8233,7 @@ impl Engine {
             version,
             columns,
             wanted,
+            null_probe,
         } = *spec;
         let bounded = materialization::active();
         // The columns this table has an in-place patch for: computed once per
@@ -8225,7 +8254,7 @@ impl Engine {
         // `[data][bitmap]` once per cell, which made a block read
         // O(rows x block_bytes): 40,000 rows spent 68% of the time in memmove.
         let prepared = Self::prepare_decode_columns(
-            ids, type_text, types, columns, wanted, bounded, row_count,
+            ids, type_text, types, columns, wanted, null_probe, bounded, row_count,
         )?;
         // One row buffer for the whole block: a row the predicate rejects never
         // becomes its own `Vec`, which is what a selective scan spent most of
@@ -8274,6 +8303,34 @@ impl Engine {
                     continue;
                 };
                 let column_id = ids.get(col).copied().unwrap_or(col as u64);
+                // A column referenced only by IS [NOT] NULL predicates needs
+                // only the validity bit; rendering an outline (MULTIVECTOR can
+                // be hundreds of KB of text per row) for it is what pushed a
+                // full-table count over gigabytes.
+                if null_probe.contains(&col) {
+                    let is_null = if let Some(value) = Self::patched_cell_value(
+                        patch,
+                        patched_cols.as_ref(),
+                        col,
+                        column_id,
+                        seq,
+                        &type_text[col],
+                        *column_type,
+                        column,
+                        bounded,
+                    )? {
+                        matches!(value, Value::Null)
+                    } else {
+                        column.body_null.len() > row / 8
+                            && column.body_null[row / 8] & (1 << (row % 8)) == 0
+                    };
+                    cells.push(if is_null {
+                        Value::Null
+                    } else {
+                        Value::Bool(true)
+                    });
+                    continue;
+                }
                 // Apply a visible in-place update before the stored-cell
                 // decode, including the bounded VARCHAR fast path below.
                 if let Some(value) = Self::patched_cell_value(
@@ -8324,12 +8381,14 @@ impl Engine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_decode_columns<'a>(
         ids: &[u64],
         type_text: &[String],
         types: &[i32],
         columns: &'a dyn BlockColumns,
         wanted: Option<&[usize]>,
+        null_probe: &[usize],
         bounded: bool,
         row_count: usize,
     ) -> std::result::Result<Vec<Option<DecodeColumn<'a>>>, DecodeFailure> {
@@ -8350,7 +8409,7 @@ impl Engine {
             let (body_data, body_null) =
                 storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
             let kind = outline_kind(&type_text[col]);
-            if bounded && kind != OutlineKind::None && row_count > 0 {
+            if bounded && kind != OutlineKind::None && row_count > 0 && !null_probe.contains(&col) {
                 materialization::reserve(outline.len().saturating_mul(64))
                     .map_err(|_| DecodeFailure::Undecodable)?;
             }
@@ -10750,6 +10809,7 @@ impl Engine {
         &self,
         table: &str,
         wanted: Option<&[usize]>,
+        null_probe: &[usize],
         prune: &[crate::fast_rough_filter::PruneCond],
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
@@ -10765,6 +10825,7 @@ impl Engine {
             meta: &meta,
             types: &types,
             wanted,
+            null_probe,
             rows_wanted,
             read_ts,
         };
@@ -10899,6 +10960,7 @@ impl Engine {
                     ctx.types,
                     *id,
                     ctx.wanted,
+                    ctx.null_probe,
                     keep,
                     ctx.rows_wanted,
                     ctx.read_ts,
@@ -10936,6 +10998,7 @@ impl Engine {
         let meta_owned = ctx.meta.clone();
         let types_owned = ctx.types.to_vec();
         let wanted_owned = ctx.wanted.map(|w| w.to_vec());
+        let null_probe_owned = ctx.null_probe.to_vec();
         let rows_owned = ctx.rows_wanted.cloned();
         let read_ts = ctx.read_ts;
         let db_id = self.database_id_of(ctx.table);
@@ -10956,6 +11019,7 @@ impl Engine {
                         id,
                         block,
                         wanted_owned.as_deref(),
+                        &null_probe_owned,
                         None,
                         rows_owned.as_ref(),
                         read_ts,
@@ -10980,6 +11044,7 @@ impl Engine {
                         ctx.types,
                         *id,
                         ctx.wanted,
+                        ctx.null_probe,
                         None,
                         ctx.rows_wanted,
                         ctx.read_ts,
@@ -11017,9 +11082,18 @@ impl Engine {
             let cells: Vec<Value> = values
                 .iter()
                 .enumerate()
-                .map(|(i, v)| match ctx.wanted {
-                    Some(w) if !w.contains(&i) => Value::Null,
-                    _ => v.clone(),
+                .map(|(i, v)| {
+                    if ctx.null_probe.contains(&i) {
+                        return if matches!(v, Value::Null) {
+                            Value::Null
+                        } else {
+                            Value::Bool(true)
+                        };
+                    }
+                    match ctx.wanted {
+                        Some(w) if !w.contains(&i) => Value::Null,
+                        _ => v.clone(),
+                    }
                 })
                 .collect();
             if keep.is_some_and(|keep| !keep(&cells)) {
@@ -11040,7 +11114,7 @@ impl Engine {
         prune: &[crate::fast_rough_filter::PruneCond],
     ) -> Result<BlockRows> {
         let (columns, rows) = self
-            .read_blocks_values(table, wanted, prune, None, None)
+            .read_blocks_values(table, wanted, &[], prune, None, None)
             .await?;
         Ok((
             columns,

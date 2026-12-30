@@ -406,10 +406,126 @@ fn reserve_bounded_rows(rows: &[Vec<Value>], bounded: bool) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn collect_null_usage(
+    expr: &Expr,
+    isnull: &mut std::collections::BTreeSet<usize>,
+    value: &mut std::collections::BTreeSet<usize>,
+) {
+    match expr {
+        Expr::Column(i) => {
+            value.insert(*i);
+        }
+        Expr::Literal(_) => {}
+        Expr::IsNull(inner, _) => match inner.as_ref() {
+            Expr::Column(i) => {
+                isnull.insert(*i);
+            }
+            other => collect_null_usage(other, isnull, value),
+        },
+        Expr::Cmp(a, _, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(a, _, b) => {
+            collect_null_usage(a, isnull, value);
+            collect_null_usage(b, isnull, value);
+        }
+        Expr::Not(a) => collect_null_usage(a, isnull, value),
+        Expr::Like(a, b, _, _) => {
+            collect_null_usage(a, isnull, value);
+            collect_null_usage(b, isnull, value);
+        }
+        Expr::In(a, vals, _) => {
+            collect_null_usage(a, isnull, value);
+            for v in vals {
+                collect_null_usage(v, isnull, value);
+            }
+        }
+        Expr::Func { args, .. } => {
+            for a in args {
+                collect_null_usage(a, isnull, value);
+            }
+        }
+        Expr::FullText(i, _, _) => {
+            value.insert(*i);
+        }
+        Expr::Regex(i, pat) => {
+            value.insert(*i);
+            collect_null_usage(pat, isnull, value);
+        }
+    }
+}
+
+fn plan_null_usage(
+    plan: &LogicalPlan,
+    isnull: &mut std::collections::BTreeSet<usize>,
+    value: &mut std::collections::BTreeSet<usize>,
+    has_consumer: bool,
+) -> Option<()> {
+    match plan {
+        LogicalPlan::Limit { input, .. } | LogicalPlan::Offset { input, .. } => {
+            plan_null_usage(input, isnull, value, has_consumer)
+        }
+        LogicalPlan::Projection { input, exprs, .. } => {
+            if !matches!(input.as_ref(), LogicalPlan::Aggregate { .. }) {
+                for e in exprs {
+                    collect_null_usage(e, isnull, value);
+                }
+            }
+            plan_null_usage(input, isnull, value, true)
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_keys,
+            aggs,
+            ..
+        } => {
+            for key in group_keys {
+                collect_null_usage(key, isnull, value);
+            }
+            for (_, args, _, _) in aggs {
+                value.extend(args.iter().copied());
+            }
+            plan_null_usage(input, isnull, value, true)
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            if matches!(input.as_ref(), LogicalPlan::Aggregate { .. }) {
+                return None;
+            }
+            collect_null_usage(predicate, isnull, value);
+            plan_null_usage(input, isnull, value, has_consumer)
+        }
+        // Without a Projection or Aggregate above it the scan's rows are the
+        // result, so a column's value is observable even if the predicate only
+        // tests it for NULL; only `IS NULL` predicates below a Projection or
+        // Aggregate can be answered from the validity bitmap alone.
+        LogicalPlan::Scan { .. } => {
+            if has_consumer {
+                Some(())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) static NULL_PROBE_SCANS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Scan output positions whose only consumer is an `IS [NOT] NULL` test.
+fn null_only_scan_positions(plan: &LogicalPlan) -> std::collections::BTreeSet<usize> {
+    let mut isnull = std::collections::BTreeSet::new();
+    let mut value = std::collections::BTreeSet::new();
+    if plan_null_usage(plan, &mut isnull, &mut value, false).is_none() {
+        return Default::default();
+    }
+    isnull.difference(&value).copied().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn table_scan_spec(
     plan: &LogicalPlan,
     table: String,
     columns: Vec<String>,
+    schema: &[String],
     source_columns: Option<Vec<String>>,
     override_rows: Option<Vec<Vec<Value>>>,
     candidate: Option<planner::index_scan::IndexScanCandidate>,
@@ -425,6 +541,15 @@ fn table_scan_spec(
     // The index filter names `columns[i]` for the evaluator's
     // `column_id`, exactly the layout `index_positions` maps.
     let index_columns = Some(columns.clone());
+    let null_probe: Vec<usize> = null_only_scan_positions(plan)
+        .into_iter()
+        .filter_map(|pos| columns.get(pos))
+        .filter_map(|name| schema.iter().position(|c| c == name))
+        .collect();
+    #[cfg(test)]
+    if !null_probe.is_empty() {
+        NULL_PROBE_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::operator::scan::SourceSpec::Table(Box::new(crate::operator::scan::TableScan {
         table,
         columns,
@@ -436,6 +561,7 @@ fn table_scan_spec(
         fulltext_index_columns,
         fulltext_substring,
         prune,
+        null_probe,
     }))
 }
 
@@ -4751,17 +4877,21 @@ impl Engine {
             crate::operator::lower::SourceKind::Values { columns, rows } => {
                 crate::operator::scan::SourceSpec::Values { columns, rows }
             }
-            crate::operator::lower::SourceKind::Table { table, columns } => table_scan_spec(
-                &plan,
-                table,
-                columns,
-                source_columns,
-                override_rows,
-                candidate,
-                index_positions,
-                fulltext_index_columns,
-                fulltext_substring,
-            ),
+            crate::operator::lower::SourceKind::Table { table, columns } => {
+                let schema = self.table_schema(&table).unwrap_or_default();
+                table_scan_spec(
+                    &plan,
+                    table,
+                    columns,
+                    &schema,
+                    source_columns,
+                    override_rows,
+                    candidate,
+                    index_positions,
+                    fulltext_index_columns,
+                    fulltext_substring,
+                )
+            }
             crate::operator::lower::SourceKind::CrossProduct { columns, tables } => {
                 self.cross_product_spec(columns, tables, ctes, &mut override_rows, &source_columns)
                     .await?
