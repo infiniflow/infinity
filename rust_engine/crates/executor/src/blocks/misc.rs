@@ -453,6 +453,7 @@ impl<'a> BlockCursor<'a> {
                 version,
                 columns,
                 wanted: wanted_cols,
+                null_probe: &[],
             },
             None,
             wanted,

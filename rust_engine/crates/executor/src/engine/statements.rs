@@ -324,6 +324,21 @@ fn projection_only_eligible(
         && not_distinct
 }
 
+fn mask_null_probe_rows(rows: &mut [(usize, Vec<Value>)], null_probe: &[usize]) {
+    if null_probe.is_empty() {
+        return;
+    }
+    for (_, row) in rows {
+        for &col in null_probe {
+            if let Some(cell) = row.get_mut(col) {
+                if !matches!(cell, Value::Null) {
+                    *cell = Value::Bool(true);
+                }
+            }
+        }
+    }
+}
+
 fn timestamp_row(
     mut row: Vec<Value>,
     seq: usize,
@@ -8060,10 +8075,26 @@ impl Engine {
         prune: &[crate::fast_rough_filter::PruneCond],
         wanted: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>> {
-        if prune.is_empty() && wanted.is_none() {
+        self.fetch_rows_pruned_wanted_null_probe(table, prune, wanted, &[])
+            .await
+    }
+
+    /// [`Self::fetch_rows_pruned_wanted`] with null-probe columns: those
+    /// columns decode only to their SQL NULL/non-NULL state.
+    pub(crate) async fn fetch_rows_pruned_wanted_null_probe(
+        &self,
+        table: &str,
+        prune: &[crate::fast_rough_filter::PruneCond],
+        wanted: Option<&[usize]>,
+        null_probe: &[usize],
+    ) -> Result<Vec<Vec<Value>>> {
+        if prune.is_empty() && wanted.is_none() && null_probe.is_empty() {
             return self.fetch_rows(table).await;
         }
-        if let Some(rows) = self.try_rows_pruned_wanted(table, prune, wanted).await? {
+        if let Some(rows) = self
+            .try_rows_pruned_wanted(table, prune, wanted, null_probe)
+            .await?
+        {
             return Ok(rows.into_iter().map(|(_, r)| r).collect());
         }
         self.fetch_rows(table).await
@@ -8081,7 +8112,10 @@ impl Engine {
         if prune.is_empty() && wanted.is_none() {
             return self.fetch_rows_with_ids(table).await;
         }
-        if let Some(rows) = self.try_rows_pruned_wanted(table, prune, wanted).await? {
+        if let Some(rows) = self
+            .try_rows_pruned_wanted(table, prune, wanted, &[])
+            .await?
+        {
             return Ok(rows);
         }
         self.row_set_from(table).await
@@ -8379,7 +8413,7 @@ impl Engine {
     /// Returns `None` when the table has no block mirror or the mirror does not
     /// match its recorded row ids, so the caller falls back to the KV row store.
     pub(crate) async fn try_rows(&self, table: &str) -> Result<Option<TableRows>> {
-        self.try_rows_pruned_wanted(table, &[], None).await
+        self.try_rows_pruned_wanted(table, &[], None, &[]).await
     }
 
     /// [`Self::try_rows`] with block pruning: a block whose prefilter rules
@@ -8389,6 +8423,7 @@ impl Engine {
         table: &str,
         prune: &[crate::fast_rough_filter::PruneCond],
         wanted_cols: Option<&[usize]>,
+        null_probe: &[usize],
     ) -> Result<Option<TableRows>> {
         let table_name = self.scan_table_name(table);
         let table = table_name.as_str();
@@ -8408,11 +8443,12 @@ impl Engine {
         let wanted_owned = pruned_wanted_columns(wanted_cols, schema.len());
         let wanted = wanted_owned.as_slice();
         // All rows still buffered: read them as the `Value`s they already are.
-        if let Some(rows) = self.try_buffered_pruned_rows(table, wanted_cols)? {
+        if let Some(mut rows) = self.try_buffered_pruned_rows(table, wanted_cols)? {
+            mask_null_probe_rows(&mut rows, null_probe);
             return Ok(Some(rows));
         }
         let Some(rows) = self
-            .read_pruned_block_rows(table, wanted, prune, snapshot.as_deref())
+            .read_pruned_block_rows(table, wanted, prune, snapshot.as_deref(), null_probe)
             .await?
         else {
             return Ok(None);
@@ -8426,6 +8462,7 @@ impl Engine {
             .collect();
         // A mirror that is untouched since it was written is the whole table.
         if prune.is_empty() && !self.mirror_dirty(table) {
+            mask_null_probe_rows(&mut out, null_probe);
             return Ok(Some(out));
         }
         // The tail above the last checkpoint is the append buffer's: rows it
@@ -8437,6 +8474,7 @@ impl Engine {
                 .filter(|(seq, _)| !hidden.contains(*seq as u64) && !have.contains(seq)),
         );
         out.sort_by_key(|(seq, _)| *seq);
+        mask_null_probe_rows(&mut out, null_probe);
         Ok(Some(out))
     }
 
@@ -8465,8 +8503,12 @@ impl Engine {
         wanted: &[usize],
         prune: &[crate::fast_rough_filter::PruneCond],
         snapshot: Option<&Vec<usize>>,
+        null_probe: &[usize],
     ) -> Result<Option<Vec<(usize, Vec<Value>)>>> {
-        let rows = match self.read_blocks_pruned_values(table, wanted, prune).await {
+        let rows = match self
+            .read_blocks_pruned_values_null_probe(table, wanted, prune, null_probe)
+            .await
+        {
             Ok((_, rows)) => rows,
             Err(error @ Error::ResourceLimit(_)) => return Err(error),
             Err(_) => return Ok(None),
@@ -12269,7 +12311,7 @@ impl Engine {
         // Every other slot comes back as `Value::Null`; the compiled predicate
         // reads only `col`, so wide columns are never decoded.
         let Some(projected) = self
-            .try_rows_pruned_wanted(table, &[], Some(&[idx]))
+            .try_rows_pruned_wanted(table, &[], Some(&[idx]), &[])
             .await?
         else {
             return Ok(None);

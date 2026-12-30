@@ -8577,6 +8577,53 @@ mod tests {
         );
     }
 
+    /// `IS [NOT] NULL` on a wide outline column is answered from the validity
+    /// bitmap: the scan must not render MULTIVECTOR tensors to text just to
+    /// count or filter them, and NULL / non-NULL rows must stay correct.
+    #[tokio::test]
+    async fn null_check_on_a_multivector_column_uses_the_null_probe_scan() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mvnull (id INT, m MULTIVECTOR(FLOAT, 2));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mvnull VALUES \
+             (1, [[1.0, 0.0]]), \
+             (2, NULL), \
+             (3, [[0.0, 1.0]]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+
+        let before =
+            crate::engine::query::NULL_PROBE_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            rows(&e, "SELECT count(*) FROM mvnull WHERE m IS NOT NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT count(*) FROM mvnull WHERE m IS NULL;").await,
+            vec![vec!["1".to_string()]]
+        );
+        let mut ids = rows(&e, "SELECT id FROM mvnull WHERE m IS NOT NULL;")
+            .await
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, vec!["1".to_string(), "3".to_string()]);
+        let after =
+            crate::engine::query::NULL_PROBE_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after > before,
+            "the IS NULL scans must enable the null-probe decode path"
+        );
+    }
+
     /// A range predicate is answered from the secondary index instead of a
     /// full scan: every interval the planner merged must produce the same rows
     /// as the residual filter, both from the memory tail and from the sealed

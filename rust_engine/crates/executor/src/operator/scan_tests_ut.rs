@@ -67,6 +67,7 @@ async fn a_table_scan_reads_the_table_and_aligns_the_pruned_layout() {
         fulltext_index_columns: Vec::new(),
         fulltext_substring: false,
         prune: Vec::new(),
+        null_probe: Vec::new(),
     };
     let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
     assert_eq!(
@@ -91,6 +92,7 @@ async fn an_unmatchable_scan_yields_no_row() {
         fulltext_index_columns: Vec::new(),
         fulltext_substring: false,
         prune: Vec::new(),
+        null_probe: Vec::new(),
     };
     let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
     source.set_unmatchable(true);
@@ -113,6 +115,7 @@ async fn an_override_supplies_the_rows_instead_of_the_table() {
         fulltext_index_columns: Vec::new(),
         fulltext_substring: false,
         prune: Vec::new(),
+        null_probe: Vec::new(),
     };
     let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);
     assert_eq!(
@@ -144,6 +147,7 @@ async fn table_scan_wanted_schema_columns_excludes_unneeded_columns() {
         fulltext_index_columns: Vec::new(),
         fulltext_substring: false,
         prune: Vec::new(),
+        null_probe: Vec::new(),
     };
     assert_eq!(scan.wanted_schema_columns(&engine), Some(vec![1]));
     let mut source = PhysicalSource::new(&engine, SourceSpec::Table(Box::new(scan)), 8192);

@@ -60,6 +60,10 @@ pub struct TableScan {
     /// The predicate's comparisons, for the block prefilter: a block whose
     /// `blk|…|fast_rough_filter` record refutes one of them is not read.
     pub prune: Vec<crate::fast_rough_filter::PruneCond>,
+    /// Schema columns used only by `IS [NOT] NULL` predicates: decode them
+    /// from the validity bitmap instead of rendering outline data such as
+    /// MULTIVECTOR/SPARSE tensors to text.
+    pub null_probe: Vec<usize>,
 }
 
 impl TableScan {
@@ -253,7 +257,12 @@ impl TableScan {
             }
             None => (
                 engine
-                    .fetch_rows_pruned_wanted(&self.table, &self.prune, wanted)
+                    .fetch_rows_pruned_wanted_null_probe(
+                        &self.table,
+                        &self.prune,
+                        wanted,
+                        &self.null_probe,
+                    )
                     .await?,
                 None,
             ),
