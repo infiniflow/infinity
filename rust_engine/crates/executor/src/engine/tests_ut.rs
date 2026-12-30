@@ -1336,6 +1336,39 @@ mod tests {
         }
     }
 
+    /// Small writes can drop the block map faster than a reader reads it from
+    /// disk. The reader must still end, with a map that is stored.
+    #[tokio::test]
+    async fn a_block_map_dropped_on_every_read_is_still_opened() {
+        const TABLE: &str = "default_db.busy_map";
+        fn drop_map_on_every_read(engine: std::sync::Arc<Engine>, left: usize) {
+            crate::engine::statements::set_block_index_hook(Box::new(move || {
+                assert!(left > 0, "the reader never ends");
+                engine.invalidate_block_mirror(TABLE);
+                drop_map_on_every_read(engine, left - 1);
+            }));
+        }
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE busy_map (id INT);",
+            "INSERT INTO busy_map VALUES (1);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        engine.flush().await.unwrap();
+        engine.invalidate_block_mirror(TABLE);
+        drop_map_on_every_read(engine.clone(), 20);
+        let read = engine.block_index_for(TABLE).unwrap();
+        assert_eq!(read.lock().unwrap().row_count(), 1);
+        let stored = engine.block_index_for(TABLE).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&read, &stored));
+    }
+
     /// A checkpoint moves buffered rows to blocks. A reader that read the block
     /// map before must not store it afterwards, or no query finds these rows.
     #[tokio::test]

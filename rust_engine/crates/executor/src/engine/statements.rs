@@ -3388,6 +3388,10 @@ pub(crate) fn run_compaction_window_hook(table: &str, at: &str) {
     }
 }
 
+/// Reads of a block map without the lock before [`Engine::block_index_for`]
+/// reads it under the lock.
+const UNLOCKED_BLOCK_MAP_READS: usize = 3;
+
 #[cfg(test)]
 type BlockIndexHook = Box<dyn FnOnce()>;
 
@@ -5625,16 +5629,19 @@ impl Engine {
                 return Some(index);
             }
         }
-        loop {
+        let open = || {
+            storage::block_index::BlockIndex::open(self.blocks_root(), db_id, table_id)
+                .ok()
+                .map(|index| Arc::new(Mutex::new(index)))
+        };
+        for _ in 0..UNLOCKED_BLOCK_MAP_READS {
             let version = {
                 let mut tables = self.tables.lock().unwrap();
                 tables.entry(key.clone()).or_default().block_index_version
             };
-            let index =
-                storage::block_index::BlockIndex::open(self.blocks_root(), db_id, table_id).ok()?;
+            let index = open()?;
             #[cfg(test)]
             crate::engine::statements::run_block_index_hook();
-            let shared = Arc::new(Mutex::new(index));
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key.clone()).or_default();
             // A writer dropped the map while this one was read from disk: it may
@@ -5642,10 +5649,22 @@ impl Engine {
             // would hide them from every reader, and a compaction would retire
             // their segment without moving them.
             if entry.block_index_version == version {
-                entry.block_index = Some(shared.clone());
-                return Some(shared);
+                entry.block_index = Some(index.clone());
+                return Some(index);
             }
         }
+        // Small writes can drop the map faster than a large one is read. No
+        // writer can under the lock, and reading the map takes no lock.
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(key).or_default();
+        // Another reader may have been here first.
+        let stored = entry.block_index.clone();
+        if let Some(index) = stored.filter(|index| index.lock().unwrap().table_id() == table_id) {
+            return Some(index);
+        }
+        let index = open()?;
+        entry.block_index = Some(index.clone());
+        Some(index)
     }
 
     /// The append/delete/import journals, rebuilt from the block files on the
