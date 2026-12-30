@@ -153,13 +153,24 @@ impl<'a> Builder<'a> {
             if Some(node) == skip {
                 continue;
             }
-            self.build(node, &mut scratch, &mut select, &mut reverse_links);
-            // An upper-layer backlink lets another bucket descend through this
-            // node. Publishing it earlier could leave that bucket searching an
-            // empty base layer and its only backlink overwritten by our build.
-            for (layer, neighbor) in reverse_links.drain(..) {
-                self.connect_neighbors(neighbor, node, layer, &mut select);
-            }
+            self.insert(node, &mut scratch, &mut select, &mut reverse_links);
+        }
+    }
+
+    /// Builds one vertex, then publishes it to its neighbours.
+    pub(crate) fn insert(
+        &self,
+        node: usize,
+        scratch: &mut SearchScratch,
+        select: &mut SelectScratch,
+        reverse_links: &mut Vec<(usize, usize)>,
+    ) {
+        self.build(node, scratch, select, reverse_links);
+        // An upper-layer backlink lets another bucket descend through this
+        // node. Publishing it earlier could leave that bucket searching an
+        // empty base layer and its only backlink overwritten by our build.
+        for (layer, neighbor) in reverse_links.drain(..) {
+            self.connect_neighbors(neighbor, node, layer, select);
         }
     }
 
