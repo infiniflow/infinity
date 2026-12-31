@@ -114,9 +114,7 @@
     `secondary_index/secondary_segment_pgm.rs`）：封存索引段与封存块文件都走它。`memmap2` 的 API
     是 `unsafe`，因为映射可能比 `File` 活得久。改成 `std::fs::read` 虽能消掉它，但会把整段读进堆
     （RSS）、失去惰性分页与 page cache 回收——首轮实测这类改动会明显拖慢大表扫描，**不再考虑**。
-  - **`mi_collect` / `malloc_trim` / `posix_fadvise`**（`lib.rs` 的 `trim_allocator`、`drop_file_cache`）：
-    只能 FFI。进程的实际分配器是 `common` 的 `mimalloc`，所以生效的是 `mi_collect`；`malloc_trim`
-    只在 glibc 下编译。它们服务于内存观测与长导入的 page cache 边界（Gate C），无指针、无生命周期。
+  - `alloc-jemalloc` 通过 `mallctl` 调用 `arena.4096.purge`，由 `storage` 导出 `trim_allocator`。`drop_file_cache` 通过 `posix_fadvise` 控制长导入的 page cache 占用（Gate C）。
 - **`server`：`#![deny(unsafe_code)]`**，唯一的 `allow` 在一个只含
   `include!(".../volo_gen.rs")` 的 `mod generated` 上——`volo` 生成的 codec 里有 `unsafe`，
   手写模块一个都没有（`ring_buffer` 的共享靠 `Arc<Mutex<..>>`，不碰裸指针）。
@@ -139,7 +137,7 @@ SIMD 侧同样核对过：向量化走 `std::simd`（`storage/src/simd.rs`、`co
   裸机使用默认预算作为 RSS 上限。受 cgroup 限制时，默认 governor 按 cgroup 的用量和上限判断水位。
 - **水位**：低 70% / 高 85% / 临界 95%；cgroup 设了 `memory.high` 且落在 (低, 临界) 内时用内核那个。
 - **回收**（`memory_tick`，1 s tick，**不**前置于 `needs_cleanup`，否则只读实例永远不回收）：
-  分配器（`mi_collect`）→ 块映射本身（先丢符号令其 idle，再 `munmap`，唯一能归还地址空间的杠杆）
+  分配器（`trim_allocator`）→ 块映射本身（先丢符号令其 idle，再 `munmap`，唯一能归还地址空间的杠杆）
   → 临界时再加纯缓存（result / plan）。**没有 `madvise(DONTNEED)` 这一档**：引擎的映射全是
   只读文件的 `MAP_SHARED`，其页就是页缓存，撤 PTE 不释放任何一页（配置了上限时只会把 `RssFile`
   记成"已释放"，cgroup 下连 `memory.current` 都不动）。每步之后重新测量进程水位，

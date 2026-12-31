@@ -83,7 +83,7 @@ fn monotonic_deadline(wait: std::time::Duration) -> u64 {
 
 /// Hands the allocator's free arenas back to the OS.
 ///
-/// `trim_allocator` is a synchronous walk of every arena (`mi_collect`), so it
+/// `trim_allocator` is a synchronous walk of every arena, so it
 /// goes to the blocking pool rather than occupying a runtime worker. Callers run
 /// it **once** after their dumps finish, not per table: the walk is
 /// process-wide, so a concurrent call per dump would serialise on its lock.
@@ -455,14 +455,7 @@ impl Engine {
     /// cannot say which table paid.
     fn log_reclaim_plan(&self, stats: &[TableStat]) {
         let before = crate::engine::state::process_rss_split();
-        // What the allocator thinks it holds, beside the process's own figure.
-        // `resident - allocated` is memory the engine freed and the allocator
-        // kept: neither in our ledgers nor in the mappings, so it is the one
-        // part of RSS a reclaim decision could not previously see.
-        //
-        // All zero under mimalloc, which cannot report it (see
-        // `alloc-mimalloc`); a profiling build links `alloc-jemalloc` and gets
-        // real numbers here.
+        // Resident bytes include allocator metadata and unused pages.
         let alloc = storage::allocator_stats();
         // **The ledger has one name.** It used to be `unsealed` on a table,
         // `total_bytes` as the round's sum and `ledger` in the breakdown - three
@@ -752,12 +745,7 @@ impl Engine {
         let marks_after = self.nonzero_marks_of(key);
         let marks_drained = marks_after < marks_before;
 
-        // **No allocator trim here.** It is a synchronous walk of every arena,
-        // and it belongs to the caller's serial tail rather than to each
-        // concurrent dump: run from here it would enter `mi_collect`'s global
-        // lock once per table and serialise the fan-out (`memory.rs` and
-        // `checkpoint` each call `trim_allocator_async` once, after their dumps).
-
+        // The caller purges all arenas once after concurrent dumps finish.
         let after = self.unsealed_live_of(key);
         let bytes_released = after < before;
         // Progress is **only** one of two observable changes: the byte ledger

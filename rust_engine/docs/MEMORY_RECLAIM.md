@@ -39,7 +39,7 @@ memory_tick()                                 // trigger_loop 的 memory 链，�
 
 - **1 在 2 之前**：unmap 是唯一能立刻归还地址空间的动作，且不依赖 dump。注意它必须先丢 symbol——symbol 握着 `Arc<MappedFile>`，有 symbol 的映射句柄数永远不为 0，只 unmap 什么也释放不了。
 - **2 的停点用 `memory_low()`**（`LOW_PERCENT` = 70%）：排到 high 就停会在下一个 tick 立刻重跑，把工作集反复踢掉。
-- **3 在最后**：`dump_table` 会分配（编码块、构造封存输出），先 trim 等于把 arena 交回去后又立刻要回来。`mi_collect` 是同步的全 arena 扫描，所以走 blocking pool，并且整轮只调一次（每张表调一次会在它的全局锁上串行化整个 fan-out）。
+- **3 在最后**：`dump_table` 会分配（编码块、构造封存输出），先 trim 等于把 arena 交回去后又立刻要回来。`arena.4096.purge` 是同步的全 arena 扫描，所以走 blocking pool，并且整轮只调一次。
 
 `unsealed_reclaim_requested` 是**外部显式请求**（运维、测试）的入口，与压力判定是 OR 关系。**写路径不会置这个标志**：写入只更新账本，让下一个 tick 的测量结果变差，而那个结果是唯一的判据。
 

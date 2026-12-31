@@ -633,7 +633,7 @@ impl super::Engine {
     ///    mapping lever can touch. Tables are dumped largest-first until what is
     ///    left fits under the low watermark; the dumps themselves run in
     ///    parallel ([`Self::reclaim_unsealed_memory`]).
-    /// 3. **The allocator** - `mi_collect`, once, after the work above has
+    /// 3. **The allocator** - `trim_allocator`, once, after the work above has
     ///    finished. It is a synchronous walk of every arena, so it goes to the
     ///    blocking pool. It runs **last on purpose**: a dump allocates (it
     ///    encodes blocks and builds seals), so trimming before the dumps would
@@ -671,15 +671,8 @@ impl super::Engine {
         self.release_idle_mappings(usize::MAX);
         // 2. The ledger, largest tables first, down to the low watermark.
         self.reclaim_unsealed_memory().await;
-        // 3. The allocator, on **every** pressure pass - not only when a dump
-        //    ran. A read-only engine has nothing unsealed to dump, yet the
-        //    result and plan caches this pass clears leave their arenas behind,
-        //    and mimalloc's purge timer does not return them
-        //    (`storage::trim_allocator`). Without this the process can sit
-        //    above the critical watermark for ever and refuse reads.
-        //
-        //    Still **last**: a dump allocates, so trimming before it would hand
-        //    back arenas the dump immediately refills.
+        // 3. Purge after dumps have released their buffers. Even a read-only
+        // engine can have dirty pages from the caches cleared above.
         crate::engine::reclaim::trim_allocator_async().await;
         before.saturating_sub(self.memory_usage())
     }
@@ -894,16 +887,7 @@ impl super::Engine {
         // the live reading catches rows that arrived without one (a bulk import
         // whose statements each landed under the watermark).
         if !self.reclaim_due() {
-            // Nothing is over a watermark, so there is no pass to run - but the
-            // allocator may still hold free arenas from work that has since been
-            // dropped (a statement's result set, a cache this process cleared on
-            // its own). `mi_collect` is the only lever that returns them, and
-            // gating it on "a pass ran" left a comfortable process holding them
-            // for as long as it stayed comfortable.
-            //
-            // A forced `mi_collect` skips mimalloc's `purge_delay` (1000 ms on
-            // v3), so this is an immediate walk, not a request to a timer. It is
-            // on the blocking pool, so the worker that called the tick is free.
+            // Purge pages freed between passes without waiting for jemalloc decay.
             crate::engine::reclaim::trim_allocator_async().await;
             return 0;
         }

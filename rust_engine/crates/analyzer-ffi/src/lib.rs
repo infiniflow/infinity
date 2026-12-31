@@ -49,21 +49,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 
+use alloc_jemalloc as _;
 use analyzer::{Analyzer, AnalyzerPool, RAGAnalyzer};
 
-/// The tokenizer runs inside a host process (RAGFlow's Go analyzer pool) that
-/// tokenizes on many goroutines at once, and glibc's malloc serialises those
-/// allocations on its arena locks. The engine binary uses mimalloc for the same
-/// reason, so the ABI keeps the same allocator on the client and on the server.
-///
-/// Only Rust's own allocations move: every pointer handed across this ABI is
-/// still `libc::malloc`'d and released by the caller with `free()`, so the
-/// ownership rules - and a caller swapping this library for the C++ one - are
-/// unchanged.
-///
-/// The allocator itself is declared once in `common` (which this crate depends
-/// on through `analyzer`), so the `cdylib`/`staticlib` gets the same mimalloc as
-/// every other target without a second `#[global_allocator]`.
+// Rust allocations use jemalloc via common. Buffers returned across the ABI
+// use libc::malloc so the caller can release them with free().
+
 /// Bumped whenever a struct layout or an ownership rule changes.
 pub const ABI_VERSION: u32 = 1;
 

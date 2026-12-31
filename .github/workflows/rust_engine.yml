@@ -249,13 +249,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: lefthook run rust-checks --no-auto-install
 
-      - name: clippy (alloc-jemalloc)
-        # `alloc-jemalloc` is excluded from the workspace-wide clippy hook and
-        # the workspace test commands: it only backs the cli's optional
-        # `jemalloc-prof` feature and otherwise costs a 127 s jemalloc C build.
-        # Lint it on its own so the profiling allocator still compiles and
-        # keeps passing the workspace lint policy.
-        run: cargo clippy -p alloc-jemalloc --all-targets -- -D warnings
+      - name: clippy (jemalloc profiling)
+        run: cargo clippy -p alloc-jemalloc --features profiling --all-targets -- -D warnings
 
       - name: deny
         # Informational: the action runs in its own container, where the pinned
@@ -546,18 +541,16 @@ jobs:
         # and the stack is what separates "the code is wrong" from "the test
         # raced another one".
         #
-        # `--exclude alloc-jemalloc`: it only backs the cli's optional
-        # `jemalloc-prof` feature and otherwise makes every workspace-wide build
-        # compile jemalloc from source (127 s). `--lib --bins --tests` skips the
+        # `--lib --bins --tests` skips the
         # examples, which the macos `--all-targets` build and the clippy
         # `--all-targets` hook already compile-check. Those flags also drop the
         # doc-tests (`common::log`'s example), and cargo refuses to mix `--doc`
         # with them, so the next step runs them separately.
         env:
           RUST_BACKTRACE: "1"
-        run: cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests
+        run: cargo test --workspace --lib --bins --tests
       - name: doctest
-        run: cargo test --workspace --exclude alloc-jemalloc --doc
+        run: cargo test --workspace --doc
       - name: smoke
         run: cargo run -q -p cli -- smoke /tmp/infinity-smoke
 
@@ -635,12 +628,12 @@ jobs:
       - name: Build the workspace (all targets)
         # The compile gate for the excluded crates' tests as well: every target
         # of every crate has to build on macOS.
-        run: cargo build --workspace --all-targets --exclude alloc-jemalloc
+        run: cargo build --workspace --all-targets
       - name: test
         env:
           RUST_BACKTRACE: "1"
           INFINITY_RESOURCE_PATH: ${{ github.workspace }}/resource
-        run: cargo test --workspace --exclude analyzer --exclude executor --exclude alloc-jemalloc
+        run: cargo test --workspace --exclude analyzer --exclude executor
       - name: smoke
         run: cargo run -q -p cli -- smoke "${RUNNER_TEMP}/infinity-smoke"
 
@@ -1352,7 +1345,7 @@ jobs:
         working-directory: rust_engine
         env:
           UV_PYTHON: "3.13"
-        run: cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests --no-fail-fast -- --ignored
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast -- --ignored
       - name: Slow reference cases (the gated half of --ignored)
         # The `slow:` set alone, and this one gates. Everything else is skipped
         # by name - `--skip` matches the test name, not the `#[ignore]` reason,
@@ -1393,7 +1386,7 @@ jobs:
           )
           args=()
           for name in "${skip[@]}"; do args+=("--skip" "$name"); done
-          cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests --no-fail-fast -- --ignored "${args[@]}"
+          cargo test --workspace --lib --bins --tests --no-fail-fast -- --ignored "${args[@]}"
       - name: Build the server
         run: (cd rust_engine && cargo build --release -p cli)
       - uses: actions/setup-go@v5

@@ -113,7 +113,7 @@ async fn a_statement_over_the_high_watermark_admits_and_requests_a_pass() {
 /// A comfortable tick does nothing at all: no pass, no cache clear.
 ///
 /// The round's cost is what made the previous shape expensive - a read-only
-/// engine cleared its result cache every second and `mi_collect`'d for
+/// engine cleared its result cache every second and purged arenas for
 /// nothing. The decision (`reclaim_due`) is the gate.
 #[tokio::test]
 async fn a_comfortable_tick_returns_without_a_pass() {
@@ -214,12 +214,7 @@ async fn a_search_is_refused_at_the_critical_watermark_but_a_select_is_not() {
 
 /// A pressure pass runs the allocator trim even when it dumps nothing.
 ///
-/// A read-only engine holds no unsealed rows, so the dump step is a no-op -
-/// but the result and plan caches it cleared leave their arenas behind, and
-/// mimalloc's purge timer does not return them. Gating the trim on "at least
-/// one table dumped" therefore left such a process above the critical
-/// watermark indefinitely, refusing reads. This pins that the trim is not
-/// gated.
+/// A read-only engine can still free pages by clearing its caches.
 #[tokio::test]
 async fn a_pressure_pass_trims_even_with_nothing_to_dump() {
     let dir = tempfile::tempdir().unwrap();
@@ -235,7 +230,7 @@ async fn a_pressure_pass_trims_even_with_nothing_to_dump() {
     );
     // Over the middle watermark, so the pass runs at all.
     e.set_memory_limit(1);
-    // No assertion on the figure: `mi_collect` walks the arenas and the
+    // No assertion on the figure: `trim_allocator` walks the arenas and the
     // resident size afterwards depends on what the allocator had. What
     // matters is that the pass ran to completion with nothing to dump.
     let _ = e.reclaim_memory().await;

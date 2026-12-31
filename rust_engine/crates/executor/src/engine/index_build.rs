@@ -8591,11 +8591,7 @@ impl Engine {
                 }
             }
         }
-        // A dump builds the new chunk's graph and buffers while the old graph is
-        // still mapped; on the insert path that transient is what made RSS jump
-        // by ~1 GB on the batch that crossed `mem_index_capacity`, and it never
-        // came back (mimalloc keeps freed pages, and its purge timer only runs
-        // for segments). Purge it here, on the thread that allocated it.
+        // Purge temporary graph and buffer allocations after the dump.
         if dumped {
             storage::trim_allocator();
         }

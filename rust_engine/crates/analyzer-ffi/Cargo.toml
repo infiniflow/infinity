@@ -10,12 +10,9 @@ name = "rag_analyzer"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+alloc-jemalloc = { workspace = true, features = ["dlopen"] }
 analyzer.workspace = true
 libc = "0.2"
-# The host process tokenizes on many goroutines at once, and the reference's
-# C++ analyzer links jemalloc for the same reason. The allocator itself is
-# declared in `common`, which this crate reaches through `analyzer`, so the
-# `cdylib`/`staticlib` gets mimalloc without a second declaration here.
 
 [lints]
 workspace = true

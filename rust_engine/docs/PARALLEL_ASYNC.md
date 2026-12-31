@@ -338,19 +338,9 @@ P3/P4 的并行单位是**表**（checkpoint 扫表、启动重建索引、批�
 
 `#[global_allocator]` 每个程序只能声明一次，但**每个可执行目标**（`infinity`、`src/bin/` 下的 11 个 helper、6 个 example、13 个 crate 的单元测试二进制）都需要它。逐个文件写一遍既重复又容易漏——实测就漏了：example 与单元测试原先都用 glibc，perf 里 37% 的时间落在 `_int_free_chunk` / `__libc_malloc2` / `cfree`，据此得出的“分配器是 checkpoint 瓶颈”是错的。
 
-**做法**：声明放进 `common`（全仓唯一的叶子 crate，所有 crate 都直接或间接依赖它）：
+`alloc-jemalloc` 统一声明 `#[global_allocator]`。引擎、示例和测试通过 `common` 链接 jemalloc，独立的 `gen-corpus` 直接链接它。两个 FFI 库启用 `dlopen` 特性，允许宿主在运行时加载库。分词器通过 ABI 返回的缓冲区仍由 `libc::malloc` 分配，由调用方用 `free` 释放。
 
-```rust
-// crates/common/src/lib.rs
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-```
-
-- `infinity`、`src/bin/` 的 helper、`catalog`/`index`/`executor` 的 example、各 crate 的 lib test 二进制因此全部自动继承，`cli` 与 `analyzer-ffi` 里原先的重复声明已删除（否则报 `conflicts with global allocator in: common`）。
-- 唯一例外是 `cli/src/bin/gen_corpus.rs`：它只用 std，链接器不会把 `common` 拉进来，所以由它自己声明一次。
-- `analyzer-ffi` 的 `cdylib`/`staticlib` 通过 `analyzer -> common` 拿到同一个 mimalloc；跨 ABI 的指针仍是 `libc::malloc`/`free`，所有权规则不变。
-
-**效果（8 表 × 20 万行，8 workers）**：malloc/free 占比 **37% → 7.4%**（`mi_malloc_aligned` 3.98% + `mi_free` 3.41%），热点回到真正的工作（`write_blocks_mode` 6.9%、`pending_range` 的 `Value` 深拷贝 6.3%、`embedding_shape` 4.6%）。
+默认构建提供内存统计与全 arena 回收。`scripts/build-jemalloc-prof.sh --release` 额外启用堆采样支持和 Unix 下的 `SIGUSR2` 快照，采样参数见 `crates/alloc-jemalloc/src/lib.rs`。
 
 ### 6.8 全文索引的批量插入
 

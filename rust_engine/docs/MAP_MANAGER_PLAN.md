@@ -698,7 +698,7 @@ decoded blocks=0 B   decoded chunks=0 B    ivf segments=0 B
 
 ### 一个自己引入又修掉的缺陷
 
-第一版归属探针用 `mi_process_info` 只传了 5 个 `out` 参数，而它的签名是 **8 个**（`mimalloc.h` 里还有 `current_commit`/`peak_commit`/`page_faults`）。少传是 UB，服务端在打印 `heap breakdown` 之后、打印 allocator 行之前直接消失——这正是"静默退出"的另一副面孔。因为无法保证跨线程安全，最终删掉了这个探针，改用"每次 dump 前后各读一次 `RssSplit`"这条无 FFI 的路径。
+第一版归属探针用 `mi_process_info` 只传了 5 个 `out` 参数，而它的签名是 **8 个**（分配器头文件里还有 `current_commit`/`peak_commit`/`page_faults`）。少传是 UB，服务端在打印 `heap breakdown` 之后、打印 allocator 行之前直接消失——这正是"静默退出"的另一副面孔。因为无法保证跨线程安全，最终删掉了这个探针，改用"每次 dump 前后各读一次 `RssSplit`"这条无 FFI 的路径。
 
 ### 未做
 
@@ -803,7 +803,7 @@ index    压缩 / 优化 / 清理                (表级 gate)
 
 1. **`release_idle_mappings(usize::MAX)`** — 先丢 block symbol（symbol 握着 `Arc<MappedFile>`，有 symbol 的映射句柄数永不为 0，只 unmap 释放不了任何东西），再 unmap 全部空闲文件。
 2. **`reclaim_unsealed_memory()`** — 排到 low。排到 high 就停会在下一个 tick 立刻重跑，把工作集反复踢掉。
-3. **`trim_allocator_async()`** — 只在 dump 过东西时调一次。dump 会分配，先 trim 等于交回去又立刻要回来；`mi_collect` 是同步的全 arena 扫描，所以走 blocking pool。
+3. **`trim_allocator_async()`** — 每轮结束时调一次。dump 会分配，先 trim 等于交回去又立刻要回来；`arena.4096.purge` 是同步的全 arena 扫描，所以走 blocking pool。
 
 **checkpoint 与 dump 是两个独立事务**（块 vs chunk），所以是两个调用而不是一个开关。顺序不能倒：`flush_storage` 持 `flush_lock` 的写锁，`dump_index_transaction` 要读锁，写锁未释放时取读锁会死锁。`FLUSH DATA` 只调 `checkpoint()`，是否 dump 仍由 `[storage] flush_dumps_mem_index` 决定。
 

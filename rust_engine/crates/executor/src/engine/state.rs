@@ -9268,7 +9268,7 @@ pub struct EngineInner {
     /// How many allocation jobs the `TxnAllocator` thread has run. Lets a test
     /// assert the ids really came from it and not from the fallback.
     pub(crate) allocator_jobs: std::sync::atomic::AtomicUsize,
-    /// Write batches since the last `malloc_trim` (see `insert_literals`).
+    /// Write batches since the last `trim_allocator` (see `insert_literals`).
     pub(crate) batches_since_trim: std::sync::atomic::AtomicUsize,
     /// C++'s `SystemInfo::CPUUsage` sleeps 200 ms between two snapshots; an
     /// accessor must not block, so this engine keeps the previous sample and
