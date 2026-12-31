@@ -2736,6 +2736,123 @@ mod tests {
         );
     }
 
+    /// The first statements on a table read its journals from the blocks. One that
+    /// reads them before a write and stores them after it must not drop the write.
+    #[tokio::test]
+    async fn journals_loaded_late_keep_the_writes_made_meanwhile() {
+        const TABLE: &str = "default_db.late_journal";
+        let dir = tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE late_journal (id INT);")
+            .await
+            .unwrap();
+        let late = engine.journals_from_blocks(TABLE, Vec::new());
+        for sql in [
+            "INSERT INTO late_journal VALUES (1);",
+            "INSERT INTO late_journal VALUES (2);",
+            "DELETE FROM late_journal WHERE id = 1;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let kept = engine.keep_first_journals(TABLE, late);
+        assert_eq!((kept.appends, kept.deletes), (vec![1, 2], vec![0]));
+        let q = "SELECT id FROM late_journal ORDER BY id;";
+        assert_eq!(rows(&engine, q).await, [["2"]], "the delete is gone");
+        for id in 3..6 {
+            engine
+                .execute(&format!("INSERT INTO late_journal VALUES ({id});"))
+                .await
+                .unwrap();
+            engine.flush().await.unwrap();
+        }
+        engine.cleanup().await.unwrap();
+        engine.close().await.unwrap();
+        drop(engine);
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&engine, q).await, [["2"], ["3"], ["4"], ["5"]]);
+    }
+
+    /// A delete between loading the journal and storing the set of deleted rows
+    /// must be in the set. A compaction moves every row that is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_made_while_the_deleted_set_is_built_is_in_it() {
+        const TABLE: &str = "default_db.late_delete";
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE late_delete (id INT);",
+            "INSERT INTO late_delete VALUES (1), (2);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let (writer, runtime) = (engine.clone(), tokio::runtime::Handle::current());
+        crate::engine::statements::set_deleted_set_hook(Box::new(move || {
+            let delete = move || {
+                runtime
+                    .block_on(writer.execute("DELETE FROM late_delete WHERE id = 1;"))
+                    .unwrap();
+            };
+            std::thread::spawn(delete).join().unwrap();
+        }));
+        let deleted: Vec<u64> = engine.deleted_set(TABLE).iter().collect();
+        engine.compact_all_segments(TABLE).await.unwrap();
+        let left = rows(&engine, "SELECT id FROM late_delete;").await;
+        assert_eq!((deleted, left), (vec![0], vec![vec!["2".to_string()]]));
+    }
+
+    /// A rename at the same point takes the journal away. The statement keeps
+    /// the deletes it read, and no empty set stays behind under the old name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_while_the_deleted_set_is_built_loses_no_deletes() {
+        const TABLE: &str = "default_db.set_before";
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE set_before (id INT);",
+            "INSERT INTO set_before VALUES (1), (2);",
+            "DELETE FROM set_before WHERE id = 1;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let forget_set = |name: &str| {
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(name)
+                .unwrap()
+                .deleted_set = None;
+        };
+        forget_set(TABLE);
+        let (writer, runtime) = (engine.clone(), tokio::runtime::Handle::current());
+        crate::engine::statements::set_deleted_set_hook(Box::new(move || {
+            let rename = move || {
+                runtime
+                    .block_on(writer.execute("ALTER TABLE set_before RENAME TO set_after;"))
+                    .unwrap();
+            };
+            std::thread::spawn(rename).join().unwrap();
+        }));
+        let deleted: Vec<u64> = engine.deleted_set(TABLE).iter().collect();
+        assert_eq!(deleted, [0]);
+        assert!(!engine.tables.lock().unwrap().contains_key(TABLE));
+        let left = rows(&engine, "SELECT id FROM set_after;").await;
+        assert_eq!(left, [["2"]]);
+    }
+
     /// The reference has no `CREATE TABLE … AS SELECT`: without a column
     /// definition the statement reaches its binder and fails with
     /// `Status::NoColumnDefined` (3048), not with a table created from the

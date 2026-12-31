@@ -3402,6 +3402,29 @@ pub(crate) enum TextPublish {
     Superseded,
 }
 
+#[cfg(test)]
+type DeletedSetHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread, after the delete journal was loaded and before
+    /// the set of deleted rows is built from it.
+    static DELETED_SET_HOOK: std::cell::RefCell<Option<DeletedSetHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_deleted_set_hook(hook: DeletedSetHook) {
+    DELETED_SET_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+fn run_deleted_set_hook() {
+    if let Some(hook) = DELETED_SET_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// A `SELECT`'s result, as a boxed `Send` future that borrows the engine.
 ///
 /// Named because the chain is recursive (`WITH` nests) and therefore boxed, and
@@ -5625,50 +5648,36 @@ impl Engine {
         let tkey = self.table_key(table);
         let cached = {
             let tables = self.tables.lock().unwrap();
-            tables.get(&tkey).and_then(|entry| {
-                Some((
-                    entry.append_totals.clone()?,
-                    entry.append_ts.clone()?,
-                    entry.append_copy.clone()?,
-                    entry.deleted_ids.clone()?,
-                    entry.delete_ts.clone()?,
-                ))
-            })
+            tables.get(&tkey).and_then(TableEntry::journals)
         };
-        if let Some((appends, append_ts, append_copy, deletes, delete_ts)) = cached {
-            return Journals {
-                appends,
-                append_ts,
-                append_copy,
-                deletes,
-                delete_ts,
-            };
+        if let Some(journals) = cached {
+            return journals;
         }
-        self.load_journals(table, Vec::new())
+        let loaded = self.journals_from_blocks(&tkey, Vec::new());
+        self.keep_first_journals(&tkey, loaded)
     }
 
-    pub(crate) fn load_journals(&self, table: &str, replayed: Vec<(usize, u64, u64)>) -> Journals {
-        let tkey = self.table_key(table);
-        let (appends, append_ts, append_copy, deletes, delete_ts, imports) =
-            self.journals_from_blocks(&tkey, replayed);
+    /// Stores journals a statement read from the blocks, unless another one was
+    /// faster. The writes since then are only in the stored journals, and a
+    /// checkpoint that does not know them leaves their rows out of the blocks.
+    pub(crate) fn keep_first_journals(&self, tkey: &str, loaded: LoadedJournals) -> Journals {
         let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(tkey).or_default();
-        entry.append_totals = Some(appends);
-        entry.append_ts = Some(append_ts);
-        entry.append_copy = Some(append_copy);
-        entry.deleted_ids = Some(deletes);
-        // The journal was just rebuilt: a set built from the old one no longer
-        // describes it.
-        entry.deleted_set = None;
-        entry.delete_ts = Some(delete_ts);
-        entry.imports = Some(imports);
-        Journals {
-            appends: entry.append_totals.clone().unwrap_or_default(),
-            append_ts: entry.append_ts.clone().unwrap_or_default(),
-            append_copy: entry.append_copy.clone().unwrap_or_default(),
-            deletes: entry.deleted_ids.clone().unwrap_or_default(),
-            delete_ts: entry.delete_ts.clone().unwrap_or_default(),
+        let entry = tables.entry(tkey.to_string()).or_default();
+        match entry.journals() {
+            Some(journals) => journals,
+            None => {
+                entry.set_journals(loaded);
+                entry.journals().expect("just set")
+            }
         }
+    }
+
+    /// Replaces the journals after a WAL replay, with the appends it recovered.
+    pub(crate) fn load_journals(&self, table: &str, replayed: Vec<(usize, u64, u64)>) {
+        let tkey = self.table_key(table);
+        let loaded = self.journals_from_blocks(&tkey, replayed);
+        let mut tables = self.tables.lock().unwrap();
+        tables.entry(tkey).or_default().set_journals(loaded);
     }
 
     /// Stamps one append record with the commit ts that appended it.
@@ -5865,17 +5874,22 @@ impl Engine {
         }
         // Loading the journal takes the table lock itself, so it runs outside
         // it (`ensure_journals` re-reads the block `version` files).
-        let set = Arc::new(common::RowBitmap::of(self.deleted_ids(table)));
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(key).or_default();
-        match entry.deleted_set {
-            // Another thread built it while this one loaded: keep the first.
-            Some(ref existing) => Arc::clone(existing),
-            None => {
-                entry.deleted_set = Some(Arc::clone(&set));
-                set
+        let loaded = self.ensure_journals(table);
+        #[cfg(test)]
+        run_deleted_set_hook();
+        // The set is built under the lock: a delete that lands between reading
+        // the journal and storing the set would be missing in it for good.
+        if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+            if let Some(ids) = entry.deleted_ids.as_deref() {
+                let set = entry
+                    .deleted_set
+                    .get_or_insert_with(|| Arc::new(common::RowBitmap::of(ids.iter().copied())));
+                return Arc::clone(set);
             }
         }
+        // The table was renamed or dropped since. This statement goes on with
+        // the journal it read, and nothing is stored under the old name.
+        Arc::new(common::RowBitmap::of(loaded.deletes))
     }
 
     /// The deleted row ids and their delete timestamps, both loaded together.

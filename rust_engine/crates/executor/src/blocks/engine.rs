@@ -7662,22 +7662,11 @@ impl Engine {
     /// per append and one ts per deleted slot in each block's `version`, and a
     /// segment's prefilter for its import extent. The KV copies are therefore
     /// only a cache, and a fresh process rebuilds them here.
-    ///
-    /// Returns `(appends, append_ts, append_copy, deletes, delete_ts, imports)`
-    /// with `imports` as `(segment, rows, first create ts)`.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn journals_from_blocks(
         &self,
         table: &str,
         mut replayed: Vec<(usize, u64, u64)>,
-    ) -> (
-        Vec<u64>,
-        Vec<u64>,
-        Vec<u64>,
-        Vec<u64>,
-        Vec<u64>,
-        Vec<(u32, u64, u64)>,
-    ) {
+    ) -> crate::engine::state::LoadedJournals {
         let table = self.qualified_table(table);
         let db_id = self.database_id_of(&table);
         let Ok(Some(meta)) = self.table_meta_lookup(&table) else {
