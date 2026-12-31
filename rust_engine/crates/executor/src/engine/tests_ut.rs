@@ -1760,6 +1760,10 @@ mod tests {
             .execute("CREATE INDEX oldts_body ON oldts (body) USING FULLTEXT")
             .await
             .unwrap();
+        engine
+            .execute("CREATE INDEX oldts_id ON oldts (id) USING SECONDARY")
+            .await
+            .unwrap();
         for i in 0..200 {
             engine
                 .execute(&format!(
@@ -1770,6 +1774,11 @@ mod tests {
         }
         engine.flush().await.unwrap();
         assert_eq!(rows(&engine, q).await.len(), 3, "before the compaction");
+        let columnar = || {
+            let batch = engine.select_columns("SELECT doctitle FROM oldts WHERE id = 7;");
+            batch.unwrap().expect("the columnar path").row_count
+        };
+        assert_eq!(columnar(), 1, "before the compaction");
         // Park the compaction twice while its commit is still unpublished: right
         // after the cached postings moved onto the new ids (`reindex`), and again
         // after the merged blocks were written and their buffered copies retired
@@ -1811,6 +1820,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let inside_records = rows(&engine, q).await.len();
+        let columnar_inside_records = columnar();
         compactor.await.expect("the compactor panicked");
         crate::engine::statements::set_compaction_window_hook(None);
         assert_eq!(
@@ -1821,7 +1831,12 @@ mod tests {
             inside_records, 3,
             "a statement started after the merged blocks were written lost its snapshot rows"
         );
+        assert_eq!(
+            columnar_inside_records, 1,
+            "a columnar SELECT did not follow the row its index named to the older layout"
+        );
         assert_eq!(rows(&engine, q).await.len(), 3, "after the compaction");
+        assert_eq!(columnar(), 1, "after the compaction");
     }
 
     /// The seal a merge runs into: a chunk whose write was already in flight when
