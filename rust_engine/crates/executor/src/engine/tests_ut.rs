@@ -23766,6 +23766,100 @@ mod tests {
         assert!(probe.scored.as_ref().is_none_or(Vec::is_empty));
     }
 
+    /// Rows that share one of two vectors are all found, through a filter and
+    /// above a threshold: from the tail, from sealed chunks, and after a restart.
+    #[tokio::test]
+    async fn hnsw_finds_every_copy_of_a_vector() {
+        let (dir, e) = open_search_engine().await;
+        for encoding in ["plain", "lvq"] {
+            let table = format!("dup_{encoding}");
+            e.execute(&format!(
+                "CREATE TABLE {table} (id INT, kb_id VARCHAR, v EMBEDDING(FLOAT,4));"
+            ))
+            .await
+            .unwrap();
+            e.execute(&format!("CREATE INDEX {table}_v ON {table}(v) USING HNSW WITH (metric='cosine', encode='{encoding}', M=16, ef_construction=50);"))
+                .await.unwrap();
+            e.execute(&format!(
+                "CREATE INDEX {table}_kb ON {table}(kb_id) USING SECONDARY;"
+            ))
+            .await
+            .unwrap();
+        }
+
+        async fn insert(e: &Engine, from: usize, to: usize) {
+            for encoding in ["plain", "lvq"] {
+                let table = format!("dup_{encoding}");
+                for start in (from..to).step_by(64) {
+                    let values = (start..(start + 64).min(to))
+                        .map(|i| {
+                            let kb = if i % 2 == 0 { "allowed" } else { "denied" };
+                            let v = if i % 4 == 0 {
+                                "[1.0,0.0,0.0,0.0]"
+                            } else {
+                                "[0.0,1.0,0.0,0.0]"
+                            };
+                            format!("({i},'{kb}',{v})")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    e.execute(&format!("INSERT INTO {table} VALUES {values}"))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        async fn verify(e: &Engine, n: usize) {
+            for encoding in ["plain", "lvq"] {
+                let table = format!("dup_{encoding}");
+                let query = |topn, threshold, filter: &str| {
+                    format!(
+                        "SELECT id,SIMILARITY() FROM {table} SEARCH MATCH VECTOR (v,[1.0,0.0,0.0,0.0],'float','cosine',{topn},'ef=512;threshold={threshold}') WHERE {filter}"
+                    )
+                };
+                // Wider than the admitted rows, so the answer has to be complete.
+                let got = rows(e, &query(512, 0.8, "kb_id='allowed'")).await;
+                let ids: Vec<usize> = got.iter().map(|r| r[0].parse().unwrap()).collect();
+                assert_eq!(ids, (0..n).step_by(4).collect::<Vec<_>>(), "{encoding}");
+                assert!(got
+                    .iter()
+                    .all(|r| (r[1].parse::<f64>().unwrap() - 1.0).abs() < 1e-6));
+                assert!(rows(e, &query(512, 1.1, "kb_id='allowed'"))
+                    .await
+                    .is_empty());
+                let got = rows(e, &query(512, 0.8, "kb_id='allowed' AND id IN (0,4,8)")).await;
+                assert_eq!(
+                    got.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+                    ["0", "4", "8"]
+                );
+            }
+        }
+
+        async fn dump(e: &Engine) {
+            for encoding in ["plain", "lvq"] {
+                let table = format!("dup_{encoding}");
+                e.dump_index_transaction(&table, &format!("{table}_v"))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        insert(&e, 0, 512).await;
+        verify(&e, 512).await;
+        dump(&e).await;
+        verify(&e, 512).await;
+        insert(&e, 512, 640).await;
+        dump(&e).await;
+        verify(&e, 640).await;
+        e.execute("FLUSH DATA").await.unwrap();
+        drop(e);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        verify(&reopened, 640).await;
+    }
+
     /// An indexed INT column must not turn a numeric-string literal the
     /// predicate matches into an empty, complete index answer. Both the exact
     /// scan (no ANN index) and the filtered HNSW probe must keep the row

@@ -207,3 +207,101 @@ fn hnsw_recall_vs_flat() {
     let recall = hits as f64 / total as f64;
     assert!(recall >= 0.8, "recall too low: {recall}");
 }
+
+/// Copies of a few vectors fill each other's neighbour lists at distance zero.
+/// Every row must still be found: a search as wide as the graph returns all of
+/// them, whichever vector it starts near.
+#[tokio::test]
+async fn copies_of_a_vector_stay_reachable() {
+    const ROWS: usize = 1200;
+    let distinct = dataset(4, 8);
+    let data: Vec<&[f32]> = (0..ROWS).map(|i| distinct[i % 4].as_slice()).collect();
+    for encoding in [HnswEncoding::Plain, HnswEncoding::Lvq] {
+        for threads in [1, 4] {
+            let mut index = HnswIndex::with_encoding(8, 16, 50, 64, Metric::L2, encoding);
+            index.train_store(&data, None);
+            index.add_batch(&data, threads).await;
+            index.check().expect("the graph is well formed");
+            for query in &distinct {
+                let found = index.search_candidates(query, ROWS).len();
+                assert_eq!(found, ROWS, "{encoding:?}, {threads} threads");
+            }
+        }
+    }
+}
+
+/// The index as a chunk load builds it: a mapped graph and no level list.
+fn mapped(index: &HnswIndex) -> HnswIndex {
+    let (n, m) = (index.len(), index.m());
+    let (l0_stride, lx_stride) = (24 + 8 * m, 4 + 4 * m);
+    let mut region = vec![0u8; 8 + n * l0_stride];
+    let mut upper = Vec::new();
+    let put_list = |record: &mut [u8], list: &[usize]| {
+        record[..4].copy_from_slice(&(list.len() as i32).to_le_bytes());
+        for (slot, &node) in record[4..].as_chunks_mut::<4>().0.iter_mut().zip(list) {
+            *slot = (node as u32).to_le_bytes();
+        }
+    };
+    for node in 0..n {
+        let level = index.level_of(node);
+        let record = &mut region[8 + node * l0_stride..][..l0_stride];
+        record[..4].copy_from_slice(&(level as i32).to_le_bytes());
+        record[8..16].copy_from_slice(&(upper.len() as u64).to_le_bytes());
+        put_list(&mut record[16..], &index.neighbors(0, node));
+        for layer in 1..=level {
+            let at = upper.len();
+            upper.resize(at + lx_stride, 0);
+            put_list(&mut upper[at..], &index.neighbors(layer, node));
+        }
+    }
+    let upper_at = region.len();
+    region.extend(upper);
+    let max_level = index.max_level();
+    HnswIndex::from_chunk_parts(ChunkParts {
+        dims: index.dims(),
+        m,
+        ef_search: 64,
+        metric: index.metric(),
+        encoding: index.encoding(),
+        meta: &index.store_meta_bytes(),
+        records: &index.store_records_bytes(),
+        backing: None,
+        n,
+        levels: Vec::new(),
+        graph: MappedGraph::new(
+            std::sync::Arc::new(region),
+            0,
+            l0_stride,
+            lx_stride,
+            upper_at,
+            n,
+            max_level,
+        ),
+        entry: index.entry_point(),
+        max_level,
+    })
+    .expect("a loaded index")
+}
+
+#[tokio::test]
+async fn a_mapped_graph_takes_new_rows() {
+    let data = dataset(500, 8);
+    let mut built = HnswIndex::new(8, 16, 100, 64);
+    built.add_batch(&data[..300], 1).await;
+    assert!(built.max_level() > 0, "the graph has upper layers");
+    // One row and then a batch, or the batch right away.
+    for single in [1, 0] {
+        let mut index = mapped(&built);
+        for row in &data[300..300 + single] {
+            index.add(row);
+        }
+        index.add_batch(&data[300 + single..], 4).await;
+        index.check().expect("the graph is well formed");
+        for node in 0..300 {
+            assert_eq!(index.level_of(node), built.level_of(node));
+        }
+        for (node, row) in data.iter().enumerate() {
+            assert_eq!(index.search_with_ef(row, 1, 64)[0].0, node);
+        }
+    }
+}

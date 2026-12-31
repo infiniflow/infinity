@@ -621,7 +621,9 @@ impl Store {
                     .map(|v| store.make_query(&v))
                     .unwrap_or_else(|| store.make_query(&[])),
             ),
-            Store::SparseIp { .. } => panic!("dense query into a sparse store"),
+            Store::SparseIp { data } => {
+                HnswQuery::Sparse(data.get(node).map(Vec::as_slice).unwrap_or_default())
+            }
         }
     }
 
@@ -631,13 +633,6 @@ impl Store {
             Store::Lvq(store) => HnswQuery::Lvq(store.make_query(v)),
             Store::Rabitq(store) => HnswQuery::Rabitq(store.make_query(v)),
             Store::SparseIp { .. } => panic!("dense query into a sparse store"),
-        }
-    }
-
-    fn make_query_sparse<'a>(&self, v: &'a [(u32, f32)]) -> HnswQuery<'a> {
-        match self {
-            Store::SparseIp { .. } => HnswQuery::Sparse(v),
-            _ => panic!("sparse query into a dense store"),
         }
     }
 
@@ -1020,7 +1015,7 @@ pub(crate) fn neighbor_candidates(
     Some(cands)
 }
 
-pub(crate) fn candidate_within(d: f32, worst: f32, len: usize, ef: usize) -> bool {
+fn candidate_within(d: f32, worst: f32, len: usize, ef: usize) -> bool {
     len < ef || d <= worst
 }
 
@@ -1043,6 +1038,10 @@ pub struct HnswIndex {
     /// per call once a caller feeds the rows a block at a time (123 calls on
     /// SIFT 1M).
     links: Vec<Vec<std::sync::RwLock<Vec<u32>>>>,
+    /// The layer 0 tree of a building graph (`parallel_build::Builder::attach`).
+    /// Not part of the chunk: rows of a loaded graph have no parent, so rows
+    /// added to one are reachable only as far as the loaded links are kept.
+    parents: Vec<std::sync::atomic::AtomicU32>,
     /// Lock-free flat adjacency lists for loaded/sealed graphs (`from_store_parts`).
     /// When non-empty, `links` is empty and searches read without taking any lock.
     flat_links: GraphLinks,
@@ -1212,6 +1211,7 @@ impl HnswIndex {
             lsg: None,
             levels: Vec::new(),
             links: Vec::new(),
+            parents: Vec::new(),
             flat_links: GraphLinks::Owned(Vec::new()),
             entry: None,
             max_level: 0,
@@ -1545,23 +1545,6 @@ impl HnswIndex {
         self.max_level
     }
 
-    fn adjust(&self, d: f32, a: Option<usize>, b: usize) -> f32 {
-        match (a, &self.lsg) {
-            (Some(a), Some(lsg)) => lsg.adjust(d, a, b),
-            _ => d,
-        }
-    }
-
-    fn distance_query(&self, query: &HnswQuery<'_>, self_id: Option<usize>, index: usize) -> f32 {
-        let d = self.store.distance_query(query, index);
-        self.adjust(d, self_id, index)
-    }
-
-    fn distance_nodes(&self, a: usize, b: usize) -> f32 {
-        let d = self.store.distance_nodes(a, b);
-        self.adjust(d, Some(a), b)
-    }
-
     /// Rebuilds an index from a serialized plain graph (the C++ HNSW chunk's
     /// header, vector region, graph region and labels).
     #[allow(clippy::too_many_arguments)]
@@ -1630,6 +1613,7 @@ impl HnswIndex {
             lsg,
             levels,
             links: Vec::new(),
+            parents: Vec::new(),
             flat_links,
             entry,
             max_level,
@@ -1664,6 +1648,7 @@ impl HnswIndex {
             lsg: None,
             levels,
             links: Vec::new(),
+            parents: Vec::new(),
             flat_links: GraphLinks::Mapped(graph),
             entry,
             max_level,
@@ -1679,6 +1664,13 @@ impl HnswIndex {
         // become writable before it can be appended to. This is a build-time
         // conversion, not a load - the loaded form stays mapped until something
         // actually writes.
+        // The levels of a mapped graph are read from its records, which go away
+        // here. `add` has stored its row already, so the graph gives the count.
+        if let (GraphLinks::Mapped(graph), true) = (&self.flat_links, self.levels.is_empty()) {
+            self.levels = (0..graph.vertex_count())
+                .map(|node| graph.layer_count(node))
+                .collect();
+        }
         self.links = self
             .flat_links
             .to_nested()
@@ -1956,63 +1948,17 @@ impl HnswIndex {
         }
     }
 
-    /// `SelectNeighborsHeuristic`: candidates closer than an already-kept
-    /// neighbour are dropped; the list is ordered farthest first.
-    fn select_neighbors_heuristic(&self, cands: &[(f32, usize)], m: usize) -> Vec<(f32, usize)> {
-        let mut sorted = cands.to_vec();
-        // The reference sorts with `std::sort` (unstable) in the short branch and
-        // pops a `std::make_heap` otherwise, so ties between equal distances
-        // have no defined order on either side: `sort_unstable_by` matches that
-        // and avoids the stable sort's merge buffer. Measured both shapes on the
-        // 20k-row corpus — sorting the whole candidate list is faster here than
-        // maintaining a heap while walking it (0.77 s vs 0.84 s), because the
-        // heuristic stops as soon as `m` candidates are kept, so the tail of the
-        // sorted list is never touched again.
-        if sorted.len() < m {
-            sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            return sorted;
-        }
-        sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let mut kept: Vec<(f32, usize)> = Vec::with_capacity(m);
-        for (d, node) in sorted {
-            if kept.len() == m {
-                break;
-            }
-            let dominated = kept.iter().any(|(_, s)| self.distance_nodes(node, *s) < d);
-            if !dominated {
-                kept.push((d, node));
-            }
-        }
-        kept.reverse();
-        kept
-    }
-
-    fn connect_neighbors(&mut self, target: usize, node: usize, layer: usize) {
-        self.ensure(layer, target);
-        let max_m = if layer == 0 { self.m * 2 } else { self.m };
-        // One write lock for the whole update: the list is read to build the
-        // candidate set and rewritten in place below.
-        let mut list = self.links[layer][target]
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(cands) = neighbor_candidates(target, node, &mut list, max_m, |a, b| {
-            self.distance_nodes(a, b)
-        }) else {
-            return;
-        };
-        let kept = self.select_neighbors_heuristic(&cands, max_m);
-        // Rewrite in place: `ensure` reserved `2M`/`M` slots, so replacing the
-        // vector (as the reference's in-slab write does not) would throw that
-        // capacity away and reallocate on the next prune.
-        list.clear();
-        list.extend(kept.into_iter().map(|(_, n)| n as u32));
+    fn grow_parents(&mut self, nodes: usize) {
+        self.parents.resize_with(nodes, || {
+            std::sync::atomic::AtomicU32::new(crate::parallel_build::NO_PARENT)
+        });
     }
 
     /// `Build`: insert one vector into the graph.
     pub fn add(&mut self, v: &[f32]) -> usize {
         assert_eq!(v.len(), self.dims, "dimension mismatch");
-        let query = self.store.make_query(v);
-        self.insert_node(query, |store| store.push(v))
+        self.store.push(v);
+        self.insert_last()
     }
 
     /// HnswHandler::InsertVecs: store the whole batch, then build the graph
@@ -2097,6 +2043,8 @@ impl HnswIndex {
             }
         }
 
+        self.grow_parents(n);
+
         // 3. The entry point is the vertex with the highest level, which is
         //    what `TryUpdateEnterPoint` maintains. It is built first, with the
         //    batch's first vertex (or the existing entry) as its starting point,
@@ -2130,6 +2078,7 @@ impl HnswIndex {
                 self.ef_construction,
                 &levels,
                 &links,
+                &self.parents,
                 previous,
                 self.max_level,
             );
@@ -2161,6 +2110,7 @@ impl HnswIndex {
             lsg,
             levels: std::sync::Arc::new(levels),
             links: std::sync::Arc::new(links),
+            parents: std::sync::Arc::new(std::mem::take(&mut self.parents)),
             m: self.m,
             ef_construction: self.ef_construction,
             entry,
@@ -2211,6 +2161,8 @@ impl HnswIndex {
         });
         self.links = std::sync::Arc::try_unwrap(shared.links)
             .unwrap_or_else(|_| panic!("the bucket tasks outlived the build"));
+        self.parents = std::sync::Arc::try_unwrap(shared.parents)
+            .unwrap_or_else(|_| panic!("the bucket tasks outlived the build"));
         self.levels = std::sync::Arc::try_unwrap(shared.levels)
             .unwrap_or_else(|_| panic!("the bucket tasks outlived the build"));
         self.max_level = max_level;
@@ -2227,85 +2179,58 @@ impl HnswIndex {
             v.windows(2).all(|pair| pair[0].0 < pair[1].0),
             "sparse vector is not strictly sorted by dimension"
         );
-        let query = self.store.make_query_sparse(v);
-        self.insert_node(query, |store| store.push_sparse(v))
+        self.store.push_sparse(v);
+        self.insert_last()
     }
 
-    fn insert_node(&mut self, query: HnswQuery<'_>, push: impl FnOnce(&mut Store)) -> usize {
+    /// Links the vector stored last, with the same builder a batch uses.
+    fn insert_last(&mut self) -> usize {
         self.ensure_locked_links();
-        let node = self.store.len();
-        push(&mut self.store);
-        let q_layer = self.random_level();
-
-        let (max_layer, mut ep) = match self.entry {
-            None => {
-                self.levels.push(q_layer);
-                self.entry = Some(node);
-                self.max_level = q_layer;
-                for l in 0..=q_layer {
-                    self.ensure(l, node);
-                }
-                return node;
-            }
-            Some(old_ep) => {
-                if q_layer > self.max_level {
-                    let old = (self.max_level, old_ep);
-                    self.max_level = q_layer;
-                    self.entry = Some(node);
-                    old
-                } else {
-                    (self.max_level, old_ep)
-                }
-            }
-        };
-
-        self.levels.push(q_layer);
-        for l in 0..=q_layer {
-            self.ensure(l, node);
+        let node = self.store.len() - 1;
+        let level = self.random_level();
+        self.levels.push(level);
+        for layer in 0..=level {
+            self.ensure(layer, node);
         }
-
-        let mut cur = max_layer as i64;
-        while cur > q_layer as i64 {
-            ep = self.search_layer_nearest(&query, ep, cur as usize, Some(node));
-            cur -= 1;
+        self.grow_parents(node + 1);
+        if let Some(entry) = self.entry {
+            let builder = crate::parallel_build::Builder::new(
+                &self.store,
+                self.lsg.as_ref(),
+                self.m,
+                self.ef_construction,
+                &self.levels,
+                &self.links,
+                &self.parents,
+                entry,
+                self.max_level,
+            );
+            SCRATCH.with(|cell| {
+                builder.insert(
+                    node,
+                    &mut cell.borrow_mut(),
+                    &mut Default::default(),
+                    &mut Vec::new(),
+                )
+            });
         }
-        let mut l = q_layer.min(max_layer) as i64;
-        while l >= 0 {
-            let cands = self.search_layer(&query, ep, self.ef_construction, l as usize, Some(node));
-            let neighbors = self.select_neighbors_heuristic(&cands, self.m);
-            if neighbors.is_empty() {
-                l -= 1;
-                continue;
-            }
-            ep = neighbors[0].1;
-            *self.links[l as usize][node]
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) =
-                neighbors.iter().map(|(_, n)| *n as u32).collect();
-            for (_, nb) in &neighbors {
-                self.connect_neighbors(*nb, node, l as usize);
-            }
-            l -= 1;
+        if self.entry.is_none() || level > self.max_level {
+            self.entry = Some(node);
+            self.max_level = level;
         }
         node
     }
 
-    fn search_layer_nearest(
-        &self,
-        q: &HnswQuery<'_>,
-        start: usize,
-        layer: usize,
-        self_id: Option<usize>,
-    ) -> usize {
+    fn search_layer_nearest(&self, q: &HnswQuery<'_>, start: usize, layer: usize) -> usize {
         let mut cur = start;
-        let mut cur_d = self.distance_query(q, self_id, cur);
+        let mut cur_d = self.store.distance_query(q, cur);
         if !self.flat_links.is_empty() {
             if layer >= self.flat_links.layer_count() {
                 return cur;
             }
             loop {
                 let changed = match self.flat_links.get(layer, cur) {
-                    Some(list) => self.tighten_nearest(q, self_id, list, &mut cur, &mut cur_d),
+                    Some(list) => self.tighten_nearest(q, list, &mut cur, &mut cur_d),
                     None => false,
                 };
                 if !changed {
@@ -2315,7 +2240,7 @@ impl HnswIndex {
         }
         loop {
             let changed = with_locked_neighbors(&self.links, layer, cur, |list| {
-                self.tighten_nearest(q, self_id, list, &mut cur, &mut cur_d)
+                self.tighten_nearest(q, list, &mut cur, &mut cur_d)
             });
             if !changed {
                 return cur;
@@ -2326,7 +2251,6 @@ impl HnswIndex {
     fn tighten_nearest(
         &self,
         q: &HnswQuery<'_>,
-        self_id: Option<usize>,
         list: &[u32],
         cur: &mut usize,
         cur_d: &mut f32,
@@ -2334,7 +2258,7 @@ impl HnswIndex {
         let mut changed = false;
         for &nb in list.iter().rev() {
             let nb = nb as usize;
-            let d = self.distance_query(q, self_id, nb);
+            let d = self.store.distance_query(q, nb);
             if d < *cur_d {
                 *cur = nb;
                 *cur_d = d;
@@ -2342,17 +2266,6 @@ impl HnswIndex {
             }
         }
         changed
-    }
-
-    fn search_layer(
-        &self,
-        q: &HnswQuery<'_>,
-        ep: usize,
-        ef: usize,
-        layer: usize,
-        self_id: Option<usize>,
-    ) -> Vec<(f32, usize)> {
-        self.search_layer_filtered(q, ep, ef, layer, self_id, None)
     }
 
     /// `SearchLayer` with the reference's optional label filter: filtered-out
@@ -2370,7 +2283,6 @@ impl HnswIndex {
         ep: usize,
         ef: usize,
         layer: usize,
-        self_id: Option<usize>,
         allow: Option<&dyn Fn(usize) -> bool>,
     ) -> Vec<(f32, usize)> {
         let nodes = self.store.len();
@@ -2378,21 +2290,11 @@ impl HnswIndex {
             return vec![];
         }
         let allowed = |node: usize| allow.is_none_or(|f| f(node));
-        let ep_d = self.distance_query(q, self_id, ep);
+        let ep_d = self.store.distance_query(q, ep);
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.begin(nodes, ep);
-            self.search_layer_loop(
-                q,
-                ef,
-                layer,
-                self_id,
-                &allowed,
-                nodes,
-                ep_d,
-                ep,
-                &mut scratch,
-            )
+            self.search_layer_loop(q, ef, layer, &allowed, nodes, ep_d, ep, &mut scratch)
         })
     }
 
@@ -2405,7 +2307,6 @@ impl HnswIndex {
         q: &HnswQuery<'_>,
         ef: usize,
         layer: usize,
-        self_id: Option<usize>,
         allowed: &dyn Fn(usize) -> bool,
         nodes: usize,
         ep_d: f32,
@@ -2444,7 +2345,6 @@ impl HnswIndex {
             }
             self.expand_search_neighbors(
                 q,
-                self_id,
                 allowed,
                 ef,
                 candidate,
@@ -2495,7 +2395,6 @@ impl HnswIndex {
     fn expand_search_neighbors(
         &self,
         q: &HnswQuery<'_>,
-        self_id: Option<usize>,
         allowed: &dyn Fn(usize) -> bool,
         ef: usize,
         candidate: &mut std::collections::BinaryHeap<std::cmp::Reverse<Cand>>,
@@ -2510,7 +2409,7 @@ impl HnswIndex {
             if let Some(&ahead) = to_visit.get(idx + prefetch_step) {
                 self.store.prefetch_node(ahead);
             }
-            let d = self.distance_query(q, self_id, nb);
+            let d = self.store.distance_query(q, nb);
             let worst = result.peek().map(|x| x.0).unwrap_or(f32::INFINITY);
             if candidate_within(d, worst, result.len(), ef) {
                 candidate.push(Reverse(Cand(d, nb)));
@@ -2531,6 +2430,7 @@ impl HnswIndex {
     pub fn mem_usage(&self) -> usize {
         let data = self.store.mem_bytes();
         let levels = self.levels.capacity() * std::mem::size_of::<usize>();
+        let parents = self.parents.capacity() * std::mem::size_of::<u32>();
         let links: usize = if !self.flat_links.is_empty() {
             // A mapped graph owns nothing but its few numbers; an owned one is
             // the builder's CSR.
@@ -2553,7 +2453,7 @@ impl HnswIndex {
                 })
                 .sum()
         };
-        data + levels + links
+        data + levels + parents + links
     }
 
     /// Returns `(node, distance)` for the `k` approximate nearest, ascending.
@@ -2616,10 +2516,10 @@ impl HnswIndex {
         let mut cur = entry;
         let mut l = self.max_level as i64;
         while l > 0 {
-            cur = self.search_layer_nearest(&query, cur, l as usize, None);
+            cur = self.search_layer_nearest(&query, cur, l as usize);
             l -= 1;
         }
-        let res = self.search_layer(&query, cur, ef.max(1), 0, None);
+        let res = self.search_layer_filtered(&query, cur, ef.max(1), 0, None);
         res.into_iter().map(|(d, i)| (i, d)).collect()
     }
 
@@ -2639,11 +2539,11 @@ impl HnswIndex {
         let mut cur = entry;
         let mut l = self.max_level as i64;
         while l > 0 {
-            cur = self.search_layer_nearest(&query, cur, l as usize, None);
+            cur = self.search_layer_nearest(&query, cur, l as usize);
             l -= 1;
         }
         let ef = ef.max(k);
-        let mut res = self.search_layer_filtered(&query, cur, ef, 0, None, Some(allow));
+        let mut res = self.search_layer_filtered(&query, cur, ef, 0, Some(allow));
         res.truncate(k);
         res.into_iter().map(|(d, i)| (i, d)).collect()
     }
