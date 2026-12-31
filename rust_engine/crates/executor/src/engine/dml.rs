@@ -999,6 +999,10 @@ impl Engine {
     // of hanging when it is broken.
     table_gate_accessor!(batch_gate, batch_locks, tokio::sync::Mutex<()>);
 
+    // A `DELETE` holds the read side and a compaction the write side. Both take
+    // it before every other gate and before a commit timestamp.
+    table_gate_accessor!(delete_gate, delete_gates, tokio::sync::RwLock<()>);
+
     /// `INSERT INTO t [(cols)] SELECT …`: evaluates the query through the
     /// normal SELECT path, maps its columns onto the target schema (by the
     /// explicit list when present, otherwise by position), casts each value to
@@ -1910,6 +1914,8 @@ impl Engine {
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
         });
         let (ts, durability) = self.txn.commit_deferred(txn).await?;
+        #[cfg(test)]
+        crate::engine::statements::run_delete_hook(&table, "logged");
         self.note_live_rows(&table, -(deletes.len() as isize));
         let _visible = BottomGuard::new(&self.txn, ts);
         // `CommitBottomDelete` on the table's worker: the block's `version`

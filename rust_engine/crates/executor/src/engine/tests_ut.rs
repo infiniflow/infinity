@@ -1432,6 +1432,196 @@ mod tests {
         );
     }
 
+    /// A compaction gives the rows new ids. A `DELETE` that read the old ids, or
+    /// has committed them and not marked the rows yet, must still delete the row.
+    async fn delete_across_a_compaction(table: &'static str, index: bool, at: &'static str) {
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine
+            .execute(&format!("CREATE TABLE {table} (id INT);"))
+            .await
+            .unwrap();
+        if index {
+            let sql = format!("CREATE INDEX {table}_id ON {table} (id) USING SECONDARY;");
+            engine.execute(&sql).await.unwrap();
+        }
+        engine
+            .execute(&format!("INSERT INTO {table} VALUES (1), (2);"))
+            .await
+            .unwrap();
+        let name = format!("default_db.{table}");
+        let (compacted, wait_compacted) = std::sync::mpsc::channel();
+        let (compactor, runtime) = (engine.clone(), tokio::runtime::Handle::current());
+        let compact = name.clone();
+        crate::engine::statements::set_delete_hook(
+            &name,
+            at,
+            Box::new(move || {
+                let (ended, wait_ended) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let done = runtime.block_on(compactor.compact_all_segments(&compact));
+                    let _ = ended.send(());
+                    compacted.send(done).unwrap();
+                });
+                // A compaction that waits for this DELETE cannot end here.
+                let _ = wait_ended.recv_timeout(std::time::Duration::from_millis(500));
+            }),
+        );
+        let sql = format!("DELETE FROM {table} WHERE id = 1;");
+        let deleted = engine.execute(&sql).await.unwrap();
+        assert!(
+            matches!(deleted[..], [QueryResult::Deleted { count: 1 }]),
+            "{deleted:?}"
+        );
+        wait_compacted.recv().unwrap().unwrap();
+        let sql = format!("SELECT id FROM {table};");
+        let live = rows(&engine, &sql).await;
+        engine.checkpoint().await.unwrap();
+        engine.cleanup().await.unwrap();
+        drop(engine);
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let reopened = rows(&engine, &sql).await;
+        assert_eq!(
+            (live.concat(), reopened.concat()),
+            (vec!["2".to_string()], vec!["2".to_string()])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_compaction_after_a_delete_read_its_rows_does_not_lose_it() {
+        delete_across_a_compaction("read_scan", false, "read").await;
+        delete_across_a_compaction("read_index", true, "read").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_compaction_after_a_delete_committed_does_not_lose_it() {
+        delete_across_a_compaction("logged_scan", false, "logged").await;
+        delete_across_a_compaction("logged_index", true, "logged").await;
+    }
+
+    /// A compaction that has finished is not visible while an older commit of
+    /// another table is not. A `DELETE` still reads the old ids then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_before_a_finished_compaction_is_visible_is_not_lost() {
+        for index in [false, true] {
+            let dir = tempdir().unwrap();
+            let engine = std::sync::Arc::new(
+                Engine::open_async(dir.path(), Default::default())
+                    .await
+                    .unwrap(),
+            );
+            engine
+                .execute("CREATE TABLE unseen (id INT);")
+                .await
+                .unwrap();
+            if index {
+                let sql = "CREATE INDEX unseen_id ON unseen (id) USING SECONDARY;";
+                engine.execute(sql).await.unwrap();
+            }
+            engine
+                .execute("INSERT INTO unseen VALUES (1), (2);")
+                .await
+                .unwrap();
+            let mut other = engine.txn.begin();
+            other.put("other", "1");
+            let (older, _) = engine.txn.commit_deferred(other).await.unwrap();
+            engine
+                .compact_all_segments("default_db.unseen")
+                .await
+                .unwrap();
+            let publisher = engine.clone();
+            crate::engine::statements::set_delete_hook(
+                "default_db.unseen",
+                "read",
+                Box::new(move || publisher.txn.finish_bottom(older)),
+            );
+            let sql = "DELETE FROM unseen WHERE id = 1;";
+            let deleted = engine.execute(sql).await.unwrap();
+            let live = rows(&engine, "SELECT id FROM unseen;").await.concat();
+            assert!(
+                matches!(deleted[..], [QueryResult::Deleted { count: 1 }]),
+                "{deleted:?}"
+            );
+            assert_eq!(live, ["2"], "index: {index}");
+        }
+    }
+
+    /// The subquery and the scan of a `DELETE` read the same rows, also if a row
+    /// is inserted while the `DELETE` waits for a compaction.
+    #[tokio::test]
+    async fn a_delete_reads_its_subquery_and_its_rows_at_one_snapshot() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE counted (id INT);",
+            "INSERT INTO counted VALUES (1), (5);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let compacting = engine.delete_gate("default_db.counted").write_owned().await;
+        let sql = "DELETE FROM counted WHERE id = (SELECT count(*) FROM counted);";
+        let mut delete = Box::pin(engine.execute(sql));
+        let wait = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(wait, &mut delete).await.is_err());
+        engine
+            .execute("INSERT INTO counted VALUES (2);")
+            .await
+            .unwrap();
+        drop(compacting);
+        delete.await.unwrap();
+        // Before the insert there are 2 rows and no id 2, after it 3 and no id 3.
+        let live = rows(&engine, "SELECT id FROM counted;").await.concat();
+        assert_eq!(live, ["1", "5", "2"]);
+    }
+
+    /// A `DELETE` that runs again after a conflict evaluates its subquery again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_that_runs_again_reads_its_subquery_again() {
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE recounted (id INT);",
+            "INSERT INTO recounted VALUES (2), (5);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let mut other = engine.txn.begin();
+        other.put("other", "1");
+        let (older, _) = engine.txn.commit_deferred(other).await.unwrap();
+        engine
+            .compact_all_segments("default_db.recounted")
+            .await
+            .unwrap();
+        let (writer, runtime) = (engine.clone(), tokio::runtime::Handle::current());
+        crate::engine::statements::set_delete_hook(
+            "default_db.recounted",
+            "read",
+            Box::new(move || {
+                writer.txn.finish_bottom(older);
+                let insert = std::thread::spawn(move || {
+                    runtime.block_on(writer.execute("INSERT INTO recounted VALUES (3);"))
+                });
+                insert.join().unwrap().unwrap();
+            }),
+        );
+        let sql = "DELETE FROM recounted WHERE id = (SELECT count(*) FROM recounted);";
+        engine.execute(sql).await.unwrap();
+        let live = rows(&engine, "SELECT id FROM recounted;").await.concat();
+        assert_eq!(live, ["2", "5"]);
+    }
+
     /// One batch, several full-text indexes, all of them complete.
     ///
     /// The batch's columns are published concurrently now (one task per index,

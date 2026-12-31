@@ -717,10 +717,17 @@ impl Engine {
         // Compaction rewrites segments, so both the manual and the periodic
         // task require `kWritable` (`compaction_process_impl.cpp:270-295`).
         self.ensure_writable()?;
+        // A `DELETE` takes neither of the two gates below. A row it is about to
+        // mark would be copied as a live one, under an id the `DELETE` does not
+        // name. First, so that no INSERT waits while a long `DELETE` ends. A
+        // running COPY ends before that: a `DELETE` need not wait for it.
+        let allocation = self.import_gate(table);
+        drop(allocation.read().await);
+        let deletes = self.delete_gate(table);
+        let _deletes = deletes.write().await;
         // INSERT and UPDATE reserve row IDs before joining the batch gate.
         // Exclude those reservations while choosing and publishing the merged
         // segment, in the same lock order as COPY (import, batch, bottom).
-        let allocation = self.import_gate(table);
         let _exclusive = allocation.write().await;
         // One write batch at a time per table: a compaction moves every row it
         // merges and drops the buffer entries of the segments it consumed, so
@@ -970,14 +977,19 @@ impl Engine {
         );
     }
 
-    /// Drops relocation batches no live statement can need any more: a read
-    /// whose snapshot is at or after a batch's `layout_ts` sees the merged
-    /// segment's blocks directly.
+    /// Drops relocation batches no statement can need any more: a read whose
+    /// snapshot is at or after a batch's `layout_ts` sees the merged segment's
+    /// blocks directly.
     fn prune_compact_relocations(&self, table: &str) {
-        let mut oldest = self.oldest_active_read_ts();
+        // A statement that starts now reads here. It is before the merge while
+        // an older commit of another table is not visible yet.
+        let mut oldest = self.txn.current_ts() + 1;
+        if let Some(ts) = self.oldest_active_read_ts() {
+            oldest = oldest.min(ts);
+        }
         let alive = self.txn.oldest_alive_ts();
         if alive != 0 {
-            oldest = Some(oldest.map_or(alive, |ts| ts.min(alive)));
+            oldest = oldest.min(alive);
         }
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
@@ -986,7 +998,7 @@ impl Engine {
         };
         entry
             .compact_relocations
-            .retain(|batch| oldest.is_some_and(|ts| batch.layout_ts > ts));
+            .retain(|batch| batch.layout_ts > oldest);
     }
 
     fn reset_compacted_table_state(

@@ -4090,42 +4090,57 @@ impl Engine {
         let Statement::Delete { table, where_pred } = stmt else {
             unreachable!("stmt_delete is only called for Delete");
         };
-        let located = crate::engine::pg_compat::locator::write_locator()
-            .map(|locator| (locator, self.txn.begin_visible_snapshot()));
         // A WHERE clause must be a predicate: `DELETE FROM t WHERE c1` on
         // a non-boolean column is rejected by the reference.
-        if let Some(p) = where_pred.as_ref() {
-            self.validate_where_predicate(table, p)?;
+        match where_pred.as_ref() {
+            Some(p) => self.validate_where_predicate(table, p)?,
+            // A gate is kept for good: none for a table that does not exist.
+            None => drop(self.table_schema(table)?),
         }
-        // A subquery in the filter is evaluated once, before the scan.
-        let where_pred = match where_pred {
-            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
-            None => None,
-        };
+        // A compaction gives the rows new ids, so none may run between reading
+        // the ids and marking them. One that has finished but is not visible yet
+        // conflicts at commit, because the transaction begins before the read.
+        let deleting = self.delete_gate(table).read_owned().await;
+        let txn = self.txn.begin_visible_snapshot();
+        // A subquery in the filter is evaluated once, before the scan and on the
+        // same snapshot.
+        let where_pred = self
+            .resolve_write_where(where_pred.as_ref(), txn.begin_ts)
+            .await?;
         let schema = self.table_schema(table)?;
         let pred = match &where_pred {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
-        let rows = match &located {
-            Some((locator, txn)) => {
-                self.rows_for_pg_locator(table, *locator, txn.begin_ts)
-                    .await?
+        let rows = crate::engine::state::with_read_ts(txn.begin_ts, async {
+            match crate::engine::pg_compat::locator::write_locator() {
+                Some(locator) => self.rows_for_pg_locator(table, locator, txn.begin_ts).await,
+                None => self.rows_for_predicate(table, where_pred.as_ref()).await,
             }
-            None => self.rows_for_predicate(table, where_pred.as_ref()).await?,
-        };
+        })
+        .await?;
         let to_del = matching_delete_seqs(rows, &pred);
-        if !to_del.is_empty() {
-            let t = located.map_or_else(|| self.txn.begin(), |(_, txn)| txn);
-            let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
+        #[cfg(test)]
+        crate::engine::statements::run_delete_hook(table, "read");
+        let count = to_del.len();
+        if count > 0 {
+            let table = table.clone();
+            // The commit's own task holds the gate: a cancelled statement must
+            // not let a compaction in before the rows are marked.
+            let ts = self
+                .run_admitted(move |engine| {
+                    Box::pin(async move {
+                        let _deleting = deleting;
+                        engine.commit_with_deletes(&table, &to_del, &[], txn).await
+                    })
+                })
+                .await?;
             // An earlier bottom half may still hold the visibility clock
             // below this delete. Acknowledge it only once a new reader
             // can see its tombstones, after releasing the bottom gate.
             self.txn.wait_visible(ts).await;
         }
-        Ok(QueryResult::Deleted {
-            count: to_del.len(),
-        })
+        Ok(QueryResult::Deleted { count })
     }
 
     /// `Statement::Update`; split out of `execute_stmt_inner`.
@@ -4178,7 +4193,7 @@ impl Engine {
         };
         let (locator, t) = self.update_snapshot(table, where_pred).await?;
         let where_pred = self
-            .resolve_update_where(where_pred.as_ref(), t.begin_ts)
+            .resolve_write_where(where_pred.as_ref(), t.begin_ts)
             .await?;
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
@@ -4242,7 +4257,7 @@ impl Engine {
         }
     }
 
-    async fn resolve_update_where(
+    async fn resolve_write_where(
         &self,
         where_pred: Option<&parser::Predicate>,
         begin_ts: u64,
