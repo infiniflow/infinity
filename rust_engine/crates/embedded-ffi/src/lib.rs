@@ -51,6 +51,7 @@
 // engine.
 #![allow(clippy::disallowed_methods)]
 
+use alloc_jemalloc as _;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;

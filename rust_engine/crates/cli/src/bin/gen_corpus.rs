@@ -32,12 +32,7 @@
 //! The output is the `{"id","title","text"}` JSONL that
 //! `infinity fulltext-bench <dir> insert <corpus> <batch>` reads.
 
-// No `#[global_allocator]` here: this is a one-shot corpus generator, not the
-// engine, and it uses nothing but std. It used to declare mimalloc to match the
-// engine's binaries, which stopped working once the allocator became a
-// dependency to link rather than a declaration in `common` - and linking one for
-// a tool that runs for a minute and exits buys nothing.
-
+use alloc_jemalloc as _;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};

@@ -17,7 +17,7 @@
 //! Drives the work only; the syscall breakdown comes from `strace -c -f` on the
 //! outside. Used to decide whether a checkpoint sweep belongs on a CPU pool.
 
-// The production allocator (mimalloc) comes from `common`, so a probe that
+// The production allocator (jemalloc) comes from `common`, so a probe that
 // measures allocator behaviour already uses the same one.
 
 use executor::Engine;

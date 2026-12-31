@@ -12,14 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The process allocator, for **profiling builds only**: jemalloc with its
-//! sampling profiler enabled.
-//!
-//! Link this crate instead of [`alloc-mimalloc`] when the question is "who is
-//! holding this memory", not "how fast is it". Nothing else changes: the engine
-//! allocates through the global allocator either way, so a profiling build runs
-//! the same code with the same behaviour, only with an allocator that can
-//! account for it.
+//! Global jemalloc allocator with always-on statistics and optional heap profiling.
 //!
 //! # Taking a profile
 //!
@@ -30,7 +23,8 @@
 //! # builds jemalloc with `--with-jemalloc-prefix=_rjem_`, and a prefixed build
 //! # reads `_RJEM_` + the usual name. Measured - `MALLOC_CONF` is silently
 //! # ignored, and `opt.prof` stays 0.
-//! _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:/tmp/heap" \
+//! mkdir -p ../.scratch
+//! _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:../.scratch/heap" \
 //!   target/release/infinity -f conf/infinity_conf.toml
 //!
 //! # Send SIGUSR2 for a snapshot without stopping the server. One file per
@@ -50,55 +44,28 @@
 //! Read a profile with `jeprof`:
 //!
 //! ```bash
-//! jeprof --show_bytes --tree <binary> /tmp/heap.<pid>.0.m0.heap
+//! jeprof --show_bytes --tree <binary> ../.scratch/heap.<pid>.0.m0.heap
 //! # What grew between two snapshots - the question a leak actually asks:
-//! jeprof --show_bytes --base=/tmp/heap.<pid>.0.m0.heap <binary> /tmp/heap.<pid>.1.m1.heap
+//! jeprof --show_bytes --base=../.scratch/heap.<pid>.0.m0.heap <binary> ../.scratch/heap.<pid>.1.m1.heap
 //! ```
-//!
-//! # Why not mimalloc
-//!
-//! mimalloc v3 has no call-path aggregation. Its statistics (`MI_STAT`) are
-//! per-size-class counters, they are compiled out of a release build
-//! (`MI_DEBUG=0` implies `MI_STAT=0`), and there is no equivalent of jemalloc's
-//! sampled-stack profile. So the question "which code path allocated the 700 MiB"
-//! cannot be asked of it.
-//!
-//! [`alloc-mimalloc`]: ../alloc_mimalloc/index.html
+
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// jemalloc's "purge the retained free pages", registered with `storage`.
+/// Purge free pages across all jemalloc arenas.
 ///
-/// `arena.<i>.purge` is jemalloc's equivalent of mimalloc's `mi_collect`:
-/// `MALLCTL_ARENAS_ALL` (a sentinel meaning every arena) with a null pointer
-/// argument purges all free pages. jemalloc's own decay timer runs on a delay,
-/// and the engine's reclaim pass cannot wait for it.
-///
-/// # Safety of the `mallctl` call
-///
-/// `mallctl` takes the name, a pointer to the old value and its length, a new
-/// value and its length. This call passes `nullptr` for all four, which is the
-/// documented "no value wanted, no value set" form for a command-style name.
-/// `purge` is such a name: it reads no argument and returns none.
-#[allow(unsafe_code)]
-fn trim() {
-    const MALLCTL_ARENAS_ALL: u32 = 4096;
-    let name = format!("arena.{MALLCTL_ARENAS_ALL}.purge\0");
-    // SAFETY: the name is NUL-terminated and lives for the call; every value
-    // pointer is null, which `purge` accepts.
-    unsafe { mallctl_command(name.as_bytes()) };
+/// jemalloc 5 uses arena index 4096 (`MALLCTL_ARENAS_ALL`) for all arenas.
+pub fn trim_allocator() {
+    mallctl_command(c"arena.4096.purge");
 }
 
-/// Runs a command-style `mallctl` name that takes no value and returns none.
-///
-/// # Safety
-/// `name` must be a NUL-terminated byte string valid for the duration of the
-/// call.
 #[allow(unsafe_code)]
-unsafe fn mallctl_command(name: &[u8]) {
+fn mallctl_command(name: &std::ffi::CStr) {
+    // SAFETY: the command name is NUL-terminated and valid for the call.
+    // Both purge and prof.dump accept null input and output pointers.
     unsafe {
         tikv_jemalloc_sys::mallctl(
-            name.as_ptr() as *const _,
+            name.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -107,18 +74,15 @@ unsafe fn mallctl_command(name: &[u8]) {
     }
 }
 
-/// Writes one heap profile to `prof_prefix`'s file, on demand.
-///
-/// jemalloc dumps at exit only when asked to (`prof_final`), and a server that
-/// is killed for a snapshot never reaches that. A signal is the one trigger that
-/// works while it runs: the process keeps serving, and the profile describes the
-/// heap at that moment.
-#[allow(unsafe_code)]
-fn dump_profile() {
-    let name = b"prof.dump\0";
-    // SAFETY: `prof.dump` takes no value; the name is a static NUL-terminated
-    // literal.
-    unsafe { mallctl_command(name) };
+/// Heap counters in bytes, refreshed together at the current jemalloc epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocatorStats {
+    /// Bytes handed out to live objects.
+    pub allocated: u64,
+    /// Bytes the allocator holds resident.
+    pub resident: u64,
+    /// Virtual address space retained for reuse.
+    pub retained: u64,
 }
 
 /// jemalloc's own accounting.
@@ -139,12 +103,9 @@ fn dump_profile() {
 ///   several times the RSS, and it says how much jemalloc has reserved rather
 ///   than how much the process pays for.
 ///
-/// `resident - allocated` is the one gap the reclaim pass could not see any
-/// other way - memory the engine freed and the allocator still holds in RAM. It
-/// is reported as `allocator_unreturned` in the plan.
-///
+/// Resident bytes also include allocator metadata and unused pages.
 /// A failed read leaves its field at zero rather than guessing.
-fn stats() -> storage::AllocatorStats {
+pub fn allocator_stats() -> AllocatorStats {
     use tikv_jemalloc_ctl::stats;
 
     // Refresh jemalloc's cache; without it the reads below return a stale
@@ -152,7 +113,7 @@ fn stats() -> storage::AllocatorStats {
     // last computed, which is still better than no figure at all.
     let _ = tikv_jemalloc_ctl::epoch::mib().and_then(|epoch| epoch.advance());
 
-    storage::AllocatorStats {
+    AllocatorStats {
         allocated: stats::allocated::mib()
             .and_then(|mib| mib.read())
             .map(|value| value as u64)
@@ -168,17 +129,6 @@ fn stats() -> storage::AllocatorStats {
     }
 }
 
-#[used]
-static TRIM: fn() = trim;
-#[used]
-static STATS: fn() -> storage::AllocatorStats = stats;
-
-#[ctor::ctor]
-fn register() {
-    storage::set_allocator_trim(TRIM);
-    storage::set_allocator_stats(STATS);
-}
-
 /// SIGUSR2 takes a snapshot, **without dumping from the handler**.
 ///
 /// `prof.dump` is not async-signal-safe: it takes jemalloc's per-thread data
@@ -188,10 +138,8 @@ fn register() {
 /// hangs the profiling server and loses the snapshot.
 ///
 /// The handler therefore writes **one byte** to a pipe (the only kind of work
-/// POSIX allows there) and a dedicated thread does the dump. The thread is
-/// started lazily on the first signal, so a build that never takes a profile
-/// pays nothing.
-#[cfg(unix)]
+/// POSIX allows there) and a dedicated thread does the dump.
+#[cfg(all(unix, feature = "profiling"))]
 mod dump_signal {
     use std::os::unix::io::RawFd;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -210,7 +158,7 @@ mod dump_signal {
                 // nothing to dump.
                 continue;
             }
-            super::dump_profile();
+            super::mallctl_command(c"prof.dump");
         }
     }
 
@@ -315,8 +263,8 @@ mod dump_signal {
     }
 }
 
-#[ctor::ctor]
-fn install_dump_signal() {
-    #[cfg(unix)]
+/// Enable SIGUSR2 heap snapshots for the profiling CLI.
+#[cfg(all(unix, feature = "profiling"))]
+pub fn install_dump_signal() {
     dump_signal::install();
 }

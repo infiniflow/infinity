@@ -13,9 +13,9 @@ echo "== Gate C =="
 
 # 1. in-repo restart / snapshot suites (work on the Rust engine today).
 #    The snapshot .slt cases live under test/sql and are Gate A's job.
-cd "$here/.." && cargo test --workspace --exclude alloc-jemalloc --lib --bins --tests -q || status=1
+cd "$here/.." && cargo test --workspace --lib --bins --tests -q || status=1
 #    Doc-tests cannot be mixed with the target selection flags above.
-cd "$here/.." && cargo test --workspace --exclude alloc-jemalloc --doc -q || status=1
+cd "$here/.." && cargo test --workspace --doc -q || status=1
 
 # 2. python restart_test (needs a running server + the python SDK).
 #    The harness starts the engine as `<binary> --config=<toml>`; the shim maps

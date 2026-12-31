@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+alloc-jemalloc.workspace = true
 common.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true

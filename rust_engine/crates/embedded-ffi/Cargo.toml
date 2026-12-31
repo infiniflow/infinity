@@ -12,6 +12,7 @@ name = "infinity_embedded"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+alloc-jemalloc = { workspace = true, features = ["dlopen"] }
 common.workspace = true
 executor.workspace = true
 server.workspace = true

@@ -24,8 +24,7 @@
 
 // `#![deny(unsafe_code)]` with per-site `#[allow(unsafe_code)]`: the `unsafe`
 // here is `mmap` (mapping a segment is far cheaper than reading it into the heap
-// - see PORTING.md §2.8) plus three narrow FFI entry points (`mi_collect`,
-// `malloc_trim`, `posix_fadvise`) that keep RSS and the page cache bounded
+// - see PORTING.md §2.8) plus `posix_fadvise` to bound page cache use
 // during large imports. Every call site carries a SAFETY note saying why no safe
 // API can express it.
 #![deny(unsafe_code)]
@@ -288,109 +287,7 @@ pub fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
-/// Releases free heap pages back to the OS, on every target.
-/// Long imports allocate per-batch buffers; without this the allocator retains
-/// them and RSS looks like a leak (Gate C).
-///
-/// The shipping binary makes mimalloc the global allocator
-/// (`mimalloc::MiMalloc` in `common`), whose pages `malloc_trim` cannot see and
-/// whose purge timer only runs for *segments*, not for the freed arenas a
-/// checkpoint or a memory-index dump leaves behind. On Linux glibc reclaims
-/// those when it feels enough pressure, which is why the gate's peak looked
-/// allocator-dependent; on macOS nothing ever asks, so RSS only ratcheted up.
-/// `mi_collect(true)` purges the free pages of the calling thread's heap and
-/// its arenas, which is mimalloc's own `mi_collect` entry point
-/// (mimalloc.h) - the same call its `free` path defers.
-/// The allocator's own "give the free pages back" call, registered by the crate
-/// that supplies the global allocator.
-///
-/// A function pointer rather than a direct `extern "C" { fn mi_collect }` call:
-/// the allocator is now chosen per build (`alloc-mimalloc` or `alloc-jemalloc`,
-/// see `crates/alloc-mimalloc/src/lib.rs`), so this crate can no longer assume
-/// a symbol. It also must not: linking `mi_collect` from here made every test
-/// binary require mimalloc, and a profiling build - which links jemalloc
-/// instead - failed with `undefined symbol: mi_collect`.
-///
-/// `None` until an allocator crate registers, which is the honest state: a
-/// process that never linked one of them has no allocator-specific trim.
-static TRIM: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
-
-/// Registers the allocator's trim. Called once, by the allocator crate's
-/// constructor; a second call is ignored.
-pub fn set_allocator_trim(trim: fn()) {
-    let _ = TRIM.set(trim);
-}
-
-#[allow(unsafe_code)]
-pub fn trim_allocator() {
-    match TRIM.get() {
-        Some(trim) => trim(),
-        None => {
-            // No allocator crate registered (a library-only build, or a test
-            // binary that links none). glibc's own trim is the only thing
-            // left, and on Linux it is a real no-op when the allocator is one
-            // we did not register.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            {
-                unsafe extern "C" {
-                    fn malloc_trim(pad: usize) -> i32;
-                }
-                // SAFETY: glibc's `malloc_trim` only returns already-free heap
-                // pages.
-                unsafe {
-                    malloc_trim(0);
-                }
-            }
-        }
-    }
-}
-
-/// What the allocator says it is holding, in bytes.
-///
-/// The figures answer different questions and that is the point:
-///
-/// * `allocated` - bytes currently handed out to live objects. This is what the
-///   engine's own ledgers try to sum.
-/// * `resident` - the pages the allocator holds in RAM.
-/// * `retained` - bytes of **address space** the allocator kept mapped instead
-///   of returning to the OS. Not a resident figure: it is normally much larger
-///   than RSS.
-///
-/// `resident - allocated` is memory the engine has already freed and the
-/// allocator has not given back. That gap is what RSS reports and no ledger of
-/// ours can see, so reading it is the difference between "the engine holds a
-/// gigabyte" and "the engine freed it and the allocator kept it".
-///
-/// Filled in by whichever allocator crate is linked; all zero where none is
-/// (a library-only build). The numbers come from different places - jemalloc's
-/// `stats.*` counters, mimalloc's statistics - so the fields that allocator
-/// cannot answer stay zero rather than being estimated.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AllocatorStats {
-    /// Bytes handed out to live objects.
-    pub allocated: u64,
-    /// Bytes the allocator holds resident.
-    pub resident: u64,
-    /// Bytes obtained from the OS and kept after being freed.
-    pub retained: u64,
-}
-
-/// The allocator's statistics reader, registered by the allocator crate.
-///
-/// Same shape as [`TRIM`], and for the same reason: this crate cannot name an
-/// allocator symbol, because the allocator is chosen per build.
-static STATS: std::sync::OnceLock<fn() -> AllocatorStats> = std::sync::OnceLock::new();
-
-/// Registers the allocator's statistics reader. Called once, by the allocator
-/// crate's constructor; a second call is ignored.
-pub fn set_allocator_stats(stats: fn() -> AllocatorStats) {
-    let _ = STATS.set(stats);
-}
-
-/// What the linked allocator reports, or all-zero when none registered.
-pub fn allocator_stats() -> AllocatorStats {
-    STATS.get().map(|stats| stats()).unwrap_or_default()
-}
+pub use alloc_jemalloc::{allocator_stats, trim_allocator, AllocatorStats};
 
 /// Pins the calling OS thread to the given logical CPU indices on Linux.
 #[cfg(target_os = "linux")]

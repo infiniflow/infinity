@@ -36,21 +36,10 @@ dependencies = [
 name = "alloc-jemalloc"
 version = "0.1.0"
 dependencies = [
- "ctor",
  "libc",
- "storage",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
-]
-
-[[package]]
-name = "alloc-mimalloc"
-version = "0.1.0"
-dependencies = [
- "ctor",
- "mimalloc",
- "storage",
 ]
 
 [[package]]
@@ -86,6 +75,7 @@ dependencies = [
 name = "analyzer-ffi"
 version = "0.1.0"
 dependencies = [
+ "alloc-jemalloc",
  "analyzer",
  "libc",
 ]
@@ -572,7 +562,6 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "alloc-jemalloc",
- "alloc-mimalloc",
  "catalog",
  "common",
  "executor",
@@ -595,7 +584,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 name = "common"
 version = "0.1.0"
 dependencies = [
- "alloc-mimalloc",
+ "alloc-jemalloc",
  "chrono",
  "roaring",
  "ryu",
@@ -725,22 +714,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctor"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec09e802f5081de6157da9a75701d6c713d8dc3ba52571fd4bd25f412644e8a6"
-dependencies = [
- "ctor-proc-macro",
- "dtor",
-]
-
-[[package]]
-name = "ctor-proc-macro"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2931af7e13dc045d8e9d26afccc6fa115d64e115c9c84b1166288b46f6782c2"
-
-[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -804,21 +777,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
 
 [[package]]
-name = "dtor"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97cbdf2ad6846025e8e25df05171abfb30e3ababa12ee0a0e44b9bbe570633a8"
-dependencies = [
- "dtor-proc-macro",
-]
-
-[[package]]
-name = "dtor-proc-macro"
-version = "0.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7454e41ff9012c00d53cf7f475c5e3afa3b91b7c90568495495e8d9bf47a1055"
-
-[[package]]
 name = "educe"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -840,6 +798,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 name = "embedded-ffi"
 version = "0.1.0"
 dependencies = [
+ "alloc-jemalloc",
  "common",
  "executor",
  "libc",
@@ -1613,15 +1572,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
-name = "libmimalloc-sys"
-version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1803,15 +1753,6 @@ dependencies = [
  "paste",
  "rustc-hash 2.1.3",
  "tokio",
-]
-
-[[package]]
-name = "mimalloc"
-version = "0.1.52"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
-dependencies = [
- "libmimalloc-sys",
 ]
 
 [[package]]
@@ -3369,6 +3310,7 @@ dependencies = [
 name = "storage"
 version = "0.1.0"
 dependencies = [
+ "alloc-jemalloc",
  "bytemuck",
  "common",
  "fst",

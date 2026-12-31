@@ -16,7 +16,7 @@
 //! time. A CPU-bound sweep should show cpu% climbing with workers; a sweep that
 //! serialises on a lock or on fsync stays near 100%.
 
-// The production allocator (mimalloc) comes from `common`, so a probe that
+// The production allocator (jemalloc) comes from `common`, so a probe that
 // measures allocator behaviour already uses the same one.
 
 use executor::Engine;

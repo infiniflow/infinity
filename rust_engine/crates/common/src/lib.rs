@@ -57,9 +57,7 @@ pub use utility::{extract_u64_from_string_suffix, trim_path};
 
 pub mod loser_tree;
 
-// The unit-test binary links the shipped allocator (see `[dev-dependencies]`);
-// this is the reference that keeps the linker from dropping it as unused.
-// `alloc_mimalloc` declares `#[global_allocator]` itself, so naming it is all
-// that is needed.
-#[cfg(test)]
-use alloc_mimalloc as _;
+// Link jemalloc into engine binaries, FFI libraries and tests. Miri cannot
+// execute native allocator calls, so its builds keep the system allocator.
+#[cfg(not(miri))]
+use alloc_jemalloc as _;
