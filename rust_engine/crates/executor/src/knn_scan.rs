@@ -223,6 +223,9 @@ enum KnnProbeOutcome {
 
 use KnnProbeOutcome::{Answered, NotHandled};
 
+/// A locked HNSW tail, held from its search to the coverage check.
+type HnswTailGuard<'a> = tokio::sync::MutexGuard<'a, crate::hnsw_mem::HnswIndexInMem>;
+
 struct HnswProbeSnapshot {
     segments: Vec<std::sync::Arc<crate::blocks::LoadedVectorIndex>>,
     trust_label_count: bool,
@@ -866,6 +869,7 @@ impl Engine {
         else {
             return Answered(None);
         };
+        let mems = Self::lock_idle_tails(&mems);
         let Some(mem_labelled) =
             Self::knn_hnsw_merge_mems(q, &mems, &mut merge, k, query_metric, &mut can_prescore)
         else {
@@ -885,13 +889,26 @@ impl Engine {
         }
         // The counts disagree, so which rows are missing has to be answered with
         // the labels themselves.
-        let Some(covered) = self.knn_hnsw_covered(&segments, &mems, labelled) else {
+        let Some(covered) = Self::knn_hnsw_covered(&segments, &mems, labelled) else {
             return Answered(None);
         };
+        drop(mems);
         let Some(uncovered) = self.uncovered_rows(q, &covered) else {
             return Answered(None);
         };
         Answered(answered(candidates, uncovered))
+    }
+
+    /// The tails this probe can read. `try_lock`: the query path is synchronous,
+    /// and a tail that a build is filling is skipped.
+    ///
+    /// The search and the coverage check use the same guards. A second
+    /// `try_lock` could succeed on a tail the search skipped, and its rows would
+    /// count as searched and be missing from the answer.
+    fn lock_idle_tails(
+        mems: &[std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>],
+    ) -> Vec<HnswTailGuard<'_>> {
+        mems.iter().filter_map(|mem| mem.try_lock().ok()).collect()
     }
 
     fn hnsw_can_prescore(
@@ -1015,7 +1032,7 @@ impl Engine {
 
     fn knn_hnsw_merge_mems(
         q: &KnnCandidateScan<'_>,
-        mems: &[std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>],
+        mems: &[HnswTailGuard<'_>],
         merge: &mut index::merge_knn::MergeKnn,
         k: usize,
         query_metric: index::vector::Metric,
@@ -1023,11 +1040,6 @@ impl Engine {
     ) -> Option<usize> {
         let mut labelled = 0usize;
         for mem in mems {
-            // `try_lock`: the query path is synchronous. A graph the build is
-            // filling is skipped, which is what an empty one would report.
-            let Ok(mem) = mem.try_lock() else {
-                continue;
-            };
             if mem.dims != q.query.len() {
                 return None;
             }
@@ -1052,9 +1064,8 @@ impl Engine {
     }
 
     fn knn_hnsw_covered(
-        &self,
         segments: &[std::sync::Arc<crate::blocks::LoadedVectorIndex>],
-        mems: &[std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>],
+        mems: &[HnswTailGuard<'_>],
         labelled: usize,
     ) -> Option<HashSet<usize>> {
         materialization::reserve_elements::<usize>(labelled).ok()?;
@@ -1063,9 +1074,7 @@ impl Engine {
             covered.extend(seg.labels.iter().map(|label| *label as usize));
         }
         for mem in mems {
-            if let Ok(mem) = mem.try_lock() {
-                covered.extend(mem.rows().iter().map(|row| *row as usize));
-            }
+            covered.extend(mem.rows().iter().map(|row| *row as usize));
         }
         Some(covered)
     }

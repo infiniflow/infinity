@@ -167,3 +167,23 @@ fn finish_ranks_by_metric_and_applies_threshold_and_topn() {
     let out = scan("l2", Some(0.5)).finish(state);
     assert_eq!(out.scored, vec![(1, 0.9, 0.1), (4, 0.9, 0.1)]);
 }
+
+/// A tail the search skipped because a build held it is not covered, even when
+/// the build ends before the coverage check: its rows go to the exact scan.
+#[tokio::test]
+async fn a_tail_that_unlocks_after_the_search_is_not_covered() {
+    let options = crate::blocks::index_chunk::HnswOptions::from_options(&[]);
+    let tail = |row: u64| {
+        let mut tail = crate::hnsw_mem::HnswIndexInMem::new_with(2, &options, 0);
+        tail.insert_recovery_batch(vec![(row, vec![1.0, 0.0])]);
+        std::sync::Arc::new(tokio::sync::Mutex::new(tail))
+    };
+    let mems = [tail(1), tail(2)];
+
+    let build = mems[1].lock().await;
+    let searched = Engine::lock_idle_tails(&mems);
+    drop(build);
+
+    let covered = Engine::knn_hnsw_covered(&[], &searched, 1).unwrap();
+    assert_eq!(covered, HashSet::from([1]));
+}
