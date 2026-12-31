@@ -1290,7 +1290,7 @@ impl FinishMirrorEntry<'_> {
     fn apply(self, engine: &Engine) {
         let mut tables = engine.tables.lock().unwrap();
         let entry = tables.entry(self.tkey.to_string()).or_default();
-        entry.block_index = None;
+        entry.drop_block_index();
         // Every block rewritten here is now current up to the write's bound;
         // a later checkpoint only touches it again for a change after that.
         let max_touch = self.block_touch_ts.values().copied().max().unwrap_or(0);
@@ -2173,7 +2173,7 @@ impl Engine {
         )?;
         if let Some(entry) = self.tables.lock().unwrap().get_mut(&table_key) {
             entry.block_rows = None;
-            entry.block_index = None;
+            entry.drop_block_index();
         }
         Ok(())
     }
@@ -2569,7 +2569,7 @@ impl Engine {
         let (epoch, prev_rows, block_written_ts) = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
-            entry.block_index = None;
+            entry.drop_block_index();
             let prev = entry.block_rows.clone();
             entry.block_rows = None;
             (entry.mirror_epoch, prev, entry.block_written_ts.clone())

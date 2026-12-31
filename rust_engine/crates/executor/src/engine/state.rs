@@ -7120,6 +7120,13 @@ pub(crate) struct SecondaryIndexes {
     pub(crate) sealing: HashMap<u64, Vec<std::sync::Arc<index::SealedTail>>>,
 }
 
+/// A value no table entry had before: a rename or a drop replaces the entry, and
+/// a count per entry could then repeat under a reader.
+fn next_block_index_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Same as `#[derive(Default)]` except for the reclaim clock: a table this
 /// process has not written yet is age **0**, not age "since the epoch".
 ///
@@ -7177,6 +7184,7 @@ impl Default for TableEntry {
             spann: Default::default(),
             spann_mem: Default::default(),
             block_index: None,
+            block_index_version: next_block_index_version(),
             live_rows: None,
             mirror_dirty: false,
             mirror_epoch: 0,
@@ -7335,6 +7343,12 @@ impl TableEntry {
                 .unwrap_or(Value::Null)
         });
         self.pending_bytes += self.pending_rows.bytes().saturating_sub(before);
+    }
+
+    /// The block files changed: the next reader reads the map again.
+    pub(crate) fn drop_block_index(&mut self) {
+        self.block_index = None;
+        self.block_index_version = next_block_index_version();
     }
 
     /// Drops the buffered rows `keep` rejects.
@@ -7803,6 +7817,8 @@ pub(crate) struct TableEntry {
     /// Block map of the C++-format mirror (C++ `BlockIndex`): block ids, row
     /// ranges and the decoded-block LRU shared with `Context::buffer`.
     pub(crate) block_index: Option<Arc<Mutex<storage::block_index::BlockIndex>>>,
+    /// Changes when the map is dropped, see [`Engine::block_index_for`].
+    pub(crate) block_index_version: u64,
     /// Live row count, maintained incrementally so the per-batch mirror check
     /// does not rescan every key. `None` means "recompute on demand".
     pub(crate) live_rows: Option<usize>,

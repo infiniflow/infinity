@@ -3364,22 +3364,54 @@ type CompactionWindowHook = Box<dyn Fn(&str, &str) + Send>;
 /// records. Global rather than thread-local: it fires after a commit boundary,
 /// which may be a different thread than the one that started the compaction.
 #[cfg(test)]
-static COMPACTION_WINDOW_HOOK: std::sync::Mutex<Option<CompactionWindowHook>> =
-    std::sync::Mutex::new(None);
+static COMPACTION_WINDOW_HOOK: std::sync::Mutex<
+    std::collections::BTreeMap<String, CompactionWindowHook>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Installs [`COMPACTION_WINDOW_HOOK`]; the hook gets the table's name and the
-/// point it fired at, so a test parked here is not woken by another test's
-/// compaction (`cargo test` runs the suite in one process, many threads).
+/// Installs [`COMPACTION_WINDOW_HOOK`] for `table` (`db.table`), or removes it;
+/// one per table, because `cargo test` runs the suite in one process, many
+/// threads. The hook gets the table's name and the point it fired at.
 #[cfg(test)]
-pub(crate) fn set_compaction_window_hook(hook: Option<CompactionWindowHook>) {
-    *COMPACTION_WINDOW_HOOK.lock().unwrap() = hook;
+pub(crate) fn set_compaction_window_hook(table: &str, hook: Option<CompactionWindowHook>) {
+    let mut hooks = COMPACTION_WINDOW_HOOK.lock().unwrap();
+    match hook {
+        Some(hook) => hooks.insert(table.to_string(), hook),
+        None => hooks.remove(table),
+    };
 }
 
 #[cfg(test)]
 pub(crate) fn run_compaction_window_hook(table: &str, at: &str) {
-    let hook = COMPACTION_WINDOW_HOOK.lock().unwrap();
-    if let Some(hook) = hook.as_ref() {
+    let hooks = COMPACTION_WINDOW_HOOK.lock().unwrap();
+    if let Some(hook) = hooks.get(table) {
         hook(table, at);
+    }
+}
+
+/// Reads of a block map without the lock before [`Engine::block_index_for`]
+/// reads it under the lock.
+const UNLOCKED_BLOCK_MAP_READS: usize = 3;
+
+#[cfg(test)]
+type BlockIndexHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread, after a block map was read from disk and before
+    /// it is stored.
+    static BLOCK_INDEX_HOOK: std::cell::RefCell<Option<BlockIndexHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_block_index_hook(hook: BlockIndexHook) {
+    BLOCK_INDEX_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+fn run_block_index_hook() {
+    if let Some(hook) = BLOCK_INDEX_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
     }
 }
 
@@ -5392,7 +5424,7 @@ impl Engine {
             .map(|meta| meta.id);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
             entry.block_rows = None;
-            entry.block_index = None;
+            entry.drop_block_index();
             entry.live_rows = None;
             entry.note_write();
         }
@@ -5597,22 +5629,42 @@ impl Engine {
                 return Some(index);
             }
         }
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .block_index = None;
-        let index =
-            storage::block_index::BlockIndex::open(self.blocks_root(), db_id, table_id).ok()?;
-        let shared = Arc::new(Mutex::new(index));
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .block_index = Some(shared.clone());
-        Some(shared)
+        let open = || {
+            storage::block_index::BlockIndex::open(self.blocks_root(), db_id, table_id)
+                .ok()
+                .map(|index| Arc::new(Mutex::new(index)))
+        };
+        for _ in 0..UNLOCKED_BLOCK_MAP_READS {
+            let version = {
+                let mut tables = self.tables.lock().unwrap();
+                tables.entry(key.clone()).or_default().block_index_version
+            };
+            let index = open()?;
+            #[cfg(test)]
+            crate::engine::statements::run_block_index_hook();
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key.clone()).or_default();
+            // A writer dropped the map while this one was read from disk: it may
+            // lack the blocks whose rows just left the append buffer. Stored, it
+            // would hide them from every reader, and a compaction would retire
+            // their segment without moving them.
+            if entry.block_index_version == version {
+                entry.block_index = Some(index.clone());
+                return Some(index);
+            }
+        }
+        // Small writes can drop the map faster than a large one is read. No
+        // writer can under the lock, and reading the map takes no lock.
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(key).or_default();
+        // Another reader may have been here first.
+        let stored = entry.block_index.clone();
+        if let Some(index) = stored.filter(|index| index.lock().unwrap().table_id() == table_id) {
+            return Some(index);
+        }
+        let index = open()?;
+        entry.block_index = Some(index.clone());
+        Some(index)
     }
 
     /// The append/delete/import journals, rebuilt from the block files on the

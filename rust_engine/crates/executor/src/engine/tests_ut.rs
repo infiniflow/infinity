@@ -1312,6 +1312,138 @@ mod tests {
         assert_eq!(rows(&engine, q).await.len(), 120);
     }
 
+    /// Starts a reader that has read the block map of `table` from disk and waits
+    /// before it stores it. The returned call lets it store the map.
+    fn read_block_map_late(
+        engine: &std::sync::Arc<Engine>,
+        table: &'static str,
+    ) -> impl FnOnce() + Send + 'static {
+        let (opened, wait_opened) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        engine.invalidate_block_mirror(table);
+        let engine = engine.clone();
+        let reader = std::thread::spawn(move || {
+            crate::engine::statements::set_block_index_hook(Box::new(move || {
+                opened.send(()).unwrap();
+                wait_release.recv().unwrap();
+            }));
+            engine.block_index_for(table).unwrap();
+        });
+        wait_opened.recv().unwrap();
+        move || {
+            release.send(()).unwrap();
+            reader.join().unwrap();
+        }
+    }
+
+    /// Small writes can drop the block map faster than a reader reads it from
+    /// disk. The reader must still end, with a map that is stored.
+    #[tokio::test]
+    async fn a_block_map_dropped_on_every_read_is_still_opened() {
+        const TABLE: &str = "default_db.busy_map";
+        fn drop_map_on_every_read(engine: std::sync::Arc<Engine>, left: usize) {
+            crate::engine::statements::set_block_index_hook(Box::new(move || {
+                assert!(left > 0, "the reader never ends");
+                engine.invalidate_block_mirror(TABLE);
+                drop_map_on_every_read(engine, left - 1);
+            }));
+        }
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE busy_map (id INT);",
+            "INSERT INTO busy_map VALUES (1);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        engine.flush().await.unwrap();
+        engine.invalidate_block_mirror(TABLE);
+        drop_map_on_every_read(engine.clone(), 20);
+        let read = engine.block_index_for(TABLE).unwrap();
+        assert_eq!(read.lock().unwrap().row_count(), 1);
+        let stored = engine.block_index_for(TABLE).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&read, &stored));
+    }
+
+    /// A checkpoint moves buffered rows to blocks. A reader that read the block
+    /// map before must not store it afterwards, or no query finds these rows.
+    #[tokio::test]
+    async fn a_block_map_read_across_a_checkpoint_hides_no_rows() {
+        const TABLE: &str = "default_db.late_flush";
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE late_flush (id INT);",
+            "INSERT INTO late_flush VALUES (0), (1);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let store_map = read_block_map_late(&engine, TABLE);
+        engine.checkpoint().await.unwrap();
+        store_map();
+        assert_eq!(rows(&engine, "SELECT id FROM late_flush;").await.len(), 2);
+    }
+
+    /// The same while a compaction writes the buffered rows to blocks. It would
+    /// not see these blocks and retire their segment without the rows, and the
+    /// next cleanup would delete them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_map_read_across_a_compactions_flush_loses_no_rows() {
+        const TABLE: &str = "default_db.late_map";
+        let dir = tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE late_map (id INT);",
+            "INSERT INTO late_map VALUES (0), (1);",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        // Each COPY writes a segment of its own: with the inserted rows, which
+        // are still buffered, these are the four a compaction merges.
+        let csv = dir.path().join("late_map.csv");
+        for id in 2..5 {
+            std::fs::write(&csv, format!("{id}\n")).unwrap();
+            let sql = format!("COPY late_map FROM '{}' WITH (FORMAT CSV);", csv.display());
+            engine.execute(&sql).await.unwrap();
+        }
+        let store_map = std::sync::Mutex::new(Some(read_block_map_late(&engine, TABLE)));
+        crate::engine::statements::set_compaction_window_hook(
+            TABLE,
+            Some(Box::new(move |_, at: &str| {
+                if at == "flushed" {
+                    if let Some(store_map) = store_map.lock().unwrap().take() {
+                        store_map();
+                    }
+                }
+            })),
+        );
+        let compacted = engine.compact_table(TABLE).await;
+        crate::engine::statements::set_compaction_window_hook(TABLE, None);
+        compacted.unwrap();
+        assert_eq!(engine.segment_row_counts(TABLE).len(), 1, "it merged");
+        let live = rows(&engine, "SELECT id FROM late_map;").await;
+        engine.checkpoint().await.unwrap();
+        engine.cleanup().await.unwrap();
+        drop(engine);
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let reopened = rows(&engine, "SELECT id FROM late_map;").await;
+        assert_eq!((live.len(), reopened.len()), (5, 5));
+    }
+
     /// A cursor that snapshotted the block set **before** a compaction mirrored the
     /// merged segment still has to resolve the ids the merge renumbered to.
     ///
@@ -1675,8 +1807,9 @@ mod tests {
         // rebuild from the catalog's chunk list.
         let parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&parked);
-        crate::engine::statements::set_compaction_window_hook(Some(Box::new(
-            move |table: &str, at: &str| {
+        crate::engine::statements::set_compaction_window_hook(
+            "default_db.retired_chunk",
+            Some(Box::new(move |table: &str, at: &str| {
                 // The suite runs in one process: another test's compaction must not
                 // park this one (or be parked by it).
                 if !table.contains("retired_chunk") || at != "records" {
@@ -1684,8 +1817,8 @@ mod tests {
                 }
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(300));
-            },
-        )));
+            })),
+        );
         let compactor = {
             let engine = std::sync::Arc::clone(&engine);
             tokio::spawn(async move {
@@ -1730,7 +1863,7 @@ mod tests {
             }
         }
         compactor.await.expect("the compactor panicked");
-        crate::engine::statements::set_compaction_window_hook(None);
+        crate::engine::statements::set_compaction_window_hook("default_db.retired_chunk", None);
         assert_eq!(rows(&engine, q).await.len(), 3, "after the compaction");
     }
 
@@ -1777,11 +1910,9 @@ mod tests {
         // ids to the layout it can still read in both windows.
         let parked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let flag = std::sync::Arc::clone(&parked);
-        crate::engine::statements::set_compaction_window_hook(Some(Box::new(
-            move |table: &str, at: &str| {
-                if !table.contains("oldts") {
-                    return;
-                }
+        crate::engine::statements::set_compaction_window_hook(
+            "default_db.oldts",
+            Some(Box::new(move |_, at: &str| {
                 match at {
                     "reindex" => {
                         flag.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -1792,8 +1923,8 @@ mod tests {
                     _ => return,
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
-            },
-        )));
+            })),
+        );
         let compactor = {
             let engine = std::sync::Arc::clone(&engine);
             tokio::spawn(async move {
@@ -1812,7 +1943,7 @@ mod tests {
         }
         let inside_records = rows(&engine, q).await.len();
         compactor.await.expect("the compactor panicked");
-        crate::engine::statements::set_compaction_window_hook(None);
+        crate::engine::statements::set_compaction_window_hook("default_db.oldts", None);
         assert_eq!(
             inside_reindex, 3,
             "a statement started inside the merge was answered by postings it cannot fetch"
