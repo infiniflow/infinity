@@ -227,7 +227,7 @@ fn json_row_cells(
                 .and_then(|d| d.as_deref())
                 .map(default_literal)
                 .unwrap_or(Literal::Null),
-            Some(other) => Literal::Str(json_scalar_text(other)),
+            Some(other) => Literal::Str(json_null_text(&ty, json_scalar_text(other))),
         };
         cells.push(cell);
     }
@@ -313,47 +313,67 @@ fn check_csv_header(fields: &[String], types_for_scan: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// The text `null` in a JSON column is JSON null in any case, as the reference
+/// reads it.
+fn json_null_text(ty: &str, mut text: String) -> String {
+    if super::types::is_json_type(ty) && text.trim().eq_ignore_ascii_case("null") {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
 fn prepare_csv_cells(
     fields: Vec<String>,
     types_for_scan: &[String],
     defaults: &[Option<String>],
-) -> Result<Vec<String>> {
-    // A text cell keeps the file's bytes (the reference stores the
-    // raw `string_view`), so only a parsed type is trimmed. One
-    // allocation per cell, not two: `normalize_cell_cow` hands the
-    // field back unchanged for the plain numeric/text cells that
-    // make up most of a `COPY`.
-    let mut cells: Vec<String> = fields
-        .into_iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let trim = types_for_scan
-                .get(i)
-                .is_none_or(|t| !super::types::is_text_type(t));
-            let normalize_vector = types_for_scan
-                .get(i)
-                .is_none_or(|t| !super::types::is_text_type(t) && !super::types::is_json_type(t));
-            match super::state::normalize_csv_cell_cow(&f, trim, normalize_vector) {
-                std::borrow::Cow::Borrowed(_) => f,
-                std::borrow::Cow::Owned(o) => o,
-            }
-        })
-        .collect();
-    if cells.len() > types_for_scan.len() {
+    not_nulls: &[bool],
+) -> Result<Vec<Literal>> {
+    if fields.len() > types_for_scan.len() {
         return Err(Error::Invalid(format!(
             "import: the file has {} columns but the table has {}",
-            cells.len(),
+            fields.len(),
             types_for_scan.len()
         )));
     }
-    for (i, c) in cells.iter_mut().enumerate() {
+    let mut literals = Vec::with_capacity(fields.len());
+    for (i, field) in fields.into_iter().enumerate() {
+        // A text cell keeps the file's bytes (the reference stores the
+        // raw `string_view`), so only a parsed type is trimmed. One
+        // allocation per cell, not two: `normalize_csv_cell_cow` hands the
+        // field back unchanged for the plain numeric/text cells that
+        // make up most of a `COPY`.
+        let ty = types_for_scan.get(i);
+        let trim = ty.is_none_or(|t| !super::types::is_text_type(t));
+        let normalize_vector = trim && ty.is_none_or(|t| !super::types::is_json_type(t));
+        let left_out = field.is_empty();
+        let mut c = match super::state::normalize_csv_cell_cow(&field, trim, normalize_vector) {
+            std::borrow::Cow::Borrowed(_) => field,
+            std::borrow::Cow::Owned(o) => o,
+        };
         if c.is_empty() {
-            if let Some(Some(d)) = defaults.get(i) {
-                *c = d.clone();
+            let is_null = match defaults.get(i).and_then(|d| d.as_deref()) {
+                // The catalog keeps `DEFAULT NULL` as text; as a string cell
+                // it would be stored as the word.
+                Some(d) if matches!(default_literal(d), Literal::Null) => true,
+                Some(d) => {
+                    c = d.to_string();
+                    false
+                }
+                // Without a default a nullable column takes NULL, as in the
+                // reference. An empty text cell stays an empty string.
+                None => {
+                    left_out
+                        && !not_nulls.get(i).copied().unwrap_or(false)
+                        && types_for_scan
+                            .get(i)
+                            .is_some_and(|t| !super::types::is_text_type(t))
+                }
+            };
+            if is_null {
+                literals.push(Literal::Null);
+                continue;
             }
         }
-    }
-    for (i, c) in cells.iter_mut().enumerate() {
         if let Some(t) = types_for_scan.get(i) {
             validate_insert_value(t, c.trim()).map_err(|e| match e {
                 Error::Invalid(m) if m.starts_with("parser:") => Error::Invalid(m),
@@ -365,12 +385,14 @@ fn prepare_csv_cells(
             // reference's `ptr != end` check passes and the value
             // keeps its initial 0 - it is neither an error nor a
             // wrapped value.
-            if let Some(zeroed) = zero_out_of_range_int(t, c) {
-                *c = zeroed;
+            if let Some(zeroed) = zero_out_of_range_int(t, &c) {
+                c = zeroed;
             }
+            c = json_null_text(t, c);
         }
+        literals.push(Literal::Str(c));
     }
-    Ok(cells)
+    Ok(literals)
 }
 
 fn parse_copy_evidence_records(
@@ -951,6 +973,7 @@ impl Engine {
         let stopping = shutdown.wait_for(|stop| *stop);
         tokio::pin!(stopping);
         let mut reader = tokio::io::BufReader::new(file);
+        let not_nulls = self.table_meta(table)?.not_nulls;
         let txn = self.txn.begin();
         // `NewTxn::Import`: the reference stages the whole statement into one
         // transaction and only populates the indexes at its end, so nothing
@@ -988,8 +1011,12 @@ impl Engine {
                         check_csv_header(&fields, types_for_scan)?;
                         continue;
                     }
-                    let cells = prepare_csv_cells(fields, types_for_scan, defaults)?;
-                    batch.push(cells.into_iter().map(Literal::Str).collect());
+                    batch.push(prepare_csv_cells(
+                        fields,
+                        types_for_scan,
+                        defaults,
+                        &not_nulls,
+                    )?);
                 }
                 if !batch.is_empty() {
                     self.stage_import_batch(table, &batch, &[], types_for_scan, &mut staging)
@@ -1140,7 +1167,7 @@ impl Engine {
             // The blocks this run fills completely are written from their
             // slots first: no text, no `Value`, and their rows never enter the
             // append buffer. Only what is left (a block still filling, the
-            // statement's tail) is published through text.
+            // statement's tail) is published as values.
             let slot_staged = self
                 .stage_complete_slot_blocks(table, done, take, base, slots, &staging.root)
                 .await?;
@@ -1218,13 +1245,18 @@ impl Engine {
             if slot_staged.contains(&(base + k)) {
                 continue;
             }
-            let encoded = if row.is_empty() {
-                match slots.get(done + k).and_then(|s| s.as_ref()) {
-                    Some(slot_bytes) => slot_to_cell_text(types_for_scan, slot_bytes),
-                    None => String::new(),
-                }
-            } else {
-                self.encode_row_stored(table, row, types_for_scan)?
+            if !row.is_empty() {
+                // Straight to values, as `INSERT` does: the stored text form
+                // spells SQL NULL and the string `null` alike.
+                let rendered: Vec<String> = row.iter().map(Literal::to_slt_string).collect();
+                let values =
+                    super::state::literal_row_values(row, &rendered, types_for_scan, defaults)?;
+                published.push((base + k, values));
+                continue;
+            }
+            let encoded = match slots.get(done + k).and_then(|s| s.as_ref()) {
+                Some(slot_bytes) => slot_to_cell_text(types_for_scan, slot_bytes),
+                None => String::new(),
             };
             let values =
                 match self.parse_stored_row(table, defaults, types_for_scan, encoded.as_bytes()) {

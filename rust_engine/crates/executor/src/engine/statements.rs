@@ -6338,15 +6338,23 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn publish_encoded_rows<T: AsRef<[u8]>>(
+    /// Publishes rows a compaction moved under the ids `base..`.
+    pub(crate) fn publish_moved_rows(
         &self,
         table: &str,
-        rows: &[(usize, T)],
+        rows: &[(usize, Vec<Value>)],
+        base: usize,
     ) -> Result<()> {
-        self.publish_encoded_rows_with(table, rows, |_, _| Ok(()))
+        self.publish_chunks(
+            table,
+            rows.len(),
+            |k| base + k,
+            |_, _| Ok(()),
+            |k| Ok(rows[k].1.clone()),
+        )
     }
 
-    /// [`Self::publish_encoded_rows`], handing each parsed batch to `also`.
+    /// Publishes `len` rows in chunks, handing each batch to `also`.
     ///
     /// The caller that also maintains the decoded-row cache passes a closure
     /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
@@ -6380,11 +6388,6 @@ impl Engine {
         Ok(())
     }
 
-    /// [`Self::publish_encoded_rows`], handing each parsed batch to `also`.
-    ///
-    /// The caller that also maintains the decoded-row cache passes a closure
-    /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
-    /// same text a second time (`append_row_cache` used to).
     fn publish_row_context(&self, table: &str) -> (Vec<Option<String>>, Vec<String>) {
         (
             self.table_defaults(table).unwrap_or_default(),
@@ -6392,45 +6395,8 @@ impl Engine {
         )
     }
 
-    pub(crate) fn publish_encoded_rows_with<T, F>(
-        &self,
-        table: &str,
-        rows: &[(usize, T)],
-        also: F,
-    ) -> Result<()>
-    where
-        T: AsRef<[u8]>,
-        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
-    {
-        let (defaults, types) = self.publish_row_context(table);
-        self.publish_chunks(
-            table,
-            rows.len(),
-            |k| rows[k].0,
-            also,
-            |k| {
-                let text = rows[k].1.as_ref();
-                Ok(
-                    match self.parse_stored_row(table, &defaults, &types, text) {
-                        Ok(values) => values,
-                        // Never drop a row because its text form would not parse: the
-                        // cells are simply that text, which is what the writer stores.
-                        Err(_) => {
-                            let raw = String::from_utf8_lossy(text).into_owned();
-                            common::row_text::split(&raw)
-                                .into_iter()
-                                .map(|c| Value::Str(c.into_owned()))
-                                .collect()
-                        }
-                    },
-                )
-            },
-        )
-    }
-
-    /// Direct-from-`Literal` sibling of [`Self::publish_encoded_rows_with`]:
-    /// avoids encoding every column into tab-escaped `row_text` only to split
-    /// and parse it back cell by cell.
+    /// Publishes literal rows without encoding every column into tab-escaped
+    /// `row_text` only to split and parse it back cell by cell.
     pub(crate) fn publish_literal_rows_with(
         &self,
         table: &str,
@@ -10118,7 +10084,7 @@ impl Engine {
     pub(crate) async fn reindex_compacted_text(
         &self,
         table: &str,
-        rows: &[(usize, Vec<u8>)],
+        rows: &[(usize, Vec<Value>)],
         base: usize,
         built_ts: u64,
     ) {
@@ -10150,7 +10116,6 @@ impl Engine {
         let Ok(schema) = self.table_schema(table) else {
             return;
         };
-        let types = self.column_types(table).unwrap_or_default();
         let segment = (base as u64) >> 32;
         for (_index_id, column, shared) in &indexes {
             let Some(col) = schema.iter().position(|c| c == column) else {
@@ -10170,18 +10135,8 @@ impl Engine {
                 // catches up and rebuild the whole column on every query.
                 rows.iter()
                     .enumerate()
-                    .map(|(i, (_, bytes))| {
-                        let text = std::str::from_utf8(bytes)
-                            .ok()
-                            .and_then(|row| common::row_text::split(row).into_iter().nth(col))
-                            .map(
-                                |cell| match self.decode_cell(table, &types, col, cell.as_ref()) {
-                                    Ok(Value::Str(text)) => text,
-                                    Ok(other) => other.to_slt_string(),
-                                    Err(_) => String::new(),
-                                },
-                            )
-                            .unwrap_or_default();
+                    .map(|(i, (_, row))| {
+                        let text = row.get(col).map(Value::to_slt_string).unwrap_or_default();
                         crate::engine::text_index::prepare_doc((base + i) as u64, &text, &tokenizer)
                     })
                     .collect()
