@@ -23,6 +23,7 @@
 //! # builds jemalloc with `--with-jemalloc-prefix=_rjem_`, and a prefixed build
 //! # reads `_RJEM_` + the usual name. Measured - `MALLOC_CONF` is silently
 //! # ignored, and `opt.prof` stays 0.
+//! mkdir -p ../.scratch
 //! _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:../.scratch/heap" \
 //!   target/release/infinity -f conf/infinity_conf.toml
 //!

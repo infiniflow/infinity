@@ -351,6 +351,10 @@ function build_rust() {
                 build_env+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=generic")
                 build_env+=("CFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
                 build_env+=("CXXFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
+                # jemalloc aborts at startup when the kernel page size exceeds
+                # its compiled page size. Build for 64K so the package runs on
+                # 4K, 16K and 64K arm64 kernels.
+                build_env+=("JEMALLOC_SYS_WITH_LG_PAGE=16")
                 ;;
         esac
     fi

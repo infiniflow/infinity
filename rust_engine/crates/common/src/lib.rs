@@ -57,5 +57,7 @@ pub use utility::{extract_u64_from_string_suffix, trim_path};
 
 pub mod loser_tree;
 
-// Link jemalloc into engine binaries, FFI libraries and tests.
+// Link jemalloc into engine binaries, FFI libraries and tests. Miri cannot
+// execute native allocator calls, so its builds keep the system allocator.
+#[cfg(not(miri))]
 use alloc_jemalloc as _;

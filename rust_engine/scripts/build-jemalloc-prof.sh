@@ -15,6 +15,7 @@
 # `_RJEM_` + the usual name. Measured - `MALLOC_CONF` is accepted and ignored,
 # and `opt.prof` stays 0.
 #
+#   mkdir -p ../.scratch
 #   _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:$PWD/../.scratch/heap" \
 #     target/profiling/infinity -f conf/infinity_conf.toml
 #
@@ -133,4 +134,4 @@ cargo build -p cli --bin infinity --features jemalloc-prof \
 
 bin="$build_root/$profile_name/infinity"
 echo "== built $bin"
-echo "   run it with: _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:$PWD/../.scratch/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"
+echo "   run it with: mkdir -p $PWD/../.scratch && _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:$PWD/../.scratch/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"
