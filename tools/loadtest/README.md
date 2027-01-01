@@ -1,6 +1,6 @@
 # Infinity / RAGFlow production load test
 
-The executable form of [`docs/load_test_plan_ragflow_prod.md`](../../docs/load_test_plan_ragflow_prod.md).
+The executable form of `docs/load_test_plan_ragflow_prod.md`.
 One Go program with the embedder compiled in (cgo):
 
 - **corpus** — reads `test/data/benchmark/enwiki/enwiki-10w.csv`, strips wikitext,
