@@ -46,7 +46,7 @@ export float hsum_ps_sse1(__m128 v) {                            // v = [ D C | 
 
 #ifdef __SSE3__
 // https://stackoverflow.com/questions/6996764/fastest-way-to-do-horizontal-sse-vector-sum-or-other-reduction/35270026#35270026
-export float hsum_ps_sse3(__m128 v) {
+export inline float hsum_ps_sse3(__m128 v) {
     __m128 shuf = _mm_movehdup_ps(v); // broadcast elements 3,1 to 2,0
     __m128 sums = _mm_add_ps(v, shuf);
     shuf = _mm_movehl_ps(shuf, sums); // high half -> low half
@@ -57,7 +57,7 @@ export float hsum_ps_sse3(__m128 v) {
 
 #ifdef __AVX__
 // https://stackoverflow.com/questions/6996764/fastest-way-to-do-horizontal-sse-vector-sum-or-other-reduction/35270026#35270026
-export float hsum256_ps_avx(__m256 v) {
+export inline float hsum256_ps_avx(__m256 v) {
     __m128 vlow = _mm256_castps256_ps128(v);
     __m128 vhigh = _mm256_extractf128_ps(v, 1); // high 128
     vlow = _mm_add_ps(vlow, vhigh);             // add the low 128
